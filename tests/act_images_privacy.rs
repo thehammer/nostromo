@@ -906,3 +906,459 @@ async fn the_uplink_replay_cache_never_holds_the_picture() {
         o.secret.leaks(&o.replayed)
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// frames that do not decode: serde's error text QUOTES the offending value
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A frame from a device (or from the primary, on a satellite) can carry a
+// picture's base64 or a message's text and still fail to decode: a wrong-typed
+// `images`, `text` or `proof`, an unknown `type`, a frame cut off. serde's
+// "invalid type: string \"...\"" and "unknown variant `...`" messages repeat
+// the value, so a daemon that logs the decode error logs the picture or the
+// message. Each frame below carries its own unique secret; none may reach a
+// log line, a file, or any peer, on either host.
+
+/// One malformed frame and the secret inside it.
+struct Malformed {
+    label: &'static str,
+    secret: Secret,
+    /// The frame's JSON text as it goes on the wire.
+    json: String,
+    /// The same, as JSON (absent when it is not even JSON).
+    value: Option<Value>,
+}
+
+/// Where a secret turned up.
+#[derive(Debug)]
+struct Leak {
+    channel: String,
+    case: &'static str,
+    shown: String,
+}
+
+/// Wrong-typed `device_act_send` frames, signed as a real device would.
+fn malformed_frames(signer: &Signer<'_>, at_ms: u64) -> Vec<Malformed> {
+    // The text a case carries: the canary and the window, so either is found.
+    fn said(s: &Secret) -> String {
+        format!("{} {}", s.canary, s.window)
+    }
+    type Break = fn(&Secret, &mut Value);
+    let breaks: [(&'static str, Break); 8] = [
+        ("images as a list of strings", |s, j| {
+            j["images"] = json!([s.pic.b64()]);
+        }),
+        ("images as one string", |s, j| {
+            j["images"] = json!(s.pic.b64());
+        }),
+        ("a picture whose data is an object", |s, j| {
+            j["images"] = json!([{
+                "media_type": "image/png", "source": "app_screen",
+                "data": {"x": s.pic.b64()},
+            }]);
+        }),
+        ("text as an object", |s, j| {
+            j.as_object_mut().unwrap().remove("images");
+            j["text"] = json!({ "x": said(s) });
+        }),
+        ("text as a list", |s, j| {
+            j.as_object_mut().unwrap().remove("images");
+            j["text"] = json!([said(s)]);
+        }),
+        ("text beside a proof that is a string", |s, j| {
+            j.as_object_mut().unwrap().remove("images");
+            j["text"] = json!(said(s));
+            j["proof"] = json!(said(s));
+        }),
+        ("an unknown frame type named after the text", |s, j| {
+            j["type"] = json!(format!("device_act_{}", said(s)));
+            j["text"] = json!(said(s));
+        }),
+        (
+            "a good picture in a frame with a wrong-typed host",
+            |s, j| {
+                j["host"] = json!(7);
+                j["text"] = json!(said(s));
+            },
+        ),
+    ];
+    let mut out = Vec::new();
+    for (label, break_it) in breaks {
+        let secret = Secret::new();
+        let mut value = signer
+            .pics("sat", TAG, "look", std::slice::from_ref(&secret.pic), at_ms)
+            .json;
+        break_it(&secret, &mut value);
+        out.push(Malformed {
+            label,
+            secret,
+            json: value.to_string(),
+            value: Some(value),
+        });
+    }
+    // A frame cut off in the middle of its picture.
+    let secret = Secret::new();
+    let whole = signer
+        .pics(
+            "sat",
+            TAG,
+            &said(&secret),
+            std::slice::from_ref(&secret.pic),
+            at_ms,
+        )
+        .json
+        .to_string();
+    let at = whole
+        .find(&secret.window)
+        .expect("the window is in the frame")
+        + 50;
+    out.push(Malformed {
+        label: "a frame cut off inside its picture",
+        secret,
+        json: whole[..at].to_string(),
+        value: None,
+    });
+    out
+}
+
+fn find_leaks<'a>(
+    channel: &str,
+    cases: &[Malformed],
+    frames: impl IntoIterator<Item = &'a String>,
+    out: &mut Vec<Leak>,
+) {
+    for frame in frames {
+        for case in cases {
+            if case.secret.holds(frame) {
+                out.push(Leak {
+                    channel: channel.to_string(),
+                    case: case.label,
+                    shown: frame.chars().take(300).collect(),
+                });
+            }
+        }
+    }
+}
+
+struct MalformedObserved {
+    leaks: Vec<Leak>,
+    cases: usize,
+    /// How many `bad ClientMsg` lines the capture gained (device path).
+    bad_frame_warnings: usize,
+    files_read: usize,
+    /// What the daemon answered a good follow-up with (it kept serving).
+    follow_up: Vec<Outcome>,
+}
+
+impl MalformedObserved {
+    fn leaks_in(&self, prefix: &str) -> Vec<&Leak> {
+        self.leaks
+            .iter()
+            .filter(|l| l.channel.starts_with(prefix))
+            .collect()
+    }
+}
+
+fn log_lines() -> Vec<String> {
+    captured_logs().lines().map(str::to_owned).collect()
+}
+
+/// A paired device sends the malformed frames to a real primary with a real
+/// satellite and a fake CLI behind a focus, every observer attached.
+async fn malformed_device_scenario() -> MalformedObserved {
+    let mut w = World::new(true).await;
+    let fake = spawn_fake_session(&w.sat, TAG);
+    open_registry(&w.sat, &[(TAG, "/code/blog")]);
+    let mut primary_rx = w.primary.server.tx.subscribe();
+    let mut sat_rx = w.sat.server.tx.subscribe();
+    let mut other = Phone::new(&w.primary, "Watch iPad").await;
+    attach_routed(&mut other.conn, "sat", TAG).await;
+    attach_routed(&mut w.phone.conn, "sat", TAG).await;
+    let mut tcp = w.primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    let mut plain_primary = w.primary.unix(vec![], false).await;
+    let mut plain_sat = w.attach(TAG).await;
+    w.app.watch_queue(TAG).await;
+    w.app.inbox.clear();
+
+    let cases = malformed_frames(&w.signer(), w.now_ms());
+    let warned_before = captured_logs().matches("bad ClientMsg").count();
+    for case in &cases {
+        w.phone.conn.send_text(case.json.clone()).await;
+    }
+    // A good send after them: the connection and the daemon kept serving.
+    let follow_up = w
+        .signer()
+        .send("sat", TAG, "after the bad ones", w.now_ms());
+    let follow_up_id = action_id(&follow_up);
+    w.phone.conn.send(&follow_up).await;
+    let follow_up = w.phone.story(&follow_up_id).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.sat.server.broadcast(ServerMsg::Pong);
+    w.primary.server.broadcast(ServerMsg::Pong);
+
+    let mut leaks = Vec::new();
+    let lines = log_lines();
+    find_leaks("log", &cases, &lines, &mut leaks);
+    let bad_frame_warnings = captured_logs()
+        .matches("bad ClientMsg")
+        .count()
+        .saturating_sub(warned_before);
+
+    find_leaks(
+        "peer: the sending phone",
+        &cases,
+        &frames_of(&mut w.phone.conn).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: another device",
+        &cases,
+        &frames_of(&mut other.conn).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: a tcp peer",
+        &cases,
+        &frames_of(&mut tcp).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: a plain peer of the primary",
+        &cases,
+        &frames_of(&mut plain_primary).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: a plain peer of the satellite",
+        &cases,
+        &frames_of(&mut plain_sat).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the primary's broadcast",
+        &cases,
+        &drain(&mut primary_rx),
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the satellite's broadcast",
+        &cases,
+        &drain(&mut sat_rx),
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the primary's rings",
+        &cases,
+        &ring_frames(&w.primary.server),
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the satellite's rings",
+        &cases,
+        &ring_frames(&w.sat.server),
+        &mut leaks,
+    );
+    let cli: Vec<String> = stdin_frames(&fake).iter().map(|f| f.to_string()).collect();
+    find_leaks("peer: the session's CLI", &cases, &cli, &mut leaks);
+    w.app.send(&ClientMsg::Ping).await;
+    w.app
+        .next_matching("the Pong", |m| matches!(m, ServerMsg::Pong))
+        .await;
+    find_leaks(
+        "peer: the operator app",
+        &cases,
+        &json_of(std::mem::take(&mut w.app.inbox)),
+        &mut leaks,
+    );
+
+    let mut files = Vec::new();
+    files_under(w.primary.tmp.path(), &mut files);
+    files_under(w.sat.tmp.path(), &mut files);
+    for path in &files {
+        let text = std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        find_leaks(
+            &format!("file: {}", path.display()),
+            &cases,
+            [&text],
+            &mut leaks,
+        );
+    }
+    MalformedObserved {
+        leaks,
+        cases: cases.len(),
+        bad_frame_warnings,
+        files_read: files.len(),
+        follow_up,
+    }
+}
+
+/// The same frames reach a real satellite from a hand-written primary, in the
+/// three envelopes a primary may address a satellite with (`act`, `request`)
+/// or a satellite itself sends (`client`).
+async fn malformed_uplink_scenario() -> MalformedObserved {
+    let fw = FakeWorld::with_session().await;
+    let fake_cli = fw.cli.clone().unwrap();
+    let mut local = Rig::unix_at(&fw.sat.socket, vec![]).await;
+    local
+        .send(&ClientMsg::SessionAttach {
+            tag: TAG.into(),
+            host: None,
+            approval_cards: false,
+        })
+        .await;
+    let mut sat_rx = fw.sat.server.tx.subscribe();
+    let cases = malformed_frames(&fw.signer(), fw.now_ms());
+    let envelope = |case: &Malformed, kind: &str| -> String {
+        match &case.value {
+            // Not JSON at all: sent as it is.
+            None => case.json.clone(),
+            Some(msg) => match kind {
+                "act" => act_frame_json(&fw.device_id, msg),
+                "client" => json!({"uplink": "client", "msg": msg}).to_string(),
+                _ => json!({
+                    "uplink": "request", "id": "r1", "msg": msg,
+                    "device_id": fw.device_id,
+                })
+                .to_string(),
+            },
+        }
+    };
+    for case in &cases {
+        for kind in ["act", "client", "request"] {
+            fw.fake.send_raw(envelope(case, kind));
+        }
+    }
+    // A good action after them: the satellite kept reading its uplink.
+    let good = fw
+        .signer()
+        .send("sat", TAG, "after the bad ones", fw.now_ms());
+    let follow_up = fw.run(&good).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fw.sat.server.broadcast(ServerMsg::Pong);
+
+    let mut leaks = Vec::new();
+    find_leaks("log", &cases, &log_lines(), &mut leaks);
+    find_leaks(
+        "peer: a plain peer of the satellite",
+        &cases,
+        &frames_of(&mut local).await,
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the satellite's broadcast",
+        &cases,
+        &drain(&mut sat_rx),
+        &mut leaks,
+    );
+    find_leaks(
+        "peer: the satellite's rings",
+        &cases,
+        &ring_frames(&fw.sat.server),
+        &mut leaks,
+    );
+    let upstream: Vec<String> = fw.fake.frames().iter().map(|f| f.to_string()).collect();
+    find_leaks(
+        "peer: the satellite's uplink",
+        &cases,
+        &upstream,
+        &mut leaks,
+    );
+    let cli: Vec<String> = stdin_frames(&fake_cli)
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+    find_leaks("peer: the session's CLI", &cases, &cli, &mut leaks);
+    let mut files = Vec::new();
+    files_under(fw.sat.tmp.path(), &mut files);
+    for path in &files {
+        let text = std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        find_leaks(
+            &format!("file: {}", path.display()),
+            &cases,
+            [&text],
+            &mut leaks,
+        );
+    }
+    MalformedObserved {
+        leaks,
+        cases: cases.len(),
+        bad_frame_warnings: 0,
+        files_read: files.len(),
+        follow_up,
+    }
+}
+
+fn assert_no_leaks(found: &[&Leak]) {
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[tokio::test]
+async fn a_device_frame_that_does_not_decode_is_logged_without_its_content() {
+    let o = malformed_device_scenario().await;
+    assert!(
+        o.bad_frame_warnings >= o.cases,
+        "the primary noted each undecodable frame ({} of {}); the search is live",
+        o.bad_frame_warnings,
+        o.cases
+    );
+    assert_no_leaks(&o.leaks_in("log"));
+}
+
+#[tokio::test]
+async fn a_device_frame_that_does_not_decode_reaches_no_peer() {
+    let o = malformed_device_scenario().await;
+    assert_no_leaks(&o.leaks_in("peer:"));
+}
+
+#[tokio::test]
+async fn a_device_frame_that_does_not_decode_is_written_to_no_file() {
+    let o = malformed_device_scenario().await;
+    assert!(o.files_read > 0, "the daemons wrote files to look in");
+    assert_no_leaks(&o.leaks_in("file:"));
+}
+
+#[tokio::test]
+async fn a_device_that_sent_frames_that_do_not_decode_is_still_served() {
+    let o = malformed_device_scenario().await;
+    assert_eq!(
+        o.follow_up.last().map(|x| x.0),
+        Some(ActState::Delivered),
+        "{:?}",
+        o.follow_up
+    );
+}
+
+#[tokio::test]
+async fn an_uplink_frame_that_does_not_decode_is_logged_without_its_content() {
+    let o = malformed_uplink_scenario().await;
+    assert_no_leaks(&o.leaks_in("log"));
+}
+
+#[tokio::test]
+async fn an_uplink_frame_that_does_not_decode_reaches_no_peer() {
+    let o = malformed_uplink_scenario().await;
+    assert_no_leaks(&o.leaks_in("peer:"));
+}
+
+#[tokio::test]
+async fn an_uplink_frame_that_does_not_decode_is_written_to_no_file() {
+    let o = malformed_uplink_scenario().await;
+    assert!(o.files_read > 0, "the satellite wrote files to look in");
+    assert_no_leaks(&o.leaks_in("file:"));
+}
+
+#[tokio::test]
+async fn a_satellite_sent_uplink_frames_that_do_not_decode_still_serves_its_uplink() {
+    let o = malformed_uplink_scenario().await;
+    assert_eq!(
+        o.follow_up.last().map(|x| x.0),
+        Some(ActState::Delivered),
+        "{:?}",
+        o.follow_up
+    );
+}

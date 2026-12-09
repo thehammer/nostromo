@@ -3482,6 +3482,10 @@ impl SessionManager {
         let mut targets = Vec::new();
         for (tag, session) in &mut self.sessions {
             session.intentional_stop.store(true, Ordering::SeqCst);
+            // Nothing queued or held outlives the daemon: a device's staged
+            // pictures go now.
+            session.shared.login.release_staged_files();
+            queue::remove_device_files(&session.shared);
             for (_, h) in session.forwarders.drain() {
                 h.abort();
             }

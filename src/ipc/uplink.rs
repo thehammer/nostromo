@@ -2122,8 +2122,14 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     let log_path = crate::ipc::act::activity_log::path_beside(&key_path);
     let images_dir = crate::ipc::act::image_staging::dir_beside(&log_path);
     // Pictures staged for a message that is long gone are swept at start-up
-    // (and each time one is staged).
+    // (each time one is staged, and hourly).
     crate::ipc::act::image_staging::sweep(&images_dir, crate::ipc::act::image_staging::SWEEP_AGE);
+    // And every hour after, so a delivered picture does not outlast its 24 hours.
+    tokio::spawn(crate::ipc::act::image_staging::sweep_loop(
+        images_dir.clone(),
+        crate::ipc::act::image_staging::SWEEP_EVERY,
+        SystemTime::now,
+    ));
     let target = Arc::new(SatelliteTarget {
         relay: Arc::downgrade(&env.relay),
         shared: Arc::clone(&shared),

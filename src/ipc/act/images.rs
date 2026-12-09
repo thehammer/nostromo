@@ -253,15 +253,47 @@ pub fn dimensions(media_type: ImageMediaType, bytes: &[u8]) -> Option<(u32, u32)
     }
 }
 
+/// May a device of this kind send pictures? An iPhone or an iPad; every other
+/// kind (a watch, a satellite) fails closed.
+pub fn kind_may_send_pictures(kind: crate::ipc::devices::DeviceKind) -> bool {
+    matches!(
+        kind,
+        crate::ipc::devices::DeviceKind::Iphone | crate::ipc::devices::DeviceKind::Ipad
+    )
+}
+
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 fn png_dimensions(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 24 || b[..8] != PNG_SIGNATURE || &b[12..16] != b"IHDR" {
+    // The signature, then an IHDR chunk whole: its length (13) and its CRC
+    // over the type and data. A header followed by junk is not a picture.
+    if b.len() < 33
+        || b[..8] != PNG_SIGNATURE
+        || b[8..12] != 13u32.to_be_bytes()
+        || &b[12..16] != b"IHDR"
+        || b[29..33] != crc32(&b[12..29]).to_be_bytes()
+    {
         return None;
     }
     let w = u32::from_be_bytes(b[16..20].try_into().ok()?);
     let h = u32::from_be_bytes(b[20..24].try_into().ok()?);
     Some((w, h))
+}
+
+/// The CRC-32 a PNG chunk carries (over its type and data).
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 /// Walk the segments to the first start-of-frame marker (SOF0 to SOF15 except
@@ -319,8 +351,10 @@ mod tests {
         v.extend_from_slice(b"IHDR");
         v.extend_from_slice(&w.to_be_bytes());
         v.extend_from_slice(&h.to_be_bytes());
-        v.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]); // depth, type, ..., CRC
-        v.extend_from_slice(&[0, 0, 0, 0]);
+        v.extend_from_slice(&[8, 2, 0, 0, 0]); // depth, type, compression, filter, interlace
+        let crc = crc32(&v[12..]);
+        v.extend_from_slice(&crc.to_be_bytes());
+        v.extend_from_slice(&[0, 0, 0, 0]); // the IEND chunk's length
         v.extend_from_slice(b"IEND");
         v.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
         v
@@ -483,6 +517,53 @@ mod tests {
         assert_eq!(check(&[w.clone(), w]), Err(ActRefusal::ImageTooLarge));
     }
 
+    /// Three pictures one byte each over a third of the total: every base64
+    /// check passes (each is padded on its own), so only the decoded total
+    /// refuses them.
+    #[test]
+    fn three_pictures_at_the_total_plus_three_are_refused_by_the_decoded_total() {
+        let third = MAX_TOTAL_IMAGE_BYTES / 3;
+        let pic = |extra: usize| {
+            let mut p = png(10, 10);
+            p.resize(third + extra, 0);
+            wire(ImageMediaType::Png, ImageSource::Photo, &p)
+        };
+        let at_limit = [pic(0), pic(0), pic(0)];
+        assert!(check(&at_limit).is_ok());
+        let over = [pic(1), pic(1), pic(1)];
+        let b64: usize = over.iter().map(|i| i.data.len()).sum();
+        assert!(b64 <= base64_len(MAX_TOTAL_IMAGE_BYTES) + 4 * 2, "{b64}");
+        assert_eq!(check(&over), Err(ActRefusal::ImageTooLarge));
+    }
+
+    /// A header that is not a whole IHDR chunk (wrong length, or a CRC that
+    /// does not match) followed by junk is not a picture.
+    #[test]
+    fn a_png_header_with_a_bad_chunk_length_or_crc_is_unreadable() {
+        let good = png(10, 10);
+        assert!(check(&[wire(ImageMediaType::Png, ImageSource::Photo, &good)]).is_ok());
+        let mut bad_crc = good.clone();
+        bad_crc[29] ^= 0xFF;
+        let mut bad_len = good.clone();
+        bad_len[11] = 14;
+        let mut junk_after = good[..16].to_vec();
+        junk_after.extend_from_slice(&[0x5A; 64]);
+        for bytes in [bad_crc, bad_len, junk_after] {
+            assert_eq!(
+                check(&[wire(ImageMediaType::Png, ImageSource::Photo, &bytes)]),
+                Err(ActRefusal::ImageUnreadable)
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_iphone_or_an_ipad_may_send_pictures() {
+        use crate::ipc::devices::DeviceKind;
+        assert!(kind_may_send_pictures(DeviceKind::Iphone));
+        assert!(kind_may_send_pictures(DeviceKind::Ipad));
+        assert!(!kind_may_send_pictures(DeviceKind::Satellite));
+    }
+
     #[test]
     fn an_edge_over_2048_is_too_large_and_a_wrong_signature_is_unreadable() {
         let png_w = |w, h| wire(ImageMediaType::Png, ImageSource::Photo, &png(w, h));
@@ -534,13 +615,13 @@ mod tests {
         assert_eq!(
             String::from_utf8(body.clone()).unwrap(),
             "nostromo-act-send-images/1\n2\n\
-             image/png\tapp_screen\t45\tSp8rZeaXUXcZQa6H4KtKQuAbSd4aERA73euLaWV743A\n\
+             image/png\tapp_screen\t45\ty57oSlXf48t8cxid_ON7wMyy3VSfjYMJPv8TXRJhQZE\n\
              image/jpeg\tpasted\t21\t25qnfDO9uDyK12W45Ln6yr91QaDtJg-KrKYVRw3-yE0\n\
              look"
         );
         assert_eq!(
             URL_SAFE_NO_PAD.encode(Sha256::digest(&body)),
-            "hK5b1sqTHItZ2aqM35Wg8HH36Rt8WxTzlBzLi9FJ2dw"
+            "PsFBHuymPZvHyCQC732bfA912scUWmT7r86J-82qnN0"
         );
         // The text is the body's last field, as it is: nothing after it.
         let multi = images_body("line one\nline two\t", &checked);
@@ -606,11 +687,14 @@ mod tests {
     #[test]
     fn a_full_send_fits_inside_the_frame_budget() {
         const ENVELOPE: usize = 2 * 1024;
-        let b64 = base64_len(MAX_TOTAL_IMAGE_BYTES);
-        assert_eq!(b64, 2_097_152);
-        let send = b64 + super::super::ACT_MAX_TEXT_BYTES + ENVELOPE;
-        assert!(send < 2_300_000);
-        assert!(send < crate::ipc::protocol::MAX_FRAME_LEN);
+        // Three pictures, each padded on its own, and the longest text with
+        // every byte a control character JSON writes as six (`\u00XX`).
+        let b64 = 3 * base64_len(MAX_TOTAL_IMAGE_BYTES / 3 + 1);
+        let escaped_text = 6 * super::super::ACT_MAX_TEXT_BYTES;
+        let send = b64 + escaped_text + ENVELOPE;
+        // With 50 % to spare against the 4 MiB frame limit, and well under the
+        // WebSocket's.
+        assert!(send / 2 * 3 < crate::ipc::protocol::MAX_FRAME_LEN);
         assert!(send < 8 * 1024 * 1024);
         const { assert!(MAX_TOTAL_IMAGE_BYTES <= MAX_IMAGES * MAX_IMAGE_BYTES) };
     }

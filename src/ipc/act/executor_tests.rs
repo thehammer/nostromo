@@ -99,6 +99,8 @@ enum Call {
 enum SendMode {
     Ok,
     Err,
+    /// The picture directory is full of files still needed.
+    Full,
     Panic,
 }
 
@@ -226,6 +228,11 @@ impl ActTarget for Target {
         match mode {
             SendMode::Panic => panic!("the session write panicked"),
             SendMode::Err => return Err(anyhow::anyhow!("the session is gone")),
+            SendMode::Full => {
+                return Err(
+                    std::io::Error::other(crate::ipc::act::image_staging::StagingFull).into(),
+                )
+            }
             SendMode::Ok => {}
         }
         if let Some(manager) = &self.manager {
@@ -2594,4 +2601,130 @@ fn a_hundred_thousand_forged_refusals_and_three_megabyte_fields_cannot_push_real
             "what was left out is counted ({kind:?})"
         );
     }
+}
+
+// ── pictures: the satellite's own refusals ───────────────────────────────────
+
+/// A send of `bytes` as one PNG, signed as `send_images` from the contract.
+fn picture_send(r: &Rig, n: u32, bytes: &[u8]) -> ClientMsg {
+    use crate::ipc::act::images::{DeviceActImage, ImageMediaType, ImageSource};
+    use base64::engine::general_purpose::STANDARD;
+    let text = "look";
+    let body = format!(
+        "nostromo-act-send-images/1\n1\nimage/png\tphoto\t{}\t{}\n{text}",
+        bytes.len(),
+        URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
+    );
+    let created = r.clock.wall_ms();
+    let signed = canonical("send_images", DEVICE, HOST, TAG, &id(n), created, &body);
+    ClientMsg::DeviceActSend {
+        host: HOST.into(),
+        tag: TAG.into(),
+        text: text.into(),
+        images: vec![DeviceActImage {
+            media_type: ImageMediaType::Png,
+            source: ImageSource::Photo,
+            data: STANDARD.encode(bytes),
+        }],
+        proof: ActProof {
+            action_id: id(n),
+            created_at_ms: created,
+            sig: r.key.sign(&signed),
+        },
+    }
+}
+
+/// A 1 x 1 PNG header padded to `len` bytes.
+fn small_png(len: usize) -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+    let crc = crate::ipc::act::images::crc32(&v[12..]);
+    v.extend_from_slice(&crc.to_be_bytes());
+    v.resize(len, 0x5A);
+    v
+}
+
+fn set_kind(r: &Rig, kind: DeviceKind) {
+    r.target.standing.lock().unwrap().insert(
+        DEVICE.to_string(),
+        Standing::Accepted {
+            key: r.key.public(),
+            name: DEVICE_NAME.into(),
+            kind,
+        },
+    );
+}
+
+fn sent_pictures(r: &Rig) -> usize {
+    r.target.calls().len()
+}
+
+#[test]
+fn a_picture_send_that_finds_the_picture_directory_full_is_refused_rate_limited() {
+    let r = rig();
+    *r.target.send_mode.lock().unwrap() = SendMode::Full;
+
+    r.exec.run(DEVICE, &picture_send(&r, 1, &small_png(300)));
+
+    assert_eq!(
+        r.answers(),
+        vec![
+            (id(1), ActState::Received, None),
+            (id(1), ActState::Refused, Some(ActRefusal::RateLimited)),
+        ]
+    );
+}
+
+#[test]
+fn a_picture_send_the_session_cannot_take_is_still_refused_session_ended() {
+    let r = rig();
+    *r.target.send_mode.lock().unwrap() = SendMode::Err;
+
+    r.exec.run(DEVICE, &picture_send(&r, 1, &small_png(300)));
+
+    assert_eq!(
+        r.answers(),
+        vec![
+            (id(1), ActState::Received, None),
+            (id(1), ActState::Refused, Some(ActRefusal::SessionEnded)),
+        ]
+    );
+}
+
+#[test]
+fn a_picture_send_from_a_device_that_is_not_a_phone_is_refused_not_act_and_nothing_is_sent() {
+    let r = rig();
+    set_kind(&r, DeviceKind::Satellite);
+
+    r.exec.run(DEVICE, &picture_send(&r, 1, &small_png(300)));
+
+    assert_eq!(
+        r.answers(),
+        vec![(id(1), ActState::Refused, Some(ActRefusal::NotAct))]
+    );
+    assert_eq!(sent_pictures(&r), 0, "nothing reached the session");
+}
+
+#[test]
+fn a_text_send_from_a_device_that_is_not_a_phone_is_unaffected() {
+    let r = rig();
+    set_kind(&r, DeviceKind::Satellite);
+    let d = r.send(1, "just words");
+
+    r.go(&d);
+
+    assert_eq!(r.answers(), vec![received(&d)]);
+    assert_eq!(r.target.calls().len(), 1);
+}
+
+#[test]
+fn an_ipad_may_send_a_picture() {
+    let r = rig();
+    set_kind(&r, DeviceKind::Ipad);
+
+    r.exec.run(DEVICE, &picture_send(&r, 1, &small_png(300)));
+
+    assert_eq!(r.answers(), vec![(id(1), ActState::Received, None)]);
+    assert_eq!(sent_pictures(&r), 1);
 }

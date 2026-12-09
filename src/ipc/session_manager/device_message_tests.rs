@@ -1938,3 +1938,210 @@ fn a_transcript_rebuilt_from_the_cli_session_file_shows_the_device_prompt_withou
     let labels: Vec<Option<SentFrom>> = turns.iter().map(|t| t.sent_from.clone()).collect();
     assert_eq!(labels, vec![None, phone_label(), None]);
 }
+
+// ── a device's staged pictures go with the message that needed them ─────────
+//
+// A picture a device sent is a file on this Mac until the message is done
+// with it. A message dropped for good (a Stop, the session ending, a held one
+// discarded, the daemon stopping) takes its files with it; one that went
+// through keeps them until the age and the size cap remove them (a sign-in
+// resend re-reads a held one).
+
+const PICTURE_BYTES: &[u8] = b"staged-picture-bytes";
+
+fn picture_dir(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("device-images")
+}
+
+/// A picture the way the satellite stages it: a real file in the staging
+/// directory.
+fn stage_picture(dir: &tempfile::TempDir, action: &str) -> String {
+    use crate::ipc::act::images::{CheckedImage, ImageMediaType, ImageSource};
+    crate::ipc::act::image_staging::stage(
+        &picture_dir(dir),
+        action,
+        &[CheckedImage {
+            media_type: ImageMediaType::Png,
+            source: ImageSource::Photo,
+            bytes: PICTURE_BYTES.to_vec(),
+            width: 1,
+            height: 1,
+            sha256: [0; 32],
+        }],
+    )
+    .unwrap()
+    .remove(0)
+}
+
+fn send_picture(mgr: &mut SessionManager, path: &str) {
+    let (hook, _) = recorder();
+    mgr.send_device_message_with_images(
+        "t",
+        "look",
+        &[path.to_string()],
+        vec![crate::ipc::act::images::ImageSource::Photo],
+        sender(PHONE),
+        hook,
+    )
+    .unwrap();
+}
+
+async fn frames_on_stdin(out: &Path, n: usize) {
+    eventually(&format!("{n} frames on the child's stdin"), || {
+        (frames_read(out).len() >= n).then_some(())
+    })
+    .await;
+}
+
+/// A device's picture message was written to an idle session and its turn
+/// then failed on sign-in: the message is held for a resend.
+async fn held_picture(dir: &tempfile::TempDir) -> (Reap, Shared, PathBuf, String) {
+    let (mut reap, shared, out) = session(dir, "t", &Arc::new(Offer::default()));
+    let path = stage_picture(dir, "held");
+    send_picture(&mut reap.0, &path);
+    frames_on_stdin(&out, 1).await;
+    fail_sign_in(&shared);
+    *lock_recover(&shared.state) = SessionState::Idle;
+    assert!(
+        Path::new(&path).exists(),
+        "a held message keeps its file for the resend"
+    );
+    (reap, shared, out, path)
+}
+
+/// A device's picture message waiting in the queue of a session mid-turn.
+fn queued_picture(dir: &tempfile::TempDir) -> (Reap, Shared, String) {
+    let (mut reap, shared, _out) = busy_session(dir);
+    let path = stage_picture(dir, "queued");
+    send_picture(&mut reap.0, &path);
+    assert!(Path::new(&path).exists(), "queued, so kept");
+    (reap, shared, path)
+}
+
+#[tokio::test]
+async fn a_stop_while_a_device_picture_message_is_held_removes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out, path) = held_picture(&dir).await;
+
+    let (outcome, _) = reap.0.interrupt_from_device("t", PHONE, None);
+
+    outcome.unwrap();
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn discarding_a_held_device_picture_message_removes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out, path) = held_picture(&dir).await;
+    let hold_id = held_hold_id(&reap.0);
+
+    assert!(reap.0.discard_held("t", Some(&hold_id)));
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn stopping_a_session_that_holds_a_device_picture_message_removes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out, path) = held_picture(&dir).await;
+
+    reap.0.stop("t");
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn stopping_a_session_whose_turn_is_running_a_device_picture_message_removes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, shared, out) = session(&dir, "t", &Arc::new(Offer::default()));
+    let path = stage_picture(&dir, "running");
+    send_picture(&mut reap.0, &path);
+    frames_on_stdin(&out, 1).await;
+    login::on_turn_started(&shared);
+    assert!(Path::new(&path).exists(), "its turn is running");
+
+    reap.0.stop("t");
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn stopping_a_session_with_a_device_picture_message_queued_removes_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, path) = queued_picture(&dir);
+
+    reap.0.stop("t");
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn a_clean_daemon_shutdown_removes_the_file_of_a_held_device_picture_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, _out, path) = held_picture(&dir).await;
+
+    reap.0
+        .kill_all_on_shutdown_with_grace(Duration::from_millis(200));
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn a_clean_daemon_shutdown_removes_the_file_of_a_queued_device_picture_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, path) = queued_picture(&dir);
+
+    reap.0
+        .kill_all_on_shutdown_with_grace(Duration::from_millis(200));
+
+    assert!(!Path::new(&path).exists());
+}
+
+#[tokio::test]
+async fn a_delivered_device_picture_message_keeps_its_file_for_the_age_and_the_cap_to_remove() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, shared, out) = session(&dir, "t", &Arc::new(Offer::default()));
+    let path = stage_picture(&dir, "delivered");
+    send_picture(&mut reap.0, &path);
+    frames_on_stdin(&out, 1).await;
+
+    turn_runs(&shared);
+
+    assert!(Path::new(&path).exists(), "kept after delivery");
+    // Delivered, so no longer needed: the size cap may remove it.
+    let size = PICTURE_BYTES.len() as u64;
+    assert!(crate::ipc::act::image_staging::enforce_cap(
+        &picture_dir(&dir),
+        size,
+        size
+    ));
+    assert!(!Path::new(&path).exists(), "the cap took it");
+}
+
+#[tokio::test]
+async fn a_held_device_picture_message_is_resent_from_its_file_and_that_file_is_never_cap_deleted()
+{
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reap, _shared, out, path) = held_picture(&dir).await;
+    let size = PICTURE_BYTES.len() as u64;
+    assert!(
+        !crate::ipc::act::image_staging::enforce_cap(&picture_dir(&dir), size, size),
+        "the cap has no room to make: the only file is still needed"
+    );
+    assert!(Path::new(&path).exists());
+
+    let hold_id = held_hold_id(&reap.0);
+    let outcome = reap
+        .0
+        .resend_held("t", &hold_id, login::ResendTrigger::Manual);
+
+    assert_eq!(outcome, login::ResendOutcome::Resent);
+    frames_on_stdin(&out, 2).await;
+    let again = frames_read(&out).remove(1).to_string();
+    assert!(
+        again.contains(&STANDARD.encode(PICTURE_BYTES)),
+        "the resend carried the picture"
+    );
+}

@@ -677,6 +677,16 @@ pub(super) fn drain_for_stop(
     dropped
 }
 
+/// Delete the staged pictures of the device messages still queued (daemon
+/// shutdown), leaving the queue itself as it is.
+pub(super) fn remove_device_files(shared: &Shared) {
+    for m in lock_recover(&shared.pending).iter() {
+        if matches!(m.kind, EntryKind::Device { .. }) {
+            crate::ipc::act::image_staging::remove(&m.images);
+        }
+    }
+}
+
 /// Take the device-origin entries out of a session's queue (the Mac switched
 /// that focus's device messages off): each sender hears `StoppedOnHost`, the
 /// same as under a Stop. Typed and app entries stay. Returns the dropped ids.

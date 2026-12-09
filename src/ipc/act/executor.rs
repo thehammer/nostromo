@@ -500,6 +500,11 @@ impl ActExecutor {
         if !action.verify(&key, device_id, &self.host) {
             return refuse(ActRefusal::BadProof);
         }
+        // Pictures come from an iPhone or iPad only. A device of any other
+        // kind (a watch, once one can hold Act) is refused `not_act`.
+        if !checked.is_empty() && !crate::ipc::act::images::kind_may_send_pictures(kind) {
+            return refuse(ActRefusal::NotAct);
+        }
         // 5. Seen before: say how it stands, do nothing.
         let key_seen = (device_id.to_string(), action_id.to_string());
         let now = self.clock.mono();
@@ -655,11 +660,18 @@ impl ActExecutor {
                 let text = action.text.unwrap_or_default();
                 if let Err(e) = self.target.send(action.tag, text, &checked, sender, hook) {
                     warn!(%action_id, "a device message could not be sent: {e:#}");
+                    // A full picture directory is `rate_limited` (retry later);
+                    // anything else is the session being gone.
+                    let full = crate::ipc::act::image_staging::is_staging_full(&e);
                     self.settle(
                         device_id,
                         action_id,
                         ActState::Refused,
-                        Some(ActRefusal::SessionEnded),
+                        Some(if full {
+                            ActRefusal::RateLimited
+                        } else {
+                            ActRefusal::SessionEnded
+                        }),
                     );
                 }
             }

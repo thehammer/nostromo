@@ -65,17 +65,28 @@ and byte allowances (a refusal spends nothing). The satellite checks the same in
 Each checked picture is written to `~/.nostromo/device-images/<action_id>-<n>.jpg|png` (directory 0700, files
 0600, temp then rename; `NOSTROMO_DEVICE_IMAGES_DIR` overrides). They are deleted at once when the message is
 dropped for good (a Stop, the session ending, device messages switched off, the Mac removing the entry, or the
-send failing before it queued). They are kept after delivery and on take-back (a sign-in resend re-reads them;
-a take-back hands the paths to the Mac's composer) and swept when older than 24 hours, at daemon start and each
-time a picture is staged. Only paths and counts are logged.
+send failing before it queued, a held message discarded, or the daemon shutting down). They are kept after
+delivery and on take-back (a sign-in resend re-reads them; a take-back hands the paths to the Mac's composer) and
+deleted by a sweep once 24 hours old (so at most about 25 hours after staging): at daemon start, each time a
+picture is staged, and every hour. The directory is capped at 256 MiB: over it, the oldest delivered files go
+first, a file a queued or held message still needs never does, and when only such files remain a new picture send
+on that Mac is refused `rate_limited`. Only paths and counts are logged.
+
+A picture send comes only from an iPhone or an iPad: any other kind of device is refused `not_act` on the primary
+and on the Mac (a later device kind that can hold Act does not get pictures by that alone).
+
+A frame that does not decode (a wrong-typed `images` or `text`) is logged by its error class, position and byte
+length only: never serde's error text, which quotes the value. `tests/frame_decode_log_policy.rs` scans for it.
 
 ## Privacy
 
 A picture is inbound content from the operator's own paired device to his own personal Mac and then to the model.
 The daemon cannot redact an image: whatever is in it (another session's text, another personal host's content, an
 approval card, a notification) reaches the model. It never goes to a work-egress host (Act does not reach one).
-The primary decodes it only to verify the signature and limits, forwards it once, and keeps nothing; no log,
-activity line, audit, push or other device carries it. Device activity lines carry only `image_count` and
+The primary decodes it only to verify the signature and limits, forwards it, and keeps nothing; no log, activity
+line, audit, push or other device carries it, a frame that fails to decode included. A resend of a known picture
+send is forwarded as it is at most twice, each resend spending its bytes from the allowance (past it, the device is
+told the recorded state if the Mac has reported one, else `rate_limited`). Device activity lines carry only `image_count` and
 `image_bytes`. The hosting Mac writes it to `~/.nostromo/device-images/` (0600) for the session to read, deletes it
-when the message is dropped, and sweeps anything older than 24 hours; the Claude CLI keeps its own copy in the
+when the message is dropped, and deletes anything 24 hours old at the next hourly sweep (a delivered picture stays at most about 25 hours); the Claude CLI keeps its own copy in the
 session transcript, as it does for pictures pasted on the Mac. `tests/act_images_privacy.rs` is the proof.

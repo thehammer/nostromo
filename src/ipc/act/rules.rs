@@ -1041,9 +1041,10 @@ mod tests {
     fn png_1x1() -> Vec<u8> {
         let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
         v.extend_from_slice(b"IHDR");
-        v.extend_from_slice(&[
-            0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]);
+        v.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        let crc = crate::ipc::act::images::crc32(&v[12..]);
+        v.extend_from_slice(&crc.to_be_bytes());
+        v.extend_from_slice(&[0, 0, 0, 0]); // the IEND chunk's length
         v.extend_from_slice(b"IEND");
         v.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
         v

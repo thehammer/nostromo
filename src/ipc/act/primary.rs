@@ -92,6 +92,10 @@ impl ActReplyDrops {
     }
 }
 
+/// A picture send may be sent again at most this often (a text send:
+/// [`ACT_MAX_RESENDS`]).
+const ACT_MAX_PICTURE_RESENDS: u32 = 2;
+
 /// An action forwarded to a satellite and not yet forgotten.
 #[derive(Debug, Clone)]
 struct ActOutstanding {
@@ -146,6 +150,8 @@ pub trait ActHub {
     fn act_key(&self, device_id: &str) -> Option<proof::PublicKey>;
     /// The device's name, for the log.
     fn device_name(&self, device_id: &str) -> Option<String>;
+    /// The kind of device `device_id` is (`None`: unknown).
+    fn device_kind(&self, device_id: &str) -> Option<crate::ipc::devices::DeviceKind>;
     /// Did `host`'s last report accept `device_id` under its current key?
     fn host_accepts(&self, host: &str, device_id: &str) -> bool;
     /// The host table.
@@ -275,6 +281,15 @@ impl ActRouter {
         // and digests (the signature covers the digests). The frame is
         // forwarded as it came; no copy of the bytes is kept.
         let checked = images::check(action.images)?;
+        // Pictures come from an iPhone or iPad only: any other kind of device
+        // (a watch, once one can hold Act) is refused `not_act`, closed.
+        if !checked.is_empty()
+            && !hub
+                .device_kind(device_id)
+                .is_some_and(images::kind_may_send_pictures)
+        {
+            return Err(ActRefusal::NotAct);
+        }
         let image_bytes: u64 = checked.iter().map(|i| i.bytes.len() as u64).sum();
         let action = &action.with_checked(&checked);
         action.check_shape()?;
@@ -294,17 +309,57 @@ impl ActRouter {
         st.status.retain(|_, (_, due)| *due > now);
         // Known: forwarded again as it is (the satellite says how it stands),
         // without spending a message token.
-        if let Some(known) = st.out.get_mut(action_id) {
+        if let Some(known) = st.out.get(action_id) {
             if known.device_id != device_id
                 || known.host != action.host
                 || known.kind != action.kind
             {
                 return Err(ActRefusal::Malformed);
             }
-            if known.resends >= ACT_MAX_RESENDS {
+            let picture = image_bytes > 0;
+            let max_resends = if picture {
+                ACT_MAX_PICTURE_RESENDS
+            } else {
+                ACT_MAX_RESENDS
+            };
+            if known.resends >= max_resends {
                 return Err(ActRefusal::RateLimited);
             }
-            known.resends += 1;
+            if picture {
+                // A forwarded resend carries the pictures again, so it spends
+                // their bytes. Past the allowance it is not forwarded: the
+                // device is told how the action stands if the host has said,
+                // else it is refused (closed, `rate_limited`).
+                let known_last = known.last;
+                let limits = st
+                    .limits
+                    .entry(device_id.to_string())
+                    .or_insert_with(|| DeviceLimits::new(now));
+                if !limits.take_image_bytes(image_bytes, now) {
+                    drop(st);
+                    let Some(state) = known_last else {
+                        return Err(ActRefusal::RateLimited);
+                    };
+                    let now_ms = self.clock.wall_ms();
+                    hub.send_to_device(
+                        device_id,
+                        ServerMsg::DeviceActResult {
+                            action_id: action_id.to_string(),
+                            host: action.host.to_string(),
+                            state,
+                            reason: None,
+                            at_ms: now_ms,
+                            server_time_ms: now_ms,
+                            by: None,
+                            choice: None,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some(known) = st.out.get_mut(action_id) {
+                known.resends += 1;
+            }
             drop(st);
             info!(%action_id, "a device action sent again: forwarded as it is");
             return self.forward(hub, device_id, action.host, msg);
