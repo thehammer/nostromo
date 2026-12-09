@@ -180,6 +180,7 @@ fn device_entry(text: &str) -> PendingMessage {
         device_name: PHONE.into(),
         device_kind: DeviceKind::Iphone,
         action_id: "action-1".into(),
+        image_sources: Vec::new(),
     };
     m
 }

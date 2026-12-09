@@ -1057,6 +1057,7 @@ mod slice2 {
                 created_at_ms: CREATED_AT_MS,
                 sig,
             },
+            images: vec![],
         }
     }
 
@@ -1210,7 +1211,14 @@ mod slice2 {
         fn focus_label(&self, _: &str) -> Option<String> {
             None
         }
-        fn send(&self, _: &str, _: &str, _: DeviceSender, hook: OutcomeHook) -> anyhow::Result<()> {
+        fn send(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[nostromo::ipc::act::images::CheckedImage],
+            _: DeviceSender,
+            hook: OutcomeHook,
+        ) -> anyhow::Result<()> {
             self.hooks.lock().unwrap().push(hook);
             Ok(())
         }
@@ -1264,6 +1272,7 @@ mod slice2 {
                 created_at_ms: created,
                 sig: sign(key, &msg),
             },
+            images: vec![],
         }
     }
 
@@ -1521,6 +1530,7 @@ mod slice2 {
                 device_name: "Ada's iPhone".into(),
                 device_kind: DeviceKind::Iphone,
             }),
+            image_count: 0,
         };
         let started = forwarder
             .reply(ServerMsg::SessionTurnDelta {
@@ -1706,6 +1716,7 @@ mod slice2 {
                 &self,
                 _: &str,
                 _: &str,
+                _: &[nostromo::ipc::act::images::CheckedImage],
                 _: DeviceSender,
                 _: OutcomeHook,
             ) -> anyhow::Result<()> {
@@ -1965,6 +1976,7 @@ mod slice2 {
                 origin: None,
                 user_parts: vec![],
                 sent_from: None,
+                image_count: 0,
             }]
         }
 
@@ -2257,6 +2269,7 @@ fn the_unicode_goldens_are_the_daemons_signed_bytes_for_text_exactly_as_written(
                 created_at_ms: 1_795_000_000_000,
                 sig: String::new(),
             },
+            images: vec![],
         };
         let action = nostromo::ipc::act::rules::Action::of(&msg).expect("a signed action");
         assert_eq!(

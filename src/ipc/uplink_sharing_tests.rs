@@ -436,6 +436,7 @@ mod primary_device_read_parity {
             origin: None,
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         }
     }
 
@@ -567,6 +568,7 @@ mod primary_device_read_parity {
                 origin: None,
                 user_parts: Vec::new(),
                 sent_from: None,
+                image_count: 0,
             })
             .collect();
         let msg = ServerMsg::SessionTurns {

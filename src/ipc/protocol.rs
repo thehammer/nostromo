@@ -1199,6 +1199,11 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// this is present; an older daemon would not know the frames.
 pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 
+/// The primary relays a paired Act device's pictures (`device_act_send.images`).
+/// The phone offers picture controls only against a primary that lists this AND
+/// a chat whose `session_device_gate` carries `images`.
+pub const FEATURE_DEVICE_ACT_IMAGES: &str = "device_act_images_v1";
+
 /// An agent offers a local command (`nostromo.offer_command`) the operator runs
 /// with one click on this Mac (`docs/terminal.md`, "Offered commands"): the
 /// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
@@ -3138,6 +3143,12 @@ pub enum ClientMsg {
         host: String,
         tag: String,
         text: String,
+        /// Pictures with the message (at most 3; `docs/device-act.md`). Absent
+        /// for a text-only send, which is then byte-identical to one from a
+        /// phone that has no pictures. The signed kind is `send_images` when
+        /// there are any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::ipc::act::images::DeviceActImage>,
         proof: crate::ipc::act::ActProof,
     },
     /// An Act device stops the running turn of focus `tag` on `host` (kind
@@ -5069,6 +5080,11 @@ pub enum ServerMsg {
         /// device. Only for an attach with `approval_cards: true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approvals: Option<crate::approvals::device::ApprovalsGate>,
+        /// What pictures this satellite takes (every satellite with picture
+        /// support fills it, whether or not the gate is open). An older
+        /// satellite omits it: the phone then offers no picture controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<crate::ipc::act::images::ImageLimitsWire>,
     },
     /// Routed attach, satellite to the one requesting Act device: a held
     /// tool-permission prompt, in full, to answer with a signed
@@ -5455,6 +5471,7 @@ mod tests {
                 user_parts: Vec::new(),
                 sent_from: None,
                 origin: None,
+                image_count: 0,
             }],
             host: None,
         });
@@ -5470,6 +5487,7 @@ mod tests {
                     user_parts: Vec::new(),
                     sent_from: None,
                     origin: None,
+                    image_count: 0,
                 },
             },
             host: None,
@@ -11463,6 +11481,7 @@ mod slash_commands_wire_tests {
                 truncated: false,
                 compact: None,
             }),
+            image_count: 0,
         };
         let msg = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
@@ -12093,6 +12112,7 @@ mod merged_turns_wire_tests {
                         "use the new column name".into(),
                     ],
                     sent_from: None,
+                    image_count: 0,
                 },
             },
             host: None,
@@ -12206,6 +12226,7 @@ mod act_send_wire_tests {
             tag: "cody-1".into(),
             text: "hi".into(),
             proof: proof(),
+            images: vec![],
         });
         assert_eq!(send["type"], "device_act_send");
         assert_eq!(send["proof"]["created_at_ms"], 1_795_000_000_000u64);
@@ -12372,6 +12393,7 @@ mod act_send_wire_tests {
             host: None,
             open: true,
             approvals: None,
+            images: None,
         });
         assert_eq!(
             gate,
@@ -12471,6 +12493,7 @@ mod act_send_wire_tests {
             origin: None,
             user_parts: vec![],
             sent_from: None,
+            image_count: 0,
         };
         let json = serde_json::to_string(&turn).unwrap();
         assert!(!json.contains("sent_from"), "{json}");

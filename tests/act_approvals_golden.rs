@@ -307,24 +307,28 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::Open),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::SwitchedOff),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::NotAccepted),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: false,
                 approvals: Some(ApprovalsGate::FocusClosed),
+                images: None,
             },
             // An attach that did not ask for cards: no `approvals` at all.
             ServerMsg::SessionDeviceGate {
@@ -332,6 +336,7 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 host: Some("kobe".into()),
                 open: true,
                 approvals: None,
+                images: None,
             },
         ]),
     );

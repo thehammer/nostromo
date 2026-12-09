@@ -1198,6 +1198,7 @@ async fn a_card_a_satellite_sends_anyway_is_dropped_unless_the_requester_may_hav
             host: Some("kobe".into()),
             open: true,
             approvals: Some(ApprovalsGate::Open),
+            images: None,
         },
     })
     .await;
@@ -1209,6 +1210,7 @@ async fn a_card_a_satellite_sends_anyway_is_dropped_unless_the_requester_may_hav
             host: Some("kobe".into()),
             open: true,
             approvals: None,
+            images: None,
         },
     })
     .await;

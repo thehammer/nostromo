@@ -447,6 +447,8 @@ mod tests {
             result: Some(ActState::Refused),
             reason: Some(ActRefusal::RateLimited),
             suppressed: 0,
+            image_count: 0,
+            image_bytes: 0,
         }
     }
 
@@ -537,6 +539,8 @@ mod tests {
             result,
             reason,
             suppressed: 0,
+            image_count: 0,
+            image_bytes: 0,
         }
     }
 

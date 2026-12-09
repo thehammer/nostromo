@@ -625,13 +625,15 @@ impl LocalDispatch {
         &self,
         tag: &str,
         text: &str,
+        images: &[String],
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
         sender: crate::ipc::session_manager::DeviceSender,
         on_outcome: crate::ipc::session_manager::OutcomeHook,
     ) -> anyhow::Result<()> {
         self.session_mgr
             .lock()
             .unwrap()
-            .send_device_message(tag, text, sender, on_outcome)
+            .send_device_message_with_images(tag, text, images, image_sources, sender, on_outcome)
             .map(|_| ())
     }
 
@@ -1298,6 +1300,7 @@ where
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+        features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
     }
     // The Mac's "Approvals from devices" switch is for local peers: only the
     // verified Mac app can use it, and it shows the switch only with this.
@@ -7875,6 +7878,7 @@ mod tests {
             user_parts: Vec::new(),
             sent_from: None,
             origin: None,
+            image_count: 0,
         }
     }
 

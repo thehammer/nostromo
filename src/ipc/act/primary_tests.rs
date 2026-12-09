@@ -374,6 +374,7 @@ impl Draft {
                 tag: self.frame_tag.clone(),
                 text: self.text.clone(),
                 proof,
+                images: vec![],
             },
             ActKind::Stop => ClientMsg::DeviceActStop {
                 host: self.frame_host.clone(),

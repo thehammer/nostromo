@@ -73,6 +73,9 @@ pub(super) enum EntryKind {
         device_name: String,
         device_kind: crate::ipc::devices::DeviceKind,
         action_id: String,
+        /// What the device says each attached picture is, in the order of the
+        /// message's `images` (a closed list: the note is built from it).
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
     },
 }
 
@@ -554,7 +557,14 @@ pub(super) fn answer_verb(shared: &Shared, id: &str, verb: QueueVerb) -> QueueAn
                     text: Some(m.text),
                     images: m.images,
                 },
-                QueueVerb::Remove => QueueAnswer::code(QueueResultCode::Removed),
+                QueueVerb::Remove => {
+                    // Removed for good: a device's staged pictures go with it
+                    // (a take-back keeps them: the Mac's composer holds the paths).
+                    if matches!(m.kind, EntryKind::Device { .. }) {
+                        crate::ipc::act::image_staging::remove(&m.images);
+                    }
+                    QueueAnswer::code(QueueResultCode::Removed)
+                }
             };
             break (answer, true, false, false);
         }
@@ -657,6 +667,8 @@ pub(super) fn drain_for_stop(
                 if let Some(hook) = &m.on_outcome {
                     hook.fire(device_outcome);
                 }
+                // Dropped for good: its staged pictures go with it.
+                crate::ipc::act::image_staging::remove(&m.images);
                 dropped.ids.push(m.id);
             }
             EntryKind::Injected => {}
@@ -677,6 +689,7 @@ pub(super) fn drain_device_entries(shared: &Shared) -> Vec<String> {
             if let Some(hook) = &m.on_outcome {
                 hook.fire(DeviceOutcome::StoppedOnHost);
             }
+            crate::ipc::act::image_staging::remove(&m.images);
             ids.push(m.id);
         } else {
             kept.push_back(m);

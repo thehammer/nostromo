@@ -217,6 +217,11 @@ pub struct Turn {
     /// rebuild, from the notes ledger), never read from the prompt's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
+    /// How many pictures the user message this turn answers carried (its
+    /// `"type":"image"` blocks), stored replay and live echo alike. A count
+    /// only: image bytes never leave the satellite again, to any client.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_count: u32,
 }
 
 /// Which Act device sent the message a turn answers.
@@ -498,6 +503,8 @@ pub enum ParsedLine {
         /// `origin`/`turnOrigin`, `promptSource: "system"`). Only a stored
         /// session records this: the live stream carries none of these fields.
         injected: bool,
+        /// The message's `"type":"image"` blocks (a count, never the bytes).
+        image_count: u32,
     },
     /// What a local slash command printed (see [`local_command`] for the rule):
     /// a live assistant line with `local_command_run`, a user line holding
@@ -812,6 +819,7 @@ fn parse_queued_peer_attachment(obj: &serde_json::Map<String, Value>) -> Option<
         human: false,
         compact_summary: false,
         injected: true,
+        image_count: 0,
     })
 }
 
@@ -998,6 +1006,7 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
             human: line_is_human(obj),
             compact_summary: obj.get("isCompactSummary").and_then(|x| x.as_bool()) == Some(true),
             injected: line_is_injected(obj),
+            image_count: 0,
         });
     }
 
@@ -1055,6 +1064,10 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
         human: line_is_human(obj),
         compact_summary: obj.get("isCompactSummary").and_then(|x| x.as_bool()) == Some(true),
         injected: line_is_injected(obj),
+        image_count: arr
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("image"))
+            .count() as u32,
     })
 }
 
@@ -2450,6 +2463,7 @@ impl SessionTranscript {
                 compact_summary,
                 injected,
                 is_replay,
+                image_count,
             } => {
                 // The live stream carries no provenance fields: a live line's
                 // provenance is the daemon's `written` queue, judged by the
@@ -2512,6 +2526,7 @@ impl SessionTranscript {
                     origin,
                     user_parts: Vec::new(),
                     sent_from: None,
+                    image_count,
                 };
                 self.retained_bytes += turn_bytes(&turn);
                 self.turns.push(turn.clone());
@@ -2616,6 +2631,7 @@ impl SessionTranscript {
             human: false,
             compact_summary: false,
             injected: false,
+            image_count: 0,
         })
     }
 
@@ -2659,6 +2675,7 @@ impl SessionTranscript {
             origin: Some(origin),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2824,6 +2841,7 @@ impl SessionTranscript {
             origin: Some(TurnOrigin::TaskWake { items, omitted }),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2900,6 +2918,7 @@ impl SessionTranscript {
             origin: Some(origin),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -3625,6 +3644,7 @@ mod tests {
                 human: false,
                 compact_summary: false,
                 injected: false,
+                image_count: 0,
             })
         );
     }
@@ -4244,6 +4264,7 @@ mod tests {
                     user_parts: Vec::new(),
                     sent_from: None,
                     origin: None,
+                    image_count: 0,
                 },
             },
             TurnDelta::BlockAppended {

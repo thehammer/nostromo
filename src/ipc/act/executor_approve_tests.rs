@@ -123,6 +123,7 @@ impl ActTarget for Target {
         &self,
         _tag: &str,
         _text: &str,
+        _images: &[crate::ipc::act::images::CheckedImage],
         _sender: DeviceSender,
         _on_outcome: OutcomeHook,
     ) -> anyhow::Result<()> {
@@ -972,10 +973,11 @@ mod offered_since {
             &self,
             tag: &str,
             text: &str,
+            images: &[crate::ipc::act::images::CheckedImage],
             sender: DeviceSender,
             on_outcome: OutcomeHook,
         ) -> anyhow::Result<()> {
-            self.inner.send(tag, text, sender, on_outcome)
+            self.inner.send(tag, text, images, sender, on_outcome)
         }
         fn stop(
             &self,

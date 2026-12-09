@@ -205,6 +205,7 @@ impl ActTarget for Target {
         &self,
         tag: &str,
         text: &str,
+        _images: &[crate::ipc::act::images::CheckedImage],
         sender: DeviceSender,
         on_outcome: OutcomeHook,
     ) -> anyhow::Result<()> {
@@ -520,6 +521,7 @@ impl Draft {
                 tag: self.frame_tag.clone(),
                 text: self.text.clone(),
                 proof,
+                images: vec![],
             },
             ActKind::Stop => ClientMsg::DeviceActStop {
                 host: self.frame_host.clone(),

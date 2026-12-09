@@ -160,6 +160,7 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
             host: None,
             open: input.gate_open,
             approvals: input.cards.map(|c| c.gate),
+            images: Some(super::images::ImageLimitsWire::current()),
         },
     ));
     frames
@@ -354,6 +355,7 @@ mod tests {
                     host: None,
                     open,
                     approvals: None,
+                    images: None,
                 },
             )
         };
@@ -555,6 +557,7 @@ mod tests {
             origin: None,
             user_parts: vec![],
             sent_from: None,
+            image_count: 0,
         }
     }
 

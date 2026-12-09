@@ -10,6 +10,9 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::images::{
+    images_body, CheckedImage, DeviceActImage, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE,
+};
 use super::proof::{self, PublicKey};
 use super::{ActKind, ActProof, ActRefusal};
 use super::{
@@ -32,6 +35,13 @@ pub struct Action<'a> {
     pub answer: Option<AnswerBody<'a>>,
     /// The held tool-permission prompt an approve names; `None` for any other verb.
     pub approve: Option<ApproveBody<'a>>,
+    /// The pictures a send carries, as sent (empty for a text-only send and
+    /// every other verb).
+    pub images: &'a [DeviceActImage],
+    /// The same pictures after [`super::images::check`]: what the signature's
+    /// body is computed from. `None` until checked; a send with pictures that
+    /// is not checked never verifies.
+    pub checked: Option<&'a [CheckedImage]>,
     pub proof: &'a ActProof,
 }
 
@@ -61,6 +71,7 @@ impl<'a> Action<'a> {
                 host,
                 tag,
                 text,
+                images,
                 proof,
             } => Some(Self {
                 kind: ActKind::Send,
@@ -70,6 +81,8 @@ impl<'a> Action<'a> {
                 turn_id: None,
                 answer: None,
                 approve: None,
+                images,
+                checked: None,
                 proof,
             }),
             ClientMsg::DeviceActStop {
@@ -85,6 +98,8 @@ impl<'a> Action<'a> {
                 turn_id: turn_id.as_deref(),
                 answer: None,
                 approve: None,
+                images: &[],
+                checked: None,
                 proof,
             }),
             ClientMsg::DeviceActAnswer {
@@ -109,6 +124,8 @@ impl<'a> Action<'a> {
                     option_label,
                 }),
                 approve: None,
+                images: &[],
+                checked: None,
                 proof,
             }),
             ClientMsg::DeviceActApprove {
@@ -132,15 +149,42 @@ impl<'a> Action<'a> {
                     nonce,
                     answer: *answer,
                 }),
+                images: &[],
+                checked: None,
                 proof,
             }),
             _ => None,
         }
     }
 
+    /// This action with its pictures checked: the signature is then judged
+    /// against the digests of the decoded bytes.
+    pub fn with_checked(self, checked: &'a [CheckedImage]) -> Self {
+        Self {
+            checked: Some(checked),
+            ..self
+        }
+    }
+
+    /// The kind as it is signed: `send_images` for a send with pictures (so a
+    /// text-only signature can never be replayed as a picture send, or the
+    /// reverse), else the kind's own name.
+    pub fn signed_kind(&self) -> &'static str {
+        if self.kind == ActKind::Send && !self.images.is_empty() {
+            "send_images"
+        } else {
+            self.kind.as_str()
+        }
+    }
+
     /// The bytes the body hash covers: a send's text, a stop's `turn_id` (or
     /// nothing), an answer's `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
     pub fn body(&self) -> Cow<'a, [u8]> {
+        if let (ActKind::Send, Some(checked), false) =
+            (self.kind, self.checked, self.images.is_empty())
+        {
+            return Cow::Owned(images_body(self.text.unwrap_or_default(), checked));
+        }
         if let (ActKind::Approve, Some(a)) = (self.kind, &self.approve) {
             return Cow::Owned(
                 format!(
@@ -237,8 +281,12 @@ pub fn body_sha256(body: &[u8]) -> String {
 /// The canonical bytes of `action` by `device_id` for `host`; `None` when a
 /// field holds a control character (never signed).
 pub fn signed_bytes(action: &Action<'_>, device_id: &str, host: &str) -> Option<Vec<u8>> {
+    // Pictures not checked yet have no digests to sign over.
+    if !action.images.is_empty() && action.checked.is_none_or(|c| c.len() != action.images.len()) {
+        return None;
+    }
     proof::action_bytes(
-        action.kind.as_str(),
+        action.signed_kind(),
         device_id,
         host,
         action.tag,
@@ -400,6 +448,8 @@ pub struct DeviceLimits {
     messages: Bucket,
     hour: VecDeque<Instant>,
     status: Bucket,
+    /// Decoded picture bytes sent, with when: for the rolling minute and hour.
+    image_bytes: VecDeque<(Instant, u64)>,
 }
 
 impl DeviceLimits {
@@ -415,6 +465,55 @@ impl DeviceLimits {
             ),
             hour: VecDeque::new(),
             status: Bucket::new(super::ACT_STATUS_RATE, super::ACT_STATUS_BURST, never, now),
+            image_bytes: VecDeque::new(),
+        }
+    }
+
+    /// May a send of `bytes` decoded picture bytes go ahead at `now` (6 MiB in
+    /// any rolling minute, 48 MiB in any rolling hour)? Spends only when it may.
+    pub fn take_image_bytes(&mut self, bytes: u64, now: Instant) -> bool {
+        if !self.image_bytes_allowed(bytes, now) {
+            return false;
+        }
+        self.record_image_bytes(bytes, now);
+        true
+    }
+
+    /// May a send of `kind` carrying `image_bytes` go ahead at `now`? The
+    /// message allowance and the byte allowance both hold, or nothing is spent.
+    pub fn take_send(&mut self, kind: ActKind, image_bytes: u64, now: Instant) -> bool {
+        if !self.image_bytes_allowed(image_bytes, now) || !self.take_action(kind, now) {
+            return false;
+        }
+        self.record_image_bytes(image_bytes, now);
+        true
+    }
+
+    fn image_bytes_allowed(&mut self, bytes: u64, now: Instant) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        while self
+            .image_bytes
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= super::ACT_HOUR)
+        {
+            self.image_bytes.pop_front();
+        }
+        let hour: u64 = self.image_bytes.iter().map(|(_, n)| *n).sum();
+        let minute: u64 = self
+            .image_bytes
+            .iter()
+            .filter(|(t, _)| now.saturating_duration_since(*t) < std::time::Duration::from_secs(60))
+            .map(|(_, n)| *n)
+            .sum();
+        minute.saturating_add(bytes) <= IMAGE_BYTES_PER_MINUTE
+            && hour.saturating_add(bytes) <= IMAGE_BYTES_PER_HOUR
+    }
+
+    fn record_image_bytes(&mut self, bytes: u64, now: Instant) {
+        if bytes > 0 {
+            self.image_bytes.push_back((now, bytes));
         }
     }
 
@@ -450,6 +549,10 @@ impl DeviceLimits {
         self.hour
             .back()
             .is_none_or(|t| now.saturating_duration_since(*t) >= super::ACT_HOUR)
+            && self
+                .image_bytes
+                .back()
+                .is_none_or(|(t, _)| now.saturating_duration_since(*t) >= super::ACT_HOUR)
     }
 }
 

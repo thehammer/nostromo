@@ -570,6 +570,7 @@ impl<'k> Signer<'k> {
             tag: tag.into(),
             text: text.into(),
             proof: self.proof("send", host, tag, text.as_bytes(), &id, at_ms),
+            images: vec![],
         }
     }
 

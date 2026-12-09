@@ -7,10 +7,11 @@
 //! (`host_unreachable`) and is not a `work` host (`egress_metadata`); the
 //! host accepted the device's current key (`not_accepted`); the text rules
 //! (`too_long`, `malformed`, `slash_command`); the action id (`malformed`);
-//! the signature against the registry's key, for the host named
-//! (`bad_proof`); freshness on the primary's clock (`expired`,
-//! `clock_skew`); and the device's rate limits across every host
-//! (`rate_limited`). An action id already forwarded (and not yet forgotten)
+//! the pictures of a send (`too_many_images`, `malformed`, `image_too_large`,
+//! `image_unreadable`: decoded to be verified, never kept); the signature
+//! against the registry's key, for the host named (`bad_proof`); freshness on the primary's clock (`expired`,
+//! `clock_skew`); and the device's rate limits across every host, a send's
+//! picture bytes included (`rate_limited`). An action id already forwarded (and not yet forgotten)
 //! is forwarded again as it is, without spending a message token: the
 //! satellite answers how it stands. The satellite checks everything again.
 //!
@@ -27,6 +28,7 @@ use tracing::{info, warn};
 
 use super::activity_log::ActivityLog;
 use super::clock::ActClock;
+use super::images;
 use super::proof;
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
 use super::{
@@ -269,6 +271,12 @@ impl ActRouter {
         if let Some(text) = action.text {
             check_text(text)?;
         }
+        // The pictures are decoded only to be verified: their sizes, headers
+        // and digests (the signature covers the digests). The frame is
+        // forwarded as it came; no copy of the bytes is kept.
+        let checked = images::check(action.images)?;
+        let image_bytes: u64 = checked.iter().map(|i| i.bytes.len() as u64).sum();
+        let action = &action.with_checked(&checked);
         action.check_shape()?;
         if !action.verify(&key, device_id, action.host) {
             return Err(ActRefusal::BadProof);
@@ -306,7 +314,7 @@ impl ActRouter {
             .limits
             .entry(device_id.to_string())
             .or_insert_with(|| DeviceLimits::new(now));
-        if !limits.take_action(action.kind, now) {
+        if !limits.take_send(action.kind, image_bytes, now) {
             return Err(ActRefusal::RateLimited);
         }
         st.out.insert(
@@ -398,6 +406,8 @@ impl ActRouter {
             result: Some(ActState::Refused),
             reason: Some(reason),
             suppressed,
+            image_count: 0,
+            image_bytes: 0,
         });
         // The host it named hears it too, if it is a connected personal one.
         if hub.router().host_egress(action.host) == Some(Egress::Personal) {
@@ -628,6 +638,8 @@ mod refused_cap_tests {
                 nonce: "n",
                 answer: DeviceApproveAnswer::AllowOnce,
             }),
+            images: &[],
+            checked: None,
             proof,
         }
     }
