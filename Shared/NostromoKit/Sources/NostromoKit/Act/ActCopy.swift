@@ -124,6 +124,8 @@ extension ActCopy {
     public static let couldNotCaptureScreen = "Couldn't capture the screen"
     /// A picture that finished loading after attaching was no longer possible here.
     public static let pictureNotAdded = "That picture wasn't added: pictures can't be added here now"
+    /// A screenshot he sent to a chat whose primary or Mac takes no pictures (too old).
+    public static let hostTakesNoPictures = "That picture wasn't added: this Mac is not taking pictures right now"
     /// Paste offered more pictures than the tray has room for: it took the first ones.
     public static func tookFirstPictures(_ count: Int) -> String {
         count == 1 ? "Took the first picture: at most 3 in one message" : "Took the first \(count) pictures: at most 3 in one message"

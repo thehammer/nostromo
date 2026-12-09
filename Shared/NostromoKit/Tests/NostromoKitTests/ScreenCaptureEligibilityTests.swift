@@ -89,6 +89,68 @@ final class ScreenCaptureEligibilityTests: XCTestCase {
         XCTAssertFalse(allowsAll([.settings], promptUp: true))
     }
 
+    // MARK: - Is a prompt up (the six facts)
+
+    private func promptUp(unlocking: Bool = false, faceIDPromptUp: Bool = false, grantOffered: Bool = false,
+                          pairingConfirmation: Bool = false, decisionSheet: Bool = false,
+                          pushItemTapped: Bool = false) -> Bool {
+        ScreenCaptureEligibility.promptUp(unlocking: unlocking, faceIDPromptUp: faceIDPromptUp,
+                                          grantOffered: grantOffered, pairingConfirmation: pairingConfirmation,
+                                          decisionSheet: decisionSheet, pushItemTapped: pushItemTapped)
+    }
+
+    func testNoPromptIsUpWhenNoneOfTheSixFactsHolds() {
+        XCTAssertFalse(promptUp())
+    }
+
+    func testAnApprovalDecisionSheetAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(decisionSheet: true))
+    }
+
+    func testATappedPushItemAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(pushItemTapped: true))
+    }
+
+    func testAPairingConfirmationAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(pairingConfirmation: true))
+    }
+
+    func testAnActGrantBeingOfferedAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(grantOffered: true))
+    }
+
+    func testAnActUnlockInProgressAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(unlocking: true))
+    }
+
+    func testAFaceIDPromptAloneIsAPrompt() {
+        XCTAssertTrue(promptUp(faceIDPromptUp: true))
+    }
+
+    func testAPromptIsUpExactlyWhenAnyOfTheSixFactsHolds() {
+        for row in 0 ..< 64 {
+            let bits = (0 ..< 6).map { row & (1 << $0) != 0 }
+            let expected = bits.contains(true)
+            let actual = promptUp(unlocking: bits[0], faceIDPromptUp: bits[1], grantOffered: bits[2],
+                                  pairingConfirmation: bits[3], decisionSheet: bits[4], pushItemTapped: bits[5])
+            XCTAssertEqual(actual, expected, "facts \(bits)")
+        }
+    }
+
+    // MARK: - Which window answers a screenshot
+
+    func testOnlyTheKeyWindowOfASceneInFrontMayOffer() {
+        XCTAssertTrue(ScreenCaptureEligibility.windowMayOffer(sceneInFront: true, isKeyWindow: true))
+        XCTAssertFalse(ScreenCaptureEligibility.windowMayOffer(sceneInFront: true, isKeyWindow: false),
+                       "a window that is not the key window stays quiet")
+        XCTAssertFalse(ScreenCaptureEligibility.windowMayOffer(sceneInFront: false, isKeyWindow: true),
+                       "a scene that is not in front stays quiet")
+        XCTAssertFalse(ScreenCaptureEligibility.windowMayOffer(sceneInFront: false, isKeyWindow: false))
+    }
+    // Needs a device: whether the system reports exactly ONE key window across two side-by-side iPad
+    // windows (so one screenshot raises one offer, not two). This rule only says what each window does with
+    // the answer it is given.
+
     // MARK: - Is Act available at all
 
     func testActIsAvailableOnlyWhenAllThreeHold() {

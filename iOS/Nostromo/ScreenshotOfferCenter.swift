@@ -28,13 +28,18 @@ final class ScreenshotOfferCenter: ObservableObject {
     /// Set by the view that owns this: the app's current facts and its window.
     var rules: () -> Rules = { Rules(hostEgress: [:], actAvailable: false, promptUp: true) }
     var window: () -> UIWindow? = { nil }
-    /// Whether the window's scene is the one in front (a screenshot is of that scene alone). Replaced in tests.
-    var windowIsActive: (UIWindow) -> Bool = { $0.windowScene?.activationState == .foregroundActive }
+    /// Whether this window answers a screenshot: the Kit's rule over "its scene is in front" and "it is the
+    /// key window", so two iPad windows side by side raise one offer, not two. Replaced in tests.
+    var windowMayOffer: (UIWindow) -> Bool = {
+        ScreenCaptureEligibility.windowMayOffer(sceneInFront: $0.windowScene?.activationState == .foregroundActive,
+                                                isKeyWindow: $0.isKeyWindow)
+    }
 
     /// How long a banner already up is given to leave the screen before the new capture.
     static let bannerLeaveDelay: Duration = .milliseconds(150)
 
     private let defaults: UserDefaults
+    private let notifications: NotificationCenter
     private var observer: NSObjectProtocol?
     /// Bumped by each screenshot and by backgrounding: a picture still being prepared for an older one is dropped.
     private var generation = 0
@@ -42,6 +47,7 @@ final class ScreenshotOfferCenter: ObservableObject {
     init(notifications: NotificationCenter = .default, defaults: UserDefaults = .standard,
          offers: ScreenshotOfferStore? = nil) {
         self.defaults = defaults
+        self.notifications = notifications
         self.offers = offers ?? ScreenshotOfferStore()
         observer = notifications.addObserver(forName: UIApplication.userDidTakeScreenshotNotification,
                                              object: nil, queue: .main) { [weak self] _ in
@@ -50,7 +56,7 @@ final class ScreenshotOfferCenter: ObservableObject {
     }
 
     deinit {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let observer { notifications.removeObserver(observer) }
     }
 
     /// The app left the foreground for good: nothing on offer survives it, and no capture in progress lands.
@@ -62,12 +68,12 @@ final class ScreenshotOfferCenter: ObservableObject {
     // MARK: - A screenshot
 
     private func screenshotTaken() {
-        guard let window = window(), windowIsActive(window), eligible() else { return }
+        guard let window = window(), windowMayOffer(window), eligible() else { return }
         generation += 1
         let mine = generation
-        if offers.offer.isOffered {
-            // The banner is in the screen as it is now: take it down, give the screen a moment to lose it,
-            // then draw the window.
+        if offers.bannerUp {
+            // The banner (an offer, or the word about a picture not added) is in the screen as it is now:
+            // take it down, give the screen a moment to lose it, then draw the window.
             offers.dismiss()
             Task { @MainActor in
                 try? await Task.sleep(for: Self.bannerLeaveDelay)
