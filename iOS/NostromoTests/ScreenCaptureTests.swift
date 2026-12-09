@@ -20,7 +20,7 @@ final class ScreenCaptureTests: XCTestCase {
         window.makeKeyAndVisible()
 
         let image = try XCTUnwrap(ScreenCapture.capture(window: window))
-        let scale = window.screen.scale
+        let scale = window.traitCollection.displayScale
         XCTAssertEqual(CGFloat(image.width), 320 * scale, accuracy: 1)
         XCTAssertEqual(CGFloat(image.height), 480 * scale, accuracy: 1)
     }

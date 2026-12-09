@@ -789,9 +789,9 @@ final class HostedChatActionsImagesTests: XCTestCase {
 
     // MARK: - A message that may have reached the host stays so
 
-    private enum LaterFailure: CaseIterable, CustomStringConvertible {
+    /// (Printed by its case name in a failure message.)
+    private enum LaterFailure: CaseIterable {
         case rateLimited, hostUnreachable, expired, imageTooLarge, sessionEnded, lost, neverReceived, localRefusal
-        var description: String { "\(self)" }
     }
 
     /// Sends (`pictures` or text), has the host say it may have reached, retries, then makes the resend

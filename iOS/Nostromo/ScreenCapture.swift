@@ -15,7 +15,8 @@ enum ScreenCapture {
         let bounds = window.bounds
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let format = UIGraphicsImageRendererFormat()
-        format.scale = window.traitCollection.displayScale
+        let scale = window.traitCollection.displayScale
+        if scale > 0 { format.scale = scale }
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
         let image = renderer.image { _ in
