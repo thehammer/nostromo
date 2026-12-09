@@ -22,6 +22,13 @@ is shown, even after the app was force-quit. What it may do is small and checkab
 5. The extension source never logs: no `print(`, `NSLog(`, `os_log(`, `Logger(` (notification text is a
    repository's own words and must not reach a log).
 
+6. Device approvals, slice 2c (a notification can never answer or reveal an approval):
+   (a) no `UNNotificationAction(` / `UNTextInputNotificationAction(` is constructed anywhere in `iOS/` or
+   Kit's sources; (b) every `UNNotificationCategory(` in `iOS/` is registered with `actions: []` and the
+   registered ids are exactly the five `nostromo.<kind>` ids the relay sends; (c) `EnrichmentPolicy.
+   shouldEnrich` returns false for an approval before it reads `hostClasses`; (d) the extension's own
+   sources never name approval routing or `push_detail` handling (that is the app's, via the Kit).
+
 Each check is a plain function over `(path, source)` pairs (or the file's bytes) returning violations
 (empty == pass), with a companion "bites" test on synthetic input proving it can fail. This suite must
 never report a skip.
@@ -379,6 +386,113 @@ def logging_violations(files):
 
 
 # --------------------------------------------------------------------------
+# Checks 6a-6d: device approvals (slice 2c)
+# --------------------------------------------------------------------------
+
+ENRICHMENT_POLICY = os.path.join(KIT_PUSH_DIR, "EnrichmentPolicy.swift")
+CATEGORY_IDS = {"nostromo.mother", "nostromo.decision", "nostromo.review", "nostromo.summary",
+                "nostromo.approval"}
+NOTIFICATION_ACTION = re.compile(r"(?<![A-Za-z0-9_.])UN(?:TextInput)?NotificationAction\s*\(")
+CATEGORY_CALL = re.compile(r"(?<![A-Za-z0-9_.])UNNotificationCategory\s*\(")
+CATEGORY_ID_LITERAL = re.compile(r'"(nostromo\.[a-z]+)"')
+# What the extension must not name: the app's approval routing and push_detail handling. The extension
+# reaches `push_detail` only through the shared enricher, which never asks about an approval.
+EXTENSION_FORBIDDEN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:PushDetailFetcher|ClientPushDetail|ApprovalRoute|ApprovalLink)(?![A-Za-z0-9_])"
+    r"|\.tapped\b|\.approval\b|\"approval\"")
+
+
+def notification_action_violations(files):
+    """A notification action constructed in code (comments ignored): a notification must carry none."""
+    out = []
+    for path, source in files:
+        for m in NOTIFICATION_ACTION.finditer(_strip_comments(source)):
+            out.append((path, m.group(0)))
+    return out
+
+
+def _call_arguments(code, open_index):
+    """The text between the parenthesis at `open_index` and its match (strings may hold parentheses)."""
+    depth, i, n = 0, open_index, len(code)
+    while i < n:
+        c = code[i]
+        if c == '"':
+            i += 1
+            while i < n and code[i] not in '"\n':
+                i += 2 if code[i] == "\\" else 1
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_index + 1:i]
+        i += 1
+    return code[open_index + 1:]
+
+
+def category_violations(files):
+    """Every `UNNotificationCategory(` registers `actions: []`, and the ids named in the files that
+    register categories are exactly CATEGORY_IDS. An empty result is a pass; no category at all is not."""
+    out = []
+    ids, calls = set(), 0
+    for path, source in files:
+        code = _strip_comments(source)
+        found = list(CATEGORY_CALL.finditer(code))
+        if not found:
+            continue
+        ids.update(CATEGORY_ID_LITERAL.findall(code))
+        for m in found:
+            calls += 1
+            args = _call_arguments(code, m.end() - 1)
+            if not re.search(r"\bactions\s*:\s*\[\s*\]", args):
+                out.append((path, "category without `actions: []`: " + args.strip()[:60]))
+    if calls == 0:
+        out.append(("iOS", "no UNNotificationCategory is registered"))
+    if ids != CATEGORY_IDS:
+        out.append(("iOS", "category ids %s != %s" % (sorted(ids), sorted(CATEGORY_IDS))))
+    return out
+
+
+def approval_policy_violations(source):
+    """`shouldEnrich` begins with `if payload.kind == .approval { return false }`, which precedes any
+    read of `hostClasses` in its body (the parameter in the signature is not a read)."""
+    code = _strip_comments(source)
+    m = re.search(r"func\s+shouldEnrich\s*\(", code)
+    if not m:
+        return ["no shouldEnrich function"]
+    params = _call_arguments(code, m.end() - 1)
+    body_start = code.find("{", m.end() + len(params))
+    if body_start < 0:
+        return ["no shouldEnrich body"]
+    depth, i = 0, body_start
+    while i < len(code):
+        depth += {"{": 1, "}": -1}.get(code[i], 0)
+        if depth == 0:
+            break
+        i += 1
+    body = code[body_start + 1:i]
+    guard = re.search(r"if\s+payload\.kind\s*==\s*\.approval\s*\{\s*return\s+false\s*\}", body)
+    read = re.search(r"\bhostClasses\b", body)
+    out = []
+    if not guard:
+        out.append("no early `if payload.kind == .approval { return false }`")
+    if not read:
+        out.append("shouldEnrich no longer reads hostClasses: the scan is out of date")
+    if guard and read and guard.start() > read.start():
+        out.append("the approval guard comes after hostClasses is read")
+    return out
+
+
+def extension_approval_violations(files):
+    """The extension's own sources naming approval routing or push_detail handling (comments ignored)."""
+    out = []
+    for path, source in files:
+        for m in EXTENSION_FORBIDDEN.finditer(_strip_comments(source)):
+            out.append((path, m.group(0)))
+    return out
+
+
+# --------------------------------------------------------------------------
 # Tests
 # --------------------------------------------------------------------------
 
@@ -612,6 +726,119 @@ class ExtensionLoggingPolicyTests(unittest.TestCase):
         for source in ("// print(body) would leak", "/* NSLog(body) */", "let blueprint = 1; blueprint(1)",
                        "reprint(x)", "model.print(x)"):
             self.assertEqual(logging_violations([("X.swift", source)]), [], source)
+
+
+class NoNotificationActionPolicyTests(unittest.TestCase):
+    def test_no_app_or_kit_source_constructs_a_notification_action(self):
+        paths = _swift_files(IOS_ROOT) + _swift_files(KIT_SOURCES)
+        names = {os.path.basename(p) for p in paths}
+        for expected in ("PushAppDelegate.swift", "NotificationService.swift", "EnrichmentPolicy.swift"):
+            self.assertIn(expected, names)
+        self.assertEqual(notification_action_violations([(p, _read(p)) for p in paths]), [])
+
+    def test_bites_on_both_action_kinds(self):
+        for source in ('let a = UNNotificationAction(identifier: "x", title: "Approve", options: [])',
+                       'let a = UNTextInputNotificationAction (identifier: "x", title: "t", options: [])'):
+            self.assertEqual(len(notification_action_violations([("X.swift", source)])), 1, source)
+
+    def test_a_comment_or_a_longer_name_is_not_a_violation(self):
+        for source in ("// UNNotificationAction( would let a banner approve",
+                       "/* UNTextInputNotificationAction( */", "let x = MyUNNotificationAction(1)"):
+            self.assertEqual(notification_action_violations([("X.swift", source)]), [], source)
+
+
+class NotificationCategoryPolicyTests(unittest.TestCase):
+    GOOD = """
+        static let ids = ["nostromo.mother", "nostromo.decision", "nostromo.review",
+                          "nostromo.summary", "nostromo.approval"]
+        let categories = ids.map {
+            UNNotificationCategory(identifier: $0, actions: [], intentIdentifiers: [], options: [])
+        }
+    """
+
+    def test_the_real_categories_carry_no_actions_and_are_exactly_the_five_the_relay_sends(self):
+        paths = _swift_files(IOS_ROOT)
+        self.assertEqual(category_violations([(p, _read(p)) for p in paths]), [])
+
+    def test_the_synthetic_good_registration_passes(self):
+        self.assertEqual(category_violations([("X.swift", self.GOOD)]), [])
+
+    def test_bites_when_a_category_carries_actions(self):
+        for actions in ("[approve]", "[UNNotificationAction(identifier: \"a\", title: \"t\")]", "actions"):
+            source = self.GOOD.replace("actions: []", "actions: %s" % actions)
+            self.assertNotEqual(category_violations([("X.swift", source)]), [], actions)
+
+    def test_bites_when_an_id_is_missing_or_extra(self):
+        self.assertNotEqual(category_violations([("X.swift", self.GOOD.replace('"nostromo.approval"', ""))]), [])
+        self.assertNotEqual(category_violations([("X.swift", self.GOOD.replace(
+            '"nostromo.approval"', '"nostromo.approval", "nostromo.extra"'))]), [])
+
+    def test_bites_when_no_category_is_registered_at_all(self):
+        self.assertNotEqual(category_violations([("X.swift", "let x = 1")]), [])
+        self.assertNotEqual(category_violations([]), [])
+
+    def test_a_commented_out_category_does_not_count(self):
+        self.assertNotEqual(category_violations([("X.swift", "// " + self.GOOD.replace("\n", "\n// "))]), [])
+
+
+class ApprovalNeverEnrichedPolicyTests(unittest.TestCase):
+    GOOD = """
+    public static func shouldEnrich(payload: PushPayload,
+                                    hostClasses: [String: HostClassWire],
+                                    prefs: EnrichmentPrefs) -> Bool {
+        if payload.kind == .approval { return false }
+        if payload.resolved { return false }
+        guard hostClasses[payload.host] == .personal else { return false }
+        return prefs.isEnabled(host: payload.host)
+    }
+    """
+
+    def test_the_real_policy_refuses_an_approval_before_it_reads_the_host_classes(self):
+        self.assertEqual(approval_policy_violations(_read(ENRICHMENT_POLICY)), [])
+
+    def test_the_synthetic_good_policy_passes(self):
+        self.assertEqual(approval_policy_violations(self.GOOD), [])
+
+    def test_bites_when_the_guard_is_missing(self):
+        source = self.GOOD.replace("if payload.kind == .approval { return false }", "")
+        self.assertNotEqual(approval_policy_violations(source), [])
+
+    def test_bites_when_the_guard_comes_after_the_host_classes_are_read(self):
+        source = """
+        static func shouldEnrich(payload: PushPayload, hostClasses: [String: HostClassWire]) -> Bool {
+            guard hostClasses[payload.host] == .personal else { return false }
+            if payload.kind == .approval { return false }
+            return true
+        }
+        """
+        self.assertNotEqual(approval_policy_violations(source), [])
+
+    def test_bites_when_the_guard_exists_only_in_a_comment_or_returns_true(self):
+        self.assertNotEqual(approval_policy_violations(self.GOOD.replace(
+            "if payload.kind == .approval { return false }", "// if payload.kind == .approval { return false }")), [])
+        self.assertNotEqual(approval_policy_violations(self.GOOD.replace(
+            "{ return false }\n        if payload.resolved", "{ return true }\n        if payload.resolved")), [])
+
+    def test_bites_when_there_is_no_shouldenrich(self):
+        self.assertNotEqual(approval_policy_violations("enum X {}"), [])
+
+
+class ExtensionKnowsNothingOfApprovalsPolicyTests(unittest.TestCase):
+    def test_the_extension_sources_never_name_approval_routing_or_push_detail_handling(self):
+        paths = _swift_files(EXT_DIR)
+        self.assertIn(EXT_SOURCE, paths)
+        self.assertEqual(extension_approval_violations([(p, _read(p)) for p in paths]), [])
+
+    def test_bites_on_each_forbidden_name(self):
+        for source in ("let r = ApprovalRoute.resolve(a)", "ApprovalLink.parse(url)", "PushDetailFetcher(x)",
+                       "ClientPushDetail(itemRef: i)", "case .tapped:", "if kind == .approval {}",
+                       'if kind == "approval" {}'):
+            self.assertEqual(len(extension_approval_violations([("NotificationService.swift", source)])), 1, source)
+
+    def test_a_comment_or_a_longer_name_is_not_a_violation(self):
+        for source in ("// ApprovalRoute is the app's", "/* push_detail ApprovalLink */",
+                       "let x = MyApprovalRoute()", "let y = ApprovalRouteMap()"):
+            self.assertEqual(extension_approval_violations([("X.swift", source)]), [], source)
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):

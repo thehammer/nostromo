@@ -27,6 +27,23 @@ final class PushPayloadTests: XCTestCase {
         XCTAssertEqual(summary.kind, .summary)
     }
 
+    func testAnApprovalIsReadAndHasNoReference() throws {
+        let payload = try XCTUnwrap(PushPayload.parse(userInfo: [
+            "aps": ["alert": ["title": "Approval · sendai", "body": "Mother is waiting for your approval"], "badge": 1],
+            "item": "0123456789abcdef", "kind": "approval", "host": "sendai",
+        ]))
+        XCTAssertEqual(payload, PushPayload(item: "0123456789abcdef", kind: .approval, host: "sendai", ref: nil))
+        XCTAssertFalse(payload.resolved)
+    }
+
+    func testAnApprovalReplacementSaysItIsResolved() throws {
+        let payload = try XCTUnwrap(PushPayload.parse(userInfo: [
+            "item": "0123456789abcdef", "kind": "approval", "host": "sendai", "resolved": true,
+        ]))
+        XCTAssertEqual(payload.kind, .approval)
+        XCTAssertTrue(payload.resolved)
+    }
+
     func testUnknownKeysAreIgnored() {
         let payload = PushPayload.parse(userInfo: [
             "item": "x", "kind": "mother", "host": "kobe", "something_new": ["nested": 1], "gcm.message_id": "9",

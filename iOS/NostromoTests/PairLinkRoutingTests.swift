@@ -36,4 +36,29 @@ final class PairLinkRoutingTests: XCTestCase {
         XCTAssertNotNil(session.linkError)
         XCTAssertNil(session.store, "no client was created for a bad link")
     }
+
+    // MARK: - nostromo://approval (any app can open it: it only navigates, only to what can be opened by hand)
+
+    func testAnApprovalLinkOnAnUnpairedPhoneOpensNothingAndSaysToPairFirst() throws {
+        let session = AppSession(credentials: InMemoryDeviceCredentialStore())
+        session.handle(url: try XCTUnwrap(URL(string: "nostromo://approval?host=sendai&tag=claudia-7f3a9c")))
+        XCTAssertNil(session.approvalChat)
+        XCTAssertFalse(session.approvalQueueRequested)
+        XCTAssertEqual(session.linkError, "Pair this phone first.")
+        XCTAssertNil(session.pendingLink)
+    }
+
+    func testAnApprovalLinkWithAnUnknownHostAndAPrimaryTagOpensNothing() throws {
+        let session = AppSession(credentials: InMemoryDeviceCredentialStore())
+        session.handle(url: try XCTUnwrap(URL(string: "nostromo://approval?host=zzz&tag=perri")))
+        XCTAssertNil(session.approvalChat)
+        XCTAssertFalse(session.approvalQueueRequested)
+    }
+
+    func testAMalformedApprovalLinkDoesNothingAtAll() throws {
+        let session = AppSession(credentials: InMemoryDeviceCredentialStore())
+        session.handle(url: try XCTUnwrap(URL(string: "nostromo://approval?host=ZZZ&tag=perri")))
+        XCTAssertNil(session.approvalChat)
+        XCTAssertNil(session.linkError)
+    }
 }

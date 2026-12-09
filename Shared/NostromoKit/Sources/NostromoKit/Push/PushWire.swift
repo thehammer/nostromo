@@ -13,18 +13,29 @@ import Foundation
 // MARK: - Settings
 
 public enum PushKindWire: String, Codable, Equatable, Sendable, CaseIterable {
-    case mother, decision, review
+    case mother, decision, review, approval
 }
 
 public struct PushKindsWire: Codable, Equatable, Sendable {
     public var mother: Bool
     public var decision: Bool
     public var review: Bool
+    public var approval: Bool
 
-    public init(mother: Bool = true, decision: Bool = true, review: Bool = true) {
+    public init(mother: Bool = true, decision: Bool = true, review: Bool = true, approval: Bool = true) {
         self.mother = mother
         self.decision = decision
         self.review = review
+        self.approval = approval
+    }
+
+    /// Tolerant: a switch that is absent (an older daemon's shape) reads as on, the default.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mother = try c.decodeIfPresent(Bool.self, forKey: .mother) ?? true
+        decision = try c.decodeIfPresent(Bool.self, forKey: .decision) ?? true
+        review = try c.decodeIfPresent(Bool.self, forKey: .review) ?? true
+        approval = try c.decodeIfPresent(Bool.self, forKey: .approval) ?? true
     }
 
     public func enabled(_ kind: PushKindWire) -> Bool {
@@ -32,6 +43,7 @@ public struct PushKindsWire: Codable, Equatable, Sendable {
         case .mother: return mother
         case .decision: return decision
         case .review: return review
+        case .approval: return approval
         }
     }
 
@@ -40,6 +52,7 @@ public struct PushKindsWire: Codable, Equatable, Sendable {
         case .mother: mother = value
         case .decision: decision = value
         case .review: review = value
+        case .approval: approval = value
         }
     }
 }
@@ -138,17 +151,22 @@ extension PushEnvironmentWire {
 public struct PushCapabilitiesWire: Codable, Equatable, Sendable {
     public var nse: Bool
     public var nseWithdraw: Bool
-    public init(nse: Bool = false, nseWithdraw: Bool = false) {
+    /// This build can show an approval's card in the session's chat, so the primary may send it an
+    /// `approval` push (device approvals, slice 2).
+    public var approvals: Bool
+    public init(nse: Bool = false, nseWithdraw: Bool = false, approvals: Bool = false) {
         self.nse = nse
         self.nseWithdraw = nseWithdraw
+        self.approvals = approvals
     }
-    enum CodingKeys: String, CodingKey { case nse, nseWithdraw = "nse_withdraw" }
+    enum CodingKeys: String, CodingKey { case nse, nseWithdraw = "nse_withdraw", approvals }
 
     /// Tolerant: a flag that is absent (an older shape) reads as `false`.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         nse = try c.decodeIfPresent(Bool.self, forKey: .nse) ?? false
         nseWithdraw = try c.decodeIfPresent(Bool.self, forKey: .nseWithdraw) ?? false
+        approvals = try c.decodeIfPresent(Bool.self, forKey: .approvals) ?? false
     }
 }
 
