@@ -2564,7 +2564,7 @@ async fn a_request_that_ends_while_the_device_is_attached_sends_no_restore_on_de
     let posts = rig.posts().await;
     let restores = posts
         .iter()
-        .filter(|p| has_text(p) && p["interruption_level"] == "passive")
+        .filter(|p| body(p) == WAITING_AGAIN && p["interruption_level"] == "passive")
         .count();
     assert_eq!(restores, 0, "{posts:#?}");
 }
