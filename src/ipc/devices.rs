@@ -646,8 +646,10 @@ impl DeviceRegistry {
             .devices
             .iter()
             .find(|d| d.id == device_id && d.active())?;
-        // A kind this daemon does not know is never admitted as a phone.
-        if !d.kind.is_device() && !d.kind.is_satellite() {
+        // Only a phone, an iPad or a satellite holds a WebSocket session. A
+        // watch speaks HTTP only (`watch_http`), and a kind this daemon does
+        // not know is never admitted as a phone.
+        if !d.kind.can_hold_act() && !d.kind.is_satellite() {
             return None;
         }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {

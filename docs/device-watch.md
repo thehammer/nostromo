@@ -51,6 +51,9 @@ raised, never replaced by a pairing. A pairing replaces a record of the **same k
 unspecified address, every non-loopback, non-link-local IP of this host's interfaces (IPv4 first); when it is bound to
 a specific address, that address only. The same list is in every `/v1/watch/…` answer so the watch can refresh it.
 
+A watch's token is **not** accepted on the WebSocket listener (`Unauthorized not_paired`, close 4001): a watch has no
+live session, only the HTTP snapshot.
+
 ## The HTTP surface
 
 HTTP/1.1, one request per connection, `Connection: close`. Responses are JSON with `Cache-Control: no-store`.

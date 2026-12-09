@@ -37,7 +37,7 @@ use super::act::primary::ActHub;
 use super::codec::read_frame;
 use super::decisions::DecisionRegistry;
 use super::device_hub::{DeviceHub, HubSlot};
-use super::devices::{DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck};
+use super::devices::{DeviceKind, DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck};
 use super::peer::SensitiveTags;
 use super::protocol::{ClientMsg, ServerMsg, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION};
 use super::router::{
@@ -402,6 +402,12 @@ async fn serve(
             return Err(forbidden());
         }
         let decided = match bearer(req).map(|t| registry.validate(t)) {
+            // A watch's token is for the HTTP path only: no live session.
+            Some(TokenCheck::Active { id })
+                if registry.kind_of(&id) == Some(DeviceKind::Watch) =>
+            {
+                Admission::Rejected("not_paired")
+            }
             Some(TokenCheck::Active { id }) => Admission::Paired(id),
             Some(TokenCheck::Revoked) => Admission::Rejected("revoked"),
             Some(TokenCheck::Unknown) => Admission::Rejected("unknown"),
