@@ -112,24 +112,144 @@ final class ActViewModelsTests: XCTestCase {
     // MARK: - Composer: Send enabled
 
     func testSendIsEnabledForSendableTextWithNothingInFlightAndNoPrompt() {
-        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", sendInFlight: false, unlocking: false))
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
     }
 
     func testSendIsDisabledWhileASendIsInFlight() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: true, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: false))
     }
 
     func testSendIsDisabledWhileTheSessionIsUnlocking() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: false, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: true))
     }
 
     func testSendIsDisabledWhenBothAreTrue() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: true, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: true))
     }
 
     func testSendStaysDisabledForUnsendableTextWhateverElseIsTrue() {
         for draft in ["", "   ", "/clear", String(repeating: "a", count: 8_001)] {
-            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, sendInFlight: false, unlocking: false), "\"\(draft.prefix(10))\"")
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false), "\"\(draft.prefix(10))\"")
+        }
+    }
+
+    // MARK: - Composer: Send enabled with pictures
+
+    func testSendIsEnabledForPicturesAloneWithABlankBox() {
+        for draft in ["", "   ", "\n\t "] {
+            XCTAssertTrue(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false),
+                          "\"\(draft)\"")
+        }
+    }
+
+    func testSendIsEnabledForPicturesWithSendableText() {
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "what is this?", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false))
+    }
+
+    func testPicturesDoNotMakeTextThatCannotBeSentSendable() {
+        for draft in ["/clear", "  /compact", String(repeating: "a", count: 8_001)] {
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false),
+                           "\"\(draft.prefix(10))\"")
+        }
+    }
+
+    func testPicturesDoNotSwitchSendOnWhileASendIsInFlightOrThePromptIsUp() {
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: true))
+    }
+
+    func testABlankBoxWithNoPicturesStaysOff() {
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "  \n", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+    }
+
+    func testTextThatCanBeSentIsStillSendableWithNoPictures() {
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+    }
+
+    // MARK: - Pictures: words
+
+    func testThePictureCountIsSaidInTheSingularAndThePlural() {
+        XCTAssertEqual(PictureCountText.text(1), "1 picture")
+        XCTAssertEqual(PictureCountText.text(2), "2 pictures")
+        XCTAssertEqual(PictureCountText.text(3), "3 pictures")
+    }
+
+    func testTheWordsAboutPicturesAreExactAndTheDevicesNameIsNotInThem() {
+        XCTAssertEqual(ActCopy.text(for: .tooManyImages, host: "studio", device: "Ada's iPhone"),
+                       "At most 3 pictures in one message")
+        XCTAssertEqual(ActCopy.text(for: .imageTooLarge, host: "studio", device: "Ada's iPhone"),
+                       "Too large for studio: send fewer pictures")
+        XCTAssertEqual(ActCopy.text(for: .imageUnreadable, host: "studio", device: "Ada's iPhone"),
+                       "studio couldn't read a picture")
+        XCTAssertEqual(ActCopy.couldNotReadPicture, "Couldn't read that picture")
+        XCTAssertEqual(ActCopy.pictureTooLarge, "That picture is too large to send")
+        XCTAssertEqual(ActCopy.atMostThreePictures, "At most 3 pictures in one message")
+        XCTAssertEqual(ActCopy.picturesTooLargeTogether, "These pictures are too large together: remove one")
+        XCTAssertEqual(ActCopy.couldNotCaptureScreen, "Couldn't capture the screen")
+        XCTAssertEqual(ActCopy.attachPicture, "Attach a picture")
+        XCTAssertEqual(ActCopy.imageOnlyText, "(image attached)")
+    }
+
+    // MARK: - Pictures the Mac cannot take now
+
+    func testSendIsOffWhilePicturesWaitThatTheMacCannotTakeWhateverTheText() {
+        for draft in ["", "go", "what is this?"] {
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: false,
+                                                     sendInFlight: false, unlocking: false), "\"\(draft)\"")
+        }
+    }
+
+    func testTextAloneStaysSendableWhenPicturesCannotBeSentBecauseThereAreNone() {
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: false,
+                                                sendInFlight: false, unlocking: false))
+    }
+
+    func testTheWordsOfAPictureProblemAreExactAndEachHasItsOwn() {
+        XCTAssertEqual(ActCopy.notTakingPictures, "This Mac is not taking pictures right now. Remove them to send the text.")
+        XCTAssertEqual(ActCopy.picturesOverLimits, "This Mac takes fewer or smaller pictures now. Remove some to send.")
+        XCTAssertEqual(ActCopy.text(for: TrayProblem.notTakingPictures), ActCopy.notTakingPictures)
+        XCTAssertEqual(ActCopy.text(for: TrayProblem.overLimits), ActCopy.picturesOverLimits)
+    }
+
+    // MARK: - Pictures: too narrow to read
+
+    func testTheTooNarrowWordsAreExact() {
+        XCTAssertEqual(ImageTrayWords.tooNarrow, "Too narrow to read after shrinking")
+    }
+
+    func testAPictureLabelSaysWhenItIsTooNarrowToReadAndOtherwiseIsUnchanged() {
+        XCTAssertEqual(ImageTrayWords.itemLabel(index: 0, count: 2, source: .photo, tooNarrow: true),
+                       "Picture 1 of 2, from Photos, too narrow to read after shrinking")
+        XCTAssertEqual(ImageTrayWords.itemLabel(index: 0, count: 2, source: .photo, tooNarrow: false),
+                       "Picture 1 of 2, from Photos")
+        XCTAssertEqual(ImageTrayWords.itemLabel(index: 1, count: 2, source: .pasted),
+                       "Picture 2 of 2, pasted", "the default is not flagged")
+    }
+
+    // MARK: - Pictures: when the attach control is offered
+
+    func testPicturesAreOfferedOnlyOnAPersonalHostThatTakesThem() {
+        XCTAssertTrue(PictureRules.offersAttach(hostEgress: .personal, attach: .ok))
+    }
+
+    func testPicturesAreNeverOfferedOnAWorkHostOrOneNeverHeardFromWhateverTheAttachCapabilitySays() {
+        let attaches: [HostedChatActions.AttachAvailability] = [
+            .ok, .primaryTooOld, .hostTooOld, .sendUnavailable(.watch), .sendUnavailable(.focusClosed),
+        ]
+        for attach in attaches {
+            XCTAssertFalse(PictureRules.offersAttach(hostEgress: .work, attach: attach), "work \(attach)")
+            XCTAssertFalse(PictureRules.offersAttach(hostEgress: nil, attach: attach), "unknown \(attach)")
+        }
+    }
+
+    func testPicturesAreNotOfferedOnAPersonalHostThatCannotTakeThem() {
+        let attaches: [HostedChatActions.AttachAvailability] = [
+            .primaryTooOld, .hostTooOld, .sendUnavailable(.watch), .sendUnavailable(.notCurrent),
+        ]
+        for attach in attaches {
+            XCTAssertFalse(PictureRules.offersAttach(hostEgress: .personal, attach: attach), "\(attach)")
         }
     }
 

@@ -38,11 +38,74 @@ public enum ComposerRules {
     @MainActor
     public static func canSend(_ text: String) -> Bool { HostedChatActions.problem(with: text) == nil }
 
-    /// Whether Send (and ⌘Return) may act: the text is sendable, no send of this box is already
-    /// unlocking, signing or going out, and the Face ID prompt is not up.
+    /// Whether Send (and ⌘Return) may act: the text is sendable (or blank, with pictures in the tray:
+    /// the message is then only the pictures), no send of this box is already unlocking, signing or
+    /// going out, and the Face ID prompt is not up. Text that is not blank must be sendable on its own.
+    /// Pictures that can no longer go (`picturesSendable` false: the host stopped taking them, or
+    /// they no longer fit its limits) keep Send off until he removes them.
     @MainActor
-    public static func sendEnabled(draft: String, sendInFlight: Bool, unlocking: Bool) -> Bool {
-        canSend(draft) && !sendInFlight && !unlocking
+    public static func sendEnabled(draft: String, hasImages: Bool, picturesSendable: Bool, sendInFlight: Bool,
+                                   unlocking: Bool) -> Bool {
+        guard !sendInFlight, !unlocking else { return false }
+        if hasImages && !picturesSendable { return false }
+        if hasImages && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return canSend(draft)
+    }
+}
+
+/// Whether a chat offers pictures at all. "This screen" captures the whole window, so it must never
+/// be offered where a work host's content could be in it; the rule says so by name rather than
+/// leaning on a work host never sending the gate's `images`.
+public enum PictureRules {
+    /// True only when the chat's host is personal (`nil`, a host never heard from, counts as work)
+    /// AND pictures may be attached now.
+    public static func offersAttach(hostEgress: HostEgress?, attach: HostedChatActions.AttachAvailability) -> Bool {
+        hostEgress == .personal && attach == .ok
+    }
+}
+
+// MARK: - Pictures
+
+/// "1 picture", "2 pictures".
+public enum PictureCountText {
+    public static func text(_ count: Int) -> String { count == 1 ? "1 picture" : "\(count) pictures" }
+}
+
+/// The words of the tray and of a message's pictures, for the eye and for VoiceOver.
+public enum ImageTrayWords {
+    /// The tray shows its total only past 80 % of the cap: "1.3 MB of 1.5 MB". Nil below.
+    public static func total(bytes: Int, limits: DeviceImageLimits) -> String? {
+        guard limits.maxTotalBytes > 0, Double(bytes) > 0.8 * Double(limits.maxTotalBytes) else { return nil }
+        return "\(megabytes(bytes)) MB of \(megabytes(limits.maxTotalBytes)) MB"
+    }
+
+    /// Under a picture shrunk past reading (`PreparedImage.isTooNarrowToRead`).
+    public static let tooNarrow = "Too narrow to read after shrinking"
+
+    /// "Picture 1 of 2, screen capture" (or "from Photos", "pasted"), and ", too narrow to read after
+    /// shrinking" when it is. `index` is 0-based.
+    public static func itemLabel(index: Int, count: Int, source: ImageSource, tooNarrow: Bool = false) -> String {
+        "Picture \(index + 1) of \(count), \(sourceWords(source))" + (tooNarrow ? ", too narrow to read after shrinking" : "")
+    }
+
+    /// "Remove picture 1". `index` is 0-based.
+    public static func removeLabel(index: Int) -> String { "Remove picture \(index + 1)" }
+
+    /// "Message with 2 pictures, Delivered".
+    public static func rowLabel(count: Int, status: String) -> String {
+        "Message with \(PictureCountText.text(count)), \(status)"
+    }
+
+    private static func sourceWords(_ source: ImageSource) -> String {
+        switch source {
+        case .appScreen: return "screen capture"
+        case .photo:     return "from Photos"
+        case .pasted:    return "pasted"
+        }
+    }
+
+    private static func megabytes(_ bytes: Int) -> String {
+        String(format: "%.1f", Double(bytes) / 1_048_576)
     }
 }
 

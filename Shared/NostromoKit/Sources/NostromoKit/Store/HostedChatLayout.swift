@@ -359,7 +359,8 @@ extension DaemonTurn {
     /// The same turn with other blocks.
     func withBlocks(_ blocks: [DaemonTurnBlock]) -> DaemonTurn {
         DaemonTurn(id: id, userInput: userInput, timestamp: timestamp, blocks: blocks, isComplete: isComplete,
-                   origin: origin, userParts: userParts, sentFrom: sentFrom)
+                   origin: origin, userParts: userParts, sentFrom: sentFrom,
+                   imageCount: imageCount)
     }
 }
 

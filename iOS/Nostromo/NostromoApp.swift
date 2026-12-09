@@ -31,6 +31,12 @@ struct NostromoApp: App {
 struct RootView: View {
     @EnvironmentObject var session: AppSession
     @State private var pairingAgain = false
+    /// What the app presents above every chat (each registered with `.appCover`): an approval card
+    /// under any of them is not being read. Every chat is handed the read-only `\.appCoverUp`.
+    @StateObject private var appCovers = ChatCovers()
+
+    private var pairingLinkUp: Bool { session.phase == .paired && session.pendingLink != nil }
+    private var linkErrorUp: Bool { session.linkError != nil }
 
     var body: some View {
         Group {
@@ -66,19 +72,23 @@ struct RootView: View {
         }
         // A pairing link opened while already paired lands on the confirmation step.
         .fullScreenCover(isPresented: Binding(
-            get: { session.phase == .paired && session.pendingLink != nil },
+            get: { pairingLinkUp },
             set: { if !$0 { session.pendingLink = nil } }
         )) {
             PairingFlowView(session: session, link: session.pendingLink) { session.pendingLink = nil }
         }
+        .appCover(pairingLinkUp)
         .alert("Can't use that link", isPresented: Binding(
-            get: { session.linkError != nil },
+            get: { linkErrorUp },
             set: { if !$0 { session.linkError = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(session.linkError ?? "")
         }
+        .appCover(linkErrorUp)
+        .environment(\.appCovers, appCovers)
+        .environment(\.appCoverUp, appCovers.anyUp)
     }
 }
 
@@ -104,6 +114,7 @@ struct PushGate<Content: View>: View {
                     PushItemView(payload: payload).environmentObject(push).environmentObject(store)
                 }
             }
+            .appCover(push.tapped != nil)
     }
 }
 
@@ -166,6 +177,11 @@ struct ContentView: View {
         ApprovalRoute.Delivery.criticalPromptActive(
             unlocking: store.actSession.state == .unlocking, grantOffered: store.deviceActStore.actionableOffer != nil,
             pairingConfirmation: session.pendingLink != nil, allowFaceIDUp: store.actSession.allowPromptUp)
+    }
+
+    /// The decision the sheet presents: the first one not closed on this phone.
+    private var presentedDecision: PendingDecision? {
+        store.pendingDecisions.first { !locallyClosedDecisions.contains($0.requestId) }
     }
 
     private var decisionSheetUp: Bool {
@@ -233,7 +249,7 @@ struct ContentView: View {
         // container (the recycle-and-re-arm shape that forced
         // TurnInteractionStore into existence on macOS for AskQuestionView).
         .sheet(item: Binding<PendingDecision?>(
-            get: { store.pendingDecisions.first { !locallyClosedDecisions.contains($0.requestId) } },
+            get: { presentedDecision },
             set: { newValue in
                 // SwiftUI calls this setter when the PRESENTATION wants to
                 // write the binding back to nil — i.e. the operator swiped
@@ -283,6 +299,7 @@ struct ContentView: View {
             // even if `pendingDecisions` mutates immediately afterward.
             .onAppear { presentedDecisionRequestId = request.requestId }
         }
+        .appCover(presentedDecision != nil)
     }
 
     /// The one place `DecisionStore.claimAnswer` and `DaemonStore.answerDecision`
@@ -342,6 +359,7 @@ private struct SessionsTab: View {
             DeviceSettingsView()
                 .environmentObject(session)
         }
+        .appCover(showSettings)
     }
 }
 

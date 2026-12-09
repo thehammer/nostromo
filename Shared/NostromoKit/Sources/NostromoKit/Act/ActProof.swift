@@ -25,6 +25,8 @@ public enum ActKind: String, Equatable {
     case answer
     /// Allow once or Deny of a waiting tool-permission prompt.
     case approve
+    /// A send that carries pictures (the text-only send stays `send`).
+    case sendImages = "send_images"
 }
 
 public enum ActProof {
@@ -48,6 +50,17 @@ public enum ActProof {
 
     /// `send`: the text, UTF-8.
     public static func sendBody(text: String) -> Data { Data(text.utf8) }
+
+    /// `send_images`: `"nostromo-act-send-images/1\n{count}\n"`, one `"{media_type}\t{source}\t{byte_len}\t{sha256_b64url}\n"`
+    /// per picture in order (of the decoded bytes), then the text.
+    public static func sendImagesBody(text: String, images: [PreparedImage]) -> Data {
+        var body = "nostromo-act-send-images/1\n\(images.count)\n"
+        for image in images {
+            body += "\(image.mediaType)\t\(image.source.rawValue)\t\(image.byteCount)\t\(image.sha256)\n"
+        }
+        body += text
+        return Data(body.utf8)
+    }
 
     /// `stop`: the turn id, or nothing.
     public static func stopBody(turnId: String?) -> Data { Data((turnId ?? "").utf8) }

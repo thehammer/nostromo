@@ -53,6 +53,7 @@ struct TurnCard: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                     }
+                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
                     Text("sent together")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -62,17 +63,21 @@ struct TurnCard: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
-            } else if !turn.userInput.isEmpty {
+            } else if !turn.userInput.isEmpty || turn.imageCount > 0 {
                 // User message
                 VStack(alignment: .trailing, spacing: 2) {
-                    HStack {
-                        Spacer()
-                        Text(turn.userInput)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(0.15))
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    // A message that is only pictures has no bubble, only the chip.
+                    if !(turn.userInput == ActCopy.imageOnlyText && turn.imageCount > 0) && !turn.userInput.isEmpty {
+                        HStack {
+                            Spacer()
+                            Text(turn.userInput)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.accentColor.opacity(0.15))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
                     }
+                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
                     if let other = sentFromName {
                         Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
                     }
@@ -382,5 +387,16 @@ struct BlockView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
+    }
+}
+
+/// "1 picture" under a message that came with pictures. Only the count: the bytes never come back.
+private struct PictureChip: View {
+    let count: Int
+
+    var body: some View {
+        Label(PictureCountText.text(count), systemImage: "photo")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 }

@@ -96,6 +96,10 @@ public enum ActRefusalReason: String, Equatable {
     case sessionEnded = "session_ended"
     case mayHaveReached = "may_have_reached"
     case malformed
+    // Pictures in a send.
+    case tooManyImages = "too_many_images"
+    case imageTooLarge = "image_too_large"
+    case imageUnreadable = "image_unreadable"
     // Approval answers (`device_act_approve`).
     case approvalsOff = "approvals_off"
     case requestChanged = "request_changed"
@@ -410,6 +414,13 @@ extension ServerMsg {
         let tag: String
         let open: Bool
         let approvals: String?
+        let images: ImagesWrapper?
+    }
+    private struct ImagesWrapper: Decodable {
+        let max_images: Int
+        let max_image_bytes: Int
+        let max_total_bytes: Int
+        let max_edge_px: Int
     }
     private struct CardFrameWrapper: Decodable {
         let tag: String
@@ -529,7 +540,12 @@ extension ServerMsg {
                 state: StallState(wire: m.state)))
         case "session_device_gate":
             guard let m = try? dec.decode(GateWrapper.self, from: data) else { return .unknown }
-            return .sessionDeviceGate(tag: m.tag, open: m.open, approvals: ApprovalsGate(wire: m.approvals))
+            let images = m.images.map {
+                ImageLimitsWire(maxImages: $0.max_images, maxImageBytes: $0.max_image_bytes,
+                                maxTotalBytes: $0.max_total_bytes, maxEdgePx: $0.max_edge_px)
+            }
+            return .sessionDeviceGate(tag: m.tag, open: m.open, approvals: ApprovalsGate(wire: m.approvals),
+                                      images: images)
         case "session_approval_card":
             guard let m = try? dec.decode(CardFrameWrapper.self, from: data) else { return .unknown }
             let c = m.card

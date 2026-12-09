@@ -168,4 +168,39 @@ final class DaemonStoreActRetentionTests: XCTestCase {
         XCTAssertTrue(first.messages.isEmpty)
         XCTAssertEqual(first.draft, "")
     }
+
+    // MARK: - Memory pressure drops picture bytes of chats that are not on screen
+
+    func testMemoryPressureDropsThePictureBytesOfAChatThatIsNotOnScreenAndNeverOfTheCurrentOne() async throws {
+        let rig = try await makeRig()
+        rig.transport.features = ["act", "device_act_images_v1"]
+        let gate = ImageLimitsWire(maxImages: 3, maxImageBytes: 1_048_576, maxTotalBytes: 1_572_864, maxEdgePx: 2048)
+        func picture(_ fill: UInt8) -> PreparedImage { ImageFixtures.prepared(bytes: 2_000, fill: fill) }
+
+        // Chat 1 sends a picture message and is left; it is kept because the message is in flight.
+        let left = rig.store.hostedChatActions(host: "studio", tag: "cody-1")
+        left.update(chatCurrent: true, gateOpen: true)
+        left.update(imageLimits: gate)
+        XCTAssertEqual(left.attach(picture(1)), .attached)
+        XCTAssertEqual(left.send(text: "look"), .started)
+        await actEventually("the message appears in cody-1") { !left.messages.isEmpty }
+        XCTAssertTrue(try XCTUnwrap(left.messages.first).envelope.carriesImageData, "the premise")
+
+        // Chat 2 is the one on screen: a picture message in flight and another picture waiting.
+        let current = rig.store.hostedChatActions(host: "studio", tag: "cody-2")
+        current.update(chatCurrent: true, gateOpen: true)
+        current.update(imageLimits: gate)
+        XCTAssertEqual(current.attach(picture(2)), .attached)
+        XCTAssertEqual(current.send(text: "look"), .started)
+        await actEventually("the message appears in cody-2") { !current.messages.isEmpty }
+        XCTAssertEqual(current.attach(picture(3)), .attached)
+        XCTAssertEqual(rig.store.retainedChatCount, 1, "the premise: cody-1 is kept, cody-2 is on screen")
+
+        rig.store.memoryPressure()
+
+        XCTAssertFalse(try XCTUnwrap(left.messages.first).envelope.carriesImageData, "the chat left behind let go")
+        XCTAssertEqual(try XCTUnwrap(left.messages.first).images.count, 1, "its thumbnails stay")
+        XCTAssertTrue(try XCTUnwrap(current.messages.first).envelope.carriesImageData, "the current chat is untouched")
+        XCTAssertEqual(current.imageTray.images.count, 1, "and so is its tray")
+    }
 }
