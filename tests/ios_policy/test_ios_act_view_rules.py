@@ -39,6 +39,7 @@ BLOCKS = os.path.join(VIEWS, "TranscriptBlocks.swift")
 IMAGE_TRAY = os.path.join(VIEWS, "ComposerImageTray.swift")
 ATTACH = os.path.join(VIEWS, "ComposerAttachButton.swift")
 CAPTURE = os.path.join(APP_DIR, "ScreenCapture.swift")
+APP_FILE = os.path.join(APP_DIR, "NostromoApp.swift")
 
 # Hidden ways to act on a view that are not a visible control.
 HIDDEN_ACTIONS = re.compile(
@@ -588,6 +589,7 @@ def withdraw_violations(files):
 # Covers, the box's place and the resend cap
 # --------------------------------------------------------------------------
 
+FOCUS_LIST = os.path.join(VIEWS, "FocusListView.swift")
 CHAT_COVER_HOME = os.path.join(VIEWS, "ChatCover.swift")
 RUST_PRIMARY = os.path.join(REPO_ROOT, "src", "ipc", "act", "primary.rs")
 SEND_STATE = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "NostromoKit", "Act", "ActSendState.swift")
@@ -667,6 +669,194 @@ def chat_cover_wiring_violations(source):
         out.append("the chat view takes the area from ConversationScroll.cardVisibleArea( directly, past the covers")
     if not re.search(r"\.environment\(\s*\\\.chatCovers\s*,", code):
         out.append("the chat view does not put .environment(\\.chatCovers, ...) on the chat")
+    return out
+
+
+# What can be on screen around a pushed hosted chat, and so is a cover over it that the chat cannot
+# see (it is presented above the chat, or drawn beside it): the chat's ANCESTORS, the modifiers they
+# apply, and the views drawn beside the tabs.
+SCOPE_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final)\s+)*(?:struct|class)\s+(\w+)"
+                        r"\s*(?:<[^>\n]*>)?\s*:\s*([^{\n]*)\{", re.M)
+SCOPE_PROTOCOLS = {"View", "ViewModifier", "App", "Scene"}
+# These are drawn in a VStack above or inside content, so they push content and cover nothing. A banner
+# drawn OVER content (an overlay, a ZStack) must register with `.appCover(...)` like any presentation.
+IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner"}
+_CONDITION_WORDS = {"if", "else", "let", "var", "case", "nil", "true", "false", "self", "in", "guard"}
+
+
+def _type_spans(files):
+    """({type name: (file name, start, end, protocols)}, {file name: code}) for every struct/class that
+    conforms to View, ViewModifier, App or Scene (generic parameters allowed)."""
+    spans, codes = {}, {}
+    for name, source in sorted(files.items()):
+        code = codes[name] = code_of(source)
+        for m in SCOPE_TYPE.finditer(code):
+            protocols = SCOPE_PROTOCOLS & set(re.findall(r"[\w.]+", re.split(r"\bwhere\b", m.group(2))[0]))
+            end = balanced(code, m.end() - 1)
+            if protocols and end > 0:
+                spans.setdefault(m.group(1), (name, m.start(), end, protocols))
+    return spans, codes
+
+
+def _mentions(text, name):
+    return re.search(r"(?<![\w.])%s\b" % re.escape(name), text) is not None
+
+
+def app_cover_scope(files, root="HostedChatView"):
+    """[(file name, type name, start, end)] of every type that can be on screen around a pushed hosted chat:
+    (a) ANCESTORS: View / ViewModifier / App / Scene types whose body names `root` or an ancestor,
+        transitively (never `root` itself);
+    (a') a view that wraps an ancestor in its trailing closure (`PushGate(...) { ContentView() }`);
+    (b) every ViewModifier named in an ancestor (`.modifier(ActGrantPresenter(...))`);
+    (c) BESIDE THE CHAT: pragmatic, not general: the view types named in `ContentView`'s `body` before
+        `tabs` (its VStack of banners above the tab view, which stay on screen beside a pushed chat), and
+        transitively the view types those name (ActAlarmBanner -> WithdrawButton)."""
+    spans, codes = _type_spans(files)
+    text = {t: codes[f][s:e] for t, (f, s, e, _p) in spans.items()}
+    words = {t: set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", x)) for t, x in text.items()}
+    ancestors, grew = set(), True
+    while grew:
+        grew = False
+        for t in spans:
+            if t != root and t not in ancestors and (({root} | ancestors) - {t}) & words[t]:
+                ancestors.add(t)
+                grew = True
+    scope = set(ancestors)
+    # (a') a wrapper hands an ancestor to its trailing closure: `PushGate(...) { ContentView() }`
+    for a in ancestors:
+        for t in words[a] & set(spans):
+            for m in re.finditer(r"(?<![\w.])%s\s*[({]" % re.escape(t), text[a]):
+                group = text[a][m.end() - 1:_group_extent(text[a], m.end() - 1)]
+                if t != root and t != a and any(_mentions(group, n) for n in ancestors if n != t):
+                    scope.add(t)
+    scope |= {t for t, (_f, _s, _e, p) in spans.items()
+              if "ViewModifier" in p and t != root and any(t in words[a] for a in ancestors)}
+    body = re.search(r"\bvar\s+body\s*:\s*some\s+View\s*\{", text.get("ContentView", ""))
+    if body:
+        content = text["ContentView"]
+        inner = content[body.end():balanced(content, body.end() - 1)]
+        tabs_use = re.search(r"\btabs\b", inner)
+        before = set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", inner[:tabs_use.start()])) if tabs_use else set()
+        queue = [t for t in spans if t != root and t in before]
+        while queue:
+            t = queue.pop()
+            if t in scope:
+                continue
+            scope.add(t)
+            queue += [n for n in words[t] & set(spans) if n != root and n != t and n not in scope]
+    scope.discard(root)
+    return sorted((spans[t][0], t, spans[t][1], spans[t][2]) for t in scope)
+
+
+def _presentation_state(args):
+    """The named state a presentation is driven by: `$name`, or `Binding(get: { name })` /
+    `get: { name != nil }` (name may be dotted). None when it is an inline expression."""
+    bound = BOUND_NAME.search(args)
+    if bound:
+        return bound.group(1)
+    got = re.search(r"\bget\s*:\s*\{\s*([A-Za-z_][\w.]*)(?:\s*!=\s*nil)?\s*\}", args)
+    return got.group(1) if got else None
+
+
+def _registers(state, cover_args):
+    return any(re.search(r"(?<![\w.$])%s(?!\w)" % re.escape(state), a) for a in cover_args)
+
+
+def _innermost(spans_of_file, index):
+    inside = [s for s in spans_of_file if s[2] <= index < s[3]]
+    return min(inside, key=lambda s: s[3] - s[2]) if inside else None
+
+
+def _group_extent(code, i):
+    """The end of the `(...)` / `{...}` groups (trailing closures) that start at `code[i]`."""
+    while True:
+        j = i
+        while j < len(code) and code[j] in " \t":
+            j += 1
+        if j < len(code) and code[j] in "({":
+            end = balanced(code, j)
+            if end < 0:
+                return len(code)
+            i = end
+            continue
+        return i
+
+
+def app_cover_violations(files, scope=None):
+    """`files`: {file name: source}. In every type that can be on screen around a pushed hosted chat
+    (`app_cover_scope`): each presentation is driven by a NAMED state, and the same type registers that
+    state with `.appCover(...)`; and nothing is drawn over content unregistered (a non-allowlisted
+    `...Banner`, an `.overlay`, a `ZStack`) unless an `if` condition around or inside it is registered."""
+    scope = app_cover_scope(files) if scope is None else scope
+    if not scope:
+        return ["the scope is empty: the scan is stale"]
+    codes = {name: code_of(source) for name, source in files.items()}
+    by_file = {}
+    for entry in scope:
+        by_file.setdefault(entry[0], []).append(entry)
+    out = []
+    for name, entries in sorted(by_file.items()):
+        code = codes[name]
+
+        def cover_args(entry, code=code):
+            opens = [entry[2] + m.end() - 1 for m in re.finditer(r"\.appCover\(", code[entry[2]:entry[3]])]
+            return [code[i:balanced(code, i)] for i in opens]
+
+        for m in PRESENTATION.finditer(code):
+            entry = _innermost(entries, m.start())
+            if not entry:
+                continue
+            kind = m.group(1) or m.group(2)
+            end = balanced(code, m.end() - 1)
+            state = _presentation_state(code[m.end() - 1:end]) if end > 0 else None
+            if state is None:
+                out.append("%s: %s: .%s( is not driven by a named state (a $binding, or Binding(get: { name })), "
+                           "so it cannot be registered" % (name, entry[1], kind))
+            elif not _registers(state, cover_args(entry)):
+                out.append("%s: %s: .%s( on %s has no .appCover(%s ...)" % (name, entry[1], kind, state, state))
+        hits = [(m.start(), "an overlay", m.end() - 1) for m in re.finditer(r"\.overlay\s*[({]", code)]
+        hits += [(m.start(), "a ZStack", m.end() - 1) for m in re.finditer(r"(?<![\w.])ZStack\s*[({]", code)]
+        hits += [(m.start(), "%s drawn" % m.group(1), None) for m in re.finditer(r"(?<![\w.])(\w+Banner)(?=[ \t]*[({])", code)
+                 if m.group(1) not in IN_FLOW_BANNERS]
+        for start, what, opener in hits:
+            entry = _innermost(entries, start)
+            if not entry:
+                continue
+            headers = [h for h in enclosing_headers(code, start) if re.match(r"(?:else )?if\b", h)]
+            if opener is not None:
+                inside = code[opener:_group_extent(code, opener)]
+                headers += [h for h in re.findall(r"\bif\s+([^{]*)\{", inside)]
+            idents = {i for h in headers for i in re.findall(r"[A-Za-z_][\w.]*", h) if i not in _CONDITION_WORDS}
+            if not any(_registers(i, cover_args(entry)) for i in idents):
+                out.append("%s: %s: %s over content with no .appCover(...) for the condition that shows it" % (name, entry[1], what))
+    return out
+
+
+def app_cover_wiring_violations(chat_view_source, app_source):
+    """The chat asks `ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)` and reads the app's fact from
+    the environment; RootView owns the app's `ChatCovers` and puts both on the tree."""
+    chat = code_of(chat_view_source)
+    out = []
+    if not re.search(r"@Environment\(\s*\\\.appCoverUp\s*\)", chat):
+        out.append("the chat view does not declare @Environment(\\.appCoverUp)")
+    uses = [m.start() for m in re.finditer(r"\bApprovalEndVisibility\.cardArea\(", chat)]
+    if not uses:
+        out.append("the chat view derives the card's area without ApprovalEndVisibility.cardArea(")
+    for u in uses:
+        args = chat[u:balanced(chat, chat.index("(", u))]
+        if not re.search(r"\bcoverUp\s*:\s*ChatCovers\.coverUp\(\s*chat\s*:\s*covers\.anyUp\s*,\s*app\s*:\s*appCoverUp\s*\)", args):
+            out.append("cardArea( is not given coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)")
+    spans, codes = _type_spans({"NostromoApp.swift": app_source})
+    if "RootView" not in spans:
+        return out + ["NostromoApp.swift has no RootView: the scan is stale"]
+    _f, start, end, _p = spans["RootView"]
+    root = codes["NostromoApp.swift"][start:end]
+    if not re.search(r"@StateObject\s+(?:private\s+)?var\s+appCovers\s*=\s*ChatCovers\(\)", root):
+        out.append("RootView does not own the app's ChatCovers (@StateObject private var appCovers = ChatCovers())")
+    if not re.search(r"\.environment\(\s*\\\.appCovers\s*,\s*appCovers\s*\)", root):
+        out.append("RootView does not put .environment(\\.appCovers, appCovers) on its body")
+    if not re.search(r"\.environment\(\s*\\\.appCoverUp\s*,\s*appCovers\.anyUp\s*\)", root):
+        out.append("RootView does not put .environment(\\.appCoverUp, appCovers.anyUp) on its body")
     return out
 
 
@@ -828,6 +1018,22 @@ class RealTreeTests(unittest.TestCase):
 
     def test_the_chat_view_hands_the_cards_the_area_the_covers_shrink_and_carries_the_covers(self):
         self.assertEqual(chat_cover_wiring_violations(_read(CHAT_VIEW)), [])
+
+    def test_the_app_cover_scope_names_every_type_that_can_be_on_screen_around_a_pushed_chat(self):
+        files = app_view_sources()
+        types = {t for _f, t, _s, _e in app_cover_scope(files)}
+        for needed in ("NostromoApp", "RootView", "PushGate", "ContentView", "SessionsTab", "QueueTab", "FocusListView",
+                       "MotherQueueView", "MergedQueueList", "ActGrantPresenter", "ActAlarmBanner", "WithdrawButton"):
+            self.assertIn(needed, types, "the scope walk is stale")
+        for inside_the_chat in ("HostedChatView", "HostedChatComposer", "ComposerAttachButton", "ApprovalCardView",
+                                "OutgoingMessageRow"):
+            self.assertNotIn(inside_the_chat, types)
+
+    def test_every_presentation_above_or_beside_the_chat_is_registered_with_the_app_covers(self):
+        self.assertEqual(app_cover_violations(app_view_sources()), [])
+
+    def test_the_chat_asks_for_the_chat_and_app_covers_and_the_root_provides_the_app_fact(self):
+        self.assertEqual(app_cover_wiring_violations(_read(CHAT_VIEW), _read(APP_FILE)), [])
 
     def test_the_message_box_is_pinned_outside_the_cards_visible_area(self):
         self.assertEqual(box_place_violations(app_view_sources()), [])
@@ -1249,12 +1455,11 @@ class CoverBitesTests(unittest.TestCase):
 
     def test_bites_when_the_chat_view_stops_using_the_cover_aware_area_or_drops_the_environment(self):
         real = _read(CHAT_VIEW)
+        covered = "coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)"
         for old, new in (("ApprovalEndVisibility.cardArea(", "ConversationScroll.cardVisibleArea("),
-                         ("coverUp: covers.anyUp", "coverUp: false"),
+                         (covered, ""),
                          (".environment(\\.chatCovers, covers)", "")):
             mutated = real.replace(old, new)
-            if old == "coverUp: covers.anyUp":
-                mutated = real.replace(old, "")
             self.assertNotEqual(mutated, real, old)
             self.assertTrue(chat_cover_wiring_violations(mutated), old)
 
@@ -1262,6 +1467,83 @@ class CoverBitesTests(unittest.TestCase):
         text = _read(CHAT_COVER_HOME)
         self.assertIn("func chatCover(", text)
         self.assertIn("ChatCovers", text)
+
+
+def mutate_re(path, pattern, new, count=1):
+    real = _read(path)
+    mutated = re.sub(pattern, lambda _m: new, real, count=count)
+    assert mutated != real, "stale mutation: /%s/ not in %s" % (pattern, path)
+    return mutated
+
+
+class AppCoverBitesTests(unittest.TestCase):
+    def files(self, **overrides):
+        base = app_view_sources()
+        base.update(overrides)
+        return base
+
+    def removed(self, path, arg):
+        return mutate_re(path, r"[ \t]*\.appCover\(\s*%s\s*\)[ \t]*" % re.escape(arg), "")
+
+    def test_the_real_tree_is_clean_so_a_bite_below_is_the_mutation(self):
+        self.assertEqual(app_cover_violations(self.files()), [])
+
+    def test_bites_when_any_one_registration_is_removed(self):
+        for path, arg in ((APP_FILE, "pairingLinkUp"), (APP_FILE, "linkErrorUp"), (APP_FILE, "push.tapped != nil"),
+                          (APP_FILE, "showSettings"), (GRANT, "shown != nil"), (GRANT, "confirming"),
+                          (FOCUS_LIST, "hostedSelection != nil")):
+            mutated = self.removed(path, arg)
+            self.assertTrue(app_cover_violations(self.files(**{os.path.basename(path): mutated})), arg)
+
+    def test_REQUIRED_MUTATION_bites_when_the_decision_sheets_registration_is_removed(self):
+        mutated = self.removed(APP_FILE, "presentedDecision != nil")
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(violations)
+        self.assertTrue(any("presentedDecision" in v for v in violations), violations)
+
+    def test_bites_on_a_new_unregistered_sheet_at_the_root_or_in_the_content_view(self):
+        for anchor in (".fullScreenCover(isPresented:", ".modifier(ActGrantPresenter("):
+            mutated = mutate(APP_FILE, anchor, '.sheet(isPresented: $other) { Text("x") }\n        ' + anchor)
+            self.assertTrue(app_cover_violations(self.files(**{"NostromoApp.swift": mutated})), anchor)
+
+    def test_a_new_sheet_passes_once_it_is_registered_by_its_state(self):
+        mutated = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                         '.sheet(isPresented: $other) { Text("x") }\n        .appCover(other)\n        .fullScreenCover(isPresented:')
+        self.assertEqual(app_cover_violations(self.files(**{"NostromoApp.swift": mutated})), [])
+
+    def test_bites_on_a_presentation_driven_by_an_inline_expression(self):
+        mutated = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                         '.sheet(isPresented: Binding(get: { a && b }, set: { _ in })) { Text("x") }\n'
+                         '        .appCover(a)\n        .fullScreenCover(isPresented:')
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(any("not driven by a named state" in v for v in violations), violations)
+
+    def test_bites_on_a_banner_added_to_the_content_views_stack(self):
+        mutated = mutate(APP_FILE, "            tabs\n", "            ScreenshotOfferBanner(offer: offer)\n            tabs\n")
+        self.assertTrue(app_cover_violations(self.files(**{"NostromoApp.swift": mutated})))
+
+    def test_bites_on_a_banner_overlay_added_at_the_root_unless_it_registers(self):
+        overlay = ".overlay(alignment: .top) { if offer { ScreenshotOfferBanner() } }\n        "
+        mutated = mutate(APP_FILE, ".fullScreenCover(isPresented:", overlay + ".fullScreenCover(isPresented:")
+        self.assertTrue(app_cover_violations(self.files(**{"NostromoApp.swift": mutated})))
+        registered = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                            overlay + ".appCover(offer)\n        .fullScreenCover(isPresented:")
+        self.assertEqual(app_cover_violations(self.files(**{"NostromoApp.swift": registered})), [])
+
+    def test_the_in_flow_banners_and_the_focus_lists_top_inset_are_not_covers(self):
+        self.assertEqual(app_cover_violations(self.files()), [])
+        self.assertIn(".safeAreaInset(edge: .top", _read(FOCUS_LIST), "the exemption is stale")
+
+    def test_REQUIRED_MUTATION_bites_when_the_chat_does_not_or_in_the_app_fact(self):
+        mutated = mutate_re(CHAT_VIEW, r"coverUp:\s*ChatCovers\.coverUp\([^)]*\)", "coverUp: covers.anyUp")
+        self.assertTrue(app_cover_wiring_violations(mutated, _read(APP_FILE)))
+
+    def test_bites_when_the_chat_does_not_read_the_app_fact_or_the_root_stops_providing_it(self):
+        chat, app = _read(CHAT_VIEW), _read(APP_FILE)
+        self.assertTrue(app_cover_wiring_violations(
+            mutate_re(CHAT_VIEW, r"@Environment\(\\\.appCoverUp\)", "@Environment(\\.other)"), app))
+        for pattern in (r"\.environment\(\\\.appCovers\s*,[^\n]*\n", r"\.environment\(\\\.appCoverUp\s*,[^\n]*\n"):
+            self.assertTrue(app_cover_wiring_violations(chat, mutate_re(APP_FILE, pattern, "")), pattern)
 
 
 class BoxPlaceBitesTests(unittest.TestCase):

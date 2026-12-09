@@ -79,6 +79,9 @@ private struct HostedChatContent: View {
     /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
     /// it: while one is up the cards are handed an empty area, so their read gate does not run.
     @StateObject private var covers = ChatCovers()
+    /// Whether the app presents something above this chat (a decision, the Act grant, a notification's
+    /// sheet, the pairing cover, Settings, a banner's confirmation): it covers the cards just the same.
+    @Environment(\.appCoverUp) private var appCoverUp
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     /// Cards this screen has already had as the current one: a card that comes back (a reconnect, a
@@ -368,7 +371,7 @@ private struct HostedChatContent: View {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
             .environment(\.approvalVisibleArea,
                          ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
-                                                        coverUp: covers.anyUp))
+                                                        coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)))
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom { latestButton(proxy) }
             }

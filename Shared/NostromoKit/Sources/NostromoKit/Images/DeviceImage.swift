@@ -11,11 +11,12 @@
 // What the pipeline guarantees of its output: a JPEG, longest side at most 1568 px (never
 // upscaled), upright (EXIF orientation applied), opaque (drawn onto white), and with none of the
 // source's metadata: the picture is redrawn into a fresh bitmap and the encoder is given nothing but
-// a quality. What ImageIO still writes of its own is a minimal `{Exif}` (colour space and pixel
-// dimensions), a `{JFIF}` block and the standard sRGB colour profile (the picture is redrawn in
-// sRGB; the profile is the same bytes for every picture, and the source's own profile does not
-// survive). There is no GPS, camera make or model, date, orientation tag or comment
-// (`DeviceImagePipelineTests` reads the output back).
+// a quality. What ImageIO still writes of its own is a minimal `{Exif}` (the colour space tag,
+// sRGB, and the pixel dimensions), a `{JFIF}` block and a 56-byte Photoshop block holding an EMPTY
+// IPTC record and its digest. There is no ICC profile: the picture is redrawn in sRGB and the Exif
+// colour space tag alone says so (which is why ImageIO reads the name "sRGB IEC61966-2.1" back),
+// and the source's own profile does not survive. There is no GPS, camera make or model, date,
+// orientation tag or comment (`DeviceImagePipelineTests` reads the output back).
 
 import Foundation
 import CoreGraphics

@@ -394,8 +394,8 @@ final class DeviceImagePipelineTests: XCTestCase {
                 XCTAssertNil(exif[key as String], "no Exif \(key)", file: file, line: line)
             }
         }
-        // The picture is redrawn in sRGB, so the encoder writes the standard sRGB profile (the same
-        // bytes for every picture); no profile of the source survives.
+        // The picture is redrawn in sRGB and no ICC profile is written: ImageIO reads the name back
+        // from the Exif colour space tag alone. No profile of the source survives.
         let profile = properties[kCGImagePropertyProfileName as String] as? String
         XCTAssertTrue(profile == nil || profile == "sRGB IEC61966-2.1",
                       "no profile but the standard sRGB one: \(String(describing: profile))", file: file, line: line)

@@ -35,6 +35,7 @@ struct FocusListView: View {
         .sheet(item: $hostedSelection) { selection in
             HostedFocusSheet(selection: selection)
         }
+        .appCover(hostedSelection != nil)
         .navigationDestination(item: $hostedChat) { selection in
             HostedChatView(host: selection.host, tag: selection.tag, label: selection.label)
         }

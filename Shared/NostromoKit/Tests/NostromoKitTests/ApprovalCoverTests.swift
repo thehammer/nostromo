@@ -169,6 +169,77 @@ final class ApprovalCoverTests: XCTestCase {
         XCTAssertTrue(covers.anyUp)
     }
 
+    // MARK: - App-level covers (presented above the chat, not by it)
+
+    private func area(chatCover: Bool = false, appCover: Bool = false, latestButtonShown: Bool = false) -> CGRect {
+        ApprovalEndVisibility.cardArea(chat: chat, latestButtonShown: latestButtonShown,
+                                       coverUp: ChatCovers.coverUp(chat: chatCover, app: appCover))
+    }
+
+    func testAChatCoverOrAnAppCoverOrBothCoverTheChatAndNeitherDoesNot() {
+        XCTAssertFalse(ChatCovers.coverUp(chat: false, app: false))
+        XCTAssertTrue(ChatCovers.coverUp(chat: true, app: false))
+        XCTAssertTrue(ChatCovers.coverUp(chat: false, app: true))
+        XCTAssertTrue(ChatCovers.coverUp(chat: true, app: true))
+    }
+
+    func testAnAppLevelCoverAloneLeavesTheCardAnEmptyAreaSoTheEndIsNotVisible() {
+        for shown in [true, false] {
+            let covered = area(appCover: true, latestButtonShown: shown)
+            XCTAssertTrue(covered.isEmpty, "shown=\(shown)")
+            XCTAssertFalse(ApprovalEndVisibility.endIsVisible(marker: endMarker, textBox: box, visibleArea: covered))
+        }
+    }
+
+    func testAChatLevelCoverAloneLeavesTheCardAnEmptyArea() {
+        XCTAssertTrue(area(chatCover: true).isEmpty)
+    }
+
+    func testBothCoversLeaveTheCardAnEmptyArea() {
+        XCTAssertTrue(area(chatCover: true, appCover: true).isEmpty)
+    }
+
+    func testWithNeitherCoverTheCardAreaIsExactlyTheRealLatestAwareArea() {
+        for shown in [true, false] {
+            XCTAssertEqual(area(latestButtonShown: shown),
+                           ConversationScroll.cardVisibleArea(chat: chat, latestButtonShown: shown), "shown=\(shown)")
+        }
+    }
+
+    func testAnAppCoverAppearingAt600msRestartsTheSecondAndOnlyAFullFreshSecondAfterItGoesReadsTheCard() {
+        var gate = newGate()
+        report(&gate, area: area(), at: at(0))
+
+        report(&gate, area: area(appCover: true), at: at(600))      // e.g. the decision sheet comes up
+        report(&gate, area: area(), at: at(900))                    // and goes again
+        for ms in [1_000, 1_500, 1_899] {
+            XCTAssertFalse(gate.isRead(digest: digest, at: at(ms)), "\(ms) ms")
+        }
+        XCTAssertTrue(gate.isRead(digest: digest, at: at(1_900)))
+    }
+
+    func testWithAnAppCoverUpTheCardIsNeverReadHoweverLongAndHoweverOftenGeometryIsReported() {
+        var gate = newGate()
+        let covered = area(appCover: true)
+
+        for ms in stride(from: 0, through: 10_000, by: 250) {
+            report(&gate, area: covered, at: at(ms))
+            XCTAssertFalse(gate.isRead(digest: digest, at: at(ms)), "\(ms) ms")
+        }
+        XCTAssertFalse(gate.isRead(digest: digest, at: at(60_000)))
+    }
+
+    func testAnAppCoverUpBeforeTheCardAppearsMeansNotReadWhileUpAndReadOnlyAFullSecondAfterItGoes() {
+        var gate = newGate()
+        report(&gate, area: area(appCover: true), at: at(0))
+        report(&gate, area: area(appCover: true), at: at(3_000))
+        XCTAssertFalse(gate.isRead(digest: digest, at: at(3_000)))
+
+        report(&gate, area: area(), at: at(4_000))                  // the cover goes
+        XCTAssertFalse(gate.isRead(digest: digest, at: at(4_999)))
+        XCTAssertTrue(gate.isRead(digest: digest, at: at(5_000)))
+    }
+
     // MARK: - The composer (the chat's frame is the window minus the header minus the composer)
 
     private let window = CGRect(x: 0, y: 0, width: 390, height: 844)

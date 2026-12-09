@@ -26,6 +26,8 @@ struct WithdrawButton: View {
             } message: {
                 Text(ActGrantCopy.withdrawMessage)
             }
+            // Drawn in `ActAlarmBanner`, beside a chat: the confirmation covers it.
+            .appCover(confirming)
     }
 }
 
@@ -165,6 +167,7 @@ struct ActGrantPresenter: ViewModifier {
                     ActGrantSheet(actStore: actStore, offer: shown, kindName: kindName, onClose: close)
                 }
             }
+            .appCover(shown != nil)
             .onAppear { present() }
             .onChange(of: actStore.actionableOffer) { _, _ in present() }
     }
