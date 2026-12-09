@@ -41,11 +41,26 @@ public enum ComposerRules {
     /// Whether Send (and ⌘Return) may act: the text is sendable (or blank, with pictures in the tray:
     /// the message is then only the pictures), no send of this box is already unlocking, signing or
     /// going out, and the Face ID prompt is not up. Text that is not blank must be sendable on its own.
+    /// Pictures that can no longer go (`picturesSendable` false: the host stopped taking them, or
+    /// they no longer fit its limits) keep Send off until he removes them.
     @MainActor
-    public static func sendEnabled(draft: String, hasImages: Bool, sendInFlight: Bool, unlocking: Bool) -> Bool {
+    public static func sendEnabled(draft: String, hasImages: Bool, picturesSendable: Bool, sendInFlight: Bool,
+                                   unlocking: Bool) -> Bool {
         guard !sendInFlight, !unlocking else { return false }
+        if hasImages && !picturesSendable { return false }
         if hasImages && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
         return canSend(draft)
+    }
+}
+
+/// Whether a chat offers pictures at all. "This screen" captures the whole window, so it must never
+/// be offered where a work host's content could be in it; the rule says so by name rather than
+/// leaning on a work host never sending the gate's `images`.
+public enum PictureRules {
+    /// True only when the chat's host is personal (`nil`, a host never heard from, counts as work)
+    /// AND pictures may be attached now.
+    public static func offersAttach(hostEgress: HostEgress?, attach: HostedChatActions.AttachAvailability) -> Bool {
+        hostEgress == .personal && attach == .ok
     }
 }
 
@@ -64,9 +79,13 @@ public enum ImageTrayWords {
         return "\(megabytes(bytes)) MB of \(megabytes(limits.maxTotalBytes)) MB"
     }
 
-    /// "Picture 1 of 2, screen capture" (or "from Photos", "pasted"). `index` is 0-based.
-    public static func itemLabel(index: Int, count: Int, source: ImageSource) -> String {
-        "Picture \(index + 1) of \(count), \(sourceWords(source))"
+    /// Under a picture shrunk past reading (`PreparedImage.isTooNarrowToRead`).
+    public static let tooNarrow = "Too narrow to read after shrinking"
+
+    /// "Picture 1 of 2, screen capture" (or "from Photos", "pasted"), and ", too narrow to read after
+    /// shrinking" when it is. `index` is 0-based.
+    public static func itemLabel(index: Int, count: Int, source: ImageSource, tooNarrow: Bool = false) -> String {
+        "Picture \(index + 1) of \(count), \(sourceWords(source))" + (tooNarrow ? ", too narrow to read after shrinking" : "")
     }
 
     /// "Remove picture 1". `index` is 0-based.

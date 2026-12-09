@@ -217,8 +217,7 @@ struct ApprovalCardView: View {
     /// the text box AND the visible area of the chat; a second there continuously enables Allow.
     private func endMoved() {
         readGate.geometryReported(digest: model.localDigest)
-        let area = visibleArea.isNull ? boxFrame : visibleArea
-        if ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame, visibleArea: area) {
+        if ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame, visibleArea: visibleArea) {
             readGate.endBecameVisible(digest: model.localDigest, at: .now)
         } else {
             readGate.endLeftScreen(digest: model.localDigest, at: .now)

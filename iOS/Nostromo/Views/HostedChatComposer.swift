@@ -17,6 +17,8 @@ import NostromoKit
 struct HostedChatComposer: View {
     @ObservedObject var actions: HostedChatActions
     let host: String
+    /// What the host last said it may do with content: pictures are offered only on a personal one.
+    let hostEgress: HostEgress?
 
     @FocusState private var focused: Bool
     /// What the phone says about a picture it could not take, until the next one is.
@@ -25,12 +27,13 @@ struct HostedChatComposer: View {
     var body: some View {
         let sendEnabled = ComposerRules.sendEnabled(draft: actions.draft,
                                                     hasImages: !actions.imageTray.isEmpty,
+                                                    picturesSendable: actions.trayProblem == nil,
                                                     sendInFlight: actions.sendInFlight,
                                                     unlocking: actions.isUnlocking)
         VStack(alignment: .leading, spacing: 4) {
             ComposerImageTray(actions: actions)
             HStack(alignment: .bottom, spacing: 8) {
-                ComposerAttachButton(actions: actions, notice: $attachNotice)
+                ComposerAttachButton(actions: actions, hostEgress: hostEgress, notice: $attachNotice)
                 TextField("Message", text: $actions.draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.roundedBorder)

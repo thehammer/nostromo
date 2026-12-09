@@ -9,8 +9,13 @@
 // the pasteboard or a log: a picture exists in memory only.
 //
 // What the pipeline guarantees of its output: a JPEG, longest side at most 1568 px (never
-// upscaled), upright (EXIF orientation applied), opaque (drawn onto white), and with NO metadata
-// (the encoder is given nothing but a quality, so no EXIF, GPS or TIFF dictionary survives).
+// upscaled), upright (EXIF orientation applied), opaque (drawn onto white), and with none of the
+// source's metadata: the picture is redrawn into a fresh bitmap and the encoder is given nothing but
+// a quality. What ImageIO still writes of its own is a minimal `{Exif}` (colour space and pixel
+// dimensions), a `{JFIF}` block and the standard sRGB colour profile (the picture is redrawn in
+// sRGB; the profile is the same bytes for every picture, and the source's own profile does not
+// survive). There is no GPS, camera make or model, date, orientation tag or comment
+// (`DeviceImagePipelineTests` reads the output back).
 
 import Foundation
 import CoreGraphics
@@ -50,6 +55,11 @@ public struct DeviceImageLimits: Equatable, Sendable {
     public static let targetEdgePx = 1568
     /// The longest side of the tray's preview.
     public static let thumbnailEdgePx = 168
+    /// A picture shrunk so far that its SHORT side is under this is marked "Too narrow to read after
+    /// shrinking". Why 400: an iPhone draws 12-pt caption text 36 px tall on a 1,170-px-wide screen;
+    /// at 400 px wide that text is about 12 px, the smallest the model reads reliably. A very tall
+    /// screenshot (1,170 x 20,000) shrinks to 92 x 1,568, where every line is a smear.
+    public static let minReadableShortSidePx = 400
 
     public init(maxImages: Int = 3, maxImageBytes: Int = 1_048_576, maxTotalBytes: Int = 1_572_864,
                 maxEdgePx: Int = 2048) {
@@ -72,6 +82,9 @@ public struct DeviceImageLimits: Equatable, Sendable {
 
 /// A picture ready to be signed and sent, with the preview the tray draws.
 public struct PreparedImage: Equatable {
+    /// This picture, as one thing in the tray: two pictures with the same bytes are still two.
+    /// Not part of `==`.
+    public let id: UUID
     /// The JPEG bytes.
     public let data: Data
     public let mediaType: String
@@ -83,9 +96,19 @@ public struct PreparedImage: Equatable {
     public let source: ImageSource
     /// Longest side `DeviceImageLimits.thumbnailEdgePx` (or less for a tiny picture).
     public let thumbnail: CGImage
+    /// The pipeline made it smaller than the picture it was given.
+    public let scaledDown: Bool
+
+    /// Shrunk so far that it cannot be read (`DeviceImageLimits.minReadableShortSidePx`). He may
+    /// still send it; the tray says so.
+    public var isTooNarrowToRead: Bool {
+        scaledDown && min(pixelWidth, pixelHeight) < DeviceImageLimits.minReadableShortSidePx
+    }
 
     init(data: Data, mediaType: String, source: ImageSource, pixelWidth: Int, pixelHeight: Int,
-         thumbnail: CGImage) {
+         thumbnail: CGImage, scaledDown: Bool = false) {
+        self.id = UUID()
+        self.scaledDown = scaledDown
         self.data = data
         self.mediaType = mediaType
         self.pixelWidth = pixelWidth
@@ -121,7 +144,8 @@ public enum DeviceImagePipeline {
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
               width > 0, height > 0 else { throw PrepareError.unreadable }
-        // Never upscale: the cap is the target, the limit and the picture's own longest side.
+        // Never upscale: the cap is the target, the limit and the picture's own longest side. (ImageIO
+        // does not enlarge a thumbnail past the image anyway; the own-side term says so explicitly.)
         let edge = min(DeviceImageLimits.targetEdgePx, limits.maxEdgePx, max(width, height))
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -132,7 +156,7 @@ public enum DeviceImagePipeline {
         guard let scaled = CGImageSourceCreateThumbnailAtIndex(reader, 0, options as CFDictionary) else {
             throw PrepareError.unreadable
         }
-        return try finish(scaled, source: source, limits: limits)
+        return try finish(scaled, source: source, limits: limits, originalLongest: max(width, height))
     }
 
     /// A picture already in memory (a capture of the app's own window).
@@ -141,14 +165,14 @@ public enum DeviceImagePipeline {
         guard image.width > 0, image.height > 0 else { throw PrepareError.unreadable }
         let edge = min(DeviceImageLimits.targetEdgePx, limits.maxEdgePx)
         guard let flat = flatten(image, longestSide: edge) else { throw PrepareError.unreadable }
-        return try finish(flat, source: source, limits: limits)
+        return try finish(flat, source: source, limits: limits, originalLongest: max(image.width, image.height))
     }
 
     // MARK: - Private
 
     /// Draws `image` onto white at no more than `longestSide`, then encodes it, stepping down.
-    private static func finish(_ image: CGImage, source: ImageSource,
-                               limits: DeviceImageLimits) throws -> PreparedImage {
+    private static func finish(_ image: CGImage, source: ImageSource, limits: DeviceImageLimits,
+                               originalLongest: Int) throws -> PreparedImage {
         guard let opaque = flatten(image, longestSide: max(image.width, image.height)) else {
             throw PrepareError.unreadable
         }
@@ -167,7 +191,8 @@ public enum DeviceImagePipeline {
             throw PrepareError.unreadable
         }
         return PreparedImage(data: jpeg, mediaType: "image/jpeg", source: source,
-                             pixelWidth: picture.width, pixelHeight: picture.height, thumbnail: thumbnail)
+                             pixelWidth: picture.width, pixelHeight: picture.height, thumbnail: thumbnail,
+                             scaledDown: max(picture.width, picture.height) < originalLongest)
     }
 
     /// `image` on an opaque white sRGB canvas, scaled down (never up) so its longest side is at most `longestSide`.
@@ -218,6 +243,14 @@ public struct ImageTray: Equatable {
     public var totalBytes: Int { images.reduce(0) { $0 + $1.byteCount } }
     public var isEmpty: Bool { images.isEmpty }
 
+    /// Whether what waits still fits the limits (a gate may lower them after pictures were added).
+    public var fitsLimits: Bool {
+        images.count <= limits.maxImages && totalBytes <= limits.maxTotalBytes
+            && images.allSatisfy {
+                $0.byteCount <= limits.maxImageBytes && max($0.pixelWidth, $0.pixelHeight) <= limits.maxEdgePx
+            }
+    }
+
     @discardableResult
     public mutating func add(_ image: PreparedImage) -> TrayRefusal? {
         if images.count >= limits.maxImages { return .tooMany }
@@ -229,6 +262,11 @@ public struct ImageTray: Equatable {
     public mutating func remove(at index: Int) {
         guard images.indices.contains(index) else { return }
         images.remove(at: index)
+    }
+
+    /// Removes these pictures (by identity), wherever they are; any other picture stays.
+    public mutating func remove(ids: Set<UUID>) {
+        images.removeAll { ids.contains($0.id) }
     }
 
     public mutating func clear() { images = [] }

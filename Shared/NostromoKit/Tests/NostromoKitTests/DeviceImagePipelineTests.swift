@@ -9,6 +9,8 @@
 //   * privacy: no GPS, no camera or date metadata and no orientation tag survives, from a JPEG or a
 //     HEIC; the picture is turned upright by its EXIF orientation first, and transparency is flattened
 //     onto white (a screenshot with a clear background is not black);
+//     the colour profile's name does not survive either; a picture shrunk so far that its short side
+//     is under 400 px is flagged "too narrow to read" (never one that was not shrunk);
 //   * what comes back: JPEG bytes, their size and SHA-256 (base64url, no padding), the source it
 //     came from and a thumbnail whose longest side is 168 px (never larger than the picture);
 //   * garbage is unreadable, never a crash;
@@ -298,6 +300,67 @@ final class DeviceImagePipelineTests: XCTestCase {
         XCTAssertTrue(ImageFixtures.isBlue(ImageFixtures.pixel(image, x: 100, y: 340)), "blue is below")
     }
 
+    // MARK: Too narrow to read
+
+    func testAVeryTallPictureShrunkToFitIsFlaggedTooNarrowToRead() throws {
+        let tall = ImageFixtures.png(ImageFixtures.quadrants(width: 1170, height: 20_000))
+
+        let out = try prepare(tall)
+
+        XCTAssertTrue(out.scaledDown)
+        XCTAssertLessThan(min(out.pixelWidth, out.pixelHeight), DeviceImageLimits.minReadableShortSidePx)
+        XCTAssertTrue((88...96).contains(min(out.pixelWidth, out.pixelHeight)), "about 92: \(out.pixelWidth)")
+        XCTAssertTrue(out.isTooNarrowToRead)
+    }
+
+    func testAPhoneSizedScreenshotShrunkToFitIsNotFlagged() throws {
+        let screenshot = ImageFixtures.png(ImageFixtures.quadrants(width: 1179, height: 2556))
+
+        let out = try prepare(screenshot, source: .appScreen)
+
+        XCTAssertTrue(out.scaledDown, "it was shrunk")
+        XCTAssertFalse(out.isTooNarrowToRead, "but its short side is still about 723")
+    }
+
+    func testASmallPictureThatWasNotShrunkIsNotFlaggedHoweverSmall() throws {
+        let small = ImageFixtures.png(ImageFixtures.quadrants(width: 300, height: 200))
+
+        let out = try prepare(small)
+
+        XCTAssertFalse(out.scaledDown)
+        XCTAssertFalse(out.isTooNarrowToRead, "narrow by its own nature, not by shrinking")
+    }
+
+    func testTheFlagTurnsOnBelowFourHundredPixelsOfShortSideAndNotAtOrAboveIt() throws {
+        XCTAssertEqual(DeviceImageLimits.minReadableShortSidePx, 400)
+        // 1568 is the long side the pipeline aims for, so a 4:1 source is shrunk to ~392 x 1568 and a
+        // 3.5:1 one to ~448 x 1568.
+        let narrow = try prepare(ImageFixtures.png(ImageFixtures.quadrants(width: 780, height: 3_136)))
+        let wider = try prepare(ImageFixtures.png(ImageFixtures.quadrants(width: 900, height: 3_136)))
+
+        XCTAssertLessThan(narrow.pixelWidth, 400)
+        XCTAssertTrue(narrow.isTooNarrowToRead)
+        XCTAssertGreaterThanOrEqual(wider.pixelWidth, 400)
+        XCTAssertFalse(wider.isTooNarrowToRead)
+    }
+
+    func testAScreenCaptureOfAVeryTallPageIsFlaggedToo() throws {
+        let image = ImageFixtures.quadrants(width: 1170, height: 20_000)
+
+        let out = try DeviceImagePipeline.prepare(image: image, source: .appScreen)
+
+        XCTAssertTrue(out.scaledDown)
+        XCTAssertTrue(out.isTooNarrowToRead)
+    }
+
+    func testTheFlagIsNotPartOfAPicturesIdentity() throws {
+        let a = ImageFixtures.prepared(bytes: 100, fill: 3)
+        let b = ImageFixtures.prepared(bytes: 100, fill: 3)
+
+        XCTAssertEqual(a, b, "equality ignores the id")
+        XCTAssertNotEqual(a.id, b.id, "each prepared picture has its own id")
+    }
+
     // MARK: Metadata
 
     private let place: [CFString: Any] = [
@@ -331,6 +394,11 @@ final class DeviceImagePipelineTests: XCTestCase {
                 XCTAssertNil(exif[key as String], "no Exif \(key)", file: file, line: line)
             }
         }
+        // The picture is redrawn in sRGB, so the encoder writes the standard sRGB profile (the same
+        // bytes for every picture); no profile of the source survives.
+        let profile = properties[kCGImagePropertyProfileName as String] as? String
+        XCTAssertTrue(profile == nil || profile == "sRGB IEC61966-2.1",
+                      "no profile but the standard sRGB one: \(String(describing: profile))", file: file, line: line)
         let orientation = properties[kCGImagePropertyOrientation as String] as? Int
         XCTAssertTrue(orientation == nil || orientation == 1, "no orientation survives: \(String(describing: orientation))",
                       file: file, line: line)
@@ -350,6 +418,37 @@ final class DeviceImagePipelineTests: XCTestCase {
         let out = try prepare(tagged)
 
         try assertNoMetadata(in: out.data)
+    }
+
+    /// A Display P3 bitmap, so the file it is written to carries a colour profile of its own.
+    private func profiled(width: Int, height: Int) -> CGImage {
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: p3, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ImageFixtures.fill(context, (1, 0, 0), CGRect(x: 0, y: 0, width: width / 2, height: height))
+        ImageFixtures.fill(context, (0, 0, 1), CGRect(x: width / 2, y: 0, width: width / 2, height: height))
+        return context.makeImage()!
+    }
+
+    func testAJPEGWithItsOwnColourProfileAndEveryTagComesOutInStandardSRGBWithNoTags() throws {
+        var properties = place
+        properties[kCGImageDestinationLossyCompressionQuality] = 0.9
+        let tagged = try XCTUnwrap(ImageFixtures.encode(profiled(width: 800, height: 600), as: .jpeg,
+                                                        properties: properties))
+        let before = try XCTUnwrap(ImageFixtures.properties(of: tagged))
+        XCTAssertEqual(before[kCGImagePropertyProfileName as String] as? String, "Display P3",
+                       "the premise: the input carries its own profile")
+        XCTAssertNotNil(before[kCGImagePropertyGPSDictionary as String], "the premise: the input has a location")
+
+        let out = try prepare(tagged)
+
+        try assertNoMetadata(in: out.data)
+        XCTAssertNotEqual(try XCTUnwrap(ImageFixtures.properties(of: out.data))[kCGImagePropertyProfileName as String]
+                            as? String, "Display P3", "the source's profile does not survive")
+        // Only what describes the pixels may remain: at most a minimal {Exif} (colour space, pixel
+        // dimensions) and a {JFIF} block; assertNoMetadata has checked none of the identifying tags.
+        let after = try XCTUnwrap(ImageFixtures.properties(of: out.data))
+        XCTAssertNil(after[kCGImagePropertyIPTCDictionary as String])
     }
 
     func testAHEICThatCarriesWhereAndWhenItWasTakenComesOutWithNoneOfIt() throws {
@@ -620,5 +719,70 @@ final class ImageTrayTests: XCTestCase {
         XCTAssertEqual(tray.add(picture(400_000, 2)), .tooLargeTogether)
         XCTAssertNil(tray.add(picture(100_000, 3)))
         XCTAssertEqual(tray.add(picture(1, 4)), .tooMany)
+    }
+
+    // MARK: Fits the limits
+
+    private func sized(_ bytes: Int, width: Int, height: Int, _ fill: UInt8 = 1) -> PreparedImage {
+        PreparedImage(data: Data(repeating: fill, count: bytes), mediaType: "image/jpeg", source: .photo,
+                      pixelWidth: width, pixelHeight: height, thumbnail: ImageFixtures.pixelImage())
+    }
+
+    func testAnEmptyTrayFitsAnyLimits() {
+        XCTAssertTrue(ImageTray().fitsLimits)
+        XCTAssertTrue(ImageTray(limits: DeviceImageLimits(maxImages: 0, maxImageBytes: 0, maxTotalBytes: 0,
+                                                          maxEdgePx: 0)).fitsLimits)
+    }
+
+    func testATrayThatWasFilledWithinItsLimitsFits() {
+        var tray = ImageTray()
+        XCTAssertNil(tray.add(sized(500_000, width: 1568, height: 700, 1)))
+        XCTAssertNil(tray.add(sized(500_000, width: 700, height: 2048, 2)))
+
+        XCTAssertTrue(tray.fitsLimits)
+    }
+
+    func testATrayNoLongerFitsWhenTheCountLimitDropsBelowWhatWaits() {
+        var tray = ImageTray()
+        _ = tray.add(picture(1_000, 1)); _ = tray.add(picture(1_000, 2))
+
+        tray.limits = DeviceImageLimits(maxImages: 1)
+
+        XCTAssertFalse(tray.fitsLimits)
+        tray.remove(at: 0)
+        XCTAssertTrue(tray.fitsLimits)
+    }
+
+    func testATrayNoLongerFitsWhenOnePictureIsOverTheNewPerPictureLimit() {
+        var tray = ImageTray()
+        _ = tray.add(picture(900_000, 1))
+
+        tray.limits = DeviceImageLimits(maxImageBytes: 899_999)
+        XCTAssertFalse(tray.fitsLimits)
+
+        tray.limits = DeviceImageLimits(maxImageBytes: 900_000)
+        XCTAssertTrue(tray.fitsLimits, "exactly at the limit fits")
+    }
+
+    func testATrayNoLongerFitsWhenTheTotalLimitDropsBelowWhatWaits() {
+        var tray = ImageTray()
+        _ = tray.add(picture(400_000, 1)); _ = tray.add(picture(400_000, 2))
+
+        tray.limits = DeviceImageLimits(maxTotalBytes: 799_999)
+        XCTAssertFalse(tray.fitsLimits)
+
+        tray.limits = DeviceImageLimits(maxTotalBytes: 800_000)
+        XCTAssertTrue(tray.fitsLimits)
+    }
+
+    func testATrayNoLongerFitsWhenAPicturesLongestSideIsOverTheNewEdgeLimit() {
+        var tray = ImageTray()
+        _ = tray.add(sized(1_000, width: 600, height: 1500))
+
+        tray.limits = DeviceImageLimits(maxEdgePx: 1499)
+        XCTAssertFalse(tray.fitsLimits, "the height counts as much as the width")
+
+        tray.limits = DeviceImageLimits(maxEdgePx: 1500)
+        XCTAssertTrue(tray.fitsLimits)
     }
 }

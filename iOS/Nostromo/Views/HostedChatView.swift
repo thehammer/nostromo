@@ -32,7 +32,7 @@ struct HostedChatView: View {
         Group {
             if let chat, let actions {
                 HostedChatContent(chat: chat, actions: actions, actStore: store.deviceActStore,
-                                  host: host, tag: tag, label: label,
+                                  host: host, tag: tag, label: label, hostEgress: store.hostEgress[host],
                                   hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
                     // A new store (after a wipe or another window's chat) is a new view, so
                     // its scroll position and state start clean.
@@ -68,12 +68,17 @@ private struct HostedChatContent: View {
     let host: String
     let tag: String
     let label: String
+    /// What the host last said it may do with content (nil: never heard from, treated as work).
+    let hostEgress: HostEgress?
     let hasPendingDecision: Bool
 
     @State private var atBottom = true
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
+    /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
+    /// it: while one is up the cards are handed an empty area, so their read gate does not run.
+    @StateObject private var covers = ChatCovers()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     /// Cards this screen has already had as the current one: a card that comes back (a reconnect, a
@@ -97,6 +102,8 @@ private struct HostedChatContent: View {
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // Every cover presented inside the chat (header, conversation, box) reports here.
+        .environment(\.chatCovers, covers)
     }
 
     // MARK: - Footer
@@ -105,7 +112,7 @@ private struct HostedChatContent: View {
     private var footer: some View {
         let availability = actions.canSend
         if availability == .ok {
-            HostedChatComposer(actions: actions, host: host)
+            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)
         } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
                                                    deviceName: actStore.deviceName, host: host,
                                                    actDisabledReason: actStore.actDisabledReason,
@@ -360,7 +367,8 @@ private struct HostedChatContent: View {
             .scrollDismissesKeyboard(.interactively)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
             .environment(\.approvalVisibleArea,
-                         ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom))
+                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
+                                                        coverUp: covers.anyUp))
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom { latestButton(proxy) }
             }

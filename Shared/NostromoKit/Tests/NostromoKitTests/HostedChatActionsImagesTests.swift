@@ -19,7 +19,16 @@
 //   * memory: a message that was delivered or taken back no longer holds picture bytes; one that
 //     finished or was dismissed is gone; one that can still be retried keeps them;
 //   * the draft store never sees a picture, however it is used;
-//   * the words of each picture refusal on a message's status line.
+//   * the words of each picture refusal on a message's status line;
+//   * Retry and the daemon's picture resend cap (the first send plus 2 resends, then "can't be
+//     retried"); a message that may have reached the host stays so whatever a resend does;
+//   * a picture attached while a send is in flight stays for the next message; sent pictures leave the
+//     tray by identity, not by their bytes;
+//   * a pictures-only message that is Not sent puts nothing in the box;
+//   * pictures that wait for a Mac that no longer takes them, or takes fewer or smaller ones, block
+//     Send (the tray is kept so they can be removed) and say why;
+//   * picture bytes are dropped once 110 s pass, once a refusal is final, once the resends are spent
+//     and on memory pressure; the thumbnails a row draws stay.
 
 import XCTest
 import CryptoKit
@@ -653,5 +662,579 @@ final class HostedChatActionsImagesTests: XCTestCase {
         let bytes = (try? Data(contentsOf: url)) ?? Data()
         XCTAssertNil(bytes.range(of: Data("IMAGE-ONLY-MARKER-93ab".utf8)))
         XCTAssertNil(bytes.range(of: Data(String(data.base64EncodedString().prefix(24)).utf8)))
+    }
+
+    // MARK: - Helpers for the sections below
+
+    /// Taps Retry and waits until `count` send frames have gone.
+    private func retryAndWait(_ s: Setup, _ id: String, frames count: Int) async {
+        s.actions.retry(id: id)
+        await actEventually("the envelope has gone \(count) times") { self.sendFrames(s).count == count }
+    }
+
+    private func canRetry(_ s: Setup, _ id: String) throws -> Bool { s.actions.canRetry(try message(s, id)) }
+
+    // MARK: - Retry and the daemon's picture resend cap
+
+    func testThePictureResendCapIsTwo() {
+        XCTAssertEqual(OutgoingMessage.maxPictureResends, 2)
+    }
+
+    func testEveryEnvelopeThatWentOnTheSocketIsCountedAndOneThatDidNotIsNot() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        XCTAssertEqual(try message(s, id).wireSends, 1)
+
+        feed(s, id, .refused, reason: .rateLimited)
+        await retryAndWait(s, id, frames: 2)
+        XCTAssertEqual(try message(s, id).wireSends, 2)
+
+        feed(s, id, .refused, reason: .rateLimited)
+        s.rig.session.lock()
+        s.rig.authenticator.mode = .suspend
+        s.actions.retry(id: id)
+        await actEventually("the prompt is up") { s.rig.authenticator.pendingCount == 1 }
+        await s.rig.setConnected(false)
+        s.rig.authenticator.resumePending(with: SpyContext())
+        await actSettle()
+
+        XCTAssertEqual(try message(s, id).wireSends, 2, "a transmit the client refused does not count")
+        XCTAssertEqual(sendFrames(s).count, 2)
+    }
+
+    func testAPictureMessageIsRetriedAtMostTwiceAndThenRetryIsNotOfferedAndNoFourthFrameGoes() async throws {
+        let failures: [(ActResultState, ActRefusalReason?)] = [(.lost, nil), (.refused, .rateLimited)]
+        for (state, reason) in failures {
+            let s = await makeSetup()
+            let id = try await sendPictures(s, text: "look", [pic(1)])
+            XCTAssertFalse(try message(s, id).resendsSpent)
+
+            feed(s, id, state, reason: reason)
+            XCTAssertTrue(try canRetry(s, id), "the first send failed: both resends are left")
+            await retryAndWait(s, id, frames: 2)
+            feed(s, id, state, reason: reason)
+            XCTAssertFalse(try message(s, id).resendsSpent)
+            XCTAssertTrue(try canRetry(s, id), "one resend left")
+            await retryAndWait(s, id, frames: 3)
+            XCTAssertFalse(try message(s, id).envelope.carriesImageData,
+                           "the last allowed send has gone: the envelope can never go again, so it holds no bytes")
+            feed(s, id, state, reason: reason)
+
+            let spent = try message(s, id)
+            XCTAssertTrue(spent.resendsSpent, "\(state)")
+            XCTAssertFalse(s.actions.canRetry(spent), "\(state)")
+            s.actions.retry(id: id)
+            await actSettle()
+            XCTAssertEqual(sendFrames(s).count, 3, "no fourth frame, however often Retry is tapped (\(state))")
+            s.actions.retry(id: id)
+            await actSettle()
+            XCTAssertEqual(sendFrames(s).count, 3)
+            XCTAssertEqual(s.actions.statusText(for: try message(s, id)), ActCopy.notSentNoRetry)
+            XCTAssertEqual(ActCopy.notSentNoRetry, "Not sent, and it can't be retried")
+            let controls = OutgoingRow.controls(for: try message(s, id), canRetry: try canRetry(s, id))
+            XCTAssertFalse(controls.showsRetry)
+            XCTAssertTrue(controls.showsCopy, "the text can still be copied")
+        }
+    }
+
+    func testAPictureMessageThatMayHaveReachedIsSaidSoNotCantBeRetriedOnceTheResendsAreSpent() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+
+        for frames in 1...3 {
+            feed(s, id, .lost, reason: .mayHaveReached)
+            if frames < 3 {
+                XCTAssertTrue(try canRetry(s, id), "send \(frames) of 3 failed")
+                await retryAndWait(s, id, frames: frames + 1)
+            }
+        }
+
+        XCTAssertTrue(try message(s, id).resendsSpent)
+        XCTAssertFalse(try canRetry(s, id))
+        s.actions.retry(id: id)
+        await actSettle()
+        XCTAssertEqual(sendFrames(s).count, 3)
+        XCTAssertEqual(s.actions.statusText(for: try message(s, id)), ActCopy.mayHaveReached("studio"))
+        XCTAssertEqual(try message(s, id).state, .notSent(.mayHaveReached))
+        let controls = OutgoingRow.controls(for: try message(s, id), canRetry: false)
+        XCTAssertTrue(controls.showsCopy)
+        XCTAssertTrue(controls.dismissNeedsConfirmation)
+        XCTAssertTrue(s.actions.imageTray.isEmpty)
+        XCTAssertEqual(s.actions.draft, "")
+    }
+
+    func testATextMessageHasNoResendCountAndKeepsOfferingRetry() async throws {
+        let s = await makeSetup()
+        XCTAssertEqual(s.actions.send(text: "hello"), .started)
+        await actEventually("the message appears") { !s.actions.messages.isEmpty }
+        let id = try XCTUnwrap(s.actions.messages.first?.id)
+
+        for frames in 1...5 {
+            feed(s, id, .refused, reason: .rateLimited)
+            XCTAssertFalse(try message(s, id).resendsSpent, "after send \(frames)")
+            XCTAssertTrue(try canRetry(s, id), "after send \(frames)")
+            await retryAndWait(s, id, frames: frames + 1)
+        }
+    }
+
+    func testAPictureMessageWithinItsResendsKeepsOfferingRetryAndSaysItsOwnReason() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .refused, reason: .rateLimited)
+
+        XCTAssertTrue(try canRetry(s, id))
+        XCTAssertEqual(s.actions.statusText(for: try message(s, id)),
+                       ActCopy.text(for: .rateLimited, host: "studio", device: "Ada's iPhone"))
+    }
+
+    // MARK: - A message that may have reached the host stays so
+
+    private enum LaterFailure: CaseIterable, CustomStringConvertible {
+        case rateLimited, hostUnreachable, expired, imageTooLarge, sessionEnded, lost, neverReceived, localRefusal
+        var description: String { "\(self)" }
+    }
+
+    /// Sends (`pictures` or text), has the host say it may have reached, retries, then makes the resend
+    /// fail the way `failure` says. Returns the id.
+    private func mayHaveReachedThenResendFails(_ s: Setup, pictures: Bool, _ failure: LaterFailure) async throws -> String {
+        let id: String
+        if pictures {
+            id = try await sendPictures(s, text: "look", [pic(1)])
+        } else {
+            XCTAssertEqual(s.actions.send(text: "look"), .started)
+            await actEventually("the message appears") { !s.actions.messages.isEmpty }
+            id = try XCTUnwrap(s.actions.messages.first?.id)
+        }
+        feed(s, id, .lost, reason: .mayHaveReached)
+        XCTAssertEqual(try message(s, id).state, .notSent(.mayHaveReached))
+        XCTAssertTrue(try canRetry(s, id), "the premise: within the window the same envelope may go")
+
+        if failure == .localRefusal {
+            s.rig.session.lock()
+            s.rig.authenticator.mode = .suspend
+            s.actions.retry(id: id)
+            await actEventually("the prompt is up") { s.rig.authenticator.pendingCount == 1 }
+            await s.rig.setConnected(false)
+            s.rig.authenticator.resumePending(with: SpyContext())
+            await actSettle()
+            return id
+        }
+
+        await retryAndWait(s, id, frames: 2)
+        switch failure {
+        case .rateLimited:     feed(s, id, .refused, reason: .rateLimited)
+        case .hostUnreachable: feed(s, id, .refused, reason: .hostUnreachable)
+        case .expired:         feed(s, id, .refused, reason: .expired)
+        case .imageTooLarge:   feed(s, id, .refused, reason: .imageTooLarge)
+        case .sessionEnded:    feed(s, id, .refused, reason: .sessionEnded)
+        case .lost:            feed(s, id, .lost)
+        case .neverReceived:
+            await s.rig.setConnected(false)     // what was sent and not answered is now in doubt
+            feed(s, id, .neverReceived)
+        case .localRefusal:    break
+        }
+        return id
+    }
+
+    func testAPictureMessageThatMayHaveReachedStaysSoWhateverAResendOfItDoesAndNeverReturnsToTheBox() async throws {
+        for failure in LaterFailure.allCases {
+            let s = await makeSetup()
+
+            let id = try await mayHaveReachedThenResendFails(s, pictures: true, failure)
+
+            XCTAssertEqual(try message(s, id).state, .notSent(.mayHaveReached), "\(failure)")
+            XCTAssertEqual(s.actions.draft, "", "its text is not put in the box (\(failure))")
+            XCTAssertTrue(s.actions.imageTray.isEmpty, "its pictures are not put in the tray (\(failure))")
+            XCTAssertEqual(s.actions.statusText(for: try message(s, id)), ActCopy.mayHaveReached("studio"), "\(failure)")
+        }
+    }
+
+    func testATextMessageThatMayHaveReachedStaysSoWhateverAResendOfItDoesAndNeverReturnsToTheBox() async throws {
+        for failure in LaterFailure.allCases where failure != .imageTooLarge {
+            let s = await makeSetup()
+
+            let id = try await mayHaveReachedThenResendFails(s, pictures: false, failure)
+
+            XCTAssertEqual(try message(s, id).state, .notSent(.mayHaveReached), "\(failure)")
+            XCTAssertEqual(s.actions.draft, "", "its text is not put in the box (\(failure))")
+            XCTAssertTrue(s.actions.imageTray.isEmpty)
+        }
+    }
+
+    func testAMessageThatMayHaveReachedAndIsThenDeliveredByAResendIsDelivered() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .lost, reason: .mayHaveReached)
+        await retryAndWait(s, id, frames: 2)
+
+        feed(s, id, .delivered)
+
+        XCTAssertEqual(try message(s, id).state, .delivered)
+        XCTAssertEqual(s.actions.draft, "")
+        XCTAssertTrue(s.actions.imageTray.isEmpty)
+    }
+
+    // MARK: - A picture attached while a send is in flight
+
+    func testAPictureAttachedWhileTheSendWaitsForFaceIDStaysForTheNextMessageAndIsNotInTheSentOne() async throws {
+        let s = await makeSetup()
+        s.rig.authenticator.mode = .suspend
+        let sent = pic(5)
+        let later = pic(6)
+        XCTAssertEqual(s.actions.attach(sent), .attached)
+        XCTAssertEqual(s.actions.send(text: "look"), .started)
+        await actEventually("the prompt is up") { s.rig.authenticator.pendingCount == 1 }
+
+        XCTAssertEqual(s.actions.attach(later), .attached, "he is already on the next message")
+        s.rig.authenticator.resumePending(with: SpyContext())
+        await actEventually("the message appears") { s.actions.messages.count == 1 }
+
+        let frame = try XCTUnwrap(sendFrames(s).first)
+        let wire = try XCTUnwrap(frame["images"] as? [[String: Any]])
+        XCTAssertEqual(wire.count, 1, "only the picture that was in the tray at the tap")
+        XCTAssertEqual(wire[0]["data"] as? String, sent.data.base64EncodedString())
+        XCTAssertEqual(s.actions.messages[0].images.count, 1)
+        XCTAssertEqual(s.actions.imageTray.images.map(\.id), [later.id], "the later one waits for the next message")
+    }
+
+    func testSentPicturesLeaveTheTrayByIdentityNotByTheirBytes() async throws {
+        let s = await makeSetup()
+        s.rig.authenticator.mode = .suspend
+        let sent = pic(7)
+        let sameBytes = pic(7)
+        XCTAssertEqual(sent, sameBytes, "the premise: equal as pictures")
+        XCTAssertNotEqual(sent.id, sameBytes.id)
+        s.actions.attach(sent)
+        XCTAssertEqual(s.actions.send(text: ""), .started)
+        await actEventually("the prompt is up") { s.rig.authenticator.pendingCount == 1 }
+
+        s.actions.attach(sameBytes)
+        s.rig.authenticator.resumePending(with: SpyContext())
+        await actEventually("the message appears") { s.actions.messages.count == 1 }
+
+        XCTAssertEqual(s.actions.imageTray.images.map(\.id), [sameBytes.id], "the one that was not sent stays")
+    }
+
+    func testARetryTakesOnlyItsOwnPicturesOutOfTheTrayEvenWhenAnotherHasTheSameBytes() async throws {
+        let s = await makeSetup()
+        let first = pic(8)
+        let id = try await sendPictures(s, text: "look", [first])
+        feed(s, id, .refused, reason: .rateLimited)
+        XCTAssertEqual(s.actions.imageTray.images.map(\.id), [first.id], "the premise: it came back")
+        let next = pic(8)
+        XCTAssertEqual(s.actions.attach(next), .attached)
+
+        await retryAndWait(s, id, frames: 2)
+
+        XCTAssertEqual(s.actions.imageTray.images.map(\.id), [next.id], "the next message's picture stays")
+    }
+
+    // MARK: - A pictures-only message that is Not sent puts nothing in the box
+
+    func testAPicturesOnlyMessageThatIsNotSentPutsNothingInTheBoxAndTheDraftStoreNeverSeesTheImageText() async throws {
+        let directory = try actTemporaryDirectory(for: self)
+        let rig = ActRig(features: Self.capable)
+        rig.putAtAct()
+        let (drafts, url) = draftStore(rig, in: directory)
+        let actions = await rig.makeActions(drafts: drafts)
+        actions.update(imageLimits: Self.gate)
+        let s = Setup(rig: rig, actions: actions)
+        let picture = pic(1)
+
+        let id = try await sendPictures(s, [picture])
+        XCTAssertEqual(try message(s, id).text, ActCopy.imageOnlyText)
+        feed(s, id, .refused, reason: .rateLimited)
+
+        XCTAssertEqual(actions.draft, "")
+        XCTAssertEqual(actions.imageTray.images.map(\.id), [picture.id], "the picture itself does come back")
+        drafts.flush()
+        let stored = (try? Data(contentsOf: url)) ?? Data()
+        XCTAssertNil(stored.range(of: Data("(image attached)".utf8)), "never written to the draft store")
+        XCTAssertTrue((drafts.load(host: "studio", tag: "cody-1") ?? "").isEmpty)
+    }
+
+    func testWithTypedTextAndAPictureNotSentPutsTheTypedTextBack() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "hello", [pic(1)])
+
+        feed(s, id, .refused, reason: .rateLimited)
+
+        XCTAssertEqual(s.actions.draft, "hello")
+        XCTAssertEqual(s.actions.imageTray.images.count, 1)
+    }
+
+    func testRemovingTheReturnedPictureOfAPicturesOnlyMessageLeavesNothingToSend() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, [pic(1)])
+        feed(s, id, .refused, reason: .rateLimited)
+        XCTAssertEqual(s.actions.draft, "")
+
+        s.actions.removeImage(at: 0)
+
+        XCTAssertEqual(s.actions.draft, "")
+        let before = sendFrames(s).count
+        XCTAssertEqual(s.actions.send(text: s.actions.draft), .invalid(.empty),
+                       "the literal image text can never be sent from the box")
+        await actSettle()
+        XCTAssertEqual(sendFrames(s).count, before)
+    }
+
+    // MARK: - Pictures the Mac cannot take now
+
+    func testTheTrayHasNoProblemWhenItIsEmptyOrFits() async {
+        let s = await makeSetup()
+        XCTAssertNil(s.actions.trayProblem)
+
+        s.actions.attach(pic(1))
+        s.actions.attach(pic(2))
+
+        XCTAssertNil(s.actions.trayProblem)
+    }
+
+    func testPicturesWaitingForAPrimaryThatStoppedListingThemIsNotTakingPictures() async {
+        let s = await makeSetup()
+        s.actions.attach(pic(1))
+        s.rig.transport.features = ["act"]
+
+        XCTAssertEqual(s.actions.trayProblem, .notTakingPictures)
+    }
+
+    func testPicturesWaitingForAHostThatStoppedTakingThemIsNotTakingPictures() async {
+        let s = await makeSetup()
+        s.actions.attach(pic(1))
+        s.actions.update(imageLimits: nil)
+
+        XCTAssertEqual(s.actions.trayProblem, .notTakingPictures)
+    }
+
+    func testAnEmptyTrayHasNoProblemEvenWhereThePrimaryOrHostDoNotTakePictures() async {
+        let s = await makeSetup(features: ["act"], gate: nil)
+
+        XCTAssertNil(s.actions.trayProblem)
+    }
+
+    func testAGateThatLowersTheCountLeavesTheTrayOverTheLimitsAndSaysSo() async {
+        let s = await makeSetup()
+        s.actions.attach(pic(1)); s.actions.attach(pic(2))
+
+        s.actions.update(imageLimits: ImageLimitsWire(maxImages: 1, maxImageBytes: 1_048_576,
+                                                      maxTotalBytes: 1_572_864, maxEdgePx: 2048))
+
+        XCTAssertEqual(s.actions.trayProblem, .overLimits)
+        XCTAssertFalse(s.actions.imageTray.fitsLimits)
+        XCTAssertEqual(s.actions.imageTray.images.count, 2, "nothing is thrown away")
+    }
+
+    func testAGateThatLowersTheSizeBelowAWaitingPictureLeavesTheTrayOverTheLimits() async {
+        let s = await makeSetup()
+        s.actions.attach(pic(1, bytes: 600_000))
+
+        s.actions.update(imageLimits: ImageLimitsWire(maxImages: 3, maxImageBytes: 500_000,
+                                                      maxTotalBytes: 1_572_864, maxEdgePx: 2048))
+
+        XCTAssertEqual(s.actions.trayProblem, .overLimits)
+    }
+
+    func testSendWithPicturesThatNoLongerFitSendsNothingKeepsTheTrayAndSaysSo() async {
+        let s = await makeSetup()
+        s.actions.attach(pic(1)); s.actions.attach(pic(2))
+        s.actions.update(imageLimits: ImageLimitsWire(maxImages: 1, maxImageBytes: 1_048_576,
+                                                      maxTotalBytes: 1_572_864, maxEdgePx: 2048))
+
+        XCTAssertEqual(s.actions.send(text: "look"), .picturesOverLimits)
+
+        await actSettle()
+        XCTAssertEqual(s.rig.authenticator.callCount, 0, "no prompt")
+        XCTAssertTrue(s.rig.transport.sent.isEmpty)
+        XCTAssertTrue(s.actions.messages.isEmpty)
+        XCTAssertEqual(s.actions.imageTray.images.count, 2, "the tray is kept so he can remove")
+    }
+
+    func testRemovingPicturesUntilTheTrayFitsMakesSendWorkAgainWithThoseThatRemain() async throws {
+        let s = await makeSetup()
+        s.actions.attach(pic(1)); s.actions.attach(pic(2))
+        s.actions.update(imageLimits: ImageLimitsWire(maxImages: 1, maxImageBytes: 1_048_576,
+                                                      maxTotalBytes: 1_572_864, maxEdgePx: 2048))
+        XCTAssertEqual(s.actions.send(text: "look"), .picturesOverLimits)
+
+        s.actions.removeImage(at: 1)
+
+        XCTAssertNil(s.actions.trayProblem)
+        XCTAssertEqual(s.actions.send(text: "look"), .started)
+        await actEventually("the message appears") { !s.actions.messages.isEmpty }
+        XCTAssertEqual(try XCTUnwrap(s.actions.messages.first).envelope.kind, .sendImages)
+        XCTAssertEqual((sendFrames(s).first?["images"] as? [Any])?.count, 1)
+    }
+
+    func testSendWithPicturesTheMacIsNotTakingSendsNothingKeepsTheTrayAndRemovingThemSendsTheTextAlone() async throws {
+        let s = await makeSetup()
+        s.actions.attach(pic(1))
+        s.actions.update(imageLimits: nil)
+
+        XCTAssertEqual(s.actions.send(text: "hello"), .imagesUnavailable(.hostTooOld))
+        await actSettle()
+        XCTAssertTrue(s.rig.transport.sent.isEmpty)
+        XCTAssertEqual(s.actions.imageTray.images.count, 1, "kept")
+
+        s.actions.removeImage(at: 0)
+
+        XCTAssertNil(s.actions.trayProblem)
+        XCTAssertEqual(s.actions.send(text: "hello"), .started)
+        await actEventually("the message appears") { !s.actions.messages.isEmpty }
+        XCTAssertEqual(try XCTUnwrap(s.actions.messages.first).envelope.kind, .send)
+        XCTAssertNil(sendFrames(s).first?["images"])
+    }
+
+    // MARK: - Picture bytes outlive neither the retry window nor a final answer
+
+    func testPictureBytesAreDroppedOnceTheRetryWindowHasPassedAndTheThumbnailsStay() async throws {
+        for trigger in ["checkOverdue", "didBecomeActive"] {
+            let s = await makeSetup()
+            let id = try await sendPictures(s, text: "look", [pic(1), pic(2)])
+            feed(s, id, .refused, reason: .rateLimited)
+            XCTAssertTrue(try message(s, id).envelope.carriesImageData, "the premise")
+
+            s.rig.time.advance(seconds: 111)
+            if trigger == "checkOverdue" { s.actions.checkOverdue() } else { s.actions.didBecomeActive() }
+
+            let after = try message(s, id)
+            XCTAssertFalse(after.envelope.carriesImageData, trigger)
+            XCTAssertFalse(s.actions.canRetry(after), trigger)
+            XCTAssertEqual(after.images.count, 2, "the row still draws its thumbnails (\(trigger))")
+        }
+    }
+
+    func testAMessageThatMayHaveReachedAlsoDropsItsPictureBytesOnceTheWindowHasPassed() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .lost, reason: .mayHaveReached)
+        XCTAssertTrue(try message(s, id).envelope.carriesImageData)
+
+        s.rig.time.advance(seconds: 111)
+        s.actions.checkOverdue()
+
+        XCTAssertFalse(try message(s, id).envelope.carriesImageData)
+        XCTAssertEqual(try message(s, id).state, .notSent(.mayHaveReached))
+        XCTAssertEqual(try message(s, id).images.count, 1)
+    }
+
+    func testPictureBytesAreKeptWithinTheWindow() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .refused, reason: .rateLimited)
+
+        s.rig.time.advance(seconds: 100)
+        s.actions.checkOverdue()
+        s.actions.didBecomeActive()
+
+        XCTAssertTrue(try message(s, id).envelope.carriesImageData)
+        XCTAssertTrue(try canRetry(s, id))
+    }
+
+    func testWhichRefusalsCanNeverSucceedOnResend() {
+        let final: [NotSentReason] = [.revoked, .notAccepted, .expired, .egressMetadata, .slashCommand,
+                                      .fileMention, .tooLong, .empty, .tooManyImages, .imageTooLarge,
+                                      .imageUnreadable]
+        let retriable: [NotSentReason] = [.noConnection, .hostUnreachable, .focusClosed, .rateLimited,
+                                          .stoppedOnHost, .couldNotDeliver, .mayHaveReached]
+        for reason in final { XCTAssertTrue(reason.cannotSucceedOnResend, "\(reason)") }
+        for reason in retriable { XCTAssertFalse(reason.cannotSucceedOnResend, "\(reason)") }
+    }
+
+    func testAPictureMessageRefusedForGoodHoldsNoBytesHasNoRetryAndKeepsItsOwnWords() async throws {
+        let table: [(ActRefusalReason, String)] = [
+            (.imageTooLarge, "Too large for studio: send fewer pictures"),
+            (.tooManyImages, "At most 3 pictures in one message"),
+            (.imageUnreadable, "studio couldn't read a picture"),
+        ]
+        for (reason, words) in table {
+            let s = await makeSetup()
+            let id = try await sendPictures(s, text: "look", [pic(1)])
+
+            feed(s, id, .refused, reason: reason)
+
+            let after = try message(s, id)
+            XCTAssertFalse(after.envelope.carriesImageData, "\(reason)")
+            XCTAssertFalse(s.actions.canRetry(after), "\(reason)")
+            XCTAssertEqual(s.actions.statusText(for: after), words)
+            XCTAssertEqual(after.images.count, 1)
+        }
+    }
+
+    func testAPictureMessageRefusedForGoodStillHasNothingToRetryAfterEverythingElse() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .refused, reason: .revoked)
+
+        XCTAssertFalse(try message(s, id).envelope.carriesImageData)
+        s.actions.retry(id: id)
+        await actSettle()
+        XCTAssertEqual(sendFrames(s).count, 1)
+    }
+
+    func testWhenTheResendsAreSpentTheEnvelopeDropsItsBytesAndThePicturesStillGoBackToAnEmptyTray() async throws {
+        let s = await makeSetup()
+        let picture = pic(1)
+        let id = try await sendPictures(s, text: "look", [picture])
+        feed(s, id, .refused, reason: .rateLimited)
+        await retryAndWait(s, id, frames: 2)
+        feed(s, id, .refused, reason: .rateLimited)
+        await retryAndWait(s, id, frames: 3)
+        XCTAssertFalse(try message(s, id).envelope.carriesImageData, "the last allowed send has gone")
+
+        feed(s, id, .refused, reason: .rateLimited)
+
+        XCTAssertFalse(try message(s, id).envelope.carriesImageData)
+        XCTAssertEqual(s.actions.imageTray.images.map(\.id), [picture.id], "he can still re-attach them as a new message")
+        XCTAssertEqual(try message(s, id).images.count, 1)
+    }
+
+    // MARK: - dropPictureBytes
+
+    func testDroppingPictureBytesClearsTheTrayAndEveryMessagesBytesButKeepsThumbnailsAndTextRetry() async throws {
+        let s = await makeSetup()
+        let pictureId = try await sendPictures(s, text: "look", [pic(1), pic(2)])
+        feed(s, pictureId, .refused, reason: .rateLimited)
+        s.actions.removeImage(at: 1); s.actions.removeImage(at: 0)     // the next message is text only
+        XCTAssertEqual(s.actions.send(text: "plain"), .started)
+        await actEventually("the text message appears") { s.actions.messages.count == 2 }
+        let textId = try XCTUnwrap(s.actions.messages.last?.id)
+        feed(s, textId, .refused, reason: .rateLimited)
+        s.actions.attach(pic(3))
+        XCTAssertFalse(s.actions.imageTray.isEmpty)
+
+        s.actions.dropPictureBytes()
+
+        XCTAssertTrue(s.actions.imageTray.isEmpty)
+        let dropped = try message(s, pictureId)
+        XCTAssertFalse(dropped.envelope.carriesImageData)
+        XCTAssertEqual(dropped.images.count, 2, "thumbnails stay")
+        XCTAssertFalse(s.actions.canRetry(dropped))
+        XCTAssertEqual(s.actions.statusText(for: dropped), ActCopy.notSentNoRetry)
+        XCTAssertTrue(s.actions.canRetry(try message(s, textId)), "a text message has no picture bytes to lose")
+    }
+
+    func testDroppingPictureBytesOfAMessageThatMayHaveReachedKeepsItsOwnStatusLine() async throws {
+        let s = await makeSetup()
+        let id = try await sendPictures(s, text: "look", [pic(1)])
+        feed(s, id, .lost, reason: .mayHaveReached)
+
+        s.actions.dropPictureBytes()
+
+        XCTAssertFalse(try message(s, id).envelope.carriesImageData)
+        XCTAssertFalse(try canRetry(s, id))
+        XCTAssertEqual(s.actions.statusText(for: try message(s, id)), ActCopy.mayHaveReached("studio"))
+        XCTAssertTrue(OutgoingRow.controls(for: try message(s, id), canRetry: false).showsCopy)
+    }
+
+    func testDroppingPictureBytesLeavesTheDraftTextAlone() async {
+        let s = await makeSetup()
+        s.actions.draft = "keep this"
+        s.actions.attach(pic(1))
+
+        s.actions.dropPictureBytes()
+
+        XCTAssertEqual(s.actions.draft, "keep this")
+        XCTAssertTrue(s.actions.imageTray.isEmpty)
     }
 }

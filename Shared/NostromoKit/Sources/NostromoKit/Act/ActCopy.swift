@@ -122,6 +122,27 @@ extension ActCopy {
     public static let atMostThreePictures = "At most 3 pictures in one message"
     public static let picturesTooLargeTogether = "These pictures are too large together: remove one"
     public static let couldNotCaptureScreen = "Couldn't capture the screen"
+    /// A picture that finished loading after attaching was no longer possible here.
+    public static let pictureNotAdded = "That picture wasn't added: pictures can't be added here now"
+    /// Paste offered more pictures than the tray has room for: it took the first ones.
+    public static func tookFirstPictures(_ count: Int) -> String {
+        count == 1 ? "Took the first picture: at most 3 in one message" : "Took the first \(count) pictures: at most 3 in one message"
+    }
+
+    // What the tray says when the pictures waiting can no longer go.
+    public static let notTakingPictures = "This Mac is not taking pictures right now. Remove them to send the text."
+    public static let picturesOverLimits = "This Mac takes fewer or smaller pictures now. Remove some to send."
+
+    /// A message with pictures that is Not sent and can no longer be retried (its resends are used
+    /// up, or its pictures are no longer kept). Its text can still be copied.
+    public static let notSentNoRetry = "Not sent, and it can't be retried"
+
+    public static func text(for problem: TrayProblem) -> String {
+        switch problem {
+        case .notTakingPictures: return notTakingPictures
+        case .overLimits:        return picturesOverLimits
+        }
+    }
 
     /// The sentence for a picture the pipeline or the tray refused.
     public static func text(for error: PrepareError) -> String {

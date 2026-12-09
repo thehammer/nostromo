@@ -60,6 +60,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     private var client: WebSocketClient?
     /// The screen locking ends the Act session (`protectedDataWillBecomeUnavailable`).
     private var protectedDataWatch: AnyCancellable?
+    /// Memory pressure: chats not on screen let go of their pictures.
+    private var memoryWatch: AnyCancellable?
     /// The scene phase as last reported, so a store made after it is told too.
     private var lastScenePhase: ScenePhase = .inactive
     private var stateWatch: AnyCancellable?
@@ -79,6 +81,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
         protectedDataWatch = NotificationCenter.default
             .publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
             .sink { [weak self] _ in self?.store?.protectedDataWillBecomeUnavailable() }
+        memoryWatch = NotificationCenter.default
+            .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in self?.store?.memoryPressure() }
         launch()
     }
 

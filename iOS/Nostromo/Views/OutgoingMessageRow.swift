@@ -85,6 +85,8 @@ struct OutgoingMessageRow: View {
         } message: {
             Text(ActCopy.discardMayHaveReached(actions.host))
         }
+        // The dialog covers the chat: an approval card under it is not being read.
+        .chatCover(confirmingDismiss)
     }
 
     private var isNotSent: Bool {

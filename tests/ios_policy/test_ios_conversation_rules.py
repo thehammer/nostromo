@@ -33,7 +33,7 @@ mutation of the real file, with each mutation asserted to change the text.
 The shape the views must take, spelled out so the rules are not a guessing game:
   * `.textSelection(.enabled)` is a modifier on the `Text` of `BlockView`'s `case .text(` branch;
   * `scrollTo(` is always `proxy.scrollTo(Self.bottomID, ...)`;
-  * `.environment(\\.approvalVisibleArea, ConversationScroll.cardVisibleArea(...))`;
+  * `.environment(\\.approvalVisibleArea, ApprovalEndVisibility.cardArea(...))` (which is `ConversationScroll.cardVisibleArea` unless a cover is up);
   * `.scrollDismissesKeyboard(.interactively)`;
   * `.sensoryFeedback(trigger: ChatFeedback.Snapshot(...)) { ... }`, written exactly once, and
     `.sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(...)) { ... }`, written exactly once.
@@ -273,8 +273,8 @@ def chat_view_latest_violations(source):
     for m in sets:
         args = call_args(code, m.start() + len(".environment"))
         value = args.split(",", 1)[1] if "," in args else ""
-        if not re.match(r"\s*ConversationScroll\.cardVisibleArea\(", value):
-            out.append("approvalVisibleArea is set from %r, not ConversationScroll.cardVisibleArea(" % value.strip()[:50])
+        if not re.match(r"\s*ApprovalEndVisibility\.cardArea\(", value):
+            out.append("approvalVisibleArea is set from %r, not ApprovalEndVisibility.cardArea(" % value.strip()[:50])
     if len(re.findall(r"\bapprovalVisibleArea\b", code)) != len(sets):
         out.append("approvalVisibleArea is named outside the one .environment(...) that sets it")
     return out
@@ -389,7 +389,7 @@ struct HostedChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
             .environment(\.approvalVisibleArea,
-                         ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom))
+                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom, coverUp: covers.anyUp))
             .sensoryFeedback(trigger: ChatFeedback.Snapshot(messages: actions.messages, stop: actions.stopProgress,
                                                             answers: actions.answerProgress)) { old, new in
                 switch ChatFeedback.event(from: old, to: new) {
@@ -513,7 +513,8 @@ class LatestButtonBitesTests(unittest.TestCase):
 
     def test_bites_when_the_visible_area_is_not_the_trimmed_one(self):
         self._bite("HostedChatView.swift",
-                   "ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom)", "visibleArea")
+                   "ApprovalEndVisibility.cardArea(", "ConversationScroll.cardVisibleArea(")
+        self._bite("HostedChatView.swift", "ApprovalEndVisibility.cardArea(", "identityArea(")
 
     def test_bites_when_the_visible_area_is_set_a_second_way(self):
         self._bite("HostedChatView.swift", "private static let bottomID",

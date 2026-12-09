@@ -51,6 +51,19 @@ public enum NotSentReason: Equatable {
             self = .couldNotDeliver
         }
     }
+
+    /// Whether sending the same envelope again cannot succeed: the host refused what it says or who
+    /// sent it, or its time is up. A message with pictures that ends so keeps no picture bytes.
+    public var cannotSucceedOnResend: Bool {
+        switch self {
+        case .revoked, .notAccepted, .expired, .egressMetadata, .slashCommand, .fileMention, .tooLong, .empty,
+             .tooManyImages, .imageTooLarge, .imageUnreadable:
+            return true
+        case .noConnection, .hostUnreachable, .focusClosed, .rateLimited, .stoppedOnHost, .couldNotDeliver,
+             .mayHaveReached:
+            return false
+        }
+    }
 }
 
 public enum SendState: Equatable {
@@ -107,6 +120,22 @@ public struct OutgoingMessage: Identifiable, Equatable {
     /// The ids of the turns in the host's transcript window when the host reported this delivered
     /// (nil until then). Only memory; it is how "the window has moved past" is told.
     var windowAtDelivery: Set<String>? = nil
+    /// What the operator typed (blank for a message that is only pictures, whose `text` is
+    /// "(image attached)"): what goes back in the box when it is Not sent.
+    var typed: String? = nil
+    /// How many times the envelope went onto the socket (a transmit refused here does not count).
+    public internal(set) var wireSends = 0
+    /// The host once said it may have reached it: whatever happens to a resend afterwards, it stays
+    /// "may have reached" and its text and pictures never go back to the box.
+    var mayHaveReached = false
+
+    /// How often the primary forwards a message with pictures again after the first time: the
+    /// daemon's `ACT_MAX_PICTURE_RESENDS` (`src/ipc/act/primary.rs`), which refuses one more with
+    /// `rate_limited`. A text message is not counted here. Kept equal by `tests/ios_policy`.
+    public static let maxPictureResends = 2
+
+    /// A message with pictures whose first send and every allowed resend have gone: Retry is over.
+    public var resendsSpent: Bool { !images.isEmpty && wireSends > Self.maxPictureResends }
 }
 
 /// Whether the operator may send into this focus now, and if not, why (what the box says).

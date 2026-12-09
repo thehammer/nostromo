@@ -1224,6 +1224,12 @@ extension DaemonStore {
         }
     }
 
+    /// The system is short of memory: the chats kept off screen let go of their pictures (tray and
+    /// retry bytes). The chat on screen keeps its tray.
+    public func memoryPressure() {
+        for kept in retainedActions { kept.dropPictureBytes() }
+    }
+
     /// The screen locked (`protectedDataWillBecomeUnavailableNotification`): the Act session ends.
     public func protectedDataWillBecomeUnavailable() {
         actSession.protectedDataWillBecomeUnavailable()

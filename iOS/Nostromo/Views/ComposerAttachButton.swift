@@ -8,10 +8,12 @@
 //     or needed (screenshots are images; the picker is not narrowed to them);
 //   * Paste: the system `PasteButton`, so no paste banner and no read of the pasteboard of our own.
 // Each picture goes through the Kit's pipeline (JPEG, 1568 px, metadata stripped) into the tray;
-// attaching never sends. Shown only when the Kit says pictures can be attached; there is no hidden
-// gesture, context menu, drop target or shortcut. Kept in its own small views so the focus-screen
-// rework can move them. The only views that may name PasteButton / PhotosPicker / drawHierarchy
-// (policy).
+// attaching never sends. Shown only when the Kit's `PictureRules.offersAttach` says so: the chat's
+// host is personal (so "This screen" never captures a work host's content) and pictures can be
+// attached now. There is no hidden gesture, context menu, drop target or shortcut. The popover and
+// the Photos picker each report to the chat's cover source (`.chatCover`), so an approval card under
+// them is not being read. Kept in its own small views so the focus-screen rework can move them. The
+// only views that may name PasteButton / PhotosPicker / drawHierarchy (policy).
 
 import SwiftUI
 import PhotosUI
@@ -20,6 +22,8 @@ import NostromoKit
 
 struct ComposerAttachButton: View {
     @ObservedObject var actions: HostedChatActions
+    /// What the chat's host last said it may do with content.
+    let hostEgress: HostEgress?
     /// What the phone says about a picture it could not take (the composer shows it).
     @Binding var notice: String?
 
@@ -32,7 +36,7 @@ struct ComposerAttachButton: View {
     private enum Pending { case screen, photos }
 
     var body: some View {
-        if actions.attachAvailability == .ok {
+        if PictureRules.offersAttach(hostEgress: hostEgress, attach: actions.attachAvailability) {
             Button {
                 showingMenu = true
             } label: {
@@ -55,8 +59,10 @@ struct ComposerAttachButton: View {
                     // having finished going away.
                     .onDisappear(perform: popoverDismissed)
             }
+            .chatCover(showingMenu)
             .photosPicker(isPresented: $showingPhotos, selection: $picked, maxSelectionCount: room,
                           matching: .images)
+            .chatCover(showingPhotos)
             .onChange(of: picked) { _, items in
                 guard !items.isEmpty else { return }
                 picked = []
@@ -115,14 +121,30 @@ struct ComposerAttachButton: View {
         }
     }
 
+    /// Every picture offered, up to the room left in the tray (and says so when it took only the first).
     private func paste(_ providers: [NSItemProvider]) {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) })
-        else { notice = ActCopy.couldNotReadPicture; return }
+        let offered = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
+        guard !offered.isEmpty else { notice = ActCopy.couldNotReadPicture; return }
+        let left = max(0, actions.imageLimits.maxImages - actions.imageTray.images.count)
+        guard left > 0 else { notice = ActCopy.atMostThreePictures; return }
+        let taken = Array(offered.prefix(left))
         let limits = actions.imageLimits
-        provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-            Task { @MainActor in
-                guard let data else { notice = ActCopy.couldNotReadPicture; return }
+        Task { @MainActor in
+            for provider in taken {
+                guard let data = await Self.loadImageData(provider) else {
+                    notice = ActCopy.couldNotReadPicture
+                    continue
+                }
                 await attach { try DeviceImagePipeline.prepare(data: data, source: .pasted, limits: limits) }
+            }
+            if offered.count > taken.count, notice == nil { notice = ActCopy.tookFirstPictures(taken.count) }
+        }
+    }
+
+    private static func loadImageData(_ provider: NSItemProvider) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                continuation.resume(returning: data)
             }
         }
     }
@@ -135,7 +157,9 @@ struct ComposerAttachButton: View {
             switch actions.attach(prepared) {
             case .attached:             notice = nil
             case .refused(let refusal): notice = ActCopy.text(for: refusal)
-            case .unavailable:          break
+            // Attaching closed while it loaded (the host stopped taking pictures, sending went off):
+            // the picture is dropped, and he is told.
+            case .unavailable:          notice = ActCopy.pictureNotAdded
             }
         } catch let error as PrepareError {
             notice = ActCopy.text(for: error)

@@ -1,9 +1,12 @@
 // Nostromo iOS — ComposerImageTray.swift
 //
 // The pictures waiting to go with the next message, above the text field: each a 56 pt thumbnail
-// with a visible Remove button (no gesture, no context menu), and the total size under them only
-// once it is past 80 % of the cap. Pure drawing of `HostedChatActions.imageTray`; the words are
-// the Kit's (`ImageTrayWords`). Memory only: nothing here writes a picture anywhere.
+// with a visible Remove button (no gesture, no context menu), "Too narrow to read after shrinking"
+// under one shrunk past reading, the total size under them only once it is past 80 % of the cap,
+// and one plain sentence when they can no longer go (the host stopped taking pictures, or lowered
+// its limits): the tray stays so he can remove them. Pure drawing of `HostedChatActions.imageTray`;
+// the words are the Kit's (`ImageTrayWords`, `ActCopy`). Memory only: nothing here writes a picture
+// anywhere.
 
 import SwiftUI
 import NostromoKit
@@ -15,7 +18,7 @@ struct ComposerImageTray: View {
         let images = actions.imageTray.images
         if !images.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 14) {
+                HStack(alignment: .top, spacing: 14) {
                     ForEach(Array(images.enumerated()), id: \.offset) { index, image in
                         item(image, index: index, count: images.count)
                     }
@@ -26,18 +29,39 @@ struct ComposerImageTray: View {
                                                     limits: actions.imageTray.limits) {
                     Text(total).font(.caption).foregroundStyle(.secondary)
                 }
+                if let problem = actions.trayProblem {
+                    Text(ActCopy.text(for: problem))
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
 
     private func item(_ image: PreparedImage, index: Int, count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            thumbnail(image, index: index, count: count)
+            if image.isTooNarrowToRead {
+                Text(ImageTrayWords.tooNarrow)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: 120, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func thumbnail(_ image: PreparedImage, index: Int, count: Int) -> some View {
         Image(decorative: image.thumbnail, scale: 1)
             .resizable()
             .scaledToFit()
             .frame(height: 56)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .accessibilityElement()
-            .accessibilityLabel(ImageTrayWords.itemLabel(index: index, count: count, source: image.source))
+            .accessibilityLabel(ImageTrayWords.itemLabel(index: index, count: count, source: image.source,
+                                                         tooNarrow: image.isTooNarrowToRead))
             .overlay(alignment: .topTrailing) {
                 Button {
                     actions.removeImage(at: index)

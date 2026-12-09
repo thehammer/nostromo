@@ -485,13 +485,15 @@ def picture_source_violations(files):
 
 
 def attach_violations(source):
-    """The attach button: shown only when the Kit says pictures can be attached, off while a send is in
+    """The attach button: shown only when the Kit's `PictureRules.offersAttach` (a personal host that
+    takes pictures, never a work or unknown one) says so, off while a send is in
     flight; the screen is captured in exactly one place, and that is reached only after the popover has
     gone (from `popoverDismissed`, which runs when the popover's content disappears)."""
     code = code_of(source)
     out = []
-    if not re.search(r"if\s+actions\.attachAvailability\s*==\s*\.ok\s*\{", code):
-        out.append("the attach button is not shown only when attachAvailability == .ok")
+    if not re.search(r"if\s+PictureRules\.offersAttach\(\s*hostEgress:\s*[\w.]+\s*,\s*attach:\s*actions\.attachAvailability\s*\)\s*\{",
+                     code):
+        out.append("the attach button is not shown only when PictureRules.offersAttach(hostEgress:attach:) says so")
     if not re.search(r"\.disabled\(\s*actions\.sendInFlight\s*\)", code):
         out.append("the attach button is not disabled while a send is in flight")
     if not re.search(r"\.presentationCompactAdaptation\(\s*\.popover\s*\)", code):
@@ -582,6 +584,170 @@ def withdraw_violations(files):
 # The real tree
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Covers, the box's place and the resend cap
+# --------------------------------------------------------------------------
+
+CHAT_COVER_HOME = os.path.join(VIEWS, "ChatCover.swift")
+RUST_PRIMARY = os.path.join(REPO_ROOT, "src", "ipc", "act", "primary.rs")
+SEND_STATE = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "NostromoKit", "Act", "ActSendState.swift")
+
+# What puts something over the chat. `.alert(` is matched only when it is not a member access
+# (`ActGrantCopy.alert(...)` is words, not a presentation).
+PRESENTATION = re.compile(r"\.(sheet|popover|photosPicker|fullScreenCover|confirmationDialog|inspector)\(|"
+                          r"(?<![\w])\.(alert)\(")
+BOUND_NAME = re.compile(r"\b(?:isPresented|item)\s*:\s*\$([A-Za-z_]\w*)")
+VIEW_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final)\s+)*(?:struct|class)\s+(\w+)[^{\n]*:"
+                       r"[^{\n]*\b(?:View|UIViewRepresentable)\b", re.M)
+# The one presentation in the tree that is not a cover to register: the approval card's own paged
+# reader IS the reading surface (its last page feeds the gate directly: `onLastPage`).
+COVER_ALLOWLIST = {("ApprovalCardView.swift", "showsReader")}
+
+
+def view_types(files):
+    """{view type name: file name} for every `struct X: View` / `UIViewRepresentable` in `files` (name -> source)."""
+    out = {}
+    for name, source in files.items():
+        for m in VIEW_TYPE.finditer(code_of(source)):
+            out.setdefault(m.group(1), name)
+    return out
+
+
+def chat_tree(files, root="HostedChatView.swift"):
+    """The files of the hosted chat's view tree: `root` and, transitively, the file of every view type
+    that a file in the tree names. `files`: {file name: source}."""
+    types = view_types(files)
+    tree, queue = {root}, [root]
+    while queue:
+        code = code_of(files[queue.pop()])
+        for type_name, home in types.items():
+            if home not in tree and re.search(r"\b%s\b" % re.escape(type_name), code):
+                tree.add(home)
+                queue.append(home)
+    return tree
+
+
+def cover_violations(files, allowlist=COVER_ALLOWLIST):
+    """`files`: {file name: source}. Every presentation in the hosted chat's view tree takes its state
+    from a named binding (`isPresented: $name` / `item: $name`), and the same file registers it with
+    `.chatCover(name...)`, so the approval card under it is not being read while it is up."""
+    tree = chat_tree(files)
+    out = []
+    if "HostedChatView.swift" not in files:
+        return ["HostedChatView.swift is missing: the scan is stale"]
+    for name in sorted(tree):
+        code = code_of(files[name])
+        for m in PRESENTATION.finditer(code):
+            kind = m.group(1) or m.group(2)
+            args = code[m.end() - 1:balanced(code, m.end() - 1)] if balanced(code, m.end() - 1) > 0 else ""
+            bound = BOUND_NAME.search(args)
+            if not bound:
+                out.append("%s: .%s( is not driven by a named binding ($name), so it cannot be registered" % (name, kind))
+                continue
+            state = bound.group(1)
+            if (name, state) in allowlist:
+                continue
+            if not re.search(r"\.chatCover\(\s*%s\b" % re.escape(state), code):
+                out.append("%s: .%s( on $%s has no .chatCover(%s ...)" % (name, kind, state, state))
+    return out
+
+
+def chat_cover_wiring_violations(source):
+    """`HostedChatView.swift` hands the cards the area the covers shrink, and carries the covers."""
+    code = code_of(source)
+    out = []
+    uses = [m.start() for m in re.finditer(r"\bApprovalEndVisibility\.cardArea\(", code)]
+    if not uses:
+        out.append("the chat view derives the card's area without ApprovalEndVisibility.cardArea(")
+    for u in uses:
+        end = balanced(code, code.index("(", u))
+        if end < 0 or not re.search(r"\bcoverUp\s*:", code[u:end]):
+            out.append("ApprovalEndVisibility.cardArea( is called without coverUp:")
+    if re.search(r"\bConversationScroll\.cardVisibleArea\(", code):
+        out.append("the chat view takes the area from ConversationScroll.cardVisibleArea( directly, past the covers")
+    if not re.search(r"\.environment\(\s*\\\.chatCovers\s*,", code):
+        out.append("the chat view does not put .environment(\\.chatCovers, ...) on the chat")
+    return out
+
+
+def box_place_violations(files):
+    """`files`: {file name: source}. The message box is pinned outside the card's visible area: in
+    `HostedChatView.swift` `HostedChatComposer(` is drawn once, inside the `footer` property, and `footer`
+    is used once, as `.safeAreaInset(edge: .bottom, ...) { footer }`; the tray and the attach button are
+    drawn only by `HostedChatComposer.swift`."""
+    out = []
+    view = code_of(files["HostedChatView.swift"])
+    prop = re.search(r"\bvar\s+footer\s*:\s*some\s+View\s*\{", view)
+    if not prop:
+        out.append("HostedChatView has no `footer` property: the scan is stale")
+    else:
+        body_end = balanced(view, prop.end() - 1)
+        for m in re.finditer(r"\bHostedChatComposer\s*\(", view):
+            if not (prop.end() <= m.start() < body_end):
+                out.append("HostedChatComposer( is drawn outside the footer property")
+        if not re.search(r"\bHostedChatComposer\s*\(", view[prop.end():body_end]):
+            out.append("the footer property does not draw the composer: the scan is stale")
+        uses = [m for m in re.finditer(r"\bfooter\b", view) if m.start() != prop.start() + len("var ")]
+        inset = re.compile(r"\.safeAreaInset\(\s*edge:\s*\.bottom\b[^)]*\)\s*\{\s*footer\s*\}")
+        if len(uses) != 1 or not inset.search(view):
+            out.append("`footer` is used other than once as .safeAreaInset(edge: .bottom, ...) { footer }")
+    for name, source in sorted(files.items()):
+        code = code_of(source)
+        for type_name in ("ComposerImageTray", "ComposerAttachButton"):
+            if name != "HostedChatComposer.swift" and re.search(r"\b%s\s*\(" % type_name, code):
+                out.append("%s draws %s( (only HostedChatComposer.swift may)" % (name, type_name))
+        if name not in ("HostedChatView.swift",) and re.search(r"\bHostedChatComposer\s*\(", code):
+            out.append("%s draws HostedChatComposer( (only HostedChatView.swift's footer may)" % name)
+    composer = code_of(files["HostedChatComposer.swift"])
+    for type_name in ("ComposerImageTray", "ComposerAttachButton"):
+        if not re.search(r"\b%s\s*\(" % type_name, composer):
+            out.append("HostedChatComposer.swift no longer draws %s: the scan is stale" % type_name)
+    return out
+
+
+CARD = os.path.join(VIEWS, "ApprovalCardView.swift")
+
+
+def card_area_violations(source):
+    """The card's `endMoved()` hands the chat's area to the Kit rule unaltered, and never substitutes
+    another rect for a null (or any) area: a missing area means the end is not visible."""
+    code = code_of(source)
+    out = []
+    fn = re.search(r"func\s+endMoved\(\)\s*\{", code)
+    if not fn:
+        return ["ApprovalCardView has no endMoved(): the scan is stale"]
+    body = code[fn.end() - 1:balanced(code, fn.end() - 1)]
+    call = re.search(r"ApprovalEndVisibility\.endIsVisible\(\s*marker:\s*markerFrame\s*,\s*textBox:\s*boxFrame\s*,"
+                     r"\s*visibleArea:\s*visibleArea\s*\)", body)
+    if not call:
+        out.append("endMoved() does not call endIsVisible(marker: markerFrame, textBox: boxFrame, visibleArea: visibleArea)")
+    if re.search(r"visibleArea\s*\.\s*(?:isNull|isInfinite|isEmpty)\s*\?", code):
+        out.append("the card substitutes another rect for a null area (visibleArea.isNull ? ...)")
+    if re.search(r"\barea\s*=\s*[^\n]*\bboxFrame\b", code) or re.search(r"\bvisibleArea\s*:\s*area\b", code):
+        out.append("the card hands the Kit an `area` of its own, not the chat's visibleArea")
+    return out
+
+
+def resend_cap_violations(rust, swift):
+    """The daemon's picture resend cap and the phone's are the same number."""
+    r = re.search(r"\bconst\s+ACT_MAX_PICTURE_RESENDS\s*:\s*\w+\s*=\s*(\d+)\s*;", rust)
+    s = re.search(r"\bstatic\s+let\s+maxPictureResends\s*(?::\s*Int)?\s*=\s*(\d+)\b", code_of(swift))
+    out = []
+    if not r:
+        out.append("const ACT_MAX_PICTURE_RESENDS was not found in src/ipc/act/primary.rs")
+    if not s:
+        out.append("static let maxPictureResends was not found in ActSendState.swift")
+    if r and s and r.group(1) != s.group(1):
+        out.append("the daemon's ACT_MAX_PICTURE_RESENDS (%s) and OutgoingMessage.maxPictureResends (%s) differ"
+                   % (r.group(1), s.group(1)))
+    return out
+
+
+def app_view_sources():
+    """{file name: source} of every Swift file under iOS/Nostromo (names are unique in this tree)."""
+    return dict(app_files())
+
+
 def app_files():
     out = []
     for dirpath, _dirs, names in os.walk(APP_DIR):
@@ -651,6 +817,26 @@ class RealTreeTests(unittest.TestCase):
 
     def test_withdraw_asks_first_and_is_offered_only_where_it_works(self):
         self.assertEqual(withdraw_violations(app_files()), [])
+
+    def test_every_cover_in_the_hosted_chats_view_tree_is_registered_with_the_chat(self):
+        files = app_view_sources()
+        tree = chat_tree(files)
+        for name in ("HostedChatView.swift", "HostedChatComposer.swift", "ComposerAttachButton.swift",
+                     "OutgoingMessageRow.swift", "ApprovalCardView.swift", "TranscriptBlocks.swift"):
+            self.assertIn(name, tree, "the tree walk is stale")
+        self.assertEqual(cover_violations(files), [])
+
+    def test_the_chat_view_hands_the_cards_the_area_the_covers_shrink_and_carries_the_covers(self):
+        self.assertEqual(chat_cover_wiring_violations(_read(CHAT_VIEW)), [])
+
+    def test_the_message_box_is_pinned_outside_the_cards_visible_area(self):
+        self.assertEqual(box_place_violations(app_view_sources()), [])
+
+    def test_the_card_hands_the_chats_area_to_the_kit_unaltered(self):
+        self.assertEqual(card_area_violations(_read(CARD)), [])
+
+    def test_the_phones_picture_resend_cap_is_the_daemons(self):
+        self.assertEqual(resend_cap_violations(_read(RUST_PRIMARY), _read(SEND_STATE)), [])
 
 
 # --------------------------------------------------------------------------
@@ -725,16 +911,16 @@ class ComposerGatingBitesTests(unittest.TestCase):
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_moves_out_of_the_branch(self):
-        mutated = mutate(CHAT_VIEW, "        let availability = actions.canSend\n        if availability == .ok {\n            HostedChatComposer(actions: actions, host: host)\n        }",
-                         "        let availability = actions.canSend\n        HostedChatComposer(actions: actions, host: host)\n        if availability == .ok {\n        }")
+        mutated = mutate(CHAT_VIEW, "        let availability = actions.canSend\n        if availability == .ok {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        }",
+                         "        let availability = actions.canSend\n        HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        if availability == .ok {\n        }")
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_is_in_the_else_branch_or_the_test_is_inverted(self):
         real = _read(CHAT_VIEW)
         self.assertTrue(composer_gating_violations(real.replace("if availability == .ok {", "if availability != .ok {")))
         self.assertTrue(composer_gating_violations(
-            real.replace("availability == .ok {\n            HostedChatComposer(actions: actions, host: host)\n        } else if",
-                         "availability == .ok {\n        } else if availability == .watch { HostedChatComposer(actions: actions, host: host)\n        } else if")))
+            real.replace("availability == .ok {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        } else if",
+                         "availability == .ok {\n        } else if availability == .watch { HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        } else if")))
 
     def test_bites_on_a_notice_that_loses_the_phase_or_the_serves_act_flag(self):
         real = _read(CHAT_VIEW)
@@ -954,7 +1140,14 @@ class PictureBitesTests(unittest.TestCase):
 
     def test_bites_when_attach_is_shown_without_the_capability(self):
         real = _read(ATTACH)
-        self.assertTrue(attach_violations(real.replace("if actions.attachAvailability == .ok {", "if true {")))
+        condition = "if PictureRules.offersAttach(hostEgress: hostEgress, attach: actions.attachAvailability) {"
+        self.assertIn(condition, real, "the scan is stale: the attach condition moved")
+        self.assertEqual(attach_violations(real), [])
+        self.assertTrue(attach_violations(real.replace(condition, "if true {")))
+        self.assertTrue(attach_violations(real.replace(condition, "if actions.attachAvailability == .ok {")),
+                        "the capability alone is not enough: a work host must not be offered pictures")
+        self.assertTrue(attach_violations(real.replace(
+            condition, "if PictureRules.offersAttach(hostEgress: .personal, attach: .ok) {")))
         self.assertTrue(attach_violations(real.replace(".disabled(actions.sendInFlight)", "")))
 
     def test_bites_when_the_capture_is_taken_before_the_popover_closed(self):
@@ -980,6 +1173,187 @@ class PictureBitesTests(unittest.TestCase):
     def test_the_composer_must_pass_whether_pictures_wait(self):
         real = _read(COMPOSER)
         self.assertTrue(composer_violations(real.replace("hasImages: !actions.imageTray.isEmpty", "hasImages: true")))
+
+
+class CoverBitesTests(unittest.TestCase):
+    def files(self, **overrides):
+        base = app_view_sources()
+        base.update(overrides)
+        return base
+
+    def test_the_allowlisted_reader_is_the_only_exception_and_is_still_there(self):
+        card = _read(os.path.join(VIEWS, "ApprovalCardView.swift"))
+        self.assertIn(".fullScreenCover(isPresented: $showsReader)", card, "the allowlist is stale")
+        self.assertTrue(cover_violations(self.files(), allowlist=set()), "without its allowlist entry the reader is a violation")
+
+    def test_bites_when_a_registration_is_removed_from_the_real_attach_button(self):
+        real = _read(ATTACH)
+        for old in (".chatCover(showingMenu)", ".chatCover(showingPhotos)"):
+            self.assertIn(old, real)
+            mutated = real.replace(old, "")
+            self.assertNotEqual(mutated, real)
+            self.assertTrue(cover_violations(self.files(**{"ComposerAttachButton.swift": mutated})), old)
+
+    def test_bites_on_a_presentation_added_to_the_outgoing_row_text(self):
+        real = _read(ROW)
+        mutated = real.replace(".chatCover(confirmingDismiss)",
+                               ".chatCover(confirmingDismiss)\n        .sheet(isPresented: $other) { Text(\"x\") }")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(cover_violations(self.files(**{"OutgoingMessageRow.swift": mutated})))
+        self.assertTrue(cover_violations(self.files(**{"OutgoingMessageRow.swift": real.replace(
+            ".chatCover(confirmingDismiss)", "")})))
+
+    def test_bites_on_every_kind_of_presentation_left_unregistered(self):
+        real = _read(ROW)
+        for call in (".sheet(isPresented: $a) { }", ".popover(isPresented: $a) { }", ".photosPicker(isPresented: $a, selection: $s)",
+                     ".fullScreenCover(item: $a) { _ in }", ".alert(\"t\", isPresented: $a) { }",
+                     ".confirmationDialog(\"t\", isPresented: $a) { }", ".inspector(isPresented: $a) { }"):
+            mutated = real + "\nextension OutgoingMessageRow { var extra: some View { Text(\"x\")\n    %s } }\n" % call
+            self.assertTrue(cover_violations(self.files(**{"OutgoingMessageRow.swift": mutated})), call)
+
+    def test_a_registered_presentation_by_item_passes(self):
+        real = _read(ROW)
+        mutated = real + ("\nextension OutgoingMessageRow { var extra: some View { Text(\"x\")\n"
+                          "    .sheet(item: $selection) { _ in Text(\"y\") }\n    .chatCover(selection != nil) } }\n")
+        self.assertEqual(cover_violations(self.files(**{"OutgoingMessageRow.swift": mutated})), [])
+
+    def test_bites_on_a_presentation_driven_by_an_inline_binding(self):
+        real = _read(ROW)
+        mutated = real + ("\nextension OutgoingMessageRow { var extra: some View { Text(\"x\")\n"
+                          "    .alert(\"t\", isPresented: Binding(get: { flag }, set: { _ in }))  { }\n"
+                          "    .chatCover(flag) } }\n")
+        self.assertTrue(cover_violations(self.files(**{"OutgoingMessageRow.swift": mutated})),
+                        "a Binding(get:) cannot be registered by name, even with a .chatCover next to it")
+
+    def test_a_comment_or_a_member_named_alert_is_not_a_presentation(self):
+        real = _read(ROW)
+        mutated = real + "\n// .sheet(isPresented: $x) is not used here\nlet words = ActGrantCopy.alert(a)\n"
+        self.assertEqual(cover_violations(self.files(**{"OutgoingMessageRow.swift": mutated})), [])
+
+    def test_bites_on_a_cover_in_a_new_view_the_composer_names(self):
+        new = ("import SwiftUI\n\nstruct ComposerExtras: View {\n    @State private var open = false\n"
+               "    var body: some View { Text(\"x\").sheet(isPresented: $open) { Text(\"y\") } }\n}\n")
+        composer = _read(COMPOSER) + "\nlet extras = ComposerExtras()\n"
+        files = self.files(**{"HostedChatComposer.swift": composer, "ComposerExtras.swift": new})
+        self.assertIn("ComposerExtras.swift", chat_tree(files), "found through the transitive tree")
+        self.assertTrue(cover_violations(files))
+        registered = new.replace(".sheet(isPresented: $open) { Text(\"y\") }",
+                                 ".sheet(isPresented: $open) { Text(\"y\") }.chatCover(open)")
+        self.assertEqual(cover_violations(self.files(**{"HostedChatComposer.swift": composer,
+                                                          "ComposerExtras.swift": registered})), [])
+
+    def test_a_view_the_chat_never_names_is_not_in_the_tree(self):
+        files = self.files(**{"Unrelated.swift": "struct Unrelated: View {\n var body: some View { Text(\"x\").sheet(isPresented: $a) { } }\n}\n"})
+        self.assertNotIn("Unrelated.swift", chat_tree(files))
+        self.assertEqual(cover_violations(files), [])
+
+    def test_bites_when_the_chat_view_stops_using_the_cover_aware_area_or_drops_the_environment(self):
+        real = _read(CHAT_VIEW)
+        for old, new in (("ApprovalEndVisibility.cardArea(", "ConversationScroll.cardVisibleArea("),
+                         ("coverUp: covers.anyUp", "coverUp: false"),
+                         (".environment(\\.chatCovers, covers)", "")):
+            mutated = real.replace(old, new)
+            if old == "coverUp: covers.anyUp":
+                mutated = real.replace(old, "")
+            self.assertNotEqual(mutated, real, old)
+            self.assertTrue(chat_cover_wiring_violations(mutated), old)
+
+    def test_the_cover_modifier_has_a_home_that_reports_to_the_chat(self):
+        text = _read(CHAT_COVER_HOME)
+        self.assertIn("func chatCover(", text)
+        self.assertIn("ChatCovers", text)
+
+
+class BoxPlaceBitesTests(unittest.TestCase):
+    def files(self, **overrides):
+        base = app_view_sources()
+        base.update(overrides)
+        return base
+
+    def test_bites_when_the_footer_is_an_overlay_a_background_or_a_stack_instead_of_an_inset(self):
+        real = _read(CHAT_VIEW)
+        inset = ".safeAreaInset(edge: .bottom, spacing: 0) { footer }"
+        self.assertIn(inset, real)
+        for new in (".overlay(alignment: .bottom) { footer }", ".background(alignment: .bottom) { footer }",
+                    ".safeAreaInset(edge: .bottom, spacing: 0) { VStack { footer } }"):
+            mutated = real.replace(inset, new)
+            self.assertNotEqual(mutated, real)
+            self.assertTrue(box_place_violations(self.files(**{"HostedChatView.swift": mutated})), new)
+
+    def test_bites_when_the_footer_is_used_a_second_time(self):
+        real = _read(CHAT_VIEW)
+        mutated = real.replace(".safeAreaInset(edge: .bottom, spacing: 0) { footer }",
+                               ".safeAreaInset(edge: .bottom, spacing: 0) { footer }\n        .overlay(alignment: .bottom) { footer }")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(box_place_violations(self.files(**{"HostedChatView.swift": mutated})))
+
+    def test_bites_when_the_tray_moves_into_the_conversation(self):
+        composer = _read(COMPOSER)
+        chat = _read(CHAT_VIEW)
+        self.assertIn("ComposerImageTray(actions: actions)", composer)
+        moved_out = composer.replace("ComposerImageTray(actions: actions)", "EmptyView()")
+        moved_in = chat.replace("Color.clear.frame(height: 1)", "ComposerImageTray(actions: actions)\n                Color.clear.frame(height: 1)")
+        self.assertNotEqual(moved_in, chat)
+        self.assertTrue(box_place_violations(self.files(**{"HostedChatComposer.swift": moved_out,
+                                                             "HostedChatView.swift": moved_in})))
+
+    def test_bites_when_the_attach_button_is_drawn_outside_the_composer(self):
+        chat = _read(CHAT_VIEW) + "\nlet x = ComposerAttachButton(actions: a, hostEgress: nil, notice: $n)\n"
+        self.assertTrue(box_place_violations(self.files(**{"HostedChatView.swift": chat})))
+
+    def test_bites_when_the_composer_is_drawn_outside_the_footer(self):
+        real = _read(CHAT_VIEW)
+        mutated = real.replace(".safeAreaInset(edge: .top, spacing: 0) { header }",
+                               ".safeAreaInset(edge: .top, spacing: 0) { header }\n        .overlay { HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress) }")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(box_place_violations(self.files(**{"HostedChatView.swift": mutated})))
+        other = self.files(**{"TranscriptBlocks.swift": _read(BLOCKS) + "\nlet c = HostedChatComposer(actions: a, host: h, hostEgress: nil)\n"})
+        self.assertTrue(box_place_violations(other))
+
+
+class CardAreaBitesTests(unittest.TestCase):
+    def test_bites_when_a_null_area_falls_back_to_the_text_box(self):
+        real = _read(CARD)
+        call = "visibleArea: visibleArea)"
+        self.assertIn(call, real)
+        mutated = real.replace("        readGate.geometryReported(digest: model.localDigest)\n",
+                               "        readGate.geometryReported(digest: model.localDigest)\n"
+                               "        let area = visibleArea.isNull ? boxFrame : visibleArea\n", 1).replace(call, "visibleArea: area)", 1)
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(card_area_violations(mutated))
+
+    def test_bites_on_each_half_of_the_old_fallback(self):
+        real = _read(CARD)
+        only_line = real.replace("        readGate.geometryReported(digest: model.localDigest)\n",
+                                 "        readGate.geometryReported(digest: model.localDigest)\n"
+                                 "        let area = visibleArea.isNull ? boxFrame : visibleArea\n", 1)
+        self.assertNotEqual(only_line, real)
+        self.assertTrue(card_area_violations(only_line), "the substitution line alone")
+        self.assertTrue(card_area_violations(real.replace("visibleArea: visibleArea)", "visibleArea: .infinite)", 1)))
+
+    def test_bites_when_the_call_is_gone(self):
+        real = _read(CARD)
+        mutated = real.replace("ApprovalEndVisibility.endIsVisible(", "endVisible(", 1)
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(card_area_violations(mutated))
+
+
+class ResendCapBitesTests(unittest.TestCase):
+    def test_bites_when_either_number_changes(self):
+        rust, swift = _read(RUST_PRIMARY), _read(SEND_STATE)
+        self.assertEqual(resend_cap_violations(rust, swift), [])
+        self.assertTrue(resend_cap_violations(re.sub(r"(ACT_MAX_PICTURE_RESENDS\s*:\s*\w+\s*=\s*)\d+", r"\g<1>7", rust, count=1), swift))
+        self.assertTrue(resend_cap_violations(rust, re.sub(r"(static let maxPictureResends\s*=\s*)\d+", r"\g<1>7", swift, count=1)))
+
+    def test_bites_when_a_constant_is_missing_instead_of_passing_silently(self):
+        rust, swift = _read(RUST_PRIMARY), _read(SEND_STATE)
+        self.assertTrue(resend_cap_violations(rust, swift.replace("static let maxPictureResends", "static let somethingElse")))
+        self.assertTrue(resend_cap_violations(rust.replace("const ACT_MAX_PICTURE_RESENDS", "const OTHER_CAP"), swift))
+        self.assertTrue(resend_cap_violations("", ""))
+
+    def test_a_cap_named_only_in_a_swift_comment_is_not_the_constant(self):
+        swift = _read(SEND_STATE).replace("static let maxPictureResends", "// static let maxPictureResends = 2\n    static let somethingElse")
+        self.assertTrue(resend_cap_violations(_read(RUST_PRIMARY), swift))
 
 
 class KeyLoadingBitesTests(unittest.TestCase):
