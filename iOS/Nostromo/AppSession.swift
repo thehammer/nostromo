@@ -261,14 +261,14 @@ final class AppSession: ObservableObject, PairingSideEffects {
             let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, token: token)
             detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
         }
-        var context = approvalContext()
+        // The host (and the session the primary named) get a few seconds to appear in the store.
+        var route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
         var waits = 0
-        while !payload.resolved, store != nil, !(context.connected && context.hosts.contains(payload.host)), waits < 12 {
+        while !payload.resolved, store != nil, waits < 12, route == .unavailable || (detail?.tag != nil && !route.isChat) {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            context = approvalContext()
+            route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
             waits += 1
         }
-        let route = ApprovalRoute.resolve(payload: payload, detail: detail, context: context)
         if route == .unavailable {
             push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
         } else {

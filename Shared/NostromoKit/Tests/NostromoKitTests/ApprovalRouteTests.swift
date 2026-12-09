@@ -46,18 +46,19 @@ final class ApprovalRouteTests: XCTestCase {
     // MARK: - The primary names the session
 
     func testAWaitingAnswerWithATagOpensThatSessionsChat() {
-        XCTAssertEqual(route(payload(), detail(tag: tag), context()), .chat(host: "sendai", tag: tag))
+        XCTAssertEqual(route(payload(), detail(tag: tag), context(focuses: [s("sendai", tag)])),
+                       .chat(host: "sendai", tag: tag))
     }
 
     func testTheTagFromThePrimaryBeatsWhatTheStoreHolds() {
-        let busy = context(waiting: [s("sendai", "other-1"), s("sendai", "other-2")])
+        let busy = context(waiting: [s("sendai", "other-1"), s("sendai", "other-2")], focuses: [s("sendai", tag)])
         XCTAssertEqual(route(payload(), detail(tag: tag), busy), .chat(host: "sendai", tag: tag))
-        let one = context(waiting: [s("sendai", "other-1")])
+        let one = context(waiting: [s("sendai", "other-1")], focuses: [s("sendai", tag)])
         XCTAssertEqual(route(payload(), detail(tag: tag), one), .chat(host: "sendai", tag: tag))
     }
 
-    func testTheTagFromThePrimaryNeedsNoStoreAtAll() {
-        XCTAssertEqual(route(payload(), detail(tag: tag), context(connected: false)),
+    func testTheTagFromThePrimaryNeedsNoConnectionOnceTheSessionIsListed() {
+        XCTAssertEqual(route(payload(), detail(tag: tag), context(focuses: [s("sendai", tag)], connected: false)),
                        .chat(host: "sendai", tag: tag))
     }
 
