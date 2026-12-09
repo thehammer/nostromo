@@ -260,8 +260,15 @@ impl LoginLink {
     /// waits for no sign-in, and neither the held message nor anything written
     /// but not yet bound to a turn outlives it.
     pub(super) fn clear(&self) {
-        let mut cell = lock_recover(&self.cell);
-        *cell = LoginCell::default();
+        let old = std::mem::take(&mut *lock_recover(&self.cell));
+        crate::ipc::act::image_staging::remove(&cell_staged_files(&old));
+    }
+
+    /// Delete the staged pictures of every device message this link still
+    /// holds (daemon shutdown: nothing here outlives the process).
+    pub(super) fn release_staged_files(&self) {
+        let files = cell_staged_files(&lock_recover(&self.cell));
+        crate::ipc::act::image_staging::remove(&files);
     }
 
     /// Stop was pressed: drop the hold unless its message is being resent (that
@@ -277,6 +284,10 @@ impl LoginLink {
             .is_some_and(|h| h.phase != HoldPhase::Resending)
         {
             let hold = cell.hold.take()?;
+            // A device's message is not handed back: its pictures go with it.
+            if let Some(frame) = &hold.frame {
+                crate::ipc::act::image_staging::remove(&staged_files(frame));
+            }
             return Some(hold.frame.map(returned_entries).unwrap_or_default());
         }
         None
@@ -297,6 +308,11 @@ impl LoginLink {
                 hold.frame.map(returned_entries).unwrap_or_default()
             }
             other => {
+                // A held device message is not handed back; the session is
+                // ending, so its pictures go.
+                if let Some(frame) = other.as_ref().and_then(|h| h.frame.as_ref()) {
+                    crate::ipc::act::image_staging::remove(&staged_files(frame));
+                }
                 cell.hold = other;
                 Vec::new()
             }
@@ -379,6 +395,32 @@ impl LoginLink {
     fn forget_written(&self) {
         lock_recover(&self.cell).written.pop_back();
     }
+}
+
+/// The staged picture files of the device messages in `frame` (itself, or the
+/// parts of a merged frame).
+fn staged_files(frame: &PendingMessage) -> Vec<String> {
+    let singles: Vec<&PendingMessage> = match &frame.batch {
+        Some(batch) => batch.parts.iter().collect(),
+        None => vec![frame],
+    };
+    singles
+        .into_iter()
+        .filter(|f| matches!(f.kind, EntryKind::Device { .. }))
+        .flat_map(|f| f.images.iter().cloned())
+        .collect()
+}
+
+/// The same for everything a cell keeps: the hold, the frames written and not
+/// yet bound, and the bound one.
+fn cell_staged_files(cell: &LoginCell) -> Vec<String> {
+    cell.hold
+        .iter()
+        .filter_map(|h| h.frame.as_ref())
+        .chain(cell.written.iter().map(|w| &w.msg))
+        .chain(cell.bound.iter())
+        .flat_map(staged_files)
+        .collect()
 }
 
 /// The typed messages a dropped frame stands for: itself, or each part of a
@@ -742,14 +784,24 @@ pub(super) fn on_turn_end(shared: &Shared, tag: &str, outcome: Option<TurnAuthOu
             // Only the bound frame is spent. Frames written after it are
             // still waiting for their own echoes, as are those written during
             // a turn the CLI began itself (a wake).
-            cell.bound = None;
+            let delivered = cell.bound.take();
             let resending = cell
                 .hold
                 .as_ref()
                 .is_some_and(|h| h.phase == HoldPhase::Resending);
+            // The turn went through: its pictures are only waiting for the
+            // age and the cap to remove them.
+            let mut files = delivered.as_ref().map(staged_files).unwrap_or_default();
             if resending {
-                cell.hold = None;
+                files.extend(
+                    cell.hold
+                        .take()
+                        .and_then(|h| h.frame)
+                        .map(|f| staged_files(&f))
+                        .unwrap_or_default(),
+                );
             }
+            crate::ipc::act::image_staging::mark_delivered(&files);
             resending
         };
         if cleared {
@@ -1153,6 +1205,9 @@ impl SessionManager {
                 (None, _) => false,
             };
             if matches {
+                if let Some(frame) = cell.hold.as_ref().and_then(|h| h.frame.as_ref()) {
+                    crate::ipc::act::image_staging::remove(&staged_files(frame));
+                }
                 cell.hold = None;
             }
             (matches, *state == SessionState::Idle)

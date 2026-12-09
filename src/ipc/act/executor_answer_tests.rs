@@ -196,6 +196,7 @@ impl ActTarget for Target {
         &self,
         tag: &str,
         text: &str,
+        _images: &[crate::ipc::act::images::CheckedImage],
         sender: DeviceSender,
         on_outcome: OutcomeHook,
     ) -> anyhow::Result<()> {

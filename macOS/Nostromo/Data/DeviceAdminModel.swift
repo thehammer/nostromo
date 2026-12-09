@@ -110,6 +110,15 @@ enum DeviceAdminCopy {
         "Its name is close to \(other), another device you have paired. Check the key before you accept."
     }
 
+    /// What the Device activity table calls `entry`'s kind: a sent message that carried pictures says how
+    /// many and how big ("Sent a message with 1 picture (240 KB)"); never what was in them.
+    static func activityKind(_ entry: DeviceActivityEntryWire) -> String {
+        guard entry.kind == "sent_message", entry.imageCount > 0 else { return activityKind(entry.kind) }
+        let noun = entry.imageCount == 1 ? "picture" : "pictures"
+        let size = ByteCountFormatter.string(fromByteCount: entry.imageBytes, countStyle: .file)
+        return "Sent a message with \(entry.imageCount) \(noun) (\(size))"
+    }
+
     /// What the Device activity table calls an entry's kind.
     static func activityKind(_ kind: String) -> String {
         switch kind {
@@ -168,6 +177,9 @@ enum DeviceAdminCopy {
         "timed_out": "The answer came too late",
         "deny_only": "This kind of request can only be denied from a device",
         "not_pending": "The request was no longer waiting",
+        "too_many_images": "too many pictures",
+        "image_too_large": "picture too large",
+        "image_unreadable": "picture could not be read",
         "unknown": "a reason this version does not know",
     ]
 

@@ -146,6 +146,16 @@ host. A concurrent Mac draft is untouched.
   never merges, no merged frame carries one. The line is information only: no permission, gate or tool decision
   reads it, the stored transcript and every client strip the whole note block, and text inside a message that looks
   like the block or the sentence stays message text. It does not say which device answered a permission prompt.
+  When the message carries pictures the line has a third sentence, built only from the entry's closed list of
+  sources (`app_screen`, `photo`, `pasted`), in wire order, never from a string the phone supplied:
+
+  ```
+  Sent from iPhone "Hammer's iPhone" (a paired device). It has a small screen and no Mac-only controls. It attached 1 picture: a capture of the Nostromo app's own screen on that iPhone.
+  ```
+
+  `It attached 3 pictures: <phrase>, <phrase>, <phrase>.` for several. The phrases: `app_screen` is `a capture of
+  the Nostromo app's own screen on that <iPhone|iPad|device>`, `photo` is `a picture from its photos`, `pasted` is
+  `a pasted picture`. A text-only device line is unchanged. See [device-act-images.md](device-act-images.md).
 * **Take back.** The Mac may take a device entry back or remove it, like a typed one; the device is told
   `taken_back`. App-composed entries still cannot be.
 * **Never merged.** Merging needs `typed` entries only, so a device entry is always its own frame and its own turn.

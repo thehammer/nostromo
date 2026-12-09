@@ -962,6 +962,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(["pair_watch_signed_bytes.json".to_string()])
         // Built by `tests/act_approvals_golden.rs`.
         .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `images_golden`.
+        .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         .collect();
     want.sort();
     let mut have: Vec<String> = std::fs::read_dir(dir())
@@ -1061,6 +1063,7 @@ mod slice2 {
                 created_at_ms: CREATED_AT_MS,
                 sig,
             },
+            images: vec![],
         }
     }
 
@@ -1214,7 +1217,14 @@ mod slice2 {
         fn focus_label(&self, _: &str) -> Option<String> {
             None
         }
-        fn send(&self, _: &str, _: &str, _: DeviceSender, hook: OutcomeHook) -> anyhow::Result<()> {
+        fn send(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[nostromo::ipc::act::images::CheckedImage],
+            _: DeviceSender,
+            hook: OutcomeHook,
+        ) -> anyhow::Result<()> {
             self.hooks.lock().unwrap().push(hook);
             Ok(())
         }
@@ -1268,6 +1278,7 @@ mod slice2 {
                 created_at_ms: created,
                 sig: sign(key, &msg),
             },
+            images: vec![],
         }
     }
 
@@ -1525,6 +1536,7 @@ mod slice2 {
                 device_name: "Ada's iPhone".into(),
                 device_kind: DeviceKind::Iphone,
             }),
+            image_count: 0,
         };
         let started = forwarder
             .reply(ServerMsg::SessionTurnDelta {
@@ -1710,6 +1722,7 @@ mod slice2 {
                 &self,
                 _: &str,
                 _: &str,
+                _: &[nostromo::ipc::act::images::CheckedImage],
                 _: DeviceSender,
                 _: OutcomeHook,
             ) -> anyhow::Result<()> {
@@ -1969,6 +1982,7 @@ mod slice2 {
                 origin: None,
                 user_parts: vec![],
                 sent_from: None,
+                image_count: 0,
             }]
         }
 
@@ -2261,6 +2275,7 @@ fn the_unicode_goldens_are_the_daemons_signed_bytes_for_text_exactly_as_written(
                 created_at_ms: 1_795_000_000_000,
                 sig: String::new(),
             },
+            images: vec![],
         };
         let action = nostromo::ipc::act::rules::Action::of(&msg).expect("a signed action");
         assert_eq!(
@@ -2473,6 +2488,9 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::TimedOut,
         ActRefusal::DenyOnly,
         ActRefusal::NotPending,
+        ActRefusal::TooManyImages,
+        ActRefusal::ImageTooLarge,
+        ActRefusal::ImageUnreadable,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2503,4 +2521,360 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
             "kinds": kinds,
         }),
     );
+}
+
+// ── pictures from a paired Act device (`docs/device-act-images.md`) ──────────
+//
+// `tests/fixtures/act/*images*`, `*text-only*`, `server-turn-image-count.json`:
+// the send with pictures one frame per source, the exact bytes its signature
+// covers (made by the daemon's own `Action`, `images::check` and
+// `signed_bytes`, checked against the contract written out here), a text-only
+// send exactly as before pictures, the gate frame with the limits (from the
+// real `attach_view::project`), a refusal per new code, and a turn that
+// answers two pictures (from the real transcript parser). Regenerate with
+// `UPDATE_GOLDEN=1` as above.
+
+mod images_golden {
+    use super::*;
+    use nostromo::ipc::act::attach_view::{project, ViewInput};
+    use nostromo::ipc::act::images::{self, DeviceActImage, ImageLimitsWire};
+    use nostromo::ipc::act::proof::PublicKey;
+    use nostromo::ipc::act::rules::{signed_bytes, Action};
+    use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
+    use nostromo::ipc::stream_json::{SessionTranscript, TurnDelta};
+
+    pub const NAMES: &[&str] = &[
+        "client-device-act-send-images.json",
+        "send-images-signed-bytes.json",
+        "client-device-act-send-text-only.json",
+        "server-session-device-gate-images.json",
+        "server-device-act-result-image-refusals.json",
+        "server-turn-image-count.json",
+    ];
+
+    const HOST: &str = "kobe";
+    const TAG: &str = "cody-1";
+    const DEVICE: &str = "dev-golden";
+    const CREATED: u64 = 1_733_400_001_000;
+    const IDS: [&str; 3] = [
+        "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+        "4c2a7d3b-0e5f-4a6b-9c7d-8e9f0a1b2c3d",
+        "5d3b8e4c-1f6a-4b7c-8d8e-9f0a1b2c3d4e",
+    ];
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut v = (data.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(data);
+        let mut covered = kind.to_vec();
+        covered.extend_from_slice(data);
+        v.extend_from_slice(&crc32(&covered).to_be_bytes());
+        v
+    }
+
+    /// A real 1 x 1 black PNG (stored zlib IDAT).
+    pub fn png_1x1() -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+        let raw = [0u8, 0, 0, 0];
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + u32::from(x)) % 65_521;
+            b = (b + a) % 65_521;
+        }
+        let mut z = vec![0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF];
+        z.extend_from_slice(&raw);
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        v.extend(chunk(b"IDAT", &z));
+        v.extend(chunk(b"IEND", &[]));
+        v
+    }
+
+    /// A baseline JPEG header of 4 x 2: SOI, APP0, SOF0, SOS, EOI.
+    pub fn jpeg_4x2() -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8];
+        v.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        v.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x04, 0x03, 0x01, 0x22, 0x00, 0x02,
+            0x11, 0x01, 0x03, 0x11, 0x01,
+        ]);
+        v.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00,
+            0x12, 0x34, 0xFF, 0xD9,
+        ]);
+        v
+    }
+
+    fn image(media_type: &str, source: &str, bytes: &[u8]) -> DeviceActImage {
+        serde_json::from_value(json!({
+            "media_type": media_type, "source": source, "data": STANDARD.encode(bytes),
+        }))
+        .unwrap()
+    }
+
+    fn send(id: &str, text: &str, images: Vec<DeviceActImage>, sig: &str) -> ClientMsg {
+        ClientMsg::DeviceActSend {
+            host: HOST.into(),
+            tag: TAG.into(),
+            text: text.into(),
+            images,
+            proof: ActProof {
+                action_id: id.into(),
+                created_at_ms: CREATED,
+                sig: sig.into(),
+            },
+        }
+    }
+
+    /// One frame per source, keyed by it.
+    fn by_source() -> Value {
+        json!({
+            "app_screen": send(IDS[0], "Why is this card empty?",
+                vec![image("image/png", "app_screen", &png_1x1())], SIGNATURE_PLACEHOLDER),
+            "photo": send(IDS[1], "(image attached)",
+                vec![image("image/jpeg", "photo", &jpeg_4x2())], SIGNATURE_PLACEHOLDER),
+            "pasted": send(IDS[2], "Same as this one",
+                vec![image("image/png", "pasted", &png_1x1())], SIGNATURE_PLACEHOLDER),
+        })
+    }
+
+    /// The signed bytes of a two-picture send, made by the daemon's own code.
+    fn signed_bytes_file() -> Value {
+        let text = "Compare these two";
+        let (a, b) = (png_1x1(), jpeg_4x2());
+        let msg = send(
+            IDS[0],
+            text,
+            vec![
+                image("image/png", "app_screen", &a),
+                image("image/jpeg", "photo", &b),
+            ],
+            "",
+        );
+        let action = Action::of(&msg).unwrap();
+        let checked = images::check(action.images).expect("real pictures");
+        let action = action.with_checked(&checked);
+        let body = action.body().into_owned();
+        let bytes = signed_bytes(&action, DEVICE, HOST).unwrap();
+
+        // The contract, written out independently.
+        let digest = |x: &[u8]| URL_SAFE_NO_PAD.encode(Sha256::digest(x));
+        let want_body = format!(
+            "nostromo-act-send-images/1\n2\nimage/png\tapp_screen\t{}\t{}\nimage/jpeg\tphoto\t{}\t{}\n{text}",
+            a.len(),
+            digest(&a),
+            b.len(),
+            digest(&b)
+        );
+        assert_eq!(body, want_body.as_bytes());
+        let want_bytes = format!(
+            "nostromo-act/1\nsend_images\n{DEVICE}\n{HOST}\n{TAG}\n{}\n{CREATED}\n{}",
+            IDS[0],
+            digest(want_body.as_bytes())
+        );
+        assert_eq!(bytes, want_bytes.as_bytes());
+
+        // A signature by fixed key A over those bytes verifies with the
+        // daemon's own check (a fresh signature differs every time, so the file
+        // holds the bytes, not one).
+        let key = Key::fixed(KEY_A_PKCS8);
+        let sig = URL_SAFE_NO_PAD.encode(key.pair.sign(&key.rng, &bytes).unwrap().as_ref());
+        let signed = send(
+            IDS[0],
+            text,
+            vec![
+                image("image/png", "app_screen", &a),
+                image("image/jpeg", "photo", &b),
+            ],
+            &sig,
+        );
+        let signed_action = Action::of(&signed).unwrap();
+        let public = PublicKey::from_bytes(&key.public_bytes()).unwrap();
+        assert!(signed_action
+            .with_checked(&checked)
+            .verify(&public, DEVICE, HOST));
+
+        json!({
+            "kind": "send_images", "device_id": DEVICE, "host": HOST, "tag": TAG,
+            "action_id": IDS[0], "created_at_ms": CREATED, "text": text,
+            "images": [
+                {"media_type": "image/png", "source": "app_screen", "data": STANDARD.encode(&a)},
+                {"media_type": "image/jpeg", "source": "photo", "data": STANDARD.encode(&b)},
+            ],
+            "body_b64": URL_SAFE_NO_PAD.encode(&body),
+            "body_sha256": digest(&body),
+            "bytes_b64": URL_SAFE_NO_PAD.encode(&bytes),
+        })
+    }
+
+    fn text_only() -> ClientMsg {
+        send(
+            IDS[1],
+            "Run the tests again, please.",
+            vec![],
+            SIGNATURE_PLACEHOLDER,
+        )
+    }
+
+    fn gate() -> ServerMsg {
+        let frames = project(&ViewInput {
+            tag: TAG,
+            turns: &[],
+            held: &[],
+            endings: &[],
+            gate_open: true,
+            host_name: HOST,
+            cards: None,
+        });
+        let (_, gate) = frames.into_iter().find(|(k, _)| k == "gate").unwrap();
+        // The satellite's forwarder stamps its own name on a routed frame.
+        match gate {
+            ServerMsg::SessionDeviceGate {
+                tag,
+                open,
+                approvals,
+                images,
+                ..
+            } => ServerMsg::SessionDeviceGate {
+                tag,
+                host: Some(HOST.into()),
+                open,
+                approvals,
+                images,
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refusals() -> Value {
+        let result = |reason| ServerMsg::DeviceActResult {
+            action_id: IDS[0].into(),
+            host: HOST.into(),
+            state: ActState::Refused,
+            reason: Some(reason),
+            at_ms: 1_733_400_002_000,
+            server_time_ms: 1_733_400_002_050,
+            by: None,
+            choice: None,
+        };
+        json!({
+            "too_many_images": result(ActRefusal::TooManyImages),
+            "image_too_large": result(ActRefusal::ImageTooLarge),
+            "image_unreadable": result(ActRefusal::ImageUnreadable),
+        })
+    }
+
+    /// A live echo of a message with two pictures, through the real parser.
+    fn turn_frame() -> ServerMsg {
+        let mut t = SessionTranscript::new();
+        t.set_live(true);
+        let line = json!({"type": "user", "isReplay": true,
+        "timestamp": "2026-12-08T16:00:00.000Z",
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "Compare these two"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                "data": STANDARD.encode(png_1x1())}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                "data": STANDARD.encode(jpeg_4x2())}},
+        ]}});
+        let delta = t
+            .ingest_line(&line.to_string())
+            .into_iter()
+            .find(|d| matches!(d, TurnDelta::TurnStarted { .. }))
+            .expect("the echo starts a turn");
+        ServerMsg::SessionTurnDelta {
+            tag: TAG.into(),
+            delta,
+            host: Some(HOST.into()),
+        }
+    }
+
+    #[test]
+    fn the_picture_frames_match_their_committed_golden_files() {
+        check(NAMES[0], &by_source());
+        check(NAMES[1], &signed_bytes_file());
+        check(NAMES[2], &text_only());
+        check(NAMES[3], &gate());
+        check(NAMES[4], &refusals());
+        check(NAMES[5], &turn_frame());
+    }
+
+    #[test]
+    fn the_picture_goldens_decode_as_the_daemons_own_messages() {
+        let sends: std::collections::BTreeMap<String, ClientMsg> =
+            serde_json::from_str(&read(NAMES[0])).unwrap();
+        assert_eq!(sends.len(), 3);
+        for (source, msg) in &sends {
+            match msg {
+                ClientMsg::DeviceActSend { images, .. } => {
+                    assert_eq!(images.len(), 1);
+                    assert_eq!(images[0].source.as_str(), source);
+                    assert!(images::check(images).is_ok(), "{source}: real pictures");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let text_only: ClientMsg = serde_json::from_str(&read(NAMES[2])).unwrap();
+        assert_eq!(rendered(&text_only), read(NAMES[2]));
+        let gate: ServerMsg = serde_json::from_str(&read(NAMES[3])).unwrap();
+        assert!(matches!(
+            gate,
+            ServerMsg::SessionDeviceGate { images: Some(l), .. } if l == ImageLimitsWire::current()
+        ));
+        let results: std::collections::BTreeMap<String, ServerMsg> =
+            serde_json::from_str(&read(NAMES[4])).unwrap();
+        for (code, msg) in &results {
+            match msg {
+                ServerMsg::DeviceActResult {
+                    reason: Some(r), ..
+                } => assert_eq!(r.as_str(), code),
+                other => panic!("{other:?}"),
+            }
+        }
+        let turn: ServerMsg = serde_json::from_str(&read(NAMES[5])).unwrap();
+        match turn {
+            ServerMsg::SessionTurnDelta {
+                delta: TurnDelta::TurnStarted { turn },
+                ..
+            } => {
+                assert_eq!(turn.image_count, 2);
+                assert_eq!(turn.user_input, "Compare these two");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A count only: no picture's bytes in the turn file.
+        assert!(!read(NAMES[5]).contains(&STANDARD.encode(png_1x1())));
+    }
+
+    /// A text-only send is byte for byte what it was before pictures: no
+    /// `images` key at all.
+    #[test]
+    fn a_text_only_send_has_exactly_the_shape_it_had_before_pictures() {
+        let before = format!(
+            r#"{{"type":"device_act_send","host":"{HOST}","tag":"{TAG}","text":"Run the tests again, please.","proof":{{"action_id":"{}","created_at_ms":{CREATED},"sig":"{SIGNATURE_PLACEHOLDER}"}}}}"#,
+            IDS[1]
+        );
+        assert_eq!(serde_json::to_string(&text_only()).unwrap(), before);
+        // And it decodes as a send with no pictures, signed as `send`.
+        let back: ClientMsg = serde_json::from_str(&before).unwrap();
+        assert_eq!(Action::of(&back).unwrap().signed_kind(), "send");
+    }
 }

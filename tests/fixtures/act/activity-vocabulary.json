@@ -33,6 +33,9 @@
     "timed_out",
     "deny_only",
     "not_pending",
+    "too_many_images",
+    "image_too_large",
+    "image_unreadable",
     "unknown"
   ],
   "results": [

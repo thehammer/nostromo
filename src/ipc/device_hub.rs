@@ -1325,6 +1325,10 @@ impl super::act::primary::ActHub for DeviceHub {
         self.registry.name_of(device_id)
     }
 
+    fn device_kind(&self, device_id: &str) -> Option<super::devices::DeviceKind> {
+        self.registry.kind_of(device_id)
+    }
+
     fn host_accepts(&self, host: &str, device_id: &str) -> bool {
         DeviceHub::host_accepts(self, host, device_id)
     }

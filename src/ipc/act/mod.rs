@@ -18,6 +18,8 @@ mod executor_answer_tests;
 mod executor_approve_tests;
 #[cfg(test)]
 mod executor_tests;
+pub mod image_staging;
+pub mod images;
 pub mod primary;
 #[cfg(test)]
 mod primary_tests;
@@ -272,6 +274,12 @@ pub enum ActRefusal {
     DenyOnly,
     /// No such request is held or recently ended on this Mac.
     NotPending,
+    /// More pictures than a message may carry.
+    TooManyImages,
+    /// A picture over its byte or edge limit, or the total over its limit.
+    ImageTooLarge,
+    /// Not base64, not the media type's bytes, or no dimensions in its header.
+    ImageUnreadable,
     #[serde(other)]
     Unknown,
 }
@@ -302,6 +310,9 @@ impl ActRefusal {
             ActRefusal::TimedOut => "timed_out",
             ActRefusal::DenyOnly => "deny_only",
             ActRefusal::NotPending => "not_pending",
+            ActRefusal::TooManyImages => "too_many_images",
+            ActRefusal::ImageTooLarge => "image_too_large",
+            ActRefusal::ImageUnreadable => "image_unreadable",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -378,9 +389,19 @@ pub struct ActivityEntry {
     /// (a flood never evicts other lines).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: u32,
+    /// On a send's lines: how many pictures it carried and their decoded
+    /// bytes in all. Never content, never a digest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub image_bytes: u64,
 }
 
 fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 

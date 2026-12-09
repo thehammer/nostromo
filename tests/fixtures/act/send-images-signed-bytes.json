@@ -1,0 +1,24 @@
+{
+  "action_id": "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+  "body_b64": "bm9zdHJvbW8tYWN0LXNlbmQtaW1hZ2VzLzEKMgppbWFnZS9wbmcJYXBwX3NjcmVlbgk3MglUVVRBZlBZdlllX2NULURxRW1BeHZKV0ZoZmswNE8tTUhIMHJyS2dwcnE0CmltYWdlL2pwZWcJcGhvdG8JNTcJMjBmZ1N2bjFmRnpNRGV0bEZySlBpOFpDeXNrSm5PbzRIbzQxRUZmN2JLcwpDb21wYXJlIHRoZXNlIHR3bw",
+  "body_sha256": "upjVEfGr19s8NZ5BqRac0SKPKBcunlcYQvymE8MG1EA",
+  "bytes_b64": "bm9zdHJvbW8tYWN0LzEKc2VuZF9pbWFnZXMKZGV2LWdvbGRlbgprb2JlCmNvZHktMQozYjFmNmMyYS05ZDRlLTRmNWEtOGI2Yy03ZDhlOWYwYTFiMmMKMTczMzQwMDAwMTAwMAp1cGpWRWZHcjE5czhOWjVCcVJhYzBTS1BLQmN1bmxjWVF2eW1FOE1HMUVB",
+  "created_at_ms": 1733400001000,
+  "device_id": "dev-golden",
+  "host": "kobe",
+  "images": [
+    {
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AAAAAAAEAAFlScNgAAAAAElFTkSuQmCC",
+      "media_type": "image/png",
+      "source": "app_screen"
+    },
+    {
+      "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAACAAQDASIAAhEBAxEB/9oADAMBAAIRAxEAPwASNP/Z",
+      "media_type": "image/jpeg",
+      "source": "photo"
+    }
+  ],
+  "kind": "send_images",
+  "tag": "cody-1",
+  "text": "Compare these two"
+}

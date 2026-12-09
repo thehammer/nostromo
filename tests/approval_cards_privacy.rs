@@ -599,6 +599,7 @@ fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
             host: None,
             open: true,
             approvals: Some(ApprovalsGate::Open),
+            images: None,
         },
         ServerMsg::DeviceApprovalsState {
             request_id: None,
