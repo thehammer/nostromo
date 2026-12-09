@@ -40,6 +40,11 @@ IMAGE_TRAY = os.path.join(VIEWS, "ComposerImageTray.swift")
 ATTACH = os.path.join(VIEWS, "ComposerAttachButton.swift")
 CAPTURE = os.path.join(APP_DIR, "ScreenCapture.swift")
 APP_FILE = os.path.join(APP_DIR, "NostromoApp.swift")
+OFFER_CENTER = os.path.join(APP_DIR, "ScreenshotOfferCenter.swift")
+OFFER_REGISTRY = os.path.join(APP_DIR, "VisibleScreenRegistry.swift")
+OFFER_BANNER = os.path.join(VIEWS, "ScreenshotOfferBanner.swift")
+OFFER_SHEET = os.path.join(VIEWS, "SendScreenSheet.swift")
+SETTINGS = os.path.join(VIEWS, "DeviceSettingsView.swift")
 
 # Hidden ways to act on a view that are not a visible control.
 HIDDEN_ACTIONS = re.compile(
@@ -1046,6 +1051,156 @@ class RealTreeTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# Screenshot offer (phone-send-screen part 3): take an iOS screenshot, offer to send that screen
+# --------------------------------------------------------------------------
+
+# Where a screen is persisted or leaves the app: the offer files write nothing anywhere.
+PERSISTS = re.compile(r"\bFileManager\b|\.write\(|\bUserDefaults\.standard\.set\b|\bdefaults\.set\(|\.jpegData\("
+                      r"|\.pngData\(|\bUIImageWriteToSavedPhotosAlbum\b|\bKeychain\w*\b|\bURLSession\b")
+SENDS = re.compile(r"\.send\(|\bHostedChatActions\b|\bClient\w*Send\w*\b|\bactions\.\w+|\.attach\(")
+OFFER_FILES = (("ScreenshotOfferCenter.swift", OFFER_CENTER), ("VisibleScreenRegistry.swift", OFFER_REGISTRY),
+               ("ScreenshotOfferBanner.swift", OFFER_BANNER), ("SendScreenSheet.swift", OFFER_SHEET))
+
+
+def _func_body(code, name):
+    m = re.search(r"func %s\([^)]*\)[^{]*\{" % re.escape(name), code)
+    if not m:
+        return None
+    end = balanced(code, m.end() - 1)
+    return code[m.end():end] if end > 0 else None
+
+
+def offer_center_violations(source):
+    """The center draws the app's OWN window at the instant of the screenshot (`afterScreenUpdates: false`),
+    only after the Kit's one rule says so (`ScreenCaptureEligibility.allows`, fed the setting), and a banner
+    already up is taken down BEFORE the new capture so it is never in the picture. It sends nothing and
+    keeps nothing: no disk, no Photos, no pasteboard, no log."""
+    code = code_of(source)
+    out = []
+    captures = list(re.finditer(r"\bScreenCapture\.capture\(([^)]*)\)", code))
+    if len(captures) != 1:
+        out.append("expected one ScreenCapture.capture( call, found %d" % len(captures))
+    elif not re.search(r"afterScreenUpdates:\s*false\b", captures[0].group(1)):
+        out.append("the capture is not taken with afterScreenUpdates: false")
+    eligible = _func_body(code, "eligible")
+    if eligible is None:
+        out.append("eligible() is missing")
+    else:
+        if len(re.findall(r"ScreenCaptureEligibility\.allows\(", code)) != 1 or "ScreenCaptureEligibility.allows(" not in eligible:
+            out.append("the Kit's ScreenCaptureEligibility.allows is not asked exactly once, in eligible()")
+        if "ScreenshotOfferSetting.isOn(" not in eligible:
+            out.append("the setting is not part of the rule")
+        if not re.search(r"promptUp:[^)]*isChoosing", eligible):
+            out.append("a screenshot while the choose sheet is up is not refused")
+    taken = _func_body(code, "screenshotTaken")
+    if taken is None:
+        return out + ["screenshotTaken() is missing"]
+    first_capture = re.search(r"\bcapture\(window,", taken)
+    guard = re.search(r"guard\b[^\n]*", taken)
+    if not first_capture or not guard or "eligible()" not in guard.group(0) or guard.start() > first_capture.start():
+        out.append("a capture can happen before the eligibility rule is asked")
+    if not re.search(r"guard\s+mine\s*==\s*generation\s*,\s*eligible\(\)", taken):
+        out.append("the capture after a banner left does not ask the rule again")
+    dismiss = re.search(r"offers\.dismiss\(\)", taken)
+    sleep = re.search(r"Task\.sleep\(", taken)
+    if not dismiss or not sleep or dismiss.start() > sleep.start() or sleep.start() > taken.rfind("capture(window,"):
+        out.append("a banner already up is not taken down and given time to leave before the new capture")
+    if "isOffered" not in taken:
+        out.append("the banner being up is not what triggers the take-down")
+    out += ["the center sends: %r" % m.group(0) for m in SENDS.finditer(code)]
+    out += ["the center writes or persists: %r" % m.group(0) for m in PERSISTS.finditer(code)]
+    out += ["the center touches the photo library: %r" % m.group(0) for m in PHOTO_LIBRARY.finditer(code)]
+    out += ["the center touches the pasteboard: %r" % m.group(0) for m in PASTEBOARD.finditer(code)]
+    return out
+
+
+def offer_view_violations(name, source):
+    """Banner and sheet: no hidden gesture, no log, no pasteboard, nothing sent, nothing persisted, and
+    both of the banner's buttons are plain visible buttons."""
+    code = code_of(source)
+    out = hidden_action_violations(name, source) + logging_violations(name, source)
+    out += ["%s touches the pasteboard: %r" % (name, m.group(0)) for m in PASTEBOARD.finditer(code)]
+    out += ["%s sends: %r" % (name, m.group(0)) for m in SENDS.finditer(code)]
+    out += ["%s persists: %r" % (name, m.group(0)) for m in PERSISTS.finditer(code)]
+    if name == "ScreenshotOfferBanner.swift":
+        if not re.search(r"Button\(ScreenshotOfferCopy\.choose\)\s*\{\s*offers\.choose\(\)\s*\}", code):
+            out.append("the banner has no visible Choose… button")
+        if not re.search(r"Button\s*\{\s*offers\.dismiss\(\)\s*\}\s*label:\s*\{[^}]*xmark", code):
+            out.append("the banner has no visible Dismiss (xmark) button")
+        if "UIAccessibility.post(notification: .announcement" not in code:
+            out.append("the banner posts no VoiceOver announcement")
+        if re.search(r"\boffers\.(?!choose\b|dismiss\b|clearNotice\b|offer\b|notice\b)\w+", code):
+            out.append("the banner does more than choose, dismiss and clear its notice")
+    if name == "SendScreenSheet.swift":
+        if not re.search(r"Button\(ScreenshotOfferCopy\.continueInChat\)", code) or "onContinue(" not in code:
+            out.append("the sheet has no Continue in chat button that hands the choice on")
+        if not re.search(r"\.disabled\(\s*selection\s*==\s*nil\s*\)", code):
+            out.append("Continue in chat is not off until a session is selected")
+        if not re.search(r"Button\(ScreenshotOfferCopy\.cancel,\s*action:\s*onCancel\)", code):
+            out.append("the sheet has no Cancel")
+    return out
+
+
+def screen_report_violations(sources):
+    """`sources`: file name -> source. Each root view reports what it shows, so the Kit's rule can see a
+    work host's rows, a chat's host, Fred, Teri and Settings."""
+    wanted = {
+        "FredView.swift": r"\.reportsScreen\(\.primaryTab\(\.fred\)\)",
+        "TeriView.swift": r"\.reportsScreen\(\.primaryTab\(\.teri\)\)",
+        "FocusListView.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(sections\.map\(\\\.host\.name\)\)\)\)",
+        "MergedQueueList.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(rows\.map",
+        "MotherQueueView.swift": r"\.reportsScreen\(store\.canMutate\s*\?",
+        "PerriView.swift": r"\.reportsScreen\(VisibleScreen\.perri\(",
+        "HostedChatView.swift": r"\.reportsScreen\(\.chat\(host:\s*host\)\)",
+        "DeviceSettingsView.swift": r"\.reportsScreen\(\.settings\)",
+    }
+    out = []
+    for name, pattern in wanted.items():
+        if not re.search(pattern, code_of(sources[name])):
+            out.append("%s does not report what it shows" % name)
+    if not re.search(r"\.reportsPrompt\(covers\.anyUp\)", code_of(sources["HostedChatView.swift"])):
+        out.append("the chat does not report the prompts it presents")
+    return out
+
+
+def offer_root_violations(source):
+    """NostromoApp.swift: the Fred and Teri tabs are refused whatever their views reported; the picture
+    reaches a chat's tray only from the hand-off watcher, once the chat can answer; opening the chat is
+    the approval route's own (`openSessionChat`)."""
+    code = code_of(source)
+    out = []
+    if not re.search(r"promptUp:\s*promptUp\(\)\s*\|\|\s*tab\s*==\s*\.fred\s*\|\|\s*tab\s*==\s*\.teri", code):
+        out.append("the Fred and Teri tabs are not refused at the root")
+    if len(re.findall(r"\.attach\(", code)) != 1:
+        out.append("expected the picture to be attached in exactly one place")
+    watcher = re.search(r"struct ScreenshotHandoffWatcher\b[^{]*\{", code)
+    if not watcher:
+        return out + ["ScreenshotHandoffWatcher is missing"]
+    body = code[watcher.end():balanced(code, watcher.end() - 1)]
+    if "attach: { actions.attach($0) }" not in body or "ScreenshotOfferStore.chatCanAnswer(" not in body:
+        out.append("the picture is attached other than by the hand-off watcher after the chat can answer")
+    if not re.search(r"offers\.continueInChat\(destination\.target\)\s*openChat\(", code):
+        out.append("Continue does not hand the picture to the chosen chat and open it")
+    if "ScreenshotOfferBanner(offers: offers)" not in code or ".overlay(alignment: .top)" not in code:
+        out.append("the banner is not an overlay at the top of the app root")
+    if not re.search(r"\.appCover\(bannerUp\)", code) or not re.search(r"if\s+bannerUp\s*\{\s*ScreenshotOfferBanner", code):
+        out.append("the banner is not registered as a cover, or is drawn without the condition that shows it")
+    return out
+
+
+def attach_callers_violations(files):
+    """`files`: (name, source). A picture is put in a tray (`.attach(`) only by the attach button and the
+    app root's hand-off watcher."""
+    out = []
+    for name, source in files:
+        if name in ("ComposerAttachButton.swift", "NostromoApp.swift"):
+            continue
+        out += ["%s calls %r" % (name, m.group(0)) for m in re.finditer(r"\.attach\(", code_of(source))
+                if name != "TranscriptView.swift"]  # the primary's transcript store attaches a tag, not a picture
+    return out
+
+
+# --------------------------------------------------------------------------
 # Bites: each rule fails on a mutation of the real file
 # --------------------------------------------------------------------------
 
@@ -1699,6 +1854,115 @@ class WithdrawBitesTests(unittest.TestCase):
         self.assertNotEqual(mutated, real)
         files["ActGrantSheet.swift"] = mutated
         self.assertTrue(withdraw_violations(sorted(files.items())))
+
+
+class ScreenshotOfferRealTreeTests(unittest.TestCase):
+    def test_the_real_files_pass(self):
+        self.assertEqual(offer_center_violations(_read(OFFER_CENTER)), [])
+        for name, path in OFFER_FILES:
+            if name.endswith("Banner.swift") or name.endswith("Sheet.swift"):
+                self.assertEqual(offer_view_violations(name, _read(path)), [], name)
+            self.assertEqual(logging_violations(name, _read(path)), [], name)
+            self.assertEqual(hidden_action_violations(name, _read(path)), [], name)
+        self.assertEqual(offer_root_violations(_read(APP_FILE)), [])
+        self.assertEqual(attach_callers_violations(app_files()), [])
+        self.assertEqual(screen_report_violations(dict(app_files())), [])
+
+    def test_the_scan_is_not_stale(self):
+        for name, path in OFFER_FILES:
+            self.assertTrue(os.path.exists(path), name)
+        self.assertIn("ScreenCapture.capture(", _read(OFFER_CENTER))
+        self.assertIn("ScreenshotHandoffWatcher", _read(APP_FILE))
+
+
+class ScreenshotOfferBitesTests(unittest.TestCase):
+    def center(self, old, new):
+        return mutate(OFFER_CENTER, old, new, count=99)
+
+    def test_bites_when_the_capture_is_not_of_this_instant(self):
+        # "captured after the banner appeared" and "does not match the screenshot"
+        self.assertTrue(offer_center_violations(self.center("afterScreenUpdates: false", "afterScreenUpdates: true")))
+
+    def test_bites_when_the_banner_is_left_up_for_the_recapture(self):
+        real = _read(OFFER_CENTER)
+        self.assertTrue(offer_center_violations(real.replace("            offers.dismiss()\n", "")))
+        self.assertTrue(offer_center_violations(real.replace("try? await Task.sleep(for: Self.bannerLeaveDelay)", "")))
+        self.assertTrue(offer_center_violations(real.replace("if offers.offer.isOffered {", "if false {")))
+
+    def test_bites_when_a_capture_can_skip_the_rule(self):
+        real = _read(OFFER_CENTER)
+        self.assertTrue(offer_center_violations(real.replace(
+            "windowIsActive(window), eligible() else", "windowIsActive(window) else")))
+        self.assertTrue(offer_center_violations(real.replace("guard mine == generation, eligible() else", "guard mine == generation else")))
+        self.assertTrue(offer_center_violations(real.replace("ScreenCaptureEligibility.allows(", "ScreenCaptureEligibility.allowsAnything(")))
+
+    def test_bites_when_the_setting_or_the_choose_sheet_is_ignored(self):
+        real = _read(OFFER_CENTER)
+        self.assertTrue(offer_center_violations(real.replace("setting: ScreenshotOfferSetting.isOn(defaults)", "setting: true")))
+        self.assertTrue(offer_center_violations(real.replace("|| offers.offer.isChoosing", "")))
+
+    def test_bites_when_the_center_sends_or_keeps_the_picture(self):
+        real = _read(OFFER_CENTER)
+        for bad in ("actions.send(text: t)", "client.send(m)", "let a: HostedChatActions", "FileManager.default.createFile(atPath: p, contents: d)",
+                    "try d.write(to: u)", "UserDefaults.standard.set(d, forKey: k)", "let d = image.pngData()",
+                    "UIImageWriteToSavedPhotosAlbum(i, nil, nil, nil)", "UIPasteboard.general.image = i", "print(image)"):
+            self.assertTrue(offer_center_violations(real + "\nlet v = %s\n" % bad) or logging_violations("c", real + "\n" + bad), bad)
+
+    def test_bites_on_a_second_capture(self):
+        real = _read(OFFER_CENTER)
+        self.assertTrue(offer_center_violations(real + "\nfunc f(w: UIWindow) { _ = ScreenCapture.capture(window: w, afterScreenUpdates: false) }\n"))
+
+    def test_bites_on_a_drawhierarchy_outside_the_capture_file(self):
+        files = dict(app_files())
+        files["ScreenshotOfferCenter.swift"] += "\nfunc f(w: UIWindow) { w.drawHierarchy(in: w.bounds, afterScreenUpdates: false) }\n"
+        self.assertTrue(picture_source_violations(sorted(files.items())))
+
+    def test_bites_on_the_banner_losing_a_button_or_gaining_a_hidden_gesture(self):
+        real = _read(OFFER_BANNER)
+        self.assertEqual(offer_view_violations("ScreenshotOfferBanner.swift", real), [])
+        self.assertTrue(offer_view_violations("ScreenshotOfferBanner.swift", real.replace("Button(ScreenshotOfferCopy.choose) { offers.choose() }", "")))
+        self.assertTrue(offer_view_violations("ScreenshotOfferBanner.swift", real.replace("offers.dismiss()", "offers.clearNotice()", 1)))
+        self.assertTrue(offer_view_violations("ScreenshotOfferBanner.swift", real.replace("UIAccessibility.post(notification: .announcement", "UIAccessibility.noop(notification: .announcement")))
+        for bad in ("x.onLongPressGesture { }", "x.swipeActions { }", "x.contextMenu { }", "x.gesture(g)", "x.onTapGesture { }",
+                    "print(1)", "UIPasteboard.general.string = t", "offers.continueInChat(t)", "actions.send(text: t)"):
+            self.assertTrue(offer_view_violations("ScreenshotOfferBanner.swift", real + "\nlet v = %s\n" % bad), bad)
+
+    def test_bites_on_the_sheet_sending_or_continuing_unselected(self):
+        real = _read(OFFER_SHEET)
+        self.assertEqual(offer_view_violations("SendScreenSheet.swift", real), [])
+        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace(".disabled(selection == nil)", "")))
+        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("onContinue(chosen)", "")))
+        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("Button(ScreenshotOfferCopy.cancel, action: onCancel)", "EmptyView()")))
+        for bad in ("actions.send(text: t)", "actions.attach(p)", "x.onLongPressGesture { }", "UIPasteboard.general.image = i"):
+            self.assertTrue(offer_view_violations("SendScreenSheet.swift", real + "\nlet v = %s\n" % bad), bad)
+
+    def test_bites_when_fred_or_teri_are_offered_or_a_view_stops_reporting(self):
+        real = _read(APP_FILE)
+        self.assertTrue(offer_root_violations(real.replace("promptUp: promptUp() || tab == .fred || tab == .teri", "promptUp: promptUp()")))
+        self.assertTrue(offer_root_violations(real.replace("promptUp() || tab == .fred || tab == .teri", "promptUp() || tab == .fred")))
+        files = dict(app_files())
+        for name, bad in (("FredView.swift", ".reportsScreen(.primaryTab(.fred))"), ("TeriView.swift", ".reportsScreen(.primaryTab(.teri))"),
+                          ("FocusListView.swift", ".reportsScreen(.list(hosts: Set(sections.map(\\.host.name))))"),
+                          ("MergedQueueList.swift", ".reportsScreen(.list(hosts: Set(rows.map"),
+                          ("PerriView.swift", ".reportsScreen(VisibleScreen.perri("),
+                          ("HostedChatView.swift", ".reportsScreen(.chat(host: host))"),
+                          ("DeviceSettingsView.swift", ".reportsScreen(.settings)")):
+            self.assertIn(bad, files[name], "stale: %s" % name)
+            mutated = dict(files)
+            mutated[name] = files[name].replace(bad, ".reportsScreen(.other)" + "//", 1)
+            self.assertTrue(screen_report_violations(mutated), name)
+
+    def test_bites_when_the_picture_is_attached_outside_the_watcher_or_unready(self):
+        real = _read(APP_FILE)
+        self.assertTrue(offer_root_violations(real.replace("ScreenshotOfferStore.chatCanAnswer(actions.attachAvailability)", "true")))
+        self.assertTrue(offer_root_violations(real.replace("offers.continueInChat(destination.target)", "")))
+        self.assertTrue(offer_root_violations(real + "\nextension DaemonStore { func f(a: HostedChatActions, p: PreparedImage) { a.attach(p) } }\n"))
+        self.assertTrue(attach_callers_violations(sorted({**dict(app_files()), "ScreenshotOfferBanner.swift": _read(OFFER_BANNER) + "\nlet v = a.attach(p)\n"}.items())))
+
+    def test_bites_when_the_banner_is_not_an_overlay_at_the_root(self):
+        real = _read(APP_FILE)
+        self.assertTrue(offer_root_violations(real.replace(".overlay(alignment: .top) {", ".background {")))
+        self.assertTrue(offer_root_violations(real.replace(".appCover(bannerUp)", "")))
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):

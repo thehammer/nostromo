@@ -8,7 +8,7 @@ import SwiftUI
 import NostromoKit
 
 struct FredView: View {
-    var body: some View { NotSharedView() }
+    var body: some View { NotSharedView().reportsScreen(.primaryTab(.fred)) }
 }
 
 /// The Q2 line, shared by the Fred and Teri tabs.

@@ -22,6 +22,8 @@ struct MergedQueueList: View {
         let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary))
         content(rows)
             .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
+            // A row with no host is the primary's own.
+            .reportsScreen(.list(hosts: Set(rows.map { $0.host ?? HostNames.primary })))
     }
 
     @ViewBuilder

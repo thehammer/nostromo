@@ -6,5 +6,5 @@ import SwiftUI
 import NostromoKit
 
 struct TeriView: View {
-    var body: some View { NotSharedView() }
+    var body: some View { NotSharedView().reportsScreen(.primaryTab(.teri)) }
 }

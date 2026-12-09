@@ -24,6 +24,8 @@ struct MotherQueueView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: store.motherJobs.count)
+        // Over the legacy transport the list is the primary's own jobs; otherwise MergedQueueList reports its rows' hosts.
+        .reportsScreen(store.canMutate ? .list(hosts: [HostNames.primary]) : .other)
         .safeAreaInset(edge: .top, spacing: 0) {
             MissedUpdatesBanner(topics: MissedUpdatesNotice.motherTopics)
         }

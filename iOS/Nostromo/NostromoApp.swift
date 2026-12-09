@@ -143,6 +143,10 @@ struct ContentView: View {
     /// impossible.
     @State private var presentedDecisionRequestId: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    /// The screenshot offer: hears the iOS screenshot, draws this window, and offers to send it.
+    @StateObject private var offerCenter = ScreenshotOfferCenter()
+    @State private var windowBox = WindowBox()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -170,6 +174,15 @@ struct ContentView: View {
         .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+        .modifier(ScreenshotOfferPresenter(center: offerCenter, offers: offerCenter.offers, windowBox: windowBox, selection: selection,
+                                           promptUp: { screenshotPromptUp }, openChat: openSessionChat))
+        .onChange(of: scenePhase) { _, phase in if phase == .background { offerCenter.appBackgrounded() } }
+    }
+
+    /// A prompt the screen must not be photographed under: Face ID, a grant, the pairing confirmation, or
+    /// a decision or notification sheet.
+    private var screenshotPromptUp: Bool {
+        criticalPromptActive || decisionSheetUp || session.push?.tapped != nil
     }
 
     /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
@@ -206,14 +219,19 @@ struct ContentView: View {
         guard let route = session.takeApprovalRoute() else { return }
         switch route {
         case .chat(let host, let tag):
-            selection = .queue
-            queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag)])
+            openSessionChat(host: host, tag: tag, label: nil)
         case .queue:
             selection = .queue
             queuePath = NavigationPath()
         case .unavailable:
             break
         }
+    }
+
+    /// The Queue tab with `tag`'s chat on `host` pushed onto it (what an approval route does).
+    private func openSessionChat(host: String, tag: String, label: String?) {
+        selection = .queue
+        queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
     }
 
     private var tabs: some View {
@@ -333,6 +351,108 @@ struct ContentView: View {
     private var readOnlyDecisions: Bool { !store.canMutate }
 }
 
+// MARK: - Screenshot offer
+
+/// The screenshot offer's three parts around the app's tabs: the banner (over the content, under every
+/// sheet), the sheet that opens on Choose…, and the watcher that puts the picture in the chosen chat's
+/// tray. Owns no rule: the Kit's `ScreenCaptureEligibility` decides, the center asks it.
+private struct ScreenshotOfferPresenter: ViewModifier {
+    @EnvironmentObject var store: DaemonStore
+    let center: ScreenshotOfferCenter
+    @ObservedObject var offers: ScreenshotOfferStore
+    let windowBox: WindowBox
+    let selection: ContentView.Tab
+    let promptUp: () -> Bool
+    let openChat: (_ host: String, _ tag: String, _ label: String?) -> Void
+
+    /// The banner (an offer, or the word about a picture that could not be added) is drawn over the
+    /// top of the app: a chat's approval card under it is not being read.
+    private var bannerUp: Bool { offers.offer.isOffered || offers.notice != nil }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.visibleScreens, center.screens)
+            .background(WindowProbe(box: windowBox))
+            .overlay(alignment: .top) {
+                if bannerUp {
+                    ScreenshotOfferBanner(offers: offers)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: bannerUp)
+            .appCover(bannerUp)
+            .background(ScreenshotOfferSheetHost(offers: offers, openChat: openChat))
+            .background(ScreenshotHandoffWatcher(offers: offers))
+            .onAppear {
+                center.window = { windowBox.window }
+                bindRules()
+            }
+            // The rules read the tab as it was when last bound: keep it current.
+            .onChange(of: selection) { _, _ in bindRules() }
+    }
+
+    private func bindRules() {
+        let tab = selection
+        center.rules = {
+            ScreenshotOfferCenter.Rules(
+                hostEgress: store.screenshotHostEgress(primaryName: HostNames.primary),
+                actAvailable: store.screenshotActAvailable(primaryName: HostNames.primary),
+                // The Fred and Teri tabs are never offered, whatever their views reported.
+                promptUp: promptUp() || tab == .fred || tab == .teri)
+        }
+    }
+}
+
+/// Presents the choose sheet while the offer is choosing. Its own view so it observes the offer.
+private struct ScreenshotOfferSheetHost: View {
+    @ObservedObject var offers: ScreenshotOfferStore
+    @EnvironmentObject var store: DaemonStore
+    let openChat: (_ host: String, _ tag: String, _ label: String?) -> Void
+
+    var body: some View {
+        Color.clear
+            .sheet(isPresented: Binding(
+                get: { offers.offer.isChoosing },
+                set: { if !$0 { offers.dismiss() } }
+            )) {
+                if let picture = offers.offer.picture {
+                    let list = store.sendDestinations(primaryName: HostNames.primary)
+                    SendScreenSheet(
+                        picture: picture, destinations: list,
+                        preselected: SendDestinations.defaultDestination(
+                            in: list, lastSent: store.lastSentTarget, openChat: store.openChatTarget),
+                        onContinue: { destination in
+                            offers.continueInChat(destination.target)
+                            openChat(destination.host, destination.tag, destination.label)
+                        },
+                        onCancel: { offers.dismiss() })
+                }
+            }
+            .appCover(offers.offer.isChoosing)
+    }
+}
+
+/// While a picture waits for the chat he chose, puts it in that chat's tray as soon as the chat can take
+/// it (a chat just opened has not heard its host yet). Attaching never sends.
+private struct ScreenshotHandoffWatcher: View {
+    @ObservedObject var offers: ScreenshotOfferStore
+    @EnvironmentObject var store: DaemonStore
+
+    var body: some View {
+        Color.clear.task(id: offers.pendingTarget) { @MainActor in
+            guard let target = offers.pendingTarget else { return }
+            while !Task.isCancelled, offers.pendingTarget == target {
+                if store.openChatTarget == target {
+                    let actions = store.hostedChatActions(host: target.host, tag: target.tag)
+                    let ready = ScreenshotOfferStore.chatCanAnswer(actions.attachAvailability)
+                    if offers.deliver(isReady: ready, attach: { actions.attach($0) }) { return }
+                }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+    }
+}
+
 // MARK: - SessionsTab
 
 private struct SessionsTab: View {
@@ -383,7 +503,8 @@ private struct QueueTab: View {
     /// the card (or the stall wording) exactly as when opened by hand.
     @ViewBuilder private func chat(_ target: ApprovalChatTarget) -> some View {
         let label = store.mergedQueue(primaryName: HostNames.primary)
-            .first { $0.kind == .approval && $0.host == target.host && $0.tag == target.tag }?.text ?? target.tag
+            .first { $0.kind == .approval && $0.host == target.host && $0.tag == target.tag }?.text
+            ?? target.label ?? target.tag
         HostedChatView(host: target.host, tag: target.tag, label: label)
     }
 }

@@ -31,6 +31,7 @@ struct FocusListView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: sections.map(\.rows.count))
+        .reportsScreen(.list(hosts: Set(sections.map(\.host.name))))
         .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
         .sheet(item: $hostedSelection) { selection in
             HostedFocusSheet(selection: selection)
