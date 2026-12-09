@@ -5,7 +5,9 @@
 // payload, the answer (or none) and what the store knows. It returns a place, never text: the
 // request's words are shown only on the card in the chat the route opens.
 //
-//   - the primary names the session (`waiting` with a `tag`): that session's chat;
+//   - the primary names the session (`waiting` with a valid `tag`): that session's chat when the store
+//     lists it; when it does not list it YET, the Queue tab (the app waits a few seconds first). Never
+//     another session: the no-tag rules below apply only when the primary named NO tag;
 //   - otherwise, by the store's approval rows on the payload's host: exactly one session: its chat;
 //     several: the Queue tab (never a guess); none and connected: the Queue tab; not connected: unavailable;
 //   - a withdrawal ("no longer needs you"): the Queue tab.
@@ -109,16 +111,71 @@ public enum ApprovalRoute: Equatable, Sendable {
             if criticalPromptActive { return .hold }
             return otherSheetUp ? .dismissSheetsFirst : .now
         }
+
+        /// A critical prompt is up: the Act session unlocking, an Act grant on offer, a pairing
+        /// confirmation, or the Face ID prompt for one Allow.
+        public static func criticalPromptActive(unlocking: Bool, grantOffered: Bool, pairingConfirmation: Bool,
+                                                allowFaceIDUp: Bool) -> Bool {
+            unlocking || grantOffered || pairingConfirmation || allowFaceIDUp
+        }
+    }
+
+    /// What a route was asked for: kept while it is held so it can be resolved again when it fires.
+    public enum Request: Equatable, Sendable {
+        case notification(PushPayload, PushDetailWire?)
+        case link(ApprovalLink)
+
+        public func resolve(context: Context) -> ApprovalRoute {
+            switch self {
+            case .notification(let payload, let detail): return ApprovalRoute.resolve(payload: payload, detail: detail, context: context)
+            case .link(let link): return ApprovalRoute.resolve(link: link, context: context)
+            }
+        }
+    }
+
+    /// A route held for a prompt. When the hold ends it is resolved again against what the store knows
+    /// NOW; one held longer than `lifetime` does nothing (the notification is still in Notification Center).
+    public struct Held: Equatable, Sendable {
+        public static let lifetime: TimeInterval = 30
+        public let request: Request
+        public let since: Date
+
+        public init(request: Request, since: Date) {
+            self.request = request
+            self.since = since
+        }
+
+        /// The route to open now, or nil when the hold outlived `lifetime`.
+        public func fire(now: Date, context: Context) -> ApprovalRoute? {
+            guard now.timeIntervalSince(since) <= Self.lifetime else { return nil }
+            return request.resolve(context: context)
+        }
+    }
+
+    /// True when the primary named a valid tag for this item and host that the store does not list (yet):
+    /// the app waits a few seconds for it to appear. The route meanwhile is the Queue, never another session.
+    public static func awaitsNamedTag(payload: PushPayload, detail: PushDetailWire?, context: Context) -> Bool {
+        guard !payload.resolved, let tag = namedTag(payload: payload, detail: detail) else { return false }
+        let session = Session(host: payload.host, tag: tag)
+        return context.knows(payload.host) && !isBuiltInFocus(tag: tag, agentName: "")
+            && !context.blocked.contains(session) && !isListed(session, context)
+    }
+
+    /// The valid tag the primary's answer names for THIS item and host, if it does.
+    private static func namedTag(payload: PushPayload, detail: PushDetailWire?) -> String? {
+        guard let detail, detail.waiting, let tag = detail.tag, ApprovalLink.isValidTag(tag),
+              detail.itemRef == payload.item, detail.host == nil || detail.host == payload.host
+        else { return nil }
+        return tag
     }
 
     /// The route for a tapped notification. `detail` is the primary's `push_detail` answer, if any.
     public static func resolve(payload: PushPayload, detail: PushDetailWire?, context: Context) -> ApprovalRoute {
         if payload.resolved { return .queue }
-        // The primary's tag still has to be a session the person could open by hand on a known host.
-        if let detail, detail.waiting, let tag = detail.tag, ApprovalLink.isValidTag(tag),
-           detail.itemRef == payload.item, detail.host == nil || detail.host == payload.host,
-           isListed(Session(host: payload.host, tag: tag), context) {
-            return .chat(host: payload.host, tag: tag)
+        if let tag = namedTag(payload: payload, detail: detail) {
+            // The primary named a session: that one or the Queue, never another session.
+            if isListed(Session(host: payload.host, tag: tag), context) { return .chat(host: payload.host, tag: tag) }
+            return context.knows(payload.host) ? .queue : .unavailable
         }
         return withoutTag(host: payload.host, context: context)
     }

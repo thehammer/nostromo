@@ -72,6 +72,9 @@ public final class ActSession: ObservableObject {
     }
 
     @Published public private(set) var state: State = .locked
+    /// Whether the Face ID prompt for one Allow is up (read-only; a route is held while it is).
+    @Published public private(set) var allowPromptUp = false
+    private var allowPrompts = 0 { didSet { allowPromptUp = allowPrompts > 0 } }
     /// What ended the last session, for a view that says so. Nil before the first end.
     @Published public private(set) var lastEndReason: EndReason?
     /// The app's scene phase as `scenePhaseChanged(to:)` last said. Starts `.inactive`: nothing is
@@ -142,7 +145,9 @@ public final class ActSession: ObservableObject {
     /// `LAContext` (no reuse), never the session's own. nil when the operator failed or cancelled.
     /// The caller loads a signer with `signer(with:)`, signs once, and invalidates the context.
     public func authenticateForAllow(reason: String) async -> LAContext? {
-        await authenticator.authenticate(reason: reason)
+        allowPrompts += 1
+        defer { allowPrompts -= 1 }
+        return await authenticator.authenticate(reason: reason)
     }
 
     /// The key bound to `context` (from `authenticateForAllow`), not kept: the session does not hold it.
