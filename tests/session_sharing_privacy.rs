@@ -880,6 +880,7 @@ impl FakePrimary {
         self.send(&UplinkFrame::Request {
             id: id.into(),
             device_id: None,
+            replay_end: false,
             msg,
         });
     }

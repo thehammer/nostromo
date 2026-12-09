@@ -13,11 +13,15 @@ final class DeviceKindCopyTests: XCTestCase {
         XCTAssertEqual(DeviceKindCopy.label("unknown"), "Device")
     }
 
-    func testAWatchHoldsNoActAndShowsNoActControl() {
+    func testAWatchAPhoneAndAnIPadCanHoldActAndAnythingElseCannot() {
         let watch = DeviceSummary(id: "dev_w", name: "Apple Watch", kind: "watch", pairedAt: Date(), tier: "watch")
-        XCTAssertFalse(watch.canHoldAct)
+        XCTAssertTrue(watch.canHoldAct)
         let phone = DeviceSummary(id: "dev_p", name: "iPhone", kind: "iphone", pairedAt: Date(), tier: "watch")
         XCTAssertTrue(phone.canHoldAct)
+        let ipad = DeviceSummary(id: "dev_i", name: "iPad", kind: "ipad", pairedAt: Date(), tier: "watch")
+        XCTAssertTrue(ipad.canHoldAct)
+        let satellite = DeviceSummary(id: "dev_s", name: "sendai", kind: "satellite", pairedAt: Date())
+        XCTAssertFalse(satellite.canHoldAct)
         let unknown = DeviceSummary(id: "dev_u", name: "X", kind: "unknown", pairedAt: Date())
         XCTAssertFalse(unknown.canHoldAct)
     }

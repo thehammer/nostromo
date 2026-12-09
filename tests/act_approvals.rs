@@ -921,6 +921,58 @@ async fn two_devices_race_and_exactly_one_answer_takes_effect() {
     assert_eq!(cli_answers(&w.fake).len(), 1);
 }
 
+/// A card counts as offered to the device whose attach holds it, and only to
+/// that one: another accepted Act phone that never attached for cards cannot
+/// Allow it, though its signature, key and digest are all correct.
+#[tokio::test]
+async fn an_allow_from_a_phone_that_was_never_offered_the_card_is_refused_and_the_request_is_not_allowed(
+) {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    // Phone A (the world's phone) attaches for cards and is offered the card.
+    w.attach_cards().await;
+    // Phone B holds Act and is accepted on the host, but never attaches.
+    let mut other = Phone::new(&w.primary, "Second iPhone").await;
+    let other_key = DeviceKey::new();
+    grant_act(&mut w.admin, &mut other, &other_key).await;
+    w.app.accept_and_check(&other.id, &other_key, true).await;
+    other
+        .state("the host accepting", |s| s.hosts == [HOST])
+        .await;
+
+    let wire = w.hold_bash("never_offered", "ls").await;
+    let card = w.next_card().await;
+
+    // B signs a correct Allow of A's card: its own key, the card's id, nonce
+    // and digest, now.
+    let stolen =
+        Signer::new(&other_key, &other.id).approve(HOST, TAG, &card, "allow_once", w.now_ms());
+    let id = approve_id(&stolen);
+    other.conn.send(&stolen).await;
+    let told = other.story(&id).await;
+    let last = told.last().expect("B is told something").clone();
+    assert_eq!(last.0, ActState::Refused, "{told:?}");
+    assert!(last.1.is_some(), "a refusal names its reason: {told:?}");
+    assert!(w.is_held(&wire.tool_use_id), "the request is not held");
+    assert!(w.cli_untouched(), "something reached the CLI");
+
+    // The same refusal on a re-send, and the request is still A's to answer.
+    other.conn.send(&stolen).await;
+    let again = other.story(&id).await;
+    assert_eq!(again.last().map(|o| o.0), Some(ActState::Refused));
+    assert!(w.cli_untouched());
+    let mine = w.approve_msg(&card, "allow_once");
+    assert_eq!(
+        w.run(&mine).await,
+        vec![received(), answered(PHONE, "allow_once")]
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let answers = cli_answers(&w.fake);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["behavior"], "allow");
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // timeout (case 17), the question verb (case 20)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1442,6 +1494,7 @@ impl Vouched {
                 approval_cards: true,
             },
             device_id: Some(self.device.clone()),
+            replay_end: false,
         });
     }
 

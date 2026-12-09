@@ -133,6 +133,23 @@ pub struct DeviceHub {
     /// Watch-pairing requests by phone: ids seen (a replayed proof is refused)
     /// and the request times (a rate limit).
     pair_watch: Mutex<PairWatchState>,
+    /// The cards this primary itself passed through the wrist rule for a
+    /// watch, per open watch attach (by the attach's router key): what a
+    /// watch's Allow is checked against before it is forwarded (see
+    /// [`Self::wrist_passed`]).
+    wrist_passes: Mutex<HashMap<String, WristPasses>>,
+}
+
+/// The most card digests one watch attach remembers as passed; the oldest
+/// goes first.
+const MAX_WRIST_PASSES: usize = 256;
+
+/// What one watch attach was served as Allow-able.
+struct WristPasses {
+    device_id: String,
+    host: String,
+    /// `(card id, card digest)`, oldest first.
+    cards: std::collections::VecDeque<(String, String)>,
 }
 
 #[derive(Default)]
@@ -251,6 +268,64 @@ impl DeviceHub {
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
             bound: OnceLock::new(),
             pair_watch: Mutex::new(PairWatchState::default()),
+            wrist_passes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Record that the watch attach `conn_key` (of `device_id` to `host`) was
+    /// served these cards as Allow-able, each having passed
+    /// [`card_fits_a_wrist`](crate::approvals::device::card_fits_a_wrist) here.
+    /// Kept until [`Self::forget_wrist_passes`] (the attach's lease ends).
+    pub fn note_wrist_passes(
+        &self,
+        conn_key: &str,
+        device_id: &str,
+        host: &str,
+        passed: Vec<(String, String)>,
+    ) {
+        if passed.is_empty() {
+            return;
+        }
+        let mut all = self.wrist_passes.lock().unwrap();
+        let entry = all
+            .entry(conn_key.to_string())
+            .or_insert_with(|| WristPasses {
+                device_id: device_id.to_string(),
+                host: host.to_string(),
+                cards: Default::default(),
+            });
+        for card in passed {
+            if entry.cards.contains(&card) {
+                continue;
+            }
+            if entry.cards.len() >= MAX_WRIST_PASSES {
+                entry.cards.pop_front();
+            }
+            entry.cards.push_back(card);
+        }
+    }
+
+    /// The watch attach `conn_key` is closed: nothing it was served may be
+    /// Allowed any more.
+    pub fn forget_wrist_passes(&self, conn_key: &str) {
+        self.wrist_passes.lock().unwrap().remove(conn_key);
+    }
+
+    /// Did one of `device_id`'s open attaches to `host` serve it the card
+    /// `card_id` with `card_digest` as Allow-able?
+    pub fn wrist_passed(
+        &self,
+        device_id: &str,
+        host: &str,
+        card_id: &str,
+        card_digest: &str,
+    ) -> bool {
+        self.wrist_passes.lock().unwrap().values().any(|p| {
+            p.device_id == device_id
+                && p.host == host
+                && p.cards
+                    .iter()
+                    .any(|(id, digest)| id == card_id && digest == card_digest)
         })
     }
 
@@ -760,24 +835,44 @@ impl DeviceHub {
         device_id: &str,
         tx: mpsc::UnboundedSender<ServerMsg>,
     ) -> SenderGuard {
+        let guard = self.attach_quiet_sender(device_id, tx.clone());
+        let _ = tx.send(self.act_state_for(device_id));
+        // A raise that is still open and unconfirmed is offered again: the
+        // operator often raises first and unlocks the phone afterwards.
+        if let Some(offer) = self.act_offer_for(device_id) {
+            let _ = tx.send(offer);
+        }
+        guard
+    }
+
+    /// Keep a sender so what is sent to `device_id` reaches it, without telling
+    /// it anything now: a watch's one HTTP action listens for its own results
+    /// for as long as the guard lives.
+    pub fn attach_quiet_sender(
+        self: &Arc<Self>,
+        device_id: &str,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    ) -> SenderGuard {
         let id = self.sender_ids.fetch_add(1, Ordering::Relaxed);
         self.senders
             .lock()
             .unwrap()
             .entry(device_id.to_string())
             .or_default()
-            .push((id, tx.clone()));
-        let _ = tx.send(self.act_state_for(device_id));
-        // A raise that is still open and unconfirmed is offered again: the
-        // operator often raises first and unlocks the phone afterwards.
-        if let Some(raise) = self.registry.open_offer(device_id, Instant::now()) {
-            let _ = tx.send(offer_msg(raise));
-        }
+            .push((id, tx));
         SenderGuard {
             hub: Arc::clone(self),
             device_id: device_id.to_string(),
             id,
         }
+    }
+
+    /// The offer of a raise still open for `device_id` (the same grant id and
+    /// challenge a connect is given), if any.
+    pub fn act_offer_for(&self, device_id: &str) -> Option<ServerMsg> {
+        self.registry
+            .open_offer(device_id, Instant::now())
+            .map(offer_msg)
     }
 
     /// Send `msg` to every live connection of `device_id`.
@@ -1074,10 +1169,11 @@ impl DeviceHub {
         ) {
             return refuse(ActRefusal::Revoked);
         }
+        // A watch may hold Act, but only a phone or iPad mints a watch.
         let holds_act = self
             .registry
             .kind_of(device_id)
-            .is_some_and(DeviceKind::can_hold_act);
+            .is_some_and(DeviceKind::is_phone_or_ipad);
         let Some(key) = self.registry.act_key(device_id).filter(|_| holds_act) else {
             return refuse(ActRefusal::NotAct);
         };
@@ -1341,6 +1437,10 @@ impl super::act::primary::ActHub for DeviceHub {
 
     fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
         DeviceHub::send_to_device(self, device_id, msg)
+    }
+
+    fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
+        DeviceHub::wrist_passed(self, device_id, host, card_id, card_digest)
     }
 }
 

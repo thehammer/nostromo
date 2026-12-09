@@ -25,6 +25,11 @@
 //! transcript, as the assistant wrote them; those `session_turn*` frames are
 //! unchanged and are not what is measured here.)
 //!
+//! An Apple Watch is the same proof on the wrist (the `watch_*` tests at the end):
+//! its card comes over `POST /v1/watch/attach`, and the canary is in that answer
+//! to an eligible (Act, accepted) watch and nowhere else; the internal
+//! end-of-replay marker of that attach is on no device's wire.
+//!
 //! The canary may appear in exactly: (1), the verified operator app's
 //! `approval_request`, and the approvals audit file (which already holds tool
 //! inputs locally). Each `#[test]` re-runs the scenario and asserts one channel,
@@ -42,9 +47,12 @@
 #[path = "support/ws_rig.rs"]
 mod rig;
 use rig::*;
+#[path = "support/watch_rig.rs"]
+mod watch;
 
 include!("support/act_world.rs");
 include!("support/approvals_helpers.rs");
+include!("support/watch_act_world.rs");
 
 use nostromo::ipc::device_sharing::{MarkCode, MarkReason, SharingSetting};
 use nostromo::ipc::peer::{classify_server_msg, may_receive, outbound, PeerTrust, SensitiveTags};
@@ -905,4 +913,290 @@ async fn every_outstanding_stall_is_sent_its_own_card_with_its_own_nonce() {
     // Each stall's card arrived once, with one nonce: an unchanged card is not
     // sent again while it is held.
     assert!(seen.values().all(|nonces| nonces.len() == 1), "{seen:?}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// an Apple Watch: the card over `POST /v1/watch/attach`, and nothing else
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// One held Bash request carries a canary while three watches ask for the focus's
+// attach: one that holds Act and is accepted on the host (eligible), one that
+// confirmed Act but is not accepted, and one that does not hold Act. The
+// eligible watch also asks for a work-egress host's attach (holding its own
+// prompt with the same canary), reads the snapshot, and answers with a Deny.
+// The canary may be in exactly one place: the eligible watch's attach answer, in
+// the card. The internal end-of-replay marker (`replay_end`) may be on no
+// device's wire.
+
+struct WristObserved {
+    canary: String,
+    eligible_token: String,
+    eligible_attach_text: String,
+    eligible_attach_frames: Vec<Value>,
+    card: DeviceApprovalCardWire,
+    /// Every watch's snapshot answer, before the prompt and after it.
+    snapshots: Vec<String>,
+    /// The eligible watch's answer to its Deny.
+    act_responses: Vec<String>,
+    no_act_attach_text: String,
+    unaccepted_attach_text: String,
+    work_attach_text: String,
+    /// Every frame any device, phone or peer was sent (never a satellite's
+    /// uplink), as JSON, and every HTTP answer the watches were given.
+    device_frames: Vec<String>,
+    logs: String,
+    sat_activity: String,
+    primary_activity: String,
+}
+
+async fn wrist_scenario() -> WristObserved {
+    install_log_capture();
+    let canary = make_canary();
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let port = w.primary.ws_port;
+    let mut sat_broadcast_rx = w.sat.server.tx.subscribe();
+    let mut primary_broadcast_rx = w.primary.server.tx.subscribe();
+
+    let eligible = w.wrist("Apple Watch");
+    let unaccepted = w.wrist("Apple Watch 2");
+    let no_act = w.wrist("Apple Watch 3");
+    w.grant_wrist(&eligible).await;
+    w.confirm_wrist_act(&unaccepted).await;
+
+    let mut tcp = w.primary.tcp_raw().await;
+    tcp.handshake(&[], vec![], false).await;
+    let mut plain_primary = w.primary.unix(vec![], false).await;
+    let mut plain_sat = Rig::unix_at(&w.sat.socket, vec![]).await;
+
+    // A work satellite with a prompt of its own that carries the same canary.
+    let work = join_with(&w.primary, "wk", Egress::Work, true, &Opts::default()).await;
+    let mut work_app = App::connect(&work.socket).await;
+    let work_fake = spawn_fake_session(&work, "cody-w");
+    open_registry(&work, &[("cody-w", "/code/blog")]);
+    let _work_guard = SatelliteSessions(Arc::clone(&work.session_mgr));
+
+    // The phone attaches for cards too, so what it is sent is measured as well.
+    attach(&mut w.phone.conn, true).await;
+    attach(&mut tcp, true).await;
+    w.phone.conn.sync().await;
+    tcp.sync().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.phone_record().await;
+
+    let mut http_texts: Vec<String> = Vec::new();
+    let mut snapshots: Vec<String> = Vec::new();
+    for wr in [&eligible, &unaccepted, &no_act] {
+        let text = watch::http_snapshot(port, &wr.token).await.text();
+        snapshots.push(text.clone());
+        http_texts.push(text);
+    }
+
+    // The prompt: a command carrying the canary, held on both satellites.
+    let command = format!("echo {canary}");
+    let wire = w.hold_bash("canary", &command).await;
+    write_fixture(
+        &work_fake,
+        "canary_w",
+        "Bash",
+        json!({ "command": command, "description": "d" }),
+        None,
+    );
+    say(&work, "cody-w", "please FIXTURE:canary_w");
+    let _work_request = work_app.next_request().await;
+
+    let eligible_attach = w.wrist_attach(&eligible).await;
+    let card = eligible_attach
+        .card()
+        .expect("the eligible watch is sent the card");
+    let no_act_attach = w.wrist_attach(&no_act).await;
+    let unaccepted_attach = w.wrist_attach(&unaccepted).await;
+    let work_attach = wrist_attach_raw(port, &eligible.token, "wk", "cody-w").await;
+    for text in [
+        eligible_attach.http.text(),
+        no_act_attach.http.text(),
+        unaccepted_attach.http.text(),
+        work_attach.text(),
+    ] {
+        http_texts.push(text);
+    }
+    // Everything else gets a moment to (wrongly) arrive.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    w.sat.server.broadcast(ServerMsg::Pong);
+    w.primary.server.broadcast(ServerMsg::Pong);
+
+    for wr in [&eligible, &unaccepted, &no_act] {
+        let text = watch::http_snapshot(port, &wr.token).await.text();
+        snapshots.push(text.clone());
+        http_texts.push(text);
+    }
+
+    // The watch answers (a Deny), so the answer path's logging is in the capture.
+    let msg = w.wrist_approve(&eligible, &card, "deny");
+    let id = action_id_of(&msg);
+    let done = w.wrist_run(&eligible, &msg).await;
+    assert_eq!(done.last_for(&id), Some(answered(WRIST, "deny")));
+    let act_responses = vec![done.http.text()];
+    http_texts.extend(act_responses.clone());
+
+    // What every device and peer was sent.
+    let mut device_frames: Vec<String> = http_texts;
+    device_frames.extend(w.phone_record().await.lines().map(str::to_owned));
+    for c in [&mut tcp, &mut plain_primary, &mut plain_sat] {
+        c.sync().await;
+        device_frames.extend(json_of(c.take_all()));
+        device_frames.extend(c.raw.clone());
+    }
+    let drain = |rx: &mut tokio::sync::broadcast::Receiver<ServerMsg>| {
+        let mut out = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(m) => out.push(serde_json::to_string(&m).unwrap()),
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(_) => return out,
+            }
+        }
+    };
+    device_frames.extend(drain(&mut sat_broadcast_rx));
+    device_frames.extend(drain(&mut primary_broadcast_rx));
+    device_frames.extend(json_of(std::mem::take(&mut w.app.inbox)));
+    device_frames.push(serde_json::to_string(&wire).unwrap());
+
+    WristObserved {
+        canary,
+        eligible_token: eligible.token.clone(),
+        eligible_attach_text: eligible_attach.http.text(),
+        eligible_attach_frames: eligible_attach.frames.clone(),
+        card,
+        snapshots,
+        act_responses,
+        no_act_attach_text: no_act_attach.http.text(),
+        unaccepted_attach_text: unaccepted_attach.http.text(),
+        work_attach_text: work_attach.text(),
+        device_frames,
+        logs: captured_logs(),
+        sat_activity: raw_log(&sat_log(&w.sat)),
+        primary_activity: raw_log(&primary_log(&w.primary)),
+    }
+}
+
+#[tokio::test]
+async fn watch_the_eligible_watchs_attach_carries_the_canary_only_in_its_card() {
+    let o = wrist_scenario().await;
+    assert!(
+        o.eligible_attach_text.contains(&o.canary),
+        "the eligible watch was not sent the command"
+    );
+    let holding: Vec<&Value> = o
+        .eligible_attach_frames
+        .iter()
+        .filter(|f| f.to_string().contains(&o.canary))
+        .collect();
+    assert!(!holding.is_empty());
+    for frame in holding {
+        assert_eq!(
+            frame["type"], "session_approval_card",
+            "the canary in a frame that is not the card: {frame}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn watch_no_snapshot_carries_the_canary_or_a_card() {
+    let o = wrist_scenario().await;
+    assert!(o.snapshots.len() >= 6, "the snapshots were not taken");
+    for text in &o.snapshots {
+        assert!(!text.contains(&o.canary), "a snapshot quotes the command");
+        assert!(
+            !text.contains("session_approval_card"),
+            "a snapshot holds a card"
+        );
+    }
+}
+
+#[tokio::test]
+async fn watch_an_act_answer_carries_no_command_text() {
+    let o = wrist_scenario().await;
+    for text in &o.act_responses {
+        assert!(!text.contains(&o.canary), "{text}");
+        assert!(!text.contains("session_approval_card"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn watch_a_watch_without_act_or_not_accepted_is_sent_neither_the_card_nor_the_canary() {
+    let o = wrist_scenario().await;
+    for (who, text) in [
+        ("a watch without Act", &o.no_act_attach_text),
+        (
+            "a watch Act has not been accepted for",
+            &o.unaccepted_attach_text,
+        ),
+    ] {
+        assert!(!text.contains("session_approval_card"), "{who}: {text}");
+        assert!(!text.contains(&o.canary), "{who}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn watch_an_attach_to_a_work_egress_host_carries_neither_the_card_nor_the_canary() {
+    let o = wrist_scenario().await;
+    assert!(
+        !o.work_attach_text.contains("session_approval_card"),
+        "{}",
+        o.work_attach_text
+    );
+    assert!(
+        !o.work_attach_text.contains(&o.canary),
+        "{}",
+        o.work_attach_text
+    );
+}
+
+#[tokio::test]
+async fn watch_no_log_line_carries_the_canary_a_nonce_a_digest_or_the_token() {
+    let o = wrist_scenario().await;
+    assert!(!o.logs.contains(&o.canary), "a log line quotes the command");
+    assert!(!o.logs.contains(&o.card.nonce), "a log line quotes a nonce");
+    assert!(
+        !o.logs.contains(&o.card.card_digest),
+        "a log line quotes a digest"
+    );
+    assert!(
+        !o.logs.contains(&o.eligible_token),
+        "a log line quotes a token"
+    );
+}
+
+#[tokio::test]
+async fn watch_device_activity_names_the_watch_and_never_holds_the_canary() {
+    let o = wrist_scenario().await;
+    assert!(!o.sat_activity.contains(&o.canary));
+    assert!(!o.primary_activity.contains(&o.canary));
+    assert!(
+        o.sat_activity.contains("denied_request") && o.sat_activity.contains(WRIST),
+        "{}",
+        o.sat_activity
+    );
+}
+
+/// Mutation M13: the satellite's internal end-of-replay marker is an uplink
+/// envelope. It is never a frame, so it is on no device's wire, in no snapshot
+/// and on no peer's or broadcast channel.
+#[tokio::test]
+async fn watch_the_end_of_replay_marker_is_on_no_device_peer_snapshot_or_channel() {
+    let o = wrist_scenario().await;
+    assert!(
+        o.device_frames
+            .iter()
+            .any(|f| f.contains("session_approval_card")),
+        "control: the scenario did hand a card to a device"
+    );
+    for frame in &o.device_frames {
+        assert!(
+            !frame.contains("replay_end"),
+            "the internal marker reached a device or peer: {}",
+            frame.chars().take(300).collect::<String>()
+        );
+    }
 }

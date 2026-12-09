@@ -111,6 +111,14 @@ pub struct WsLimits {
     pub watch_snapshot_limit: Duration,
     /// The in-memory pipe a watch snapshot's session writes into, in bytes.
     pub watch_snapshot_buffer: usize,
+    /// The longest a watch attach waits for the host's end of replay before it
+    /// answers what arrived with `complete: false`.
+    pub watch_attach_limit: Duration,
+    /// The longest a watch action waits for its result before it answers
+    /// `pending: true`.
+    pub watch_act_limit: Duration,
+    /// How long a watch's attach of a focus stays open after it last asked.
+    pub watch_attach_lease: Duration,
 }
 
 impl Default for WsLimits {
@@ -125,6 +133,9 @@ impl Default for WsLimits {
             pong_timeout: Duration::from_secs(60),
             watch_snapshot_limit: watch_http::SNAPSHOT_LIMIT,
             watch_snapshot_buffer: watch_http::SNAPSHOT_BUFFER,
+            watch_attach_limit: watch_http::ATTACH_LIMIT,
+            watch_act_limit: watch_http::ACT_LIMIT,
+            watch_attach_lease: watch_http::ATTACH_LEASE,
         }
     }
 }
@@ -745,10 +756,32 @@ impl UplinkSession {
                 }
                 Inbound::Done
             }
-            // `is_from_satellite` filtered these above.
-            UplinkFrame::Server { .. } | UplinkFrame::Request { .. } | UplinkFrame::Act { .. } => {
+            // A routed attach's opening replay is queued: completes a watch's
+            // one-shot attach. Never a frame to anyone.
+            UplinkFrame::ReplayEnd { id } => {
+                match self.reply.take(now) {
+                    Verdict::Close => return Inbound::Close,
+                    Verdict::Drop => {
+                        router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                        return Inbound::Done;
+                    }
+                    Verdict::Allow => {}
+                }
+                if !self.admitted.is_admitted() {
+                    router.drops.unadmitted.fetch_add(1, Ordering::Relaxed);
+                    return Inbound::Done;
+                }
+                if let Err(why) = router.accept_replay_end(&self.record, &id) {
+                    router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                    router.note_drop(&name, "replay_end", &format!("{why:?}"));
+                }
                 Inbound::Done
             }
+            // `is_from_satellite` filtered these above.
+            UplinkFrame::Server { .. }
+            | UplinkFrame::Request { .. }
+            | UplinkFrame::Act { .. }
+            | UplinkFrame::Look { .. } => Inbound::Done,
         }
     }
 }

@@ -900,60 +900,105 @@ async fn a_paired_watch_s_token_is_unauthorized_on_the_websocket_listener() {
     );
 }
 
-// ── a watch cannot be raised to Act ───────────────────────────────────────────
+// ── a watch may hold Act, but only a phone mints a watch ─────────────────────
 
 #[tokio::test]
-async fn a_watch_cannot_be_raised_to_act_and_stays_on_the_view_tier() {
+async fn a_watch_raise_is_accepted_and_offers_the_grant_to_the_watch() {
     use nostromo::ipc::act::{ActTier, ActTierChange};
     let rig = Rig::new().await;
     let watch = mint_watch(&rig, "Rivera Watch");
     assert_eq!(watch.name, "Apple Watch");
+    let (tx, mut offers) = tokio::sync::mpsc::unbounded_channel();
+    let _guard = rig.hub.attach_sender(&watch.device_id, tx);
     let mut admin = rig.unix(vec![], false).await;
-    let rid = request_id();
-    admin
-        .send(&ClientMsg::DeviceSetTier {
-            request_id: rid.clone(),
-            device: watch.name.clone(),
-            tier: ActTierChange::Act,
+    for device in [watch.name.clone(), watch.device_id.clone()] {
+        let rid = request_id();
+        admin
+            .send(&ClientMsg::DeviceSetTier {
+                request_id: rid.clone(),
+                device: device.clone(),
+                tier: ActTierChange::Act,
+            })
+            .await;
+        // The grant is offered to the watch; no refusal is sent to the admin.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(ServerMsg::DeviceActOffer { .. }) = offers.recv().await {
+                    break;
+                }
+            }
         })
-        .await;
-    let err = admin
-        .next_matching(
-            "the refusal",
-            |m| matches!(m, ServerMsg::DeviceAdminError { request_id, .. } if *request_id == rid),
-        )
-        .await;
-    match err {
-        ServerMsg::DeviceAdminError { reason, .. } => assert_eq!(reason, "not_a_device"),
-        _ => unreachable!(),
+        .await
+        .unwrap_or_else(|_| panic!("no offer after a raise of {device}"));
+        admin.sync().await;
+        assert!(
+            admin.take_all().iter().all(|m| !matches!(
+                m,
+                ServerMsg::DeviceAdminError { request_id, .. } if *request_id == rid
+            )),
+            "a raise of {device} was refused"
+        );
     }
-    // By id too.
-    let rid = request_id();
-    admin
-        .send(&ClientMsg::DeviceSetTier {
-            request_id: rid.clone(),
-            device: watch.device_id.clone(),
-            tier: ActTierChange::Act,
-        })
-        .await;
-    admin
-        .next_matching("the refusal by id", |m| {
-            matches!(m, ServerMsg::DeviceAdminError { request_id, reason }
-                if *request_id == rid && reason == "not_a_device")
-        })
-        .await;
-
     let (devices, _) = admin.device_list().await;
     let listed = named(&devices, "Apple Watch");
     assert_eq!(listed.kind, DeviceKind::Watch);
     assert_eq!(
         listed.tier,
-        Some(ActTier::Watch),
-        "tier watch: the View tier's word"
+        Some(ActTier::Pending),
+        "raised, not yet confirmed"
     );
-    assert_eq!(listed.act_key_fingerprint, None);
-    // No offer was made to anyone, nothing was granted.
-    assert!(rig.registry.act_roster().is_empty());
+    assert!(rig.registry.act_roster().is_empty(), "nothing granted yet");
+}
+
+#[tokio::test]
+async fn a_watch_holding_act_cannot_mint_a_watch_pairing() {
+    use nostromo::ipc::device_hub::Dispatched;
+    use nostromo::ipc::peer::PeerTrust;
+    let rig = Rig::new().await;
+    let minted = mint_watch(&rig, "Rivera Watch");
+    let key = DeviceKey::new();
+    grant_act_in_registry(&rig, &minted.device_id, &key);
+    assert_eq!(rig.registry.act_roster().len(), 1, "the watch holds Act");
+    let watch = ActPhone { minted, key };
+
+    let (msg, id) = watch.request();
+    let (reply, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let done = rig.hub.act_dispatch(
+        &msg,
+        PeerTrust::Paired,
+        Some(&watch.minted.device_id),
+        "watch-conn",
+        &reply,
+    );
+    assert_eq!(done, Dispatched::Handled);
+    let mut frames = Vec::new();
+    while let Ok(m) = answers.try_recv() {
+        frames.push(m);
+    }
+    assert!(
+        frames
+            .iter()
+            .all(|m| !matches!(m, ServerMsg::DeviceWatchPairing { .. })),
+        "a code was issued to a watch: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|m| matches!(
+            m,
+            ServerMsg::DeviceActResult { action_id, state: ActState::Refused, reason: Some(ActRefusal::NotAct), .. }
+                if *action_id == id
+        )),
+        "expected a not_act refusal: {frames:?}"
+    );
+    assert!(registry_has_no_watch_beyond(&rig, 1));
+}
+
+fn registry_has_no_watch_beyond(rig: &Rig, n: usize) -> bool {
+    let (devices, _) = rig.registry.summaries(|_| false);
+    devices
+        .iter()
+        .filter(|d| d.kind == DeviceKind::Watch)
+        .count()
+        <= n
 }
 
 // ── a request refused for rate stays refused ──────────────────────────────────

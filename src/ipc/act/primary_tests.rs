@@ -39,7 +39,7 @@ use super::proof::testing::TestKey;
 use super::proof::PublicKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityKind};
 use crate::ipc::devices::Egress;
-use crate::ipc::protocol::{ClientMsg, HostUnavailableReason, ServerMsg};
+use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, HostUnavailableReason, ServerMsg};
 use crate::ipc::router::{Router, SatelliteRecord};
 use crate::ipc::uplink_wire::UplinkFrame;
 
@@ -82,6 +82,8 @@ struct Hub {
     sent: Mutex<Vec<(String, ServerMsg)>>,
     /// The kind of every device (an iPhone unless a test says otherwise).
     kind: Mutex<Option<crate::ipc::devices::DeviceKind>>,
+    /// `(device, host, card id, digest)` a watch was served as Allow-able.
+    wrist_passes: Mutex<HashSet<(String, String, String, String)>>,
 }
 
 impl ActHub for Hub {
@@ -110,6 +112,15 @@ impl ActHub for Hub {
 
     fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
         self.sent.lock().unwrap().push((device_id.to_string(), msg));
+    }
+
+    fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
+        self.wrist_passes.lock().unwrap().contains(&(
+            device_id.to_string(),
+            host.to_string(),
+            card_id.to_string(),
+            card_digest.to_string(),
+        ))
     }
 }
 
@@ -169,6 +180,7 @@ fn rig() -> Rig {
         ])),
         sent: Mutex::new(Vec::new()),
         kind: Mutex::new(Some(crate::ipc::devices::DeviceKind::Iphone)),
+        wrist_passes: Mutex::new(HashSet::new()),
     };
     let (tx_a, mac_a) = mpsc::unbounded_channel();
     let (tx_b, mac_b) = mpsc::unbounded_channel();
@@ -298,6 +310,8 @@ struct Draft {
     signed_host: String,
     /// For an answer: (tool_use_id, turn_id, label); block 0, option 1.
     answer: Option<(Option<String>, String, String)>,
+    /// For an approve: (card id, card digest, nonce, answer).
+    approve: Option<(String, String, String, DeviceApproveAnswer)>,
 }
 
 impl Draft {
@@ -312,6 +326,27 @@ impl Draft {
             created_ms,
             signed_host: MAC_A.into(),
             answer: None,
+            approve: None,
+        }
+    }
+
+    /// An approve of the card `card_id` (digest `card_digest`) with `answer`.
+    fn approve(
+        created_ms: u64,
+        n: u32,
+        card_id: &str,
+        card_digest: &str,
+        answer: DeviceApproveAnswer,
+    ) -> Self {
+        Self {
+            kind: ActKind::Approve,
+            approve: Some((
+                card_id.to_string(),
+                card_digest.to_string(),
+                "n".repeat(22),
+                answer,
+            )),
+            ..Self::send(created_ms, n, "")
         }
     }
 
@@ -331,6 +366,9 @@ impl Draft {
     /// What the body hash covers: a send's text, a stop's nothing, an answer's
     /// `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
     fn body(&self) -> String {
+        if let Some((card, digest, nonce, answer)) = &self.approve {
+            return format!("{card}\n{digest}\n{}\n{nonce}", answer.as_str());
+        }
         match &self.answer {
             Some((tool, turn, label)) => format!(
                 "{}\n{turn}\n0\n1\n{label}",
@@ -359,7 +397,7 @@ impl Draft {
             ActKind::Send => "send",
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
-            ActKind::Approve => unreachable!("approves are drafted in tests/act_approvals.rs"),
+            ActKind::Approve => "approve",
         };
         let bytes = canonical(
             kind,
@@ -402,7 +440,19 @@ impl Draft {
                     proof,
                 }
             }
-            ActKind::Approve => unreachable!("approves are drafted in tests/act_approvals.rs"),
+            ActKind::Approve => {
+                let (card_id, card_digest, nonce, answer) =
+                    self.approve.clone().expect("an approve draft");
+                ClientMsg::DeviceActApprove {
+                    host: self.frame_host.clone(),
+                    tag: self.frame_tag.clone(),
+                    card_id,
+                    card_digest,
+                    nonce,
+                    answer,
+                    proof,
+                }
+            }
         }
     }
 }
@@ -1969,5 +2019,171 @@ mod pictures {
             .handle(&r.hub, DEVICE, &picture_send(&r, 1, &png(300)));
         assert_eq!(r.results(), vec![]);
         assert_eq!(r.acts_forwarded(), 1);
+    }
+}
+
+// ── a watch's Allow only for a card this primary passed through the wrist rule ──
+
+mod wrist_gate {
+    use super::*;
+    use crate::ipc::devices::DeviceKind;
+
+    const CARD: &str = "cccccccccccccccccccccccccccccccccccccccccc0";
+    const DIGEST: &str = "ddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn as_a(r: &Rig, kind: DeviceKind) {
+        *r.hub.kind.lock().unwrap() = Some(kind);
+    }
+
+    fn note_pass(r: &Rig, host: &str, card: &str, digest: &str) {
+        r.hub.wrist_passes.lock().unwrap().insert((
+            DEVICE.to_string(),
+            host.to_string(),
+            card.to_string(),
+            digest.to_string(),
+        ));
+    }
+
+    fn forget_passes(r: &Rig) {
+        r.hub.wrist_passes.lock().unwrap().clear();
+    }
+
+    fn allow(r: &Rig, n: u32) -> Draft {
+        Draft::approve(
+            r.clock.wall_ms(),
+            n,
+            CARD,
+            DIGEST,
+            DeviceApproveAnswer::AllowOnce,
+        )
+    }
+
+    fn deny(r: &Rig, n: u32) -> Draft {
+        Draft::approve(
+            r.clock.wall_ms(),
+            n,
+            CARD,
+            DIGEST,
+            DeviceApproveAnswer::Deny,
+        )
+    }
+
+    #[test]
+    fn a_watchs_allow_for_a_card_it_was_not_passed_is_refused_deny_only_and_the_host_hears_nothing()
+    {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        let d = allow(&r, 1);
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::DenyOnly);
+        assert_eq!(r.router.outstanding(), 0, "nothing is outstanding");
+    }
+
+    #[test]
+    fn a_watchs_allow_for_a_card_it_was_passed_is_forwarded_to_the_host_it_names() {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        note_pass(&r, MAC_A, CARD, DIGEST);
+        let d = allow(&r, 1);
+        r.go(&d);
+        assert_eq!(r.results(), vec![]);
+        let [a, b, work] = r.drain_all();
+        assert_eq!(a.acts.len(), 1, "forwarded to the host it names");
+        assert_eq!(b.acts.len() + work.acts.len(), 0);
+    }
+
+    #[test]
+    fn a_pass_for_another_digest_card_host_or_device_does_not_open_the_allow() {
+        let (other_digest, other_card) = ("e".repeat(43), "f".repeat(43));
+        for (name, device, host, card, digest) in [
+            ("another digest", DEVICE, MAC_A, CARD, other_digest.as_str()),
+            ("another card", DEVICE, MAC_A, other_card.as_str(), DIGEST),
+            ("another host", DEVICE, MAC_B, CARD, DIGEST),
+            ("another device", "dev-2", MAC_A, CARD, DIGEST),
+        ] {
+            let mut r = rig();
+            as_a(&r, DeviceKind::Watch);
+            r.hub.wrist_passes.lock().unwrap().insert((
+                device.to_string(),
+                host.to_string(),
+                card.to_string(),
+                digest.to_string(),
+            ));
+            let d = allow(&r, 1);
+            r.go(&d);
+            assert_eq!(
+                r.results(),
+                vec![refused(&d, ActRefusal::DenyOnly)],
+                "{name}"
+            );
+            assert_eq!(r.acts_forwarded(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_watchs_deny_needs_no_pass_and_is_forwarded() {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        let d = deny(&r, 1);
+        r.go(&d);
+        assert_eq!(r.results(), vec![]);
+        assert_eq!(r.acts_forwarded(), 1);
+    }
+
+    #[test]
+    fn a_phones_allow_needs_no_pass_and_is_forwarded() {
+        for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
+            let mut r = rig();
+            as_a(&r, kind);
+            let d = allow(&r, 1);
+            r.go(&d);
+            assert_eq!(r.results(), vec![], "{kind:?}");
+            assert_eq!(r.acts_forwarded(), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_watch_allow_stays_refused_with_the_same_reason_when_sent_again_after_the_pass() {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        let d = allow(&r, 1);
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::DenyOnly);
+        note_pass(&r, MAC_A, CARD, DIGEST);
+        r.go(&d);
+        assert_eq!(
+            r.results(),
+            vec![refused(&d, ActRefusal::DenyOnly); 2],
+            "told refused, for the same reason, again"
+        );
+        assert_eq!(r.acts_forwarded(), 0, "never forwarded");
+        // A fresh signed answer for the same card is a new action: taken now.
+        let again = allow(&r, 2);
+        r.go(&again);
+        assert_eq!(r.acts_forwarded(), 1);
+    }
+
+    #[test]
+    fn a_watch_allow_that_was_forwarded_is_forwarded_again_when_re_sent_whatever_the_pass() {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        note_pass(&r, MAC_A, CARD, DIGEST);
+        let d = allow(&r, 1);
+        r.go(&d);
+        assert_eq!(r.acts_forwarded(), 1);
+        forget_passes(&r);
+        r.go(&d);
+        assert_eq!(r.results(), vec![]);
+        assert_eq!(r.acts_forwarded(), 1, "a re-send is forwarded as before");
+    }
+
+    #[test]
+    fn a_watch_allow_with_a_bad_signature_is_bad_proof_not_deny_only() {
+        let mut r = rig();
+        as_a(&r, DeviceKind::Watch);
+        let d = allow(&r, 1);
+        let other = TestKey::new();
+        r.go_signed_by(&d, &other);
+        assert_refused(&mut r, &d, ActRefusal::BadProof);
     }
 }

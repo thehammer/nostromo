@@ -34,7 +34,7 @@ use nostromo::approvals::broker::{
     DeviceAnswerResult, DeviceApprove, DeviceApproveResult, DeviceDecision, Incoming, SessionInfo,
     SessionSink, APPROVAL_TIMEOUT,
 };
-use nostromo::approvals::device::{card_for, DeviceApprovalCardWire};
+use nostromo::approvals::device::{card_for, DenyOnly, DeviceApprovalCardWire};
 use nostromo::approvals::guard::{PaneInfo, PaneProbe, ProbeError, TmuxSocket};
 use nostromo::approvals::request::{AskRule, SettingsSource};
 use nostromo::approvals::wire::{
@@ -1438,4 +1438,120 @@ async fn an_allow_signed_before_the_gate_last_opened_is_a_changed_request_and_a_
         answer(opened - 1, DeviceDecision::Deny),
         DeviceApproveResult::Applied { .. }
     ));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// The wrist limit at answer time: the satellite's own check, whatever the
+// primary did before it (the primary's gate is the first line, this the last)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A one-line command of exactly `n` Unicode scalars.
+fn one_line_command(n: usize) -> String {
+    format!("echo {}", "a".repeat(n - "echo ".len()))
+}
+
+impl Rig {
+    /// The signed answer of a device of `kind` to the held request `tool_use_id`,
+    /// signed just after the prompt, for the card as it stands.
+    fn answer_as(
+        &self,
+        kind: DeviceKind,
+        tool_use_id: &str,
+        decision: DeviceDecision,
+    ) -> DeviceApproveResult {
+        let card = card_of_held(self, tool_use_id);
+        self.broker.answer_from_device(&DeviceApprove {
+            tag: T,
+            card_id: &card.card_id,
+            nonce: &card.nonce,
+            card_digest: &card.card_digest,
+            signed_at_ms: card.created_at_ms,
+            not_before_ms: 0,
+            decision,
+            device_name: DEVICE,
+            device_kind: kind,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watchs_allow_of_a_command_over_a_wrist_line_is_refused_wrist_limit_and_the_request_stays_held(
+) {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_wrist_121", &one_line_command(121))
+        .await;
+    assert_eq!(
+        rig.answer_as(
+            DeviceKind::Watch,
+            "toolu_wrist_121",
+            DeviceDecision::AllowOnce
+        ),
+        DeviceApproveResult::DenyOnly(DenyOnly::WristLimit)
+    );
+    assert!(rig.is_held("toolu_wrist_121"), "the request is still held");
+    rig.barrier().await;
+    assert!(rig.writes().is_empty(), "nothing reached the CLI");
+    assert!(rig.outcomes("toolu_wrist_121").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watchs_allow_of_a_command_of_exactly_a_wrist_line_is_taken() {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_wrist_120", &one_line_command(120))
+        .await;
+    assert_eq!(
+        rig.answer_as(
+            DeviceKind::Watch,
+            "toolu_wrist_120",
+            DeviceDecision::AllowOnce
+        ),
+        DeviceApproveResult::Applied {
+            outcome: "allowed_once".into()
+        }
+    );
+    assert_eq!(
+        outcome_name(&rig.wait_outcome("toolu_wrist_120").await),
+        "allowed_once"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watchs_deny_of_a_command_over_a_wrist_line_is_taken() {
+    let rig = Rig::new();
+    rig.broker.presenter_connected("app");
+    rig.hold_command("toolu_wrist_deny", &one_line_command(121))
+        .await;
+    assert_eq!(
+        rig.answer_as(DeviceKind::Watch, "toolu_wrist_deny", DeviceDecision::Deny),
+        DeviceApproveResult::Applied {
+            outcome: "denied".into()
+        }
+    );
+    assert_eq!(
+        outcome_name(&rig.wait_outcome("toolu_wrist_deny").await),
+        "denied"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_121_scalar_command_is_allowed_by_a_phone_or_an_ipad() {
+    for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
+        let rig = Rig::new();
+        rig.broker.presenter_connected("app");
+        rig.hold_command("toolu_phone_121", &one_line_command(121))
+            .await;
+        assert_eq!(
+            rig.answer_as(kind, "toolu_phone_121", DeviceDecision::AllowOnce),
+            DeviceApproveResult::Applied {
+                outcome: "allowed_once".into()
+            },
+            "{kind:?}"
+        );
+        assert_eq!(
+            outcome_name(&rig.wait_outcome("toolu_phone_121").await),
+            "allowed_once"
+        );
+    }
 }
