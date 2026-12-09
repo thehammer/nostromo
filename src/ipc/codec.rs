@@ -27,6 +27,52 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// A frame that did not decode. serde's error text quotes the offending value,
+/// and a frame can carry a picture or message text, so this keeps only the
+/// error's class, position and the frame's length: never log the serde error.
+#[derive(Debug)]
+pub struct FrameDecodeError {
+    class: serde_json::error::Category,
+    line: usize,
+    column: usize,
+    len: usize,
+}
+
+impl std::fmt::Display for FrameDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "undecodable frame ({:?} error at line {} column {}, {} bytes)",
+            self.class, self.line, self.column, self.len
+        )
+    }
+}
+
+impl std::error::Error for FrameDecodeError {}
+
+/// Decode a frame body, reporting a failure without any of its content.
+pub fn decode_frame<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> std::result::Result<T, FrameDecodeError> {
+    serde_json::from_slice(bytes).map_err(|e| redact_decode_error(&e, bytes.len()))
+}
+
+/// The same for a text frame (WebSocket).
+pub fn decode_text_frame<T: serde::de::DeserializeOwned>(
+    text: &str,
+) -> std::result::Result<T, FrameDecodeError> {
+    serde_json::from_str(text).map_err(|e| redact_decode_error(&e, text.len()))
+}
+
+fn redact_decode_error(e: &serde_json::Error, len: usize) -> FrameDecodeError {
+    FrameDecodeError {
+        class: e.classify(),
+        line: e.line(),
+        column: e.column(),
+        len,
+    }
+}
+
 /// Write one length-prefixed frame to `w`.
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, body: &[u8]) -> Result<()> {
     if body.len() > MAX_FRAME_LEN {

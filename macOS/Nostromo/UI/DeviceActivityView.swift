@@ -32,7 +32,7 @@ struct DeviceActivityView: View {
                     TableColumn("Time") { Text(DeviceActivityFormat.time($0.entry.ts)) }.width(min: 110, ideal: 130)
                     TableColumn("Device") { Text($0.entry.deviceName) }
                     TableColumn("Focus") { Text(DeviceActivityFormat.focus($0.entry)) }
-                    TableColumn("Kind") { Text(DeviceAdminCopy.activityKind($0.entry.kind)) }
+                    TableColumn("Kind") { Text(DeviceAdminCopy.activityKind($0.entry)) }
                     TableColumn("Result") { Text(DeviceAdminCopy.activityResult($0.entry)) }
                 }
             }

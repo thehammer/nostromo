@@ -5,21 +5,26 @@
 //!
 //! In order, each refusal answered to the device (`act_reply`) and logged:
 //! 1. this satellite is `personal` (a `work` one drops the frame and counts it);
-//! 2. the verb is a send, a stop or a status read, with a well-formed action id;
+//! 2. the verb is a send, a stop or a status read, with a well-formed action id,
+//!    and a send's pictures pass the one image check (`too_many_images`,
+//!    `malformed`, `image_too_large`, `image_unreadable`);
 //! 3. the device is accepted here (`not_accepted`, or `revoked` when the
 //!    roster in force no longer lists it);
 //! 4. the signature, over this satellite's **own** host name, against the
-//!    pinned key (`bad_proof`): an action signed for another host fails;
+//!    pinned key (`bad_proof`): an action signed for another host fails. A
+//!    send with pictures is signed as `send_images`, over the digests this
+//!    satellite computed from the bytes it decoded;
 //! 5. an action id already seen answers its recorded state and does nothing;
 //! 6. freshness on this machine's clock (`expired`, `clock_skew`);
-//! 7. this device's rate limits (`rate_limited`);
+//! 7. this device's rate limits, and its picture-byte allowance (`rate_limited`);
 //! 8. the focus is open to devices and its per-focus switch is on
 //!    (`focus_closed`), and the text rules. For an **approve** the one
 //!    `device_approval_gate` instead (`approvals_off`, `not_accepted`,
 //!    `focus_closed`): the same function that decides whether a card is shown;
 //! 9. a durable `received` record, fsynced, **before** the session or the
 //!    broker is touched;
-//! 10. the send, the stop, or the answer to a question (a held `AskUserQuestion`
+//! 10. the send (its checked pictures handed to the target, which stages each
+//!     as a file for the session), the stop, or the answer to a question (a held `AskUserQuestion`
 //!     through the broker's questions-only method, else a card's option sent as
 //!     a labelled device message), or the approve: the broker's
 //!     `answer_from_device`, which decides the rest atomically under its lock
@@ -49,6 +54,7 @@ use tracing::{info, warn};
 use super::acceptances::Standing;
 use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
+use super::images::{self, CheckedImage};
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
 use super::{
@@ -158,10 +164,15 @@ pub trait ActTarget: Send + Sync {
         let _ = (tag, card_id, device_id, reason);
     }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
+    ///
+    /// `images` are the checked pictures of a send (empty for a text-only
+    /// one, and for a card's option sent as text): the target stages each as a
+    /// file for the session to read and deletes it if the send fails.
     fn send(
         &self,
         tag: &str,
         text: &str,
+        images: &[CheckedImage],
         sender: DeviceSender,
         on_outcome: OutcomeHook,
     ) -> anyhow::Result<()>;
@@ -195,6 +206,8 @@ struct Seen {
     choice: Option<String>,
     /// For an approve: what this device itself answered.
     own: Option<DeviceApproveAnswer>,
+    /// For a send: how many pictures and their decoded bytes (never content).
+    images: (u32, u64),
 }
 
 #[derive(Default)]
@@ -330,6 +343,7 @@ impl ActExecutor {
                     by: None,
                     choice: None,
                     own: own_of(e.kind),
+                    images: (e.image_count, e.image_bytes),
                 });
             } else if state == ActState::Refused
                 && matches!(
@@ -353,6 +367,7 @@ impl ActExecutor {
                         by: None,
                         choice: None,
                         own: own_of(e.kind),
+                        images: (0, 0),
                     },
                 );
             } else if let Some(seen) = st.seen.get_mut(&key) {
@@ -391,6 +406,7 @@ impl ActExecutor {
                 &action_id,
                 ActState::Lost,
                 Some(ActRefusal::MayHaveReached),
+                seen.images,
             );
         }
     }
@@ -432,6 +448,16 @@ impl ActExecutor {
         if !proof::is_action_id(action_id) {
             return refuse(ActRefusal::Malformed);
         }
+        // The pictures of a send are decoded and checked here, on this Mac's
+        // own account: whatever the primary decided, nothing but the bytes
+        // that pass this check is signed over, staged or sent.
+        let checked = match images::check(action.images) {
+            Ok(c) => c,
+            Err(reason) => return refuse(reason),
+        };
+        let image_count = checked.len() as u32;
+        let image_bytes: u64 = checked.iter().map(|i| i.bytes.len() as u64).sum();
+        let action = action.with_checked(&checked);
         // An approve's fields are shaped before anything else looks at them.
         if action.kind == ActKind::Approve {
             if let Err(reason) = action.check_shape() {
@@ -473,6 +499,11 @@ impl ActExecutor {
         // 4. Signed by the pinned key, for this host.
         if !action.verify(&key, device_id, &self.host) {
             return refuse(ActRefusal::BadProof);
+        }
+        // Pictures come from an iPhone or iPad only. A device of any other
+        // kind (a watch, once one can hold Act) is refused `not_act`.
+        if !checked.is_empty() && !crate::ipc::act::images::kind_may_send_pictures(kind) {
+            return refuse(ActRefusal::NotAct);
         }
         // 5. Seen before: say how it stands, do nothing.
         let key_seen = (device_id.to_string(), action_id.to_string());
@@ -521,7 +552,7 @@ impl ActExecutor {
                 .limits
                 .entry(device_id.to_string())
                 .or_insert_with(|| DeviceLimits::new(now));
-            if !limits.take_action(action.kind, now) {
+            if !limits.take_send(action.kind, image_bytes, now) {
                 drop(st);
                 return self.refuse_approve(
                     device_id,
@@ -577,7 +608,7 @@ impl ActExecutor {
         }
         // 9. Recorded, durably, before anything is done.
         let at_ms = self.clock.wall_ms();
-        let entry = self.entry(
+        let mut entry = self.entry(
             device_id,
             &name,
             action.tag,
@@ -589,6 +620,8 @@ impl ActExecutor {
             Some(ActState::Received),
             None,
         );
+        entry.image_count = image_count;
+        entry.image_bytes = image_bytes;
         if let Err(e) = self.log.append_durable(&entry) {
             warn!(%action_id, "a device action was refused: it could not be recorded: {e}");
             return self.refuse_approve(device_id, &name, &action, ActRefusal::SessionEnded, true);
@@ -606,6 +639,7 @@ impl ActExecutor {
                 by: None,
                 choice: action.answer.map(|a| a.option_label.to_string()),
                 own: action.approve.map(|a| a.answer),
+                images: (image_count, image_bytes),
             },
         );
         self.answer(action_id, ActState::Received, None, at_ms);
@@ -624,13 +658,20 @@ impl ActExecutor {
                     action_id: action_id.to_string(),
                 };
                 let text = action.text.unwrap_or_default();
-                if let Err(e) = self.target.send(action.tag, text, sender, hook) {
+                if let Err(e) = self.target.send(action.tag, text, &checked, sender, hook) {
                     warn!(%action_id, "a device message could not be sent: {e:#}");
+                    // A full picture directory is `rate_limited` (retry later);
+                    // anything else is the session being gone.
+                    let full = crate::ipc::act::image_staging::is_staging_full(&e);
                     self.settle(
                         device_id,
                         action_id,
                         ActState::Refused,
-                        Some(ActRefusal::SessionEnded),
+                        Some(if full {
+                            ActRefusal::RateLimited
+                        } else {
+                            ActRefusal::SessionEnded
+                        }),
                     );
                 }
             }
@@ -819,7 +860,7 @@ impl ActExecutor {
             device_kind: kind,
             action_id: action_id.to_string(),
         };
-        match self.target.send(tag, label, sender, hook) {
+        match self.target.send(tag, label, &[], sender, hook) {
             Ok(()) => {
                 self.state.lock().unwrap().answered_cards.insert(
                     (tag.to_string(), turn_id.to_string(), a.block_index),
@@ -1005,7 +1046,7 @@ impl ActExecutor {
         choice: Option<String>,
     ) {
         let at_ms = self.clock.wall_ms();
-        let (kind, tag, name, by, choice, own) = {
+        let (kind, tag, name, by, choice, own, images) = {
             let mut st = self.state.lock().unwrap();
             let Some(seen) = st
                 .seen
@@ -1033,13 +1074,17 @@ impl ActExecutor {
                 seen.by.clone(),
                 seen.choice.clone(),
                 seen.own,
+                seen.images,
             )
         };
         let line_kind = match (kind, own) {
             (ActKind::Approve, Some(own)) => approve_activity_kind(own, state),
             _ => activity_kind(kind, state),
         };
-        self.log_line(device_id, &name, &tag, line_kind, action_id, state, reason);
+        let result = (state != ActState::Unknown).then_some(state);
+        let mut line = self.entry(device_id, &name, &tag, line_kind, action_id, result, reason);
+        (line.image_count, line.image_bytes) = images;
+        self.log.append(&line);
         let answered = matches!(state, ActState::Answered | ActState::AnsweredElsewhere);
         self.answer_with(
             action_id,
@@ -1133,6 +1178,7 @@ impl ActExecutor {
                     by: None,
                     choice: None,
                     own: Some(approve.answer),
+                    images: (0, 0),
                 });
         }
         let line = |kind| {
@@ -1300,6 +1346,8 @@ impl ActExecutor {
             result,
             reason,
             suppressed: 0,
+            image_count: 0,
+            image_bytes: 0,
         }
     }
 
@@ -1363,9 +1411,11 @@ impl ActExecutor {
         action_id: &str,
         state: ActState,
         reason: Option<ActRefusal>,
+        images: (u32, u64),
     ) {
         let result = (state != ActState::Unknown).then_some(state);
-        let entry = self.entry(device_id, device_name, tag, kind, action_id, result, reason);
+        let mut entry = self.entry(device_id, device_name, tag, kind, action_id, result, reason);
+        (entry.image_count, entry.image_bytes) = images;
         self.log.append(&entry);
     }
 }

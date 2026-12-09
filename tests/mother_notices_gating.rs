@@ -595,6 +595,7 @@ fn notice_turn(id: &str) -> Turn {
         origin,
         user_parts: Vec::new(),
         sent_from: None,
+        image_count: 0,
     }
 }
 

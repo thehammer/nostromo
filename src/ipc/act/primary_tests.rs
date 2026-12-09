@@ -80,6 +80,8 @@ struct Hub {
     names: Mutex<HashMap<String, String>>,
     accepts: Mutex<HashSet<(String, String)>>,
     sent: Mutex<Vec<(String, ServerMsg)>>,
+    /// The kind of every device (an iPhone unless a test says otherwise).
+    kind: Mutex<Option<crate::ipc::devices::DeviceKind>>,
 }
 
 impl ActHub for Hub {
@@ -89,6 +91,10 @@ impl ActHub for Hub {
 
     fn device_name(&self, device_id: &str) -> Option<String> {
         self.names.lock().unwrap().get(device_id).cloned()
+    }
+
+    fn device_kind(&self, _device_id: &str) -> Option<crate::ipc::devices::DeviceKind> {
+        *self.kind.lock().unwrap()
     }
 
     fn host_accepts(&self, host: &str, device_id: &str) -> bool {
@@ -162,6 +168,7 @@ fn rig() -> Rig {
             (WORK.to_string(), DEVICE.to_string()),
         ])),
         sent: Mutex::new(Vec::new()),
+        kind: Mutex::new(Some(crate::ipc::devices::DeviceKind::Iphone)),
     };
     let (tx_a, mac_a) = mpsc::unbounded_channel();
     let (tx_b, mac_b) = mpsc::unbounded_channel();
@@ -374,6 +381,7 @@ impl Draft {
                 tag: self.frame_tag.clone(),
                 text: self.text.clone(),
                 proof,
+                images: vec![],
             },
             ActKind::Stop => ClientMsg::DeviceActStop {
                 host: self.frame_host.clone(),
@@ -1676,4 +1684,290 @@ fn an_ordinary_who_and_what_reach_the_device_as_they_are() {
         who_and_what(&r),
         vec![(Some("Rivera iPhone".into()), Some("SQLite".into()))]
     );
+}
+
+// ── pictures: decoded to be checked, forwarded as they came, never kept ─────
+
+mod pictures {
+    use super::*;
+    use crate::ipc::act::images::{DeviceActImage, ImageMediaType, ImageSource};
+    use base64::engine::general_purpose::STANDARD;
+
+    /// A 1 x 1 PNG header padded to `len` bytes.
+    fn png(len: usize) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]);
+        let crc = crate::ipc::act::images::crc32(&v[12..]);
+        v.extend_from_slice(&crc.to_be_bytes());
+        v.resize(len, 0x5A);
+        v
+    }
+
+    /// A send of `bytes` as one PNG, signed as `send_images` from the contract.
+    fn picture_send(r: &Rig, n: u32, bytes: &[u8]) -> ClientMsg {
+        let text = "look";
+        let body = format!(
+            "nostromo-act-send-images/1\n1\nimage/png\tphoto\t{}\t{}\n{text}",
+            bytes.len(),
+            URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
+        );
+        let created = r.clock.wall_ms();
+        let signed = canonical("send_images", DEVICE, MAC_A, TAG, &id(n), created, &body);
+        ClientMsg::DeviceActSend {
+            host: MAC_A.into(),
+            tag: TAG.into(),
+            text: text.into(),
+            images: vec![DeviceActImage {
+                media_type: ImageMediaType::Png,
+                source: ImageSource::Photo,
+                data: STANDARD.encode(bytes),
+            }],
+            proof: ActProof {
+                action_id: id(n),
+                created_at_ms: created,
+                sig: r.key.sign(&signed),
+            },
+        }
+    }
+
+    #[test]
+    fn a_picture_send_is_forwarded_once_as_it_came_and_nothing_of_it_is_kept() {
+        let mut r = rig();
+        let bytes = png(300_000);
+        let msg = picture_send(&r, 1, &bytes);
+
+        r.router.handle(&r.hub, DEVICE, &msg);
+
+        assert_eq!(r.results(), vec![], "forwarded, not refused");
+        let [a, b, w] = r.drain_all();
+        assert_eq!(a.acts.len(), 1);
+        assert_eq!(a.acts[0].0, DEVICE);
+        assert_eq!(
+            serde_json::to_value(&a.acts[0].1).unwrap(),
+            serde_json::to_value(&msg).unwrap(),
+            "the frame goes on exactly as the phone sent it"
+        );
+        assert!(b.acts.is_empty() && w.acts.is_empty());
+        assert_eq!(r.router.outstanding(), 1);
+
+        // Sent again: forwarded again as it is, and still one outstanding id.
+        r.router.handle(&r.hub, DEVICE, &msg);
+        let [a, _, _] = r.drain_all();
+        assert_eq!(a.acts.len(), 1);
+        assert_eq!(r.router.outstanding(), 1);
+
+        // Nothing the primary wrote holds the picture.
+        let b64 = STANDARD.encode(&bytes);
+        let window = &b64[b64.len() / 2..b64.len() / 2 + 40];
+        let log = std::fs::read_to_string(r._dir.path().join("device-activity.jsonl"))
+            .unwrap_or_default();
+        assert!(!log.contains(window));
+    }
+
+    #[test]
+    fn a_refused_picture_send_is_told_its_code_and_forwarded_nowhere() {
+        let mut r = rig();
+        let mut msg = picture_send(&r, 2, &png(100));
+        if let ClientMsg::DeviceActSend { images, .. } = &mut msg {
+            let one = images[0].clone();
+            images.extend([one.clone(), one.clone(), one]);
+        }
+        r.router.handle(&r.hub, DEVICE, &msg);
+        assert_eq!(
+            r.results(),
+            vec![(id(2), ActState::Refused, Some(ActRefusal::TooManyImages))]
+        );
+        assert_eq!(r.acts_forwarded(), 0);
+        assert_eq!(r.router.outstanding(), 0);
+    }
+
+    // ── a resend carries the pictures again: it is bounded and it spends ────
+
+    /// A picture of about 1 MB (under the 1 MiB limit for one picture).
+    const ONE_MB: usize = 1_000_000;
+
+    /// Let the message allowance refill (one new send every 2 seconds).
+    fn refill(r: &Rig) {
+        r.clock.advance(Duration::from_secs(3));
+    }
+
+    fn refused_rate_limited(n: u32) -> Vec<Answer> {
+        vec![(id(n), ActState::Refused, Some(ActRefusal::RateLimited))]
+    }
+
+    #[test]
+    fn a_picture_send_is_forwarded_again_twice_and_the_third_resend_is_refused_rate_limited() {
+        let mut r = rig();
+        let msg = picture_send(&r, 1, &png(ONE_MB));
+        r.router.handle(&r.hub, DEVICE, &msg);
+        assert_eq!(r.acts_forwarded(), 1, "the send itself");
+
+        for resend in 1..=2 {
+            r.router.handle(&r.hub, DEVICE, &msg);
+            assert_eq!(r.acts_forwarded(), 1, "resend {resend} is forwarded");
+            assert_eq!(r.results(), vec![], "resend {resend} is not refused");
+        }
+
+        r.router.handle(&r.hub, DEVICE, &msg);
+        assert_eq!(r.acts_forwarded(), 0, "the third resend is not forwarded");
+        assert_eq!(r.results(), refused_rate_limited(1));
+    }
+
+    #[test]
+    fn one_picture_send_is_forwarded_at_most_three_times_however_often_it_is_sent() {
+        let mut r = rig();
+        let msg = picture_send(&r, 1, &png(ONE_MB));
+        let mut forwarded = 0;
+        for _ in 0..8 {
+            r.router.handle(&r.hub, DEVICE, &msg);
+            forwarded += r.acts_forwarded();
+        }
+        assert_eq!(forwarded, 3, "the send and two resends, never more");
+    }
+
+    #[test]
+    fn each_forwarded_resend_of_a_picture_spends_its_bytes() {
+        // 6 MiB a minute. One 1 MB picture sent and resent twice spends 3 MB;
+        // three more of 1 MB fit (6 MB), the fourth (7 MB) does not. If a
+        // resend were free, five more would fit.
+        let mut r = rig();
+        let first = picture_send(&r, 1, &png(ONE_MB));
+        r.router.handle(&r.hub, DEVICE, &first);
+        r.router.handle(&r.hub, DEVICE, &first);
+        r.router.handle(&r.hub, DEVICE, &first);
+        assert_eq!(r.acts_forwarded(), 3);
+
+        for n in 2..=4 {
+            refill(&r);
+            r.router
+                .handle(&r.hub, DEVICE, &picture_send(&r, n, &png(ONE_MB)));
+            assert_eq!(r.results(), vec![], "picture {n} still fits");
+            assert_eq!(r.acts_forwarded(), 1);
+        }
+        refill(&r);
+        r.router
+            .handle(&r.hub, DEVICE, &picture_send(&r, 5, &png(ONE_MB)));
+        assert_eq!(r.results(), refused_rate_limited(5));
+        assert_eq!(r.acts_forwarded(), 0);
+    }
+
+    /// Six 1 MB pictures from the device (6 MB of the 6 MiB a minute spent);
+    /// the n-th has action id `id(n)`.
+    fn spend_the_minute(r: &mut Rig) -> Vec<ClientMsg> {
+        let mut sent = Vec::new();
+        for n in 1..=6 {
+            refill(r);
+            let msg = picture_send(r, n, &png(ONE_MB));
+            r.router.handle(&r.hub, DEVICE, &msg);
+            sent.push(msg);
+        }
+        assert_eq!(r.results(), vec![], "all six fit");
+        assert_eq!(r.acts_forwarded(), 6);
+        sent
+    }
+
+    #[test]
+    fn past_the_byte_allowance_a_resend_answers_the_state_the_host_reported_and_is_not_forwarded() {
+        let mut r = rig();
+        let sent = spend_the_minute(&mut r);
+        r.reply(
+            MAC_A,
+            Egress::Personal,
+            result_msg(MAC_A, &id(1), ActState::Queued),
+        )
+        .unwrap();
+        let told = r.results().len();
+
+        r.router.handle(&r.hub, DEVICE, &sent[0]);
+
+        assert_eq!(r.acts_forwarded(), 0, "not forwarded: it would spend bytes");
+        let results = r.results();
+        assert_eq!(results.len(), told + 1, "the device is answered");
+        assert_eq!(
+            results.last(),
+            Some(&(id(1), ActState::Queued, None)),
+            "with the state the host reported"
+        );
+    }
+
+    #[test]
+    fn past_the_byte_allowance_a_resend_the_host_never_answered_is_refused_rate_limited() {
+        let mut r = rig();
+        let sent = spend_the_minute(&mut r);
+
+        r.router.handle(&r.hub, DEVICE, &sent[1]);
+
+        assert_eq!(r.acts_forwarded(), 0);
+        assert_eq!(r.results(), refused_rate_limited(2));
+    }
+
+    #[test]
+    fn a_text_send_may_still_be_sent_again_up_to_the_text_limit() {
+        use crate::ipc::act::ACT_MAX_RESENDS;
+        let mut r = rig();
+        let d = r.send(1, "hello");
+        r.go(&d);
+        assert_eq!(r.acts_forwarded(), 1);
+        for resend in 1..=ACT_MAX_RESENDS {
+            r.go(&d);
+            assert_eq!(r.acts_forwarded(), 1, "resend {resend} is forwarded");
+        }
+        r.go(&d);
+        assert_eq!(r.acts_forwarded(), 0, "past the limit it is not");
+        assert_eq!(r.results(), refused_rate_limited(1));
+    }
+
+    // ── pictures come from an iPhone or an iPad ─────────────────────────────
+
+    fn set_kind(r: &Rig, kind: Option<crate::ipc::devices::DeviceKind>) {
+        *r.hub.kind.lock().unwrap() = kind;
+    }
+
+    #[test]
+    fn a_device_that_is_not_a_phone_is_refused_not_act_for_a_picture_and_forwarded_nowhere() {
+        let mut r = rig();
+        set_kind(&r, Some(crate::ipc::devices::DeviceKind::Satellite));
+        r.router
+            .handle(&r.hub, DEVICE, &picture_send(&r, 1, &png(300)));
+        assert_eq!(
+            r.results(),
+            vec![(id(1), ActState::Refused, Some(ActRefusal::NotAct))]
+        );
+        assert_eq!(r.acts_forwarded(), 0);
+        assert_eq!(r.router.outstanding(), 0);
+    }
+
+    #[test]
+    fn a_device_of_unknown_kind_is_refused_not_act_for_a_picture() {
+        let mut r = rig();
+        set_kind(&r, None);
+        r.router
+            .handle(&r.hub, DEVICE, &picture_send(&r, 1, &png(300)));
+        assert_eq!(
+            r.results(),
+            vec![(id(1), ActState::Refused, Some(ActRefusal::NotAct))]
+        );
+        assert_eq!(r.acts_forwarded(), 0);
+    }
+
+    #[test]
+    fn a_device_that_is_not_a_phone_may_still_send_text() {
+        let mut r = rig();
+        set_kind(&r, Some(crate::ipc::devices::DeviceKind::Satellite));
+        let d = r.send(1, "just words");
+        r.go(&d);
+        assert_eq!(r.results(), vec![]);
+        assert_eq!(r.acts_forwarded(), 1);
+    }
+
+    #[test]
+    fn an_ipad_may_send_a_picture() {
+        let mut r = rig();
+        set_kind(&r, Some(crate::ipc::devices::DeviceKind::Ipad));
+        r.router
+            .handle(&r.hub, DEVICE, &picture_send(&r, 1, &png(300)));
+        assert_eq!(r.results(), vec![]);
+        assert_eq!(r.acts_forwarded(), 1);
+    }
 }

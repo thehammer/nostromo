@@ -625,13 +625,15 @@ impl LocalDispatch {
         &self,
         tag: &str,
         text: &str,
+        images: &[String],
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
         sender: crate::ipc::session_manager::DeviceSender,
         on_outcome: crate::ipc::session_manager::OutcomeHook,
     ) -> anyhow::Result<()> {
         self.session_mgr
             .lock()
             .unwrap()
-            .send_device_message(tag, text, sender, on_outcome)
+            .send_device_message_with_images(tag, text, images, image_sources, sender, on_outcome)
             .map(|_| ())
     }
 
@@ -1213,7 +1215,7 @@ where
     // ── Handshake ─────────────────────────────────────────────────────────────
 
     let hello_bytes = read_frame(&mut reader).await?;
-    let hello: ClientMsg = serde_json::from_slice(&hello_bytes)?;
+    let hello: ClientMsg = super::codec::decode_frame(&hello_bytes)?;
 
     // `claimed_id` is what the client sent; used only for log context.
     // `conn_key` is a server-minted UUID used as the registry routing key so
@@ -1299,6 +1301,7 @@ where
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+        features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
     }
     // The Mac's "Approvals from devices" switch is for local peers: only the
     // verified Mac app can use it, and it shows the switch only with this.
@@ -1359,7 +1362,7 @@ where
     // ── Subscribe ─────────────────────────────────────────────────────────────
 
     let sub_bytes = read_frame(&mut reader).await?;
-    let sub: ClientMsg = serde_json::from_slice(&sub_bytes)?;
+    let sub: ClientMsg = super::codec::decode_frame(&sub_bytes)?;
 
     #[allow(clippy::type_complexity)]
     let (topics, renders_decisions, renders_approvals, capabilities, sub_nonce, resume): (
@@ -2067,9 +2070,10 @@ where
             frame = frames.recv() => {
                 match frame.unwrap_or_else(|| Err(anyhow::anyhow!("reader task ended"))) {
                     Ok(bytes) => {
-                        let msg: ClientMsg = match serde_json::from_slice(&bytes) {
+                        let msg: ClientMsg = match super::codec::decode_frame(&bytes) {
                             Ok(m) => m,
                             Err(e) => {
+                                // `e` carries no frame content (see `FrameDecodeError`).
                                 warn!(claimed_id, conn_key, "bad ClientMsg: {e}");
                                 continue;
                             }
@@ -7877,6 +7881,7 @@ mod tests {
             user_parts: Vec::new(),
             sent_from: None,
             origin: None,
+            image_count: 0,
         }
     }
 

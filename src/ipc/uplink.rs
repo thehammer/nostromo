@@ -2119,14 +2119,24 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         forwarder,
         Arc::downgrade(&env.relay),
     )));
+    let log_path = crate::ipc::act::activity_log::path_beside(&key_path);
+    let images_dir = crate::ipc::act::image_staging::dir_beside(&log_path);
+    // Pictures staged for a message that is long gone are swept at start-up
+    // (each time one is staged, and hourly).
+    crate::ipc::act::image_staging::sweep(&images_dir, crate::ipc::act::image_staging::SWEEP_AGE);
+    // And every hour after, so a delivered picture does not outlast its 24 hours.
+    tokio::spawn(crate::ipc::act::image_staging::sweep_loop(
+        images_dir.clone(),
+        crate::ipc::act::image_staging::SWEEP_EVERY,
+        SystemTime::now,
+    ));
     let target = Arc::new(SatelliteTarget {
         relay: Arc::downgrade(&env.relay),
         shared: Arc::clone(&shared),
         dispatch: env.dispatch.clone(),
+        images_dir,
     });
-    let log = Arc::new(ActivityLog::open(
-        crate::ipc::act::activity_log::path_beside(&key_path),
-    ));
+    let log = Arc::new(ActivityLog::open(log_path));
     let (executor, outcomes) = ActExecutor::new(
         env.setup.host.clone(),
         env.setup.uplink.egress,
@@ -2831,6 +2841,8 @@ struct SatelliteTarget {
     relay: std::sync::Weak<UplinkRelay>,
     shared: Arc<Mutex<Shared>>,
     dispatch: LocalDispatch,
+    /// Where a send's pictures are staged (`act::image_staging`).
+    images_dir: std::path::PathBuf,
 }
 
 impl ActTarget for SatelliteTarget {
@@ -2993,10 +3005,22 @@ impl ActTarget for SatelliteTarget {
         &self,
         tag: &str,
         text: &str,
+        images: &[crate::ipc::act::images::CheckedImage],
         sender: crate::ipc::session_manager::DeviceSender,
         on_outcome: crate::ipc::session_manager::OutcomeHook,
     ) -> anyhow::Result<()> {
-        self.dispatch.act_send(tag, text, sender, on_outcome)
+        // Each checked picture becomes a file the session reads, exactly as a
+        // picture pasted on the Mac does; a send that fails leaves none behind.
+        let paths =
+            crate::ipc::act::image_staging::stage(&self.images_dir, &sender.action_id, images)?;
+        let sources = images.iter().map(|i| i.source).collect();
+        let sent = self
+            .dispatch
+            .act_send(tag, text, &paths, sources, sender, on_outcome);
+        if sent.is_err() {
+            crate::ipc::act::image_staging::remove(&paths);
+        }
+        sent
     }
 
     fn stop(
@@ -4690,6 +4714,7 @@ mod tests {
                 origin: None,
                 user_parts: Vec::new(),
                 sent_from: None,
+                image_count: 0,
             }],
             host: None,
         }
@@ -6157,6 +6182,7 @@ mod tests {
             host: None,
             open: true,
             approvals: None,
+            images: None,
         };
         assert_eq!(after(&gate, Delivery::Withheld), AfterDelivery::Done);
         assert_eq!(after(&gate, Delivery::QueueFull), AfterDelivery::Again);

@@ -3649,6 +3649,7 @@ mod tests {
                     created_at_ms: 0,
                     sig: "s".into(),
                 },
+                images: vec![],
             },
             ClientMsg::DeviceActStop {
                 host: "h".into(),

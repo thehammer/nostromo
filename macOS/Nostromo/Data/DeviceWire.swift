@@ -225,18 +225,23 @@ struct DeviceActivityEntryWire: Decodable, Equatable, Identifiable {
     let result: String?
     let reason: String?
     let suppressed: Int
+    /// On a sent message's lines: how many pictures it carried and their decoded bytes (never content).
+    let imageCount: Int
+    let imageBytes: Int64
     var id: String { "\(ts.timeIntervalSince1970)/\(deviceId)/\(actionId)/\(kind)" }
     enum CodingKeys: String, CodingKey {
         case ts, host, tag, kind, result, reason, suppressed
+        case imageCount = "image_count", imageBytes = "image_bytes"
         case deviceId = "device_id", deviceName = "device_name", focusLabel = "focus_label"
         case actionId = "action_id"
     }
     init(ts: Date, deviceId: String, deviceName: String, host: String = "", tag: String = "",
          focusLabel: String? = nil, kind: String, actionId: String = "", result: String? = nil,
-         reason: String? = nil, suppressed: Int = 0) {
+         reason: String? = nil, suppressed: Int = 0, imageCount: Int = 0, imageBytes: Int64 = 0) {
         self.ts = ts; self.deviceId = deviceId; self.deviceName = deviceName; self.host = host
         self.tag = tag; self.focusLabel = focusLabel; self.kind = kind; self.actionId = actionId
         self.result = result; self.reason = reason; self.suppressed = suppressed
+        self.imageCount = imageCount; self.imageBytes = imageBytes
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -251,6 +256,8 @@ struct DeviceActivityEntryWire: Decodable, Equatable, Identifiable {
         result = try c.decodeIfPresent(String.self, forKey: .result)
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
         suppressed = try c.decodeIfPresent(Int.self, forKey: .suppressed) ?? 0
+        imageCount = try c.decodeIfPresent(Int.self, forKey: .imageCount) ?? 0
+        imageBytes = try c.decodeIfPresent(Int64.self, forKey: .imageBytes) ?? 0
     }
 }
 

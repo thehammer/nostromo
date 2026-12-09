@@ -580,6 +580,7 @@ fn turn_safe(turn: Turn, host: &str) -> Turn {
         origin,
         user_parts,
         sent_from,
+        image_count,
     } = turn;
     Turn {
         id,
@@ -594,6 +595,7 @@ fn turn_safe(turn: Turn, host: &str) -> Turn {
             device_name: name(f.device_name, DEVICE_NAME_CAP, host),
             device_kind: f.device_kind,
         }),
+        image_count,
     }
 }
 
@@ -779,6 +781,7 @@ mod tests {
             origin: None,
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         }
     }
 
@@ -1790,6 +1793,7 @@ mod tests {
             host: None,
             open: false,
             approvals: None,
+            images: None,
         };
 
         assert_eq!(json(&chat_safe(msg.clone(), HOST)), json(&msg));

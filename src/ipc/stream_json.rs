@@ -217,6 +217,11 @@ pub struct Turn {
     /// rebuild, from the notes ledger), never read from the prompt's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_from: Option<SentFrom>,
+    /// How many pictures the user message this turn answers carried (its
+    /// `"type":"image"` blocks), stored replay and live echo alike. A count
+    /// only: image bytes never leave the satellite again, to any client.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub image_count: u32,
 }
 
 /// Which Act device sent the message a turn answers.
@@ -498,6 +503,8 @@ pub enum ParsedLine {
         /// `origin`/`turnOrigin`, `promptSource: "system"`). Only a stored
         /// session records this: the live stream carries none of these fields.
         injected: bool,
+        /// The message's `"type":"image"` blocks (a count, never the bytes).
+        image_count: u32,
     },
     /// What a local slash command printed (see [`local_command`] for the rule):
     /// a live assistant line with `local_command_run`, a user line holding
@@ -812,6 +819,7 @@ fn parse_queued_peer_attachment(obj: &serde_json::Map<String, Value>) -> Option<
         human: false,
         compact_summary: false,
         injected: true,
+        image_count: 0,
     })
 }
 
@@ -998,6 +1006,7 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
             human: line_is_human(obj),
             compact_summary: obj.get("isCompactSummary").and_then(|x| x.as_bool()) == Some(true),
             injected: line_is_injected(obj),
+            image_count: 0,
         });
     }
 
@@ -1055,6 +1064,10 @@ fn parse_user_event(obj: &serde_json::Map<String, Value>) -> Option<ParsedLine> 
         human: line_is_human(obj),
         compact_summary: obj.get("isCompactSummary").and_then(|x| x.as_bool()) == Some(true),
         injected: line_is_injected(obj),
+        image_count: arr
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("image"))
+            .count() as u32,
     })
 }
 
@@ -2450,6 +2463,7 @@ impl SessionTranscript {
                 compact_summary,
                 injected,
                 is_replay,
+                image_count,
             } => {
                 // The live stream carries no provenance fields: a live line's
                 // provenance is the daemon's `written` queue, judged by the
@@ -2512,6 +2526,7 @@ impl SessionTranscript {
                     origin,
                     user_parts: Vec::new(),
                     sent_from: None,
+                    image_count,
                 };
                 self.retained_bytes += turn_bytes(&turn);
                 self.turns.push(turn.clone());
@@ -2616,6 +2631,7 @@ impl SessionTranscript {
             human: false,
             compact_summary: false,
             injected: false,
+            image_count: 0,
         })
     }
 
@@ -2659,6 +2675,7 @@ impl SessionTranscript {
             origin: Some(origin),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2824,6 +2841,7 @@ impl SessionTranscript {
             origin: Some(TurnOrigin::TaskWake { items, omitted }),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -2900,6 +2918,7 @@ impl SessionTranscript {
             origin: Some(origin),
             user_parts: Vec::new(),
             sent_from: None,
+            image_count: 0,
         };
         self.retained_bytes += turn_bytes(&turn);
         self.turns.push(turn.clone());
@@ -3625,6 +3644,7 @@ mod tests {
                 human: false,
                 compact_summary: false,
                 injected: false,
+                image_count: 0,
             })
         );
     }
@@ -4244,6 +4264,7 @@ mod tests {
                     user_parts: Vec::new(),
                     sent_from: None,
                     origin: None,
+                    image_count: 0,
                 },
             },
             TurnDelta::BlockAppended {
@@ -6634,5 +6655,83 @@ mod tests {
             "{:?}",
             parse_line(line)
         );
+    }
+
+    // ── image_count: the pictures of the message a turn answers ──────────────
+
+    fn image_block() -> serde_json::Value {
+        serde_json::json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png", "data": "iVBORw0KGgo="}})
+    }
+
+    fn picture_line(images: usize, live_echo: bool) -> String {
+        let mut content = vec![serde_json::json!({"type": "text", "text": "what is this?"})];
+        content.extend((0..images).map(|_| image_block()));
+        let mut line = serde_json::json!({"type": "user",
+            "message": {"role": "user", "content": content},
+            "timestamp": "2026-12-08T10:00:00.000Z"});
+        if live_echo {
+            line["isReplay"] = serde_json::json!(true);
+        }
+        line.to_string()
+    }
+
+    fn first_turn(live: bool, images: usize) -> Turn {
+        let mut t = SessionTranscript::new();
+        t.set_live(live);
+        t.ingest_line(&picture_line(images, live));
+        let turns = t.snapshot();
+        assert_eq!(turns.len(), 1, "live {live}, {images} pictures");
+        turns[0].clone()
+    }
+
+    #[test]
+    fn a_stored_and_a_live_user_message_count_their_image_blocks() {
+        for live in [false, true] {
+            assert_eq!(first_turn(live, 1).image_count, 1, "live {live}");
+            assert_eq!(first_turn(live, 2).image_count, 2, "live {live}");
+            assert_eq!(first_turn(live, 0).image_count, 0, "live {live}");
+            assert_eq!(first_turn(live, 1).user_input, "what is this?");
+        }
+        // The live delta carries the count too.
+        let mut t = SessionTranscript::new();
+        t.set_live(true);
+        let deltas = t.ingest_line(&picture_line(3, true));
+        assert!(
+            deltas.iter().any(|d| matches!(
+                d,
+                TurnDelta::TurnStarted { turn } if turn.image_count == 3
+            )),
+            "{deltas:?}"
+        );
+    }
+
+    #[test]
+    fn a_turn_with_no_pictures_carries_no_image_count_on_the_wire() {
+        let none = serde_json::to_value(first_turn(true, 0)).unwrap();
+        assert!(none.get("image_count").is_none(), "{none}");
+        let one = serde_json::to_value(first_turn(true, 1)).unwrap();
+        assert_eq!(one["image_count"], 1);
+        // Never the bytes.
+        assert!(!one.to_string().contains("iVBORw0KGgo"), "{one}");
+        // An older turn without the key decodes as none.
+        let mut old = one.clone();
+        old.as_object_mut().unwrap().remove("image_count");
+        let back: Turn = serde_json::from_value(old).unwrap();
+        assert_eq!(back.image_count, 0);
+    }
+
+    #[test]
+    fn text_blocks_are_not_counted_as_pictures() {
+        let line = serde_json::json!({"type": "user", "isReplay": true,
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "one"}, {"type": "text", "text": "two"},
+            image_block(),
+        ]}})
+        .to_string();
+        let mut t = SessionTranscript::new();
+        t.set_live(true);
+        t.ingest_line(&line);
+        assert_eq!(t.snapshot()[0].image_count, 1);
     }
 }

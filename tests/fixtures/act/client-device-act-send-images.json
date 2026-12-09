@@ -1,0 +1,56 @@
+{
+  "app_screen": {
+    "host": "kobe",
+    "images": [
+      {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AAAAAAAEAAFlScNgAAAAAElFTkSuQmCC",
+        "media_type": "image/png",
+        "source": "app_screen"
+      }
+    ],
+    "proof": {
+      "action_id": "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "tag": "cody-1",
+    "text": "Why is this card empty?",
+    "type": "device_act_send"
+  },
+  "pasted": {
+    "host": "kobe",
+    "images": [
+      {
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAD0lEQVR4AQEEAPv/AAAAAAAEAAFlScNgAAAAAElFTkSuQmCC",
+        "media_type": "image/png",
+        "source": "pasted"
+      }
+    ],
+    "proof": {
+      "action_id": "5d3b8e4c-1f6a-4b7c-8d8e-9f0a1b2c3d4e",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "tag": "cody-1",
+    "text": "Same as this one",
+    "type": "device_act_send"
+  },
+  "photo": {
+    "host": "kobe",
+    "images": [
+      {
+        "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAACAAQDASIAAhEBAxEB/9oADAMBAAIRAxEAPwASNP/Z",
+        "media_type": "image/jpeg",
+        "source": "photo"
+      }
+    ],
+    "proof": {
+      "action_id": "4c2a7d3b-0e5f-4a6b-9c7d-8e9f0a1b2c3d",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "tag": "cody-1",
+    "text": "(image attached)",
+    "type": "device_act_send"
+  }
+}

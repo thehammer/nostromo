@@ -156,9 +156,24 @@ final class DeviceActWireDecodingTests: XCTestCase {
         XCTAssertEqual(w.entries[0].focusLabel, "Cody")
         XCTAssertEqual(w.entries[0].result, "delivered")
         XCTAssertEqual(w.entries[0].suppressed, 0, "suppressed defaults to zero")
+        XCTAssertEqual(w.entries[0].imageCount, 0, "image_count defaults to zero")
+        XCTAssertEqual(w.entries[0].imageBytes, 0, "image_bytes defaults to zero")
         XCTAssertEqual(w.entries[3].reason, "rate_limited")
         XCTAssertEqual(w.entries[3].suppressed, 4)
         XCTAssertEqual(w.entries[0].ts, ISO8601DateFormatter().date(from: "2026-11-30T12:00:00Z"))
+    }
+
+    func testASentMessageLineCarriesItsPictureCountAndBytes() throws {
+        guard case .deviceActivity(let w) = try decode(json: [
+            "type": "device_activity", "request_id": "r1",
+            "entries": [[
+                "ts": "2026-11-30T12:00:00Z", "device_id": "dev_1", "device_name": "Ada's iPhone",
+                "host": "studio", "tag": "cody-1", "kind": "sent_message", "action_id": "a-1",
+                "result": "delivered", "image_count": 3, "image_bytes": 1_258_291,
+            ]],
+        ]) else { return XCTFail("device_activity must decode") }
+        XCTAssertEqual(w.entries[0].imageCount, 3)
+        XCTAssertEqual(w.entries[0].imageBytes, 1_258_291)
     }
 
     func testTheFocusPresenceFrameCarriesTheTagAndTheDeviceNames() throws {

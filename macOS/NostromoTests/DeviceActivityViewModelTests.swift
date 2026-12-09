@@ -24,6 +24,25 @@ final class DeviceActivityViewModelTests: XCTestCase {
         XCTAssertEqual(DeviceAdminCopy.activityKind("refused_action"), "Refused an action")
     }
 
+    func testASentMessageWithPicturesSaysHowManyAndHowBig() {
+        func line(_ count: Int, _ bytes: Int64, kind: String = "sent_message") -> String {
+            DeviceAdminCopy.activityKind(DeviceActivityEntryWire(
+                ts: base, deviceId: "d1", deviceName: "Ada's iPhone", kind: kind, actionId: "a1",
+                imageCount: count, imageBytes: bytes))
+        }
+        XCTAssertEqual(line(1, 240_000), "Sent a message with 1 picture (\(ByteCountFormatter.string(fromByteCount: 240_000, countStyle: .file)))")
+        XCTAssertEqual(line(3, 1_200_000), "Sent a message with 3 pictures (\(ByteCountFormatter.string(fromByteCount: 1_200_000, countStyle: .file)))")
+        XCTAssertTrue(line(1, 240_000).contains("240 KB"))
+        XCTAssertEqual(line(0, 0), "Sent a message", "no pictures: the words are unchanged")
+        XCTAssertEqual(line(2, 500_000, kind: "stopped_turn"), "Stopped a turn", "only a sent message mentions pictures")
+    }
+
+    func testThePictureReasonsAreInWords() {
+        XCTAssertEqual(DeviceAdminCopy.reasonWords["too_many_images"], "too many pictures")
+        XCTAssertEqual(DeviceAdminCopy.reasonWords["image_too_large"], "picture too large")
+        XCTAssertEqual(DeviceAdminCopy.reasonWords["image_unreadable"], "picture could not be read")
+    }
+
     func testAKindFromANewerDaemonIsShownAsItCame() {
         XCTAssertEqual(DeviceAdminCopy.activityKind("rebooted_mac"), "rebooted_mac")
     }

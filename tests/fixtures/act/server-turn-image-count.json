@@ -1,0 +1,16 @@
+{
+  "type": "session_turn_delta",
+  "tag": "cody-1",
+  "delta": {
+    "delta": "turn_started",
+    "turn": {
+      "id": "t0",
+      "user_input": "Compare these two",
+      "timestamp": "2026-12-08T16:00:00.000Z",
+      "blocks": [],
+      "is_complete": false,
+      "image_count": 2
+    }
+  },
+  "host": "kobe"
+}

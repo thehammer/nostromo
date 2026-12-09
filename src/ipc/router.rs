@@ -1759,6 +1759,7 @@ mod tests {
             host: Some("sendai".into()),
             open: true,
             approvals: Some(crate::approvals::device::ApprovalsGate::Open),
+            images: None,
         };
         let tags = SensitiveTags::default();
         let sendai = rec("sendai", Egress::Personal);
@@ -3062,6 +3063,7 @@ mod tests {
                 origin: None,
                 user_parts: Vec::new(),
                 sent_from: None,
+                image_count: 0,
             }],
             host: host.map(String::from),
         }

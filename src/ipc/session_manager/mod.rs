@@ -1896,12 +1896,30 @@ impl SessionManager {
         sender: DeviceSender,
         on_outcome: OutcomeHook,
     ) -> Result<String> {
-        let mut message = PendingMessage::user(text, &[]);
+        self.send_device_message_with_images(tag, text, &[], Vec::new(), sender, on_outcome)
+    }
+
+    /// [`Self::send_device_message`] with pictures: `images` are the staged
+    /// files' absolute paths (written 0600 by `act::image_staging`) and
+    /// `image_sources` what the device says each is, in the same order. They go
+    /// through the queue and `encode_images` like a picture pasted on the Mac;
+    /// the sources only feed the note's closed sentence.
+    pub fn send_device_message_with_images(
+        &mut self,
+        tag: &str,
+        text: &str,
+        images: &[String],
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
+        sender: DeviceSender,
+        on_outcome: OutcomeHook,
+    ) -> Result<String> {
+        let mut message = PendingMessage::user(text, images);
         message.kind = EntryKind::Device {
             device_id: sender.device_id,
             device_name: sender.device_name,
             device_kind: sender.device_kind,
             action_id: sender.action_id,
+            image_sources,
         };
         message.on_outcome = Some(on_outcome);
         self.send_message(tag, message)
@@ -3464,6 +3482,10 @@ impl SessionManager {
         let mut targets = Vec::new();
         for (tag, session) in &mut self.sessions {
             session.intentional_stop.store(true, Ordering::SeqCst);
+            // Nothing queued or held outlives the daemon: a device's staged
+            // pictures go now.
+            session.shared.login.release_staged_files();
+            queue::remove_device_files(&session.shared);
             for (_, h) in session.forwarders.drain() {
                 h.abort();
             }
