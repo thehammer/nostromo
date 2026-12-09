@@ -194,8 +194,13 @@ final class ApprovalPushFixturesTests: XCTestCase {
         let payload = PushPayload(item: "0123456789abcdef", kind: .approval, host: "sendai", ref: nil)
         let offline = ApprovalRoute.Context(waiting: [], connected: false)
         let withTag = try XCTUnwrap(PushDetailWire.parse(data(section("waiting_with_tag", of: fixture))))
-        XCTAssertEqual(ApprovalRoute.resolve(payload: payload, detail: withTag, context: offline),
+        // The primary's tag opens a chat only for a session the host lists (what a person could open by hand).
+        let listed = ApprovalRoute.Context(waiting: [],
+                                           focuses: [ApprovalRoute.Session(host: "sendai", tag: "claudia-7f3a9c")],
+                                           connected: false)
+        XCTAssertEqual(ApprovalRoute.resolve(payload: payload, detail: withTag, context: listed),
                        .chat(host: "sendai", tag: "claudia-7f3a9c"))
+        XCTAssertEqual(ApprovalRoute.resolve(payload: payload, detail: withTag, context: offline), .unavailable)
         let withoutTag = try XCTUnwrap(PushDetailWire.parse(data(section("waiting_without_tag", of: fixture))))
         XCTAssertEqual(ApprovalRoute.resolve(payload: payload, detail: withoutTag, context: offline), .unavailable)
     }
