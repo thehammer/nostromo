@@ -1173,6 +1173,8 @@ impl DeviceHub {
             result: reason.map(|_| ActState::Refused),
             reason,
             suppressed: 0,
+            image_count: 0,
+            image_bytes: 0,
         });
     }
 
