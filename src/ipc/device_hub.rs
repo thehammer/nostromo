@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::Utc;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
@@ -125,6 +127,31 @@ pub struct DeviceHub {
     /// milliseconds so it also rises across restarts. The lock makes the
     /// sequence order match the order the registry was read in.
     roster_seq: Mutex<u64>,
+    /// The listener's bound address, set once it is bound (`set_bound`): what
+    /// the watch address list is built from. Unset: `pair_host` alone.
+    bound: OnceLock<std::net::SocketAddr>,
+    /// Watch-pairing requests by phone: ids seen (a replayed proof is refused)
+    /// and the request times (a rate limit).
+    pair_watch: Mutex<PairWatchState>,
+}
+
+#[derive(Default)]
+struct PairWatchState {
+    seen: HashMap<(String, String), Instant>,
+    hits: HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+/// Watch-pairing requests one phone may make a minute.
+const PAIR_WATCH_PER_MINUTE: usize = 6;
+/// How long a used proof id is remembered (more than twice its 60 s life).
+const PAIR_WATCH_SEEN_TTL: Duration = Duration::from_secs(150);
+
+/// A watch that redeemed its code over HTTP. The token is the response's only
+/// appearance and never printed (`Secret`).
+pub struct WatchPaired {
+    pub device_id: String,
+    pub token: Secret,
+    pub name: String,
 }
 
 /// One live connection of a device: an id (for removal) and where to write.
@@ -219,6 +246,64 @@ impl DeviceHub {
             report_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
+            bound: OnceLock::new(),
+            pair_watch: Mutex::new(PairWatchState::default()),
+        })
+    }
+
+    /// Record the listener's bound address (the first call wins).
+    pub fn set_bound(&self, bound: std::net::SocketAddr) {
+        let _ = self.bound.set(bound);
+    }
+
+    /// The port devices are told to connect to.
+    pub fn ws_port(&self) -> u16 {
+        self.ws_port
+    }
+
+    /// What a watch should try, in order (see `watch_http::watch_addresses`).
+    pub fn watch_addresses(&self) -> Vec<String> {
+        super::watch_http::watch_addresses(
+            &self.pair_host,
+            self.bound.get().map(|b| b.ip()),
+            &super::watch_http::interface_ips(),
+        )
+    }
+
+    /// Redeem a code over the HTTP watch path: the device is **always** a
+    /// watch. The issuer (the phone's connection, or the Mac that started an
+    /// unlocked code) is told `device_pair_outcome` with `kind: "watch"`.
+    pub fn pair_watch_http(
+        &self,
+        code: &str,
+        name: &str,
+    ) -> Result<WatchPaired, PairRefusedReason> {
+        let taken = self
+            .pairing
+            .lock()
+            .unwrap()
+            .take_watch(code, Instant::now())?;
+        let redeemed = match self.registry.redeem_with_egress(
+            name,
+            DeviceKind::Watch,
+            None,
+            None,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("could not save a new device: {e:#}");
+                taken.notify_failed();
+                return Err(PairRefusedReason::Invalid);
+            }
+        };
+        taken.notify_paired(&redeemed.name, false);
+        info!(device = %redeemed.device_id, kind = ?DeviceKind::Watch, "device paired");
+        self.broadcast_devices();
+        Ok(WatchPaired {
+            device_id: redeemed.device_id,
+            token: Secret(redeemed.token),
+            name: redeemed.name,
         })
     }
 
@@ -572,7 +657,7 @@ impl DeviceHub {
                         if self
                             .registry
                             .kind_of(&target.id)
-                            .is_none_or(|k| k.is_satellite()) =>
+                            .is_none_or(|k| !k.is_device()) =>
                     {
                         admin_error(request_id, revoke_reason(RevokeError::Unknown))
                     }
@@ -875,15 +960,20 @@ impl DeviceHub {
     /// record: the id comes from the connection, never from the frame. Every
     /// other peer is left for the normal refusal path.
     pub fn act_dispatch(
-        &self,
+        self: &Arc<Self>,
         msg: &ClientMsg,
         trust: PeerTrust,
         ws_device: Option<&str>,
+        conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
         let (PeerTrust::Paired, Some(device_id)) = (trust, ws_device) else {
             return Dispatched::NotHandled;
         };
+        if let ClientMsg::DeviceActPairWatch { nonce, proof } = msg {
+            self.pair_watch_request(device_id, conn_key, nonce, proof, reply);
+            return Dispatched::Handled;
+        }
         if matches!(
             msg,
             ClientMsg::DeviceActSend { .. }
@@ -892,7 +982,7 @@ impl DeviceHub {
                 | ClientMsg::DeviceActApprove { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
-            self.act.handle(self, device_id, msg);
+            self.act.handle(&**self, device_id, msg);
             return Dispatched::Handled;
         }
         let ClientMsg::DeviceActConfirm {
@@ -944,6 +1034,108 @@ impl DeviceHub {
             }
         }
         Dispatched::Handled
+    }
+
+    /// An Act phone's signed request for a watch pairing code. Only a phone or
+    /// iPad that holds Act may mint a second, durable device (a stolen phone
+    /// token alone must not), so: standing, Act, shape, signature, freshness
+    /// (60 s), replay, rate; each refusal is a `DeviceActResult` to this
+    /// connection. The code is never logged.
+    fn pair_watch_request(
+        self: &Arc<Self>,
+        device_id: &str,
+        conn_key: &str,
+        nonce: &str,
+        proof: &super::act::ActProof,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) {
+        use super::act::{proof as act_proof, rules, ActRefusal, ActState};
+        let clock = self.act.clock();
+        let now_ms = clock.wall_ms();
+        let refuse = |reason: ActRefusal| {
+            warn!(device = %device_id, reason = reason.as_str(), "a watch pairing request was refused");
+            let _ = reply.send(ServerMsg::DeviceActResult {
+                action_id: super::act::loggable(&proof.action_id, super::act::LOG_ACTION_ID_MAX),
+                host: String::new(),
+                state: ActState::Refused,
+                reason: Some(reason),
+                at_ms: now_ms,
+                server_time_ms: now_ms,
+                by: None,
+                choice: None,
+            });
+        };
+        if !matches!(
+            self.registry.standing(device_id),
+            Some(super::devices::DeviceStanding::Active)
+        ) {
+            return refuse(ActRefusal::Revoked);
+        }
+        let holds_act = self
+            .registry
+            .kind_of(device_id)
+            .is_some_and(DeviceKind::can_hold_act);
+        let Some(key) = self.registry.act_key(device_id).filter(|_| holds_act) else {
+            return refuse(ActRefusal::NotAct);
+        };
+        let nonce_ok = URL_SAFE_NO_PAD
+            .decode(nonce)
+            .is_ok_and(|b| (16..=64).contains(&b.len()));
+        if !act_proof::is_action_id(&proof.action_id) || !nonce_ok {
+            return refuse(ActRefusal::Malformed);
+        }
+        let verified = act_proof::action_bytes(
+            super::act::PAIR_WATCH_WORD,
+            device_id,
+            "",
+            "",
+            &proof.action_id,
+            proof.created_at_ms,
+            &rules::body_sha256(nonce.as_bytes()),
+        )
+        .is_ok_and(|msg| act_proof::verify(&key, &msg, &proof.sig));
+        if !verified {
+            return refuse(ActRefusal::BadProof);
+        }
+        if let Err(reason) = rules::check_fresh_pair_watch(proof.created_at_ms, now_ms) {
+            return refuse(reason);
+        }
+        {
+            let now = clock.mono();
+            let mut st = self.pair_watch.lock().unwrap();
+            st.seen.retain(|_, at| now.duration_since(*at) < PAIR_WATCH_SEEN_TTL);
+            let key = (device_id.to_string(), proof.action_id.clone());
+            if st.seen.contains_key(&key) {
+                return refuse(ActRefusal::Malformed);
+            }
+            let hits = st.hits.entry(device_id.to_string()).or_default();
+            while hits
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+            {
+                hits.pop_front();
+            }
+            if hits.len() >= PAIR_WATCH_PER_MINUTE {
+                return refuse(ActRefusal::RateLimited);
+            }
+            hits.push_back(now);
+            st.seen.insert(key, now);
+        }
+        let started = self.pairing.lock().unwrap().start_watch(
+            conn_key,
+            device_id,
+            reply.clone(),
+            Instant::now(),
+        );
+        self.schedule_expiry();
+        info!(device = %device_id, "a watch pairing code was issued");
+        let _ = reply.send(ServerMsg::DeviceWatchPairing {
+            request_id: proof.action_id.clone(),
+            code: started.code,
+            expires_at_ms: started.expires_at.timestamp_millis().max(0) as u64,
+            addresses: self.watch_addresses(),
+            port: self.ws_port,
+        });
     }
 
     /// Tell every admin client something under no request id.

@@ -43,6 +43,9 @@ struct Open {
     /// a device, so someone else holding the code cannot pre-empt it.
     proof_socket: Option<u64>,
     wrong: u32,
+    /// A code a phone asked for to pair a watch: redeemable by the HTTP watch
+    /// path only, never over a WebSocket `Pair`. Single use like any code.
+    watch_for: Option<String>,
 }
 
 impl Open {
@@ -197,6 +200,56 @@ impl PairingTable {
         egress: Option<Egress>,
         now: Instant,
     ) -> Started {
+        self.start_inner(
+            issuer, origin, outcome_tx, name_hint, kind, admin, egress, None, now,
+        )
+    }
+
+    /// Open a pairing a phone asked for, for a **watch**: locked to the watch
+    /// HTTP redeem, owned by the phone's connection `issuer`. At most one is
+    /// open per phone: a new one cancels the phone's previous one (its issuer
+    /// is told `cancelled`).
+    pub fn start_watch(
+        &mut self,
+        issuer: &str,
+        phone_device: &str,
+        outcome_tx: UnboundedSender<ServerMsg>,
+        now: Instant,
+    ) -> Started {
+        self.sweep(now);
+        let (previous, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open)
+            .into_iter()
+            .partition(|o| o.watch_for.as_deref() == Some(phone_device));
+        self.open = kept;
+        for o in previous {
+            o.finish(PairOutcomeKind::Cancelled, None);
+        }
+        self.start_inner(
+            issuer,
+            None,
+            outcome_tx,
+            None,
+            DeviceKind::Watch,
+            None,
+            None,
+            Some(phone_device.to_string()),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        &mut self,
+        issuer: &str,
+        origin: Option<String>,
+        outcome_tx: UnboundedSender<ServerMsg>,
+        name_hint: Option<String>,
+        kind: DeviceKind,
+        admin: Option<SatelliteAdmin>,
+        egress: Option<Egress>,
+        watch_for: Option<String>,
+        now: Instant,
+    ) -> Started {
         self.prune(now);
         let mut rng = rand::thread_rng();
         let (code, code_hash) = loop {
@@ -225,6 +278,7 @@ impl PairingTable {
             matched_device: None,
             proof_socket: None,
             wrong: 0,
+            watch_for,
         });
         Started {
             pairing_id: id,
@@ -351,8 +405,15 @@ impl PairingTable {
             });
         };
         // A phone cannot redeem a satellite's code, nor the reverse: that is a
-        // wrong code as far as the redeemer can tell.
-        if self.open[i].kind.is_satellite() != kind.is_satellite() {
+        // wrong code as far as the redeemer can tell. A WebSocket `Pair` makes
+        // a phone, an iPad or a satellite only: a watch is made by the HTTP
+        // path (`take_watch`), so a code locked to a watch, a `Pair` that says
+        // `watch` and one that says a kind this daemon does not know are all
+        // wrong codes too.
+        if self.open[i].kind.is_satellite() != kind.is_satellite()
+            || self.open[i].watch_for.is_some()
+            || !(kind.is_satellite() || kind.can_hold_act())
+        {
             self.count_wrong();
             return Err(PairRefusedReason::Invalid);
         }
@@ -368,6 +429,32 @@ impl PairingTable {
             egress: o.egress,
             name_hint: o.name_hint.clone(),
             matched_device: matched,
+            pairing: o,
+        })
+    }
+
+    /// A redeem over the HTTP watch path: the device is **always** a watch,
+    /// whatever the client said. Redeems a code locked to a watch, or a Mac's
+    /// (unlocked) phone code; a satellite's enrolment code is a wrong code.
+    pub fn take_watch(&mut self, code: &str, now: Instant) -> Result<Taken, PairRefusedReason> {
+        self.sweep(now);
+        let Some(i) = self.find(code) else {
+            return Err(match self.wrong_code(code) {
+                CheckAnswer::Refused(r) => r,
+                CheckAnswer::Offer { .. } => PairRefusedReason::Invalid,
+            });
+        };
+        if self.open[i].kind.is_satellite() {
+            self.count_wrong();
+            return Err(PairRefusedReason::Invalid);
+        }
+        let o = self.open.remove(i);
+        Ok(Taken {
+            kind: DeviceKind::Watch,
+            admin: None,
+            egress: None,
+            name_hint: None,
+            matched_device: None,
             pairing: o,
         })
     }

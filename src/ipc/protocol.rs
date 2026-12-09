@@ -3184,6 +3184,15 @@ pub enum ClientMsg {
         answer: DeviceApproveAnswer,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
+    /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
+    /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
+    /// peer that holds Act only; answered `DeviceWatchPairing` to that
+    /// connection, or `DeviceActResult` with a refusal.
+    DeviceActPairWatch {
+        nonce: String,
+        proof: crate::ipc::act::ActProof,
+    },
     /// The Mac's "Approvals from devices" switch (operator app only, with the
     /// connection's nonce). Answered `DeviceApprovalsState`.
     DeviceApprovalsSet {
@@ -5033,6 +5042,18 @@ pub enum ServerMsg {
         /// With `answered` / `answered_elsewhere`: the option chosen.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
+    },
+    /// To the phone that sent `DeviceActPairWatch` (that connection only): a
+    /// single-use code, locked to a watch, that the watch redeems over HTTP
+    /// (`POST /v1/watch/pair`). `request_id` is the proof's action id.
+    /// `addresses` are what the watch should try, in order; `port` is the
+    /// listener's.
+    DeviceWatchPairing {
+        request_id: String,
+        code: String,
+        expires_at_ms: u64,
+        addresses: Vec<String>,
+        port: u16,
     },
     /// Routed attach, satellite to phone: where one of the focus's questions
     /// stands. Admitted by the router only as a reply to a routed

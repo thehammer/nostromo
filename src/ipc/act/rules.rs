@@ -377,6 +377,11 @@ pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result
     check_fresh_within(created_at_ms, now_ms, expiry)
 }
 
+/// [`check_fresh_for`] for a watch pairing request: 60 s, like an approve.
+pub fn check_fresh_pair_watch(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
+    check_fresh_within(created_at_ms, now_ms, ACT_APPROVAL_EXPIRY)
+}
+
 fn check_fresh_within(
     created_at_ms: u64,
     now_ms: u64,

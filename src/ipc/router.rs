@@ -339,6 +339,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceWatchPairing { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::FocusDevicePresence { .. }

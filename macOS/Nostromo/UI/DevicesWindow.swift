@@ -134,7 +134,7 @@ struct DevicesView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(device.name).font(.headline)
-                            Text("\(device.kind.capitalized) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
+                            Text("\(DeviceKindCopy.label(device.kind)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
                             if let status = model.revokeStatus[device.id] {

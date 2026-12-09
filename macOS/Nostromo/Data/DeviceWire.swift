@@ -7,7 +7,7 @@ import Foundation
 struct DeviceSummary: Decodable, Equatable, Identifiable {
     let id: String
     let name: String
-    /// `iphone`, `ipad` or `satellite`.
+    /// `iphone`, `ipad`, `watch` or `satellite` (or a kind a newer daemon adds).
     let kind: String
     let pairedAt: Date
     let lastSeenAt: Date?
@@ -71,6 +71,18 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
 }
 
 enum DeviceActTier: Equatable { case watch, pending, act }
+
+/// The words for a device's kind (`iphone`, `ipad`, `watch`, `satellite`, or a kind a newer daemon adds).
+enum DeviceKindCopy {
+    static func label(_ kind: String) -> String {
+        switch kind {
+        case "iphone": return "iPhone"
+        case "ipad": return "iPad"
+        case "watch": return "Apple Watch"
+        default: return "Device"
+        }
+    }
+}
 
 /// `devices`: phones and iPads in `devices` (satellite Macs, in `hosts`, are not shown).
 struct DevicesWire: Decodable, Equatable {

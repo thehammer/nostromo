@@ -791,6 +791,10 @@ pub(super) enum PeerOrigin {
         /// with the router; until then `run_paired` drops its `publish` and
         /// `reply` frames.
         admitted: Arc<UplinkAdmission>,
+        /// A watch's one-shot read (`watch_http`): the same paired session, but
+        /// it answers the phone's start-up list requests and ends as soon as its
+        /// replay is written, never entering the broadcast loop.
+        snapshot: bool,
     },
 }
 
@@ -902,6 +906,11 @@ impl PeerOrigin {
             } => link.req_tx.take().map(|tx| (link.info.clone(), tx)),
             _ => None,
         }
+    }
+
+    /// Is this a watch's snapshot-only session?
+    fn is_snapshot(&self) -> bool {
+        matches!(self, PeerOrigin::Ws { snapshot: true, .. })
     }
 
     /// The device id of a WebSocket peer.
@@ -1499,8 +1508,11 @@ where
 
     // A paired device's live connection, so its Act state reaches it (and is
     // sent now, right after `Welcome`). Removed when this handler returns.
+    // A snapshot is not a live connection: it attaches no sender.
     let _act_sender = match (trust, hub.get(), origin.ws_device()) {
-        (PeerTrust::Paired, Some(h), Some(id)) => Some(h.attach_sender(id, targeted_tx.clone())),
+        (PeerTrust::Paired, Some(h), Some(id)) if !origin.is_snapshot() => {
+            Some(h.attach_sender(id, targeted_tx.clone()))
+        }
         _ => None,
     };
 
@@ -1833,6 +1845,52 @@ where
         .await;
     }
 
+    // ── Snapshot end (a watch's one-shot read) ────────────────────────────────
+    // The replay above is complete. Answer what the phone asks for at start (the
+    // focus and session lists) straight away, written through the same gates as
+    // a targeted reply, then end: the stream closing is the "complete" signal.
+    let snapshot_only = origin.is_snapshot();
+    if snapshot_only {
+        for request in [
+            ClientMsg::FocusList { host: None },
+            ClientMsg::SessionList { host: None },
+        ] {
+            handle_client_msg(
+                request,
+                trust,
+                origin.info(),
+                None,
+                &sensitive,
+                &conn_key,
+                &claimed_id,
+                &session_mgr,
+                &targeted_tx,
+                &broadcast_tx,
+                &perri_state_dir,
+                &decisions,
+                &held_mother_jobs,
+                None,
+                &terminals,
+            );
+        }
+        while let Ok(msg) = targeted_rx.try_recv() {
+            let Some(msg) = outbound(trust, msg, &sensitive) else {
+                continue;
+            };
+            let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {
+                continue;
+            };
+            let msg = for_satellite(msg, trust, origin.ws_device());
+            let msg = without_operator_presence(msg, trust);
+            let Ok(bytes) = serde_json::to_vec(&msg) else {
+                continue;
+            };
+            if write_outbound(&mut writer, &bytes, &conn_key).await.is_err() {
+                break;
+            }
+        }
+    }
+
     // ── Broadcast queue ───────────────────────────────────────────────────────
     // A task of its own takes the connection's frames off the broadcast channel
     // into a bounded queue, so a client that reads slowly costs only itself:
@@ -1890,6 +1948,9 @@ where
     });
 
     let result: Result<()> = loop {
+        if snapshot_only {
+            break Ok(());
+        }
         tokio::select! {
             // Broadcast events (activity, Mother, etc.), from the bounded queue.
             queued = queue_rx.recv() => {
@@ -2302,7 +2363,7 @@ where
                         }
                         // A paired device's Act verbs (the confirm), scoped to its own record.
                         if let Some(h) = hub.get() {
-                            if h.act_dispatch(&msg, trust, origin.ws_device(), &targeted_tx)
+                            if h.act_dispatch(&msg, trust, origin.ws_device(), &conn_key, &targeted_tx)
                                 == Dispatched::Handled
                             {
                                 continue;
@@ -5039,6 +5100,7 @@ fn handle_client_msg(
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
             let _ = targeted_tx.send(ServerMsg::Error {

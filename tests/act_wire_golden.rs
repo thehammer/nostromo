@@ -246,6 +246,7 @@ impl World {
             },
             PeerTrust::Paired,
             Some(id),
+            "conn",
             &reply,
         );
         assert_eq!(done, Dispatched::Handled);

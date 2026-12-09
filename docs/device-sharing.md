@@ -246,3 +246,5 @@ the held view says why, from the `kept` object on `session_attach_refused`, and 
   and `DaemonStore.focuses` still has them for name lookups.
 - A built-in's pending approval still appears in Queue under its plain name ("Teri", "Perri", ...) on the primary or a
   personal host, with no tap target; its footnote says where to answer. A work host's row stays metadata-only.
+
+See also [Apple Watch devices](device-watch.md): a watch is read through the same sharing rules (a read-only HTTP snapshot of what the phone's connect replay carries).

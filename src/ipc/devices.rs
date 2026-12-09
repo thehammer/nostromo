@@ -37,13 +37,36 @@ pub const DEVICES_PATH_ENV: &str = "NOSTROMO_DEVICES_PATH";
 pub enum DeviceKind {
     Iphone,
     Ipad,
+    /// An Apple Watch, paired through the phone. Read-only: it never holds Act
+    /// in this version, and it speaks HTTP only (see `watch_http`).
+    Watch,
     /// A managed Mac that dials out to this daemon (W10).
     Satellite,
+    /// A kind a newer daemon adds. It may be listed and revoked and nothing
+    /// else: never a phone, never sent a card, never able to hold Act or to be
+    /// replaced by a pairing.
+    #[serde(other)]
+    Unknown,
 }
 
 impl DeviceKind {
     pub fn is_satellite(self) -> bool {
         self == DeviceKind::Satellite
+    }
+
+    /// A phone, an iPad or a watch: listed, revocable, last-seen, read through
+    /// the sharing rules. Never a satellite and never an unknown kind.
+    pub fn is_device(self) -> bool {
+        matches!(
+            self,
+            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
+        )
+    }
+
+    /// May a device of this kind be raised to Act? A phone or an iPad only (a
+    /// watch is read-only until the watch Act slice).
+    pub fn can_hold_act(self) -> bool {
+        matches!(self, DeviceKind::Iphone | DeviceKind::Ipad)
     }
 }
 
@@ -239,7 +262,7 @@ impl DeviceRecord {
     }
 
     fn summary(&self, connected: bool, pending: bool) -> DeviceSummary {
-        let phone = !self.kind.is_satellite();
+        let phone = self.kind.is_device();
         DeviceSummary {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -572,7 +595,7 @@ impl DeviceRegistry {
                 if let Some(rec) = state
                     .devices
                     .iter_mut()
-                    .find(|d| d.id == old && d.active() && !d.kind.is_satellite())
+                    .find(|d| d.id == old && d.active() && kind.is_device() && d.kind == kind)
                 {
                     rec.revoked_at = Some(now);
                     rec.revoked_by = Some(RevokedBy::Replaced);
@@ -623,6 +646,10 @@ impl DeviceRegistry {
             .devices
             .iter()
             .find(|d| d.id == device_id && d.active())?;
+        // A kind this daemon does not know is never admitted as a phone.
+        if !d.kind.is_device() && !d.kind.is_satellite() {
+            return None;
+        }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {
             name: d.name.clone(),
             admin: d.admin.unwrap_or_default(),
@@ -813,7 +840,7 @@ impl DeviceRegistry {
         for rec in state
             .devices
             .iter()
-            .filter(|d| d.active() && !d.kind.is_satellite())
+            .filter(|d| d.active() && d.kind.is_device())
         {
             let Ok(key) = URL_SAFE_NO_PAD.decode(&rec.token_hash) else {
                 continue;
@@ -864,7 +891,7 @@ impl DeviceRegistry {
             _ => ActGrantError::Unknown,
         })?;
         let rec = &state.devices[idx];
-        if !rec.active() || rec.kind.is_satellite() {
+        if !rec.active() || !rec.kind.can_hold_act() {
             return Err(ActGrantError::NotADevice);
         }
         if rec.act.is_some() {
@@ -906,7 +933,7 @@ impl DeviceRegistry {
         let idx = state
             .devices
             .iter()
-            .position(|d| d.id == device_id && d.active() && !d.kind.is_satellite())
+            .position(|d| d.id == device_id && d.active() && d.kind.can_hold_act())
             .ok_or(ActGrantError::NotADevice)?;
         let raise = match raises.get_mut(device_id) {
             Some(r) if r.grant_id == grant_id && r.open_at(now) => r,
@@ -972,7 +999,7 @@ impl DeviceRegistry {
             RevokeError::Ambiguous => ActGrantError::Ambiguous,
             _ => ActGrantError::Unknown,
         })?;
-        if state.devices[idx].kind.is_satellite() {
+        if !state.devices[idx].kind.is_device() {
             return Err(ActGrantError::NotADevice);
         }
         let id = state.devices[idx].id.clone();
@@ -1016,7 +1043,7 @@ impl DeviceRegistry {
         let rec = state
             .devices
             .iter()
-            .find(|d| d.id == device_id && d.active() && !d.kind.is_satellite())?;
+            .find(|d| d.id == device_id && d.active() && d.kind.can_hold_act())?;
         raises.get(&rec.id).filter(|r| r.open_at(now)).cloned()
     }
 
@@ -1053,7 +1080,7 @@ impl DeviceRegistry {
         state
             .devices
             .iter()
-            .filter(|d| d.active() && !d.kind.is_satellite())
+            .filter(|d| d.active() && d.kind.can_hold_act())
             .filter_map(|d| {
                 let a = d.act.as_ref()?;
                 Some(ActRosterEntry {

@@ -49,6 +49,7 @@ use super::server::{
 };
 use super::session_manager::SessionManager;
 use super::uplink_wire::{wrap_server_bytes, UplinkFrame};
+use super::watch_http::{self, Route, WatchHttp};
 use crate::terminal::TerminalManager;
 
 /// Advertised in `Welcome.features` on every transport.
@@ -308,6 +309,7 @@ pub async fn setup_listener(
         pair_host.clone(),
         bound.port(),
     );
+    hub.set_bound(bound);
     Ok(WsSetup {
         listener,
         hub,
@@ -324,6 +326,7 @@ pub(super) async fn accept_loop_ws(
 ) -> Result<()> {
     let shared = Arc::new(shared);
     let limiter = Arc::new(UpgradeLimiter::default());
+    let watch = Arc::new(WatchHttp::default());
     let slots = UnauthSlots::new(&limits);
     let limits = Arc::new(limits);
     loop {
@@ -334,15 +337,16 @@ pub(super) async fn accept_loop_ws(
                     debug!(%addr, "WebSocket connection refused: too many unauthenticated connections");
                     continue;
                 };
-                let (hub, shared, limiter, limits) = (
+                let (hub, shared, limiter, limits, watch) = (
                     Arc::clone(&hub),
                     Arc::clone(&shared),
                     Arc::clone(&limiter),
                     Arc::clone(&limits),
+                    Arc::clone(&watch),
                 );
                 tokio::spawn(async move {
                     if let Err(e) =
-                        serve(stream, addr.ip(), slot, hub, shared, limiter, limits).await
+                        serve(stream, addr.ip(), slot, hub, shared, limiter, watch, limits).await
                     {
                         debug!(%addr, "WebSocket client ended: {e:#}");
                     }
@@ -363,6 +367,7 @@ fn ws_config() -> WebSocketConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     stream: TcpStream,
     ip: IpAddr,
@@ -370,8 +375,22 @@ async fn serve(
     hub: Arc<DeviceHub>,
     shared: Arc<WsShared>,
     limiter: Arc<UpgradeLimiter>,
+    watch: Arc<WatchHttp>,
     limits: Arc<WsLimits>,
 ) -> Result<()> {
+    // One deadline for the whole of what is not yet authenticated: deciding
+    // where the connection goes, and then the handshake (or the HTTP request).
+    let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
+    // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP; every
+    // other connection is decided on its first bytes and goes to the WebSocket
+    // handshake exactly as before. Nothing is consumed by the look.
+    let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("the WebSocket handshake timed out"))??;
+    if route == Route::Http {
+        return watch_http::serve_http(stream, ip, slot, hub, shared, limiter, watch, deadline)
+            .await;
+    }
     let admission: Arc<Mutex<Option<Admission>>> = Arc::new(Mutex::new(None));
     let decided_slot = Arc::clone(&admission);
     let registry = Arc::clone(hub.registry());
@@ -397,8 +416,8 @@ async fn serve(
     };
     // A client that opens the socket and says nothing (or trickles bytes) must
     // not hold a task and a descriptor for ever.
-    let ws = tokio::time::timeout(
-        limits.handshake_timeout,
+    let ws = tokio::time::timeout_at(
+        deadline,
         accept_hdr_async_with_config(stream, callback, Some(ws_config())),
     )
     .await
@@ -844,6 +863,7 @@ async fn run_paired(
             satellite: link,
             role_refused: Arc::clone(&role_refused),
             admitted: Arc::clone(&admitted),
+            snapshot: false,
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),
