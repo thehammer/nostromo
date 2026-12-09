@@ -1,0 +1,9 @@
+{
+  "type": "device_act_result",
+  "action_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+  "host": "",
+  "state": "refused",
+  "reason": "not_act",
+  "at_ms": 1733400002000,
+  "server_time_ms": 1733400002000
+}

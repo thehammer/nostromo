@@ -761,6 +761,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceWatchPairing { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         // The attach frames of the Act tier answer a routed attach, which a

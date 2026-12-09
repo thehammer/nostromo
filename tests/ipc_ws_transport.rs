@@ -584,6 +584,60 @@ async fn a_paired_device_receives_mother_jobs_and_approval_counts_for_ordinary_f
     );
 }
 
+// ── watch HTTP on the same port leaves the phone's upgrade as it was ─────────
+
+#[tokio::test]
+async fn watch_requests_that_stall_never_delay_a_phone_s_upgrade() {
+    use tokio::io::AsyncWriteExt;
+    let rig = Rig::new().await;
+    let dev = rig.mint_device("iPhone");
+    // Half-sent watch requests wait for the rest of their head; a phone's
+    // upgrade is decided on its first bytes and goes straight through.
+    let mut stalled = Vec::new();
+    for partial in [
+        "POST /v1/watch/",
+        "POST /v1/watch/snapshot HTTP/1.1\r\nHost: x\r\n",
+    ] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", rig.ws_port))
+            .await
+            .unwrap();
+        s.write_all(partial.as_bytes()).await.unwrap();
+        stalled.push(s);
+    }
+    let mut ws = tokio::time::timeout(Duration::from_secs(2), rig.device(&dev.token, &[], vec![]))
+        .await
+        .expect("the phone's upgrade was held up by a stalled watch request");
+    ws.sync().await;
+    assert_eq!(ws.closed, None);
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn a_phone_s_welcome_still_advertises_the_same_features_and_a_pairing_socket_still_pairs() {
+    let rig = Rig::new().await;
+    let dev = rig.mint_device("iPhone");
+    let ws = rig.device(&dev.token, &[], vec![]).await;
+    for feature in ["ws", "pair", "devices"] {
+        assert!(
+            ws.features().iter().any(|f| f == feature),
+            "{:?}",
+            ws.features()
+        );
+    }
+    // A token-less socket still reaches the pairing path.
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = admin.pair_start(None).await;
+    let (reply, _) = rig
+        .redeem(
+            &pairing.code,
+            "Second phone",
+            nostromo::ipc::devices::DeviceKind::Iphone,
+            false,
+        )
+        .await;
+    assert!(matches!(reply, ServerMsg::Paired { .. }), "{reply:?}");
+}
+
 // ── a socket with no token ────────────────────────────────────────────────────
 
 #[tokio::test]

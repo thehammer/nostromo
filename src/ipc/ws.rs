@@ -37,7 +37,7 @@ use super::act::primary::ActHub;
 use super::codec::read_frame;
 use super::decisions::DecisionRegistry;
 use super::device_hub::{DeviceHub, HubSlot};
-use super::devices::{DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck};
+use super::devices::{DeviceKind, DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck};
 use super::peer::SensitiveTags;
 use super::protocol::{ClientMsg, ServerMsg, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION};
 use super::router::{
@@ -49,6 +49,7 @@ use super::server::{
 };
 use super::session_manager::SessionManager;
 use super::uplink_wire::{wrap_server_bytes, UplinkFrame};
+use super::watch_http::{self, Route, WatchHttp};
 use crate::terminal::TerminalManager;
 
 /// Advertised in `Welcome.features` on every transport.
@@ -106,6 +107,10 @@ pub struct WsLimits {
     /// is closed with 1001 (going away): a phone that left the network without
     /// a close would otherwise hold its slot, and its queue, for ever.
     pub pong_timeout: Duration,
+    /// How long a watch snapshot may take before it is abandoned (503).
+    pub watch_snapshot_limit: Duration,
+    /// The in-memory pipe a watch snapshot's session writes into, in bytes.
+    pub watch_snapshot_buffer: usize,
 }
 
 impl Default for WsLimits {
@@ -118,6 +123,8 @@ impl Default for WsLimits {
             uplink: UplinkLimits::default(),
             ping_every: Duration::from_secs(20),
             pong_timeout: Duration::from_secs(60),
+            watch_snapshot_limit: watch_http::SNAPSHOT_LIMIT,
+            watch_snapshot_buffer: watch_http::SNAPSHOT_BUFFER,
         }
     }
 }
@@ -226,6 +233,18 @@ impl UpgradeLimiter {
         }
     }
 
+    /// Is `ip` at the limit right now? Records nothing.
+    pub fn over_limit(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = ip_key(ip);
+        let hits = self.hits.lock().unwrap();
+        hits.get(&ip).is_some_and(|q| {
+            q.iter()
+                .filter(|t| now.duration_since(**t) < self.window)
+                .count()
+                >= self.limit
+        })
+    }
+
     /// Record an unauthenticated upgrade from `ip`; false once over the limit.
     pub fn allow(&self, ip: IpAddr, now: Instant) -> bool {
         let ip = ip_key(ip);
@@ -308,6 +327,7 @@ pub async fn setup_listener(
         pair_host.clone(),
         bound.port(),
     );
+    hub.set_bound(bound);
     Ok(WsSetup {
         listener,
         hub,
@@ -324,6 +344,7 @@ pub(super) async fn accept_loop_ws(
 ) -> Result<()> {
     let shared = Arc::new(shared);
     let limiter = Arc::new(UpgradeLimiter::default());
+    let watch = Arc::new(WatchHttp::new(&limits));
     let slots = UnauthSlots::new(&limits);
     let limits = Arc::new(limits);
     loop {
@@ -334,15 +355,16 @@ pub(super) async fn accept_loop_ws(
                     debug!(%addr, "WebSocket connection refused: too many unauthenticated connections");
                     continue;
                 };
-                let (hub, shared, limiter, limits) = (
+                let (hub, shared, limiter, limits, watch) = (
                     Arc::clone(&hub),
                     Arc::clone(&shared),
                     Arc::clone(&limiter),
                     Arc::clone(&limits),
+                    Arc::clone(&watch),
                 );
                 tokio::spawn(async move {
                     if let Err(e) =
-                        serve(stream, addr.ip(), slot, hub, shared, limiter, limits).await
+                        serve(stream, addr.ip(), slot, hub, shared, limiter, watch, limits).await
                     {
                         debug!(%addr, "WebSocket client ended: {e:#}");
                     }
@@ -363,6 +385,7 @@ fn ws_config() -> WebSocketConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     stream: TcpStream,
     ip: IpAddr,
@@ -370,8 +393,22 @@ async fn serve(
     hub: Arc<DeviceHub>,
     shared: Arc<WsShared>,
     limiter: Arc<UpgradeLimiter>,
+    watch: Arc<WatchHttp>,
     limits: Arc<WsLimits>,
 ) -> Result<()> {
+    // One deadline for the whole of what is not yet authenticated: deciding
+    // where the connection goes, and then the handshake (or the HTTP request).
+    let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
+    // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP; every
+    // other connection is decided on its first bytes and goes to the WebSocket
+    // handshake exactly as before. Nothing is consumed by the look.
+    let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("the WebSocket handshake timed out"))??;
+    if route == Route::Http {
+        return watch_http::serve_http(stream, ip, slot, hub, shared, limiter, watch, deadline)
+            .await;
+    }
     let admission: Arc<Mutex<Option<Admission>>> = Arc::new(Mutex::new(None));
     let decided_slot = Arc::clone(&admission);
     let registry = Arc::clone(hub.registry());
@@ -383,6 +420,10 @@ async fn serve(
             return Err(forbidden());
         }
         let decided = match bearer(req).map(|t| registry.validate(t)) {
+            // A watch's token is for the HTTP path only: no live session.
+            Some(TokenCheck::Active { id }) if registry.kind_of(&id) == Some(DeviceKind::Watch) => {
+                Admission::Rejected("not_paired")
+            }
             Some(TokenCheck::Active { id }) => Admission::Paired(id),
             Some(TokenCheck::Revoked) => Admission::Rejected("revoked"),
             Some(TokenCheck::Unknown) => Admission::Rejected("unknown"),
@@ -397,8 +438,8 @@ async fn serve(
     };
     // A client that opens the socket and says nothing (or trickles bytes) must
     // not hold a task and a descriptor for ever.
-    let ws = tokio::time::timeout(
-        limits.handshake_timeout,
+    let ws = tokio::time::timeout_at(
+        deadline,
         accept_hdr_async_with_config(stream, callback, Some(ws_config())),
     )
     .await
@@ -844,6 +885,7 @@ async fn run_paired(
             satellite: link,
             role_refused: Arc::clone(&role_refused),
             admitted: Arc::clone(&admitted),
+            snapshot: false,
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),

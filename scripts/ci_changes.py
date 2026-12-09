@@ -197,6 +197,7 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "sensitive_text",
         "terminal_text",
         "transcript",
+        "watch",
     )
 )
 

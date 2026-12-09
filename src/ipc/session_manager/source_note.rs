@@ -41,7 +41,9 @@ fn kind_label(kind: DeviceKind) -> Option<&'static str> {
     match kind {
         DeviceKind::Iphone => Some("iPhone"),
         DeviceKind::Ipad => Some("iPad"),
-        DeviceKind::Satellite => None,
+        // A watch sends no message, and a kind this daemon does not know is
+        // never named as a sender.
+        DeviceKind::Satellite | DeviceKind::Watch | DeviceKind::Unknown => None,
     }
 }
 

@@ -823,6 +823,10 @@ async fn main() -> Result<()> {
     let jobs_feed = nostromo::mother::JobsFeed::new()
         .with_origins(origin_book)
         .with_notices(Arc::clone(&notice_engine));
+    session_mgr
+        .lock()
+        .unwrap()
+        .configure_jobs_feed(jobs_feed.clone());
     nostromo::mother::notices::spawn_feed_watcher(Arc::clone(&notice_engine), &jobs_feed);
     nostromo::mother::notices::spawn_publisher(
         Arc::clone(&notice_engine),

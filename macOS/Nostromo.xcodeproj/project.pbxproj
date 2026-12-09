@@ -705,6 +705,7 @@
 		BP0000000000000000000024 /* PairQRTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000023 /* PairQRTests.swift */; };
 		BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000021 /* DeviceWireDecodingTests.swift */; };
 		BP0000000000000000000020 /* DeviceAdminModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000019 /* DeviceAdminModelTests.swift */; };
+		AB1DEC0DE0000000000000A2 /* DeviceKindCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1DEC0DE0000000000000A1 /* DeviceKindCopyTests.swift */; };
 		BP0000000000000000000030 /* DeviceAdminClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000029 /* DeviceAdminClientTests.swift */; };
 		BP0000000000000000000028 /* DeviceWindowGestureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000027 /* DeviceWindowGestureTests.swift */; };
 		ZP0000000000000000000014 /* WindowPlacementController.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZP0000000000000000000004 /* WindowPlacementController.swift */; };
@@ -1583,6 +1584,7 @@
 		BP0000000000000000000023 /* PairQRTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairQRTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000021 /* DeviceWireDecodingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceWireDecodingTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000019 /* DeviceAdminModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAdminModelTests.swift; sourceTree = "<group>"; };
+		AB1DEC0DE0000000000000A1 /* DeviceKindCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceKindCopyTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000029 /* DeviceAdminClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAdminClientTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000027 /* DeviceWindowGestureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceWindowGestureTests.swift; sourceTree = "<group>"; };
 		QH0000000000000000000001 /* NostromoHome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoHome.swift; sourceTree = "<group>"; };
@@ -2570,6 +2572,7 @@
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
 				BP0000000000000000000019 /* DeviceAdminModelTests.swift */,
+				AB1DEC0DE0000000000000A1 /* DeviceKindCopyTests.swift */,
 				CD5D72BF6F3097CC12BE9D09 /* SidebarBadgeDevicePresenceTests.swift */,
 				CDD1E810CCCF2AE7B9930E6A /* ApprovalByDeviceTests.swift */,
 				CDDEB4F9721557B0C0219ECA /* ChatTurnDeviceLabelTests.swift */,
@@ -3391,6 +3394,7 @@
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
 				BP0000000000000000000020 /* DeviceAdminModelTests.swift in Sources */,
+				AB1DEC0DE0000000000000A2 /* DeviceKindCopyTests.swift in Sources */,
 				CDF12BA8D3E4B8902F70485A /* SidebarBadgeDevicePresenceTests.swift in Sources */,
 				CD753129A3045748FD67DDD9 /* ApprovalByDeviceTests.swift in Sources */,
 				CD2C56B246CB50F357A5F9C8 /* ChatTurnDeviceLabelTests.swift in Sources */,

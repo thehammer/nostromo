@@ -1317,6 +1317,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // sent it (every live connection of that device), never broadcast, and
         // carrying an action id, a host name, a state and a reason. Never text.
         ServerMsg::DeviceActResult { .. } => ServerClass::Open,
+        // A watch pairing code: written only to the one connection of the Act
+        // phone that asked (never broadcast), carrying the code, a time and the
+        // addresses of this primary's own listener.
+        ServerMsg::DeviceWatchPairing { .. } => ServerClass::Open,
 
         // The roster holds device keys and the acceptance view names devices:
         // never to a network peer. The roster reaches a satellite only as an
@@ -1810,6 +1814,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An Allow once / Deny of a held tool-permission prompt is a signed
         // action too: checked on the primary, then by the satellite.
         | ClientMsg::DeviceActApprove { .. }
+        // A phone's signed request for a watch pairing code: the same hook, for
+        // a `Paired` peer that holds Act only.
+        | ClientMsg::DeviceActPairWatch { .. }
         // The Mac's per-focus switch: the satellite's operator app's alone.
         | ClientMsg::FocusDeviceSendSet { .. }
         // The "Approvals from devices" switch: the same.
@@ -1907,6 +1914,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
@@ -3692,6 +3700,14 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            ClientMsg::DeviceActPairWatch {
+                nonce: "n".repeat(22),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
             ClientMsg::DeviceApprovalsSet {
                 request_id: "r".into(),
                 enabled: true,
@@ -3982,7 +3998,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 135;
+    const CLIENT_MSG_VARIANTS: usize = 136;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4125,6 +4141,7 @@ mod tests {
             ClientMsg::DeviceActApprove { .. } => 132,
             ClientMsg::DeviceApprovalsSet { .. } => 133,
             ClientMsg::DeviceApprovalsGet { .. } => 134,
+            ClientMsg::DeviceActPairWatch { .. } => 135,
         }
     }
 
@@ -4183,8 +4200,9 @@ mod tests {
         // 130 with `AuthoredPrMarkHandled`.
         // 132 with the two keep-awake verbs.
         // 135 with the device-approvals verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 135);
-        assert_eq!(every_client_msg().len(), 135);
+        // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 136);
+        assert_eq!(every_client_msg().len(), 136);
     }
 
     #[test]
@@ -4272,6 +4290,10 @@ mod tests {
         "DeviceActStop",
     ];
 
+    /// Device Act verbs the daemon takes that no phone sends yet: the phone job
+    /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
         use crate::ipc::device_hub::{DeviceHub, Dispatched};
@@ -4287,11 +4309,12 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let handled = |msg: &ClientMsg, trust: PeerTrust, dev: Option<&str>| {
-            hub.act_dispatch(msg, trust, dev, &tx) == Dispatched::Handled
+            hub.act_dispatch(msg, trust, dev, "conn", &tx) == Dispatched::Handled
         };
         for msg in every_client_msg() {
             let name = variant_name(&msg);
-            let expected = ACT_DEVICE_VERBS.contains(&name.as_str());
+            let expected = ACT_DEVICE_VERBS.contains(&name.as_str())
+                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str());
             assert_eq!(
                 handled(&msg, PeerTrust::Paired, Some("dev_x")),
                 expected,
@@ -4313,7 +4336,10 @@ mod tests {
                 assert!(!handled(&msg, trust, Some("dev_x")), "{name} for {trust:?}");
             }
         }
-        for name in ACT_DEVICE_VERBS {
+        for name in ACT_DEVICE_VERBS
+            .iter()
+            .chain(ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE)
+        {
             assert!(
                 every_client_msg().iter().any(|m| variant_name(m) == *name),
                 "no fixture for {name}"

@@ -219,6 +219,13 @@ impl JobsFeed {
         self.jobs_tx.subscribe()
     }
 
+    /// The job list as the live broadcast last carried it (annotated), or `None`
+    /// before any list was ever published.
+    pub fn current_jobs(&self) -> Option<Vec<MotherJob>> {
+        self.source_tx.borrow().updated_at()?;
+        Some(self.jobs_tx.borrow().clone())
+    }
+
     pub fn source_rx(&self) -> watch::Receiver<MotherSourceState> {
         self.source_tx.subscribe()
     }
