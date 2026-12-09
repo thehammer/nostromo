@@ -1137,10 +1137,18 @@ fn a_file_write_never_fits_a_wrist_however_short() {
     }
 }
 
-/// A request of `tool` that is short and plain: only its name could keep it off
-/// a wrist.
-fn short_request_of(tool: &str) -> ApprovalRequestWire {
-    let mut req = request(tool, json!({ "command": "ls" }));
+/// Inputs a tool other than Bash, Edit, Write or NotebookEdit is displayed from
+/// as ONE short line (any other object is pretty-printed over several lines):
+/// the empty object, a bare string, an empty list.
+fn one_line_inputs() -> [Value; 3] {
+    [json!({}), json!("ls"), json!([])]
+}
+
+/// A request of `tool` with `input`, that fits every wrist rule but one: its
+/// tool name. (The display must be one line within the limit, and the request
+/// carries no cwd or extras beyond the budget.)
+fn short_request_of(tool: &str, input: Value) -> ApprovalRequestWire {
+    let mut req = request(tool, input);
     if let Some(rest) = tool.strip_prefix("mcp__") {
         let (server, name) = rest.split_once("__").unwrap();
         req.mcp = Some(McpTool {
@@ -1148,48 +1156,69 @@ fn short_request_of(tool: &str) -> ApprovalRequestWire {
             tool: name.into(),
         });
     }
+    let shown = req.display.reassemble();
+    assert!(
+        !shown.contains('\n') && shown.chars().count() <= WATCH_MAX_LINE_SCALARS,
+        "the fixture must be one short line, or only its name is not what is tested: {shown:?}"
+    );
     req
 }
 
 #[test]
-fn a_watch_may_allow_only_a_tool_on_the_allow_list_however_short_the_request() {
-    assert_eq!(watch_only(&short_request_of("Bash")), None, "the one tool");
-    for (name, tool) in [
-        ("a tool nobody has heard of", "FrobnicateEverything"),
-        ("an mcp tool", "mcp__srv__tool"),
-        (
-            "an mcp tool that sends a message",
-            "mcp__slack__send_message",
-        ),
-        ("a misspelled tool name", "Bsh"),
-        ("a lower-case file tool name", "write"),
-        ("a lower-case bash", "bash"),
-        ("an upper-case bash", "BASH"),
-        ("bash with a trailing space", "Bash "),
-        ("a web fetch", "WebFetch"),
-    ] {
-        let req = short_request_of(tool);
-        assert_eq!(
-            watch_only(&req),
-            Some(DenyOnly::WristLimit),
-            "watch: {name}"
-        );
-        assert_eq!(
-            only(&req),
-            None,
-            "phone: {name}: unchanged, a phone may allow it"
-        );
-        assert_eq!(
-            deny_only_for(DeviceKind::Ipad, &req),
-            None,
-            "ipad: {name}: unchanged"
-        );
+fn a_watch_may_allow_only_a_tool_on_the_allow_list_whose_request_fits_every_other_rule() {
+    // Control: `Bash` with an input of the same kind of size is allowed. (The
+    // fixtures below show as one line, so for them the name is the only thing
+    // that can make them `wrist_limit`.)
+    assert_eq!(
+        watch_only(&request("Bash", json!({ "command": "ls" }))),
+        None,
+        "the one tool"
+    );
+    for input in one_line_inputs() {
+        for (name, tool) in [
+            ("a tool nobody has heard of", "FrobnicateEverything"),
+            ("an mcp tool", "mcp__srv__tool"),
+            (
+                "an mcp tool that sends a message",
+                "mcp__slack__send_message",
+            ),
+            ("a misspelled tool name", "Bsh"),
+            ("a lower-case file tool name", "write"),
+            ("a lower-case bash", "bash"),
+            ("an upper-case bash", "BASH"),
+            ("bash with a trailing space", "Bash "),
+            ("a web fetch", "WebFetch"),
+        ] {
+            let req = short_request_of(tool, input.clone());
+            assert_eq!(
+                watch_only(&req),
+                Some(DenyOnly::WristLimit),
+                "watch: {name}, input {input}"
+            );
+            assert_eq!(
+                only(&req),
+                None,
+                "phone: {name}, input {input}: unchanged, a phone may allow it"
+            );
+            assert_eq!(
+                deny_only_for(DeviceKind::Ipad, &req),
+                None,
+                "ipad: {name}, input {input}: unchanged"
+            );
+            // The card of a phone's limits, as an older host makes it, is
+            // judged the same by the primary.
+            assert!(
+                !card_fits_a_wrist(&card_for(DeviceKind::Iphone, &req)),
+                "card: {name}, input {input}"
+            );
+        }
     }
 }
 
 #[test]
-fn a_tool_off_the_allow_list_is_wrist_limited_even_when_its_strings_are_one_short_line() {
-    // What the older rule let through: another tool whose every string fits.
+fn another_tool_with_a_multi_line_display_is_wrist_limited_by_its_lines_too() {
+    // Not an allow-list case (the name keeps it off a wrist anyway): what the
+    // older rule let through, a tool whose every string is short.
     let fetch = request(
         "WebFetch",
         json!({ "url": "https://example.com", "prompt": "summarize" }),
@@ -1258,7 +1287,12 @@ fn wrist_truth_table() -> Vec<(String, ApprovalRequestWire)> {
         "FrobnicateEverything",
         "WebFetch",
     ] {
-        add(tool, short_request_of(tool));
+        for input in one_line_inputs() {
+            add(
+                &format!("{tool} with input {input}"),
+                short_request_of(tool, input),
+            );
+        }
     }
     add(
         "a web fetch of a long string",
