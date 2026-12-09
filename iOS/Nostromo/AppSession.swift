@@ -36,6 +36,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var approvalChat: ApprovalChatTarget?
     /// An approval route that asks only for the Queue tab.
     @Published var approvalQueueRequested = false
+    /// What the pending route was asked for, and when: resolved again when it fires (after a hold).
+    private(set) var approvalHeld: ApprovalRoute.Held?
     /// True while a tapped approval asks the primary where it waits (up to a few seconds).
     @Published var approvalOpening = false
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
@@ -236,7 +238,10 @@ final class AppSession: ObservableObject, PairingSideEffects {
         guard url.scheme?.lowercased() == "nostromo" else { return }
         if url.host?.lowercased() == "approval" {
             // A malformed approval link does nothing; a good one only names where to look.
-            if let link = ApprovalLink.parse(url) { open(ApprovalRoute.resolve(link: link, context: approvalContext())) }
+            if let link = ApprovalLink.parse(url) {
+                let request = ApprovalRoute.Request.link(link)
+                open(request.resolve(context: approvalContext()), request: request)
+            }
             return
         }
         switch PairLink.parse(url) {
@@ -264,7 +269,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // The host (and the session the primary named) get a few seconds to appear in the store.
         var route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
         var waits = 0
-        while !payload.resolved, store != nil, waits < 12, route == .unavailable || (detail?.tag != nil && !route.isChat) {
+        while !payload.resolved, store != nil, waits < 12,
+              route == .unavailable || ApprovalRoute.awaitsNamedTag(payload: payload, detail: detail, context: approvalContext()) {
             try? await Task.sleep(nanoseconds: 250_000_000)
             route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
             waits += 1
@@ -272,11 +278,12 @@ final class AppSession: ObservableObject, PairingSideEffects {
         if route == .unavailable {
             push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
         } else {
-            open(route)
+            open(route, request: .notification(payload, detail))
         }
     }
 
-    private func open(_ route: ApprovalRoute) {
+    private func open(_ route: ApprovalRoute, request: ApprovalRoute.Request) {
+        approvalHeld = ApprovalRoute.Held(request: request, since: Date())
         switch route {
         case .chat(let host, let tag):
             approvalChat = ApprovalChatTarget(host: host, tag: tag)
@@ -288,7 +295,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     /// What the store knows, as `ApprovalRoute.Context.make` filters it to what a person could open by hand.
-    private func approvalContext() -> ApprovalRoute.Context {
+    func approvalContext() -> ApprovalRoute.Context {
         guard let store else { return ApprovalRoute.Context(waiting: [], connected: false) }
         let rows = store.mergedQueue(primaryName: HostNames.primary).compactMap { row -> (host: String?, tag: String)? in
             guard row.kind == .approval, let tag = row.tag else { return nil }
@@ -297,6 +304,13 @@ final class AppSession: ObservableObject, PairingSideEffects {
         return ApprovalRoute.Context.make(hosts: store.hostEntries(primaryName: HostNames.primary), approvalRows: rows,
                                           hostedFocuses: store.hostedFocuses,
                                           connected: store.connectionState == .connected)
+    }
+
+    /// The route to open now: the held request resolved again against the store as it is NOW; nil (and
+    /// nothing opens) when the hold outlived its lifetime. Clears the pending route either way.
+    func takeApprovalRoute() -> ApprovalRoute? {
+        defer { approvalHeld = nil; approvalChat = nil; approvalQueueRequested = false }
+        return approvalHeld?.fire(now: Date(), context: approvalContext())
     }
 
     func dismissSuccess() { successName = nil }

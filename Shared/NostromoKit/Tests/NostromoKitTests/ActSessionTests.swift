@@ -427,4 +427,25 @@ final class ActSessionTests: XCTestCase {
     func testAKeyMismatchEndsTheSessionLikeAnyOtherEnd() async {
         await assertEnds(by: .keyMismatch) { $0.lock(reason: .keyMismatch) }
     }
+
+    // MARK: - The Face ID prompt for one Allow
+
+    func testAllowPromptIsUpExactlyWhileTheAllowAuthenticationAwaitsTheOperator() async {
+        let rig = makeRig()
+        rig.authenticator.mode = .suspend
+        XCTAssertFalse(rig.session.allowPromptUp)
+
+        let answer = Task { @MainActor in await rig.session.authenticateForAllow(reason: "Allow") }
+        await actEventually("the prompt is up") { rig.authenticator.pendingCount == 1 }
+        XCTAssertTrue(rig.session.allowPromptUp, "a route is held while the Allow prompt is up")
+
+        rig.authenticator.resumePending(with: nil)
+        _ = await answer.value
+        XCTAssertFalse(rig.session.allowPromptUp, "a cancelled prompt is no longer up")
+
+        rig.authenticator.mode = .succeed
+        let context = await rig.session.authenticateForAllow(reason: "Allow")
+        XCTAssertNotNil(context)
+        XCTAssertFalse(rig.session.allowPromptUp, "and neither is one the operator passed")
+    }
 }

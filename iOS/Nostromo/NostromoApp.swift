@@ -156,13 +156,16 @@ struct ContentView: View {
         .onChange(of: session.approvalQueueRequested) { _, _ in deliverApprovalRoute() }
         // A route held for a Face ID prompt or an Act grant opens when that ends.
         .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
+        .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
     }
 
     /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
     private var criticalPromptActive: Bool {
-        store.actSession.state == .unlocking || store.deviceActStore.actionableOffer != nil
+        ApprovalRoute.Delivery.criticalPromptActive(
+            unlocking: store.actSession.state == .unlocking, grantOffered: store.deviceActStore.actionableOffer != nil,
+            pairingConfirmation: session.pendingLink != nil, allowFaceIDUp: store.actSession.allowPromptUp)
     }
 
     private var decisionSheetUp: Bool {
@@ -172,10 +175,9 @@ struct ContentView: View {
     /// Opens a waiting approval route: held while a critical prompt is up; otherwise the app's own
     /// non-critical sheets (decision, item, settings) close first so the chat is not pushed out of sight.
     private func deliverApprovalRoute() {
-        let chat = session.approvalChat
-        guard chat != nil || session.approvalQueueRequested else { return }
+        guard session.approvalChat != nil || session.approvalQueueRequested else { return }
         let sheetUp = decisionSheetUp || session.push?.tapped != nil
-        switch ApprovalRoute.Delivery.delivery(criticalPromptActive: criticalPromptActive || session.pendingLink != nil,
+        switch ApprovalRoute.Delivery.delivery(criticalPromptActive: criticalPromptActive,
                                                otherSheetUp: sheetUp) {
         case .hold:
             return
@@ -184,10 +186,18 @@ struct ContentView: View {
             session.push?.tapped = nil
             session.dismissSheetsTick += 1
         }
-        selection = .queue
-        queuePath = chat.map { NavigationPath([$0]) } ?? NavigationPath()
-        session.approvalChat = nil
-        session.approvalQueueRequested = false
+        // Resolved again against the store as it is now; a route held past its lifetime does nothing.
+        guard let route = session.takeApprovalRoute() else { return }
+        switch route {
+        case .chat(let host, let tag):
+            selection = .queue
+            queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag)])
+        case .queue:
+            selection = .queue
+            queuePath = NavigationPath()
+        case .unavailable:
+            break
+        }
     }
 
     private var tabs: some View {

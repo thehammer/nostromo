@@ -181,4 +181,56 @@ final class ApprovalRouteContextTests: XCTestCase {
         XCTAssertEqual(D.delivery(criticalPromptActive: true, otherSheetUp: false), .hold)
         XCTAssertEqual(D.delivery(criticalPromptActive: true, otherSheetUp: true), .hold)
     }
+
+    func testCriticalPromptActiveIsTrueWhenAnyOfTheFourIsUp() {
+        typealias D = ApprovalRoute.Delivery
+        for bits in 0..<16 {
+            let u = bits & 1 != 0, g = bits & 2 != 0, p = bits & 4 != 0, f = bits & 8 != 0
+            let active = D.criticalPromptActive(unlocking: u, grantOffered: g, pairingConfirmation: p, allowFaceIDUp: f)
+            XCTAssertEqual(active, bits != 0, "unlocking \(u) grant \(g) pairing \(p) allowFaceID \(f)")
+            XCTAssertEqual(D.delivery(criticalPromptActive: active, otherSheetUp: false), active ? .hold : .now)
+            XCTAssertEqual(D.delivery(criticalPromptActive: active, otherSheetUp: true), active ? .hold : .dismissSheetsFirst)
+        }
+    }
+
+    // MARK: - A held route
+
+    private let t0 = Date(timeIntervalSinceReferenceDate: 1_000_000)
+
+    private var notification: ApprovalRoute.Request {
+        .notification(PushPayload(item: item, kind: .approval, host: "studio", ref: nil, resolved: false),
+                      PushDetailWire(itemRef: item, waiting: true, text: nil, host: "studio", tag: mine))
+    }
+
+    func testAHeldRouteIsResolvedAgainAgainstWhatTheStoreKnowsWhenItFires() {
+        let held = ApprovalRoute.Held(request: notification, since: t0)
+        let listed = make(focuses: ["studio": [focus(mine)]])
+        let gone = make(rows: [approvalRow(host: "studio", tag: "other-1")], focuses: ["studio": [focus("other-1")]])
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(1), context: listed), .chat(host: "studio", tag: mine))
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(2), context: gone), .queue,
+                       "the named session is no longer listed: the Queue, never the one other waiting session")
+    }
+
+    func testAHeldLinkIsResolvedAgainToo() {
+        let held = ApprovalRoute.Held(request: .link(ApprovalLink(host: "studio", tag: mine)), since: t0)
+        let listed = make(focuses: ["studio": [focus(mine)]])
+        let gone = make(rows: [approvalRow(host: "studio", tag: "other-1")])
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(5), context: listed), .chat(host: "studio", tag: mine))
+        // A link's unknown tag follows the no-tag rule: exactly one waiting session is that one.
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(6), context: gone), .chat(host: "studio", tag: "other-1"))
+        let several = make(rows: [approvalRow(host: "studio", tag: "a-1"), approvalRow(host: "studio", tag: "b-2")])
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(7), context: several), .queue)
+    }
+
+    func testAHeldRouteStillFiresAtExactlyThirtySecondsAndNotAfter() {
+        let held = ApprovalRoute.Held(request: notification, since: t0)
+        let ctx = make(focuses: ["studio": [focus(mine)]])
+        XCTAssertEqual(ApprovalRoute.Held.lifetime, 30)
+        XCTAssertEqual(held.fire(now: t0, context: ctx), .chat(host: "studio", tag: mine))
+        XCTAssertEqual(held.fire(now: t0.addingTimeInterval(30), context: ctx), .chat(host: "studio", tag: mine))
+        XCTAssertNil(held.fire(now: t0.addingTimeInterval(31), context: ctx))
+        let link = ApprovalRoute.Held(request: .link(ApprovalLink(host: "studio", tag: mine)), since: t0)
+        XCTAssertNotNil(link.fire(now: t0.addingTimeInterval(30), context: ctx))
+        XCTAssertNil(link.fire(now: t0.addingTimeInterval(31), context: ctx))
+    }
 }

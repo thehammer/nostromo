@@ -62,11 +62,64 @@ final class ApprovalRouteTests: XCTestCase {
                        .chat(host: "sendai", tag: tag))
     }
 
-    func testAnAnswerForAnotherHostIsIgnored() {
-        let one = context(waiting: [s("sendai", "mine")])
-        XCTAssertEqual(route(payload(), detail(tag: tag, host: "tokyo"), one), .chat(host: "sendai", tag: "mine"),
-                       "the tag of another host's session is never opened on this host")
-        XCTAssertEqual(route(payload(), detail(tag: tag, host: "tokyo"), context()), .queue)
+    func testANamedTagTheStoreDoesNotListIsTheQueueNeverAnotherSession() {
+        let other = context(waiting: [s("sendai", "other-1")])
+        XCTAssertEqual(route(payload(), detail(tag: tag), other), .queue,
+                       "a tap never guesses a session, even when exactly one other waits")
+        XCTAssertEqual(route(payload(), detail(tag: tag), context()), .queue)
+        XCTAssertEqual(route(payload(), detail(tag: tag), context(waiting: [s("sendai", "a-1"), s("sendai", "b-2")])), .queue)
+    }
+
+    func testAwaitsNamedTagIsTrueOnlyForAValidNamedTagTheStoreDoesNotListYet() {
+        let unlisted = context(waiting: [s("sendai", "other-1")])
+        XCTAssertTrue(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: tag), context: unlisted))
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: tag),
+                                                    context: context(focuses: [s("sendai", tag)])), "listed")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: tag),
+                                                    context: context(waiting: [s("sendai", tag)])), "listed as waiting")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: nil, context: unlisted), "no answer")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: nil), context: unlisted), "no tag")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(waiting: false, tag: tag),
+                                                    context: unlisted), "not waiting")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: tag, itemRef: "fedcba9876543210"),
+                                                    context: unlisted), "another item")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: tag, host: "tokyo"),
+                                                    context: unlisted), "another host")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(), detail: detail(tag: "perri"), context: unlisted),
+                       "a built-in is never awaited")
+        XCTAssertFalse(ApprovalRoute.awaitsNamedTag(payload: payload(resolved: true), detail: detail(tag: tag),
+                                                    context: unlisted), "withdrawn")
+    }
+
+    func testANamedTagThatAppearsLaterOpensItsChatWhenResolvedAgain() {
+        let before = context(waiting: [s("sendai", "other-1")])
+        let after = context(waiting: [s("sendai", "other-1")], focuses: [s("sendai", tag)])
+        XCTAssertEqual(route(payload(), detail(tag: tag), before), .queue)
+        XCTAssertEqual(route(payload(), detail(tag: tag), after), .chat(host: "sendai", tag: tag))
+    }
+
+    func testANamedTagThatNeverAppearsStaysTheQueueEvenWithOneOtherWaiting() {
+        let still = context(waiting: [s("sendai", "other-1")])
+        XCTAssertEqual(route(payload(), detail(tag: tag), still), .queue)
+        XCTAssertEqual(route(payload(), detail(tag: tag), still), .queue, "asked again")
+    }
+
+    func testAMismatchedItemRefIsIgnoredEvenWhenItsTagIsListed() {
+        let listed = s("sendai", tag)
+        let bad = detail(tag: tag, itemRef: "fedcba9876543210")
+        XCTAssertEqual(route(payload(), bad, context(waiting: [s("sendai", "a-1"), s("sendai", "b-2")], focuses: [listed])), .queue)
+        XCTAssertEqual(route(payload(), bad, context(focuses: [listed])), .queue)
+        XCTAssertEqual(route(payload(), bad, context(waiting: [s("sendai", "mine")], focuses: [listed])),
+                       .chat(host: "sendai", tag: "mine"), "the no-tag rule, not the named tag")
+    }
+
+    func testAMismatchedHostIsIgnoredEvenWhenItsTagIsListedOnThePayloadsHost() {
+        let listed = s("sendai", tag)
+        let bad = detail(tag: tag, host: "tokyo")
+        XCTAssertEqual(route(payload(), bad, context(waiting: [s("sendai", "a-1"), s("sendai", "b-2")], focuses: [listed])), .queue)
+        XCTAssertEqual(route(payload(), bad, context(focuses: [listed])), .queue)
+        XCTAssertEqual(route(payload(), bad, context(waiting: [s("sendai", "mine")], focuses: [listed])),
+                       .chat(host: "sendai", tag: "mine"), "the no-tag rule, not the named tag")
     }
 
     func testAnAnswerForAnotherItemIsIgnored() {
