@@ -176,7 +176,11 @@ pub fn check(images: &[DeviceActImage]) -> Result<Vec<CheckedImage>, ActRefusal>
         }
         total_b64 = total_b64.saturating_add(i.data.len());
     }
-    if total_b64 > base64_len(MAX_TOTAL_IMAGE_BYTES) {
+    // Each picture is padded on its own, so k of them may come to up to 4 x
+    // (k - 1) characters more than the same bytes joined; the decoded total
+    // below is the real limit.
+    let padding_slack = 4 * images.len().saturating_sub(1);
+    if total_b64 > base64_len(MAX_TOTAL_IMAGE_BYTES) + padding_slack {
         return Err(ActRefusal::ImageTooLarge);
     }
     let mut decoded = Vec::with_capacity(images.len());
@@ -355,11 +359,22 @@ mod tests {
 
     #[test]
     fn jpeg_dimensions_are_read_from_baseline_progressive_and_exif_first_files() {
-        assert_eq!(jpeg_dimensions(&jpeg(0xC0, 1568, 724, &[])), Some((1568, 724)));
-        assert_eq!(jpeg_dimensions(&jpeg(0xC2, 640, 480, &[])), Some((640, 480)));
+        assert_eq!(
+            jpeg_dimensions(&jpeg(0xC0, 1568, 724, &[])),
+            Some((1568, 724))
+        );
+        assert_eq!(
+            jpeg_dimensions(&jpeg(0xC2, 640, 480, &[])),
+            Some((640, 480))
+        );
         // EXIF (APP1) and a quantisation table first, a DHT before the frame.
         assert_eq!(
-            jpeg_dimensions(&jpeg(0xC1, 100, 200, &[(0xE1, 300), (0xDB, 67), (0xC4, 20)])),
+            jpeg_dimensions(&jpeg(
+                0xC1,
+                100,
+                200,
+                &[(0xE1, 300), (0xDB, 67), (0xC4, 20)]
+            )),
             Some((100, 200))
         );
     }
@@ -377,13 +392,19 @@ mod tests {
         assert_eq!(dimensions(ImageMediaType::Png, &gif), None);
         assert_eq!(dimensions(ImageMediaType::Jpeg, &gif), None);
         assert_eq!(dimensions(ImageMediaType::Jpeg, &png(5, 5)), None);
-        assert_eq!(dimensions(ImageMediaType::Png, &jpeg(0xC0, 5, 5, &[])), None);
+        assert_eq!(
+            dimensions(ImageMediaType::Png, &jpeg(0xC0, 5, 5, &[])),
+            None
+        );
         assert_eq!(dimensions(ImageMediaType::Unknown, &png(5, 5)), None);
     }
 
     #[test]
     fn a_header_truncated_at_every_offset_never_panics() {
-        let mut files = vec![png(300, 300), jpeg(0xC0, 300, 300, &[(0xE1, 120), (0xDB, 67)])];
+        let mut files = vec![
+            png(300, 300),
+            jpeg(0xC0, 300, 300, &[(0xE1, 120), (0xDB, 67)]),
+        ];
         // Pad to 300 bytes, as a small real file would be.
         for f in &mut files {
             f.resize(300, 0);
@@ -399,7 +420,10 @@ mod tests {
             }
         }
         // A JPEG with no SOF at all.
-        assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0, 0]), None);
+        assert_eq!(
+            jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0, 0]),
+            None
+        );
         // A segment length that runs off the end, and one that overflows.
         assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF]), None);
         assert_eq!(jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x00]), None);
@@ -426,10 +450,7 @@ mod tests {
     #[test]
     fn the_refusals_come_in_the_specified_order() {
         let ok = wire(ImageMediaType::Png, ImageSource::Photo, &png(10, 10));
-        assert_eq!(
-            check(&vec![ok.clone(); 4]),
-            Err(ActRefusal::TooManyImages)
-        );
+        assert_eq!(check(&vec![ok.clone(); 4]), Err(ActRefusal::TooManyImages));
         let mut webp = ok.clone();
         webp.media_type = ImageMediaType::Unknown;
         assert_eq!(check(&[webp]), Err(ActRefusal::Malformed));
@@ -477,7 +498,11 @@ mod tests {
             &[0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x02, 0xFF, 0xD9],
         );
         assert_eq!(check(&[no_sof]), Err(ActRefusal::ImageUnreadable));
-        let gif = wire(ImageMediaType::Png, ImageSource::Photo, b"GIF89a....................");
+        let gif = wire(
+            ImageMediaType::Png,
+            ImageSource::Photo,
+            b"GIF89a....................",
+        );
         assert_eq!(check(&[gif]), Err(ActRefusal::ImageUnreadable));
     }
 
@@ -491,6 +516,89 @@ mod tests {
             a.len()
         );
         assert_eq!(images_body("(image attached)", &checked), expect.as_bytes());
+    }
+
+    /// The body, written out by hand for two fixed files (the digests computed
+    /// outside the daemon, with Python's hashlib): what the phone signs.
+    #[test]
+    fn the_body_matches_a_hand_computed_golden() {
+        let a = png(1, 1);
+        let b = jpeg(0xC0, 2, 3, &[]);
+        assert_eq!((a.len(), b.len()), (45, 21));
+        let checked = check(&[
+            wire(ImageMediaType::Png, ImageSource::AppScreen, &a),
+            wire(ImageMediaType::Jpeg, ImageSource::Pasted, &b),
+        ])
+        .unwrap();
+        let body = images_body("look", &checked);
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            "nostromo-act-send-images/1\n2\n\
+             image/png\tapp_screen\t45\tSp8rZeaXUXcZQa6H4KtKQuAbSd4aERA73euLaWV743A\n\
+             image/jpeg\tpasted\t21\t25qnfDO9uDyK12W45Ln6yr91QaDtJg-KrKYVRw3-yE0\n\
+             look"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(&body)),
+            "hK5b1sqTHItZ2aqM35Wg8HH36Rt8WxTzlBzLi9FJ2dw"
+        );
+        // The text is the body's last field, as it is: nothing after it.
+        let multi = images_body("line one\nline two\t", &checked);
+        assert!(multi.ends_with(b"\nline one\nline two\t"));
+    }
+
+    #[test]
+    fn a_frame_header_is_found_past_fill_bytes_and_by_every_sof_kind() {
+        // Fill bytes (0xFF runs) before a marker are allowed by the format.
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xFF, 0xE0, 0x00, 0x04, 0, 0];
+        v.extend_from_slice(&[0xFF, 0xFF, 0xC0, 0x00, 0x0B, 8, 0x01, 0x00, 0x02, 0x00]);
+        v.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+        assert_eq!(jpeg_dimensions(&v), Some((512, 256)));
+        // Lossless, arithmetic and the last SOF code are frame headers too.
+        for sof in [0xC1u8, 0xC3, 0xC5, 0xC9, 0xCB, 0xCD, 0xCF] {
+            assert_eq!(
+                jpeg_dimensions(&jpeg(sof, 30, 20, &[])),
+                Some((30, 20)),
+                "{sof:#x}"
+            );
+        }
+        // A DQT, DRI and COM before the frame (a camera's usual order).
+        assert_eq!(
+            jpeg_dimensions(&jpeg(
+                0xC2,
+                4032,
+                3024,
+                &[(0xDB, 130), (0xDD, 2), (0xFE, 9)]
+            )),
+            Some((4032, 3024))
+        );
+        // A PNG whose first chunk is not IHDR has no header to read.
+        let mut not_first = png(5, 5);
+        not_first[12..16].copy_from_slice(b"tEXt");
+        assert_eq!(png_dimensions(&not_first), None);
+    }
+
+    #[test]
+    fn an_edge_over_the_limit_is_too_large_for_a_jpeg_as_for_a_png() {
+        let j = |w, h| {
+            wire(
+                ImageMediaType::Jpeg,
+                ImageSource::Photo,
+                &jpeg(0xC0, w, h, &[]),
+            )
+        };
+        assert!(check(&[j(2048, 2048)]).is_ok());
+        assert_eq!(check(&[j(2049, 1)]), Err(ActRefusal::ImageTooLarge));
+        assert_eq!(check(&[j(1, 2049)]), Err(ActRefusal::ImageTooLarge));
+        assert_eq!(check(&[j(0, 5)]), Err(ActRefusal::ImageUnreadable));
+    }
+
+    #[test]
+    fn empty_bytes_are_unreadable() {
+        assert_eq!(
+            check(&[wire(ImageMediaType::Png, ImageSource::Photo, &[])]),
+            Err(ActRefusal::ImageUnreadable)
+        );
     }
 
     /// A send with the most pictures and the longest text stays under the frame

@@ -1,0 +1,12 @@
+{
+  "type": "session_device_gate",
+  "tag": "cody-1",
+  "host": "kobe",
+  "open": true,
+  "images": {
+    "max_images": 3,
+    "max_image_bytes": 1048576,
+    "max_total_bytes": 1572864,
+    "max_edge_px": 2048
+  }
+}

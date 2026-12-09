@@ -6656,4 +6656,82 @@ mod tests {
             parse_line(line)
         );
     }
+
+    // ── image_count: the pictures of the message a turn answers ──────────────
+
+    fn image_block() -> serde_json::Value {
+        serde_json::json!({"type": "image", "source": {"type": "base64",
+            "media_type": "image/png", "data": "iVBORw0KGgo="}})
+    }
+
+    fn picture_line(images: usize, live_echo: bool) -> String {
+        let mut content = vec![serde_json::json!({"type": "text", "text": "what is this?"})];
+        content.extend((0..images).map(|_| image_block()));
+        let mut line = serde_json::json!({"type": "user",
+            "message": {"role": "user", "content": content},
+            "timestamp": "2026-12-08T10:00:00.000Z"});
+        if live_echo {
+            line["isReplay"] = serde_json::json!(true);
+        }
+        line.to_string()
+    }
+
+    fn first_turn(live: bool, images: usize) -> Turn {
+        let mut t = SessionTranscript::new();
+        t.set_live(live);
+        t.ingest_line(&picture_line(images, live));
+        let turns = t.snapshot();
+        assert_eq!(turns.len(), 1, "live {live}, {images} pictures");
+        turns[0].clone()
+    }
+
+    #[test]
+    fn a_stored_and_a_live_user_message_count_their_image_blocks() {
+        for live in [false, true] {
+            assert_eq!(first_turn(live, 1).image_count, 1, "live {live}");
+            assert_eq!(first_turn(live, 2).image_count, 2, "live {live}");
+            assert_eq!(first_turn(live, 0).image_count, 0, "live {live}");
+            assert_eq!(first_turn(live, 1).user_input, "what is this?");
+        }
+        // The live delta carries the count too.
+        let mut t = SessionTranscript::new();
+        t.set_live(true);
+        let deltas = t.ingest_line(&picture_line(3, true));
+        assert!(
+            deltas.iter().any(|d| matches!(
+                d,
+                TurnDelta::TurnStarted { turn } if turn.image_count == 3
+            )),
+            "{deltas:?}"
+        );
+    }
+
+    #[test]
+    fn a_turn_with_no_pictures_carries_no_image_count_on_the_wire() {
+        let none = serde_json::to_value(first_turn(true, 0)).unwrap();
+        assert!(none.get("image_count").is_none(), "{none}");
+        let one = serde_json::to_value(first_turn(true, 1)).unwrap();
+        assert_eq!(one["image_count"], 1);
+        // Never the bytes.
+        assert!(!one.to_string().contains("iVBORw0KGgo"), "{one}");
+        // An older turn without the key decodes as none.
+        let mut old = one.clone();
+        old.as_object_mut().unwrap().remove("image_count");
+        let back: Turn = serde_json::from_value(old).unwrap();
+        assert_eq!(back.image_count, 0);
+    }
+
+    #[test]
+    fn text_blocks_are_not_counted_as_pictures() {
+        let line = serde_json::json!({"type": "user", "isReplay": true,
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "one"}, {"type": "text", "text": "two"},
+            image_block(),
+        ]}})
+        .to_string();
+        let mut t = SessionTranscript::new();
+        t.set_live(true);
+        t.ingest_line(&line);
+        assert_eq!(t.snapshot()[0].image_count, 1);
+    }
 }

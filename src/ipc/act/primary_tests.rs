@@ -1678,3 +1678,98 @@ fn an_ordinary_who_and_what_reach_the_device_as_they_are() {
         vec![(Some("Rivera iPhone".into()), Some("SQLite".into()))]
     );
 }
+
+// ── pictures: decoded to be checked, forwarded as they came, never kept ─────
+
+mod pictures {
+    use super::*;
+    use crate::ipc::act::images::{DeviceActImage, ImageMediaType, ImageSource};
+    use base64::engine::general_purpose::STANDARD;
+
+    /// A 1 x 1 PNG header padded to `len` bytes.
+    fn png(len: usize) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        v.resize(len, 0x5A);
+        v
+    }
+
+    /// A send of `bytes` as one PNG, signed as `send_images` from the contract.
+    fn picture_send(r: &Rig, n: u32, bytes: &[u8]) -> ClientMsg {
+        let text = "look";
+        let body = format!(
+            "nostromo-act-send-images/1\n1\nimage/png\tphoto\t{}\t{}\n{text}",
+            bytes.len(),
+            URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
+        );
+        let created = r.clock.wall_ms();
+        let signed = canonical("send_images", DEVICE, MAC_A, TAG, &id(n), created, &body);
+        ClientMsg::DeviceActSend {
+            host: MAC_A.into(),
+            tag: TAG.into(),
+            text: text.into(),
+            images: vec![DeviceActImage {
+                media_type: ImageMediaType::Png,
+                source: ImageSource::Photo,
+                data: STANDARD.encode(bytes),
+            }],
+            proof: ActProof {
+                action_id: id(n),
+                created_at_ms: created,
+                sig: r.key.sign(&signed),
+            },
+        }
+    }
+
+    #[test]
+    fn a_picture_send_is_forwarded_once_as_it_came_and_nothing_of_it_is_kept() {
+        let mut r = rig();
+        let bytes = png(300_000);
+        let msg = picture_send(&r, 1, &bytes);
+
+        r.router.handle(&r.hub, DEVICE, &msg);
+
+        assert_eq!(r.results(), vec![], "forwarded, not refused");
+        let [a, b, w] = r.drain_all();
+        assert_eq!(a.acts.len(), 1);
+        assert_eq!(a.acts[0].0, DEVICE);
+        assert_eq!(
+            serde_json::to_value(&a.acts[0].1).unwrap(),
+            serde_json::to_value(&msg).unwrap(),
+            "the frame goes on exactly as the phone sent it"
+        );
+        assert!(b.acts.is_empty() && w.acts.is_empty());
+        assert_eq!(r.router.outstanding(), 1);
+
+        // Sent again: forwarded again as it is, and still one outstanding id.
+        r.router.handle(&r.hub, DEVICE, &msg);
+        let [a, _, _] = r.drain_all();
+        assert_eq!(a.acts.len(), 1);
+        assert_eq!(r.router.outstanding(), 1);
+
+        // Nothing the primary wrote holds the picture.
+        let b64 = STANDARD.encode(&bytes);
+        let window = &b64[b64.len() / 2..b64.len() / 2 + 40];
+        let log = std::fs::read_to_string(r._dir.path().join("device-activity.jsonl"))
+            .unwrap_or_default();
+        assert!(!log.contains(window));
+    }
+
+    #[test]
+    fn a_refused_picture_send_is_told_its_code_and_forwarded_nowhere() {
+        let mut r = rig();
+        let mut msg = picture_send(&r, 2, &png(100));
+        if let ClientMsg::DeviceActSend { images, .. } = &mut msg {
+            let one = images[0].clone();
+            images.extend([one.clone(), one.clone(), one]);
+        }
+        r.router.handle(&r.hub, DEVICE, &msg);
+        assert_eq!(
+            r.results(),
+            vec![(id(2), ActState::Refused, Some(ActRefusal::TooManyImages))]
+        );
+        assert_eq!(r.acts_forwarded(), 0);
+        assert_eq!(r.router.outstanding(), 0);
+    }
+}

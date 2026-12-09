@@ -3005,11 +3005,8 @@ impl ActTarget for SatelliteTarget {
     ) -> anyhow::Result<()> {
         // Each checked picture becomes a file the session reads, exactly as a
         // picture pasted on the Mac does; a send that fails leaves none behind.
-        let paths = crate::ipc::act::image_staging::stage(
-            &self.images_dir,
-            &sender.action_id,
-            images,
-        )?;
+        let paths =
+            crate::ipc::act::image_staging::stage(&self.images_dir, &sender.action_id, images)?;
         let sources = images.iter().map(|i| i.source).collect();
         let sent = self
             .dispatch

@@ -676,4 +676,75 @@ mod refused_cap_tests {
         let newest = proof(MAX_REFUSED_APPROVES_PER_DEVICE * 3);
         assert!(r.refused_approve("flooder", &action(&newest)).is_some());
     }
+
+    /// What the router keeps of a forwarded action is ids and state, never the
+    /// message: every field by name (a field added here, a copy of the frame,
+    /// its text or its pictures, fails to compile this test until it is looked
+    /// at), and the whole no bigger than those fields.
+    #[test]
+    fn an_outstanding_action_holds_ids_and_state_never_a_message() {
+        let o = ActOutstanding {
+            device_id: "d".into(),
+            host: "h".into(),
+            kind: ActKind::Send,
+            expires: Instant::now(),
+            last: None,
+            resends: 0,
+        };
+        let ActOutstanding {
+            device_id,
+            host,
+            kind,
+            expires: _,
+            last,
+            resends,
+        } = o;
+        assert_eq!((device_id.as_str(), host.as_str()), ("d", "h"));
+        assert_eq!((kind, last, resends), (ActKind::Send, None, 0));
+        assert!(
+            std::mem::size_of::<ActOutstanding>()
+                <= 2 * std::mem::size_of::<String>()
+                    + std::mem::size_of::<Instant>()
+                    + std::mem::size_of::<u32>()
+                    + 8,
+            "{} bytes",
+            std::mem::size_of::<ActOutstanding>()
+        );
+    }
+
+    /// A send with pictures is never remembered as a refused approve, whatever
+    /// it was refused for.
+    #[test]
+    fn a_refused_picture_send_leaves_the_refused_approve_store_empty() {
+        use crate::ipc::act::images::{DeviceActImage, ImageMediaType, ImageSource};
+        let (r, _dir) = router();
+        let images = vec![DeviceActImage {
+            media_type: ImageMediaType::Png,
+            source: ImageSource::Photo,
+            data: "iVBORw0KGgo=".into(),
+        }];
+        let p = proof(1);
+        let send = Action {
+            kind: ActKind::Send,
+            host: "h",
+            tag: "t",
+            text: Some("look"),
+            turn_id: None,
+            answer: None,
+            approve: None,
+            images: &images,
+            checked: None,
+            proof: &p,
+        };
+        for reason in [
+            ActRefusal::TooManyImages,
+            ActRefusal::ImageTooLarge,
+            ActRefusal::ImageUnreadable,
+            ActRefusal::RateLimited,
+        ] {
+            r.remember_refused_approve("d", &send, reason);
+        }
+        assert!(r.state.lock().unwrap().refused_approves.is_empty());
+        assert_eq!(r.outstanding(), 0);
+    }
 }

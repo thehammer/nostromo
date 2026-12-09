@@ -1,0 +1,29 @@
+{
+  "image_too_large": {
+    "action_id": "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "image_too_large",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "image_unreadable": {
+    "action_id": "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "image_unreadable",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "too_many_images": {
+    "action_id": "3b1f6c2a-9d4e-4f5a-8b6c-7d8e9f0a1b2c",
+    "at_ms": 1733400002000,
+    "host": "kobe",
+    "reason": "too_many_images",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  }
+}

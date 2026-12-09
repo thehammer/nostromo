@@ -282,7 +282,11 @@ pub fn body_sha256(body: &[u8]) -> String {
 /// field holds a control character (never signed).
 pub fn signed_bytes(action: &Action<'_>, device_id: &str, host: &str) -> Option<Vec<u8>> {
     // Pictures not checked yet have no digests to sign over.
-    if !action.images.is_empty() && action.checked.is_none_or(|c| c.len() != action.images.len()) {
+    if !action.images.is_empty()
+        && action
+            .checked
+            .is_none_or(|c| c.len() != action.images.len())
+    {
         return None;
     }
     proof::action_bytes(
@@ -1029,5 +1033,96 @@ mod tests {
             check_fresh_for(ActKind::Approve, now + 11_000, now),
             Err(ActRefusal::ClockSkew)
         );
+    }
+
+    // ── pictures: the signed kind and the body ───────────────────────────────
+
+    /// A 1 x 1 PNG header (signature, IHDR, IEND).
+    fn png_1x1() -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&[
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        v.extend_from_slice(b"IEND");
+        v.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        v
+    }
+
+    fn picture_send(images: Vec<DeviceActImage>) -> ClientMsg {
+        ClientMsg::DeviceActSend {
+            host: "mac-a".into(),
+            tag: "focus-a".into(),
+            text: "look".into(),
+            images,
+            proof: ActProof {
+                action_id: A_ID.into(),
+                created_at_ms: 1_795_000_000_000,
+                sig: String::new(),
+            },
+        }
+    }
+
+    fn one_png() -> Vec<DeviceActImage> {
+        use base64::engine::general_purpose::STANDARD;
+        vec![DeviceActImage {
+            media_type: super::super::images::ImageMediaType::Png,
+            source: super::super::images::ImageSource::AppScreen,
+            data: STANDARD.encode(png_1x1()),
+        }]
+    }
+
+    #[test]
+    fn the_signed_kind_is_send_images_only_for_a_send_that_carries_pictures() {
+        let with = picture_send(one_png());
+        let without = picture_send(vec![]);
+        assert_eq!(Action::of(&with).unwrap().signed_kind(), "send_images");
+        assert_eq!(Action::of(&without).unwrap().signed_kind(), "send");
+        assert_eq!(Action::of(&with).unwrap().kind, ActKind::Send);
+        let stop = ClientMsg::DeviceActStop {
+            host: "mac-a".into(),
+            tag: "focus-a".into(),
+            turn_id: None,
+            proof: ActProof {
+                action_id: A_ID.into(),
+                created_at_ms: 1,
+                sig: String::new(),
+            },
+        };
+        assert_eq!(Action::of(&stop).unwrap().signed_kind(), "stop");
+        assert_eq!(
+            Action::of(&answer(None, "t4")).unwrap().signed_kind(),
+            "answer"
+        );
+    }
+
+    #[test]
+    fn a_send_with_pictures_has_no_signed_bytes_until_they_are_checked() {
+        let msg = picture_send(one_png());
+        let action = Action::of(&msg).unwrap();
+        assert_eq!(signed_bytes(&action, "dev-1", "mac-a"), None);
+        // Checked as some other list (a different count): still nothing.
+        assert_eq!(
+            signed_bytes(&action.with_checked(&[]), "dev-1", "mac-a"),
+            None
+        );
+        let checked = super::super::images::check(action.images).unwrap();
+        let action = action.with_checked(&checked);
+        let body = format!(
+            "nostromo-act-send-images/1\n1\nimage/png\tapp_screen\t45\t{}\nlook",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(png_1x1()))
+        );
+        assert_eq!(action.body().as_ref(), body.as_bytes());
+        let want = format!(
+            "nostromo-act/1\nsend_images\ndev-1\nmac-a\nfocus-a\n{A_ID}\n1795000000000\n{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(body.as_bytes()))
+        );
+        assert_eq!(
+            signed_bytes(&action, "dev-1", "mac-a").unwrap(),
+            want.as_bytes()
+        );
+        // A text-only send's body is its text, as before pictures.
+        let plain = picture_send(vec![]);
+        assert_eq!(Action::of(&plain).unwrap().body().as_ref(), b"look");
     }
 }
