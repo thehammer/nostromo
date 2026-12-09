@@ -2399,3 +2399,196 @@ async fn with_the_budget_spent_a_flap_that_stops_shared_settles_on_waiting_and_k
     assert_eq!(lock_screen(&posts), NO_LONGER, "{posts:#?}");
     assert_badge_true(&mut rig, &posts);
 }
+
+// ── follow-ups: the Mac's switch, attached devices, quiet hours ──────────────
+
+/// The satellite reports the session's request still held, but no device may answer it
+/// (the Mac's "Approvals from devices" switch, the per-session device switch, steering).
+async fn gate_closes(rig: &Rig, t: i64) {
+    rig.feed(
+        stamped_frame(
+            Some(PERSONAL),
+            &tag(1),
+            1,
+            false,
+            Some(AgentClass::Claudia),
+            None,
+        ),
+        at(t),
+    )
+    .await;
+    rig.step(at(t)).await;
+}
+
+async fn gate_opens(rig: &Rig, t: i64) {
+    rig.ask(&tag(1), 1, at(t)).await;
+    rig.step(at(t)).await;
+}
+
+#[tokio::test]
+async fn the_macs_switch_off_then_on_with_the_request_held_is_one_passive_update_not_a_second_alert(
+) {
+    // Alert at 31 s; no device may answer at 60 s; one may again at 200 s; held throughout.
+    let mut rig = alerted().await;
+    gate_closes(&rig, 60).await;
+    gate_opens(&rig, 200).await;
+    for t in [230, 260, 400, 700] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(
+        posts.len(),
+        3,
+        "alert, withdrawal, ONE passive update: {posts:#?}"
+    );
+    let collapse = posts[0]["collapse_id"].as_str().unwrap().to_string();
+    assert_approval_withdrawal(&posts[1], &collapse, "Approval · sendai", NO_LONGER);
+    assert_restore(&posts[2], &collapse, 1);
+    assert_eq!(audible(&posts), 1, "zero additional audible: {posts:#?}");
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn a_switch_off_for_five_minutes_is_still_the_same_request() {
+    let rig = alerted().await;
+    gate_closes(&rig, 60).await;
+    rig.step(at(200)).await;
+    gate_opens(&rig, 360).await;
+    rig.step(at(400)).await;
+    rig.step(at(500)).await;
+    let posts = rig.posts().await;
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+    assert_eq!(posts.len(), 3, "{posts:#?}");
+    assert_eq!(body(&posts[2]), WAITING_AGAIN, "{posts:#?}");
+    assert_eq!(posts[2]["interruption_level"], "passive");
+}
+
+#[tokio::test]
+async fn the_per_session_switch_toggled_twice_gets_one_passive_update_each_time() {
+    let rig = alerted().await;
+    for (off, on) in [(60, 100), (160, 200)] {
+        gate_closes(&rig, off).await;
+        gate_opens(&rig, on).await;
+        rig.step(at(on + 5)).await;
+    }
+    let posts = rig.posts().await;
+    let bodies: Vec<&str> = posts.iter().map(body).collect();
+    assert_eq!(
+        bodies,
+        [
+            WAITING_AGAIN,
+            NO_LONGER,
+            WAITING_AGAIN,
+            NO_LONGER,
+            WAITING_AGAIN
+        ],
+        "{posts:#?}"
+    );
+    assert_eq!(audible(&posts), 1, "{posts:#?}");
+}
+
+#[tokio::test]
+async fn a_switch_off_for_more_than_ten_minutes_is_news_again_by_the_documented_rule() {
+    let rig = alerted().await;
+    gate_closes(&rig, 60).await;
+    rig.step(at(400)).await;
+    gate_opens(&rig, 700).await;
+    rig.step(at(740)).await;
+    let posts = rig.posts().await;
+    assert_eq!(audible(&posts), 2, "{posts:#?}");
+}
+
+#[tokio::test]
+async fn a_request_that_ends_while_no_device_may_answer_does_not_make_the_next_one_a_return() {
+    let rig = alerted().await;
+    gate_closes(&rig, 60).await;
+    // It is answered at the Mac while the gate is closed.
+    rig.answer(&tag(1), at(100)).await;
+    rig.step(at(100)).await;
+    // A NEW request starts later in the same session: the 30 s grace, then a normal alert.
+    gate_opens(&rig, 200).await;
+    rig.step(at(220)).await;
+    assert_eq!(audible(&rig.posts().await), 1, "not due yet");
+    rig.step(at(231)).await;
+    let posts = rig.posts().await;
+    assert_eq!(
+        audible(&posts),
+        2,
+        "the new request alerts normally: {posts:#?}"
+    );
+    assert_eq!(
+        body(posts.last().unwrap()),
+        "Claudia is waiting for your approval"
+    );
+}
+
+#[tokio::test]
+async fn no_restore_update_goes_to_a_device_attached_to_the_session_until_it_detaches() {
+    let mut rig = alerted().await;
+    rig.elig.attach("dev-1", PERSONAL, &tag(1));
+    gate_closes(&rig, 60).await;
+    gate_opens(&rig, 120).await;
+    for t in [150, 300, 900] {
+        rig.step(at(t)).await;
+    }
+    let posts = rig.posts().await;
+    assert_eq!(
+        posts.len(),
+        2,
+        "alert, withdrawal; no restore while attached: {posts:#?}"
+    );
+    assert_eq!(body(&posts[1]), NO_LONGER);
+    assert_eq!(rig.waiting("dev-1").1, 1, "the badge still counts it");
+
+    // It detaches while the request still waits: the lock screen becomes true, once.
+    rig.elig.detach("dev-1", PERSONAL, &tag(1));
+    rig.step(at(910)).await;
+    rig.step(at(950)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 3, "{posts:#?}");
+    assert_restore(&posts[2], posts[0]["collapse_id"].as_str().unwrap(), 1);
+    assert_eq!(audible(&posts), 1);
+    assert_badge_true(&mut rig, &posts);
+}
+
+#[tokio::test]
+async fn a_request_that_ends_while_the_device_is_attached_sends_no_restore_on_detach() {
+    let rig = alerted().await;
+    rig.elig.attach("dev-1", PERSONAL, &tag(1));
+    gate_closes(&rig, 60).await;
+    gate_opens(&rig, 120).await;
+    rig.answer(&tag(1), at(200)).await;
+    rig.elig.detach("dev-1", PERSONAL, &tag(1));
+    rig.step(at(210)).await;
+    rig.step(at(300)).await;
+    let posts = rig.posts().await;
+    let restores = posts
+        .iter()
+        .filter(|p| body(p) == WAITING_AGAIN && p["interruption_level"] == "passive")
+        .count();
+    assert_eq!(restores, 0, "{posts:#?}");
+}
+
+#[tokio::test]
+async fn the_restore_update_goes_out_during_quiet_hours_silently() {
+    let mut rig = alerted().await;
+    // Quiet from 09:00 to 12:00 UTC: the scenario's 10:00 is inside it. The alert was
+    // sent before it began; the withdrawal and the restore are not held by it.
+    rig.set_prefs(
+        "dev-1",
+        PushPrefs {
+            quiet: QuietHours {
+                start: "09:00".into(),
+                end: "12:00".into(),
+                enabled: true,
+            },
+            ..PushPrefs::default()
+        },
+    );
+    gate_closes(&rig, 60).await;
+    gate_opens(&rig, 120).await;
+    rig.step(at(150)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 3, "{posts:#?}");
+    assert_restore(&posts[2], posts[0]["collapse_id"].as_str().unwrap(), 1);
+}

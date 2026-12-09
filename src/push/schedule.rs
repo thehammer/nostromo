@@ -47,7 +47,9 @@ pub const APPROVAL_AWAY_LIMIT: Duration = Duration::minutes(10);
 /// What the lock screen says, in the cases where a request leaves the phone's
 /// reach and comes back while the host stays connected (the session kept on the
 /// Mac then shared again, acceptance removed then restored, the switch turned
-/// off then on): the delivered notification is withdrawn ("no longer needs
+/// off then on; the Mac's "Approvals from devices" switch, the session's device
+/// switch or network steering likewise, while the session still holds the
+/// request): the delivered notification is withdrawn ("no longer needs
 /// you") once, and when the SAME request returns (within [`APPROVAL_AWAY_LIMIT`])
 /// ONE passive in-place update ("<Agent> is waiting for your approval", no
 /// sound) makes the lock screen and badge true again. At most one update per
@@ -404,7 +406,7 @@ impl DeviceSchedule {
         let local = now.with_timezone(&tz);
         let quiet = prefs.quiet.enabled && in_quiet(local.time(), &prefs.quiet);
         let enabled = |t: &Tracked| prefs.kinds.enabled(t.item.kind());
-        self.restore_returned(now, &held, &enabled, &mut fx);
+        self.restore_returned(now, &held, &enabled, attached, &mut fx);
         let due: Vec<ItemKey> = self
             .items
             .iter()
@@ -505,12 +507,14 @@ impl DeviceSchedule {
 
     /// A request whose delivered notification was withdrawn and that is back:
     /// one passive in-place update says it is waiting again (see
-    /// [`SESSION_PASSIVE_CAP`] for when it is sent).
+    /// [`SESSION_PASSIVE_CAP`] for when it is sent). Never while the device is
+    /// attached to the session with cards.
     fn restore_returned(
         &mut self,
         now: DateTime<Utc>,
         held: &BTreeSet<ItemKey>,
         enabled: &dyn Fn(&Tracked) -> bool,
+        attached: &dyn Fn(&Waiting) -> bool,
         fx: &mut Vec<Effect>,
     ) {
         let back: Vec<ItemKey> = self
@@ -521,6 +525,10 @@ impl DeviceSchedule {
                     && t.item.is_approval()
                     && enabled(t)
                     && !held.contains(*k)
+                    // Attached with cards: the card on screen already says it
+                    // (D4). The update waits, and is sent when the device
+                    // detaches and the request still waits.
+                    && !attached(&t.item)
                     && self
                         .episodes
                         .get(*k)

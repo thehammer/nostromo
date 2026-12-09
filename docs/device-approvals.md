@@ -251,8 +251,10 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   always agree.
 * **Timing (D4).** Due 30 s after the session's first held request (`[push] approval_grace_secs`); answered at the Mac
   in that time, nothing is sent. Time-sensitive, priority 10, expiring 15 min after sending (`APPROVAL_TIMEOUT`).
-  Never coalesced, never counted toward a burst; held by quiet hours and counted in the Summaries. Nothing is sent to
-  a device attached to the session with cards (its end corrects only the badge). A re-ask within 2 min of the
+  Never coalesced, never counted toward a burst; held by quiet hours and counted in the Summaries (the passive "is
+  waiting" restore update below is not an alert: it goes out in quiet hours too, silent like a withdrawal). Nothing is
+  sent to a device attached to the session with cards (its end corrects only the badge; a restore update waits until
+  it detaches, see below). A re-ask within 2 min of the
   session's last audible alert is passive. The collapse id stays the session's for 10 min after its item ends, so a
   re-ask replaces its own notification. `mutable_content` is always false: the extension never runs for it. Already
   waiting when the engine first heard from the host (10 s, a restart or a reconnect): counted, not pushed (D8).
@@ -276,9 +278,14 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   to render) it stays untold and is retried at the next evaluation, and its end is then a badge-only correction, never
   "no longer needs you". A withdrawal of a delivered notification is not counted (an answered request must always
   clear the lock screen). **A request that returns after its notification was withdrawn** (kept then shared again,
-  acceptance removed then restored, the switch off then on) gets ONE passive in-place update, "<Agent> is waiting for
+  acceptance removed then restored; the phone's own Approvals kind switch off then on; the Mac's "Approvals from devices"
+  switch, the session's device switch or network steering off then on, for as long as the request is still held, up to the
+  10-minute memory) gets ONE passive in-place update, "<Agent> is waiting for
   your approval" (no sound), so the lock screen and the badge are true again: at most one per (request, withdrawal)
-  pair, counted in the badge-correction budget. With the budget spent the update waits until the request has stayed
+  pair, counted in the badge-correction budget. The Mac's switches keep the request's start while the session still
+  holds a request (the count ends the episode only when it reaches 0), so the return is the same request, never a
+  second audible alert. The update is not sent to a device attached to that session with cards (the card on screen
+  already says it); if the request still waits when the device detaches, the one update is sent then. With the budget spent the update waits until the request has stayed
   back for 30 s, so a fast flap posts nothing more and the last post is true once it stops (shared: "is waiting";
   kept: "no longer needs you"); in between, the lock screen may be wrong for at most 30 s. After 10 minutes absent
   the memory of the alert is gone and the returning request is new: a second time-sensitive alert.
