@@ -1501,7 +1501,8 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
 }
 
 /// What a peer of this trust is actually sent for `msg`: `None` when it is
-/// withheld, otherwise the frame (trimmed for a network peer).
+/// withheld, otherwise the frame (trimmed for a network peer). No peer of any
+/// trust is sent the push facts of an `approval_pending` ([`without_push_facts`]).
 pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Option<ServerMsg> {
     if !may_receive(trust, &msg, tags) {
         return None;
@@ -1511,8 +1512,29 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         // text, redacted and capped by the one trimming both paths use.
         PeerTrust::Paired => super::chat_safe::for_device(redact_for_network_as(trust, msg, tags)),
         _ if trust.is_network() => redact_for_network_as(trust, msg, tags),
-        _ => msg,
+        _ => without_push_facts(msg),
     })
+}
+
+/// An `approval_pending` without the four facts a personal satellite stamps for
+/// the primary's push engine (device approvals slice 2): rebuilt with them
+/// `false`/`None`. Every other frame is returned as it is. Only the in-process
+/// push engine, which reads the broadcast channel, ever sees the facts.
+pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
+        },
+        other => other,
+    }
 }
 
 /// What the operator's **personal** satellite may publish, and what the
@@ -2133,9 +2155,10 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
         ServerMsg::SessionTasks { .. } => msg,
         // A tracker summary is a tag, a flag and five counts: nothing to trim.
         ServerMsg::TrackerSummary { .. } => msg,
-        // The approval count carries a tag and a number, nothing to trim (only a
-        // non-sensitive focus's reaches here; see `classify_server_msg`).
-        ServerMsg::ApprovalPending { .. } => msg,
+        // The approval count carries a tag and a number (only a non-sensitive
+        // focus's reaches here; see `classify_server_msg`); the push facts a
+        // satellite stamped for the primary's engine are removed.
+        ServerMsg::ApprovalPending { .. } => without_push_facts(msg),
         // What a model state says beyond the model itself is not for the LAN:
         // Bishop's budget posture, and who asked for the last change.
         ServerMsg::SessionModelState(mut state) => {
@@ -5777,6 +5800,10 @@ mod tests {
             tag: tag.into(),
             count: 3,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         }
     }
 

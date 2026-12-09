@@ -1018,6 +1018,40 @@ impl DeviceHub {
     }
 }
 
+/// Who the push engine may tell about a satellite session's held approvals
+/// (device approvals slice 2): exactly who the router would deliver that
+/// session's card to. Weak: the hub owns the engine through its cell.
+pub struct HubApprovalEligibility(pub std::sync::Weak<DeviceHub>);
+
+impl crate::push::ApprovalEligibility for HubApprovalEligibility {
+    fn may_answer(&self, host: &str, device_id: &str) -> bool {
+        use super::act::primary::ActHub;
+        self.0.upgrade().is_some_and(|hub| {
+            ActHub::act_key(&*hub, device_id).is_some() && hub.host_accepts(host, device_id)
+        })
+    }
+
+    fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|hub| hub.router.attached_with_cards(device_id, host, tag))
+    }
+
+    fn session_shared(&self, host: &str, tag: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|hub| hub.router.publishes(host, tag))
+    }
+
+    fn host_settled(&self, host: &str) -> bool {
+        self.0.upgrade().is_some_and(|hub| {
+            hub.router.personal_hosts().iter().any(|h| h == host)
+                && hub.accepted_by_host.lock().unwrap().contains_key(host)
+                && hub.router.has_published(host)
+        })
+    }
+}
+
 impl super::act::primary::ActHub for DeviceHub {
     fn act_key(&self, device_id: &str) -> Option<super::act::proof::PublicKey> {
         self.registry.act_key(device_id)

@@ -3766,7 +3766,11 @@ async fn a_dropped_token_keeps_the_devices_settings_for_the_fresh_registration()
 // `nse_withdraw` says; every push to any other phone says `false`.
 
 fn capabilities(nse: bool, nse_withdraw: bool) -> PushCapabilities {
-    PushCapabilities { nse, nse_withdraw }
+    PushCapabilities {
+        nse,
+        nse_withdraw,
+        approvals: false,
+    }
 }
 
 /// Both values of `nse_withdraw` for one value of `nse`: the extension flag must

@@ -440,6 +440,91 @@ pub enum IngestDrop {
     Shape,
     /// A `personal` satellite's frame would be changed by the network filter.
     Egress,
+    /// An `approval_pending`'s push facts are inconsistent (a fact without
+    /// `devices_may_answer`, or `devices_may_answer` with nothing held) or a
+    /// repository or owner is not in its shape.
+    ApprovalFacts,
+}
+
+/// The push facts a satellite may stamp on `approval_pending` (device
+/// approvals slice 2), split off the frame.
+struct PushFacts {
+    devices_may_answer: bool,
+    agent_class: Option<crate::push::wire::AgentClass>,
+    repo: Option<String>,
+    repo_owner: Option<String>,
+}
+
+impl PushFacts {
+    /// Facts only with `devices_may_answer`, `devices_may_answer` only with a
+    /// request held, and a repository and owner only in the shapes a
+    /// notification may show.
+    fn consistent(&self, count: u32) -> bool {
+        let facts = self.agent_class.is_some() || self.repo.is_some() || self.repo_owner.is_some();
+        (self.devices_may_answer || !facts)
+            && (!self.devices_may_answer || count > 0)
+            && self
+                .repo
+                .as_deref()
+                .is_none_or(crate::push::vocab::valid_repo_name)
+            && self
+                .repo_owner
+                .as_deref()
+                .is_none_or(crate::push::owner::valid_owner)
+    }
+}
+
+/// `msg` without its push facts, and the facts (`None` for any other frame).
+fn split_push_facts(msg: ServerMsg) -> (ServerMsg, Option<(u32, PushFacts)>) {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer,
+            agent_class,
+            repo,
+            repo_owner,
+        } => (
+            ServerMsg::ApprovalPending {
+                tag,
+                count,
+                host,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
+            },
+            Some((
+                count,
+                PushFacts {
+                    devices_may_answer,
+                    agent_class,
+                    repo,
+                    repo_owner,
+                },
+            )),
+        ),
+        other => (other, None),
+    }
+}
+
+/// Put the push facts back on an admitted `approval_pending`.
+fn with_push_facts(msg: ServerMsg, facts: PushFacts) -> ServerMsg {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer: facts.devices_may_answer,
+            agent_class: facts.agent_class,
+            repo: facts.repo,
+            repo_owner: facts.repo_owner,
+        },
+        other => other,
+    }
 }
 
 /// The one path from a satellite's `publish` frame to the primary's broadcast
@@ -461,20 +546,33 @@ pub fn ingest_from_satellite(
         Some(Some(h)) if h == record.name => {}
         Some(_) => return Err(IngestDrop::WrongHost),
     }
-    // Step 3: the shape the record's egress allows.
+    // Step 3: an approval count's push facts are consistent, from any host;
+    // they are judged apart from the rest of the frame (no peer is sent them).
+    let (msg, facts) = split_push_facts(msg);
+    if let Some((count, facts)) = &facts {
+        if !facts.consistent(*count) {
+            return Err(IngestDrop::ApprovalFacts);
+        }
+    }
+    // Step 4: the shape the record's egress allows.
     match record.egress {
         Egress::Work => {
             if !is_uplink_metadata_shape(&msg) {
                 return Err(IngestDrop::Shape);
             }
+            // A work host's push facts are never kept: it publishes metadata only.
+            Ok(msg)
         }
         Egress::Personal => {
             if !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(IngestDrop::Egress);
             }
+            Ok(match facts {
+                Some((_, facts)) => with_push_facts(msg, facts),
+                None => msg,
+            })
         }
     }
-    Ok(msg)
 }
 
 // ── replies ───────────────────────────────────────────────────────────────────
@@ -1270,6 +1368,37 @@ impl Router {
             .out
             .get(id)
             .is_some_and(|o| o.host == host && o.verb == Verb::SessionAttach)
+    }
+
+    /// `host` has published its focus set since it (re)connected.
+    pub fn has_published(&self, host: &str) -> bool {
+        self.inner.lock().unwrap().published.contains_key(host)
+    }
+
+    /// Does `host` publish `tag` under its real name right now? The rule a card
+    /// is delivered by (see [`Self::accept_routed_reply_for`]); the push engine
+    /// asks it before it tells a device about the session's approvals.
+    pub fn publishes(&self, host: &str, tag: &str) -> bool {
+        !super::peer::is_opaque_shape(tag)
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .published
+                .get(host)
+                .is_some_and(|tags| tags.contains(tag))
+    }
+
+    /// Does `device_id` hold a live routed attach to `tag` on `host` that asked
+    /// for approval cards? (The push engine sends no approval alert to it.)
+    pub fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
+        self.inner.lock().unwrap().out.values().any(|o| {
+            o.verb == Verb::SessionAttach
+                && o.approval_cards
+                && o.host == host
+                && o.tag.as_deref() == Some(tag)
+                && o.device_id.as_deref() == Some(device_id)
+        })
     }
 
     /// Count a drop and warn once per (host, variant) per hour.
@@ -2652,6 +2781,10 @@ mod tests {
             tag: "cody-ap".into(),
             count: 2,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         [list, jobs, count]
             .into_iter()

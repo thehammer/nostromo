@@ -22,7 +22,9 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use nostromo::config::PushConfig;
 use nostromo::data::perri_queue::PrQueueItem;
 use nostromo::mother::MotherJob;
-use nostromo::push::items::{decision_item, mother_items, review_items, DecisionFacts, Waiting};
+use nostromo::push::items::{
+    approval_item, decision_item, mother_items, review_items, ApprovalFacts, DecisionFacts, Waiting,
+};
 use nostromo::push::vocab::{self, RenderContext, VocabContext};
 use nostromo::push::wire::{AgentClass, HostClass, Presence};
 use serde_json::{json, Value};
@@ -167,6 +169,32 @@ fn decision(
     owner: Option<&str>,
 ) -> Waiting {
     decision_item(host, &facts(agent, choices, deadline, repo, owner), now())
+}
+
+/// An approval item (device approvals slice 2b). Its session tag carries a
+/// canary, assembled at run time, that no notification may repeat.
+fn tag_canary() -> String {
+    format!("claudia-{}-session", ["CAN", "ARY"].concat())
+}
+
+fn approval(
+    host: &str,
+    agent: Option<AgentClass>,
+    count: u32,
+    repo: Option<&str>,
+    owner: Option<&str>,
+) -> Waiting {
+    approval_item(
+        host,
+        &ApprovalFacts {
+            tag: tag_canary(),
+            count,
+            agent,
+            repo: repo.map(str::to_string),
+            owner: owner.map(str::to_string),
+        },
+        now(),
+    )
 }
 
 /// Render an alert for `w` on a context with the given host classes.
@@ -1043,6 +1071,20 @@ fn rendered_matrix() -> Vec<(String, String, VocabContext)> {
                 push(&review_item(host, repo, 4821, lines), 3);
             }
         }
+        for agent in [
+            None,
+            Some(AgentClass::Other),
+            Some(AgentClass::Mother),
+            Some(AgentClass::Claudia),
+        ] {
+            for count in [1, 2, 3, 12] {
+                push(
+                    &approval(host, agent, count, Some("bishop"), Some("thehammer")),
+                    0,
+                );
+                push(&approval(host, agent, count, None, None), 0);
+            }
+        }
     }
     out
 }
@@ -1284,4 +1326,234 @@ fn what_a_job_renders_for_each_fixture_reason_is_the_fixtures_phrase() {
     let fallback = fixture["agent_fallback"].as_str().unwrap();
     let item = decision("kobe", Some(AgentClass::Other), 2, None, None, None);
     assert!(alert(&item, &hosts, 0).1.starts_with(fallback));
+}
+
+// ── device approvals slice 2b: the Approval vocabulary ───────────────────────
+//
+// `Approval · <host>[ · <repo>]` / `<Agent> is waiting for your approval[ · <n>
+// requests]`; withdrawal `<Agent> no longer needs you`. There is no slot for a
+// tool, a command, a path or a session's tag: the grammar cannot say one.
+
+#[test]
+fn an_approval_names_the_host_the_agent_and_how_many_requests_wait() {
+    let sendai = hosts_with("sendai", Some(HostClass::Personal));
+    assert_eq!(vocab::KIND_APPROVAL, "Approval");
+    for (agent, name) in [
+        (Some(AgentClass::Mother), "Mother"),
+        (Some(AgentClass::Perri), "Perri"),
+        (Some(AgentClass::Fred), "Fred"),
+        (Some(AgentClass::Teri), "Teri"),
+        (Some(AgentClass::Claudia), "Claudia"),
+        (Some(AgentClass::Other), "A session"),
+        (None, "A session"),
+    ] {
+        let one = approval("sendai", agent, 1, None, None);
+        assert_eq!(
+            alert(&one, &sendai, 0),
+            (
+                "Approval · sendai".into(),
+                format!("{name} is waiting for your approval")
+            ),
+            "{agent:?} with one request"
+        );
+        for n in [2u32, 3, 12] {
+            let many = approval("sendai", agent, n, None, None);
+            assert_eq!(
+                alert(&many, &sendai, 0),
+                (
+                    "Approval · sendai".into(),
+                    format!("{name} is waiting for your approval · {n} requests")
+                ),
+                "{agent:?} with {n} requests"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_approval_with_no_count_to_speak_of_reads_like_one_request() {
+    let sendai = hosts_with("sendai", Some(HostClass::Personal));
+    let none = approval("sendai", Some(AgentClass::Fred), 0, None, None);
+    assert_eq!(
+        alert(&none, &sendai, 0).1,
+        "Fred is waiting for your approval"
+    );
+}
+
+#[test]
+fn an_approval_shows_a_repository_only_on_a_personal_host_with_a_known_personal_owner() {
+    let personal = hosts_with("sendai", Some(HostClass::Personal));
+    let shown = approval("sendai", None, 1, Some("bishop"), Some("thehammer"));
+    assert_eq!(alert(&shown, &personal, 0).0, "Approval · sendai · bishop");
+
+    // A work owner (any case), an unknown owner, no repo: no name.
+    for (repo, owner) in [
+        (Some("admin-portal"), Some("Carefeed")),
+        (Some("admin-portal"), Some("carefeed")),
+        (Some("bishop"), None),
+        (None, Some("thehammer")),
+    ] {
+        let item = approval("sendai", None, 1, repo, owner);
+        assert_eq!(
+            alert(&item, &personal, 0).0,
+            "Approval · sendai",
+            "{repo:?} / {owner:?}"
+        );
+    }
+    // A work host or an unclassified one never shows a repository, whoever owns it.
+    for class in [Some(HostClass::Work), None] {
+        let hosts = hosts_with("kobe", class);
+        let item = approval("kobe", None, 1, Some("bishop"), Some("thehammer"));
+        assert_eq!(alert(&item, &hosts, 0).0, "Approval · kobe", "{class:?}");
+    }
+    // A name that is not name-shaped is dropped, not shown.
+    let too_long = "r".repeat(41);
+    for repo in ["has space", "a/b", "x;y", too_long.as_str(), ""] {
+        let item = approval("sendai", None, 1, Some(repo), Some("thehammer"));
+        assert_eq!(
+            alert(&item, &personal, 0).0,
+            "Approval · sendai",
+            "{repo:?}"
+        );
+    }
+}
+
+#[test]
+fn an_approval_withdrawal_keeps_its_title_and_says_the_agent_no_longer_needs_you() {
+    let personal = hosts_with("sendai", Some(HostClass::Personal));
+    let claudia = approval(
+        "sendai",
+        Some(AgentClass::Claudia),
+        3,
+        Some("bishop"),
+        Some("thehammer"),
+    );
+    assert_eq!(
+        withdrawal(&claudia, &personal),
+        (
+            "Approval · sendai · bishop".into(),
+            "Claudia no longer needs you".into()
+        ),
+        "no count in a withdrawal"
+    );
+    let session = approval("sendai", None, 1, None, None);
+    assert_eq!(
+        withdrawal(&session, &personal),
+        (
+            "Approval · sendai".into(),
+            "A session no longer needs you".into()
+        )
+    );
+    // The short reference a withdrawal names is the agent, as for a decision.
+    assert_eq!(vocab::item_ref_text(&claudia).as_deref(), Some("Claudia"));
+    assert_eq!(vocab::item_ref_text(&session).as_deref(), Some("A session"));
+}
+
+#[test]
+fn nothing_about_the_session_or_its_tag_reaches_an_approvals_text() {
+    let personal = hosts_with("sendai", Some(HostClass::Personal));
+    let item = approval(
+        "sendai",
+        Some(AgentClass::Claudia),
+        2,
+        Some("bishop"),
+        Some("thehammer"),
+    );
+    let canary = tag_canary();
+    for (title, body) in [alert(&item, &personal, 0), withdrawal(&item, &personal)] {
+        for text in [title, body] {
+            assert!(!text.contains(&canary), "{text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("canary"),
+                "the tag leaked: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn conforms_accepts_exactly_the_approval_titles_bodies_and_withdrawals() {
+    let ctx = vctx(&["sendai", "kobe"], &["bishop"]);
+    for text in [
+        "Approval · sendai",
+        "Approval · kobe",
+        "Approval · host",
+        "Approval · sendai · bishop",
+        "Claudia is waiting for your approval",
+        "Mother is waiting for your approval",
+        "Perri is waiting for your approval",
+        "Fred is waiting for your approval",
+        "Teri is waiting for your approval",
+        "A session is waiting for your approval",
+        "Claudia is waiting for your approval · 2 requests",
+        "A session is waiting for your approval · 3 requests",
+        "Teri is waiting for your approval · 12 requests",
+        "Claudia no longer needs you",
+        "A session no longer needs you",
+    ] {
+        assert!(conforms(text, &ctx), "must conform: {text:?}");
+    }
+    // A repository only when the context names it, as for every kind.
+    assert!(!conforms(
+        "Approval · sendai · bishop",
+        &vctx(&["sendai"], &[])
+    ));
+    assert!(!conforms("Approval · elsewhere", &ctx));
+}
+
+#[test]
+fn conforms_rejects_a_tool_a_command_a_path_a_tag_or_a_bad_count_on_an_approval() {
+    let ctx = vctx(&["sendai"], &["bishop"]);
+    let body = "Claudia is waiting for your approval";
+    for text in [
+        // A tool word or class, however it is joined on.
+        "Claudia is waiting for your approval · Bash",
+        "Claudia is waiting for your approval · run a command",
+        "Claudia is waiting for your approval · Edit",
+        "Claudia is waiting for your approval · edit a file",
+        "Claudia is waiting for your approval · mcp__github__create_issue",
+        "Claudia is waiting for your approval: Bash",
+        "Claudia is waiting for your approval (Bash)",
+        "Claudia is waiting for your approval · 3 requests · Bash",
+        "Claudia is waiting for your approval · Bash · 3 requests",
+        "Claudia wants to run a command",
+        "Bash is waiting for your approval",
+        "Edit is waiting for your approval",
+        "Approval · sendai · Bash",
+        "Approval · Bash",
+        // A command, a path, a working directory.
+        "Claudia is waiting for your approval · rm -rf /",
+        "Claudia is waiting for your approval · /Users/op/src/app/main.rs",
+        "Claudia is waiting for your approval · ~/src/app",
+        "Claudia is waiting for your approval · C:\\Users\\op",
+        "Approval · sendai · /Users/op/src/bishop",
+        // A session tag or an id.
+        "Claudia is waiting for your approval · claudia-7f3a9c",
+        "claudia-7f3a9c is waiting for your approval",
+        "Claudia is waiting for your approval · 7f3a9c2e-1b4d-4e8a-9c2d-5a6b7c8d9e0f",
+        "Approval · sendai · claudia-7f3a9c",
+        // The count slot takes only n >= 2, as `requests`.
+        "Claudia is waiting for your approval · 1 requests",
+        "Claudia is waiting for your approval · 0 requests",
+        "Claudia is waiting for your approval · 1 request",
+        "Claudia is waiting for your approval · -3 requests",
+        "Claudia is waiting for your approval · three requests",
+        "Claudia is waiting for your approval · 3 request",
+        "Claudia is waiting for your approval · requests",
+        "Claudia is waiting for your approval · 3 requests · 4 requests",
+        // Free text and near misses.
+        "Claudia is waiting for your approval.",
+        "Claudia is waiting for your approvals",
+        "Claudia is waiting for approval",
+        "Claudia in my-project is waiting for your approval",
+        "Please approve the deploy",
+        "Approval",
+        "Approval · ",
+        "Approval ·  sendai",
+        " Approval · sendai",
+        "Approval · sendai\nClaudia is waiting for your approval",
+    ] {
+        assert!(!conforms(text, &ctx), "must not conform: {text:?}");
+    }
+    assert!(conforms(body, &ctx), "the control conforms");
 }

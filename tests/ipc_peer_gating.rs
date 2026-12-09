@@ -14067,6 +14067,10 @@ async fn a_paired_device_receives_the_approval_count_and_tracker_summary_of_an_o
             tag: tag.into(),
             count: 9,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
         h.broadcast(summary(tag));
     }
@@ -14074,6 +14078,10 @@ async fn a_paired_device_receives_the_approval_count_and_tracker_summary_of_an_o
         tag: "cody-ordinary".into(),
         count: 3,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     h.broadcast(summary("cody-ordinary"));
     h.broadcast(ServerMsg::Pong);

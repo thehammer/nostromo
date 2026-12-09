@@ -54,6 +54,7 @@ use crate::ipc::router::{
 use crate::ipc::server::{message_matches_topics, LocalDispatch};
 use crate::ipc::stream_json::TurnBlock;
 use crate::ipc::uplink_wire::UplinkFrame;
+use crate::push::wire::AgentClass;
 
 use super::ws::FEATURE_UPLINK;
 
@@ -1887,12 +1888,152 @@ struct Shared {
     /// The retained frames as broadcast (unfiltered), by [`cache_key`].
     cache: BTreeMap<String, ServerMsg>,
     publish: Option<mpsc::Sender<UplinkFrame>>,
+    /// The relay that holds the approvals switch and the per-focus switches,
+    /// for the push facts on `approval_pending`. A dangling one (no relay)
+    /// stamps nothing. Lock order: `Shared`, then the relay's own locks.
+    relay: std::sync::Weak<UplinkRelay>,
+    /// The push facts of each focus that has had a request held, by tag.
+    approval_facts: HashMap<String, ApprovalPushFacts>,
+    /// The `approval_pending` last sent for each tag, as stamped, so a change
+    /// of the gate alone re-sends it ([`Shared::approval_rechecks`]).
+    approval_sent: HashMap<String, ServerMsg>,
     /// A test's way to panic the filter task while it holds the lock.
     #[cfg(test)]
     panic_next_publish: bool,
 }
 
 impl Shared {
+    fn new(forwarder: Forwarder, relay: std::sync::Weak<UplinkRelay>) -> Self {
+        Self {
+            forwarder,
+            cache: BTreeMap::new(),
+            publish: None,
+            relay,
+            approval_facts: HashMap::new(),
+            approval_sent: HashMap::new(),
+            #[cfg(test)]
+            panic_next_publish: false,
+        }
+    }
+
+    /// Record the push facts of `tag`'s focus (looked up outside the lock).
+    fn set_approval_facts(&mut self, tag: &str, facts: ApprovalPushFacts) {
+        self.approval_facts.insert(tag.to_string(), facts);
+    }
+
+    /// The push facts stamped on a shaped frame (see [`stamp_approval_pending`])
+    /// and remembered as sent. Any other frame is returned as it is.
+    fn stamp(&mut self, msg: ServerMsg) -> ServerMsg {
+        let ServerMsg::ApprovalPending { tag, .. } = &msg else {
+            return msg;
+        };
+        let tag = tag.clone();
+        let stamped = match self.relay.upgrade() {
+            Some(relay) => {
+                let facts = self.approval_facts.get(&tag).cloned().unwrap_or_default();
+                stamp_approval_pending(&relay, &self.forwarder, msg, &facts)
+            }
+            None => crate::ipc::peer::without_push_facts(msg),
+        };
+        self.approval_sent.insert(tag, stamped.clone());
+        stamped
+    }
+
+    /// What `filter_task` does with one broadcast: the frame to publish, or
+    /// `None` to keep it home. A state frame is retained (as broadcast, so it is
+    /// judged again when replayed) while it may be published, and forgotten once
+    /// it may not.
+    fn on_broadcast(&mut self, msg: ServerMsg) -> Option<ServerMsg> {
+        let key = cache_key(&msg);
+        let raw = key.is_some().then(|| msg.clone());
+        let out = self.forwarder.publish(msg);
+        self.evict_dead_tags();
+        if let (Some(k), Some(raw)) = (key, raw) {
+            if out.is_some() && (self.cache.len() < MAX_CACHED || self.cache.contains_key(&k)) {
+                self.cache.insert(k, raw);
+            } else if out.is_none() {
+                // Kept home now: it must not linger in the replay.
+                self.cache.remove(&k);
+            }
+        }
+        out.map(|m| self.stamp(m))
+    }
+
+    /// The `approval_pending` frames whose push facts the gate now changes:
+    /// every retained one with a request held is shaped and stamped again, and
+    /// sent only when it differs from what was last sent for its tag.
+    fn approval_rechecks(&mut self) -> Vec<ServerMsg> {
+        // A work satellite stamps nothing, so there is nothing to re-check; its
+        // tags are pseudonymous too, so the orphan sweep below would never know
+        // them and would re-send every held count each time.
+        if !self.forwarder.is_personal() {
+            return Vec::new();
+        }
+        self.evict_dead_tags();
+        let held: Vec<ServerMsg> = self
+            .cache
+            .values()
+            .filter(|m| matches!(m, ServerMsg::ApprovalPending { count, .. } if *count > 0))
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for raw in held {
+            let Some(shaped) = self.forwarder.republish(raw) else {
+                continue;
+            };
+            let ServerMsg::ApprovalPending { tag, .. } = &shaped else {
+                continue;
+            };
+            let before = self
+                .approval_sent
+                .get(tag)
+                .and_then(|m| serde_json::to_value(m).ok());
+            let stamped = self.stamp(shaped);
+            if before != serde_json::to_value(&stamped).ok() {
+                out.push(stamped);
+            }
+        }
+        out.extend(self.clear_orphaned_approvals());
+        out
+    }
+
+    /// The zero-count `approval_pending` frames that tell the primary a session
+    /// holds nothing.
+    ///
+    /// A session whose count could not be published while it was held from
+    /// devices (kept, marked) lost its retained frame; once it may be
+    /// published again the primary is told it holds nothing, so no stale item
+    /// outlives it there. A focus the registry forgot is forgotten here too.
+    fn clear_orphaned_approvals(&mut self) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        let phi = self.forwarder.phi();
+        self.approval_sent.retain(|tag, _| phi.is_known(tag));
+        let orphaned: Vec<String> = self
+            .approval_sent
+            .iter()
+            .filter(|(tag, sent)| {
+                matches!(sent, ServerMsg::ApprovalPending { count, .. } if *count > 0)
+                    && !self.cache.contains_key(&format!("approval_pending:{tag}"))
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        for tag in orphaned {
+            let none_held = ServerMsg::ApprovalPending {
+                tag,
+                count: 0,
+                host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
+            };
+            if let Some(shaped) = self.forwarder.republish(none_held) {
+                out.push(self.stamp(shaped));
+            }
+        }
+        out
+    }
+
     /// Forget retained frames about a tag the registry no longer holds.
     fn evict_dead_tags(&mut self) {
         let phi = self.forwarder.phi();
@@ -1917,7 +2058,8 @@ impl Shared {
                 }
                 None => false,
             });
-        out
+        // The push facts are judged against the gate as it is now.
+        out.into_iter().map(|m| self.stamp(m)).collect()
     }
 }
 
@@ -1973,13 +2115,10 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.setup.uplink.publish_topics.clone(),
     )
     .with_share_transcripts(env.setup.uplink.share_transcripts);
-    let shared = Arc::new(Mutex::new(Shared {
+    let shared = Arc::new(Mutex::new(Shared::new(
         forwarder,
-        cache: BTreeMap::new(),
-        publish: None,
-        #[cfg(test)]
-        panic_next_publish: false,
-    }));
+        Arc::downgrade(&env.relay),
+    )));
     let target = Arc::new(SatelliteTarget {
         relay: Arc::downgrade(&env.relay),
         shared: Arc::clone(&shared),
@@ -2012,6 +2151,10 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     tokio::spawn(sharing_republish_task(
         Arc::clone(&shared),
         env.sensitive.subscribe_changes(),
+        env.dispatch.clone(),
+    ));
+    tokio::spawn(approval_recheck_task(
+        Arc::clone(&shared),
         env.dispatch.clone(),
     ));
     let live = Liveness::new(clock, env.timings.watchdog_slack);
@@ -2052,15 +2195,108 @@ async fn sharing_republish_task(
     }
 }
 
+/// How often the push facts of every held `approval_pending` are judged again,
+/// so `devices_may_answer` follows the approvals switch, a per-focus switch,
+/// sharing, a keep, a sensitive mark or network steering without a new request.
+/// Only a frame whose facts changed is sent.
+const APPROVAL_RECHECK: Duration = Duration::from_secs(3);
+
+async fn approval_recheck_task(shared: Arc<Mutex<Shared>>, dispatch: LocalDispatch) {
+    let mut tick = tokio::time::interval(APPROVAL_RECHECK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let registry = dispatch.focus_registry();
+        let mut sh = lock_shared(&shared);
+        sh.forwarder.refresh_registry(&registry);
+        let frames = sh.approval_rechecks();
+        if let Some(p) = &sh.publish {
+            for msg in frames {
+                if p.try_send(UplinkFrame::Publish { msg }).is_err() {
+                    note_dropped("a re-stamped approval count (the uplink's queue is full)");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The push facts of each focus, looked up when a request is held: the agent
+/// from the session manager's registry (each time, it is cheap), the
+/// repository from the project's `origin` remote (once per project path, in a
+/// task of its own: it runs `git`, and the filter must not wait for it; the
+/// recheck sends the facts once they are known).
+#[derive(Default, Clone)]
+struct ApprovalFactsCache {
+    /// Each project path's remote and when it was looked up. A `None` (a slow or
+    /// failed `git`) is looked up again after [`REMOTE_RETRY_AFTER`].
+    remotes: Arc<Mutex<HashMap<String, LookedUp>>>,
+}
+
+/// A project path's remote, and when it was looked up.
+type LookedUp = (Option<crate::push::owner::Remote>, Instant);
+
+/// How long a project path with no known remote waits before `git` is asked again.
+const REMOTE_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+impl ApprovalFactsCache {
+    /// Record `tag`'s facts in `shared` now, with the repository if it is
+    /// known already; else look it up in the background and record it then.
+    fn note(&self, shared: &Arc<Mutex<Shared>>, dispatch: &LocalDispatch, tag: &str) {
+        let (agent_class, project_path) = dispatch.decision_focus_facts(tag);
+        let facts = move |remote: Option<crate::push::owner::Remote>| ApprovalPushFacts {
+            agent_class,
+            repo: remote.as_ref().map(|r| r.repo.clone()),
+            repo_owner: remote.map(|r| r.owner),
+        };
+        let Some(path) = project_path else {
+            lock_shared(shared).set_approval_facts(tag, facts(None));
+            return;
+        };
+        let known = self
+            .remotes
+            .lock()
+            .unwrap()
+            .get(&path)
+            .filter(|(remote, at)| remote.is_some() || at.elapsed() < REMOTE_RETRY_AFTER)
+            .cloned();
+        match known {
+            Some((remote, _)) => lock_shared(shared).set_approval_facts(tag, facts(remote)),
+            None => {
+                lock_shared(shared).set_approval_facts(tag, facts(None));
+                let (remotes, shared, tag) = (
+                    Arc::clone(&self.remotes),
+                    Arc::clone(shared),
+                    tag.to_string(),
+                );
+                tokio::spawn(async move {
+                    let remote = crate::push::owner::origin_remote(Path::new(&path)).await;
+                    remotes
+                        .lock()
+                        .unwrap()
+                        .insert(path, (remote.clone(), Instant::now()));
+                    lock_shared(&shared).set_approval_facts(&tag, facts(remote));
+                });
+            }
+        }
+    }
+}
+
 async fn filter_task(
     mut rx: broadcast::Receiver<ServerMsg>,
     shared: Arc<Mutex<Shared>>,
     dispatch: LocalDispatch,
 ) {
+    let facts_cache = ApprovalFactsCache::default();
     loop {
         match rx.recv().await {
             Ok(msg) => {
-                let key = cache_key(&msg);
+                // The push facts of a focus with a request held.
+                if let ServerMsg::ApprovalPending { tag, count, .. } = &msg {
+                    if *count > 0 {
+                        facts_cache.note(&shared, &dispatch, tag);
+                    }
+                }
                 // Which tag is which repo's: read from the registry, not guessed
                 // from the frames seen so far. (Never while holding `shared`.)
                 let registry = dispatch.focus_registry();
@@ -2073,17 +2309,7 @@ async fn filter_task(
                 // The replay keeps the frame as it was broadcast, not as it was
                 // filtered: it is judged again when it is replayed, against the
                 // registry and the sensitive tags of that moment.
-                let raw = key.is_some().then(|| msg.clone());
-                let out = sh.forwarder.publish(msg);
-                sh.evict_dead_tags();
-                if let (Some(k), Some(raw)) = (key, raw) {
-                    if out.is_some() && (sh.cache.len() < MAX_CACHED || sh.cache.contains_key(&k)) {
-                        sh.cache.insert(k, raw);
-                    } else if out.is_none() {
-                        // Kept home now: it must not linger in the replay.
-                        sh.cache.remove(&k);
-                    }
-                }
+                let out = sh.on_broadcast(msg);
                 if let (Some(out), Some(p)) = (out, &sh.publish) {
                     if p.try_send(UplinkFrame::Publish { msg: out }).is_err() {
                         note_dropped("a published frame (the uplink's queue is full)");
@@ -3037,24 +3263,42 @@ impl Drop for PresenceGuard {
 /// 5. the per-focus device switch is open;
 /// 6. the focus is not steered over the network.
 ///
-/// Steps 4 to 6 failing is `focus_closed`.
+/// Steps 4 to 6 failing is `focus_closed`. Steps 1, 2 and 4 to 6 are
+/// [`focus_approvals_open`]; this function is that one with step 3 in its place.
 pub(crate) fn device_approval_gate(
     relay: &UplinkRelay,
     forwarder: &Forwarder,
     tag: &str,
     device_id: &str,
 ) -> ApprovalsGate {
-    if !forwarder.is_personal() {
-        return ApprovalsGate::FocusClosed;
-    }
-    if !relay.approvals_enabled() {
-        return ApprovalsGate::SwitchedOff;
+    let focus = focus_approvals_open(relay, forwarder, tag);
+    // Steps 1 and 2 come before the device.
+    if !forwarder.is_personal() || focus == ApprovalsGate::SwitchedOff {
+        return focus;
     }
     if !matches!(
         relay.standing(device_id),
         acceptances::Standing::Accepted { .. }
     ) {
         return ApprovalsGate::NotAccepted;
+    }
+    focus
+}
+
+/// The part of [`device_approval_gate`] that does not depend on the device
+/// (steps 1, 2 and 4 to 6, in that order): `open` when a device this Mac
+/// accepts could answer `tag`'s prompts. What the uplink stamps on
+/// `approval_pending` for the primary's push engine.
+pub(crate) fn focus_approvals_open(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    tag: &str,
+) -> ApprovalsGate {
+    if !forwarder.is_personal() {
+        return ApprovalsGate::FocusClosed;
+    }
+    if !relay.approvals_enabled() {
+        return ApprovalsGate::SwitchedOff;
     }
     // The attach path's own rule, so a card is shown exactly where an attach is
     // served. On a personal host the forwarder judges by the devices view of the
@@ -3072,6 +3316,48 @@ pub(crate) fn device_approval_gate(
         return ApprovalsGate::FocusClosed;
     }
     ApprovalsGate::Open
+}
+
+/// The closed facts a personal satellite stamps on the uplink copy of
+/// `approval_pending` besides `devices_may_answer`: the asking agent from the
+/// fixed set and the focus's GitHub repository, read locally (never the
+/// session's own name or its path).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ApprovalPushFacts {
+    pub agent_class: AgentClass,
+    pub repo: Option<String>,
+    pub repo_owner: Option<String>,
+}
+
+/// Stamp the push facts on the uplink copy of an `approval_pending`, after the
+/// forwarder shaped it. `devices_may_answer` is [`focus_approvals_open`] being
+/// open with a request held; the other facts are set only with it, so a closed
+/// focus contributes nothing. Whatever the frame carried is cleared first. Any
+/// other frame is returned unchanged.
+pub(crate) fn stamp_approval_pending(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    msg: ServerMsg,
+    facts: &ApprovalPushFacts,
+) -> ServerMsg {
+    let ServerMsg::ApprovalPending {
+        tag, count, host, ..
+    } = msg
+    else {
+        return msg;
+    };
+    let open = forwarder.is_personal()
+        && count > 0
+        && focus_approvals_open(relay, forwarder, &tag) == ApprovalsGate::Open;
+    ServerMsg::ApprovalPending {
+        tag,
+        count,
+        host,
+        devices_may_answer: open,
+        agent_class: open.then_some(facts.agent_class),
+        repo: facts.repo.clone().filter(|_| open),
+        repo_owner: facts.repo_owner.clone().filter(|_| open),
+    }
 }
 
 /// Carry one routed read's frames up the uplink, each through the forwarder,
@@ -3398,6 +3684,10 @@ fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
         (Delivery::Withheld, _) => AfterDelivery::Done,
     }
 }
+
+#[cfg(test)]
+#[path = "uplink_push_facts_tests.rs"]
+mod push_facts_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3821,12 +4111,20 @@ mod tests {
             tag: "cody-a".into(),
             count: 2,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         assert!(f.publish(phi_count).is_none());
         let ok_count = ServerMsg::ApprovalPending {
             tag: "cody-b".into(),
             count: 1,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         assert!(f.publish(ok_count).is_some());
         // A Fred count is withheld by the network filter.
@@ -3834,6 +4132,10 @@ mod tests {
             tag: "fred".into(),
             count: 9,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         assert!(f.publish(fred).is_none());
         // A PHI job leaves the list; an ordinary one stays, in full.
@@ -4214,6 +4516,10 @@ mod tests {
             tag: tag.into(),
             count: 1,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         })
         .is_some()
     }
@@ -4319,6 +4625,10 @@ mod tests {
             tag: "cody-b".into(),
             count: 1,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         assert!(f.publish(count).is_none());
     }
@@ -4525,6 +4835,10 @@ mod tests {
                 tag: "cody-a".into(),
                 count: 3,
                 host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
             },
         ];
         for m in samples {
@@ -4647,12 +4961,7 @@ mod tests {
             vec!["admin-portal".into()],
             None,
         );
-        Shared {
-            forwarder,
-            cache: BTreeMap::new(),
-            publish: None,
-            panic_next_publish: false,
-        }
+        Shared::new(forwarder, std::sync::Weak::new())
     }
 
     /// What `filter_task` does with one broadcast.
@@ -4671,6 +4980,10 @@ mod tests {
             tag: tag.into(),
             count: 1,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         }
     }
 

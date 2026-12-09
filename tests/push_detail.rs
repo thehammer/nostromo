@@ -448,6 +448,7 @@ fn reply_of(mut replies: Vec<ServerMsg>) -> Reply {
             waiting,
             text,
             host,
+            tag: _,
         } => Reply {
             item_ref,
             waiting,

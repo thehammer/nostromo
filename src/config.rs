@@ -266,6 +266,9 @@ pub struct PushConfig {
     pub phi_repos_exempt: Vec<String>,
     /// Seconds a decision waits before it is pushed when the Mac is in use (default 30).
     pub decision_grace_secs: Option<u64>,
+    /// Seconds a session's held approval requests wait before they are pushed
+    /// (default 30): one answered at the Mac in that time never buzzes.
+    pub approval_grace_secs: Option<u64>,
     /// Seconds a Mother job or review waits before it is pushed (default 120; tests only).
     pub grace_secs: Option<u64>,
     /// Where the device records and the sent log live (default `~/.nostromo/push`).
@@ -283,6 +286,7 @@ impl Default for PushConfig {
             phi_repos: Vec::new(),
             phi_repos_exempt: Vec::new(),
             decision_grace_secs: None,
+            approval_grace_secs: None,
             grace_secs: None,
             state_dir: None,
         }

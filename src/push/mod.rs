@@ -38,7 +38,8 @@ use crate::mother::MotherJob;
 use detail::{Capture, ItemText};
 use devices::{sanitize_prefs, valid_apns_token, DeviceStore, PushDevice};
 use items::{
-    decision_item, job_waits, mother_items, review_items, DecisionFacts, Detail, ItemKey, Waiting,
+    approval_item, decision_item, job_waits, mother_items, review_items, ApprovalFacts,
+    DecisionFacts, Detail, ItemKey, Waiting,
 };
 use publisher::{Delivery, InterruptionLevel, Publisher, PushType, RelayData, RelayRequest};
 use schedule::{enabled_waiting, DeviceSchedule, Effect, ScheduleCfg};
@@ -67,6 +68,128 @@ const RECONCILE_EVERY: ChronoDuration = ChronoDuration::seconds(30);
 /// is per host so one satellite cannot crowd out another's, or the daemon's own;
 /// past it the host's oldest decision is dropped to make room.
 const MAX_DECISIONS_PER_HOST: usize = 64;
+/// The same ceiling for sessions with approval requests held, per host.
+const MAX_APPROVALS_PER_HOST: usize = 64;
+/// An approval item first seen this soon after the engine first heard from its
+/// host (a primary restart, or a satellite that just connected and replayed what
+/// it holds) was already waiting: counted, never pushed (D8).
+pub const APPROVAL_SEED_WINDOW: ChronoDuration = ChronoDuration::seconds(10);
+/// An approval session keeps its collapse id this long after its item ended, so
+/// a re-ask replaces its own notification in place instead of stacking.
+const APPROVAL_REF_KEEP: ChronoDuration = ChronoDuration::minutes(10);
+
+/// Who may be told about a satellite session's held approval requests (device
+/// approvals slice 2): the router's own card rule, asked by the engine.
+pub trait ApprovalEligibility: Send + Sync {
+    /// The device holds Act now and `host`'s last report accepts it.
+    fn may_answer(&self, host: &str, device_id: &str) -> bool;
+    /// The device has a live routed attach to `tag` on `host` that asked for
+    /// approval cards.
+    fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool;
+    /// `host` publishes `tag` under its real name right now (not held from
+    /// devices by its Mac): the router delivers a card only then. A session
+    /// kept or marked while a request is held stops being published, and its
+    /// count with it, so this is what stops it being pushed.
+    fn session_shared(&self, _host: &str, _tag: &str) -> bool {
+        true
+    }
+    /// `host` is connected and has reported what it accepts and what it
+    /// publishes since it (re)connected. False while its uplink is down, or up
+    /// but not yet settled: the other answers are then unknown, not no, and the
+    /// engine keeps what it already told a device exactly as it is.
+    fn host_settled(&self, _host: &str) -> bool {
+        true
+    }
+}
+
+/// What [`ApprovalEligibility`] said, asked once per plan without the state
+/// lock held: `(host, device)` pairs that may answer, and `(device, host, tag)`
+/// attaches with cards. Empty without an eligibility: nobody may answer.
+#[derive(Default)]
+struct Eligible {
+    may: BTreeSet<(String, String)>,
+    attached: BTreeSet<(String, String, String)>,
+    /// `(host, tag)` sessions their host publishes now.
+    shared: BTreeSet<(String, String)>,
+    /// Hosts of held sessions that are not settled (see
+    /// [`ApprovalEligibility::host_settled`]).
+    unsettled: BTreeSet<String>,
+}
+
+impl Eligible {
+    fn may_answer(&self, host: &str, device_id: &str) -> bool {
+        self.may
+            .contains(&(host.to_string(), device_id.to_string()))
+    }
+
+    fn attached(&self, device_id: &str, w: &Waiting) -> bool {
+        match &w.key {
+            ItemKey::Approval { host, tag } => {
+                self.attached
+                    .contains(&(device_id.to_string(), host.clone(), tag.clone()))
+            }
+            _ => false,
+        }
+    }
+
+    /// Is `w` an approval item whose host is away (not settled)?
+    fn away(&self, w: &Waiting) -> bool {
+        matches!(&w.key, ItemKey::Approval { host, .. } if self.unsettled.contains(host))
+    }
+
+    /// May `device_id` be told the tag of `tag` on `host`: it may answer there
+    /// and the host publishes the session.
+    fn may_see_tag(&self, host: &str, tag: &str, device_id: &str) -> bool {
+        self.may_answer(host, device_id)
+            && self.shared.contains(&(host.to_string(), tag.to_string()))
+    }
+
+    /// May `device_id`, with `caps`, be told about `w` at all? Every item but an
+    /// approval; an approval only to a build that decodes the kind and a device
+    /// that may answer it. While its host is away the answer is unknown: an
+    /// approval the device's schedule already tracks (`tracked`) stays, any
+    /// other is not reachable yet.
+    fn reachable(
+        &self,
+        w: &Waiting,
+        caps: PushCapabilities,
+        device_id: &str,
+        tracked: bool,
+    ) -> bool {
+        match &w.key {
+            ItemKey::Approval { host, tag } => {
+                caps.approvals
+                    && if self.away(w) {
+                        tracked
+                    } else {
+                        self.may_see_tag(host, tag, device_id)
+                    }
+            }
+            _ => true,
+        }
+    }
+}
+
+/// What one device may be told about: the single per-device filter, so what is
+/// pushed, what `push_waiting` lists and the badge always agree. The schedule
+/// is given this list (it applies the kind switches itself); the badge, the
+/// summaries and `push_waiting` count [`enabled_waiting`] of it.
+fn device_waiting(
+    waiting: &[Waiting],
+    caps: PushCapabilities,
+    device_id: &str,
+    eligible: &Eligible,
+    schedule: Option<&DeviceSchedule>,
+) -> Vec<Waiting> {
+    waiting
+        .iter()
+        .filter(|w| {
+            let tracked = schedule.is_some_and(|s| s.tracks(&w.key));
+            eligible.reachable(w, caps, device_id, tracked)
+        })
+        .cloned()
+        .collect()
+}
 
 /// Whether the push engine took a client message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +210,12 @@ struct DecisionEntry {
     raised: DateTime<Utc>,
 }
 
+struct ApprovalEntry {
+    host: String,
+    facts: ApprovalFacts,
+    raised: DateTime<Utc>,
+}
+
 struct State {
     devices: DeviceStore,
     sent: SentLog,
@@ -95,16 +224,23 @@ struct State {
     mother: BTreeMap<String, Vec<Waiting>>,
     reviews: BTreeMap<String, Vec<Waiting>>,
     decisions: BTreeMap<(String, String), DecisionEntry>,
+    /// Satellite sessions with approval requests a device may answer, by
+    /// `(host, tag)`. Never any text of a request.
+    approvals: BTreeMap<(String, String), ApprovalEntry>,
     // What an item's notification may say on the phone (W16), by item: captured
     // with the frame, pruned with the item, and judged again on every request.
     texts: BTreeMap<ItemKey, ItemText>,
     // Bookkeeping that follows an item's life.
     first_seen: BTreeMap<ItemKey, DateTime<Utc>>,
     refs: BTreeMap<ItemKey, String>,
+    /// When an approval item whose collapse id is still kept ended.
+    ref_ended: BTreeMap<ItemKey, DateTime<Utc>>,
     preexisting: BTreeSet<ItemKey>,
     review_host: BTreeMap<(String, u64), String>,
     // Satellites.
     host_seen: BTreeMap<String, DateTime<Utc>>,
+    /// When the engine first heard from each host (since it was last forgotten).
+    host_since: BTreeMap<String, DateTime<Utc>>,
     connected: BTreeSet<String>,
     seeded_mother: BTreeSet<String>,
     seeded_reviews: BTreeSet<String>,
@@ -129,6 +265,8 @@ pub struct PushEngine {
     local_host: String,
     /// The daemon's sensitive-tag registry, for `PushDetail` (W16). Empty until set.
     sensitive: Mutex<SensitiveTags>,
+    /// Who may answer an approval (device approvals slice 2). Unset: nobody.
+    eligibility: Mutex<Option<Arc<dyn ApprovalEligibility>>>,
     state: Mutex<State>,
     /// Serialises sends, so a notification and its replacement reach the relay
     /// in the order they were decided.
@@ -163,6 +301,7 @@ impl PushEngine {
             registry,
             local_host,
             sensitive: Mutex::new(SensitiveTags::in_memory()),
+            eligibility: Mutex::new(None),
             state: Mutex::new(State {
                 devices: DeviceStore::load(state_dir.join("devices.json")),
                 sent: SentLog::load(state_dir.join("sent.jsonl"), now),
@@ -170,12 +309,15 @@ impl PushEngine {
                 mother: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 decisions: BTreeMap::new(),
+                approvals: BTreeMap::new(),
                 texts: BTreeMap::new(),
                 first_seen: BTreeMap::new(),
                 refs: BTreeMap::new(),
+                ref_ended: BTreeMap::new(),
                 preexisting: BTreeSet::new(),
                 review_host: BTreeMap::new(),
                 host_seen: BTreeMap::new(),
+                host_since: BTreeMap::new(),
                 connected: BTreeSet::new(),
                 seeded_mother: BTreeSet::new(),
                 seeded_reviews: BTreeSet::new(),
@@ -191,6 +333,51 @@ impl PushEngine {
     /// text may be shown on the phone (W16). Without it nothing is sensitive.
     pub fn set_sensitive_tags(&self, tags: SensitiveTags) {
         *self.sensitive.lock().unwrap() = tags;
+    }
+
+    /// Use the router's card rule to decide which device may be told about an
+    /// approval (device approvals slice 2). Without it no device is.
+    pub fn set_approval_eligibility(&self, eligibility: Arc<dyn ApprovalEligibility>) {
+        *self.eligibility.lock().unwrap() = Some(eligibility);
+    }
+
+    /// Ask the eligibility about every registered device and every held
+    /// approval session, with no engine lock held while it answers.
+    fn eligible_now(&self) -> Eligible {
+        let Some(eligibility) = self.eligibility.lock().unwrap().clone() else {
+            return Eligible::default();
+        };
+        let (devices, sessions) = {
+            let st = self.state.lock().unwrap();
+            let sessions: Vec<(String, String)> = st.approvals.keys().cloned().collect();
+            (st.devices.ids(), sessions)
+        };
+        let mut out = Eligible::default();
+        let hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
+        for host in &hosts {
+            if !eligibility.host_settled(host) {
+                out.unsettled.insert((*host).clone());
+            }
+        }
+        for (host, tag) in &sessions {
+            if eligibility.session_shared(host, tag) {
+                out.shared.insert((host.clone(), tag.clone()));
+            }
+        }
+        for device in &devices {
+            for host in &hosts {
+                if eligibility.may_answer(host, device) {
+                    out.may.insert(((*host).clone(), device.clone()));
+                }
+            }
+            for (host, tag) in &sessions {
+                if eligibility.attached_with_cards(device, host, tag) {
+                    out.attached
+                        .insert((device.clone(), host.clone(), tag.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Run the engine: watch the broadcast channel, and step every device's
@@ -271,7 +458,7 @@ impl PushEngine {
                 let _ = reply.send(self.waiting_for(device_id, now));
             }
             ClientMsg::PushDetail { item_ref } => {
-                let _ = reply.send(self.detail_for(item_ref, now));
+                let _ = reply.send(self.detail_for(device_id, item_ref, now));
             }
             _ => return Dispatched::NotHandled,
         }
@@ -342,24 +529,29 @@ impl PushEngine {
     }
 
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
+        let eligible = self.eligible_now();
         let mut st = self.state.lock().unwrap();
-        let prefs = st
+        let (prefs, caps) = st
             .devices
             .get(device_id)
-            .map(|d| d.prefs.clone())
+            .map(|d| (d.prefs.clone(), d.capabilities))
             .unwrap_or_default();
         let waiting = self.waiting(&mut st, now);
-        let enabled = enabled_waiting(&waiting, &prefs, now);
+        let reachable = device_waiting(
+            &waiting,
+            caps,
+            device_id,
+            &eligible,
+            st.schedules.get(device_id),
+        );
+        let enabled = enabled_waiting(&reachable, &prefs, now);
         let items = enabled
             .iter()
             .map(|w| PushWaitingItem {
                 item_ref: w.item_ref.clone(),
                 kind: w.kind(),
                 host: vocab::host_label(&w.host).to_string(),
-                ref_: match w.detail {
-                    Detail::Decision { .. } => None,
-                    _ => vocab::item_ref_text(w),
-                },
+                ref_: ref_of(w),
             })
             .collect();
         ServerMsg::PushWaiting {
@@ -368,20 +560,49 @@ impl PushEngine {
         }
     }
 
-    /// The answer to `PushDetail`: whether the item still waits and, only when
-    /// [`detail::text_for`] allows it, its first line. The config is read before
-    /// the state lock is taken.
-    fn detail_for(&self, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
+    /// The answer to `PushDetail` from `device_id`: whether the item still waits
+    /// and, only when [`detail::text_for`] allows it, its first line. For an
+    /// approval item, never text, and its session's tag only to a device that
+    /// may answer it. The config is read, and the eligibility asked, with no
+    /// state lock held.
+    fn detail_for(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
         let cfg = (self.config)();
         let sensitive = self.sensitive.lock().unwrap().clone();
-        let mut st = self.state.lock().unwrap();
-        let waiting = self.waiting(&mut st, now);
-        match waiting.iter().find(|w| w.item_ref == item_ref) {
-            Some(w) => ServerMsg::PushDetail {
-                item_ref: w.item_ref.clone(),
+        let eligible = self.eligible_now();
+        let found = {
+            let mut st = self.state.lock().unwrap();
+            let caps = st
+                .devices
+                .get(device_id)
+                .map(|d| d.capabilities)
+                .unwrap_or_default();
+            let waiting = self.waiting(&mut st, now);
+            let schedule = st.schedules.get(device_id);
+            // The same per-device filter as `push_waiting`: an item this device
+            // may not be told about answers like a stale reference.
+            let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
+            reachable.iter().find(|w| w.item_ref == item_ref).map(|w| {
+                let session = match &w.key {
+                    ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
+                    _ => None,
+                };
+                (
+                    w.item_ref.clone(),
+                    vocab::host_label(&w.host).to_string(),
+                    detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
+                    session,
+                )
+            })
+        };
+        match found {
+            Some((item_ref, host, text, session)) => ServerMsg::PushDetail {
+                item_ref,
                 waiting: true,
-                text: detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
-                host: Some(vocab::host_label(&w.host).to_string()),
+                text,
+                host: Some(host),
+                tag: session
+                    .filter(|(host, tag)| eligible.may_see_tag(host, tag, device_id))
+                    .map(|(_, tag)| tag),
             },
             None => ServerMsg::PushDetail {
                 item_ref: item_ref
@@ -391,6 +612,7 @@ impl PushEngine {
                 waiting: false,
                 text: None,
                 host: None,
+                tag: None,
             },
         }
     }
@@ -410,6 +632,7 @@ impl PushEngine {
                 | ServerMsg::PerriState { .. }
                 | ServerMsg::DecisionRequest { .. }
                 | ServerMsg::DecisionResolved { .. }
+                | ServerMsg::ApprovalPending { host: Some(_), .. }
                 | ServerMsg::Hosts { .. }
         ) {
             return false;
@@ -476,7 +699,7 @@ impl PushEngine {
                     },
                     Capture::decision(&tag, repo.as_deref(), &prompt),
                 );
-                st.host_seen.insert(host.clone(), now);
+                heard_from(&mut st, &host, now);
                 let raised = st.decisions.get(&key).map_or(now, |d| d.raised);
                 st.decisions.insert(
                     key,
@@ -506,10 +729,11 @@ impl PushEngine {
                 });
                 st.decisions.remove(&(host, request_id)).is_some()
             }
+            ServerMsg::ApprovalPending { .. } => put_approval(&mut st, msg, now),
             ServerMsg::Hosts { hosts } => {
                 st.connected = hosts.iter().map(|h| h.name.clone()).collect();
                 for h in &hosts {
-                    st.host_seen.insert(h.name.clone(), now);
+                    heard_from(&mut st, &h.name, now);
                 }
                 false
             }
@@ -518,7 +742,7 @@ impl PushEngine {
     }
 
     fn put_mother(&self, st: &mut State, host: &str, items: Vec<Waiting>, now: DateTime<Utc>) {
-        st.host_seen.insert(host.to_string(), now);
+        heard_from(st, host, now);
         // The first snapshot of a host is what was already waiting.
         if st.seeded_mother.insert(host.to_string()) {
             st.preexisting.extend(items.iter().map(|w| w.key.clone()));
@@ -527,7 +751,7 @@ impl PushEngine {
     }
 
     fn put_reviews(&self, st: &mut State, host: &str, items: Vec<Waiting>, now: DateTime<Utc>) {
-        st.host_seen.insert(host.to_string(), now);
+        heard_from(st, host, now);
         if st.seeded_reviews.insert(host.to_string()) {
             st.preexisting.extend(items.iter().map(|w| w.key.clone()));
         }
@@ -564,6 +788,11 @@ impl PushEngine {
                         self.put_reviews(&mut st, &host, review_items(&host, &queue), now);
                         put_review_texts(&mut st, &host, &queue);
                     }
+                    // What a lagged receiver may have missed of a session's
+                    // approvals is what the retained frame says now.
+                    frame @ ServerMsg::ApprovalPending { host: Some(_), .. } if overwrite => {
+                        put_approval(&mut st, frame, now);
+                    }
                     _ => {}
                 }
             }
@@ -581,9 +810,11 @@ impl PushEngine {
             .collect();
         for host in gone {
             st.host_seen.remove(&host);
+            st.host_since.remove(&host);
             st.mother.remove(&host);
             st.reviews.remove(&host);
             st.decisions.retain(|(h, _), _| *h != host);
+            st.approvals.retain(|(h, _), _| *h != host);
             st.seeded_mother.remove(&host);
             st.seeded_reviews.remove(&host);
         }
@@ -626,6 +857,9 @@ impl PushEngine {
         for d in st.decisions.values() {
             out.push(decision_item(&d.host, &d.facts, d.raised));
         }
+        for a in st.approvals.values() {
+            out.push(approval_item(&a.host, &a.facts, a.raised));
+        }
 
         let present: BTreeSet<ItemKey> = out.iter().map(|w| w.key.clone()).collect();
         for w in &mut out {
@@ -640,7 +874,23 @@ impl PushEngine {
         }
         st.texts.retain(|k, _| present.contains(k));
         st.first_seen.retain(|k, _| present.contains(k));
-        st.refs.retain(|k, _| present.contains(k));
+        // An approval session keeps its collapse id for a while after its item
+        // ends, so a re-ask replaces its own notification in place.
+        let ended: Vec<ItemKey> = st
+            .refs
+            .keys()
+            .filter(|k| matches!(k, ItemKey::Approval { .. }) && !present.contains(*k))
+            .cloned()
+            .collect();
+        for k in ended {
+            st.ref_ended.entry(k).or_insert(now);
+        }
+        st.ref_ended
+            .retain(|k, ended| !present.contains(k) && now - *ended < APPROVAL_REF_KEEP);
+        let State {
+            refs, ref_ended, ..
+        } = st;
+        refs.retain(|k, _| present.contains(k) || ref_ended.contains_key(k));
         st.preexisting.retain(|k| present.contains(k));
         out
     }
@@ -652,10 +902,12 @@ impl PushEngine {
     /// is public so a test can drive it on a fabricated one.
     pub async fn step_at(&self, now: DateTime<Utc>) {
         // The config is read before the state lock is taken: it may read a file.
+        // The eligibility is asked before it too: it takes the hub's locks.
         let cfg = (self.config)();
+        let eligible = self.eligible_now();
         let sends = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg)
+            self.plan(&mut st, now, &cfg, &eligible)
         };
         self.deliver(sends, now).await;
     }
@@ -663,9 +915,10 @@ impl PushEngine {
     /// Step every device's schedule and send what is due, without waiting.
     fn run(self: &Arc<Self>, now: DateTime<Utc>) {
         let cfg = (self.config)();
+        let eligible = self.eligible_now();
         let sends = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg)
+            self.plan(&mut st, now, &cfg, &eligible)
         };
         if sends.is_empty() {
             return;
@@ -674,7 +927,13 @@ impl PushEngine {
         tokio::spawn(async move { engine.deliver(sends, now).await });
     }
 
-    fn plan(&self, st: &mut State, now: DateTime<Utc>, cfg: &PushConfig) -> Vec<Outgoing> {
+    fn plan(
+        &self,
+        st: &mut State,
+        now: DateTime<Utc>,
+        cfg: &PushConfig,
+        eligible: &Eligible,
+    ) -> Vec<Outgoing> {
         // `enabled = false` in the config file takes effect at once. Schedules are
         // dropped, so turning it back on baselines what is waiting then instead of
         // pushing everything that arrived meanwhile.
@@ -685,6 +944,7 @@ impl PushEngine {
         let schedule_cfg = ScheduleCfg {
             grace: ChronoDuration::seconds(cfg.grace_secs.unwrap_or(120) as i64),
             decision_grace: ChronoDuration::seconds(cfg.decision_grace_secs.unwrap_or(30) as i64),
+            approval_grace: ChronoDuration::seconds(cfg.approval_grace_secs.unwrap_or(30) as i64),
         };
         let work_owners = cfg.resolved_work_owners();
 
@@ -727,25 +987,43 @@ impl PushEngine {
                 continue;
             }
             let fresh = !st.schedules.contains_key(&id);
-            let effects = st.schedules.entry(id.clone()).or_default().step(
-                now,
+            let schedule = st.schedules.entry(id.clone()).or_default();
+            let mut reachable = device_waiting(
                 &waiting,
+                device.capabilities,
+                &id,
+                eligible,
+                Some(&*schedule),
+            );
+            let mut unsent: Vec<(Waiting, bool)> = Vec::new();
+            let effects = schedule.step_full(
+                now,
+                &reachable,
                 &device.prefs,
                 &schedule_cfg,
                 fresh,
+                &|w| eligible.attached(&id, w),
+                &|w| eligible.away(w),
             );
             if effects.is_empty() {
                 continue;
             }
-            let enabled = enabled_waiting(&waiting, &device.prefs, now);
+            // An item whose host is away counts only if it was tracked.
+            reachable.retain(|w| !eligible.away(w) || schedule.tracks(&w.key));
+            let enabled = enabled_waiting(&reachable, &device.prefs, now);
             let badge = enabled.len() as u32;
             for effect in effects {
                 match effect {
-                    Effect::Alert(w) => {
-                        if let Some(r) = render_alert(&w, &ctx) {
-                            out.push(alert(&device, &w, r, badge, now));
-                        }
-                    }
+                    Effect::Alert(w) => match render_alert(&w, &ctx) {
+                        Some(r) => out.push(alert(&device, &w, r, badge, now, false)),
+                        None => unsent.push((w, true)),
+                    },
+                    Effect::PassiveAlert(w) => match render_alert(&w, &ctx) {
+                        Some(r) => out.push(alert(&device, &w, r, badge, now, true)),
+                        None => unsent.push((w, false)),
+                    },
+                    // Attached to the session with cards: the card is on screen.
+                    Effect::Suppressed(_) => {}
                     Effect::Summary { covered, .. } => {
                         for c in &covered {
                             if let Some(r) = render_alert(c, &ctx) {
@@ -773,6 +1051,12 @@ impl PushEngine {
                             log_line(st, &device, &item, r, outcome, now);
                         }
                     }
+                }
+            }
+            // Never told unless the post was enqueued: it is tried again.
+            if let Some(schedule) = st.schedules.get_mut(&id) {
+                for (w, audible) in &unsent {
+                    schedule.not_sent(w, *audible);
                 }
             }
         }
@@ -834,6 +1118,81 @@ fn token_is_dead(status: u16, reason: Option<&str>) -> bool {
     status == 410 || (status == 400 && reason == Some("BadDeviceToken"))
 }
 
+/// How long Apple holds an approval alert: the broker's own timeout.
+fn approval_expiry() -> ChronoDuration {
+    ChronoDuration::from_std(crate::approvals::broker::APPROVAL_TIMEOUT)
+        .unwrap_or(ChronoDuration::minutes(15))
+}
+
+/// The engine heard from `host` at `now`.
+fn heard_from(st: &mut State, host: &str, now: DateTime<Utc>) {
+    st.host_seen.insert(host.to_string(), now);
+    st.host_since.entry(host.to_string()).or_insert(now);
+}
+
+/// Fold a satellite's `approval_pending` into the approval sessions: held with
+/// `devices_may_answer` puts or updates the session's item, anything else
+/// removes it. The daemon's own frames (no host) are never items: no device can
+/// answer a prompt on the primary. True if the waiting set may have changed.
+fn put_approval(st: &mut State, msg: ServerMsg, now: DateTime<Utc>) -> bool {
+    let ServerMsg::ApprovalPending {
+        tag,
+        count,
+        host: Some(host),
+        devices_may_answer,
+        agent_class,
+        repo,
+        repo_owner,
+    } = msg
+    else {
+        return false;
+    };
+    let first_heard = *st.host_since.get(&host).unwrap_or(&now);
+    heard_from(st, &host, now);
+    let key = (host.clone(), tag.clone());
+    if count == 0 || !devices_may_answer {
+        return st.approvals.remove(&key).is_some();
+    }
+    if !st.approvals.contains_key(&key) {
+        let mut mine: Vec<_> = st
+            .approvals
+            .iter()
+            .filter(|((h, _), _)| *h == host)
+            .map(|(k, a)| (a.raised, k.clone()))
+            .collect();
+        if mine.len() >= MAX_APPROVALS_PER_HOST {
+            mine.sort();
+            let evict = mine.len() + 1 - MAX_APPROVALS_PER_HOST;
+            for (_, k) in mine.into_iter().take(evict) {
+                st.approvals.remove(&k);
+            }
+        }
+        // Already held when its host first spoke: counted, never pushed (D8).
+        if now - first_heard < APPROVAL_SEED_WINDOW {
+            st.preexisting.insert(ItemKey::Approval {
+                host: host.clone(),
+                tag: tag.clone(),
+            });
+        }
+    }
+    let raised = st.approvals.get(&key).map_or(now, |a| a.raised);
+    st.approvals.insert(
+        key,
+        ApprovalEntry {
+            host,
+            facts: ApprovalFacts {
+                tag,
+                count,
+                agent: agent_class,
+                repo,
+                owner: repo_owner,
+            },
+            raised,
+        },
+    );
+    true
+}
+
 /// Replace the texts kept for `host`'s Mother jobs with those of the jobs that wait.
 fn put_mother_texts(st: &mut State, host: &str, jobs: &[MotherJob]) {
     st.texts
@@ -890,6 +1249,8 @@ fn request(
     badge: u32,
     data: RelayData,
 ) -> RelayRequest {
+    // The extension never runs for an approval, whatever the build can do.
+    let enrichable = data.kind != PushKind::Approval.as_str();
     RelayRequest {
         push_id: device.push_id.clone(),
         apns_token: device.apns_token.clone(),
@@ -904,7 +1265,7 @@ fn request(
         body: text.map(|t| t.body.clone()),
         badge,
         // The extension runs only for a push that says so (W16).
-        mutable_content: device.capabilities.nse,
+        mutable_content: device.capabilities.nse && enrichable,
         data,
     }
 }
@@ -914,27 +1275,42 @@ fn data_for(w: &Waiting, resolved: bool) -> RelayData {
         item: w.item_ref.clone(),
         kind: kind_word(w.kind()).to_string(),
         host: vocab::host_label(&w.host).to_string(),
-        ref_: match w.detail {
-            Detail::Decision { .. } => None,
-            _ => vocab::item_ref_text(w),
-        },
+        ref_: ref_of(w),
         resolved: resolved.then_some(true),
     }
 }
 
+/// The short reference the app may show for an item: none for a decision or an
+/// approval (the agent's name is in the text only).
+fn ref_of(w: &Waiting) -> Option<String> {
+    match w.detail {
+        Detail::Decision { .. } | Detail::Approval { .. } => None,
+        _ => vocab::item_ref_text(w),
+    }
+}
+
+/// An item's own notification. `quiet` (an approval's re-ask) sends it passive.
 fn alert(
     device: &PushDevice,
     w: &Waiting,
     text: Rendered,
     badge: u32,
     now: DateTime<Utc>,
+    quiet: bool,
 ) -> Outgoing {
     let (level, expiry) = match &w.detail {
         Detail::Decision { deadline, .. } => (
             InterruptionLevel::TimeSensitive,
             deadline.unwrap_or(now + DEFAULT_EXPIRY),
         ),
+        // A held request times out after the broker's deadline.
+        Detail::Approval { .. } => (InterruptionLevel::TimeSensitive, now + approval_expiry()),
         _ => (InterruptionLevel::Active, now + DEFAULT_EXPIRY),
+    };
+    let level = if quiet {
+        InterruptionLevel::Passive
+    } else {
+        level
     };
     Outgoing {
         push_id: device.push_id.clone(),

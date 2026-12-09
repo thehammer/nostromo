@@ -4176,12 +4176,30 @@ pub enum ServerMsg {
     },
     /// How many requests are held for a focus. The count only: the one approval
     /// frame a network peer may receive (for a non-sensitive focus).
+    ///
+    /// The last four fields are closed facts for the primary's push engine
+    /// (device approvals slice 2), stamped only by a **personal** satellite and
+    /// only on its uplink copy; absent everywhere else. The primary strips them
+    /// before any peer (`peer::outbound`), so no phone or Mac ever receives them.
     ApprovalPending {
         tag: String,
         count: u32,
         /// The satellite this frame came from; `None` is the daemon's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The focus-level part of the device approvals gate is open and a
+        /// request is held: a device this Mac accepts could answer it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        devices_may_answer: bool,
+        /// The asking agent from the fixed set. Only with `devices_may_answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_class: Option<crate::push::wire::AgentClass>,
+        /// The focus's GitHub repository and owner, from its local `origin`
+        /// remote. Only with `devices_may_answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_owner: Option<String>,
     },
     /// The production-shell guard blocked a call. `summary` is the tool name and
     /// the first command word only.
@@ -4914,6 +4932,11 @@ pub enum ServerMsg {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// An approval item's session tag, so the app can open that chat after a
+        /// tap: only for an approval item, and only to a device that may answer
+        /// it (holds Act and is accepted by the host). Never sent to the relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     /// This device's settings, the read-only host classes and work owners, and
     /// whether notifications are getting through.
@@ -9458,6 +9481,10 @@ mod work_wire_tests {
                 tag: "cody-1".into(),
                 count: 2,
                 host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
             },
             r#"{"type":"approval_pending","tag":"cody-1","count":2}"#,
         );
@@ -9465,6 +9492,10 @@ mod work_wire_tests {
             tag: "cody-1".into(),
             count: 0,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         })
         .unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
