@@ -1898,6 +1898,15 @@ where
                 }
             }
         }
+        // Where the watch's own Act grant stands, and the open offer if a raise
+        // waits for its confirm: what a live connection is told after
+        // `Welcome` (`attach_sender`), so a watch can confirm over HTTP.
+        if let (Some(h), Some(id)) = (hub.get(), origin.ws_device()) {
+            let _ = targeted_tx.send(h.act_state_for(id));
+            if let Some(offer) = h.act_offer_for(id) {
+                let _ = targeted_tx.send(offer);
+            }
+        }
         for request in [
             ClientMsg::FocusList { host: None },
             ClientMsg::SessionList { host: None },
@@ -2119,18 +2128,7 @@ where
                 // this targeted queue is the one place it is written, and only to
                 // a paired device (the router put it here after its own Act
                 // checks: a card reaches no other connection's queue).
-                let is_card_for_device = trust == PeerTrust::Paired
-                    && matches!(msg, ServerMsg::SessionApprovalCard { .. });
-                // The one outcome a paired phone is told: that of a watch pairing it
-                // asked for (`DeviceActPairWatch`). This queue is its own
-                // connection's, and the pairing table writes only to the issuer.
-                let is_watch_pair_outcome = trust == PeerTrust::Paired
-                    && matches!(msg, ServerMsg::DevicePairOutcome { .. });
-                let Some(msg) = (if is_card_for_device || is_watch_pair_outcome {
-                    Some(msg)
-                } else {
-                    outbound(trust, msg, &sensitive)
-                }) else {
+                let Some(msg) = targeted_outbound(trust, msg, &sensitive) else {
                     continue;
                 };
                 let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {
@@ -3060,6 +3058,28 @@ fn answer_queue_verb(
         text,
         images,
     });
+}
+
+/// What a connection's **targeted** queue writes for `msg`: for a paired
+/// device, an approval card as the router put it there (its one way out, after
+/// the router's own Act checks: a card reaches no other connection's queue) and
+/// the outcome of a watch pairing it asked for (`DeviceActPairWatch`; the
+/// pairing table writes only to the issuer); every other frame through
+/// `outbound`. The watch's HTTP attach and action use the same.
+pub(super) fn targeted_outbound(
+    trust: PeerTrust,
+    msg: ServerMsg,
+    sensitive: &SensitiveTags,
+) -> Option<ServerMsg> {
+    let is_card_for_device =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+    let is_watch_pair_outcome =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
+    if is_card_for_device || is_watch_pair_outcome {
+        Some(msg)
+    } else {
+        outbound(trust, msg, sensitive)
+    }
 }
 
 // ── client command dispatch ──────────────────────────────────────────────────────

@@ -417,7 +417,7 @@ impl PairingTable {
         // wrong codes too.
         if self.open[i].kind.is_satellite() != kind.is_satellite()
             || self.open[i].watch_for.is_some()
-            || !(kind.is_satellite() || kind.can_hold_act())
+            || !(kind.is_satellite() || kind.is_phone_or_ipad())
         {
             self.count_wrong();
             return Err(PairRefusedReason::Invalid);

@@ -1,0 +1,55 @@
+{
+  "type": "session_approval_card",
+  "tag": "cody-1",
+  "host": "kobe",
+  "card": {
+    "card_id": "rkUUCA7IKAYmGlH3uoSa3_w28i3PKkShJLYM_DbgYKM",
+    "stall_id": "rkUUCA7IKAYmGlH3",
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "card_digest": "5lTSO-WqI6XrA0CjkXlcarfsyw7_i_TTw7nYo0aITF0",
+    "agent": {
+      "name": "Cody"
+    },
+    "tool_name": "Bash",
+    "display_name": "Bash",
+    "tool_kind": "bash",
+    "mcp": null,
+    "display": {
+      "lines": [
+        {
+          "number": 1,
+          "kind": "command",
+          "segments": [
+            {
+              "text": "echo one",
+              "kind": "plain"
+            }
+          ]
+        },
+        {
+          "number": 2,
+          "kind": "command",
+          "segments": [
+            {
+              "text": "echo two",
+              "kind": "plain"
+            }
+          ]
+        }
+      ],
+      "command_count": 2,
+      "invisible_count": 0,
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "text_omitted": false,
+    "extras": [],
+    "cwd": "/Users/rivera/Code/blog",
+    "reason_kind": "ask_rule",
+    "description": "List the files",
+    "preview": null,
+    "created_at_ms": 1733400000000,
+    "deadline_at_ms": 1733400900000,
+    "deny_only": "wrist_limit"
+  }
+}

@@ -50,7 +50,8 @@ Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/
 * **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`; a phone clock more than
   10 s behind the card's creation is the existing `clock_skew`.
 * **`deny_only` kinds on the card:** `too_long`, `hidden_characters`, `secret`, `settings_write` (new in the Perri
-  round), `stays_on_host`, `remote_command`, plus `unknown` for a kind a newer daemon adds.
+  round), `stays_on_host`, `remote_command`, `wrist_limit` (a watch's card only), plus `unknown` for a kind a newer
+  daemon adds.
 * **Switch (operator app only):** `device_approvals_set { request_id, enabled, operator_nonce }`,
   `device_approvals_get { request_id }`, answered and broadcast to the operator app's connections as
   `device_approvals_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted**
@@ -156,6 +157,7 @@ why, for (precedence in this order, `src/approvals/device.rs`):
 | `settings_write` | the **target** is Claude's or Nostromo's own configuration, whatever reason Claude Code gave (also a `settings_write` reason): a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`; for Bash, any command that names such a path at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one), or that runs from inside such a folder. One Allow here could write an allow-everything rule, so it never leaves the Mac |
 | `stays_on_host` | a safety-check prompt, `dangerouslyDisableSandbox` set on a Bash command, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
 | `remote_command` | a remote or production command (see the table below) |
+| `wrist_limit` | **a watch only**, after every reason above (a request the phone would mark keeps that reason on the watch): a file write or edit (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`); an `rm` / `rmdir` / `mv` preview; for Bash a command that is not exactly one line or is over 120 Unicode scalars, for any other tool a string in its input with a line break or over 120 scalars; or more than 280 Unicode scalars in the display's text (each line's original text, as the digest hashes it), the working folder and every extra's name and value together. Measured on the request with the same scalar counting. The full text is sent (`text_omitted` is false); the words "Too long for your watch" belong to the watch app |
 
 ### The remote-command rule is best effort
 
@@ -176,8 +178,10 @@ The `settings_write` Bash rule is best effort in the same way: a path assembled 
 (`d=.cla; d=${d}ude; echo x > $d/settings.json`) is not seen. The card shows the exact text, and the Mac's own
 guards still apply.
 
-A watch row will show less than a phone does; slice 1 has no watch cards, and `deny_only_for` for a watch device
-returns `too_long` for everything.
+A watch holding Act is sent the same cards as a phone, judged by `deny_only_for(Watch, …)`: the phone's table, then
+the wrist row. Its answers arrive over the watch's HTTP path ([device-watch.md](device-watch.md)) and are the same
+signed verb, checked the same way on the satellite (the answer-time check runs `deny_only_for` with the device's kind
+from the satellite's own record, so a watch's Allow for a wrist-limited card is refused `deny_only`).
 
 ## The card digest
 
@@ -325,4 +329,4 @@ Install the daemon on the primary (Tokyo) and on the satellites (Kobe, Sendai). 
 changes. An older app never sets `approval_cards` and sees what it saw; an older primary does not pass the flag on,
 so a newer satellite sends it no card; an older satellite refuses the new verb.
 
-See also [Apple Watch devices](device-watch.md): a watch is a read-only device here; it cannot hold Act or answer an approval.
+See also [Apple Watch devices](device-watch.md): a watch may hold Act and answer the requests that fit a wrist.

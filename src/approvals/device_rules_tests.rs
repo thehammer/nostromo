@@ -17,12 +17,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::device::{
-    card_digest, card_for, card_safe, deny_only_for, DenyOnly, PHONE_MAX_LINES, PHONE_MAX_SCALARS,
+    card_digest, card_for, card_safe, deny_only_for, line_orig, DenyOnly, PHONE_MAX_LINES,
+    PHONE_MAX_SCALARS, WATCH_MAX_LINE_SCALARS, WATCH_MAX_SIGNED_SCALARS, WRIST_FILE_WRITE_TOOLS,
 };
 use super::device_rules::{protected_path, request_size, MAX_EXTRA_CHARS};
 use super::display::{ApprovalDisplay, COMMAND_TOO_LARGE_LINE};
 use super::request::{McpTool, ToolKind};
-use super::wire::{ApprovalRequestWire, DeviceNonce};
+use super::wire::{ApprovalPreviewWire, ApprovalRequestWire, DeviceNonce, PreviewState};
 use crate::ipc::devices::DeviceKind;
 
 const CWD: &str = "/Users/x/repo";
@@ -972,4 +973,345 @@ fn stays_on_host_wins_over_remote_command() {
     let req = bash_with("ssh host", json!({ "dangerouslyDisableSandbox": true }));
     assert_eq!(only(&req), Some(DenyOnly::StaysOnHost));
     assert_eq!(only(&bash("ssh host")), Some(DenyOnly::RemoteCommand));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the wrist: a watch holds Act, but is shown only what fits on a wrist
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn watch_only(req: &ApprovalRequestWire) -> Option<DenyOnly> {
+    deny_only_for(DeviceKind::Watch, req)
+}
+
+/// What a watch signs for, as the rule counts it: every display line's
+/// original text, the cwd, and every Bash extra's name and value.
+fn wrist_signed_scalars(req: &ApprovalRequestWire) -> usize {
+    let lines: usize = req
+        .display
+        .lines
+        .iter()
+        .map(|l| line_orig(l).chars().count())
+        .sum();
+    let cwd = req.cwd.as_deref().map_or(0, |c| c.chars().count());
+    let extras: usize = super::device_rules::bash_extras(req)
+        .iter()
+        .map(|e| e.name.chars().count() + e.value.chars().count())
+        .sum();
+    lines + cwd + extras
+}
+
+/// Where the scalars beyond a one-line command go.
+#[derive(Clone, Copy, Debug)]
+enum Fill {
+    Cwd,
+    Extras,
+    Both,
+}
+
+/// A one-line, 120-scalar command whose signed total is exactly `total`,
+/// the difference made up in the cwd, in Bash extras, or in both.
+fn bash_signed_total(total: usize, fill: Fill) -> ApprovalRequestWire {
+    let command = echo_of(120);
+    let base = bash(&command);
+    let spare = total
+        .checked_sub(wrist_signed_scalars(&base))
+        .expect("the total is above a bare command");
+    let (in_cwd, in_extras) = match fill {
+        Fill::Cwd => (spare, 0),
+        Fill::Extras => (0, spare),
+        Fill::Both => (spare / 2, spare - spare / 2),
+    };
+    let cwd = format!("{CWD}{}", "a".repeat(in_cwd));
+    let mut input = json!({ "command": command });
+    if in_extras > 0 {
+        // One extra: its name is one scalar, its value the rest (under 200).
+        let value = "a".repeat(in_extras - 1);
+        assert!(value.chars().count() <= MAX_EXTRA_CHARS);
+        input["k"] = json!(value);
+    }
+    let req = request_in("Bash", input, Some(&cwd), "ask_rule");
+    assert_eq!(
+        wrist_signed_scalars(&req),
+        total,
+        "test arithmetic ({fill:?})"
+    );
+    req
+}
+
+#[test]
+fn the_wrist_limits_are_120_scalars_a_line_and_280_signed() {
+    assert_eq!(WATCH_MAX_LINE_SCALARS, 120);
+    assert_eq!(WATCH_MAX_SIGNED_SCALARS, 280);
+    assert_eq!(
+        WRIST_FILE_WRITE_TOOLS,
+        &["Write", "Edit", "MultiEdit", "NotebookEdit"]
+    );
+}
+
+#[test]
+fn a_one_line_command_of_120_scalars_fits_a_wrist_and_121_does_not() {
+    assert_eq!(watch_only(&bash(&echo_of(120))), None);
+    assert_eq!(watch_only(&bash(&echo_of(121))), Some(DenyOnly::WristLimit));
+    assert_eq!(watch_only(&bash(&echo_of(200))), Some(DenyOnly::WristLimit));
+}
+
+#[test]
+fn a_command_of_120_multibyte_scalars_fits_a_wrist() {
+    for filler in ['\u{e9}', '\u{65e5}', '\u{1F600}'] {
+        let command = format!("echo {}", filler.to_string().repeat(115));
+        assert_eq!(command.chars().count(), 120);
+        assert!(command.len() > 120, "bytes are not scalars");
+        let req = bash(&command);
+        assert_eq!(watch_only(&req), None, "{filler}: 120 scalars");
+        let over = bash(&format!("{command}{filler}"));
+        assert_eq!(
+            watch_only(&over),
+            Some(DenyOnly::WristLimit),
+            "{filler}: 121 scalars"
+        );
+    }
+}
+
+#[test]
+fn a_command_of_more_than_one_line_does_not_fit_a_wrist() {
+    for (name, command) in [
+        ("two lines", "echo a\necho b".to_string()),
+        ("a heredoc", "cat <<'EOF'\nhello\nEOF".to_string()),
+        ("a trailing newline", "echo a\n".to_string()),
+    ] {
+        assert_eq!(
+            watch_only(&bash(&command)),
+            Some(DenyOnly::WristLimit),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_carriage_return_is_hidden_characters_for_a_watch_as_for_a_phone() {
+    let req = bash("echo a\r\necho b");
+    for kind in [DeviceKind::Watch, DeviceKind::Iphone, DeviceKind::Ipad] {
+        assert_eq!(
+            deny_only_for(kind, &req),
+            Some(DenyOnly::HiddenCharacters),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn what_a_watch_signs_is_at_most_280_scalars_of_lines_cwd_and_extras() {
+    for fill in [Fill::Cwd, Fill::Extras, Fill::Both] {
+        let at = bash_signed_total(WATCH_MAX_SIGNED_SCALARS, fill);
+        assert_eq!(watch_only(&at), None, "exactly 280, in {fill:?}");
+        let over = bash_signed_total(WATCH_MAX_SIGNED_SCALARS + 1, fill);
+        assert_eq!(
+            watch_only(&over),
+            Some(DenyOnly::WristLimit),
+            "281, in {fill:?}"
+        );
+    }
+}
+
+#[test]
+fn a_remove_with_a_consequence_preview_does_not_fit_a_wrist() {
+    let mut req = bash("rm -rf build");
+    assert_eq!(watch_only(&req), None, "without a preview it fits");
+    req.preview = Some(ApprovalPreviewWire {
+        state: PreviewState::Complete,
+        targets: vec![],
+        more: 0,
+    });
+    assert_eq!(watch_only(&req), Some(DenyOnly::WristLimit));
+    assert_eq!(only(&req), None, "a phone shows the preview and may allow");
+}
+
+#[test]
+fn a_file_write_never_fits_a_wrist_however_short() {
+    for tool in FILE_TOOLS {
+        assert!(WRIST_FILE_WRITE_TOOLS.contains(&tool));
+        let req = file_tool(tool, "/Users/x/repo/src/a.txt", CWD, "ask_rule");
+        assert_eq!(watch_only(&req), Some(DenyOnly::WristLimit), "{tool}");
+        assert_eq!(only(&req), None, "{tool}: a phone may allow it");
+    }
+}
+
+#[test]
+fn another_tool_fits_a_wrist_by_each_of_its_strings() {
+    let fetch =
+        |url: &str, prompt: &str| request("WebFetch", json!({ "url": url, "prompt": prompt }));
+    let mcp = |text: &str| {
+        let mut req = request(
+            "mcp__slack__send_message",
+            json!({ "channel": "#a", "text": text }),
+        );
+        req.mcp = Some(McpTool {
+            server: "slack".into(),
+            tool: "send_message".into(),
+        });
+        req
+    };
+    assert_eq!(watch_only(&fetch("https://example.com", "summarize")), None);
+    assert_eq!(watch_only(&mcp("hi")), None);
+    assert_eq!(
+        watch_only(&fetch("https://example.com", &"a".repeat(120))),
+        None,
+        "a 120-scalar string fits"
+    );
+    for (name, req) in [
+        (
+            "121 scalars",
+            fetch("https://example.com", &"a".repeat(121)),
+        ),
+        ("a newline", fetch("https://example.com", "a\nb")),
+        ("an mcp string of 121", mcp(&"a".repeat(121))),
+        ("an mcp string with a newline", mcp("line one\nline two")),
+        (
+            "a long string nested deep",
+            request(
+                "WebFetch",
+                json!({ "url": "https://example.com", "opts": { "xs": ["a", "b".repeat(121)] } }),
+            ),
+        ),
+        (
+            "a newline nested deep",
+            request(
+                "WebFetch",
+                json!({ "url": "https://example.com", "opts": { "xs": ["a", "b\nc"] } }),
+            ),
+        ),
+    ] {
+        assert_eq!(watch_only(&req), Some(DenyOnly::WristLimit), "{name}");
+        assert_eq!(only(&req), None, "{name}: a phone may allow it");
+    }
+}
+
+#[test]
+fn a_phone_is_never_wrist_limited_and_gets_todays_answers() {
+    let mut preview = bash("rm -rf build");
+    preview.preview = Some(ApprovalPreviewWire {
+        state: PreviewState::Complete,
+        targets: vec![],
+        more: 0,
+    });
+    let cases: Vec<(&str, ApprovalRequestWire, Option<DenyOnly>)> = vec![
+        ("121 scalars", bash(&echo_of(121)), None),
+        ("two lines", bash("echo a\necho b"), None),
+        ("a heredoc", bash("cat <<'EOF'\nhello\nEOF"), None),
+        (
+            "a carriage return",
+            bash("echo a\r\necho b"),
+            Some(DenyOnly::HiddenCharacters),
+        ),
+        ("281 signed", bash_signed_total(281, Fill::Both), None),
+        ("a preview", preview, None),
+        (
+            "a write",
+            file_tool("Write", "/Users/x/repo/src/a.txt", CWD, "ask_rule"),
+            None,
+        ),
+        (
+            "a long string",
+            request(
+                "WebFetch",
+                json!({ "url": "https://x.com", "prompt": "a".repeat(121) }),
+            ),
+            None,
+        ),
+        (
+            "too long still",
+            bash(&echo_of(5_000)),
+            Some(DenyOnly::TooLong),
+        ),
+    ];
+    for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
+        for (name, req, expected) in &cases {
+            assert_eq!(deny_only_for(kind, req), *expected, "{kind:?}: {name}");
+            assert_ne!(deny_only_for(kind, req), Some(DenyOnly::WristLimit));
+        }
+    }
+}
+
+#[test]
+fn every_phone_reason_wins_over_a_wrist_limit_for_a_watch() {
+    let wide = |s: &str| format!("{s} {}", "a".repeat(130));
+    let cases: Vec<(&str, ApprovalRequestWire, DenyOnly)> = vec![
+        ("too_long", bash(&echo_of(5_000)), DenyOnly::TooLong),
+        (
+            "too_long (a big write)",
+            request(
+                "Write",
+                json!({ "file_path": "/Users/x/repo/a.txt", "content": "x".repeat(5_000) }),
+            ),
+            DenyOnly::TooLong,
+        ),
+        (
+            "hidden_characters",
+            bash("echo a\u{200B}b\necho c"),
+            DenyOnly::HiddenCharacters,
+        ),
+        (
+            "secret",
+            bash(&format!("echo {TOKEN}\necho b")),
+            DenyOnly::Secret,
+        ),
+        (
+            "settings_write",
+            file_tool("Write", "~/.claude/settings.json", CWD, "ask_rule"),
+            DenyOnly::SettingsWrite,
+        ),
+        (
+            "settings_write (a long bash)",
+            bash(&wide("echo x > ~/.claude/settings.json")),
+            DenyOnly::SettingsWrite,
+        ),
+        (
+            "stays_on_host",
+            bash_because("echo a\necho b", "safety_check"),
+            DenyOnly::StaysOnHost,
+        ),
+        (
+            "stays_on_host (sandbox off)",
+            bash_with(&echo_of(130), json!({ "dangerouslyDisableSandbox": true })),
+            DenyOnly::StaysOnHost,
+        ),
+        (
+            "remote_command",
+            bash(&wide("ssh host")),
+            DenyOnly::RemoteCommand,
+        ),
+    ];
+    for (name, req, expected) in cases {
+        assert_eq!(watch_only(&req), Some(expected), "watch: {name}");
+        assert_eq!(only(&req), Some(expected), "phone: {name}");
+    }
+}
+
+#[test]
+fn a_watch_card_for_a_wrist_limited_request_carries_the_whole_display_and_is_safe() {
+    for (name, req) in [
+        ("121 scalars", bash(&echo_of(121))),
+        ("two lines", bash("echo a\necho b")),
+        (
+            "a write",
+            file_tool("Edit", "/Users/x/repo/a.txt", CWD, "ask_rule"),
+        ),
+        ("281 signed", bash_signed_total(281, Fill::Both)),
+    ] {
+        let card = card_for(DeviceKind::Watch, &req);
+        assert_eq!(card.deny_only, Some(DenyOnly::WristLimit), "{name}");
+        assert!(!card.text_omitted, "{name}: only too_long omits text");
+        assert!(!card.display.lines.is_empty(), "{name}");
+        assert!(card_safe(&card), "{name}");
+        assert_eq!(card.card_digest, card_digest(&card), "{name}");
+    }
+}
+
+#[test]
+fn a_watch_card_that_fits_a_wrist_is_allowable_like_a_phone_card() {
+    let req = bash("cargo test --lib");
+    let card = card_for(DeviceKind::Watch, &req);
+    assert_eq!(card.deny_only, None);
+    assert!(!card.text_omitted);
+    assert!(card_safe(&card));
 }

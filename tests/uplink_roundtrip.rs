@@ -1074,7 +1074,7 @@ async fn a_crafted_primary_runs_only_the_six_reads_and_only_for_a_personal_satel
         .enumerate()
         {
             if let Ok(m) = serde_json::from_value::<ClientMsg>(msg) {
-                fake.send(&UplinkFrame::Request { id: format!("bad{i}"), msg: m, device_id: None });
+                fake.send(&UplinkFrame::Request { id: format!("bad{i}"), msg: m, device_id: None, replay_end: false });
             }
         }
         // Bare frames and wrong-direction envelopes are dropped too.
@@ -1088,6 +1088,7 @@ async fn a_crafted_primary_runs_only_the_six_reads_and_only_for_a_personal_satel
         fake.send(&UplinkFrame::Request {
             id: "read1".into(),
             device_id: None,
+            replay_end: false,
             msg: ClientMsg::SessionList { host: None },
         });
         tokio::time::sleep(Duration::from_millis(800)).await;

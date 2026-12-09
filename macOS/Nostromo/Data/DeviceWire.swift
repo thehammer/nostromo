@@ -62,8 +62,8 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         }
     }
 
-    /// Only a phone or an iPad can hold Act.
-    var canHoldAct: Bool { kind == "iphone" || kind == "ipad" }
+    /// A phone, an iPad or an Apple Watch can hold Act (a watch confirms with its own key).
+    var canHoldAct: Bool { kind == "iphone" || kind == "ipad" || kind == "watch" }
 
     /// Whether the daemon's `devices` frame carried a `tier` for this device. A daemon that predates Act sends
     /// none, and raising Act there would do nothing.

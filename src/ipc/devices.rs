@@ -37,8 +37,8 @@ pub const DEVICES_PATH_ENV: &str = "NOSTROMO_DEVICES_PATH";
 pub enum DeviceKind {
     Iphone,
     Ipad,
-    /// An Apple Watch, paired through the phone. Read-only: it never holds Act
-    /// in this version, and it speaks HTTP only (see `watch_http`).
+    /// An Apple Watch, paired through the phone. It may hold Act like a phone
+    /// (its own Secure Enclave key), and it speaks HTTP only (see `watch_http`).
     Watch,
     /// A managed Mac that dials out to this daemon (W10).
     Satellite,
@@ -63,9 +63,19 @@ impl DeviceKind {
         )
     }
 
-    /// May a device of this kind be raised to Act? A phone or an iPad only (a
-    /// watch is read-only until the watch Act slice).
+    /// May a device of this kind be raised to Act? A phone, an iPad or a watch
+    /// (the watch's grant is the phone's, with its own key).
     pub fn can_hold_act(self) -> bool {
+        matches!(
+            self,
+            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
+        )
+    }
+
+    /// A phone or an iPad: the kinds that hold a WebSocket session, that a
+    /// WebSocket `Pair` makes, and that may mint a watch pairing. Never a
+    /// watch (HTTP only), a satellite or an unknown kind.
+    pub fn is_phone_or_ipad(self) -> bool {
         matches!(self, DeviceKind::Iphone | DeviceKind::Ipad)
     }
 }
@@ -726,7 +736,7 @@ impl DeviceRegistry {
         // Only a phone, an iPad or a satellite holds a WebSocket session. A
         // watch speaks HTTP only (`watch_http`), and a kind this daemon does
         // not know is never admitted as a phone.
-        if !d.kind.can_hold_act() && !d.kind.is_satellite() {
+        if !d.kind.is_phone_or_ipad() && !d.kind.is_satellite() {
             return None;
         }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {
@@ -2171,24 +2181,30 @@ mod tests {
     }
 
     #[test]
-    fn only_a_phone_or_an_ipad_can_hold_act_and_only_those_and_a_watch_are_devices() {
+    fn a_phone_an_ipad_and_a_watch_can_hold_act_and_only_a_phone_or_ipad_holds_a_websocket() {
         use DeviceKind::*;
+        // (kind, is_device, can_hold_act, is_phone_or_ipad, is_satellite)
         let table = [
-            (Iphone, true, true, false),
-            (Ipad, true, true, false),
-            (Watch, true, false, false),
-            (Satellite, false, false, true),
-            (Unknown, false, false, false),
+            (Iphone, true, true, true, false),
+            (Ipad, true, true, true, false),
+            (Watch, true, true, false, false),
+            (Satellite, false, false, false, true),
+            (Unknown, false, false, false, false),
         ];
-        for (kind, device, act, satellite) in table {
+        for (kind, device, act, phone, satellite) in table {
             assert_eq!(kind.is_device(), device, "is_device of {kind:?}");
             assert_eq!(kind.can_hold_act(), act, "can_hold_act of {kind:?}");
+            assert_eq!(
+                kind.is_phone_or_ipad(),
+                phone,
+                "is_phone_or_ipad of {kind:?}"
+            );
             assert_eq!(kind.is_satellite(), satellite, "is_satellite of {kind:?}");
         }
     }
 
     #[test]
-    fn a_watch_is_listed_with_the_view_tier_and_cannot_be_raised_to_act() {
+    fn a_watch_is_listed_with_the_view_tier_until_raised_and_its_grant_is_a_phone_s() {
         let (_d, reg) = registry();
         let watch = reg.redeem("Watch", DeviceKind::Watch, None, None).unwrap();
         let (devices, hosts) = reg.summaries(|_| false);
@@ -2202,34 +2218,40 @@ mod tests {
             (wire["kind"].as_str(), wire["tier"].as_str()),
             (Some("watch"), Some("watch"))
         );
+        // Never admitted to a WebSocket session: a watch speaks HTTP only.
+        assert!(reg.admit(&watch.device_id).is_none());
 
         let now = Instant::now();
-        assert_eq!(
-            reg.raise_act(&watch.device_id, now).map(|_| ()),
-            Err(ActGrantError::NotADevice)
-        );
-        assert_eq!(
-            reg.raise_act("Apple Watch", now).map(|_| ()),
-            Err(ActGrantError::NotADevice),
-            "by name too"
-        );
-        assert!(reg.open_offer(&watch.device_id, now).is_none());
-        assert_eq!(reg.act_tier(&watch.device_id, now).0, ActTier::Watch);
-        assert!(reg.act_roster().is_empty());
-        // A confirm for it is refused too, whatever was signed.
+        let (id, raise) = reg
+            .raise_act("Apple Watch", now)
+            .expect("a watch can be raised");
+        assert_eq!(id, watch.device_id);
+        assert_eq!(reg.act_tier(&watch.device_id, now).0, ActTier::Pending);
+        assert!(reg.open_offer(&watch.device_id, now).is_some());
         let key = TestKey::new();
         let public = key.public();
-        let msg = proof::grant_bytes(&watch.device_id, "g", "c", &proof::key_id(&public)).unwrap();
-        assert_eq!(
+        let msg = proof::grant_bytes(
+            &watch.device_id,
+            &raise.grant_id,
+            &raise.challenge,
+            &proof::key_id(&public),
+        )
+        .unwrap();
+        assert!(matches!(
             reg.confirm_act(
                 &watch.device_id,
-                "g",
+                &raise.grant_id,
                 &public.to_b64(),
                 &key.sign(&msg),
                 now
             ),
-            Err(ActGrantError::NotADevice)
-        );
+            Ok(ConfirmOutcome::Confirmed { .. })
+        ));
+        assert_eq!(reg.act_tier(&watch.device_id, now).0, ActTier::Act);
+        let roster = reg.act_roster();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].device_id, watch.device_id);
+        assert_eq!(roster[0].kind, DeviceKind::Watch);
         // It is still a device: revocable, and its token is checked like any other.
         assert_eq!(
             reg.validate(&watch.token),
@@ -2239,16 +2261,27 @@ mod tests {
         );
         reg.revoke(&watch.device_id, RevokedBy::Operator).unwrap();
         assert_eq!(reg.validate(&watch.token), TokenCheck::Revoked);
+        assert!(reg.act_roster().is_empty());
     }
 
     #[test]
-    fn a_watch_that_somehow_holds_an_act_grant_is_still_not_on_the_act_roster() {
+    fn a_watch_that_holds_an_act_grant_is_on_the_act_roster_as_a_watch() {
         let (_d, reg) = registry_from(&[
             ("dev_phone", "iphone", "t-phone", true),
             ("dev_watch", "watch", "t-watch", true),
         ]);
-        let roster: Vec<String> = reg.act_roster().into_iter().map(|e| e.device_id).collect();
-        assert_eq!(roster, vec!["dev_phone".to_string()]);
+        let roster: Vec<(String, DeviceKind)> = reg
+            .act_roster()
+            .into_iter()
+            .map(|e| (e.device_id, e.kind))
+            .collect();
+        assert_eq!(
+            roster,
+            vec![
+                ("dev_phone".to_string(), DeviceKind::Iphone),
+                ("dev_watch".to_string(), DeviceKind::Watch)
+            ]
+        );
     }
 
     #[test]

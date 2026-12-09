@@ -115,6 +115,22 @@
         }
       ],
       "type": "hosts"
+    },
+    {
+      "alert": null,
+      "hosts_accepted": [
+        "kobe"
+      ],
+      "key_id": "Zm9vYmFyYmF6cXV4",
+      "server_time_ms": 1733400001000,
+      "tier": "act",
+      "type": "device_act_state"
+    },
+    {
+      "challenge": "challenge-000000000000000000000000000000000",
+      "expires_at": "2026-11-30T12:10:00Z",
+      "grant_id": "grant-0000000000000000",
+      "type": "device_act_offer"
     }
   ],
   "v": 1

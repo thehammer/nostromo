@@ -760,24 +760,44 @@ impl DeviceHub {
         device_id: &str,
         tx: mpsc::UnboundedSender<ServerMsg>,
     ) -> SenderGuard {
+        let guard = self.attach_quiet_sender(device_id, tx.clone());
+        let _ = tx.send(self.act_state_for(device_id));
+        // A raise that is still open and unconfirmed is offered again: the
+        // operator often raises first and unlocks the phone afterwards.
+        if let Some(offer) = self.act_offer_for(device_id) {
+            let _ = tx.send(offer);
+        }
+        guard
+    }
+
+    /// Keep a sender so what is sent to `device_id` reaches it, without telling
+    /// it anything now: a watch's one HTTP action listens for its own results
+    /// for as long as the guard lives.
+    pub fn attach_quiet_sender(
+        self: &Arc<Self>,
+        device_id: &str,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    ) -> SenderGuard {
         let id = self.sender_ids.fetch_add(1, Ordering::Relaxed);
         self.senders
             .lock()
             .unwrap()
             .entry(device_id.to_string())
             .or_default()
-            .push((id, tx.clone()));
-        let _ = tx.send(self.act_state_for(device_id));
-        // A raise that is still open and unconfirmed is offered again: the
-        // operator often raises first and unlocks the phone afterwards.
-        if let Some(raise) = self.registry.open_offer(device_id, Instant::now()) {
-            let _ = tx.send(offer_msg(raise));
-        }
+            .push((id, tx));
         SenderGuard {
             hub: Arc::clone(self),
             device_id: device_id.to_string(),
             id,
         }
+    }
+
+    /// The offer of a raise still open for `device_id` (the same grant id and
+    /// challenge a connect is given), if any.
+    pub fn act_offer_for(&self, device_id: &str) -> Option<ServerMsg> {
+        self.registry
+            .open_offer(device_id, Instant::now())
+            .map(offer_msg)
     }
 
     /// Send `msg` to every live connection of `device_id`.
@@ -1074,10 +1094,11 @@ impl DeviceHub {
         ) {
             return refuse(ActRefusal::Revoked);
         }
+        // A watch may hold Act, but only a phone or iPad mints a watch.
         let holds_act = self
             .registry
             .kind_of(device_id)
-            .is_some_and(DeviceKind::can_hold_act);
+            .is_some_and(DeviceKind::is_phone_or_ipad);
         let Some(key) = self.registry.act_key(device_id).filter(|_| holds_act) else {
             return refuse(ActRefusal::NotAct);
         };

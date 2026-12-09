@@ -34,6 +34,11 @@ pub enum UplinkFrame {
         msg: ClientMsg,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
+        /// An attach that wants [`UplinkFrame::ReplayEnd`] once its opening
+        /// replay is queued (a watch's one-shot attach). Absent when false, so
+        /// an older satellite reads the frame as it always did.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay_end: bool,
     },
     /// Primary to a **personal** satellite only: a device's signed action
     /// (`DeviceActSend`, `DeviceActStop`) or its status read, from
@@ -45,6 +50,17 @@ pub enum UplinkFrame {
     },
     /// Satellite to primary: where an action stands (`DeviceActResult`).
     ActReply { msg: ServerMsg },
+    /// Primary to satellite: the routed attach `id`, which asked for
+    /// `replay_end`, works out its Act frames now (as at a tick) and sends
+    /// [`UplinkFrame::ReplayEnd`] again after them: a watch reading its open
+    /// attach again is answered what holds now. Ignored for any other read.
+    Look { id: String },
+    /// Satellite to primary: the routed attach `id`, which asked for it
+    /// (`replay_end`), has queued its whole opening replay (the snapshot and
+    /// the first Act frames) ahead of this frame. Internal to the uplink: it is
+    /// an envelope, never a `ServerMsg`, so no device, peer or snapshot can be
+    /// sent it; the primary only completes a watch's attach with it.
+    ReplayEnd { id: String },
 }
 
 impl UplinkFrame {
@@ -57,6 +73,7 @@ impl UplinkFrame {
                 | UplinkFrame::Publish { .. }
                 | UplinkFrame::Reply { .. }
                 | UplinkFrame::ActReply { .. }
+                | UplinkFrame::ReplayEnd { .. }
         )
     }
 }
@@ -84,10 +101,30 @@ mod tests {
             id: "x".into(),
             msg: ClientMsg::Ping,
             device_id: None,
+            replay_end: false,
         };
         assert!(!down.is_from_satellite());
         let json = serde_json::to_string(&down).unwrap();
         assert!(!json.contains("device_id"), "absent when unset: {json}");
+        assert!(!json.contains("replay_end"), "absent when false: {json}");
+        let asked = UplinkFrame::Request {
+            id: "x".into(),
+            msg: ClientMsg::Ping,
+            device_id: None,
+            replay_end: true,
+        };
+        let json = serde_json::to_string(&asked).unwrap();
+        assert!(json.contains(r#""replay_end":true"#), "{json}");
+        let end = UplinkFrame::ReplayEnd { id: "x".into() };
+        assert!(end.is_from_satellite());
+        let look = UplinkFrame::Look { id: "x".into() };
+        assert!(!look.is_from_satellite());
+        assert_eq!(
+            serde_json::to_string(&look).unwrap(),
+            r#"{"uplink":"look","id":"x"}"#
+        );
+        let json = serde_json::to_string(&end).unwrap();
+        assert_eq!(json, r#"{"uplink":"replay_end","id":"x"}"#);
         let act = UplinkFrame::Act {
             id: "x".into(),
             device_id: "dev".into(),

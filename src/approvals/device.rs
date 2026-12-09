@@ -34,6 +34,18 @@ pub const DIGEST_PREFIX: &str = "nostromo-approval-card/1";
 pub const PHONE_MAX_SCALARS: usize = 4_000;
 /// ...and at most this many display lines.
 pub const PHONE_MAX_LINES: usize = 80;
+/// A watch may Allow a Bash command only when it is one line of at most this
+/// many Unicode scalars (for any other tool: every string in its input). The
+/// Apple Watch PRD, decision 3: what a person can read whole on a wrist.
+pub const WATCH_MAX_LINE_SCALARS: usize = 120;
+/// ...and only when everything the signature covers that a person reads (the
+/// display's text, the working folder and every extra's name and value) is at
+/// most this many Unicode scalars together (the Apple Watch PRD, decision 3).
+pub const WATCH_MAX_SIGNED_SCALARS: usize = 280;
+/// The tools that write or edit a file (`Write`, `Edit` and `NotebookEdit` are
+/// [`ToolKind`]s; `MultiEdit` is `Other` by kind, so the names are what is
+/// matched). Never Allow-able from a watch: a file's content is not one line.
+pub const WRIST_FILE_WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
 /// Why a card offers Deny only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -57,6 +69,11 @@ pub enum DenyOnly {
     TooLong,
     /// The text looks like it holds a secret; the card carries it redacted.
     Secret,
+    /// A watch only: the request does not fit a wrist (a command over one
+    /// line or [`WATCH_MAX_LINE_SCALARS`], more than
+    /// [`WATCH_MAX_SIGNED_SCALARS`] signed text, a preview, or a file write).
+    /// The watch app's words are "Too long for your watch".
+    WristLimit,
     #[serde(other)]
     Unknown,
 }
@@ -304,20 +321,31 @@ fn extras_redacted(extras: &[CardExtra]) -> Vec<CardExtra> {
 
 /// Why `req` is Deny-only from a device of `kind` (`None`: Allow once is
 /// offered too). Precedence: `too_long`, `hidden_characters`, `secret`,
-/// `settings_write`, `stays_on_host`, `remote_command`.
+/// `settings_write`, `stays_on_host`, `remote_command`, then, for a watch only,
+/// `wrist_limit`. A request the phone would mark keeps that reason on a watch.
 ///
 /// **The one invariant.** `None` only when the digest covers the exact bytes
 /// the tool will act on and every one of those bytes is sent for display:
 /// the display is the exact rebuild of the request's input (and not the
 /// placeholder for a command too big to show), what the request acts on is
-/// within the limits (measured on the request, not on the display), and every
-/// field outside the display is on the card as an extra or makes the card
-/// Deny-only. Every other path that offers an Allow goes through here.
+/// within the limits (measured on the request, not on the display; a watch's
+/// limits are narrower), and every field outside the display is on the card as
+/// an extra or makes the card Deny-only. Every other path that offers an Allow
+/// goes through here.
 pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<DenyOnly> {
-    // No watch cards in slice 1: a watch row shows nothing whole.
-    let _ = kind;
-    let (scalars, lines) = rules::request_size(req);
     let extras = rules::bash_extras(req);
+    if let Some(why) = phone_deny_only(req, &extras) {
+        return Some(why);
+    }
+    if kind == DeviceKind::Watch && over_wrist_limit(req, &extras) {
+        return Some(DenyOnly::WristLimit);
+    }
+    None
+}
+
+/// The reasons a phone or iPad is shown a request Deny-only, in precedence.
+fn phone_deny_only(req: &ApprovalRequestWire, extras: &[CardExtra]) -> Option<DenyOnly> {
+    let (scalars, lines) = rules::request_size(req);
     if scalar_count(&req.display) > PHONE_MAX_SCALARS
         || req.display.lines.len() > PHONE_MAX_LINES
         || scalars > PHONE_MAX_SCALARS
@@ -336,7 +364,7 @@ pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<Deny
     {
         return Some(DenyOnly::HiddenCharacters);
     }
-    if redactor_changes(req) || extras_redacted(&extras) != extras {
+    if redactor_changes(req) || extras_redacted(extras) != extras {
         return Some(DenyOnly::Secret);
     }
     if req.reason.kind == ReasonKind::SettingsWrite || rules::touches_protected_target(req) {
@@ -352,6 +380,28 @@ pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<Deny
         return Some(DenyOnly::RemoteCommand);
     }
     None
+}
+
+/// Does `req` not fit a wrist? A file write or edit, a preview (`rm`, `rmdir`,
+/// `mv`), a line over [`WATCH_MAX_LINE_SCALARS`] or more than one line, or a
+/// signed text over [`WATCH_MAX_SIGNED_SCALARS`]. Measured on the request with
+/// the phone limits' scalar counting (`chars`).
+fn over_wrist_limit(req: &ApprovalRequestWire, extras: &[CardExtra]) -> bool {
+    if WRIST_FILE_WRITE_TOOLS.contains(&req.tool_name.as_str()) || req.preview.is_some() {
+        return true;
+    }
+    let fits_a_line =
+        |s: &str| !s.contains(['\n', '\r']) && s.chars().count() <= WATCH_MAX_LINE_SCALARS;
+    if !rules::wrist_lines(req).iter().all(|s| fits_a_line(s)) {
+        return true;
+    }
+    let signed = scalar_count(&req.display)
+        + req.cwd.as_deref().map_or(0, |c| c.chars().count())
+        + extras
+            .iter()
+            .map(|e| e.name.chars().count() + e.value.chars().count())
+            .sum::<usize>();
+    signed > WATCH_MAX_SIGNED_SCALARS
 }
 
 /// `display` with the chat redactor applied to its text: lines of plain text

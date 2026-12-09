@@ -1442,6 +1442,7 @@ impl Vouched {
                 approval_cards: true,
             },
             device_id: Some(self.device.clone()),
+            replay_end: false,
         });
     }
 

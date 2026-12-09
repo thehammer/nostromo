@@ -109,6 +109,10 @@ async fn wait_for_replay_to_hold(rig: &Rig, token: &str, ty: &str) {
 /// host connected and was last heard (`hosts`), so those two keys are not
 /// compared; nothing else is normalised.
 fn comparable(mut frame: Value) -> Value {
+    // The device's own Act state carries the server's clock.
+    if frame["type"] == "device_act_state" {
+        frame["server_time_ms"] = Value::Null;
+    }
     if frame["type"] == "hosts" {
         if let Some(hosts) = frame["hosts"].as_array_mut() {
             for h in hosts {
@@ -199,6 +203,8 @@ fn the_watch_list_is_exactly_what_the_store_needs_and_names_no_text_bearing_fram
             "approval_pending",
             "decision_request",
             "decision_resolved",
+            "device_act_offer",
+            "device_act_state",
             "focus_list_resp",
             "focus_registry_updated",
             "hosts",
@@ -215,7 +221,7 @@ fn the_watch_list_is_exactly_what_the_store_needs_and_names_no_text_bearing_fram
         "teri_state",
         "approval_request",
         "session_approval_card",
-        "device_act_offer",
+        "device_act_result",
         "device_watch_pairing",
         "devices",
         "perri_state",
@@ -242,6 +248,14 @@ fn watch_kind(frames: &[Value]) -> std::collections::BTreeSet<String> {
             f
         })
         .filter(|f| WATCH_SNAPSHOT_FRAMES.contains(&f["type"].as_str().unwrap_or("")))
+        // The device's own Act state and offer are about the device, not about
+        // what needs the operator: a phone's is not a watch's.
+        .filter(|f| {
+            !matches!(
+                f["type"].as_str(),
+                Some("device_act_state" | "device_act_offer")
+            )
+        })
         .map(|f| f.to_string())
         .collect()
 }
