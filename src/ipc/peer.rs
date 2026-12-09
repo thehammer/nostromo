@@ -4199,8 +4199,9 @@ mod tests {
         // 130 with `AuthoredPrMarkHandled`.
         // 132 with the two keep-awake verbs.
         // 135 with the device-approvals verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 135);
-        assert_eq!(every_client_msg().len(), 135);
+        // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
+        assert_eq!(CLIENT_MSG_VARIANTS, 136);
+        assert_eq!(every_client_msg().len(), 136);
     }
 
     #[test]

@@ -131,7 +131,10 @@ fn classify(prefix: &[u8]) -> Class {
 
 /// The index just past the blank line that ends a head, if `bytes` has one.
 fn head_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
 }
 
 /// Does a request head name an `Upgrade` header?
@@ -238,9 +241,8 @@ impl Head {
 
 fn is_token(s: &str) -> bool {
     !s.is_empty()
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-        })
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// Parse a head (up to and including the blank line). Strict: ASCII only, CRLF
@@ -472,15 +474,11 @@ async fn handle(
         Ok(n) => n,
         Err(reply) => return Some(reply),
     };
-    let json_type = head
-        .one("content-type")
-        .ok()
-        .flatten()
-        .is_some_and(|v| {
-            v.split(';')
-                .next()
-                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-        });
+    let json_type = head.one("content-type").ok().flatten().is_some_and(|v| {
+        v.split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+    });
     if !json_type {
         return Some(Reply::error(415, "unsupported_media_type"));
     }
@@ -770,7 +768,11 @@ async fn snapshot(hub: &Arc<DeviceHub>, shared: &Arc<WsShared>, device_id: &str)
 /// non-link-local IP of the host's interfaces (IPv4 first); when it is bound to
 /// a specific address, that address only. No host name but `pair_host`. `bound`
 /// unknown: `pair_host` alone.
-pub fn watch_addresses(pair_host: &str, bound: Option<IpAddr>, interfaces: &[IpAddr]) -> Vec<String> {
+pub fn watch_addresses(
+    pair_host: &str,
+    bound: Option<IpAddr>,
+    interfaces: &[IpAddr],
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |s: String| {
         if !s.is_empty() && !out.contains(&s) {
@@ -844,8 +846,14 @@ mod tests {
 
     #[test]
     fn a_watch_target_is_told_from_a_websocket_upgrade_on_its_first_bytes() {
-        assert_eq!(classify(b"POST /v1/watch/snapshot HTTP/1.1\r\n"), Class::WatchPath);
-        assert_eq!(classify(b"GET /v1/watch/snapshot HTTP/1.1\r\n"), Class::WatchPath);
+        assert_eq!(
+            classify(b"POST /v1/watch/snapshot HTTP/1.1\r\n"),
+            Class::WatchPath
+        );
+        assert_eq!(
+            classify(b"GET /v1/watch/snapshot HTTP/1.1\r\n"),
+            Class::WatchPath
+        );
         assert_eq!(classify(b"GET / HTTP/1.1\r\n"), Class::Ws);
         assert_eq!(classify(b"GET /v1/other HTTP/1.1\r\n"), Class::Ws);
         assert_eq!(classify(b"GET /v1/wa"), Class::Undecided);

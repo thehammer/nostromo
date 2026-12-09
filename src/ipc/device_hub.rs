@@ -283,20 +283,18 @@ impl DeviceHub {
             .lock()
             .unwrap()
             .take_watch(code, Instant::now())?;
-        let redeemed = match self.registry.redeem_with_egress(
-            name,
-            DeviceKind::Watch,
-            None,
-            None,
-            None,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("could not save a new device: {e:#}");
-                taken.notify_failed();
-                return Err(PairRefusedReason::Invalid);
-            }
-        };
+        let redeemed =
+            match self
+                .registry
+                .redeem_with_egress(name, DeviceKind::Watch, None, None, None)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("could not save a new device: {e:#}");
+                    taken.notify_failed();
+                    return Err(PairRefusedReason::Invalid);
+                }
+            };
         taken.notify_paired(&redeemed.name, false);
         info!(device = %redeemed.device_id, kind = ?DeviceKind::Watch, "device paired");
         self.broadcast_devices();
@@ -1103,7 +1101,8 @@ impl DeviceHub {
         {
             let now = clock.mono();
             let mut st = self.pair_watch.lock().unwrap();
-            st.seen.retain(|_, at| now.duration_since(*at) < PAIR_WATCH_SEEN_TTL);
+            st.seen
+                .retain(|_, at| now.duration_since(*at) < PAIR_WATCH_SEEN_TTL);
             let key = (device_id.to_string(), proof.action_id.clone());
             if st.seen.contains_key(&key) {
                 return refuse(ActRefusal::Malformed);

@@ -1885,7 +1885,10 @@ where
             let Ok(bytes) = serde_json::to_vec(&msg) else {
                 continue;
             };
-            if write_outbound(&mut writer, &bytes, &conn_key).await.is_err() {
+            if write_outbound(&mut writer, &bytes, &conn_key)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -2071,7 +2074,12 @@ where
                 // checks: a card reaches no other connection's queue).
                 let is_card_for_device = trust == PeerTrust::Paired
                     && matches!(msg, ServerMsg::SessionApprovalCard { .. });
-                let Some(msg) = (if is_card_for_device {
+                // The one outcome a paired phone is told: that of a watch pairing it
+                // asked for (`DeviceActPairWatch`). This queue is its own
+                // connection's, and the pairing table writes only to the issuer.
+                let is_watch_pair_outcome = trust == PeerTrust::Paired
+                    && matches!(msg, ServerMsg::DevicePairOutcome { .. });
+                let Some(msg) = (if is_card_for_device || is_watch_pair_outcome {
                     Some(msg)
                 } else {
                     outbound(trust, msg, &sensitive)

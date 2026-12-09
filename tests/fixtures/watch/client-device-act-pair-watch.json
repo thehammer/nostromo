@@ -1,0 +1,9 @@
+{
+  "type": "device_act_pair_watch",
+  "nonce": "AAECAwQFBgcICQoLDA0ODw",
+  "proof": {
+    "action_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "created_at_ms": 1733400001000,
+    "sig": "MEUCIQDplaceholdersignaturefordecodingtestsonlyAiBwcGxhY2Vob2xkZXI"
+  }
+}

@@ -403,9 +403,7 @@ async fn serve(
         }
         let decided = match bearer(req).map(|t| registry.validate(t)) {
             // A watch's token is for the HTTP path only: no live session.
-            Some(TokenCheck::Active { id })
-                if registry.kind_of(&id) == Some(DeviceKind::Watch) =>
-            {
+            Some(TokenCheck::Active { id }) if registry.kind_of(&id) == Some(DeviceKind::Watch) => {
                 Admission::Rejected("not_paired")
             }
             Some(TokenCheck::Active { id }) => Admission::Paired(id),

@@ -687,6 +687,32 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_is_listed_as_an_apple_watch_on_the_view_tier_and_an_unknown_kind_as_a_device() {
+        let now = Utc::now();
+        let mut watch = summary("Rivera Watch", DeviceKind::Watch);
+        watch.tier = Some(crate::ipc::act::ActTier::Watch);
+        let future = summary("Newcomer", DeviceKind::Unknown);
+        let text = format_device_list(&[watch, future], &[], false, now);
+        let watch_row = text.lines().find(|l| l.contains("Rivera Watch")).unwrap();
+        assert!(watch_row.contains("Apple Watch"), "{text}");
+        assert!(
+            !watch_row.contains("iPhone") && !watch_row.contains("Mac"),
+            "{text}"
+        );
+        let future_row = text.lines().find(|l| l.contains("Newcomer")).unwrap();
+        assert!(future_row.contains("Device"), "{text}");
+        assert!(!future_row.contains("Apple Watch"), "{text}");
+    }
+
+    #[test]
+    fn a_watch_cannot_be_raised_and_the_cli_says_only_a_phone_or_ipad_can_hold_act() {
+        assert_eq!(
+            admin_error_text("not_a_device"),
+            "Only a paired phone or iPad can hold Act."
+        );
+    }
+
+    #[test]
     fn only_a_paired_outcome_exits_zero() {
         assert_eq!(
             outcome_report(PairOutcomeKind::Paired, Some("Kitchen iPad")),
