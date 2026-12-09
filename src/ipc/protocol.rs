@@ -1233,6 +1233,19 @@ pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
 pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
 
+/// The optional capability advertised in `Welcome.features`: for a paired
+/// device, every conversation frame this daemon sends for a session it hosts
+/// itself (`SessionTurns`, `SessionTurnDelta`, `SessionTurnOrigin`,
+/// `SessionApprovalStall`, `SessionQuestionState`) has passed `chat_safe` (the
+/// newest 20 turns, secret redaction, size caps), built-in sessions'
+/// conversations are refused, and a withheld session is answered
+/// `session_attach_refused`. A property of the code, not a setting: announced
+/// unconditionally to every peer kind that receives a features list. A
+/// satellite's routed chats were already redacted before this and are not what
+/// it is about: never key routed behaviour on it. It says nothing about PANE
+/// content (untouched by PR #695).
+pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon takes
 /// `session_commands_get` (answered with `session_commands`), and writes
 /// `local_command` turn origins and slash-command echo turns.

@@ -27,6 +27,9 @@ final class ActFakeTransport: DaemonTransport {
     let frames = PassthroughSubject<HostedServerMsg, Never>()
     /// `Welcome.features` of the primary. Includes "act" unless a test takes it away.
     var features: Set<String> = ["act"]
+    /// True while the transport remakes a link the app ended on purpose.
+    let quietSubject = CurrentValueSubject<Bool, Never>(false)
+    var quietReconnectPublisher: AnyPublisher<Bool, Never> { quietSubject.eraseToAnyPublisher() }
 
     private struct Logged {
         let type: String
