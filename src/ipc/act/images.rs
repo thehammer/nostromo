@@ -479,7 +479,7 @@ mod tests {
         let mut each = png(10, 10);
         each.resize(MAX_TOTAL_IMAGE_BYTES / 2 + 1, 0);
         let w = wire(ImageMediaType::Png, ImageSource::Photo, &each);
-        assert!(check(&[w.clone()]).is_ok());
+        assert!(check(std::slice::from_ref(&w)).is_ok());
         assert_eq!(check(&[w.clone(), w]), Err(ActRefusal::ImageTooLarge));
     }
 
@@ -612,6 +612,6 @@ mod tests {
         assert!(send < 2_300_000);
         assert!(send < crate::ipc::protocol::MAX_FRAME_LEN);
         assert!(send < 8 * 1024 * 1024);
-        assert!(MAX_TOTAL_IMAGE_BYTES <= MAX_IMAGES * MAX_IMAGE_BYTES);
+        const { assert!(MAX_TOTAL_IMAGE_BYTES <= MAX_IMAGES * MAX_IMAGE_BYTES) };
     }
 }
