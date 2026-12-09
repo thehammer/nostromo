@@ -223,6 +223,12 @@ impl Rig {
         Self::build(Duration::from_secs(300), true).await
     }
 
+    /// A sessions rig with explicit WebSocket limits (a watch's attach and act
+    /// ceilings are among them).
+    pub async fn with_sessions_limits(limits: nostromo::ipc::ws::WsLimits) -> Self {
+        Self::build_with(Duration::from_secs(300), true, limits).await
+    }
+
     async fn build(ttl: Duration, sessions: bool) -> Self {
         Self::build_with(ttl, sessions, nostromo::ipc::ws::WsLimits::default()).await
     }

@@ -1,9 +1,10 @@
 # Apple Watch devices
 
 A paired Apple Watch is **its own device**: kind `watch`, its own bearer token, its own row in `nostromo device list`
-and in the Mac's Devices window ("Apple Watch"). It is paired **through the iPhone** and, in this version, it is
-**read-only**: it shows what needs the operator and sends no action. (Act for a watch, with its own Secure Enclave key
-granted the same three steps as a phone's, is a later slice.)
+and in the Mac's Devices window ("Apple Watch"). It is paired **through the iPhone**. On the View tier it shows what
+needs the operator; once it **holds Act** (its own Secure Enclave key, granted in the same three steps as a phone's) it
+is a full approving device for requests that fit a wrist, and a Deny-and-hand-off device for everything else (see
+[Act for a watch](#act-for-a-watch)).
 
 ## The platform constraint
 
@@ -25,8 +26,11 @@ word of such a record is kept in `devices.json` and written back unchanged, so a
 does not erase a newer daemon's kind. Two predicates replace the old "not a satellite" test:
 
 * `is_device()`: iphone, ipad or watch. Listed, revocable, last-seen, read through the sharing rules.
-* `can_hold_act()`: **iphone and ipad only**. A watch cannot be raised to Act (the operator app's `DeviceSetTier` and
-  `nostromo device act` are refused with "Only a paired phone or iPad can hold Act."); it stays on View.
+* `can_hold_act()`: iphone, ipad **and watch**. A watch is raised, confirms, is accepted per Mac, withdrawn and revoked
+  exactly as a phone (below). A satellite or an unknown kind is refused with "Only a paired phone, iPad or Apple Watch
+  can hold Act."
+* `is_phone_or_ipad()`: iphone and ipad only. The kinds that hold a WebSocket session, that a WebSocket `Pair` makes,
+  and that may mint a watch pairing (`device_act_pair_watch`): a watch never adds another watch.
 
 `unknown` may be listed and revoked and nothing else: it is never admitted as a phone, never sent a card, never
 raised, never replaced by a pairing. A pairing replaces a record of the **same kind** only.
@@ -54,7 +58,7 @@ unspecified address, every non-loopback, non-link-local IP of this host's interf
 a specific address, that address only. The same list is in every `/v1/watch/…` answer so the watch can refresh it.
 
 A watch's token is **not** accepted on the WebSocket listener (`Unauthorized not_paired`, close 4001): a watch has no
-live session, only the HTTP snapshot.
+live session, only the HTTP endpoints below.
 
 ## The HTTP surface
 
@@ -66,7 +70,7 @@ WebSocket handshake exactly as before.** The parser is small and strict (ASCII, 
 | Rule | Answer |
 |---|---|
 | any `Origin` header (a browser) | 403 `origin` |
-| target other than `/v1/watch/pair`, `/v1/watch/snapshot` | 404 |
+| target other than `/v1/watch/pair`, `/v1/watch/snapshot`, `/v1/watch/attach`, `/v1/watch/act` | 404 |
 | method other than `POST` | 405 (`Allow: POST`) |
 | `Transfer-Encoding` present, or a malformed or repeated `Content-Length` | 400 |
 | no `Content-Length` | 411 |
@@ -79,9 +83,12 @@ Authentication is `Authorization: Bearer <token>`, never a query string, checked
 WebSocket path. Unknown or missing token: 401 `{"error":"unknown"}`. Revoked: 401 `{"error":"revoked"}` (the watch shows
 "removed"). A valid token of a kind other than `watch`: 403 `{"error":"not_a_watch"}`. Unauthenticated requests (pair,
 and a bad token) count against the same per-address upgrade limiter and unauthenticated slots as a WebSocket upgrade;
-an authenticated watch may make 30 requests a minute (429 with `Retry-After`). An address already over the
+an authenticated watch has **two budgets**: 30 reads a minute (`/v1/watch/snapshot` and `/v1/watch/attach` together,
+`REQUESTS_PER_MINUTE`) and, separately, 30 actions a minute (`/v1/watch/act`, `ACT_REQUESTS_PER_MINUTE`), each 429 with
+`Retry-After` past its limit, so polling can never make the watch's own answer a 429. An address already over the
 unauthenticated limit is refused (429) **before** the token is looked at, so a guesser at the limit cannot tell a right
-token from a wrong one. A reply has a write deadline (the handshake timeout): a client that never reads is cut.
+token from a wrong one. A refusal fails safe: a 429 dispatches nothing, the request stays held, and the Mac (or a
+phone) can still answer it. A reply has a write deadline (the handshake timeout): a client that never reads is cut.
 
 ### `POST /v1/watch/pair`
 
@@ -114,7 +121,9 @@ WebSocket connect replay or live (same `outbound` filter, same sharing rules): w
 phrases; withheld sessions stay agent and host only. A frame type not on `WATCH_SNAPSHOT_FRAMES` is dropped:
 
 `mother_jobs`, `session_list_resp`, `focus_list_resp`, `focus_registry_updated`, `approval_pending`,
-`decision_request` and `decision_resolved` (a satellite's only), and `hosts`.
+`decision_request` and `decision_resolved` (a satellite's only), `hosts`, and the watch's own `device_act_state` and,
+while a raise waits for its confirm, `device_act_offer` (what a phone is told right after `Welcome`; the watch needs
+the grant id and challenge to confirm).
 
 **What the wrist count covers.** The phone's Queue "Needs you" count (`TabBadges.queue`) is built from jobs, approvals
 and held decisions, across the primary and its satellites; that is what a snapshot carries, so the wrist count equals
@@ -122,6 +131,96 @@ the phone's Queue count. It does **not** cover Perri: PRs waiting for the operat
 Perri badge (`TabBadges.perri`), built from `perri_state`, which a snapshot does not carry. A watch that shows
 "0 needs you" says nothing about reviews waiting. No transcripts, pane content, approval cards, Fred, Teri, mail,
 calendar or PR text. Nothing of a snapshot is logged: only a count of frames.
+
+### `POST /v1/watch/attach`
+
+A watch's token; body `{"host": "kobe", "tag": "…"}` (both strings of 1 to 255 bytes, else 400 `malformed`). The
+primary runs **the routed attach a phone's `session_attach {host, tag, approval_cards: true}` gets**, under the watch's
+own device id: the same requester rules, the same router (personal hosts only, a published tag only, the attach rate),
+the same satellite (which decides the gate and the cards per device and per kind, `deny_only_for(Watch, …)`), and the
+same primary checks on every card (the device holds Act now, the host's last report accepts it, `card_safe`, and the wrist rule again, below). It holds
+the attach until the host's **end-of-replay marker** arrives, detaches, and answers 200
+`{"v": 1, "as_of_ms", "complete", "frames": […]}` with only `WATCH_ATTACH_FRAMES`:
+
+`session_device_gate`, `session_approval_card`, `session_approval_stall`, `session_question_state`, and the refusals
+`session_attach_refused` and `host_unavailable`.
+
+**No transcript turns, no tool output, no pane content.** The marker is an uplink envelope,
+`{"uplink": "replay_end", "id"}`, that a satellite sends only for a routed request that asked for it
+(`"replay_end": true` on the `request` envelope, absent otherwise, so an older satellite reads the request as before).
+It follows the attach's snapshot and its first Act frames on the same uplink, so every reply ahead of it is already in
+hand: completion is deterministic, no sleep decides it. It is never a `ServerMsg`, so no device, peer, snapshot or
+broadcast can be sent it. A refusal completes the attach too. `ATTACH_LIMIT` (5 s) is a ceiling only: what arrived is
+answered with `"complete": false` (an older satellite never sends the marker). Nothing of an attach is logged but a
+count of frames.
+
+**Cards only after the marker.** A card is given to the watch only from an attach whose host has sent the marker
+(only a daemon that knows the wrist rule sends it). A host that has not sent one by the first read's ceiling is taken,
+for the rest of that lease, as one that never will: every later read of the lease answers **at once**, `"complete":
+false`, with no cards (it never waits the 5 s again). If such a host sends a marker later after all, the lease is read
+as any other from then on.
+
+**The wrist rule again, on the primary.** Before a card is given to a watch, the primary runs the same rule function
+the host ran (`card_fits_a_wrist`, the wrist row of `deny_only_for`) on the card's own content. A card the host offered
+with Allow that does not fit is given **Deny-only, `wrist_limit`**, every other field as the host sent it (`deny_only`
+is outside the digest, so no signed field changes; the watch still shows the text and can Deny). The primary keeps the
+`(card id, digest)` of each card it gave the watch with Allow, for as long as that attach's lease is open; it refuses a
+watch's `allow_once` for any other card or digest `deny_only` (a closed refusal that already exists), final like every
+refusal, **never forwarded** to the host. A Deny is unaffected, and so is every phone.
+
+**The lease.** The attach is not one-shot: it stays open for `ATTACH_LEASE` (120 s) after the watch's last read of
+that focus, at most `MAX_LEASES_PER_WATCH` (4) per watch (a fifth focus closes the one read longest ago). A later read
+of the same focus reads the open attach and asks the host to look again (`{"uplink": "look", "id"}`, answered by
+another marker); it never re-attaches. Meanwhile the Mac shows the watch as present on that session, for up to 2
+minutes after its last read, and the primary holds the latest card content of the attach in memory for that time
+(never on disk, never logged).
+
+### `POST /v1/watch/act`
+
+A watch's token; the body is **exactly one Act verb**, as the phone sends it, of type `device_act_confirm`,
+`device_act_status`, `device_act_approve` or `device_act_answer` (`WATCH_ACT_VERBS`). Any other type (a message, a
+Stop, a picture, a watch pairing, anything else) is 400 `{"error":"not_allowed"}`; a body that is not one of them
+decoded is 400 `malformed`. The verb goes through **the same `DeviceHub::act_dispatch` a paired WebSocket device's
+verbs take**, as the watch's own record (the device id comes from the token, never from the body): the same signature
+over the watch's own key, the same expiry, rate limits, first-answer-wins, audit and Device activity, and the same
+idempotence (the same signed bytes again are told how the action stands; nothing is applied twice). 200
+`{"v": 1, "as_of_ms", "frames": […], "pending"}`, the frames addressed to that action only (`device_act_state` and any
+`error` for a confirm; the `device_act_result`s of that action id, or of the ids a status names). An approve or answer
+waits for its last word up to `ACT_LIMIT` (8 s), then answers what arrived with `"pending": true`; the watch asks again
+with `device_act_status`. Every refusal and result reads as for the phone.
+
+## Act for a watch
+
+The phone's grant, exactly: raise on the Mac ("Allow Apple Watch to act" in Devices, or `nostromo device act`);
+confirm on the watch with its passcode entered fresh, within 10 minutes (the watch makes its key in its own Secure
+Enclave then; it reads the offer from a snapshot and posts `device_act_confirm` to `/v1/watch/act`); accept on each
+Mac. A second, different key confirming cancels the grant. The phone never signs for the watch. Withdraw and revoke
+apply at once, also to an answer in flight. The roster sent to satellites carries `kind: "watch"`.
+
+**Which requests.** Exactly those the phone could answer (same focus rules, same "Approvals from devices" switch,
+same Deny-only table), narrowed to what fits a wrist: a watch may Allow a request only when the tool is on the watch's
+allow-list (today `Bash` only, below), its command is **one line of at most 120 Unicode scalars**, everything the
+signature covers that a person reads (the display's text, the working folder and every extra's name and value) is **at
+most 280**, and there is **no** `rm` / `rmdir` / `mv` preview. Everything else is Deny-only
+`wrist_limit` on the watch (or the phone's own Deny-only reason, which comes first), which the watch shows as "Too long
+for your watch" with Deny and "Open on iPhone". The answer is the same signed `device_act_approve`, signed with the
+watch's own key; first answer wins; 60 s expiry; a changed or re-issued request cannot be approved; the Mac shows
+"Allowed from Apple Watch · <time>". See the Deny-only table in [device-approvals.md](device-approvals.md#deny-only).
+
+**Tools: an allow-list.** A watch may Allow only a tool on `WATCH_ALLOWABLE_TOOLS`, by exact name: today exactly
+**`Bash`**, the one tool whose whole act the one-line rule shows (its command). Everything else is Deny-only
+`wrist_limit` on a watch, however short: `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, every `mcp__…` tool, any tool
+Claude Code adds later, and any other spelling or casing (`write`, `bash`). A phone's rules are unchanged.
+
+**What the one-line rule does not check.** It measures the command (the display reassembled). A Bash request's other
+values (`timeout`, `run_in_background`, any extra field, shown as extras), the working folder and the JSON keys are
+bounded only by the 280 total, not by the one-line rule. Every limit counts **Unicode scalars**, not drawn width: 120
+wide characters or a combining sequence draw wider than 120 Latin letters.
+
+**Who checks presence.** The daemon cannot tell that a watch is on a wrist, or unlocked, and treats its answer exactly
+like a phone's. Wrist presence is the watch app's job, in a later slice. Until then the guarantees are the watch's own
+key (made in its Secure Enclave when Act was confirmed, signing every answer), the wrist rule (on the host and again on
+the primary) and Deny-only for everything else.
 
 ## Device activity
 
@@ -139,7 +238,18 @@ Install every host's daemon **before** any watch is paired. An older daemon drop
 and an older primary cannot read `devices.json` once a watch record exists: **do not downgrade the primary after
 pairing a watch.**
 
-## This slice sends no action
+### Mixed versions
 
-A watch sends nothing that changes anything: no raise, no confirm, no card, no answer. `deny_only_for` and Act for a
-watch are later slices.
+Install order: **the primary first, then every satellite.** Do not accept an Apple Watch on a Mac whose daemon is
+older (an older satellite has no wrist rule and applies a phone's limits). Do not raise a watch to Act before the watch
+app can show its fingerprint.
+
+The rule when versions are mixed anyway: **the wrist limit is the primary's to keep, whatever a satellite runs.** A
+watch is given cards only from a host that sends the end-of-replay marker; every card is held to the wrist again on
+the primary before the watch sees it; and the primary forwards a watch's Allow only for a card and digest it itself gave
+that watch with Allow. An older satellite therefore yields no cards for a watch (`"complete": false`), and a newer
+satellite that applied a phone's limits yields `wrist_limit` cards that the watch can only Deny.
+
+## What a watch never sends
+
+A message, a Stop, a picture or a watch pairing: `/v1/watch/act` refuses every verb but the four above.

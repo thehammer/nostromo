@@ -36,8 +36,8 @@ use super::{
     ACT_MAX_STATUS_IDS, ACT_OUTSTANDING_TTL,
 };
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
-use crate::ipc::devices::Egress;
-use crate::ipc::protocol::{ClientMsg, HostUnavailableReason, ServerMsg};
+use crate::ipc::devices::{DeviceKind, Egress};
+use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, HostUnavailableReason, ServerMsg};
 use crate::ipc::router::{new_request_id, Bucket, Router, SatelliteRecord, Verdict};
 
 /// How long a status read waits for the satellite's answers.
@@ -158,6 +158,10 @@ pub trait ActHub {
     fn router(&self) -> &Router;
     /// Send `msg` to every live connection of `device_id`.
     fn send_to_device(&self, device_id: &str, msg: ServerMsg);
+    /// Was the watch `device_id` served the card `card_id` with `card_digest`
+    /// as Allow-able by this primary, through its own wrist rule, on an attach
+    /// to `host` that is still open?
+    fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool;
 }
 
 pub struct ActRouter {
@@ -302,6 +306,16 @@ impl ActRouter {
             self.clock.wall_ms(),
         )?;
 
+        // A watch's Allow only for a card this primary served it as Allow-able
+        // after running the wrist rule itself: a satellite on an older daemon
+        // applies a phone's limits, and the wrist limit must not depend on it.
+        // Everything else (a Deny, a phone's Allow) is the satellite's to judge.
+        let wrist_refused = action.approve.is_some_and(|a| {
+            a.answer != DeviceApproveAnswer::Deny
+                && hub.device_kind(device_id) == Some(DeviceKind::Watch)
+                && !hub.wrist_passed(device_id, action.host, a.card_id, a.card_digest)
+        });
+
         let action_id = action.proof.action_id.as_str();
         let now = self.clock.mono();
         let mut st = self.state.lock().unwrap();
@@ -363,6 +377,9 @@ impl ActRouter {
             drop(st);
             info!(%action_id, "a device action sent again: forwarded as it is");
             return self.forward(hub, device_id, action.host, msg);
+        }
+        if wrist_refused {
+            return Err(ActRefusal::DenyOnly);
         }
         st.limits.retain(|_, l| !l.is_idle(now));
         let limits = st

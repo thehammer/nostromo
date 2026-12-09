@@ -304,7 +304,7 @@ pub fn admin_error_text(reason: &str) -> String {
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
         "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
-        "not_a_device" => "Only a paired phone or iPad can hold Act.".to_string(),
+        "not_a_device" => "Only a paired phone, iPad or Apple Watch can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
         "devices_unavailable" => {
@@ -705,10 +705,10 @@ mod tests {
     }
 
     #[test]
-    fn a_watch_cannot_be_raised_and_the_cli_says_only_a_phone_or_ipad_can_hold_act() {
+    fn a_satellite_cannot_be_raised_and_the_cli_names_the_kinds_that_can_hold_act() {
         assert_eq!(
             admin_error_text("not_a_device"),
-            "Only a paired phone or iPad can hold Act."
+            "Only a paired phone, iPad or Apple Watch can hold Act."
         );
     }
 

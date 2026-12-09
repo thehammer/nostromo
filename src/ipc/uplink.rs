@@ -2746,9 +2746,10 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<UplinkFrame>(&t) {
                             Ok(UplinkFrame::Server { msg }) => env.relay.from_primary(msg),
-                            Ok(UplinkFrame::Request { id, msg, device_id }) => {
-                                handle_request_from(env, shared, &mut session.routed, &out_tx, personal, id, msg, device_id);
+                            Ok(UplinkFrame::Request { id, msg, device_id, replay_end }) => {
+                                handle_request_from(env, shared, &mut session.routed, &out_tx, personal, id, msg, device_id, replay_end);
                             }
+                            Ok(UplinkFrame::Look { id }) => session.routed.look(&id),
                             Ok(UplinkFrame::Act { device_id, msg, .. }) => match &session.act_tx {
                                 Some(tx) => {
                                     if tx.try_send((device_id, msg)).is_err() {
@@ -3055,6 +3056,8 @@ fn note_dropped(what: &'static str) {
 #[derive(Default)]
 struct RoutedReads {
     live: HashMap<String, tokio::task::JoinHandle<()>>,
+    /// The attaches that asked for `replay_end`: how to ask one to look again.
+    looks: HashMap<String, mpsc::UnboundedSender<()>>,
 }
 
 impl RoutedReads {
@@ -3062,7 +3065,18 @@ impl RoutedReads {
         if let Some(task) = self.live.remove(id) {
             task.abort();
         }
+        self.looks.remove(id);
         dispatch.close_routed(&format!("uplink:{id}"));
+    }
+
+    /// The primary asks attach `id` to look again (`UplinkFrame::Look`).
+    fn look(&self, id: &str) {
+        match self.looks.get(id) {
+            Some(tx) => {
+                let _ = tx.send(());
+            }
+            None => note_dropped("a look for no attach that asked for one"),
+        }
     }
 
     fn close_all(&mut self, dispatch: &LocalDispatch) {
@@ -3084,7 +3098,7 @@ fn handle_request(
     id: String,
     msg: ClientMsg,
 ) {
-    handle_request_from(env, shared, routed, out, personal, id, msg, None);
+    handle_request_from(env, shared, routed, out, personal, id, msg, None, false);
 }
 
 /// Run one routed read, from paired device `device_id` when the primary names one.
@@ -3098,6 +3112,7 @@ fn handle_request_from(
     id: String,
     msg: ClientMsg,
     device_id: Option<String>,
+    replay_end: bool,
 ) {
     // Only a `personal` satellite answers, and only the six read verbs. A
     // `DecisionAnswer`, `ApprovalAnswer`, `MotherResume`, ... is never run.
@@ -3107,6 +3122,8 @@ fn handle_request_from(
     }
     // A closed id's finished tasks are forgotten.
     routed.live.retain(|_, t| !t.is_finished());
+    let RoutedReads { live, looks } = &mut *routed;
+    looks.retain(|id, _| live.contains_key(id));
     // A bounded id, and a bounded number of open reads. A refusal is answered
     // under the id (a primary that sent a hostile id is not told it back if it
     // is too long to be an id of ours).
@@ -3195,8 +3212,21 @@ fn handle_request_from(
             })
         })
         .flatten();
+    // Only an attach that was served says its replay is queued, and may be
+    // asked to look again.
+    let replay_end = replay_end && attach_tag.is_some() && !refused;
+    let looks = if replay_end {
+        let (tx, rx) = mpsc::unbounded_channel::<()>();
+        routed.looks.insert(id.clone(), tx);
+        Some(rx)
+    } else {
+        routed.looks.remove(&id);
+        None
+    };
     let task = tokio::spawn(serve_routed(RoutedRead {
         rx,
+        replay_end,
+        looks,
         attach_tag,
         is_refused: refused,
         reply_id: id.clone(),
@@ -3216,6 +3246,12 @@ fn handle_request_from(
 struct RoutedRead {
     /// The local connection's frames: what the read produced.
     rx: mpsc::UnboundedReceiver<ServerMsg>,
+    /// Send [`UplinkFrame::ReplayEnd`] once the opening replay is queued (the
+    /// primary asked: a watch's attach).
+    replay_end: bool,
+    /// The primary's asks to look again ([`UplinkFrame::Look`]), each answered
+    /// with fresh Act frames and another `ReplayEnd`; only with `replay_end`.
+    looks: Option<mpsc::UnboundedReceiver<()>>,
     /// The tag of an attach (a live subscription); `None` for a single answer.
     attach_tag: Option<String>,
     /// The request was refused up front: the one frame in `rx` is the refusal.
@@ -3393,6 +3429,8 @@ pub(crate) fn stamp_approval_pending(
 async fn serve_routed(read: RoutedRead) {
     let RoutedRead {
         mut rx,
+        mut replay_end,
+        mut looks,
         attach_tag,
         is_refused,
         reply_id,
@@ -3442,7 +3480,23 @@ async fn serve_routed(read: RoutedRead) {
     // only if the last was long enough ago (the first, and every tick, always
     // do): working it out copies the transcript and reads the broker.
     let mut act_looked: Option<tokio::time::Instant> = None;
+    // A frame or a tick has been handled.
+    let mut woke = false;
     loop {
+        // The opening replay is queued once the frames the attach was opened
+        // with (all in `rx` before this task started) are read and the Act
+        // frames were worked out once: say so, once, if the primary asked.
+        if replay_end && woke && (view.is_none() || act_looked.is_some()) && rx.is_empty() {
+            replay_end = false;
+            if out
+                .try_send(UplinkFrame::ReplayEnd {
+                    id: reply_id.clone(),
+                })
+                .is_err()
+            {
+                note_dropped("a replay end (the uplink's queue is full)");
+            }
+        }
         let frame: Option<ServerMsg> = if attach {
             tokio::select! {
                 m = rx.recv() => match m {
@@ -3453,6 +3507,17 @@ async fn serve_routed(read: RoutedRead) {
                 // A sharing change (a keep, a new mark, the setting) is looked at
                 // at once, not at the next tick.
                 _ = changes.changed() => None,
+                // The primary asks for what holds now: a tick, then the end
+                // marker again once its frames are queued.
+                Some(()) = async {
+                    match looks.as_mut() {
+                        Some(l) => l.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    replay_end = true;
+                    None
+                }
             }
         } else {
             let left = ROUTED_TTL.saturating_sub(started.elapsed());
@@ -3464,6 +3529,7 @@ async fn serve_routed(read: RoutedRead) {
                 None => break,
             }
         };
+        woke = true;
         if let Some(tag) = attach_tag.as_deref() {
             // Still shareable? (Every frame and every tick.)
             let registry = dispatch.focus_registry();
@@ -6433,6 +6499,91 @@ mod tests {
         rig.assert_silent().await;
     }
 
+    /// Every frame sent upward within `wait`, in order.
+    async fn upward_within(rig: &mut RoutedRig, wait: Duration) -> Vec<UplinkFrame> {
+        let mut got = Vec::new();
+        let end = tokio::time::Instant::now() + wait;
+        while let Ok(Some(f)) = tokio::time::timeout_at(end, rig.out_rx.recv()).await {
+            got.push(f);
+        }
+        got
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attach_that_asks_is_told_its_replay_is_queued_once_after_its_frames() {
+        let rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        let (feed, rx) = mpsc::unbounded_channel();
+        let (out, mut out_rx) = mpsc::channel(16);
+        // The attach's opening replay is in the channel before its task runs.
+        feed.send(state_frame()).unwrap();
+        feed.send(state_frame()).unwrap();
+        let _task = tokio::spawn(serve_routed(RoutedRead {
+            rx,
+            replay_end: true,
+            looks: None,
+            attach_tag: Some("cody-b".into()),
+            is_refused: false,
+            reply_id: "w1".into(),
+            out,
+            shared: Arc::clone(&rig.shared),
+            dispatch: rig.env.dispatch.clone(),
+            key: "uplink:w1".into(),
+            view: None,
+        }));
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(out_rx.recv().await.unwrap());
+        }
+        assert!(
+            matches!(&got[0], UplinkFrame::Reply { id, .. } if id == "w1"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[1], UplinkFrame::Reply { id, .. } if id == "w1"),
+            "{got:?}"
+        );
+        assert!(
+            matches!(&got[2], UplinkFrame::ReplayEnd { id } if id == "w1"),
+            "{got:?}"
+        );
+        // A live frame later is a reply, never a second end.
+        feed.send(state_frame()).unwrap();
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        while let Ok(f) = out_rx.try_recv() {
+            assert!(!matches!(f, UplinkFrame::ReplayEnd { .. }), "{f:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attach_that_does_not_ask_or_is_refused_is_never_told_of_a_replay_end() {
+        let mut rig = RoutedRig::new();
+        rig.set_registry(vec![focus("cody-b", "/code/blog")]);
+        rig.attach("p1", "cody-b");
+        handle_request_from(
+            &rig.env,
+            &rig.shared,
+            &mut rig.routed,
+            &rig.out,
+            true,
+            "unknown-focus".into(),
+            ClientMsg::SessionAttach {
+                tag: "nobody".into(),
+                host: None,
+                approval_cards: true,
+            },
+            None,
+            true,
+        );
+        let got = upward_within(&mut rig, Duration::from_millis(2_500)).await;
+        assert!(!got.is_empty(), "the attach was answered");
+        assert!(
+            !got.iter()
+                .any(|f| matches!(f, UplinkFrame::ReplayEnd { .. })),
+            "{got:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_host_that_shares_no_transcripts_refuses_every_attach_but_answers_other_reads() {
         let mut rig = RoutedRig::new();
@@ -6508,6 +6659,8 @@ mod tests {
         let (out, out_rx) = mpsc::channel(out_capacity);
         let task = tokio::spawn(serve_routed(RoutedRead {
             rx,
+            replay_end: false,
+            looks: None,
             attach_tag: Some("cody-b".into()),
             is_refused: false,
             reply_id: "a1".into(),

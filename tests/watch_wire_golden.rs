@@ -16,6 +16,8 @@
 //! `activity-vocabulary.json` fixture is untouched (and pinned by
 //! `tests/act_wire_golden.rs`).
 
+#![recursion_limit = "512"]
+
 use std::path::PathBuf;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -24,7 +26,7 @@ use nostromo::ipc::act::proof::action_bytes;
 use nostromo::ipc::act::rules::body_sha256;
 use nostromo::ipc::act::{ActProof, ActRefusal, ActState, PAIR_WATCH_WORD};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
-use nostromo::ipc::watch_http::WATCH_SNAPSHOT_FRAMES;
+use nostromo::ipc::watch_http::{WATCH_ACT_VERBS, WATCH_ATTACH_FRAMES, WATCH_SNAPSHOT_FRAMES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -36,6 +38,8 @@ const WATCH_FILES: &[&str] = &[
     "server-device-act-result-pair-watch-refused.json",
     "http-pair-response.json",
     "http-snapshot-response.json",
+    "http-attach-response.json",
+    "http-act-response.json",
 ];
 
 fn act_dir() -> PathBuf {
@@ -273,6 +277,16 @@ fn snapshot_frames() -> Vec<ServerMsg> {
                        "connected_since": "2026-11-23T12:00:00Z",
                        "last_seen": "2026-11-23T12:05:00Z"}],
         })),
+        // The watch's own Act grant: where it stands, and the raise it may confirm.
+        frame(json!({
+            "type": "device_act_state", "tier": "act", "key_id": "Zm9vYmFyYmF6cXV4",
+            "hosts_accepted": ["kobe"], "server_time_ms": 1_733_400_001_000u64,
+        })),
+        frame(json!({
+            "type": "device_act_offer", "grant_id": "grant-0000000000000000",
+            "challenge": "challenge-000000000000000000000000000000000",
+            "expires_at": "2026-11-30T12:10:00Z",
+        })),
     ]
 }
 
@@ -313,6 +327,161 @@ fn the_snapshot_answer_is_committed_with_a_frame_of_every_listed_type() {
             "the committed snapshot has no {listed}"
         );
     }
+}
+
+/// What a watch's attach carries for a held request on a Mac: the focus's gate,
+/// the card as a phone is given it, and the stall for the same request.
+fn attach_frames() -> Vec<ServerMsg> {
+    vec![
+        frame(json!({
+            "type": "session_device_gate", "tag": "cody-1", "host": "kobe",
+            "open": true, "approvals": "open",
+        })),
+        frame(json!({
+            "type": "session_approval_card", "tag": "cody-1", "host": "kobe",
+            "card": {
+                "card_id": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc",
+                "stall_id": "G5X3W8X4UJph3MYy",
+                "nonce": "AAECAwQFBgcICQoLDA0ODw",
+                "card_digest": "6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE",
+                "agent": {"name": "Cody"},
+                "tool_name": "Bash", "display_name": "Bash", "tool_kind": "bash",
+                "mcp": null,
+                "display": {
+                    "lines": [{"number": 1, "kind": "command",
+                               "segments": [{"text": "ls -la", "kind": "plain"}]}],
+                    "command_count": 1, "invisible_count": 0, "non_ascii_count": 0,
+                    "unparsed": false,
+                },
+                "text_omitted": false, "extras": [],
+                "cwd": "/Users/rivera/Code/blog",
+                "reason_kind": "ask_rule", "description": "List the files",
+                "preview": null,
+                "created_at_ms": 1_733_400_000_000u64,
+                "deadline_at_ms": 1_733_400_900_000u64,
+                "deny_only": null,
+            },
+        })),
+        frame(json!({
+            "type": "session_approval_stall", "tag": "cody-1", "host": "kobe",
+            "stall_id": "G5X3W8X4UJph3MYy", "tool": "Bash", "target": "ls -la",
+            "state": "waiting",
+        })),
+    ]
+}
+
+#[test]
+fn the_attach_answer_is_committed_with_a_gate_a_card_and_a_stall_and_only_listed_frames() {
+    let answer = json!({
+        "v": 1,
+        "as_of_ms": 1_733_400_001_000u64,
+        "complete": true,
+        "frames": attach_frames(),
+    });
+    check(watch_dir(), "http-attach-response.json", &answer);
+
+    let wire = committed(watch_dir(), "http-attach-response.json");
+    assert_eq!(wire["v"], 1);
+    assert_eq!(wire["complete"], true);
+    let mut seen: Vec<String> = Vec::new();
+    for f in wire["frames"].as_array().unwrap() {
+        let ty = f["type"].as_str().unwrap().to_string();
+        assert!(
+            WATCH_ATTACH_FRAMES.contains(&ty.as_str()),
+            "{ty} is not on the attach list"
+        );
+        // The Swift client decodes each frame as the daemon's own type, and the
+        // frame is the one a phone's attach is given.
+        let decoded: ServerMsg = serde_json::from_value(f.clone())
+            .unwrap_or_else(|e| panic!("{ty} does not decode: {e}"));
+        assert_eq!(
+            &serde_json::to_value(&decoded).unwrap(),
+            f,
+            "{ty} does not round-trip"
+        );
+        assert_eq!(f["host"], "kobe", "{ty}: addressed to the satellite");
+        seen.push(ty);
+    }
+    for needed in [
+        "session_device_gate",
+        "session_approval_card",
+        "session_approval_stall",
+    ] {
+        assert!(seen.iter().any(|t| t == needed), "no {needed} in {seen:?}");
+    }
+}
+
+#[test]
+fn the_act_answer_is_committed_with_the_result_the_watch_waits_for_and_pending_false() {
+    let result = ServerMsg::DeviceActResult {
+        action_id: ACTION_ID.into(),
+        host: "kobe".into(),
+        state: ActState::Answered,
+        reason: None,
+        at_ms: 1_733_400_002_000,
+        server_time_ms: 1_733_400_002_000,
+        by: Some("Apple Watch".into()),
+        choice: Some("allow_once".into()),
+    };
+    let answer = json!({
+        "v": 1,
+        "as_of_ms": 1_733_400_002_000u64,
+        "frames": [result],
+        "pending": false,
+    });
+    check(watch_dir(), "http-act-response.json", &answer);
+
+    let wire = committed(watch_dir(), "http-act-response.json");
+    assert_eq!(wire["v"], 1);
+    assert_eq!(wire["pending"], false);
+    let frames = wire["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 1);
+    for f in frames {
+        let ty = f["type"].as_str().unwrap();
+        assert!(
+            ["device_act_state", "device_act_result", "error"].contains(&ty),
+            "{ty} is not a frame an act is answered with"
+        );
+        let decoded: ServerMsg = serde_json::from_value(f.clone()).unwrap();
+        assert_eq!(&serde_json::to_value(&decoded).unwrap(), f);
+    }
+    assert_eq!(frames[0]["action_id"], ACTION_ID);
+    assert_eq!(frames[0]["state"], "answered");
+    assert_eq!(frames[0]["by"], "Apple Watch");
+    assert_eq!(frames[0]["choice"], "allow_once");
+}
+
+#[test]
+fn every_act_verb_a_watch_may_send_decodes_as_the_daemons_own_client_message() {
+    let proof =
+        json!({"action_id": ACTION_ID, "created_at_ms": CREATED_AT_MS, "sig": PLACEHOLDER_SIG});
+    let bodies = [
+        json!({"type": "device_act_confirm", "grant_id": "grant-0000000000000000",
+               "public_key": "BAAA", "signature": PLACEHOLDER_SIG}),
+        json!({"type": "device_act_status", "host": "kobe", "action_ids": [ACTION_ID]}),
+        json!({"type": "device_act_approve", "host": "kobe", "tag": "cody-1",
+               "card_id": "G5X3W8X4UJph3MYy9hcCffQ4X15WKTlA7eq5Llb_vkc",
+               "card_digest": "6NXjSPaS0aE4SuoZtZCJ0gQ6hCM6xiV_emjjUgPnRVE",
+               "nonce": NONCE, "answer": "allow_once", "proof": proof}),
+        json!({"type": "device_act_answer", "host": "kobe", "tag": "cody-1",
+               "tool_use_id": "toolu_1", "turn_id": "t1", "block_index": 0, "option_index": 1,
+               "option_label": "Postgres", "proof": proof}),
+    ];
+    let mut types: Vec<String> = Vec::new();
+    for body in bodies {
+        let msg: ClientMsg = serde_json::from_value(body.clone())
+            .unwrap_or_else(|e| panic!("{body} does not decode: {e}"));
+        let back = serde_json::to_value(&msg).unwrap();
+        assert_eq!(back["type"], body["type"]);
+        types.push(body["type"].as_str().unwrap().to_string());
+    }
+    types.sort();
+    let mut listed: Vec<String> = WATCH_ACT_VERBS.iter().map(|v| v.to_string()).collect();
+    listed.sort();
+    assert_eq!(
+        types, listed,
+        "the verbs decoded here are the verbs the watch may send"
+    );
 }
 
 // ── no stray files ────────────────────────────────────────────────────────────

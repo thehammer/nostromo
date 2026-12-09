@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use nostromo::ipc::devices::{DeviceKind, Egress, RevokedBy};
 use nostromo::ipc::protocol::ServerMsg;
+use nostromo::ipc::watch_http::{WATCH_ACT_VERBS, WATCH_ATTACH_FRAMES};
 use nostromo::ipc::ws::WsLimits;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
@@ -29,6 +30,8 @@ use watch::*;
 
 const SNAPSHOT: &str = "/v1/watch/snapshot";
 const PAIR: &str = "/v1/watch/pair";
+const ATTACH: &str = "/v1/watch/attach";
+const ACT: &str = "/v1/watch/act";
 
 fn error_of(resp: &Http) -> String {
     resp.error()
@@ -40,7 +43,7 @@ fn error_of(resp: &Http) -> String {
 async fn any_origin_header_is_forbidden_on_every_watch_target() {
     let rig = Rig::new().await;
     let watch = mint_watch(&rig, "Watch");
-    for path in [PAIR, SNAPSHOT, "/v1/watch/nothing"] {
+    for path in [PAIR, SNAPSHOT, ATTACH, ACT, "/v1/watch/nothing"] {
         let req = request_with(
             "POST",
             path,
@@ -77,7 +80,7 @@ async fn a_body_that_is_not_json_is_unsupported_media_type_and_a_json_charset_is
         if let Some(c) = content_type {
             lines.push(c);
         }
-        for path in [PAIR, SNAPSHOT] {
+        for path in [PAIR, SNAPSHOT, ATTACH, ACT] {
             let resp = exchange(rig.ws_port, &request_with("POST", path, &lines, "{}")).await;
             assert_eq!(resp.status, 415, "{path} {content_type:?}: {}", resp.text());
             assert_eq!(error_of(&resp), "unsupported_media_type");
@@ -108,7 +111,7 @@ async fn a_body_that_is_not_json_is_unsupported_media_type_and_a_json_charset_is
 async fn a_request_with_no_content_length_is_length_required() {
     let rig = Rig::new().await;
     let watch = mint_watch(&rig, "Watch");
-    for path in [PAIR, SNAPSHOT] {
+    for path in [PAIR, SNAPSHOT, ATTACH, ACT] {
         let req = request_with(
             "POST",
             path,
@@ -152,7 +155,7 @@ async fn a_chunked_body_or_any_transfer_encoding_is_a_bad_request_and_is_never_r
             &auth,
         ],
     ] {
-        for path in [PAIR, SNAPSHOT] {
+        for path in [PAIR, SNAPSHOT, ATTACH, ACT] {
             let resp = exchange(
                 rig.ws_port,
                 &request_with("POST", path, &lines, "2\r\n{}\r\n0\r\n\r\n"),
@@ -289,7 +292,7 @@ async fn an_unknown_target_is_not_found_and_a_query_string_is_not_a_credential()
 async fn every_method_but_post_is_method_not_allowed_with_an_allow_header_for_a_known_target() {
     let rig = Rig::new().await;
     for method in ["GET", "PUT", "DELETE", "PATCH", "OPTIONS"] {
-        for path in [PAIR, SNAPSHOT] {
+        for path in [PAIR, SNAPSHOT, ATTACH, ACT] {
             let req = request_with(method, path, &["Host: x"], "");
             let resp = exchange(rig.ws_port, &req).await;
             assert_eq!(resp.status, 405, "{method} {path}: {}", resp.text());
@@ -917,4 +920,416 @@ async fn the_pairing_token_is_in_no_log_line_across_a_pairing_and_snapshots() {
         !logs.contains(&phone.minted.token),
         "the phone's token is in the log"
     );
+}
+
+// ── attach and act: the same head rules, and what only they refuse ───────────
+
+/// A phone, iPad or satellite token is never a watch's, on either new target,
+/// and nothing of the body is acted on.
+#[tokio::test]
+async fn attach_and_act_refuse_a_phone_ipad_or_satellite_token_as_not_a_watch() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let ipad = rig
+        .registry
+        .redeem("iPad", DeviceKind::Ipad, None, None)
+        .unwrap();
+    let sat = rig
+        .registry
+        .redeem_with_egress(
+            "kobe",
+            DeviceKind::Satellite,
+            None,
+            Some(Egress::Personal),
+            None,
+        )
+        .unwrap();
+    let attach = json!({"host": "kobe", "tag": "cody-1"}).to_string();
+    let act = json!({"type": "device_act_status", "host": "kobe", "action_ids": []}).to_string();
+    for (what, token) in [
+        ("phone", &phone.token),
+        ("iPad", &ipad.token),
+        ("satellite", &sat.token),
+    ] {
+        for (path, body) in [(ATTACH, &attach), (ACT, &act)] {
+            let resp = exchange(rig.ws_port, &post(path, Some(token), body)).await;
+            assert_eq!(resp.status, 403, "{what} {path}: {}", resp.text());
+            assert_eq!(
+                resp.json(),
+                json!({"error": "not_a_watch"}),
+                "{what} {path}"
+            );
+            assert!(resp.json().get("frames").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn attach_and_act_refuse_a_missing_unknown_or_revoked_token() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let attach = json!({"host": "kobe", "tag": "cody-1"}).to_string();
+    let act = json!({"type": "device_act_status", "host": "kobe", "action_ids": []}).to_string();
+    for (path, body) in [(ATTACH, &attach), (ACT, &act)] {
+        for token in [None, Some("a-bearer-nobody-issued-4417")] {
+            let resp = exchange(rig.ws_port, &post(path, token, body)).await;
+            assert_eq!(resp.status, 401, "{path} {token:?}: {}", resp.text());
+            assert_eq!(resp.json(), json!({"error": "unknown"}), "{path} {token:?}");
+        }
+    }
+    rig.registry
+        .revoke(&watch.device_id, RevokedBy::Operator)
+        .unwrap();
+    for (path, body) in [(ATTACH, &attach), (ACT, &act)] {
+        let resp = exchange(rig.ws_port, &post(path, Some(&watch.token), body)).await;
+        assert_eq!(resp.status, 401, "{path}: {}", resp.text());
+        assert_eq!(resp.json(), json!({"error": "revoked"}), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn attach_and_act_refuse_a_body_over_64_kib_on_its_declared_length() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    for path in [ATTACH, ACT] {
+        let req = request_with(
+            "POST",
+            path,
+            &[
+                "Host: x",
+                "Content-Type: application/json",
+                "Content-Length: 70000",
+                &format!("Authorization: Bearer {}", watch.token),
+            ],
+            "",
+        );
+        let resp = exchange(rig.ws_port, &req).await;
+        assert_eq!(resp.status, 413, "{path}: {}", resp.text());
+        assert_eq!(error_of(&resp), "body_too_large");
+    }
+}
+
+#[test]
+fn the_watch_may_send_exactly_four_act_verbs_and_be_given_six_attach_frame_types() {
+    let mut verbs: Vec<&str> = WATCH_ACT_VERBS.to_vec();
+    verbs.sort_unstable();
+    assert_eq!(
+        verbs,
+        [
+            "device_act_answer",
+            "device_act_approve",
+            "device_act_confirm",
+            "device_act_status"
+        ]
+    );
+    let mut frames: Vec<&str> = WATCH_ATTACH_FRAMES.to_vec();
+    frames.sort_unstable();
+    assert_eq!(
+        frames,
+        [
+            "host_unavailable",
+            "session_approval_card",
+            "session_approval_stall",
+            "session_attach_refused",
+            "session_device_gate",
+            "session_question_state",
+        ]
+    );
+    // Never text: no transcript, no pane, no list of anything.
+    for never in [
+        "session_turns",
+        "session_turn_delta",
+        "session_turn_origin",
+        "pane_content",
+        "welcome",
+    ] {
+        assert!(!frames.contains(&never), "{never} is on the attach list");
+    }
+}
+
+/// Mutation M11: a verb the watch may not send is refused before anything is
+/// decoded or dispatched, whatever it is.
+#[tokio::test]
+async fn act_refuses_every_verb_not_on_the_watch_list_as_not_allowed() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let proof = json!({"action_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+                       "created_at_ms": now_ms(), "sig": "AAAA"});
+    let refused = [
+        json!({"type": "device_act_send", "host": "kobe", "tag": "cody-1", "text": "hi",
+               "proof": proof}),
+        json!({"type": "device_act_stop", "host": "kobe", "tag": "cody-1", "proof": proof}),
+        json!({"type": "device_act_pair_watch", "nonce": fresh_nonce(), "proof": proof}),
+        json!({"type": "session_send", "tag": "cody-1", "text": "hi"}),
+        json!({"type": "session_attach", "tag": "cody-1", "host": "kobe"}),
+        json!({"type": "device_set_tier", "request_id": "r", "device": "x", "tier": "act"}),
+        json!({"type": "device_revoke", "request_id": "r", "device": "x"}),
+        json!({"type": "device_unpair_self"}),
+        json!({"type": "ping"}),
+        json!({"type": "a_verb_no_daemon_has"}),
+        // The type is exact: no case folding, no padding.
+        json!({"type": "Device_Act_Approve"}),
+        json!({"type": "device_act_approve "}),
+    ];
+    for body in refused {
+        let resp = exchange(
+            rig.ws_port,
+            &post(ACT, Some(&watch.token), &body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{body}: {}", resp.text());
+        assert_eq!(resp.json(), json!({"error": "not_allowed"}), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn act_refuses_a_body_that_is_not_one_json_object_or_not_the_verb_it_names() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    for body in [
+        "not json",
+        "[]",
+        "\"x\"",
+        "42",
+        "null",
+        "{",
+        "[{\"type\":\"device_act_status\"}]",
+    ] {
+        let resp = exchange(rig.ws_port, &post(ACT, Some(&watch.token), body)).await;
+        assert_eq!(resp.status, 400, "{body}: {}", resp.text());
+        assert_eq!(error_of(&resp), "malformed", "{body}");
+    }
+    // A listed verb with fields it cannot be decoded from is malformed, and a
+    // body with no type names no verb at all.
+    for body in [
+        json!({"type": "device_act_approve"}),
+        json!({"type": "device_act_status", "host": 7}),
+        json!({"type": "device_act_confirm", "grant_id": "g"}),
+        json!({"type": "device_act_answer", "host": "kobe"}),
+    ] {
+        let resp = exchange(
+            rig.ws_port,
+            &post(ACT, Some(&watch.token), &body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{body}: {}", resp.text());
+        assert_eq!(error_of(&resp), "malformed", "{body}");
+    }
+    let resp = exchange(
+        rig.ws_port,
+        &post(
+            ACT,
+            Some(&watch.token),
+            &json!({"host": "kobe"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 400, "{}", resp.text());
+    assert!(
+        ["malformed", "not_allowed"].contains(&error_of(&resp).as_str()),
+        "{}",
+        resp.text()
+    );
+}
+
+#[tokio::test]
+async fn attach_needs_a_host_and_a_tag_of_one_to_255_bytes_each() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let long = "a".repeat(256);
+    for body in [
+        json!({}),
+        json!({"host": "kobe"}),
+        json!({"tag": "cody-1"}),
+        json!({"host": "", "tag": "cody-1"}),
+        json!({"host": "kobe", "tag": ""}),
+        json!({"host": long, "tag": "cody-1"}),
+        json!({"host": "kobe", "tag": long}),
+        json!({"host": 7, "tag": "cody-1"}),
+        json!({"host": "kobe", "tag": null}),
+        json!({"host": ["kobe"], "tag": "cody-1"}),
+    ] {
+        let resp = exchange(
+            rig.ws_port,
+            &post(ATTACH, Some(&watch.token), &body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{body}: {}", resp.text());
+        assert_eq!(resp.json(), json!({"error": "malformed"}), "{body}");
+    }
+    for body in ["[]", "not json", "null", "\"kobe\""] {
+        let resp = exchange(rig.ws_port, &post(ATTACH, Some(&watch.token), body)).await;
+        assert_eq!(resp.status, 400, "{body}: {}", resp.text());
+        assert_eq!(error_of(&resp), "malformed", "{body}");
+    }
+    // Control: 255 bytes is within bounds (a host nobody runs is simply unavailable).
+    let edge = "a".repeat(255);
+    let resp = exchange(
+        rig.ws_port,
+        &post(
+            ATTACH,
+            Some(&watch.token),
+            &json!({"host": edge, "tag": edge}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+}
+
+#[tokio::test]
+async fn an_attach_to_a_host_that_is_not_connected_is_complete_with_host_unavailable_only() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let started = std::time::Instant::now();
+    let resp = exchange(
+        rig.ws_port,
+        &post(
+            ATTACH,
+            Some(&watch.token),
+            &json!({"host": "nowhere", "tag": "cody-1"}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let body = resp.json();
+    assert_eq!(body["v"], 1);
+    assert!(body["as_of_ms"].as_u64().is_some(), "{body}");
+    assert_eq!(body["complete"], true, "{body}");
+    let frames = body["frames"].as_array().expect("frames");
+    assert_eq!(types_of(frames), ["host_unavailable"], "{body}");
+    assert_eq!(frames[0]["host"], "nowhere");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "an answer that needed no host waited {:?}",
+        started.elapsed()
+    );
+    // Every answer is JSON, no-store, closed.
+    assert_eq!(resp.header("Cache-Control"), Some("no-store"));
+    assert_eq!(resp.header("Connection"), Some("close"));
+}
+
+/// The two things a watch asks for, as bodies the daemon answers at once: an
+/// attach (to a host that is not there) and an act (refused as a bad request:
+/// the count is what is measured, not the verb).
+fn read_and_act_requests(token: &str) -> (Vec<u8>, Vec<u8>) {
+    let attach = post(
+        ATTACH,
+        Some(token),
+        &json!({"host": "nowhere", "tag": "cody-1"}).to_string(),
+    );
+    let act = post(ACT, Some(token), &json!({"type": "ping"}).to_string());
+    (attach, act)
+}
+
+#[tokio::test]
+async fn snapshot_and_attach_share_thirty_reads_a_minute_and_an_answer_is_not_one_of_them() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Busy Watch");
+    let (attach, act) = read_and_act_requests(&watch.token);
+    for n in 1..=15 {
+        assert_eq!(
+            http_snapshot(rig.ws_port, &watch.token).await.status,
+            200,
+            "snapshot {n}"
+        );
+        assert_eq!(
+            exchange(rig.ws_port, &attach).await.status,
+            200,
+            "attach {n}"
+        );
+    }
+    // The thirty-first read is over the budget, whichever kind it is.
+    let resp = exchange(rig.ws_port, &attach).await;
+    assert_eq!(resp.status, 429, "{}", resp.text());
+    assert!(resp.header("Retry-After").is_some());
+    assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 429);
+    // But the watch's answer is still taken: an act is its own budget, so
+    // reading can never make an answer a 429.
+    let resp = exchange(rig.ws_port, &act).await;
+    assert_eq!(resp.status, 400, "answered, not limited: {}", resp.text());
+}
+
+#[tokio::test]
+async fn acts_have_their_own_thirty_a_minute_and_reads_are_still_served_past_them() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Answering Watch");
+    let (attach, act) = read_and_act_requests(&watch.token);
+    for n in 1..=30 {
+        let resp = exchange(rig.ws_port, &act).await;
+        assert_eq!(resp.status, 400, "act {n}: {}", resp.text());
+    }
+    let resp = exchange(rig.ws_port, &act).await;
+    assert_eq!(resp.status, 429, "{}", resp.text());
+    assert!(resp.header("Retry-After").is_some());
+    // Reads are untouched by the acts.
+    assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 200);
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 200);
+}
+
+#[tokio::test]
+async fn one_watchs_budgets_are_not_another_watchs() {
+    let rig = Rig::new().await;
+    let (busy, other) = (mint_watch(&rig, "Busy"), mint_watch(&rig, "Other"));
+    let (attach, act) = read_and_act_requests(&busy.token);
+    for _ in 0..30 {
+        exchange(rig.ws_port, &attach).await;
+        exchange(rig.ws_port, &act).await;
+    }
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 429);
+    assert_eq!(exchange(rig.ws_port, &act).await.status, 429);
+    let (attach, act) = read_and_act_requests(&other.token);
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 200);
+    assert_eq!(exchange(rig.ws_port, &act).await.status, 400);
+}
+
+/// The verbs on the list are dispatched like a paired phone's, so a watch that
+/// does not hold Act is refused the way a phone on Watch is: `not_act`, a
+/// result for its action id, 200 and nothing pending.
+#[tokio::test]
+async fn a_listed_act_verb_from_a_watch_that_does_not_hold_act_is_refused_not_act_with_a_result() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Watch");
+    let id_a = fresh_action_id();
+    let id_b = fresh_action_id();
+    let proof = |id: &str| json!({"action_id": id, "created_at_ms": now_ms(), "sig": "AAAA"});
+    let bodies = [
+        (
+            id_a.clone(),
+            json!({"type": "device_act_approve", "host": "kobe", "tag": "cody-1",
+                   "card_id": "A".repeat(43), "card_digest": "A".repeat(43),
+                   "nonce": "A".repeat(22), "answer": "deny", "proof": proof(&id_a)}),
+        ),
+        (
+            id_b.clone(),
+            json!({"type": "device_act_answer", "host": "kobe", "tag": "cody-1",
+                   "turn_id": "t1", "block_index": 0, "option_index": 0,
+                   "option_label": "Yes", "proof": proof(&id_b)}),
+        ),
+    ];
+    for (id, body) in bodies {
+        let resp = exchange(
+            rig.ws_port,
+            &post(ACT, Some(&watch.token), &body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{body}: {}", resp.text());
+        let answer = resp.json();
+        assert_eq!(answer["v"], 1, "{answer}");
+        assert_eq!(answer["pending"], false, "{answer}");
+        let frames = answer["frames"].as_array().expect("frames");
+        let result = frames
+            .iter()
+            .find(|f| f["type"] == "device_act_result" && f["action_id"] == id.as_str())
+            .unwrap_or_else(|| panic!("no result for {id}: {answer}"));
+        assert_eq!(result["state"], "refused", "{result}");
+        assert_eq!(result["reason"], "not_act", "{result}");
+        // Only what answers the request: never anything else a session writes.
+        for f in frames {
+            assert!(
+                ["device_act_state", "device_act_result", "error"]
+                    .contains(&f["type"].as_str().unwrap_or("?")),
+                "{f}"
+            );
+        }
+    }
 }

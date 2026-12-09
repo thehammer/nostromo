@@ -944,6 +944,13 @@ const APPROVAL_FIXTURES: &[&str] = &[
     "client-device-approvals-set.json",
     "server-device-act-result-approve.json",
     "server-approval-resolved-by-device.json",
+    "approval-card-watch-120.json",
+    "approval-card-watch-121.json",
+    "approval-card-watch-280.json",
+    "approval-card-watch-281.json",
+    "server-session-approval-card-watch-wrist-limit.json",
+    "client-device-act-approve-watch.json",
+    "approve-signed-bytes-watch.json",
 ];
 
 #[tokio::test]

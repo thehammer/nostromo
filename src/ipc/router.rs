@@ -26,7 +26,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use rand::RngCore;
-use tokio::sync::{broadcast, mpsc::UnboundedSender};
+use tokio::sync::{broadcast, mpsc::UnboundedSender, oneshot};
 use tracing::{debug, warn};
 
 use super::chat_safe;
@@ -756,6 +756,9 @@ struct Outstanding {
     approval_cards: bool,
     /// The paired device behind the attach.
     device_id: Option<String>,
+    /// Fired when the host says the attach's opening replay is queued
+    /// ([`UplinkFrame::ReplayEnd`]); only a watch's one-shot attach waits.
+    replay_end: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -1036,6 +1039,49 @@ impl Router {
         now: Instant,
         device_id: Option<&str>,
     ) -> Routed {
+        self.route_inner(host, msg, requester, conn_key, now, device_id, None)
+    }
+
+    /// [`Self::route_for_device`] for a watch's one-shot attach: the same
+    /// routed attach, and the host is asked to say when its opening replay is
+    /// queued; `replay_end` fires then (never a frame to any device).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_watch_attach(
+        &self,
+        host: &str,
+        msg: ClientMsg,
+        requester: &UnboundedSender<ServerMsg>,
+        conn_key: &str,
+        now: Instant,
+        device_id: &str,
+        replay_end: oneshot::Sender<()>,
+    ) -> Routed {
+        if !matches!(msg, ClientMsg::SessionAttach { .. }) {
+            return Routed::NotRoutable;
+        }
+        self.route_inner(
+            host,
+            msg,
+            requester,
+            conn_key,
+            now,
+            Some(device_id),
+            Some(replay_end),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_inner(
+        &self,
+        host: &str,
+        msg: ClientMsg,
+        requester: &UnboundedSender<ServerMsg>,
+        conn_key: &str,
+        now: Instant,
+        device_id: Option<&str>,
+        replay_end: Option<oneshot::Sender<()>>,
+    ) -> Routed {
+        let wants_end = replay_end.is_some();
         let Some(verb) = verb_of(&msg) else {
             return Routed::NotRoutable;
         };
@@ -1114,6 +1160,7 @@ impl Router {
                     id,
                     device_id: None,
                     msg: without_host(msg),
+                    replay_end: false,
                 });
             }
             return Routed::Sent;
@@ -1126,6 +1173,7 @@ impl Router {
                 if let Some(o) = inner.out.get_mut(&existing) {
                     o.approval_cards = wants_cards;
                     o.device_id = device_id.map(String::from);
+                    o.replay_end = replay_end;
                 }
                 existing
             }
@@ -1153,6 +1201,7 @@ impl Router {
                         expires: (verb != Verb::SessionAttach).then(|| now + SINGLE_ANSWER_TTL),
                         approval_cards: wants_cards,
                         device_id: device_id.map(String::from),
+                        replay_end,
                     },
                 );
                 id
@@ -1163,6 +1212,7 @@ impl Router {
                 id: id.clone(),
                 device_id: device_id.map(String::from),
                 msg: without_host(msg),
+                replay_end: wants_end,
             })
             .is_err()
         {
@@ -1193,6 +1243,7 @@ impl Router {
                         id,
                         device_id: None,
                         msg: ClientMsg::SessionDetach { tag, host: None },
+                        replay_end: false,
                     });
                 }
             }
@@ -1359,6 +1410,52 @@ impl Router {
             self.inner.lock().unwrap().out.remove(id);
         }
         Ok(())
+    }
+
+    /// A `replay_end` frame from `record`'s uplink: the attach `id` has queued
+    /// its opening replay. Only for an outstanding attach issued to that same
+    /// host; it fires the waiter, if one waits, and is never delivered as a
+    /// frame.
+    pub fn accept_replay_end(&self, record: &SatelliteRecord, id: &str) -> Result<(), ReplyDrop> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.out.get_mut(id) else {
+            return Err(ReplyDrop::UnknownId);
+        };
+        if entry.host != record.name {
+            return Err(ReplyDrop::ForeignHost);
+        }
+        if entry.verb != Verb::SessionAttach {
+            return Err(ReplyDrop::WrongVariant);
+        }
+        if let Some(waiter) = entry.replay_end.take() {
+            let _ = waiter.send(());
+        }
+        Ok(())
+    }
+
+    /// Ask the host of `conn_key`'s routed attach (a watch's, which asked for
+    /// `replay_end`) to work out its Act frames now and say again when they
+    /// are queued; `replay_end` fires then. `false`: no such attach (gone).
+    pub fn look_again(&self, conn_key: &str, replay_end: oneshot::Sender<()>) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((id, host)) = inner
+            .out
+            .iter()
+            .find(|(_, o)| o.verb == Verb::SessionAttach && o.conn_key == conn_key)
+            .map(|(id, o)| (id.clone(), o.host.clone()))
+        else {
+            return false;
+        };
+        let Some(up) = inner.hosts.get(&host) else {
+            return false;
+        };
+        if up.tx.send(UplinkFrame::Look { id: id.clone() }).is_err() {
+            return false;
+        }
+        if let Some(o) = inner.out.get_mut(&id) {
+            o.replay_end = Some(replay_end);
+        }
+        true
     }
 
     /// Is `id` an outstanding attach on `host`?
