@@ -1268,12 +1268,14 @@ extension DaemonStore {
             .sink { [weak actions] phase, gate in
                 actions?.update(chatCurrent: phase == .live, gateOpen: gate)
             }
+        let imagesFeed = created.$deviceImageLimits
+            .sink { [weak actions] limits in actions?.update(imageLimits: limits) }
         let turnsFeed = created.$turns
             .sink { [weak actions] turns in actions?.reconcile(turns: turns) }
         let gate = created.$approvalsGate
             .dropFirst()
             .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
-        hostedChat = (created, actions, [link, feed, turnsFeed, gate])
+        hostedChat = (created, actions, [link, feed, imagesFeed, turnsFeed, gate])
         return (created, actions)
     }
 

@@ -5,6 +5,7 @@
 // (reason, text back in the box, Retry).
 
 import Foundation
+import CoreGraphics
 
 /// Why a message was not sent, in the phone's terms (`ActCopy.text(for:host:device:)` words it).
 public enum NotSentReason: Equatable {
@@ -23,6 +24,9 @@ public enum NotSentReason: Equatable {
     case fileMention
     case tooLong
     case empty
+    case tooManyImages
+    case imageTooLarge
+    case imageUnreadable
 
     /// The daemon's `ActRefusal` as the phone reads it. A reason it cannot name is "could not deliver".
     init(refusal: ActRefusalReason?) {
@@ -39,6 +43,9 @@ public enum NotSentReason: Equatable {
         case .fileMention:                 self = .fileMention
         case .stoppedOnHost:               self = .stoppedOnHost
         case .mayHaveReached:              self = .mayHaveReached
+        case .tooManyImages:               self = .tooManyImages
+        case .imageTooLarge:               self = .imageTooLarge
+        case .imageUnreadable:             self = .imageUnreadable
         case .sessionEnded, .notAnswerable, .malformed, .unknown, nil,
              .approvalsOff, .requestChanged, .timedOut, .denyOnly, .notPending:
             self = .couldNotDeliver
@@ -64,15 +71,34 @@ public enum SendState: Equatable {
     }
 }
 
+/// What the row draws of one picture of a message: never its bytes.
+public struct OutgoingImage: Equatable {
+    public let thumbnail: CGImage
+    public let byteCount: Int
+    public let source: ImageSource
+
+    public init(thumbnail: CGImage, byteCount: Int, source: ImageSource) {
+        self.thumbnail = thumbnail
+        self.byteCount = byteCount
+        self.source = source
+    }
+
+    init(_ prepared: PreparedImage) {
+        self.init(thumbnail: prepared.thumbnail, byteCount: prepared.byteCount, source: prepared.source)
+    }
+}
+
 /// One message the operator sent from the device.
 public struct OutgoingMessage: Identifiable, Equatable {
     /// The action id.
     public let id: String
     public let text: String
+    /// The pictures it carries (thumbnails and sizes only).
+    public internal(set) var images: [OutgoingImage] = []
     /// When the operator tapped Send, on the monotonic clock.
     public let tappedAt: ContinuousClock.Instant
     /// The signed action as it goes (and as Retry sends it again).
-    public let envelope: ActEnvelope
+    public internal(set) var envelope: ActEnvelope
     public internal(set) var state: SendState
     /// Whether the signed action ever went onto the socket.
     public internal(set) var transmitted: Bool

@@ -112,25 +112,84 @@ final class ActViewModelsTests: XCTestCase {
     // MARK: - Composer: Send enabled
 
     func testSendIsEnabledForSendableTextWithNothingInFlightAndNoPrompt() {
-        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", sendInFlight: false, unlocking: false))
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, sendInFlight: false, unlocking: false))
     }
 
     func testSendIsDisabledWhileASendIsInFlight() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: true, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, sendInFlight: true, unlocking: false))
     }
 
     func testSendIsDisabledWhileTheSessionIsUnlocking() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: false, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, sendInFlight: false, unlocking: true))
     }
 
     func testSendIsDisabledWhenBothAreTrue() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", sendInFlight: true, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, sendInFlight: true, unlocking: true))
     }
 
     func testSendStaysDisabledForUnsendableTextWhateverElseIsTrue() {
         for draft in ["", "   ", "/clear", String(repeating: "a", count: 8_001)] {
-            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, sendInFlight: false, unlocking: false), "\"\(draft.prefix(10))\"")
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: false, sendInFlight: false, unlocking: false), "\"\(draft.prefix(10))\"")
         }
+    }
+
+    // MARK: - Composer: Send enabled with pictures
+
+    func testSendIsEnabledForPicturesAloneWithABlankBox() {
+        for draft in ["", "   ", "\n\t "] {
+            XCTAssertTrue(ComposerRules.sendEnabled(draft: draft, hasImages: true, sendInFlight: false, unlocking: false),
+                          "\"\(draft)\"")
+        }
+    }
+
+    func testSendIsEnabledForPicturesWithSendableText() {
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "what is this?", hasImages: true, sendInFlight: false, unlocking: false))
+    }
+
+    func testPicturesDoNotMakeTextThatCannotBeSentSendable() {
+        for draft in ["/clear", "  /compact", String(repeating: "a", count: 8_001)] {
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, sendInFlight: false, unlocking: false),
+                           "\"\(draft.prefix(10))\"")
+        }
+    }
+
+    func testPicturesDoNotSwitchSendOnWhileASendIsInFlightOrThePromptIsUp() {
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, sendInFlight: true, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, sendInFlight: false, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: true, sendInFlight: true, unlocking: true))
+    }
+
+    func testABlankBoxWithNoPicturesStaysOff() {
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: false, sendInFlight: false, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "  \n", hasImages: false, sendInFlight: false, unlocking: false))
+    }
+
+    func testTextThatCanBeSentIsStillSendableWithNoPictures() {
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, sendInFlight: false, unlocking: false))
+    }
+
+    // MARK: - Pictures: words
+
+    func testThePictureCountIsSaidInTheSingularAndThePlural() {
+        XCTAssertEqual(PictureCountText.text(1), "1 picture")
+        XCTAssertEqual(PictureCountText.text(2), "2 pictures")
+        XCTAssertEqual(PictureCountText.text(3), "3 pictures")
+    }
+
+    func testTheWordsAboutPicturesAreExactAndTheDevicesNameIsNotInThem() {
+        XCTAssertEqual(ActCopy.text(for: .tooManyImages, host: "studio", device: "Ada's iPhone"),
+                       "At most 3 pictures in one message")
+        XCTAssertEqual(ActCopy.text(for: .imageTooLarge, host: "studio", device: "Ada's iPhone"),
+                       "Too large for studio: send fewer pictures")
+        XCTAssertEqual(ActCopy.text(for: .imageUnreadable, host: "studio", device: "Ada's iPhone"),
+                       "studio couldn't read a picture")
+        XCTAssertEqual(ActCopy.couldNotReadPicture, "Couldn't read that picture")
+        XCTAssertEqual(ActCopy.pictureTooLarge, "That picture is too large to send")
+        XCTAssertEqual(ActCopy.atMostThreePictures, "At most 3 pictures in one message")
+        XCTAssertEqual(ActCopy.picturesTooLargeTogether, "These pictures are too large together: remove one")
+        XCTAssertEqual(ActCopy.couldNotCaptureScreen, "Couldn't capture the screen")
+        XCTAssertEqual(ActCopy.attachPicture, "Attach a picture")
+        XCTAssertEqual(ActCopy.imageOnlyText, "(image attached)")
     }
 
     // MARK: - Composer: notice

@@ -274,6 +274,8 @@ FOCUS_LIST = os.path.join(VIEWS_DIR, "FocusListView.swift")
 
 COMPOSER_VIEW = os.path.join(VIEWS_DIR, "HostedChatComposer.swift")
 OUTGOING_ROW = os.path.join(VIEWS_DIR, "OutgoingMessageRow.swift")
+IMAGE_TRAY = os.path.join(VIEWS_DIR, "ComposerImageTray.swift")
+ATTACH_BUTTON = os.path.join(VIEWS_DIR, "ComposerAttachButton.swift")
 STALL_CARD = os.path.join(VIEWS_DIR, "ApprovalStallCard.swift")
 APPROVAL_CARD = os.path.join(VIEWS_DIR, "ApprovalCardView.swift")
 APPROVAL_READER = os.path.join(VIEWS_DIR, "ApprovalReaderView.swift")
@@ -314,7 +316,10 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot"},
-    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
+    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray"},
+    # The picture tray (Remove is the only control) and the attach button (picture in, never a send).
+    "ComposerImageTray.swift": {"imageTray", "removeImage"},
+    "ComposerAttachButton.swift": {"attachAvailability", "sendInFlight", "imageLimits", "imageTray", "attach"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
     "AskQuestionPrompt.swift": set(),
@@ -332,6 +337,7 @@ ACT_VIEW_FILES = {
     "HostedChatView.swift": CHAT_VIEW, "TranscriptBlocks.swift": TRANSCRIPT_BLOCKS,
     "AskQuestionPrompt.swift": ASK_QUESTION, "HostedChatComposer.swift": COMPOSER_VIEW,
     "OutgoingMessageRow.swift": OUTGOING_ROW, "ApprovalStallCard.swift": STALL_CARD,
+    "ComposerImageTray.swift": IMAGE_TRAY, "ComposerAttachButton.swift": ATTACH_BUTTON,
     "ApprovalCardView.swift": APPROVAL_CARD, "ApprovalReaderView.swift": APPROVAL_READER,
     "SendingUnlockedBar.swift": UNLOCKED_BAR, "ActGrantSheet.swift": GRANT_SHEET,
 }

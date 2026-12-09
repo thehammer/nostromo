@@ -27,6 +27,20 @@ public struct ActEnvelope: Equatable {
     public let createdAtMs: UInt64
     let message: Message
 
+    /// Whether the envelope still holds picture bytes (only while the message may be retried).
+    public var carriesImageData: Bool {
+        if case .send(let send) = message { return send.images?.isEmpty == false }
+        return false
+    }
+
+    /// The same envelope without picture bytes: what stays once nothing can be re-sent.
+    public func withoutImageData() -> ActEnvelope {
+        guard case .send(var send) = message, send.images != nil else { return self }
+        send.images = nil
+        return ActEnvelope(kind: kind, host: host, tag: tag, actionId: actionId, createdAtMs: createdAtMs,
+                           message: .send(send))
+    }
+
     enum Message: Equatable {
         case send(ClientDeviceActSend)
         case stop(ClientDeviceActStop)
@@ -82,16 +96,30 @@ public final class DeviceActClient {
         return nil
     }
 
+    /// Whether the primary takes pictures in a send (`Welcome.features` lists `device_act_images_v1`).
+    public var primaryServesImages: Bool { transport.features.contains(ActClient.imagesFeature) }
+
     /// Whether the primary serves the Act verbs at all.
     public var primaryServesAct: Bool { transport.features.contains(ActClient.feature) }
 
     // MARK: - Signing
 
-    func signSend(host: String, tag: String, text: String, signer: any ActSigner) throws -> ActEnvelope {
-        let (id, at, sig) = try sign(.send, host: host, tag: tag, body: ActProof.sendBody(text: text), signer: signer)
+    /// A send. With pictures it is kind `send_images` (the signature covers each picture's digest);
+    /// without, exactly the text-only send of before.
+    func signSend(host: String, tag: String, text: String, images: [PreparedImage] = [],
+                  signer: any ActSigner) throws -> ActEnvelope {
+        let kind: ActKind = images.isEmpty ? .send : .sendImages
+        let body = images.isEmpty ? ActProof.sendBody(text: text)
+                                  : ActProof.sendImagesBody(text: text, images: images)
+        let (id, at, sig) = try sign(kind, host: host, tag: tag, body: body, signer: signer)
         let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
-        return ActEnvelope(kind: .send, host: host, tag: tag, actionId: id, createdAtMs: at,
-                           message: .send(ClientDeviceActSend(host: host, tag: tag, text: text, proof: proof)))
+        let wireImages: [ClientDeviceActImage]? = images.isEmpty ? nil : images.map {
+            ClientDeviceActImage(mediaType: $0.mediaType, source: $0.source.rawValue,
+                                 data: $0.data.base64EncodedString())
+        }
+        return ActEnvelope(kind: kind, host: host, tag: tag, actionId: id, createdAtMs: at,
+                           message: .send(ClientDeviceActSend(host: host, tag: tag, text: text,
+                                                              images: wireImages, proof: proof)))
     }
 
     func signStop(host: String, tag: String, turnId: String?, signer: any ActSigner) throws -> ActEnvelope {
@@ -189,6 +217,8 @@ public final class DeviceActClient {
 enum ActClient {
     /// `Welcome.features` entry of a primary that serves the Act verbs.
     static let feature = "act"
+    /// `Welcome.features` entry of a primary that takes pictures in a send.
+    static let imagesFeature = "device_act_images_v1"
     /// The daemon answers at most this many ids in one status read.
     static let statusBatch = 20
 }

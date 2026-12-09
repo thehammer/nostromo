@@ -51,6 +51,26 @@ public final class HostedChatActions: ObservableObject {
         case unavailable(SendAvailability)
         /// A send of this box is already unlocking, signing or being transmitted: nothing was done.
         case busy
+        /// Pictures are in the tray but this primary or host no longer takes them: nothing was done.
+        case imagesUnavailable(AttachAvailability)
+    }
+
+    /// Whether a picture may be attached to this box now, and if not, why.
+    public enum AttachAvailability: Equatable {
+        case ok
+        /// The primary's Welcome does not list the picture feature.
+        case primaryTooOld
+        /// The focus's device gate carries no `images` (the host's daemon is too old).
+        case hostTooOld
+        /// Sending itself is not available (the box shows why).
+        case sendUnavailable(SendAvailability)
+    }
+
+    /// What `attach(_:)` did.
+    public enum AttachOutcome: Equatable {
+        case attached
+        case unavailable(AttachAvailability)
+        case refused(TrayRefusal)
     }
 
     /// What `answer(question:option:)` did.
@@ -66,6 +86,11 @@ public final class HostedChatActions: ObservableObject {
     @Published public var draft: String {
         didSet { if draft != oldValue { drafts?.save(host: host, tag: tag, text: draft) } }
     }
+    /// The pictures waiting for Send. Kept per focus like the draft (it survives a width-class change),
+    /// in memory only: `ActDraftStore` never sees it.
+    @Published public private(set) var imageTray = ImageTray()
+    /// What pictures this focus's host takes, from its latest device gate (nil: none).
+    @Published public private(set) var imageLimitsWire: ImageLimitsWire?
     /// The Stop of this focus that is under way or last finished.
     @Published public private(set) var stopProgress: ControlProgress?
     /// Where each answer sent from here stands.
@@ -110,6 +135,9 @@ public final class HostedChatActions: ObservableObject {
     /// Questions whose answer is between the tap and its transmit (or drop).
     private var answersInFlight: Set<QuestionKey> = []
     private var retired = false
+    /// The pictures of each message that may still be retried (or that went back to the tray while
+    /// it can be), by action id. Dropped as soon as the message cannot be retried.
+    private var pictureStash: [String: [PreparedImage]] = [:]
     /// What each control action (Stop, answer) was for.
     private var controls: [String: ControlTarget] = [:]
     /// Stops and answers that were sent and not answered when the link dropped.
@@ -185,6 +213,33 @@ public final class HostedChatActions: ObservableObject {
         return .ok
     }
 
+    /// Whether a picture may be attached: the primary and the host both take pictures, and sending is open.
+    public var attachAvailability: AttachAvailability {
+        let availability = canSend
+        if availability != .ok { return .sendUnavailable(availability) }
+        if !actClient.primaryServesImages { return .primaryTooOld }
+        if imageLimitsWire == nil { return .hostTooOld }
+        return .ok
+    }
+
+    /// The limits a picture is prepared and the tray held to: the smaller of the gate's and the Kit's.
+    public var imageLimits: DeviceImageLimits { DeviceImageLimits(gate: imageLimitsWire) }
+
+    /// Puts a prepared picture in the tray. Attaching never sends.
+    @discardableResult
+    public func attach(_ prepared: PreparedImage) -> AttachOutcome {
+        let availability = attachAvailability
+        guard availability == .ok else { return .unavailable(availability) }
+        imageTray.limits = imageLimits
+        if let refusal = imageTray.add(prepared) { return .refused(refusal) }
+        return .attached
+    }
+
+    /// The operator removed a picture from the tray.
+    public func removeImage(at index: Int) {
+        imageTray.remove(at: index)
+    }
+
     /// The primary's clock now, in ms (what a card's deadline is measured on).
     public var primaryNowMs: UInt64 { clock.createdAtMs() }
 
@@ -232,6 +287,13 @@ public final class HostedChatActions: ObservableObject {
     // MARK: - Feeding
 
     /// `DaemonStore` tells whether the chat is current and its device gate open.
+    /// `DaemonStore` tells what pictures the focus's host takes (the gate's `images`).
+    public func update(imageLimits: ImageLimitsWire?) {
+        guard imageLimitsWire != imageLimits else { return }
+        imageLimitsWire = imageLimits
+        imageTray.limits = self.imageLimits
+    }
+
     public func update(chatCurrent: Bool, gateOpen: Bool) {
         if self.chatCurrent != chatCurrent { self.chatCurrent = chatCurrent }
         if self.gateOpen != gateOpen { self.gateOpen = gateOpen }
@@ -301,14 +363,29 @@ public final class HostedChatActions: ObservableObject {
     public func send(text: String) -> SendStart {
         let availability = canSend
         guard availability == .ok else { return .unavailable(availability) }
-        if let problem = Self.problem(with: text) { return .invalid(problem) }
+        let pictures = imageTray.images
+        var outgoing = text
+        if pictures.isEmpty {
+            if let problem = Self.problem(with: text) { return .invalid(problem) }
+        } else {
+            let attach = attachAvailability
+            guard attach == .ok else { return .imagesUnavailable(attach) }
+            // Only pictures: the message's text is the Mac's own "(image attached)".
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                outgoing = ActCopy.imageOnlyText
+            } else if let problem = Self.problem(with: text) {
+                return .invalid(problem)
+            }
+        }
         // One send at a time: a second tap while the first is unlocking, signing or going out would
         // mint a second action id (at-most-once does not cover two ids).
         guard !sendInFlight else { return .busy }
         sendInFlight = true
         let tapped = clock.now()
+        let typed = text
         session.perform({ [weak self] signer in
-            await self?.transmitNew(text: text, tappedAt: tapped, signer: signer)
+            await self?.transmitNew(typed: typed, text: outgoing, pictures: pictures, tappedAt: tapped,
+                                    signer: signer)
             self?.sendInFlight = false
         }, onDrop: { [weak self] in self?.sendInFlight = false })
         return .started
@@ -340,6 +417,7 @@ public final class HostedChatActions: ObservableObject {
     /// Removes a message from the list (the operator dismisses it).
     public func discard(id: String) {
         messages.removeAll { $0.id == id }
+        releaseImageData()
     }
 
     // MARK: - Stop and answer
@@ -661,6 +739,8 @@ public final class HostedChatActions: ObservableObject {
         approvalProgress = [:]
         approvalSends = [:]
         sendInFlight = false
+        imageTray.clear()
+        pictureStash = [:]
         // A draft set to blank would remove its entry; the file itself is the store's to wipe.
         draft = ""
     }
@@ -674,13 +754,18 @@ public final class HostedChatActions: ObservableObject {
         return !retired && session.isUnlocked && clock.isWithinWindow(since: tappedAt) && canSend == .ok
     }
 
-    private func transmitNew(text: String, tappedAt: ContinuousClock.Instant, signer: any ActSigner) async {
+    private func transmitNew(typed: String, text: String, pictures: [PreparedImage],
+                             tappedAt: ContinuousClock.Instant, signer: any ActSigner) async {
         guard await mayProceed(tappedAt: tappedAt) else { return }
-        guard let envelope = try? actClient.signSend(host: host, tag: tag, text: text, signer: signer) else { return }
-        messages.append(OutgoingMessage(id: envelope.actionId, text: text, tappedAt: tappedAt,
+        guard let envelope = try? actClient.signSend(host: host, tag: tag, text: text, images: pictures,
+                                                     signer: signer) else { return }
+        messages.append(OutgoingMessage(id: envelope.actionId, text: text,
+                                        images: pictures.map(OutgoingImage.init), tappedAt: tappedAt,
                                         envelope: envelope, state: .sending, transmitted: false, inDoubt: false))
+        if !pictures.isEmpty { pictureStash[envelope.actionId] = pictures }
         trimMessages()
-        if draft == text { draft = "" }
+        if draft == typed { draft = "" }
+        if !pictures.isEmpty, imageTray.images == pictures { imageTray.clear() }
         transmit(envelope, id: envelope.actionId)
     }
 
@@ -700,6 +785,7 @@ public final class HostedChatActions: ObservableObject {
         messages[index].inDoubt = false
         // It is going again: the text is no longer waiting in the box.
         if draft == messages[index].text { draft = "" }
+        if let pictures = pictureStash[id], !pictures.isEmpty, imageTray.images == pictures { imageTray.clear() }
         transmit(messages[index].envelope, id: id)
     }
 
@@ -720,6 +806,28 @@ public final class HostedChatActions: ObservableObject {
         // "May have reached": the message may already be in. Its text stays out of the box.
         guard reason != .mayHaveReached else { return }
         if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { draft = messages[index].text }
+        // The pictures go back the same way, to an empty tray.
+        let id = messages[index].id
+        if imageTray.isEmpty, let pictures = pictureStash[id] {
+            imageTray.limits = imageLimits
+            for picture in pictures { imageTray.add(picture) }
+        }
+        // Past the window the same envelope can never go again: its bytes are not kept.
+        if reason == .expired { messages[index].envelope = messages[index].envelope.withoutImageData() }
+        releaseImageData()
+    }
+
+    /// The picture bytes live only in the envelope (and the stash) of a message that may still be
+    /// retried: one that is Delivered or Taken back, or gone, keeps none.
+    private func releaseImageData() {
+        for i in messages.indices where messages[i].envelope.carriesImageData {
+            switch messages[i].state {
+            case .delivered, .takenBack: messages[i].envelope = messages[i].envelope.withoutImageData()
+            case .sending, .queued, .notSent: break
+            }
+        }
+        let retriable = Set(messages.filter { $0.envelope.carriesImageData }.map(\.id))
+        pictureStash = pictureStash.filter { retriable.contains($0.key) }
     }
 
     private func finishDeliveredMessages() {
@@ -737,7 +845,10 @@ public final class HostedChatActions: ObservableObject {
                 if movedPast || arrived >= Self.turnsBeforeUnmatchedIsFinished { finished.insert(message.id) }
             }
         }
-        if !finished.isEmpty { messages.removeAll { finished.contains($0.id) } }
+        if !finished.isEmpty {
+            messages.removeAll { finished.contains($0.id) }
+            releaseImageData()
+        }
     }
 
     private func firstFreeSlot(for text: String, device: String) -> Slot? {
@@ -755,6 +866,7 @@ public final class HostedChatActions: ObservableObject {
         while messages.count > Self.maxMessages, let old = messages.firstIndex(where: { $0.state.isTerminal }) {
             messages.remove(at: old)
         }
+        releaseImageData()
     }
 
     // MARK: - Private: results
@@ -791,6 +903,7 @@ public final class HostedChatActions: ObservableObject {
         case .stopped, .notRunning, .answered, .answeredElsewhere:
             break
         }
+        releaseImageData()
     }
 
     /// `bad_proof` reads to the operator as "has not accepted this device" (the plan's words), but

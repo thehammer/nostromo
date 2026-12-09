@@ -47,6 +47,9 @@ public enum ActCopy {
     public static func fileMentionsStay(_ host: String) -> String { "File mentions stay on \(host)" }
     public static let tooLong = "Too long to send"
     public static let emptyMessage = "Nothing to send"
+    public static let tooManyPictures = "At most 3 pictures in one message"
+    public static func picturesTooLarge(host: String) -> String { "Too large for \(host): send fewer pictures" }
+    public static func pictureUnreadable(host: String) -> String { "\(host) couldn't read a picture" }
     /// The box's place while the conversation is still loading.
     public static let loading = "Loading"
     /// The primary does not serve Act, or Act cannot be used for a reason with no sentence of its own.
@@ -70,6 +73,9 @@ public enum ActCopy {
         case .fileMention:       return fileMentionsStay(host)
         case .tooLong:           return tooLong
         case .empty:             return emptyMessage
+        case .tooManyImages:     return tooManyPictures
+        case .imageTooLarge:     return picturesTooLarge(host: host)
+        case .imageUnreadable:   return pictureUnreadable(host: host)
         }
     }
 
@@ -97,6 +103,40 @@ public enum ActCopy {
     public static let anotherDeviceConfirmed = "Another device confirmed this grant"
     public static let grantContested = "Two devices answered the same request, so Act was switched off. Ask again on your Mac."
     public static let grantLapsed = "The request to allow sending was not confirmed in time."
+}
+
+// MARK: - Pictures
+
+extension ActCopy {
+    /// The text of a message that is only pictures (the Mac's own `imageOnlyText`).
+    public static let imageOnlyText = "(image attached)"
+    public static let attachPicture = "Attach a picture"
+    public static let attachThisScreen = "This screen"
+    public static let attachFromPhotos = "Choose from Photos"
+    public static let attachPaste = "Paste"
+    public static let removePicture = "Remove"
+
+    // What the phone says itself, before anything is sent.
+    public static let couldNotReadPicture = "Couldn't read that picture"
+    public static let pictureTooLarge = "That picture is too large to send"
+    public static let atMostThreePictures = "At most 3 pictures in one message"
+    public static let picturesTooLargeTogether = "These pictures are too large together: remove one"
+    public static let couldNotCaptureScreen = "Couldn't capture the screen"
+
+    /// The sentence for a picture the pipeline or the tray refused.
+    public static func text(for error: PrepareError) -> String {
+        switch error {
+        case .unreadable: return couldNotReadPicture
+        case .tooLarge:   return pictureTooLarge
+        }
+    }
+
+    public static func text(for refusal: TrayRefusal) -> String {
+        switch refusal {
+        case .tooMany:          return atMostThreePictures
+        case .tooLargeTogether: return picturesTooLargeTogether
+        }
+    }
 }
 
 // MARK: - Answering a tool-permission prompt

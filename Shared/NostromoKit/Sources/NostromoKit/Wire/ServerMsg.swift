@@ -205,7 +205,8 @@ public enum ServerMsg {
     /// A tool-permission prompt waits on the host, or was answered there. Read-only.
     case sessionApprovalStall(SessionApprovalStallWire)
     /// Whether the attached focus takes device messages right now.
-    case sessionDeviceGate(tag: String, open: Bool, approvals: ApprovalsGate = .unknown)
+    case sessionDeviceGate(tag: String, open: Bool, approvals: ApprovalsGate = .unknown,
+                           images: ImageLimitsWire? = nil)
     /// A waiting tool-permission prompt as a device may answer it (sent only to a device that asked
     /// with `approval_cards`).
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
@@ -522,10 +523,14 @@ public struct DaemonTurn: Codable {
     /// sent it. Nil for a turn typed on the host, for an older daemon and for a value that is not
     /// a device description: it never costs the turn.
     public let sentFrom:    SentFrom?
+    /// How many pictures the message of this turn came with (0: none, an older daemon). Only the
+    /// count: the bytes are never sent back.
+    public let imageCount:  Int
 
     public init(id: String, userInput: String, timestamp: String?, blocks: [DaemonTurnBlock],
                 isComplete: Bool, origin: TurnOriginWire? = nil, userParts: [String] = [],
-                sentFrom: SentFrom? = nil) {
+                sentFrom: SentFrom? = nil, imageCount: Int = 0) {
+        self.imageCount = imageCount
         self.id = id
         self.userInput = userInput
         self.timestamp = timestamp
@@ -545,6 +550,7 @@ public struct DaemonTurn: Codable {
         case origin
         case userParts  = "user_parts"
         case sentFrom   = "sent_from"
+        case imageCount = "image_count"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -557,6 +563,7 @@ public struct DaemonTurn: Codable {
         try c.encodeIfPresent(origin, forKey: .origin)
         try c.encode(userParts, forKey: .userParts)
         try c.encodeIfPresent(sentFrom, forKey: .sentFrom)
+        if imageCount > 0 { try c.encode(imageCount, forKey: .imageCount) }
     }
 
     public init(from decoder: Decoder) throws {
@@ -568,7 +575,8 @@ public struct DaemonTurn: Codable {
                   isComplete: try c.decode(Bool.self, forKey: .isComplete),
                   origin: (try? c.decodeIfPresent(TurnOriginWire.self, forKey: .origin)) ?? nil,
                   userParts: (try? c.decodeIfPresent([String].self, forKey: .userParts)) ?? [],
-                  sentFrom: (try? c.decodeIfPresent(SentFrom.self, forKey: .sentFrom)) ?? nil)
+                  sentFrom: (try? c.decodeIfPresent(SentFrom.self, forKey: .sentFrom)) ?? nil,
+                  imageCount: max(0, (try? c.decodeIfPresent(Int.self, forKey: .imageCount)) ?? 0))
     }
 }
 
@@ -577,14 +585,14 @@ extension DaemonTurn {
     func appending(_ block: DaemonTurnBlock) -> DaemonTurn {
         DaemonTurn(id: id, userInput: userInput, timestamp: timestamp,
                    blocks: blocks + [block], isComplete: isComplete, origin: origin,
-                   userParts: userParts, sentFrom: sentFrom)
+                   userParts: userParts, sentFrom: sentFrom, imageCount: imageCount)
     }
 
     /// Return a copy with `isComplete` set to `true`.
     func completed() -> DaemonTurn {
         DaemonTurn(id: id, userInput: userInput, timestamp: timestamp,
                    blocks: blocks, isComplete: true, origin: origin, userParts: userParts,
-                   sentFrom: sentFrom)
+                   sentFrom: sentFrom, imageCount: imageCount)
     }
 }
 

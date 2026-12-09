@@ -161,7 +161,7 @@ final class ApprovalCardTests: XCTestCase {
         for item in items {
             let frame = ServerMsg.decodeHosted(from: try JSONSerialization.data(withJSONObject: item))
             XCTAssertEqual(frame.host, "kobe")
-            guard case .sessionDeviceGate(let tag, let open, let approvals) = frame.msg else {
+            guard case .sessionDeviceGate(let tag, let open, let approvals, _) = frame.msg else {
                 XCTFail("a gate frame decoded as something else")
                 continue
             }
@@ -182,7 +182,7 @@ final class ApprovalCardTests: XCTestCase {
 
         let frame = ServerMsg.decodeHosted(from: try JSONSerialization.data(withJSONObject: item))
 
-        guard case .sessionDeviceGate(_, _, let approvals) = frame.msg else { return XCTFail("not a gate") }
+        guard case .sessionDeviceGate(_, _, let approvals, _) = frame.msg else { return XCTFail("not a gate") }
         XCTAssertEqual(approvals, .unknown)
     }
 

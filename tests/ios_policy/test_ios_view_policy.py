@@ -1131,7 +1131,11 @@ def check_region_container_reuses_the_shared_tab_strip(files):
 
 #: UIKit-backed views that are never pane content, so never inside a Hudson
 #: RegionContainer. Every other one must honour Hudson's isFrontmostPane.
-PLATFORM_VIEW_OUTSIDE_PANES_ALLOWLIST = ("QRScannerView.swift",)
+PLATFORM_VIEW_OUTSIDE_PANES_ALLOWLIST = (
+    "QRScannerView.swift",
+    # An empty, touch-less view that only reads its own `window` (the composer's "This screen").
+    "WindowProbe.swift",
+)
 
 _PLATFORM_VIEW_RE = re.compile(r"\bUIView(Controller)?Representable\b")
 

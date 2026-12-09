@@ -36,6 +36,9 @@ STALL = os.path.join(VIEWS, "ApprovalStallCard.swift")
 ASK = os.path.join(VIEWS, "AskQuestionPrompt.swift")
 GRANT = os.path.join(VIEWS, "ActGrantSheet.swift")
 BLOCKS = os.path.join(VIEWS, "TranscriptBlocks.swift")
+IMAGE_TRAY = os.path.join(VIEWS, "ComposerImageTray.swift")
+ATTACH = os.path.join(VIEWS, "ComposerAttachButton.swift")
+CAPTURE = os.path.join(APP_DIR, "ScreenCapture.swift")
 
 # Hidden ways to act on a view that are not a visible control.
 HIDDEN_ACTIONS = re.compile(
@@ -46,6 +49,14 @@ HIDDEN_ACTIONS = re.compile(
 LOGGING = re.compile(r"\bprint\(|\bdebugPrint\(|\bNSLog\(|\bos_log\(|\bLogger\(|\bdump\(|\bos\.Logger\b")
 PASTEBOARD = re.compile(r"\bUIPasteboard\b|\bNSPasteboard\b|\.pasteboard\b|\bUIMenuController\b"
                         r"|\bUIActivityViewController\b|\bShareLink\b|\.copyable\b")
+# Where a picture may come from: only the composer's attach views and the capture file name these.
+PASTE_BUTTON = re.compile(r"\bPasteButton\b")
+PHOTOS_PICKER = re.compile(r"\bPhotosPicker\b|\.photosPicker\b")
+DRAW_HIERARCHY = re.compile(r"\bdrawHierarchy\b")
+# Nothing is written to the photo library, and no picker or library permission is asked for.
+PHOTO_LIBRARY = re.compile(r"\bUIImageWriteToSavedPhotosAlbum\b|\bPHPhotoLibrary\b|\bPHAssetChangeRequest\b"
+                           r"|\bUIImagePickerController\b|\bphotoLibrary:")
+PICTURE_VIEW_FILES = ("ComposerAttachButton.swift", "ComposerImageTray.swift", "ScreenCapture.swift")
 KEY_LOADING = re.compile(r"\bSecureEnclaveActKeyStore\b|\bActKeyStore\b|\bLAContext\b|\bkeyStore\b")
 
 
@@ -335,7 +346,8 @@ def composer_violations(source):
         out.append("sendEnabled is not ComposerRules.sendEnabled(...)")
     else:
         args = re.sub(r"\s+", " ", definition.group(1))
-        for arg in ("draft: actions.draft", "sendInFlight: actions.sendInFlight", "unlocking: actions.isUnlocking"):
+        for arg in ("draft: actions.draft", "hasImages: !actions.imageTray.isEmpty",
+                    "sendInFlight: actions.sendInFlight", "unlocking: actions.isUnlocking"):
             if arg not in args:
                 out.append("sendEnabled is not given %s" % arg)
     shortcuts = re.findall(r"\.keyboardShortcut\(", code)
@@ -455,6 +467,56 @@ def pasteboard_violations(files):
     return out
 
 
+def picture_source_violations(files):
+    """`files`: (name, source). `PasteButton` and `PhotosPicker` / `.photosPicker` are named only in
+    ComposerAttachButton.swift, `drawHierarchy` only in ScreenCapture.swift; nothing writes to the photo
+    library, asks for its permission (`photoLibrary:`), or opens a camera."""
+    out = []
+    for name, source in files:
+        code = code_of(source)
+        for rule, home, what in ((PASTE_BUTTON, "ComposerAttachButton.swift", "PasteButton"),
+                                 (PHOTOS_PICKER, "ComposerAttachButton.swift", "a photos picker"),
+                                 (DRAW_HIERARCHY, "ScreenCapture.swift", "drawHierarchy")):
+            if name != home:
+                out += ["%s names %s: %r" % (name, what, m.group(0)) for m in rule.finditer(code)]
+        out += ["%s touches the photo library or camera: %r" % (name, m.group(0))
+                for m in PHOTO_LIBRARY.finditer(code)]
+    return out
+
+
+def attach_violations(source):
+    """The attach button: shown only when the Kit says pictures can be attached, off while a send is in
+    flight; the screen is captured in exactly one place, and that is reached only after the popover has
+    gone (from `popoverDismissed`, which runs when the popover's content disappears)."""
+    code = code_of(source)
+    out = []
+    if not re.search(r"if\s+actions\.attachAvailability\s*==\s*\.ok\s*\{", code):
+        out.append("the attach button is not shown only when attachAvailability == .ok")
+    if not re.search(r"\.disabled\(\s*actions\.sendInFlight\s*\)", code):
+        out.append("the attach button is not disabled while a send is in flight")
+    if not re.search(r"\.presentationCompactAdaptation\(\s*\.popover\s*\)", code):
+        out.append("the menu is not a popover on iPhone")
+    if not re.search(r"\.onDisappear\(\s*perform:\s*popoverDismissed\s*\)", code):
+        out.append("nothing runs when the popover has gone")
+    if len(re.findall(r"\bScreenCapture\.capture\(", code)) != 1:
+        out.append("expected one ScreenCapture.capture( call")
+    capture = re.search(r"func captureScreen\(\)\s*\{", code)
+    dismissed = re.search(r"func popoverDismissed\(\)\s*\{", code)
+    if not capture or not dismissed:
+        return out + ["captureScreen() or popoverDismissed() is missing"]
+    cap_end = balanced(code, capture.end() - 1)
+    dis_end = balanced(code, dismissed.end() - 1)
+    call = re.search(r"\bScreenCapture\.capture\(", code)
+    if not (capture.end() <= call.start() < cap_end):
+        out.append("the capture is taken outside captureScreen()")
+    users = [m.start() for m in re.finditer(r"\bcaptureScreen\(\)", code) if m.start() != capture.start() + len("func ")]
+    if len(users) != 1 or not (dismissed.end() <= users[0] < dis_end):
+        out.append("captureScreen() is called other than from popoverDismissed()")
+    if any(m.start() < dis_end and m.start() > dismissed.start() for m in re.finditer(r"showingMenu\s*=\s*true", code)):
+        out.append("popoverDismissed() reopens the menu")
+    return out
+
+
 def key_loading_violations(files):
     """No view or app file loads, creates or names the key store: the fingerprint comes from the Kit."""
     return ["%s names %r" % (name, m.group(0)) for name, source in files for m in KEY_LOADING.finditer(code_of(source))]
@@ -562,6 +624,24 @@ class RealTreeTests(unittest.TestCase):
         files = app_files()
         self.assertTrue(any("UIPasteboard" in s for _n, s in files), "the scan is stale: no pasteboard use found")
         self.assertEqual(pasteboard_violations(files), [])
+
+    def test_a_picture_comes_in_only_through_the_attach_views_and_never_leaves(self):
+        files = app_files()
+        self.assertTrue(any("PasteButton" in s for _n, s in files), "the scan is stale: no PasteButton found")
+        self.assertTrue(any("drawHierarchy" in s for _n, s in files), "the scan is stale: no capture found")
+        self.assertEqual(picture_source_violations(files), [])
+        self.assertEqual(attach_violations(_read(ATTACH)), [])
+
+    def test_the_picture_views_have_no_hidden_action_no_log_and_no_write_to_the_actions(self):
+        for name, path in (("ComposerAttachButton.swift", ATTACH), ("ComposerImageTray.swift", IMAGE_TRAY),
+                           ("ScreenCapture.swift", CAPTURE)):
+            self.assertEqual(hidden_action_violations(name, _read(path)), [], name)
+            self.assertEqual(logging_violations(name, _read(path)), [], name)
+            self.assertEqual(writes_to_actions_violations(name, _read(path)), [], name)
+
+    def test_the_picture_row_and_chip_have_no_hidden_action(self):
+        self.assertEqual(hidden_action_violations("OutgoingMessageRow.swift", _read(ROW)), [])
+        self.assertEqual(hidden_action_violations("TranscriptBlocks.swift", _read(BLOCKS)), [])
 
     def test_no_view_loads_the_key(self):
         self.assertEqual(key_loading_violations(app_files()), [])
@@ -845,6 +925,61 @@ class PasteboardBitesTests(unittest.TestCase):
     def test_bites_on_other_ways_to_share_the_text(self):
         for bad in ("ShareLink(item: message.text)", "x.copyable([message.text])", "UIActivityViewController(activityItems: [t], applicationActivities: nil)"):
             self.assertTrue(pasteboard_violations(self.files(**{"OutgoingMessageRow.swift": _read(ROW) + "\nlet v = %s\n" % bad})), bad)
+
+
+class PictureBitesTests(unittest.TestCase):
+    def files(self, **overrides):
+        base = dict(app_files())
+        base.update(overrides)
+        return sorted(base.items())
+
+    def test_bites_on_a_paste_button_a_picker_or_a_capture_in_another_file(self):
+        for name, source, bad in (
+                ("HostedChatComposer.swift", _read(COMPOSER), "PasteButton(supportedContentTypes: [.image]) { _ in }"),
+                ("HostedChatView.swift", _read(CHAT_VIEW), "x.photosPicker(isPresented: $p, selection: $s)"),
+                ("OutgoingMessageRow.swift", _read(ROW), "PhotosPicker(selection: $s) { Text(\"x\") }"),
+                ("ComposerAttachButton.swift", _read(ATTACH), "w.drawHierarchy(in: b, afterScreenUpdates: true)"),
+                ("TranscriptBlocks.swift", _read(BLOCKS), "w.drawHierarchy(in: b, afterScreenUpdates: true)")):
+            self.assertTrue(picture_source_violations(self.files(**{name: source + "\nlet v = %s\n" % bad})), name)
+
+    def test_bites_on_a_write_to_the_photo_library_or_a_library_permission(self):
+        real = _read(ATTACH)
+        for bad in ("UIImageWriteToSavedPhotosAlbum(i, nil, nil, nil)", "PHPhotoLibrary.shared()",
+                    "x.photosPicker(isPresented: $p, selection: $s, photoLibrary: .shared())"):
+            self.assertTrue(picture_source_violations(self.files(**{"ComposerAttachButton.swift": real + "\nlet v = %s\n" % bad})), bad)
+
+    def test_bites_on_the_pasteboard_in_the_attach_views(self):
+        for name, source in (("ComposerAttachButton.swift", _read(ATTACH)), ("ScreenCapture.swift", _read(CAPTURE))):
+            self.assertTrue(pasteboard_violations(self.files(**{name: source + "\nlet v = UIPasteboard.general.image\n"})), name)
+
+    def test_bites_when_attach_is_shown_without_the_capability(self):
+        real = _read(ATTACH)
+        self.assertTrue(attach_violations(real.replace("if actions.attachAvailability == .ok {", "if true {")))
+        self.assertTrue(attach_violations(real.replace(".disabled(actions.sendInFlight)", "")))
+
+    def test_bites_when_the_capture_is_taken_before_the_popover_closed(self):
+        real = _read(ATTACH)
+        self.assertTrue(attach_violations(real.replace(
+            "thisScreen: { pending = .screen; showingMenu = false },",
+            "thisScreen: { captureScreen(); showingMenu = false },")))
+        self.assertTrue(attach_violations(real.replace(".onDisappear(perform: popoverDismissed)", "")))
+        self.assertTrue(attach_violations(real + "\nextension ComposerAttachButton { func f(w: UIWindow) { _ = ScreenCapture.capture(window: w) } }\n"))
+
+    def test_bites_on_a_hidden_way_to_attach(self):
+        real = _read(ATTACH)
+        for bad in (".contextMenu { }", ".onLongPressGesture { }", ".onDrop(of: [], isTargeted: nil) { _, _ in true }",
+                    ".keyboardShortcut(\"v\", modifiers: .command)", ".onTapGesture { }"):
+            self.assertTrue(hidden_action_violations("ComposerAttachButton.swift", real + "\nlet v = x%s\n" % bad), bad)
+        tray = _read(IMAGE_TRAY)
+        self.assertTrue(hidden_action_violations("ComposerImageTray.swift", tray + "\nlet v = x.contextMenu { }\n"))
+
+    def test_bites_on_a_log_of_a_picture(self):
+        for name, source in (("ComposerAttachButton.swift", _read(ATTACH)), ("ScreenCapture.swift", _read(CAPTURE))):
+            self.assertTrue(logging_violations(name, source + "\nfunc f() { print(prepared.byteCount) }\n"), name)
+
+    def test_the_composer_must_pass_whether_pictures_wait(self):
+        real = _read(COMPOSER)
+        self.assertTrue(composer_violations(real.replace("hasImages: !actions.imageTray.isEmpty", "hasImages: true")))
 
 
 class KeyLoadingBitesTests(unittest.TestCase):

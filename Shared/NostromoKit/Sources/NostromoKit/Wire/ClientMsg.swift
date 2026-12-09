@@ -511,8 +511,18 @@ struct ClientDeviceActSend: Codable, Equatable {
     let host: String
     let tag: String
     let text: String
+    /// Nil for a text-only send: the key is then not on the wire at all.
+    var images: [ClientDeviceActImage]?
     let proof: ActProofWire
-    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, text, proof }
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, text, images, proof }
+}
+
+/// One picture of a send: `data` is standard padded base64 of the JPEG.
+struct ClientDeviceActImage: Codable, Equatable {
+    let mediaType: String
+    let source: String
+    let data: String
+    enum CodingKeys: String, CodingKey { case mediaType = "media_type", source, data }
 }
 
 struct ClientDeviceActAnswer: Codable, Equatable {

@@ -58,6 +58,8 @@ public final class HostedChatStore: ObservableObject {
     /// Whether this device may answer a prompt of the focus. Unknown (an older daemon says nothing)
     /// is closed.
     @Published public private(set) var approvalsGate: ApprovalsGate = .unknown
+    /// What pictures the focus's host takes (the gate's `images`); nil when it takes none or says nothing.
+    @Published public private(set) var deviceImageLimits: ImageLimitsWire?
     /// Waiting prompts as cards, oldest first (then by arrival). A re-sent card replaces its old one;
     /// a card ends with its stall's approval or denial. Empty unless this device asked for cards.
     @Published public private(set) var approvalCards: [ApprovalCardWire] = []
@@ -268,16 +270,18 @@ public final class HostedChatStore: ObservableObject {
             let old = turns[i]
             turns[i] = DaemonTurn(id: old.id, userInput: old.userInput, timestamp: old.timestamp,
                                   blocks: old.blocks, isComplete: old.isComplete, origin: origin,
-                                  userParts: old.userParts, sentFrom: old.sentFrom)
+                                  userParts: old.userParts, sentFrom: old.sentFrom,
+                                  imageCount: old.imageCount)
         case .sessionState(let t, let state) where frame.host == host && t == tag:
             sessionState = state
         case .sessionQuestionState(let wire) where frame.host == host && wire.tag == tag:
             questionStates[wire.key] = wire.state
         case .sessionApprovalStall(let wire) where frame.host == host && wire.tag == tag:
             apply(wire)
-        case .sessionDeviceGate(let t, let open, let approvals) where frame.host == host && t == tag:
+        case .sessionDeviceGate(let t, let open, let approvals, let images) where frame.host == host && t == tag:
             deviceGateOpen = open
             approvalsGate = approvals
+            deviceImageLimits = images
         case .sessionApprovalCard(let t, let card) where frame.host == host && t == tag:
             apply(card)
         case .sessionAttachRefused(let t, let reason, let kept) where frame.host == host && t == tag:
@@ -366,6 +370,7 @@ public final class HostedChatStore: ObservableObject {
         stalls = []
         deviceGateOpen = true
         approvalsGate = .unknown
+        deviceImageLimits = nil
         approvalCards = []
         endedStalls = []
         stallEnds = [:]
@@ -454,7 +459,7 @@ public final class HostedChatStore: ObservableObject {
             turn = DaemonTurn(id: turn.id, userInput: turn.userInput, timestamp: turn.timestamp,
                               blocks: Array(turn.blocks.suffix(Self.maxBlocksPerTurn)),
                               isComplete: turn.isComplete, origin: turn.origin, userParts: turn.userParts,
-                              sentFrom: turn.sentFrom)
+                              sentFrom: turn.sentFrom, imageCount: turn.imageCount)
         }
         turns[i] = turn
     }

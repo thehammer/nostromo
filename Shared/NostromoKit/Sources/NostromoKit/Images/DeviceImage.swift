@@ -1,0 +1,235 @@
+// NostromoKit — DeviceImage.swift
+//
+// The pictures a device may send with a message (phone-send-screen, part 2): what a picture is
+// once it is ready to go, the pipeline that makes it from whatever the operator chose, and the
+// tray that holds up to three of them until Send.
+//
+// Pure: ImageIO, CoreGraphics and CryptoKit only (no UIKit, no conditionals), so it runs on the Mac
+// under `swift test` and compiles for every platform the Kit does. Nothing here touches the disk,
+// the pasteboard or a log: a picture exists in memory only.
+//
+// What the pipeline guarantees of its output: a JPEG, longest side at most 1568 px (never
+// upscaled), upright (EXIF orientation applied), opaque (drawn onto white), and with NO metadata
+// (the encoder is given nothing but a quality, so no EXIF, GPS or TIFF dictionary survives).
+
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Where a picture came from, as the wire and the daemon's activity line say it.
+public enum ImageSource: String, Equatable, Sendable {
+    case appScreen = "app_screen"
+    case photo
+    case pasted
+}
+
+/// `session_device_gate.images`: what the focus's host takes.
+public struct ImageLimitsWire: Equatable, Sendable {
+    public let maxImages: Int
+    public let maxImageBytes: Int
+    public let maxTotalBytes: Int
+    public let maxEdgePx: Int
+
+    public init(maxImages: Int, maxImageBytes: Int, maxTotalBytes: Int, maxEdgePx: Int) {
+        self.maxImages = maxImages
+        self.maxImageBytes = maxImageBytes
+        self.maxTotalBytes = maxTotalBytes
+        self.maxEdgePx = maxEdgePx
+    }
+}
+
+/// How many pictures, how big, and how long a side. The Kit's own numbers are the daemon's.
+public struct DeviceImageLimits: Equatable, Sendable {
+    public var maxImages: Int
+    public var maxImageBytes: Int
+    public var maxTotalBytes: Int
+    public var maxEdgePx: Int
+
+    /// The longest side the pipeline aims for.
+    public static let targetEdgePx = 1568
+    /// The longest side of the tray's preview.
+    public static let thumbnailEdgePx = 168
+
+    public init(maxImages: Int = 3, maxImageBytes: Int = 1_048_576, maxTotalBytes: Int = 1_572_864,
+                maxEdgePx: Int = 2048) {
+        self.maxImages = maxImages
+        self.maxImageBytes = maxImageBytes
+        self.maxTotalBytes = maxTotalBytes
+        self.maxEdgePx = maxEdgePx
+    }
+
+    /// The smaller of the gate's numbers and the Kit's own; with no gate, the Kit's own.
+    public init(gate: ImageLimitsWire?) {
+        let base = DeviceImageLimits()
+        guard let gate else { self = base; return }
+        self.init(maxImages: min(base.maxImages, gate.maxImages),
+                  maxImageBytes: min(base.maxImageBytes, gate.maxImageBytes),
+                  maxTotalBytes: min(base.maxTotalBytes, gate.maxTotalBytes),
+                  maxEdgePx: min(base.maxEdgePx, gate.maxEdgePx))
+    }
+}
+
+/// A picture ready to be signed and sent, with the preview the tray draws.
+public struct PreparedImage: Equatable {
+    /// The JPEG bytes.
+    public let data: Data
+    public let mediaType: String
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let byteCount: Int
+    /// `base64url(SHA-256(data))`, no padding: what the signature covers.
+    public let sha256: String
+    public let source: ImageSource
+    /// Longest side `DeviceImageLimits.thumbnailEdgePx` (or less for a tiny picture).
+    public let thumbnail: CGImage
+
+    init(data: Data, mediaType: String, source: ImageSource, pixelWidth: Int, pixelHeight: Int,
+         thumbnail: CGImage) {
+        self.data = data
+        self.mediaType = mediaType
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.byteCount = data.count
+        self.sha256 = ActProof.bodyHash(data)
+        self.source = source
+        self.thumbnail = thumbnail
+    }
+
+    public static func == (a: PreparedImage, b: PreparedImage) -> Bool {
+        a.sha256 == b.sha256 && a.source == b.source && a.byteCount == b.byteCount
+    }
+}
+
+public enum PrepareError: Error, Equatable {
+    /// Not a picture ImageIO can read.
+    case unreadable
+    /// Still over the per-picture cap after every step down.
+    case tooLarge
+}
+
+public enum DeviceImagePipeline {
+    static let qualities: [Double] = [0.8, 0.7, 0.6, 0.5]
+    static let fallbackEdgePx = 1280
+
+    /// A picture's bytes (PNG, JPEG, HEIC, anything ImageIO reads; the first frame only).
+    public static func prepare(data: Data, source: ImageSource,
+                               limits: DeviceImageLimits = DeviceImageLimits()) throws -> PreparedImage {
+        guard let reader = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(reader) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(reader, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else { throw PrepareError.unreadable }
+        // Never upscale: the cap is the target, the limit and the picture's own longest side.
+        let edge = min(DeviceImageLimits.targetEdgePx, limits.maxEdgePx, max(width, height))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: edge,
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let scaled = CGImageSourceCreateThumbnailAtIndex(reader, 0, options as CFDictionary) else {
+            throw PrepareError.unreadable
+        }
+        return try finish(scaled, source: source, limits: limits)
+    }
+
+    /// A picture already in memory (a capture of the app's own window).
+    public static func prepare(image: CGImage, source: ImageSource,
+                               limits: DeviceImageLimits = DeviceImageLimits()) throws -> PreparedImage {
+        guard image.width > 0, image.height > 0 else { throw PrepareError.unreadable }
+        let edge = min(DeviceImageLimits.targetEdgePx, limits.maxEdgePx)
+        guard let flat = flatten(image, longestSide: edge) else { throw PrepareError.unreadable }
+        return try finish(flat, source: source, limits: limits)
+    }
+
+    // MARK: - Private
+
+    /// Draws `image` onto white at no more than `longestSide`, then encodes it, stepping down.
+    private static func finish(_ image: CGImage, source: ImageSource,
+                               limits: DeviceImageLimits) throws -> PreparedImage {
+        guard let opaque = flatten(image, longestSide: max(image.width, image.height)) else {
+            throw PrepareError.unreadable
+        }
+        var best: (CGImage, Data)?
+        for quality in qualities {
+            guard let jpeg = encode(opaque, quality: quality) else { throw PrepareError.unreadable }
+            if jpeg.count <= limits.maxImageBytes { best = (opaque, jpeg); break }
+        }
+        if best == nil, max(opaque.width, opaque.height) > fallbackEdgePx,
+           let smaller = flatten(opaque, longestSide: fallbackEdgePx),
+           let jpeg = encode(smaller, quality: qualities[0]), jpeg.count <= limits.maxImageBytes {
+            best = (smaller, jpeg)
+        }
+        guard let (picture, jpeg) = best else { throw PrepareError.tooLarge }
+        guard let thumbnail = flatten(picture, longestSide: DeviceImageLimits.thumbnailEdgePx) else {
+            throw PrepareError.unreadable
+        }
+        return PreparedImage(data: jpeg, mediaType: "image/jpeg", source: source,
+                             pixelWidth: picture.width, pixelHeight: picture.height, thumbnail: thumbnail)
+    }
+
+    /// `image` on an opaque white sRGB canvas, scaled down (never up) so its longest side is at most `longestSide`.
+    private static func flatten(_ image: CGImage, longestSide: Int) -> CGImage? {
+        let longest = max(image.width, image.height)
+        let scale = longest > longestSide ? Double(longestSide) / Double(longest) : 1
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(rect)
+        context.interpolationQuality = .high
+        context.draw(image, in: rect)
+        return context.makeImage()
+    }
+
+    /// JPEG with the quality and nothing else: no metadata dictionary is passed, so none is written.
+    private static func encode(_ image: CGImage, quality: Double) -> Data? {
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)
+        else { return nil }
+        CGImageDestinationAddImage(destination, image,
+                                   [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
+    }
+}
+
+/// Why a picture was not put in the tray.
+public enum TrayRefusal: Equatable {
+    case tooMany
+    case tooLargeTogether
+}
+
+/// The pictures waiting for Send in one chat. A value; memory only; never persisted.
+public struct ImageTray: Equatable {
+    public var limits: DeviceImageLimits
+    public private(set) var images: [PreparedImage] = []
+
+    public init(limits: DeviceImageLimits = DeviceImageLimits()) {
+        self.limits = limits
+    }
+
+    public var totalBytes: Int { images.reduce(0) { $0 + $1.byteCount } }
+    public var isEmpty: Bool { images.isEmpty }
+
+    @discardableResult
+    public mutating func add(_ image: PreparedImage) -> TrayRefusal? {
+        if images.count >= limits.maxImages { return .tooMany }
+        if totalBytes + image.byteCount > limits.maxTotalBytes { return .tooLargeTogether }
+        images.append(image)
+        return nil
+    }
+
+    public mutating func remove(at index: Int) {
+        guard images.indices.contains(index) else { return }
+        images.remove(at: index)
+    }
+
+    public mutating func clear() { images = [] }
+}
