@@ -107,6 +107,10 @@ private struct HostedChatContent: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         // Every cover presented inside the chat (header, conversation, box) reports here.
         .environment(\.chatCovers, covers)
+        // This chat's host is on screen, and nothing it presents (the approval reader, the attach popover)
+        // may be photographed for the screenshot offer.
+        .reportsScreen(.chat(host: host))
+        .reportsPrompt(covers.anyUp)
     }
 
     // MARK: - Footer

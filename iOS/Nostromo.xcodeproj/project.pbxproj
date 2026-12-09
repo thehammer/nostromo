@@ -57,6 +57,8 @@
 		B1000000000000000000D011 /* HostedChatComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D010 /* HostedChatComposer.swift */; };
 		B1000000000000000000E0AA /* WindowProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A9 /* WindowProbe.swift */; };
 		B1000000000000000000E0A4 /* ComposerAttachButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A3 /* ComposerAttachButton.swift */; };
+		B1000000000000000000E0C8 /* SendScreenSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C7 /* SendScreenSheet.swift */; };
+		B1000000000000000000E0C6 /* ScreenshotOfferBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C5 /* ScreenshotOfferBanner.swift */; };
 		B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A1 /* ComposerImageTray.swift */; };
 		B1000000000000000000E0B2 /* ChatCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0B1 /* ChatCover.swift */; };
 		B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D012 /* OutgoingMessageRow.swift */; };
@@ -69,6 +71,8 @@
 		B10000000000000000000117 /* MergedQueueList.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000116 /* MergedQueueList.swift */; };
 		B10000000000000000000119 /* AppSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000118 /* AppSession.swift */; };
 		B1000000000000000000E0A6 /* ScreenCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A5 /* ScreenCapture.swift */; };
+		B1000000000000000000E0C4 /* VisibleScreenRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C3 /* VisibleScreenRegistry.swift */; };
+		B1000000000000000000E0C2 /* ScreenshotOfferCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */; };
 		B20000000000000000000202 /* KeychainCredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000201 /* KeychainCredentialStoreTests.swift */; };
 		B20000000000000000000212 /* LoopbackWebSocketServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000211 /* LoopbackWebSocketServer.swift */; };
 		B20000000000000000000214 /* AppTransportSecurityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000213 /* AppTransportSecurityTests.swift */; };
@@ -78,6 +82,7 @@
 		B20000000000000000000206 /* ContentCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000205 /* ContentCacheProtectionTests.swift */; };
 		B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */; };
 		B1000000000000000000E0A8 /* ScreenCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A7 /* ScreenCaptureTests.swift */; };
+		B1000000000000000000E0CA /* ScreenshotOfferCenterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */; };
 		B10000000000000000000B02 /* PushAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B01 /* PushAppDelegate.swift */; };
 		B10000000000000000000B04 /* PushItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B03 /* PushItemView.swift */; };
 		B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B05 /* NotificationSettingsView.swift */; };
@@ -169,6 +174,8 @@
 		B1000000000000000000D010 /* HostedChatComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedChatComposer.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A9 /* WindowProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowProbe.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A3 /* ComposerAttachButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerAttachButton.swift; sourceTree = "<group>"; };
+		B1000000000000000000E0C7 /* SendScreenSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendScreenSheet.swift; sourceTree = "<group>"; };
+		B1000000000000000000E0C5 /* ScreenshotOfferBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotOfferBanner.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A1 /* ComposerImageTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerImageTray.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0B1 /* ChatCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatCover.swift; sourceTree = "<group>"; };
 		B1000000000000000000D012 /* OutgoingMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingMessageRow.swift; sourceTree = "<group>"; };
@@ -181,6 +188,8 @@
 		B10000000000000000000116 /* MergedQueueList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MergedQueueList.swift; sourceTree = "<group>"; };
 		B10000000000000000000118 /* AppSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSession.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A5 /* ScreenCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCapture.swift; sourceTree = "<group>"; };
+		B1000000000000000000E0C3 /* VisibleScreenRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisibleScreenRegistry.swift; sourceTree = "<group>"; };
+		B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotOfferCenter.swift; sourceTree = "<group>"; };
 		B20000000000000000000201 /* KeychainCredentialStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainCredentialStoreTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000211 /* LoopbackWebSocketServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoopbackWebSocketServer.swift; sourceTree = "<group>"; };
 		B20000000000000000000213 /* AppTransportSecurityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTransportSecurityTests.swift; sourceTree = "<group>"; };
@@ -190,6 +199,7 @@
 		B20000000000000000000205 /* ContentCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCacheProtectionTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedChatCacheProtectionTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A7 /* ScreenCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureTests.swift; sourceTree = "<group>"; };
+		B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenshotOfferCenterTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000B01 /* PushAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAppDelegate.swift; sourceTree = "<group>"; };
 		B10000000000000000000B03 /* PushItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushItemView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B05 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
@@ -248,6 +258,8 @@
 			children = (
 				B10000000000000000000118 /* AppSession.swift */,
 				B1000000000000000000E0A5 /* ScreenCapture.swift */,
+				B1000000000000000000E0C3 /* VisibleScreenRegistry.swift */,
+				B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */,
 				B10000000000000000000B01 /* PushAppDelegate.swift */,
 				5318BC592FD5A28A00957D5C /* Assets.xcassets */,
 				AA000001000000000000000A /* NostromoApp.swift */,
@@ -273,6 +285,8 @@
 				B1000000000000000000D010 /* HostedChatComposer.swift */,
 				B1000000000000000000E0A9 /* WindowProbe.swift */,
 				B1000000000000000000E0A3 /* ComposerAttachButton.swift */,
+				B1000000000000000000E0C7 /* SendScreenSheet.swift */,
+				B1000000000000000000E0C5 /* ScreenshotOfferBanner.swift */,
 				B1000000000000000000E0A1 /* ComposerImageTray.swift */,
 				B1000000000000000000E0B1 /* ChatCover.swift */,
 				B1000000000000000000D012 /* OutgoingMessageRow.swift */,
@@ -347,6 +361,7 @@
 				B20000000000000000000205 /* ContentCacheProtectionTests.swift */,
 				B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */,
 				B1000000000000000000E0A7 /* ScreenCaptureTests.swift */,
+				B1000000000000000000E0C9 /* ScreenshotOfferCenterTests.swift */,
 				B20000000000000000000203 /* PairLinkRoutingTests.swift */,
 				B20000000000000000000301 /* PushSheetEnvironmentTests.swift */,
 				B20000000000000000000401 /* DescribedInterfacePaneViewTests.swift */,
@@ -503,6 +518,8 @@
 			files = (
 				B10000000000000000000119 /* AppSession.swift in Sources */,
 				B1000000000000000000E0A6 /* ScreenCapture.swift in Sources */,
+				B1000000000000000000E0C4 /* VisibleScreenRegistry.swift in Sources */,
+				B1000000000000000000E0C2 /* ScreenshotOfferCenter.swift in Sources */,
 				B10000000000000000000B08 /* SentNotificationsView.swift in Sources */,
 				B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */,
 				B10000000000000000000B04 /* PushItemView.swift in Sources */,
@@ -517,6 +534,8 @@
 				B1000000000000000000D011 /* HostedChatComposer.swift in Sources */,
 				B1000000000000000000E0AA /* WindowProbe.swift in Sources */,
 				B1000000000000000000E0A4 /* ComposerAttachButton.swift in Sources */,
+				B1000000000000000000E0C8 /* SendScreenSheet.swift in Sources */,
+				B1000000000000000000E0C6 /* ScreenshotOfferBanner.swift in Sources */,
 				B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */,
 				B1000000000000000000E0B2 /* ChatCover.swift in Sources */,
 				B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */,
@@ -573,6 +592,7 @@
 				B20000000000000000000206 /* ContentCacheProtectionTests.swift in Sources */,
 				B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */,
 				B1000000000000000000E0A8 /* ScreenCaptureTests.swift in Sources */,
+				B1000000000000000000E0CA /* ScreenshotOfferCenterTests.swift in Sources */,
 				B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */,
 				B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */,
 				B20000000000000000000402 /* DescribedInterfacePaneViewTests.swift in Sources */,

@@ -15,6 +15,7 @@ struct DeviceSettingsView: View {
     @State private var address: String = ""
     @State private var confirmUnpair = false
     @State private var working = false
+    @AppStorage(ScreenshotOfferSetting.key) private var offerScreenshots = true
 
     var body: some View {
         NavigationStack {
@@ -34,6 +35,11 @@ struct DeviceSettingsView: View {
                 }
                 if let actStore = session.store?.deviceActStore {
                     SendingSettingsSection(actStore: actStore)
+                    Section {
+                        Toggle(ScreenshotOfferCopy.settingTitle, isOn: $offerScreenshots)
+                    } footer: {
+                        Text(ScreenshotOfferCopy.settingFooter)
+                    }
                 }
                 if let push = session.push {
                     Section {
@@ -52,6 +58,7 @@ struct DeviceSettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .reportsScreen(.settings)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }

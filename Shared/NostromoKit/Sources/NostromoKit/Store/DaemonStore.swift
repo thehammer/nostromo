@@ -151,6 +151,10 @@ public final class DaemonStore: ObservableObject {
     /// host that is gone.
     @Published public private(set) var scopeSelection: HostScope = .all
 
+    /// The last session this device sent a message to (reached Queued or Delivered): host and tag only,
+    /// never text. Kept in `scopeDefaults`; the screenshot offer preselects it.
+    @Published public private(set) var lastSentTarget: SendTarget?
+
     /// Topics the daemon said (`gap`) may have missed updates for this client, by topic name
     /// (`"mother_jobs"`, `"perri"`, ...). A list shows `MissedUpdatesNotice.text` while its topic is
     /// here; `refreshMissedUpdates()` is the pull-to-refresh that clears them.
@@ -221,6 +225,38 @@ public final class DaemonStore: ObservableObject {
     public func displayScope(primaryName: String) -> HostScope {
         let hosts = hostEntries(primaryName: primaryName)
         return hosts.count > 1 ? scopeSelection.resolved(against: hosts) : .host(primaryName)
+    }
+
+    // MARK: - Screenshot offer (phone-send-screen part 3)
+
+    /// What each host may do with content, the primary included (its own, personal): the table the
+    /// screenshot rule reads. A host never heard from is absent, which the rule reads as work.
+    public func screenshotHostEgress(primaryName: String) -> [String: HostEgress] {
+        hostEgress.merging([primaryName: .personal]) { satellite, _ in satellite }
+    }
+
+    /// This device holds Act, the primary serves pictures, and a personal host is known.
+    public func screenshotActAvailable(primaryName: String) -> Bool {
+        ScreenCaptureEligibility.actAvailable(
+            canAct: deviceActStore.canAct, primaryServesImages: deviceActClient.primaryServesImages,
+            personalHostKnown: hostEntries(primaryName: primaryName).contains { $0.egress == .personal })
+    }
+
+    /// The sessions a screenshot may be sent to (every Mac, whatever the scope on screen), the last one
+    /// sent to first.
+    public func sendDestinations(primaryName: String) -> [SendDestination] {
+        let sections = HostedFocuses.sections(
+            primaryFocuses: [], primarySessions: [:], primaryPR: { _ in (nil, nil) },
+            hostedFocuses: hostedFocuses, hostedSessions: hostedSessions, hostedPerri: hostedPerri,
+            hosts: hostEntries(primaryName: primaryName), scope: .personal)
+        return SendDestinations.list(sections: sections, canAct: deviceActStore.canAct,
+                                     primaryServesImages: deviceActClient.primaryServesImages,
+                                     lastSent: lastSentTarget)
+    }
+
+    /// The chat on screen (or last opened), as a destination target.
+    public var openChatTarget: SendTarget? {
+        hostedChat.map { SendTarget(host: $0.store.host, tag: $0.store.tag) }
     }
 
     /// What the scope picker offers right now.
@@ -432,6 +468,7 @@ public final class DaemonStore: ObservableObject {
                                              clock: clock, credential: actCredential)
         self.scopeDefaults = scopeDefaults
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
+        self.lastSentTarget = LastSendStore.load(from: scopeDefaults)
         bind()
         hydrateFromCache()
     }
@@ -725,6 +762,8 @@ public final class DaemonStore: ObservableObject {
         lastKnownAt = nil
         scopeSelection = .all
         scopeDefaults.removeObject(forKey: Self.scopeDefaultsKey)
+        lastSentTarget = nil
+        LastSendStore.clear(from: scopeDefaults)
     }
 
     // MARK: - Message handling
@@ -1281,7 +1320,16 @@ extension DaemonStore {
         let gate = created.$approvalsGate
             .dropFirst()
             .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
-        hostedChat = (created, actions, [link, feed, imagesFeed, turnsFeed, gate])
+        // A message reaching Queued or Delivered makes this the last session sent to (host and tag only).
+        var reach = SendReach(existing: actions.messages)
+        let sent = actions.$messages
+            .sink { [weak self] messages in
+                guard reach.reached(messages) else { return }
+                let target = SendTarget(host: host, tag: tag)
+                self?.lastSentTarget = target
+                if let defaults = self?.scopeDefaults { LastSendStore.save(target, to: defaults) }
+            }
+        hostedChat = (created, actions, [link, feed, imagesFeed, turnsFeed, gate, sent])
         return (created, actions)
     }
 

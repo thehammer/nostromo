@@ -44,6 +44,9 @@ struct PerriView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: store.perriQueue.count)
+        .reportsScreen(VisibleScreen.perri(
+            shownHosts: Set(hosted.map(\.host.name)).union(primaryHasContent ? [HostNames.primary] : []),
+            primary: HostNames.primary))
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 HostScopePicker()

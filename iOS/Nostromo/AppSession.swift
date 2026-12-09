@@ -361,4 +361,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 struct ApprovalChatTarget: Hashable {
     let host: String
     let tag: String
+    /// The focus's name when the opener knows it (the screenshot offer's destination), else the chat
+    /// finds one from the Queue's rows.
+    var label: String? = nil
 }

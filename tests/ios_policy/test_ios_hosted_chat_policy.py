@@ -281,6 +281,8 @@ APPROVAL_CARD = os.path.join(VIEWS_DIR, "ApprovalCardView.swift")
 APPROVAL_READER = os.path.join(VIEWS_DIR, "ApprovalReaderView.swift")
 UNLOCKED_BAR = os.path.join(VIEWS_DIR, "SendingUnlockedBar.swift")
 GRANT_SHEET = os.path.join(VIEWS_DIR, "ActGrantSheet.swift")
+OFFER_BANNER = os.path.join(VIEWS_DIR, "ScreenshotOfferBanner.swift")
+OFFER_SHEET = os.path.join(VIEWS_DIR, "SendScreenSheet.swift")
 ASK_QUESTION = os.path.join(VIEWS_DIR, "AskQuestionPrompt.swift")
 
 # Phase 2 (Act tier, slice 6) deliberately revises the phase-1 view rules. What stays forbidden in the
@@ -331,6 +333,11 @@ ACTIONS_ALLOWED = {
     "ApprovalReaderView.swift": set(),
     "SendingUnlockedBar.swift": set(),
     "ActGrantSheet.swift": set(),
+    # The screenshot offer's banner and sheet are handed closures and use no `HostedChatActions` at all:
+    # the picture reaches a chat's tray only through the app root's hand-off (NostromoApp.swift, which
+    # test_ios_act_view_rules.py pins), never from these views.
+    "ScreenshotOfferBanner.swift": set(),
+    "SendScreenSheet.swift": set(),
 }
 QUESTION_FILE_FORBIDDEN = re.compile(r"\bHostedChatActions\b|\bactions\b|\.(?:send|stop|retry|discard|confirm|withdraw)\(")
 ACT_VIEW_FILES = {
@@ -340,6 +347,7 @@ ACT_VIEW_FILES = {
     "ComposerImageTray.swift": IMAGE_TRAY, "ComposerAttachButton.swift": ATTACH_BUTTON,
     "ApprovalCardView.swift": APPROVAL_CARD, "ApprovalReaderView.swift": APPROVAL_READER,
     "SendingUnlockedBar.swift": UNLOCKED_BAR, "ActGrantSheet.swift": GRANT_SHEET,
+    "ScreenshotOfferBanner.swift": OFFER_BANNER, "SendScreenSheet.swift": OFFER_SHEET,
 }
 
 
