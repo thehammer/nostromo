@@ -346,7 +346,21 @@ async fn every_snapshot_frame_of_the_real_scenario_is_in_the_phones_replay() {
     let o = scenario().await;
     let phone: Vec<Value> = o.phone.iter().cloned().map(comparable).collect();
     assert!(o.snapshot.len() >= 5, "{:#?}", o.snapshot);
-    for frame in o.snapshot.iter().cloned().map(comparable) {
+    // The device's own Act state and open offer are its own (a phone is told
+    // its own right after `Welcome`), not something the phone's replay holds.
+    let own_act = |f: &Value| {
+        matches!(
+            f["type"].as_str(),
+            Some("device_act_state" | "device_act_offer")
+        )
+    };
+    for frame in o
+        .snapshot
+        .iter()
+        .filter(|f| !own_act(f))
+        .cloned()
+        .map(comparable)
+    {
         assert!(
             phone.contains(&frame),
             "the watch was sent a frame the phone's replay does not carry: {frame}"
