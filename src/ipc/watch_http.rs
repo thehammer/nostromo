@@ -49,13 +49,18 @@ use super::protocol::{AttachRefusal, ClientMsg, ServerMsg, Topic};
 use super::router::Routed;
 use super::server::{handle_client, targeted_outbound, PeerOrigin};
 use super::ws::{UnauthSlot, UpgradeLimiter, WsShared};
+use crate::approvals::device::{card_fits_a_wrist, DenyOnly};
 
 /// The longest request head (request line and headers) accepted.
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// The longest request body accepted.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-/// Authenticated requests one watch may make in a minute.
+/// Authenticated reads (`/v1/watch/snapshot` and `/v1/watch/attach`
+/// together) one watch may make in a minute.
 pub const REQUESTS_PER_MINUTE: usize = 30;
+/// Authenticated `/v1/watch/act` requests one watch may make in a minute: a
+/// budget of its own, so polling can never make the watch's answer a 429.
+pub const ACT_REQUESTS_PER_MINUTE: usize = 30;
 const WINDOW: Duration = Duration::from_secs(60);
 /// How long a snapshot may take once its request is read: a safety net, never
 /// how a snapshot is known to be complete (the session ending is).
@@ -257,10 +262,28 @@ pub(super) async fn route(stream: &TcpStream) -> std::io::Result<Route> {
 
 // ── limits ────────────────────────────────────────────────────────────────────
 
+/// Which of a watch's two rate budgets a request is counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Budget {
+    /// A snapshot or an attach: [`REQUESTS_PER_MINUTE`].
+    Read,
+    /// An action: [`ACT_REQUESTS_PER_MINUTE`].
+    Act,
+}
+
+impl Budget {
+    fn per_minute(self) -> usize {
+        match self {
+            Self::Read => REQUESTS_PER_MINUTE,
+            Self::Act => ACT_REQUESTS_PER_MINUTE,
+        }
+    }
+}
+
 /// What the watch HTTP path keeps between requests: each watch's recent
-/// requests, for its rate limit.
+/// requests, per budget, for its rate limits.
 pub struct WatchHttp {
-    hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    hits: Mutex<HashMap<(String, Budget), VecDeque<Instant>>>,
     snapshot_limit: Duration,
     snapshot_buffer: usize,
     attach_limit: Duration,
@@ -293,9 +316,9 @@ impl WatchHttp {
         }
     }
 
-    /// Count a request of `device_id`; `Err(seconds)` is how long until it may
-    /// make another once it is over [`REQUESTS_PER_MINUTE`].
-    pub fn allow(&self, device_id: &str, now: Instant) -> Result<(), u64> {
+    /// Count a request of `device_id` against `budget`; `Err(seconds)` is how
+    /// long until it may make another once it is over that budget's limit.
+    pub fn allow(&self, device_id: &str, budget: Budget, now: Instant) -> Result<(), u64> {
         let mut hits = self.hits.lock().unwrap();
         hits.retain(|_, q| {
             while q.front().is_some_and(|t| now.duration_since(*t) >= WINDOW) {
@@ -303,8 +326,8 @@ impl WatchHttp {
             }
             !q.is_empty()
         });
-        let q = hits.entry(device_id.to_string()).or_default();
-        if q.len() >= REQUESTS_PER_MINUTE {
+        let q = hits.entry((device_id.to_string(), budget)).or_default();
+        if q.len() >= budget.per_minute() {
             let oldest = q.front().copied().unwrap_or(now);
             let wait = WINDOW.saturating_sub(now.duration_since(oldest));
             return Err(wait.as_secs().max(1) + u64::from(wait.subsec_nanos() > 0));
@@ -638,9 +661,15 @@ async fn handle(
         // This surface is for watches only.
         return Some(Reply::error(403, "not_a_watch"));
     }
-    // Authenticated: no longer counted against the unauthenticated caps.
+    // Authenticated: no longer counted against the unauthenticated caps. An
+    // action has its own budget: reads can never use up the watch's answer.
     drop(slot);
-    if let Err(secs) = watch.allow(&id, Instant::now()) {
+    let budget = if head.target == PATH_ACT {
+        Budget::Act
+    } else {
+        Budget::Read
+    };
+    if let Err(secs) = watch.allow(&id, budget, Instant::now()) {
         return Some(Reply::too_many(secs));
     }
     let body = read_body(stream, leftover, length, deadline).await?;
@@ -874,6 +903,8 @@ struct Lease {
     looks: mpsc::UnboundedSender<oneshot::Receiver<()>>,
     /// When it closes unless asked for again.
     until: Arc<Mutex<TokioInstant>>,
+    /// When it was routed: its first read's ceiling is `opened + ATTACH_LIMIT`.
+    opened: TokioInstant,
     last_used: Instant,
     /// Closes it now (another focus pushed it out).
     stop: Option<oneshot::Sender<()>>,
@@ -922,36 +953,56 @@ async fn attach(
     if !hub.router().publishes(host, tag) {
         learn_published(hub, device_id, host, watch.attach_limit).await;
     }
-    let (mut view, replays) = lease_for(hub, shared, watch, device_id, host, tag);
+    let LeaseRead {
+        mut view,
+        replays,
+        conn_key,
+        wait_until,
+    } = lease_for(hub, shared, watch, device_id, host, tag);
     // `Err`: the ceiling. A closed attach is answered as it stands.
-    let _ = tokio::time::timeout(
-        watch.attach_limit,
+    let _ = tokio::time::timeout_at(
+        wait_until,
         view.wait_for(|v| v.complete_for(replays) || v.ended),
     )
     .await;
-    let (mut frames, complete) = {
+    let (mut frames, complete, heard_end) = {
         let v = view.borrow();
         let frames: Vec<ServerMsg> = v.frames.iter().map(|(_, m)| m.clone()).collect();
-        (frames, v.complete_for(replays))
+        (frames, v.complete_for(replays), v.replays > 0)
     };
     // A card, and a gate that carries `approvals`, only while the router would
     // deliver one now: the watch holds Act and the host's last report accepts
     // it (a frame it no longer delivers cannot take an old one back).
     let may_be_shown =
         hub.registry().act_key(device_id).is_some() && hub.host_accepts(host, device_id);
-    if !may_be_shown {
-        frames.retain(|m| {
-            !matches!(
-                m,
-                ServerMsg::SessionApprovalCard { .. }
-                    | ServerMsg::SessionDeviceGate {
-                        approvals: Some(_),
-                        ..
-                    }
-            )
-        });
-    }
+    // Cards only from a host that has sent an end of replay on this attach:
+    // only a daemon that knows the wrist rule sends one.
+    let cards_from_host = may_be_shown && heard_end;
+    frames.retain(|m| match m {
+        ServerMsg::SessionApprovalCard { .. } => cards_from_host,
+        ServerMsg::SessionDeviceGate {
+            approvals: Some(_), ..
+        } => may_be_shown,
+        _ => true,
+    });
+    let offered = hold_to_the_wrist(&mut frames);
     let frames = as_written(frames, shared, WATCH_ATTACH_FRAMES);
+    if let Some(conn_key) = conn_key {
+        let served: Vec<(String, String)> = offered
+            .into_iter()
+            .filter(|(id, _)| {
+                frames.iter().any(|f| {
+                    f["type"] == "session_approval_card" && f["card"]["card_id"] == id.as_str()
+                })
+            })
+            .collect();
+        hub.note_wrist_passes(&conn_key, device_id, host, served);
+        // The lease ended while this read was answered: what it noted goes too
+        // (the holder marks the view ended before it forgets).
+        if view.borrow().ended {
+            hub.forget_wrist_passes(&conn_key);
+        }
+    }
     // Counts only: never a frame's content.
     info!(device = %device_id, frames = frames.len(), complete, "watch attach served");
     Reply::ok(json!({
@@ -960,6 +1011,28 @@ async fn attach(
         "complete": complete,
         "frames": frames,
     }))
+}
+
+/// Hold every card in `frames` to the wrist on this primary, with the same rule
+/// the host ran ([`card_fits_a_wrist`]): a card that offers Allow but does not
+/// fit is given as Deny-only, `wrist_limit` (`deny_only` is outside the
+/// digest, so no signed field changes). A host on an older daemon applies a
+/// phone's limits; this is what keeps the wrist limit whatever it runs. The
+/// `(card id, digest)` of every card left Allow-able: what this watch may
+/// Allow (see `DeviceHub::wrist_passed`).
+fn hold_to_the_wrist(frames: &mut [ServerMsg]) -> Vec<(String, String)> {
+    let mut allowable = Vec::new();
+    for m in frames.iter_mut() {
+        let ServerMsg::SessionApprovalCard { card, .. } = m else {
+            continue;
+        };
+        if card_fits_a_wrist(card) {
+            allowable.push((card.card_id.clone(), card.card_digest.clone()));
+        } else if card.deny_only.is_none() {
+            card.deny_only = Some(DenyOnly::WristLimit);
+        }
+    }
+    allowable
 }
 
 /// Route a focus list to `host` as the watch's own read and wait for its
@@ -985,9 +1058,27 @@ async fn learn_published(hub: &Arc<DeviceHub>, device_id: &str, host: &str, limi
     hub.router().drop_requester(&conn_key);
 }
 
+/// What one attach read waits on.
+struct LeaseRead {
+    view: tokio::sync::watch::Receiver<LeaseView>,
+    /// How many ends of replay the read waits for (0: none will come).
+    replays: u64,
+    /// The open attach's router key (`None`: a view that is already over).
+    conn_key: Option<String>,
+    /// The latest the read waits.
+    wait_until: TokioInstant,
+}
+
 /// The view of this watch's open attach of `host`/`tag`, extended and asked
-/// to look again; or a new attach, routed now. With it, how many ends of
-/// replay the read waits for (0: none will come).
+/// to look again; or a new attach, routed now.
+///
+/// The wait: a new attach, or a look at a host that has sent an end of replay,
+/// waits up to [`ATTACH_LIMIT`] for the next one. A host that has sent none by
+/// the first read's ceiling (an older daemon) is taken, for the rest of the
+/// lease, as one that never will: a later read waits no longer than that
+/// first ceiling (`opened + ATTACH_LIMIT`), so it answers at once, `complete:
+/// false` and with no cards. If such a host sends one later after all, the
+/// lease is read as any other from then on.
 fn lease_for(
     hub: &Arc<DeviceHub>,
     shared: &Arc<WsShared>,
@@ -995,25 +1086,38 @@ fn lease_for(
     device_id: &str,
     host: &str,
     tag: &str,
-) -> (tokio::sync::watch::Receiver<LeaseView>, u64) {
+) -> LeaseRead {
     let key: LeaseKey = (device_id.to_string(), host.to_string(), tag.to_string());
-    let until = TokioInstant::now() + watch.attach_lease;
+    let now = TokioInstant::now();
+    let until = now + watch.attach_lease;
+    let closed = |view| LeaseRead {
+        view,
+        replays: 0,
+        conn_key: None,
+        wait_until: now + watch.attach_limit,
+    };
     let mut leases = watch.leases.lock().unwrap();
     leases.retain(|_, l| !l.view.borrow().ended);
     if let Some(lease) = leases.get_mut(&key) {
         *lease.until.lock().unwrap() = until;
         lease.last_used = Instant::now();
+        let read = |replays, wait_until| LeaseRead {
+            view: lease.view.clone(),
+            replays,
+            conn_key: Some(lease.conn_key.clone()),
+            wait_until,
+        };
         // A host that never sent an end of replay (an older one) is not asked
-        // for another: the view is answered as it stands.
+        // for another, and the read waits no longer than the first one did.
         let seen = lease.view.borrow().replays;
         if seen == 0 {
-            return (lease.view.clone(), 0);
+            return read(0, lease.opened + watch.attach_limit);
         }
         let (end_tx, end_rx) = oneshot::channel::<()>();
         if hub.router().look_again(&lease.conn_key, end_tx) && lease.looks.send(end_rx).is_ok() {
-            return (lease.view.clone(), seen + 1);
+            return read(seen + 1, now + watch.attach_limit);
         }
-        return (lease.view.clone(), seen);
+        return read(seen, now + watch.attach_limit);
     }
     let msg = ClientMsg::SessionAttach {
         tag: tag.to_string(),
@@ -1034,7 +1138,7 @@ fn lease_for(
             reason: AttachRefusal::StaysOnHost,
             kept: None,
         };
-        return (closed_view(vec![refusal]), 0);
+        return closed(closed_view(vec![refusal]));
     }
     let conn_key = format!("watch-attach:{}", uuid::Uuid::new_v4());
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -1050,7 +1154,7 @@ fn lease_for(
     );
     // Only the router's copy keeps the attach's channel open.
     drop(tx);
-    let closed = match routed {
+    let refused = match routed {
         Routed::Sent => None,
         Routed::Unavailable(reason) => Some(vec![ServerMsg::HostUnavailable {
             host: host.to_string(),
@@ -1066,8 +1170,8 @@ fn lease_for(
             Some(frames)
         }
     };
-    if let Some(frames) = closed {
-        return (closed_view(frames), 0);
+    if let Some(frames) = refused {
+        return closed(closed_view(frames));
     }
     // Room for it: the watch's least recently asked attach is closed first.
     let mine = || leases.iter().filter(|(k, _)| k.0 == device_id);
@@ -1099,14 +1203,20 @@ fn lease_for(
         key,
         Lease {
             view: view_rx.clone(),
-            conn_key,
+            conn_key: conn_key.clone(),
             looks: looks_tx,
             until,
+            opened: now,
             last_used: Instant::now(),
             stop: Some(stop_tx),
         },
     );
-    (view_rx, 1)
+    LeaseRead {
+        view: view_rx,
+        replays: 1,
+        conn_key: Some(conn_key),
+        wait_until: now + watch.attach_limit,
+    }
 }
 
 /// A view that is over before it began.
@@ -1182,7 +1292,10 @@ async fn hold_attach(
         }
     }
     hub.router().drop_requester(&conn_key);
+    // Ended first, then forgotten: a read that noted passes meanwhile sees the
+    // end and forgets them itself.
     view.send_modify(|v| v.ended = true);
+    hub.forget_wrist_passes(&conn_key);
 }
 
 // ── act ───────────────────────────────────────────────────────────────────────
@@ -1609,11 +1722,17 @@ mod tests {
         let watch = WatchHttp::default();
         let t0 = Instant::now();
         for _ in 0..REQUESTS_PER_MINUTE {
-            assert!(watch.allow("w", t0).is_ok());
+            assert!(watch.allow("w", Budget::Read, t0).is_ok());
         }
-        assert!(watch.allow("w", t0).is_err());
-        assert!(watch.allow("other", t0).is_ok(), "per device");
-        assert!(watch.allow("w", t0 + Duration::from_secs(61)).is_ok());
+        assert!(watch.allow("w", Budget::Read, t0).is_err());
+        assert!(watch.allow("other", Budget::Read, t0).is_ok(), "per device");
+        assert!(
+            watch.allow("w", Budget::Act, t0).is_ok(),
+            "an action has its own budget"
+        );
+        assert!(watch
+            .allow("w", Budget::Read, t0 + Duration::from_secs(61))
+            .is_ok());
     }
 
     #[test]

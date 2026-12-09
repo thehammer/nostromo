@@ -1208,40 +1208,78 @@ async fn an_attach_to_a_host_that_is_not_connected_is_complete_with_host_unavail
     assert_eq!(resp.header("Connection"), Some("close"));
 }
 
-#[tokio::test]
-async fn attach_and_act_count_against_the_same_thirty_a_minute_as_the_snapshot() {
-    let rig = Rig::new().await;
-    let watch = mint_watch(&rig, "Busy Watch");
+/// The two things a watch asks for, as bodies the daemon answers at once: an
+/// attach (to a host that is not there) and an act (refused as a bad request:
+/// the count is what is measured, not the verb).
+fn read_and_act_requests(token: &str) -> (Vec<u8>, Vec<u8>) {
     let attach = post(
         ATTACH,
-        Some(&watch.token),
+        Some(token),
         &json!({"host": "nowhere", "tag": "cody-1"}).to_string(),
     );
-    // A body the endpoint refuses at once: the count is what is measured.
-    let status = post(
-        ACT,
-        Some(&watch.token),
-        &json!({"type": "ping"}).to_string(),
-    );
-    for n in 1..=10 {
+    let act = post(ACT, Some(token), &json!({"type": "ping"}).to_string());
+    (attach, act)
+}
+
+#[tokio::test]
+async fn snapshot_and_attach_share_thirty_reads_a_minute_and_an_answer_is_not_one_of_them() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Busy Watch");
+    let (attach, act) = read_and_act_requests(&watch.token);
+    for n in 1..=15 {
         assert_eq!(
             http_snapshot(rig.ws_port, &watch.token).await.status,
             200,
-            "{n}"
+            "snapshot {n}"
         );
         assert_eq!(
             exchange(rig.ws_port, &attach).await.status,
             200,
             "attach {n}"
         );
-        let act = exchange(rig.ws_port, &status).await;
-        assert_eq!(act.status, 400, "act {n}: {}", act.text());
     }
+    // The thirty-first read is over the budget, whichever kind it is.
     let resp = exchange(rig.ws_port, &attach).await;
     assert_eq!(resp.status, 429, "{}", resp.text());
     assert!(resp.header("Retry-After").is_some());
-    let resp = exchange(rig.ws_port, &status).await;
+    assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 429);
+    // But the watch's answer is still taken: an act is its own budget, so
+    // reading can never make an answer a 429.
+    let resp = exchange(rig.ws_port, &act).await;
+    assert_eq!(resp.status, 400, "answered, not limited: {}", resp.text());
+}
+
+#[tokio::test]
+async fn acts_have_their_own_thirty_a_minute_and_reads_are_still_served_past_them() {
+    let rig = Rig::new().await;
+    let watch = mint_watch(&rig, "Answering Watch");
+    let (attach, act) = read_and_act_requests(&watch.token);
+    for n in 1..=30 {
+        let resp = exchange(rig.ws_port, &act).await;
+        assert_eq!(resp.status, 400, "act {n}: {}", resp.text());
+    }
+    let resp = exchange(rig.ws_port, &act).await;
     assert_eq!(resp.status, 429, "{}", resp.text());
+    assert!(resp.header("Retry-After").is_some());
+    // Reads are untouched by the acts.
+    assert_eq!(http_snapshot(rig.ws_port, &watch.token).await.status, 200);
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 200);
+}
+
+#[tokio::test]
+async fn one_watchs_budgets_are_not_another_watchs() {
+    let rig = Rig::new().await;
+    let (busy, other) = (mint_watch(&rig, "Busy"), mint_watch(&rig, "Other"));
+    let (attach, act) = read_and_act_requests(&busy.token);
+    for _ in 0..30 {
+        exchange(rig.ws_port, &attach).await;
+        exchange(rig.ws_port, &act).await;
+    }
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 429);
+    assert_eq!(exchange(rig.ws_port, &act).await.status, 429);
+    let (attach, act) = read_and_act_requests(&other.token);
+    assert_eq!(exchange(rig.ws_port, &attach).await.status, 200);
+    assert_eq!(exchange(rig.ws_port, &act).await.status, 400);
 }
 
 /// The verbs on the list are dispatched like a paired phone's, so a watch that

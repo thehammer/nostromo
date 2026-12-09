@@ -42,10 +42,12 @@ pub const WATCH_MAX_LINE_SCALARS: usize = 120;
 /// display's text, the working folder and every extra's name and value) is at
 /// most this many Unicode scalars together (the Apple Watch PRD, decision 3).
 pub const WATCH_MAX_SIGNED_SCALARS: usize = 280;
-/// The tools that write or edit a file (`Write`, `Edit` and `NotebookEdit` are
-/// [`ToolKind`]s; `MultiEdit` is `Other` by kind, so the names are what is
-/// matched). Never Allow-able from a watch: a file's content is not one line.
-pub const WRIST_FILE_WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+/// The only tools a watch may Allow, by exact name: an allow-list, not a
+/// block-list. A request of any other tool (a file write, an MCP tool, a tool
+/// added later, a misspelled or differently cased name) is `wrist_limit` on a
+/// watch, however short. `Bash` is the one tool whose whole act the one-line
+/// rule can show: its command.
+pub const WATCH_ALLOWABLE_TOOLS: &[&str] = &["Bash"];
 
 /// Why a card offers Deny only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,9 +71,10 @@ pub enum DenyOnly {
     TooLong,
     /// The text looks like it holds a secret; the card carries it redacted.
     Secret,
-    /// A watch only: the request does not fit a wrist (a command over one
-    /// line or [`WATCH_MAX_LINE_SCALARS`], more than
-    /// [`WATCH_MAX_SIGNED_SCALARS`] signed text, a preview, or a file write).
+    /// A watch only: the request does not fit a wrist (a tool not on
+    /// [`WATCH_ALLOWABLE_TOOLS`], a command over one line or
+    /// [`WATCH_MAX_LINE_SCALARS`], more than [`WATCH_MAX_SIGNED_SCALARS`]
+    /// signed text, or a preview).
     /// The watch app's words are "Too long for your watch".
     WristLimit,
     #[serde(other)]
@@ -337,7 +340,15 @@ pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<Deny
     if let Some(why) = phone_deny_only(req, &extras) {
         return Some(why);
     }
-    if kind == DeviceKind::Watch && over_wrist_limit(req, &extras) {
+    if kind == DeviceKind::Watch
+        && over_wrist_limit(&WristView {
+            tool_name: &req.tool_name,
+            has_preview: req.preview.is_some(),
+            display: &req.display,
+            cwd: req.cwd.as_deref(),
+            extras: &extras,
+        })
+    {
         return Some(DenyOnly::WristLimit);
     }
     None
@@ -382,26 +393,55 @@ fn phone_deny_only(req: &ApprovalRequestWire, extras: &[CardExtra]) -> Option<De
     None
 }
 
-/// Does `req` not fit a wrist? A file write or edit, a preview (`rm`, `rmdir`,
-/// `mv`), a line over [`WATCH_MAX_LINE_SCALARS`] or more than one line, or a
-/// signed text over [`WATCH_MAX_SIGNED_SCALARS`]. Measured on the request with
-/// the phone limits' scalar counting (`chars`).
-fn over_wrist_limit(req: &ApprovalRequestWire, extras: &[CardExtra]) -> bool {
-    if WRIST_FILE_WRITE_TOOLS.contains(&req.tool_name.as_str()) || req.preview.is_some() {
+/// What the wrist rule reads: what a person reads and signs on a card. Built
+/// from the held request on the host ([`deny_only_for`], after every phone
+/// reason passed, so the display is the exact rebuild of the input) and from
+/// the card itself on the primary ([`card_fits_a_wrist`]): one rule for both,
+/// so a primary holds a watch to the wrist limit whatever its satellite runs.
+struct WristView<'a> {
+    tool_name: &'a str,
+    has_preview: bool,
+    display: &'a ApprovalDisplay,
+    cwd: Option<&'a str>,
+    extras: &'a [CardExtra],
+}
+
+/// Does it not fit a wrist? A tool not on [`WATCH_ALLOWABLE_TOOLS`], a preview
+/// (`rm`, `rmdir`, `mv`), a command (the display reassembled) of more than one
+/// line or over [`WATCH_MAX_LINE_SCALARS`], or a signed text (the display's
+/// text, the cwd and every extra's name and value) over
+/// [`WATCH_MAX_SIGNED_SCALARS`]. Counted in Unicode scalars (`chars`).
+fn over_wrist_limit(v: &WristView<'_>) -> bool {
+    if !WATCH_ALLOWABLE_TOOLS.contains(&v.tool_name) || v.has_preview {
         return true;
     }
-    let fits_a_line =
-        |s: &str| !s.contains(['\n', '\r']) && s.chars().count() <= WATCH_MAX_LINE_SCALARS;
-    if !rules::wrist_lines(req).iter().all(|s| fits_a_line(s)) {
+    let command = v.display.reassemble();
+    if command.contains(['\n', '\r']) || command.chars().count() > WATCH_MAX_LINE_SCALARS {
         return true;
     }
-    let signed = scalar_count(&req.display)
-        + req.cwd.as_deref().map_or(0, |c| c.chars().count())
-        + extras
+    let signed = scalar_count(v.display)
+        + v.cwd.map_or(0, |c| c.chars().count())
+        + v.extras
             .iter()
             .map(|e| e.name.chars().count() + e.value.chars().count())
             .sum::<usize>();
     signed > WATCH_MAX_SIGNED_SCALARS
+}
+
+/// Would a watch be shown `card` with Allow? Only when the card offers Allow
+/// and its own content passes the same wrist rule the host ran
+/// ([`over_wrist_limit`]). The primary runs it on every card before a watch is
+/// given it, because a satellite on an older daemon applies a phone's limits.
+pub fn card_fits_a_wrist(card: &DeviceApprovalCardWire) -> bool {
+    card.deny_only.is_none()
+        && !card.text_omitted
+        && !over_wrist_limit(&WristView {
+            tool_name: &card.tool_name,
+            has_preview: card.preview.is_some(),
+            display: &card.display,
+            cwd: card.cwd.as_deref(),
+            extras: &card.extras,
+        })
 }
 
 /// `display` with the chat redactor applied to its text: lines of plain text

@@ -133,6 +133,23 @@ pub struct DeviceHub {
     /// Watch-pairing requests by phone: ids seen (a replayed proof is refused)
     /// and the request times (a rate limit).
     pair_watch: Mutex<PairWatchState>,
+    /// The cards this primary itself passed through the wrist rule for a
+    /// watch, per open watch attach (by the attach's router key): what a
+    /// watch's Allow is checked against before it is forwarded (see
+    /// [`Self::wrist_passed`]).
+    wrist_passes: Mutex<HashMap<String, WristPasses>>,
+}
+
+/// The most card digests one watch attach remembers as passed; the oldest
+/// goes first.
+const MAX_WRIST_PASSES: usize = 256;
+
+/// What one watch attach was served as Allow-able.
+struct WristPasses {
+    device_id: String,
+    host: String,
+    /// `(card id, card digest)`, oldest first.
+    cards: std::collections::VecDeque<(String, String)>,
 }
 
 #[derive(Default)]
@@ -251,6 +268,64 @@ impl DeviceHub {
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
             bound: OnceLock::new(),
             pair_watch: Mutex::new(PairWatchState::default()),
+            wrist_passes: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Record that the watch attach `conn_key` (of `device_id` to `host`) was
+    /// served these cards as Allow-able, each having passed
+    /// [`card_fits_a_wrist`](crate::approvals::device::card_fits_a_wrist) here.
+    /// Kept until [`Self::forget_wrist_passes`] (the attach's lease ends).
+    pub fn note_wrist_passes(
+        &self,
+        conn_key: &str,
+        device_id: &str,
+        host: &str,
+        passed: Vec<(String, String)>,
+    ) {
+        if passed.is_empty() {
+            return;
+        }
+        let mut all = self.wrist_passes.lock().unwrap();
+        let entry = all
+            .entry(conn_key.to_string())
+            .or_insert_with(|| WristPasses {
+                device_id: device_id.to_string(),
+                host: host.to_string(),
+                cards: Default::default(),
+            });
+        for card in passed {
+            if entry.cards.contains(&card) {
+                continue;
+            }
+            if entry.cards.len() >= MAX_WRIST_PASSES {
+                entry.cards.pop_front();
+            }
+            entry.cards.push_back(card);
+        }
+    }
+
+    /// The watch attach `conn_key` is closed: nothing it was served may be
+    /// Allowed any more.
+    pub fn forget_wrist_passes(&self, conn_key: &str) {
+        self.wrist_passes.lock().unwrap().remove(conn_key);
+    }
+
+    /// Did one of `device_id`'s open attaches to `host` serve it the card
+    /// `card_id` with `card_digest` as Allow-able?
+    pub fn wrist_passed(
+        &self,
+        device_id: &str,
+        host: &str,
+        card_id: &str,
+        card_digest: &str,
+    ) -> bool {
+        self.wrist_passes.lock().unwrap().values().any(|p| {
+            p.device_id == device_id
+                && p.host == host
+                && p.cards
+                    .iter()
+                    .any(|(id, digest)| id == card_id && digest == card_digest)
         })
     }
 
@@ -1362,6 +1437,10 @@ impl super::act::primary::ActHub for DeviceHub {
 
     fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
         DeviceHub::send_to_device(self, device_id, msg)
+    }
+
+    fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
+        DeviceHub::wrist_passed(self, device_id, host, card_id, card_digest)
     }
 }
 

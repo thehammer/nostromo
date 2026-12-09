@@ -84,22 +84,6 @@ pub(super) fn request_size(req: &ApprovalRequestWire) -> (usize, usize) {
     (scalars, lines)
 }
 
-/// The strings a watch's one-line rule is measured on: for Bash its command
-/// (none at all counts as the empty line), for every other tool every string
-/// in its input.
-pub(super) fn wrist_lines(req: &ApprovalRequestWire) -> Vec<&str> {
-    if ToolKind::of(&req.tool_name) == ToolKind::Bash {
-        return vec![req
-            .input
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default()];
-    }
-    let mut strings = Vec::new();
-    acted_on_strings(&req.input, &mut strings);
-    strings
-}
-
 /// Is the display anything other than the exact rebuild of the input, or the
 /// placeholder for a command too big to show? Then Allow is not possible: the
 /// digest would not cover what the tool acts on.

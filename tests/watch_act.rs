@@ -941,3 +941,650 @@ async fn the_mac_answers_first_and_a_late_watch_allow_is_told_who_won() {
     );
     assert!(!stdin_allows(&w.fake));
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// the wrist limit does not depend on the host: a satellite on an older daemon
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// A satellite on main applies a phone's limits to every card (it does not know
+// the wrist). The primary of this daemon holds a watch to the wrist itself: it
+// gives a watch cards only from a host that has sent an end of replay (only a
+// daemon that knows the wrist sends one), re-checks every card it does give,
+// and forwards a watch's Allow only for a card it gave as Allow-able.
+
+/// A watch's attach with a longer ceiling than `short_ceilings`, so "answered
+/// at once" can be told from "waited for the ceiling".
+const OLD_ATTACH_CEILING: Duration = Duration::from_millis(1_000);
+
+fn old_satellite_ceilings() -> WsLimits {
+    WsLimits {
+        watch_attach_limit: OLD_ATTACH_CEILING,
+        watch_act_limit: Duration::from_millis(300),
+        ..Default::default()
+    }
+}
+
+/// The card a satellite on main sends for a held `Bash` of `command`: made with
+/// a phone's limits, as its host does for every device.
+fn phone_limits_card(request_id: &str, command: &str) -> DeviceApprovalCardWire {
+    let input = json!({ "command": command, "description": "d" });
+    let kind = nostromo::approvals::request::ToolKind::of("Bash");
+    let mut req: ApprovalRequestWire = serde_json::from_value(json!({
+        "request_id": request_id,
+        "tag": TAG,
+        "tool_use_id": format!("tu-{request_id}"),
+        "agent": { "name": "Cody" },
+        "tool_name": "Bash",
+        "display_name": "Bash",
+        "tool_kind": kind,
+        "input": input,
+        "display": ApprovalDisplay::build(kind, &input),
+        "cwd": "/code/blog",
+        "reason": { "kind": "ask_rule", "text": "r" },
+        "flags": {
+            "default_to_no": false,
+            "suppress_always_allow_rule": false,
+            "requires_user_interaction": false,
+            "classifier_approvable": false
+        },
+        "options": ["allow_once", "deny", "deny_and_stop", "deny_with_note"],
+        "created_at_ms": 1_733_400_000_000u64,
+        "deadline_at_ms": 4_733_400_900_000u64
+    }))
+    .unwrap();
+    req.device_nonce = nostromo::approvals::wire::DeviceNonce::new("AAAAAAAAAAAAAAAAAAAAAA");
+    nostromo::approvals::device::card_for(DeviceKind::Iphone, &req)
+}
+
+/// A one-line command of exactly `n` scalars.
+fn one_line_of(n: usize) -> String {
+    format!("echo {}", "a".repeat(n - "echo ".len()))
+}
+
+/// The cards an old satellite holds: allowable to a phone, too big for a wrist.
+struct OldCards {
+    /// A one-line command of 4,000 scalars (the phone's limit).
+    long_line: DeviceApprovalCardWire,
+    /// A command with a line break.
+    two_lines: DeviceApprovalCardWire,
+    /// A short one-line command: fits a wrist.
+    short: DeviceApprovalCardWire,
+}
+
+fn old_cards() -> OldCards {
+    let cards = OldCards {
+        long_line: phone_limits_card("req-old-long-line", &one_line_of(4_000)),
+        two_lines: phone_limits_card("req-old-two-lines", "echo a\necho b"),
+        short: phone_limits_card("req-old-short", "ls -la"),
+    };
+    for (name, card) in [
+        ("long line", &cards.long_line),
+        ("two lines", &cards.two_lines),
+        ("short", &cards.short),
+    ] {
+        assert_eq!(card.deny_only, None, "{name}: allowable to a phone");
+    }
+    cards
+}
+
+fn accepted_device(id: &str, key: &DeviceKey) -> nostromo::ipc::act::AcceptedDevice {
+    nostromo::ipc::act::AcceptedDevice {
+        device_id: id.to_string(),
+        key_id: key.key_id(),
+    }
+}
+
+/// A fake satellite named `ghost` that publishes the focus and accepts `devices`
+/// (the watch and, when given, the phone), as a satellite on main would.
+async fn old_satellite(w: &World, devices: Vec<nostromo::ipc::act::AcceptedDevice>) -> RawSat {
+    let mut ghost = raw_sat(&w.primary, "ghost", Egress::Personal).await;
+    ghost_publishes(w, &mut ghost).await;
+    let ids: Vec<String> = devices.iter().map(|d| d.device_id.clone()).collect();
+    ghost
+        .send(&UplinkFrame::Client {
+            msg: ClientMsg::DeviceAcceptancesReport { accepted: devices },
+        })
+        .await;
+    Rig::wait_until("the primary to apply the ghost's report", || {
+        ids.iter().all(|id| w.primary.hub.host_accepts("ghost", id))
+    })
+    .await;
+    ghost
+}
+
+/// The old satellite's answer to the routed attach `asked`: an approvals-open
+/// gate and `cards`; with `end`, the end-of-replay envelope after them (main's
+/// satellite never sends it).
+async fn old_satellite_answers(
+    ghost: &mut RawSat,
+    asked: &Value,
+    cards: &[&DeviceApprovalCardWire],
+    end: bool,
+) {
+    let id = asked["id"].as_str().expect("a request id").to_string();
+    ghost
+        .send(&UplinkFrame::Reply {
+            id: id.clone(),
+            msg: ServerMsg::SessionDeviceGate {
+                tag: TAG.into(),
+                host: Some("ghost".into()),
+                open: true,
+                approvals: Some(ApprovalsGate::Open),
+                images: None,
+            },
+        })
+        .await;
+    for card in cards {
+        ghost
+            .send(&UplinkFrame::Reply {
+                id: id.clone(),
+                msg: ServerMsg::SessionApprovalCard {
+                    tag: TAG.into(),
+                    host: Some("ghost".into()),
+                    card: (*card).clone(),
+                },
+            })
+            .await;
+    }
+    if end {
+        ghost.send(&UplinkFrame::ReplayEnd { id }).await;
+    }
+}
+
+/// The watch attaches to the ghost's focus; the ghost answers with `cards`
+/// (and an end of replay when `end`). Returns what the watch was answered.
+async fn wrist_attach_to_old_satellite(
+    w: &World,
+    wrist: &Wrist,
+    ghost: &mut RawSat,
+    cards: &[&DeviceApprovalCardWire],
+    end: bool,
+) -> Attached {
+    let (port, token) = (w.primary.ws_port, wrist.token.clone());
+    let call = tokio::spawn(async move { wrist_attach_raw(port, &token, "ghost", TAG).await });
+    let asked = ghost
+        .next("the watch's routed attach", |f| {
+            f["uplink"] == "request" && f["msg"]["type"] == "session_attach"
+        })
+        .await;
+    assert_eq!(asked["replay_end"], true, "{asked}");
+    old_satellite_answers(ghost, &asked, cards, end).await;
+    attached(call.await.unwrap())
+}
+
+/// The watch's signed answer to `card` on the ghost.
+fn wrist_answers_ghost(
+    w: &World,
+    wrist: &Wrist,
+    card: &DeviceApprovalCardWire,
+    answer: &str,
+) -> ClientMsg {
+    Signer::new(&wrist.key, &wrist.id).approve("ghost", TAG, card, answer, w.now_ms())
+}
+
+/// `msg` was refused `deny_only` by the primary, and the ghost heard nothing.
+async fn assert_refused_deny_only_and_not_forwarded(
+    w: &World,
+    wrist: &Wrist,
+    ghost: &mut RawSat,
+    msg: &ClientMsg,
+    what: &str,
+) {
+    let id = action_id_of(msg);
+    let done = w.wrist_run(wrist, msg).await;
+    assert!(!done.pending, "{what}: {:#?}", done.frames);
+    assert_eq!(
+        done.last_for(&id),
+        Some(refused(ActRefusal::DenyOnly)),
+        "{what}: {:#?}",
+        done.frames
+    );
+    ghost.settle().await;
+    assert!(
+        !ghost.was_sent_an_act(),
+        "{what}: the old satellite was sent the action"
+    );
+}
+
+/// `msg` reached the ghost as an `act` frame, for this watch.
+async fn assert_forwarded_to_ghost(
+    w: &World,
+    wrist: &Wrist,
+    ghost: &mut RawSat,
+    msg: &ClientMsg,
+    what: &str,
+) {
+    let id = action_id_of(msg);
+    let done = w.wrist_run(wrist, msg).await;
+    assert!(
+        done.story(&id).iter().all(|o| o.0 != ActState::Refused),
+        "{what}: refused: {:#?}",
+        done.frames
+    );
+    let sent = ghost
+        .next(what, |f| {
+            f["uplink"] == "act"
+                && f["msg"]["type"] == "device_act_approve"
+                && f["msg"]["proof"]["action_id"] == id.as_str()
+        })
+        .await;
+    assert_eq!(sent["device_id"], wrist.id.as_str(), "{what}");
+}
+
+fn served_card<'a>(a: &'a Attached, card: &DeviceApprovalCardWire) -> Option<&'a Value> {
+    a.of("session_approval_card")
+        .into_iter()
+        .find(|f| f["card"]["card_id"] == card.card_id.as_str())
+}
+
+/// Variant 1: a host that accepts the watch, holds Allow-able phone cards and
+/// never sends an end of replay (as main's satellite does).
+#[tokio::test]
+async fn a_host_that_never_sends_an_end_of_replay_gives_a_watch_no_card_and_no_allow() {
+    let mut w = World::new_limited(old_satellite_ceilings()).await;
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    let mut ghost = old_satellite(&w, vec![accepted_device(&wrist.id, &wrist.key)]).await;
+    let cards = old_cards();
+
+    let started = Instant::now();
+    let first = wrist_attach_to_old_satellite(
+        &w,
+        &wrist,
+        &mut ghost,
+        &[&cards.long_line, &cards.two_lines],
+        false,
+    )
+    .await;
+    assert!(
+        started.elapsed() >= OLD_ATTACH_CEILING - Duration::from_millis(100),
+        "the first read gave up after {:?}, before its ceiling",
+        started.elapsed()
+    );
+    assert!(!first.complete, "{:#?}", first.frames);
+    assert!(
+        first.of("session_approval_card").is_empty(),
+        "a card from a host that sent no end of replay: {:#?}",
+        first.frames
+    );
+    assert!(
+        !first.http.text().contains("echo aaaa"),
+        "the command text reached the wrist"
+    );
+
+    // A second read of the same focus does not wait the ceiling out again.
+    let second_started = Instant::now();
+    let second = attached(wrist_attach_raw(w.primary.ws_port, &wrist.token, "ghost", TAG).await);
+    assert!(
+        second_started.elapsed() < OLD_ATTACH_CEILING / 2,
+        "the second read took {:?}",
+        second_started.elapsed()
+    );
+    assert!(!second.complete, "{:#?}", second.frames);
+    assert!(
+        second.of("session_approval_card").is_empty(),
+        "{:#?}",
+        second.frames
+    );
+
+    // So the watch has nothing to sign; if it signs anyway, an Allow is refused
+    // by this primary and the host is never sent it.
+    for (what, card) in [
+        ("an Allow for the 4,000-scalar line", &cards.long_line),
+        ("an Allow for the two-line command", &cards.two_lines),
+    ] {
+        let allow = wrist_answers_ghost(&w, &wrist, card, "allow_once");
+        assert_refused_deny_only_and_not_forwarded(&w, &wrist, &mut ghost, &allow, what).await;
+    }
+    // A Deny is always taken: it is forwarded to the host.
+    for (what, card) in [
+        ("a Deny for the 4,000-scalar line", &cards.long_line),
+        ("a Deny for the two-line command", &cards.two_lines),
+    ] {
+        let deny = wrist_answers_ghost(&w, &wrist, card, "deny");
+        assert_forwarded_to_ghost(&w, &wrist, &mut ghost, &deny, what).await;
+    }
+}
+
+/// A host that sent no end of replay by the first read's ceiling may send one
+/// later: reads are then as for any host.
+#[tokio::test]
+async fn a_host_that_sends_its_end_of_replay_late_is_read_normally_from_then_on() {
+    let mut w = World::new_limited(old_satellite_ceilings()).await;
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    let mut ghost = old_satellite(&w, vec![accepted_device(&wrist.id, &wrist.key)]).await;
+    let cards = old_cards();
+
+    let (port, token) = (w.primary.ws_port, wrist.token.clone());
+    let call = tokio::spawn(async move { wrist_attach_raw(port, &token, "ghost", TAG).await });
+    let asked = ghost
+        .next("the routed attach", |f| {
+            f["uplink"] == "request" && f["msg"]["type"] == "session_attach"
+        })
+        .await;
+    old_satellite_answers(&mut ghost, &asked, &[&cards.short], false).await;
+    let first = attached(call.await.unwrap());
+    assert!(!first.complete);
+    assert!(first.of("session_approval_card").is_empty());
+
+    // The host sends its end of replay after all.
+    ghost
+        .send(&UplinkFrame::ReplayEnd {
+            id: asked["id"].as_str().unwrap().to_string(),
+        })
+        .await;
+    // (The primary has handled it once it has answered a later frame.)
+    ghost.settle().await;
+    // The next read asks the host to look again, and is complete on its answer.
+    let token = wrist.token.clone();
+    let call = tokio::spawn(async move { wrist_attach_raw(port, &token, "ghost", TAG).await });
+    let look = ghost
+        .next("the look at the open attach", |f| f["uplink"] == "look")
+        .await;
+    ghost
+        .send(&UplinkFrame::ReplayEnd {
+            id: look["id"].as_str().unwrap().to_string(),
+        })
+        .await;
+    let later = attached(call.await.unwrap());
+    assert!(later.complete, "{:#?}", later.frames);
+    let short = served_card(&later, &cards.short)
+        .unwrap_or_else(|| panic!("no card once the host sent its end: {:#?}", later.frames));
+    assert!(short["card"]["deny_only"].is_null(), "{short}");
+}
+
+/// Variant 2: a host that sends an end of replay but applies a phone's limits.
+#[tokio::test]
+async fn a_card_a_host_made_with_a_phones_limits_is_given_to_a_watch_as_wrist_limited() {
+    let mut w = World::new_limited(old_satellite_ceilings()).await;
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    let mut ghost = old_satellite(&w, vec![accepted_device(&wrist.id, &wrist.key)]).await;
+    let cards = old_cards();
+
+    let a = wrist_attach_to_old_satellite(
+        &w,
+        &wrist,
+        &mut ghost,
+        &[&cards.long_line, &cards.two_lines, &cards.short],
+        true,
+    )
+    .await;
+    assert!(a.complete, "{:#?}", a.frames);
+
+    // The two big cards are Deny-only for the wrist, and nothing else changed.
+    for (what, sent) in [
+        ("the 4,000-scalar line", &cards.long_line),
+        ("the two-line command", &cards.two_lines),
+    ] {
+        let frame = served_card(&a, sent).unwrap_or_else(|| panic!("{what}: {:#?}", a.frames));
+        assert_eq!(frame["card"]["deny_only"], "wrist_limit", "{what}");
+        assert_eq!(frame["card"]["card_digest"], sent.card_digest.as_str());
+        let mut served = frame["card"].clone();
+        served.as_object_mut().unwrap().remove("deny_only");
+        let mut original = serde_json::to_value(sent).unwrap();
+        original.as_object_mut().unwrap().remove("deny_only");
+        assert_eq!(served, original, "{what}: every other field as sent");
+    }
+    // The short one-line command is as a phone would have it: allowable.
+    let short = served_card(&a, &cards.short).expect("the short card");
+    assert!(short["card"]["deny_only"].is_null(), "{short}");
+
+    // An Allow for a big card is refused and never reaches the host.
+    for (what, card) in [
+        ("an Allow for the 4,000-scalar line", &cards.long_line),
+        ("an Allow for the two-line command", &cards.two_lines),
+    ] {
+        let allow = wrist_answers_ghost(&w, &wrist, card, "allow_once");
+        assert_refused_deny_only_and_not_forwarded(&w, &wrist, &mut ghost, &allow, what).await;
+    }
+    // An Allow for the short card is forwarded.
+    let allow = wrist_answers_ghost(&w, &wrist, &cards.short, "allow_once");
+    assert_forwarded_to_ghost(
+        &w,
+        &wrist,
+        &mut ghost,
+        &allow,
+        "an Allow for the short card",
+    )
+    .await;
+    // A Deny for a big card is forwarded.
+    let deny = wrist_answers_ghost(&w, &wrist, &cards.long_line, "deny");
+    assert_forwarded_to_ghost(&w, &wrist, &mut ghost, &deny, "a Deny for the big card").await;
+}
+
+/// The primary's gate is for a watch: a phone on the same session is given the
+/// card as the host made it, and its Allow goes to the host.
+#[tokio::test]
+async fn a_phone_on_the_same_old_satellite_session_is_given_the_big_card_allowable_and_its_allow_is_forwarded(
+) {
+    let mut w = World::new_limited(old_satellite_ceilings()).await;
+    let mut ghost = old_satellite(&w, vec![accepted_device(&w.phone.id, &w.key)]).await;
+    let cards = old_cards();
+
+    w.phone
+        .conn
+        .send(&ClientMsg::SessionAttach {
+            tag: TAG.into(),
+            host: Some("ghost".into()),
+            approval_cards: true,
+        })
+        .await;
+    let asked = ghost
+        .next("the phone's routed attach", |f| {
+            f["uplink"] == "request" && f["msg"]["type"] == "session_attach"
+        })
+        .await;
+    assert!(asked.get("replay_end").is_none(), "{asked}");
+    old_satellite_answers(
+        &mut ghost,
+        &asked,
+        &[&cards.long_line, &cards.two_lines],
+        false,
+    )
+    .await;
+
+    let seen = w
+        .phone_sees(Duration::from_secs(5), "the 4,000-scalar card", |m| {
+            card_of(m).is_some_and(|c| c.card_id == cards.long_line.card_id)
+        })
+        .await;
+    let card = card_of(&seen).unwrap();
+    assert_eq!(card.deny_only, None, "a phone is never wrist limited");
+    assert_eq!(card.card_digest, cards.long_line.card_digest);
+
+    let allow = w
+        .signer()
+        .approve("ghost", TAG, &card, "allow_once", w.now_ms());
+    let id = action_id_of(&allow);
+    w.phone.conn.send(&allow).await;
+    let sent = ghost
+        .next("the phone's Allow", |f| {
+            f["uplink"] == "act"
+                && f["msg"]["type"] == "device_act_approve"
+                && f["msg"]["proof"]["action_id"] == id.as_str()
+        })
+        .await;
+    assert_eq!(sent["device_id"], w.phone.id.as_str());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// end to end over HTTP, on the real world
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// X7b: the Mac's "Approvals from devices" switch goes off while the watch's
+/// attach is open: the watch's next read shows no card.
+#[tokio::test]
+async fn when_the_mac_turns_approvals_from_devices_off_the_watchs_next_read_shows_no_card() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    let wire = w.hold_bash("switch_off_watch", "ls -la").await;
+    let (first, card) = w.wrist_card(&wrist).await;
+    assert_eq!(first.gate_approvals().as_deref(), Some("open"));
+    assert!(card.deny_only.is_none());
+
+    w.disable_approvals();
+
+    let next = w.wrist_attach(&wrist).await;
+    assert!(next.complete, "{:#?}", next.frames);
+    assert!(
+        next.card().is_none(),
+        "a card after the switch went off: {:#?}",
+        next.frames
+    );
+    assert_eq!(
+        next.gate_approvals().as_deref(),
+        Some("switched_off"),
+        "{:#?}",
+        next.frames
+    );
+    assert!(!next.http.text().contains("ls -la"));
+    // Its answer to the card it was shown is refused as well.
+    let allow = w.wrist_approve(&wrist, &card, "allow_once");
+    let id = action_id_of(&allow);
+    let done = w.wrist_run(&wrist, &allow).await;
+    assert_eq!(
+        done.last_for(&id),
+        Some(refused(ActRefusal::ApprovalsOff)),
+        "{:#?}",
+        done.frames
+    );
+    w.assert_still_held(&wire);
+}
+
+/// X12: what a paired device's queue would not write is not in a watch's read
+/// either. A focus that becomes withheld from devices while the watch's attach
+/// is open: its gate and stall, kept from before, are not in the next read.
+#[tokio::test]
+async fn a_focus_withheld_from_devices_after_the_attach_opened_has_no_gate_or_stall_in_the_next_read(
+) {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    let _wire = w.hold_bash("withheld_after_attach", "ls -la").await;
+    let (first, card) = w.wrist_card(&wrist).await;
+    // Control: until then the attach carries the focus's gate and stall.
+    assert_eq!(first.gate_approvals().as_deref(), Some("open"));
+    assert!(
+        first
+            .of("session_approval_stall")
+            .iter()
+            .any(|f| f["stall_id"] == card.stall_id.as_str()),
+        "{:#?}",
+        first.frames
+    );
+
+    w.primary
+        .session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .mark_tag(TAG);
+
+    let next = w.wrist_attach(&wrist).await;
+    for withheld in ["session_device_gate", "session_approval_stall"] {
+        assert!(
+            next.of(withheld).is_empty(),
+            "a {withheld} of a focus withheld from devices: {:#?}",
+            next.frames
+        );
+    }
+}
+
+/// X6: an Allow for a card this watch was never given is refused and never runs.
+#[tokio::test]
+async fn an_allow_for_a_card_offered_only_to_the_phone_or_another_watch_is_refused_and_never_runs()
+{
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let wrist = w.wrist(WRIST);
+    let other = w.wrist("Apple Watch 2");
+    w.grant_wrist(&wrist).await;
+    w.grant_wrist(&other).await;
+    w.attach_cards().await;
+    let wire = w.hold_bash("offered_elsewhere", "ls -la").await;
+    let phone_card = w.next_card().await;
+    let (_, others_card) = w.wrist_card(&other).await;
+    assert_eq!(others_card.card_id, phone_card.card_id);
+
+    for (what, card) in [
+        ("the phone's card", &phone_card),
+        ("another watch's card", &others_card),
+    ] {
+        let allow = w.wrist_approve(&wrist, card, "allow_once");
+        let id = action_id_of(&allow);
+        let done = w.wrist_run(&wrist, &allow).await;
+        assert!(!done.pending, "{what}");
+        assert_eq!(
+            done.last_for(&id),
+            Some(refused(ActRefusal::DenyOnly)),
+            "{what}: {:#?}",
+            done.frames
+        );
+        w.assert_still_held(&wire);
+    }
+}
+
+/// X8: a refused watch answer is final.
+#[tokio::test]
+async fn a_refused_watch_allow_is_still_refused_with_the_same_reason_once_the_card_has_been_read() {
+    let mut w = World::new().await;
+    w.enable_approvals();
+    let wrist = w.wrist(WRIST);
+    w.grant_wrist(&wrist).await;
+    w.attach_cards().await;
+    let wire = w.hold_bash("refused_is_final", "ls -la").await;
+    let phone_card = w.next_card().await;
+
+    // Signed for a card the watch has not read: refused.
+    let early = w.wrist_approve(&wrist, &phone_card, "allow_once");
+    let early_id = action_id_of(&early);
+    let done = w.wrist_run(&wrist, &early).await;
+    assert_eq!(
+        done.last_for(&early_id),
+        Some(refused(ActRefusal::DenyOnly))
+    );
+    w.assert_still_held(&wire);
+
+    // The condition is gone: the watch reads the card.
+    let (_, read) = w.wrist_card(&wrist).await;
+    assert_eq!(read.card_id, phone_card.card_id);
+
+    // The same signed answer, sent again, is refused again, for the same reason.
+    let again = w.wrist_run(&wrist, &early).await;
+    assert!(!again.pending);
+    assert_eq!(
+        again.last_for(&early_id),
+        Some(refused(ActRefusal::DenyOnly)),
+        "{:#?}",
+        again.frames
+    );
+    w.assert_still_held(&wire);
+
+    // A fresh answer is taken now (so the condition really is gone) ...
+    let fresh = w.wrist_approve(&wrist, &read, "allow_once");
+    let fresh_id = action_id_of(&fresh);
+    let done = w.wrist_run(&wrist, &fresh).await;
+    assert_eq!(
+        done.last_for(&fresh_id),
+        Some(answered(WRIST, "allow_once")),
+        "{:#?}",
+        done.frames
+    );
+    Rig::wait_until("the CLI to be answered", || cli_answers(&w.fake).len() == 1).await;
+
+    // ... and the refused one is still refused, never told "answered".
+    let last = w.wrist_run(&wrist, &early).await;
+    assert_eq!(
+        last.last_for(&early_id),
+        Some(refused(ActRefusal::DenyOnly)),
+        "{:#?}",
+        last.frames
+    );
+    let answers = cli_answers(&w.fake);
+    assert_eq!(answers.len(), 1, "one effect at the CLI: {answers:?}");
+}
