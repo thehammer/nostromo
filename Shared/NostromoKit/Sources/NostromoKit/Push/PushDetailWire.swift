@@ -37,12 +37,15 @@ public struct PushDetailWire: Equatable, Sendable {
     /// withholds it (a work host, PHI, a work owner, a sensitive tag), which is the common case.
     public let text: String?
     public let host: String?
+    /// The focus tag of the session an approval waits in; `nil` for any other item or when withheld.
+    public let tag: String?
 
-    public init(itemRef: String, waiting: Bool, text: String?, host: String?) {
+    public init(itemRef: String, waiting: Bool, text: String?, host: String?, tag: String? = nil) {
         self.itemRef = itemRef
         self.waiting = waiting
         self.text = text
         self.host = host
+        self.tag = tag
     }
 
     /// The `push_detail` frame in `data`, or `nil` if it is oversized, not JSON, not a
@@ -55,6 +58,7 @@ public struct PushDetailWire: Equatable, Sendable {
               let waiting = json["waiting"] as? Bool
         else { return nil }
         let text = (json["text"] as? String).map { String($0.prefix(maxTextCharacters)) }
-        return PushDetailWire(itemRef: itemRef, waiting: waiting, text: text, host: json["host"] as? String)
+        return PushDetailWire(itemRef: itemRef, waiting: waiting, text: text, host: json["host"] as? String,
+                              tag: (json["tag"] as? String).flatMap { ApprovalLink.isValidTag($0) ? $0 : nil })
     }
 }

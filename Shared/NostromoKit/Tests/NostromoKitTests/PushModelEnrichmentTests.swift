@@ -105,7 +105,7 @@ final class PushModelEnrichmentTests: XCTestCase {
 
         let frame = try XCTUnwrap(transport.frame(ofType: "register_push"))
         let capabilities = try XCTUnwrap(frame["capabilities"] as? [String: Bool])
-        XCTAssertEqual(capabilities, ["nse": false, "nse_withdraw": false])
+        XCTAssertEqual(capabilities, ["nse": false, "nse_withdraw": false, "approvals": false])
     }
 
     func testRegistrationFromABuildWithTheExtensionSaysNseTrueAndNeverWithdraw() async throws {
@@ -115,7 +115,7 @@ final class PushModelEnrichmentTests: XCTestCase {
 
         let frame = try XCTUnwrap(transport.frame(ofType: "register_push"))
         let capabilities = try XCTUnwrap(frame["capabilities"] as? [String: Bool])
-        XCTAssertEqual(capabilities, ["nse": true, "nse_withdraw": false])
+        XCTAssertEqual(capabilities, ["nse": true, "nse_withdraw": false, "approvals": false])
         XCTAssertEqual(frame["apns_token"] as? String, "ab12")
     }
 
@@ -125,7 +125,7 @@ final class PushModelEnrichmentTests: XCTestCase {
         await connect(transport)   // the token was already there: this connect registers it
 
         let frame = try XCTUnwrap(transport.frame(ofType: "register_push"))
-        XCTAssertEqual(frame["capabilities"] as? [String: Bool], ["nse": true, "nse_withdraw": false])
+        XCTAssertEqual(frame["capabilities"] as? [String: Bool], ["nse": true, "nse_withdraw": false, "approvals": false])
     }
 
     // MARK: - The per-host switch

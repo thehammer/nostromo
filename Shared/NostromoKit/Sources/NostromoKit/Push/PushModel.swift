@@ -31,6 +31,9 @@ public final class PushModel: ObservableObject {
     @Published public private(set) var reconciled = false
     /// The notification the operator tapped, until the screen for it is dismissed.
     @Published public var tapped: PushPayload?
+    /// An Approval notification the operator tapped, until the app has routed it. It never opens the
+    /// item sheet (`tapped`): the app asks the primary where it waits and opens that chat.
+    @Published public var approvalTapped: PushPayload?
     /// Whether the last settings edit reached the primary. An edit made while the link is down (or
     /// one the primary did not keep) stays on screen as typed, marked `pending` or `failed`, and is
     /// sent again on the next connect; it never silently reverts.
@@ -114,6 +117,11 @@ public final class PushModel: ObservableObject {
         next.set(host: host, enabled: enabled)
         enrichment = next
         shared?.enrichment = next
+    }
+
+    /// The operator tapped a notification: an Approval is routed to its chat, anything else opens its sheet.
+    public func tap(_ payload: PushPayload) {
+        if payload.kind == .approval { approvalTapped = payload } else { tapped = payload }
     }
 
     /// Ask what waits on the operator now.

@@ -48,6 +48,39 @@ final class PushWireTests: XCTestCase {
         XCTAssertEqual(bare.kinds, PushKindsWire())
     }
 
+    func testTheApprovalSwitchIsOnByDefaultAndEditableLikeTheOthers() throws {
+        XCTAssertTrue(PushKindsWire().approval)
+        XCTAssertTrue(PushKindWire.allCases.contains(.approval))
+        var kinds = PushKindsWire()
+        kinds.set(.approval, to: false)
+        XCTAssertFalse(kinds.enabled(.approval))
+        XCTAssertTrue(kinds.enabled(.mother) && kinds.enabled(.decision) && kinds.enabled(.review),
+                      "switching approvals off touches no other kind")
+        kinds.set(.approval, to: true)
+        XCTAssertTrue(kinds.enabled(.approval))
+    }
+
+    func testAnApprovalSwitchRoundTripsAndIsSentAsApproval() throws {
+        var prefs = PushPrefsWire.default
+        prefs.kinds.set(.approval, to: false)
+        let back = try JSONDecoder().decode(PushPrefsWire.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(back, prefs)
+        XCTAssertFalse(back.kinds.approval)
+        let sent = try object(ClientSetPushPrefs(prefs: prefs))
+        let kinds = try XCTUnwrap((sent["prefs"] as? [String: Any])?["kinds"] as? [String: Bool])
+        XCTAssertEqual(kinds["approval"], false)
+        XCTAssertEqual(kinds["mother"], true)
+    }
+
+    func testRegisterPushCanSayThisBuildShowsApprovals() throws {
+        let json = try object(ClientRegisterPush(apnsToken: "ab12", environment: .production, tz: "UTC",
+                                                 capabilities: PushCapabilitiesWire(nse: true, approvals: true)))
+        let capabilities = try XCTUnwrap(json["capabilities"] as? [String: Bool])
+        XCTAssertEqual(capabilities["approvals"], true)
+        XCTAssertEqual(capabilities["nse"], true)
+        XCTAssertEqual(capabilities["nse_withdraw"], false)
+    }
+
     func testThePushVerbsAreAllowedOverTheSocketAndTheyAreNotNetworkVerbs() {
         for type in ["register_push", "set_push_prefs", "push_sent_log", "push_waiting"] {
             XCTAssertTrue(OutboundPolicy.allows(type: type), type)
@@ -79,6 +112,45 @@ final class PushWireTests: XCTestCase {
         XCTAssertEqual(status.workOwners, ["Carefeed"])
         XCTAssertNotNil(status.lastOkAt)
         XCTAssertNotNil(status.failingSince)
+    }
+
+    func testAnOlderPushStatusWithoutTheApprovalSwitchReadsAsOn() throws {
+        let msg = decode("""
+        {"type":"push_status","prefs":{"kinds":{"mother":true,"decision":false,"review":true},
+         "quiet":{"start":"22:00","end":"07:00","enabled":true},"evening_summary":"17:30","tz":"UTC"},
+         "host_classes":{"sendai":"personal"},"work_owners":[]}
+        """)
+        guard case .pushStatus(let status) = msg else { return XCTFail("\(msg)") }
+        XCTAssertTrue(status.prefs.kinds.approval, "an older daemon does not know the switch: the default is on")
+        XCTAssertFalse(status.prefs.kinds.decision, "and what it did send is kept")
+        let bare = decode("""
+        {"type":"push_status","prefs":{"kinds":{},"quiet":{"start":"22:00","end":"07:00","enabled":true},
+         "evening_summary":null,"tz":"UTC"},"host_classes":{},"work_owners":[]}
+        """)
+        guard case .pushStatus(let bareStatus) = bare else { return XCTFail("\(bare)") }
+        XCTAssertEqual(bareStatus.prefs.kinds, PushKindsWire())
+    }
+
+    func testPushStatusCarriesTheApprovalSwitchWhenTheDaemonSendsIt() throws {
+        let msg = decode("""
+        {"type":"push_status","prefs":{"kinds":{"mother":true,"decision":true,"review":true,"approval":false},
+         "quiet":{"start":"22:00","end":"07:00","enabled":true},"evening_summary":"17:30","tz":"UTC"},
+         "host_classes":{},"work_owners":[]}
+        """)
+        guard case .pushStatus(let status) = msg else { return XCTFail("\(msg)") }
+        XCTAssertFalse(status.prefs.kinds.approval)
+    }
+
+    func testPushWaitingDecodesAnApprovalRowWithNoReference() {
+        let msg = decode("""
+        {"type":"push_waiting","badge":2,"items":[
+         {"item_ref":"aa","kind":"approval","host":"sendai"},
+         {"item_ref":"bb","kind":"mother","host":"sendai","ref":"Job 3f9a1c2e"}]}
+        """)
+        guard case .pushWaiting(let items, let badge) = msg else { return XCTFail("\(msg)") }
+        XCTAssertEqual(badge, 2)
+        XCTAssertEqual(items.map(\.kind), [.approval, .mother])
+        XCTAssertNil(items.first?.ref)
     }
 
     func testPushWaitingDecodesAndSkipsRowsItCannotRead() {
@@ -118,6 +190,15 @@ final class PushWireTests: XCTestCase {
             PushPayload(item: "live", kind: .mother, host: "kobe"),
             PushPayload(item: "gone", kind: .review, host: "kobe"),
             PushPayload(item: "summary", kind: .summary, host: "all"),
+        ]
+        XCTAssertEqual(PushModel.staleItems(delivered: delivered, waiting: waiting), ["gone"])
+    }
+
+    func testAnApprovalNoLongerWaitingIsStaleAndOneStillWaitingIsNot() {
+        let waiting = [PushWaitingItemWire(itemRef: "live", kind: .approval, host: "sendai", ref: nil)]
+        let delivered = [
+            PushPayload(item: "live", kind: .approval, host: "sendai"),
+            PushPayload(item: "gone", kind: .approval, host: "sendai"),
         ]
         XCTAssertEqual(PushModel.staleItems(delivered: delivered, waiting: waiting), ["gone"])
     }
