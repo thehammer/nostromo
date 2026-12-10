@@ -255,12 +255,31 @@ enum DeviceAdminCopy {
 
     /// `Server key 4F2A 91C3 7B10 E5D2` (non-breaking spaces in the fingerprint).
     static func serverKey(_ fingerprint: String) -> String {
-        fatalError("T2: serverKey")
+        "Server key \(fingerprintText(fingerprint))"
     }
 
-    /// The Devices screen's header line for this Mac's link to the primary, or nil for none.
+    /// The Devices screen's header line for this Mac's link to the primary, or nil for none. The satellite does
+    /// not know the primary's name, so it is "the primary".
     static func uplinkSecurityLine(_ state: UplinkSecurityStateWire) -> String? {
-        fatalError("T2: uplinkSecurityLine")
+        switch state.uplinkSecurity {
+        case .pinned:
+            return state.serverFingerprint.map(serverKey)
+        case .publicRoots:
+            return "This Mac's link to the primary is checked against public certificate authorities, not a pinned key."
+        case .plaintext:
+            return "This Mac's link to the primary is not secure. Run `nostromo uplink secure`."
+        case .keyChanged:
+            let now = state.seenFingerprint.map { " (now \(fingerprintText($0)))" } ?? ""
+            return "The primary's server key changed\(now). Don't pair or secure devices until you check `nostromo tls show` on the primary."
+        case .secureLinkNeeded:
+            return "The primary now needs a secure link. Run `nostromo device pair --satellite \(state.host)` on the primary and the `uplink secure` line it prints here."
+        case .restartNeeded:
+            return "This Mac's link was secured. Restart nostromd to use it."
+        case .rotationIncomplete:
+            return "Securing this Mac's link didn't finish. Run `uplink secure` again with a new code from the primary."
+        case .unknown:
+            return nil
+        }
     }
 
     /// `4F2A 91C3 7B10 E5D2` with non-breaking spaces, so a narrow window never splits a group of four.
@@ -940,7 +959,7 @@ final class DeviceAdminModel: ObservableObject {
         guard w.requestId == pendingPairRequest, case .issuing = pair else { return }
         pendingPairRequest = nil
         pair = .showing(DevicePairingInfo(pairingId: w.pairingId, code: w.code, serverUrl: w.serverUrl,
-                                          expiresAt: w.expiresAt))
+                                          expiresAt: w.expiresAt, serverFingerprint: w.serverFingerprint))
     }
 
     private func handleOutcome(_ w: DevicePairOutcomeWire) {
