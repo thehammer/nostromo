@@ -740,10 +740,12 @@ fn uplink_security_wire_name(v: UplinkSecurity) -> &'static str {
         UplinkSecurity::SecureLinkNeeded => "secure_link_needed",
         UplinkSecurity::RestartNeeded => "restart_needed",
         UplinkSecurity::RotationIncomplete => "rotation_incomplete",
+        UplinkSecurity::ResecureNeeded => "resecure_needed",
+        UplinkSecurity::ConfigRefused => "config_refused",
     }
 }
 
-const EVERY_UPLINK_SECURITY: [UplinkSecurity; 7] = [
+const EVERY_UPLINK_SECURITY: [UplinkSecurity; 9] = [
     UplinkSecurity::Pinned,
     UplinkSecurity::PublicRoots,
     UplinkSecurity::Plaintext,
@@ -751,6 +753,8 @@ const EVERY_UPLINK_SECURITY: [UplinkSecurity; 7] = [
     UplinkSecurity::SecureLinkNeeded,
     UplinkSecurity::RestartNeeded,
     UplinkSecurity::RotationIncomplete,
+    UplinkSecurity::ResecureNeeded,
+    UplinkSecurity::ConfigRefused,
 ];
 
 #[test]

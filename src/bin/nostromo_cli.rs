@@ -228,6 +228,13 @@ async fn run(device: Device) -> anyhow::Result<i32> {
 }
 
 async fn run_uplink(uplink: Uplink) -> anyhow::Result<i32> {
+    // Before the config is read, the network is touched or a file is written.
+    if matches!(uplink, Uplink::Pair { .. } | Uplink::Secure { .. })
+        && nostromo::uplink_cli::running_as_root()
+    {
+        println!("{}", nostromo::uplink_cli::ROOT_REFUSAL);
+        return Ok(nostromo::uplink_cli::EXIT_FAILED);
+    }
     let config = nostromo::config::Config::load(None)?;
     let config_path = nostromo::config::default_config_path()?;
     let mut out = std::io::stdout();
@@ -277,7 +284,13 @@ async fn run_uplink(uplink: Uplink) -> anyhow::Result<i32> {
                 writeln!(out, "No [uplink] url: this Mac is not a satellite.")?;
                 return Ok(nostromo::uplink_cli::EXIT_FAILED);
             };
-            nostromo::uplink_cli::status(&uplink.url, uplink.pin.as_deref(), &mut out).await
+            nostromo::uplink_cli::status(
+                &uplink.url,
+                uplink.pin.as_deref(),
+                Some(&uplink.token_path),
+                &mut out,
+            )
+            .await
         }
     }
 }

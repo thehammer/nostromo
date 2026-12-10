@@ -175,6 +175,8 @@ pub struct Server {
     /// The daemon's sensitive-tag registry, handed to the push engine so that
     /// `PushDetail` never returns text for a sensitive focus (W16).
     sensitive: SensitiveTags,
+    /// `config.toml`, handed to the uplink (see [`Server::set_uplink_config_path`]).
+    uplink_config_path: std::sync::OnceLock<PathBuf>,
 }
 
 impl Server {
@@ -310,6 +312,7 @@ impl Server {
             terminals,
             hub,
             sensitive,
+            uplink_config_path: std::sync::OnceLock::new(),
         })
     }
 
@@ -512,6 +515,13 @@ impl Server {
         );
     }
 
+    /// The `config.toml` the satellite's uplink reads when a secured token
+    /// meets a `ws://` config (to tell "restart" from "secure again"). Set
+    /// before [`Self::bind_uplink`]; unset, it always says "restart".
+    pub fn set_uplink_config_path(&self, path: PathBuf) {
+        let _ = self.uplink_config_path.set(path);
+    }
+
     /// [`Self::bind_uplink`] with the uplink's deadlines set (tests use short ones).
     pub fn bind_uplink_with_timings(
         &self,
@@ -549,6 +559,7 @@ impl Server {
             dispatch,
             relay,
             timings,
+            config_path: self.uplink_config_path.get().cloned(),
         });
     }
 }

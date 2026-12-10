@@ -1183,6 +1183,16 @@ impl Config {
     /// `NOSTROMD_UPLINK_URL` applied). Errors say what to fix; a `work`
     /// satellite must name itself.
     pub fn satellite_setup(&self) -> Result<SatelliteSetup> {
+        let setup = self.satellite_setup_unchecked()?;
+        // The same rules for the url NOSTROMD_UPLINK_URL gave.
+        setup.uplink.transport()?;
+        Ok(setup)
+    }
+
+    /// [`Self::satellite_setup`] without the url/pin check: the daemon starts
+    /// with it so a refused `[uplink]` url or pin stops only the uplink (which
+    /// checks again and tells the Mac), not the daemon serving its Mac.
+    pub fn satellite_setup_unchecked(&self) -> Result<SatelliteSetup> {
         let mut uplink = self
             .uplink
             .clone()
@@ -1193,8 +1203,6 @@ impl Config {
             }
         }
         anyhow::ensure!(!uplink.url.is_empty(), "[uplink] url is not set");
-        // The same rules for the url NOSTROMD_UPLINK_URL gave.
-        uplink.transport()?;
         let host = match (&self.host_name, uplink.egress) {
             (Some(h), _) => h.clone(),
             (None, crate::ipc::devices::Egress::Work) => anyhow::bail!(

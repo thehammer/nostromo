@@ -223,6 +223,42 @@ fn connect_fail_line(fail: &ConnectFail, url: &str) -> String {
     }
 }
 
+/// What `uplink pair` and `uplink secure` say, before anything else, when run
+/// as root or under `sudo`: the token, marker and config belong to the
+/// account that runs nostromd.
+pub const ROOT_REFUSAL: &str = "Run this as the account that runs nostromd, not with sudo.";
+
+/// Whether a command that writes the uplink's token, marker or config must
+/// refuse: the effective uid is 0, or `SUDO_UID` is set.
+pub fn refuses_root(euid: u32, sudo_uid: Option<&std::ffi::OsStr>) -> bool {
+    euid == 0 || sudo_uid.is_some()
+}
+
+/// [`refuses_root`] for this process.
+pub fn running_as_root() -> bool {
+    // SAFETY: geteuid cannot fail and has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    refuses_root(euid, std::env::var_os("SUDO_UID").as_deref())
+}
+
+/// The line for a `config.toml` that `uplink secure` / `uplink pair --pin`
+/// could not rewrite: said before anything is sent or written.
+pub fn config_problem_line(problem: crate::config::edit::UplinkEditProblem, path: &Path) -> String {
+    use crate::config::edit::UplinkEditProblem as P;
+    let path = path.display();
+    let why = match problem {
+        P::Unreadable => format!("{path} can't be read"),
+        P::Unparseable => format!("{path} is not valid TOML"),
+        P::NotATable => {
+            format!("{path} has `uplink = {{ … }}` on one line; turn it into an [uplink] section")
+        }
+        P::NotWritable => {
+            format!("{path} (or its folder) can't be written by this account; fix its permissions")
+        }
+    };
+    format!("Nothing was changed: {why}, then run this again.")
+}
+
 /// `launchctl kickstart -k gui/<uid>/com.hammer.nostromd`: how this Mac's
 /// daemon is restarted (its launchd label, `dist/launchd`).
 pub fn restart_command() -> String {
@@ -250,7 +286,7 @@ pub fn rotate_refusal_line(reason: &str, host: &str) -> String {
             "The primary asked {host} for an Act key, which a satellite does not hold. Remove {host} on the primary (`nostromo device revoke {host}`) and enrol it again."
         ),
         "code_invalid" => format!(
-            "That code is wrong or was not made for {host}. {new_code} (A wrong code counts against every open code there; 5 wrong tries lock them out. The code must name this Mac as `nostromo device list` shows it.)"
+            "That code is wrong or was not made for {host}. {new_code} (A wrong code counts against every open code there; 5 wrong tries lock them out. If the primary's record for this Mac has another name than {host}, remove it there (`nostromo device revoke <name>`) and enrol {host} again with `nostromo uplink pair --url wss://… --pin sha256/… <code>`.)"
         ),
         "code_expired" => format!("That code has expired (codes last 5 minutes). {new_code}"),
         "issuer_not_secure" => format!(
@@ -392,6 +428,12 @@ pub async fn pair_with(args: &PairArgs<'_>, out: &mut impl Write) -> Result<i32>
             return Ok(EXIT_FAILED);
         }
     };
+    if let Err(problem) =
+        crate::config::edit::check_uplink_url_pin(args.config_path, args.url.trim(), Some(&pin))
+    {
+        writeln!(out, "{}", config_problem_line(problem, args.config_path))?;
+        return Ok(EXIT_FAILED);
+    }
     let transport = UplinkTransport::Pinned(pin.clone());
     let mut ws = match tokio::time::timeout(
         REPLY_TIMEOUT,
@@ -504,6 +546,14 @@ pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> 
         )?;
         return Ok(EXIT_FAILED);
     };
+    // The config is rewritten last; if it could not be, the token would be
+    // replaced and the marker down while the config still says ws://.
+    if let Err(problem) =
+        crate::config::edit::check_uplink_url_pin(args.config_path, &url, Some(&pin))
+    {
+        writeln!(out, "{}", config_problem_line(problem, args.config_path))?;
+        return Ok(EXIT_FAILED);
+    }
     let old = match read_token_file(args.token_path) {
         Ok(t) => t,
         Err(_) => {
@@ -640,10 +690,25 @@ fn answers(msg: &ServerMsg, request_id: &str) -> bool {
     }
 }
 
+/// The `uplink status` line for a token secured while `config.toml` still
+/// says `ws://` (a stop before the config write, or a manual edit).
+pub const RESECURE_LINE: &str = "The token was secured but [uplink] url is still ws://: a restart won't help. Run `nostromo uplink secure` again (with a new code from `nostromo device pair --satellite <host>` on the primary).";
+
 /// `nostromo uplink status`: the url, whether it is pinned, and a TLS probe
-/// that sends no token.
-pub async fn status(url: &str, pin: Option<&str>, out: &mut impl Write) -> Result<i32> {
+/// that sends no token. With `token_path`, a secured token under a `ws://`
+/// url is said first ([`RESECURE_LINE`]).
+pub async fn status(
+    url: &str,
+    pin: Option<&str>,
+    token_path: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<i32> {
     writeln!(out, "url: {}", url.trim())?;
+    if tls::scheme_of(url.trim()) == "ws"
+        && token_path.is_some_and(|p| secured_marker_path(p).exists())
+    {
+        writeln!(out, "{RESECURE_LINE}")?;
+    }
     match pin.and_then(tls::fingerprint_of_pin) {
         Some(fp) => writeln!(out, "pinned: yes ({fp})")?,
         None => writeln!(out, "pinned: no")?,

@@ -275,6 +275,10 @@ enum DeviceAdminCopy {
             return "The primary now needs a secure link. Run `nostromo device pair --satellite \(state.host)` on the primary and the `uplink secure` line it prints here."
         case .restartNeeded:
             return "This Mac's link was secured. Restart nostromd to use it."
+        case .resecureNeeded:
+            return "This Mac's link was only half secured: its config still says ws://. Run `nostromo uplink secure` again with a new code from `nostromo device pair --satellite \(state.host)` on the primary."
+        case .configRefused:
+            return "This Mac's [uplink] settings are refused, so it doesn't connect to the primary: a pin needs a wss:// url, and the pin must be the sha256/… line from `nostromo tls show` on the primary. Fix config.toml and restart nostromd; `nostromo uplink status` says which."
         case .rotationIncomplete:
             return "Securing this Mac's link didn't finish. Run `uplink secure` again with a new code from the primary."
         case .unknown:

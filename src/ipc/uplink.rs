@@ -89,6 +89,9 @@ const MAX_ROUTED: usize = 32;
 const MAX_ROUTED_ID: usize = 128;
 /// How long a `DevicePairCancel` waits for room in a full uplink queue.
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// The wait before redialling after close 4002 (token replaced): short, but
+/// never none, so a peer that keeps sending 4002 cannot spin the loop.
+const TOKEN_REPLACED_WAIT: Duration = Duration::from_millis(250);
 /// A session must have stayed up this long before the reconnect backoff resets.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 
@@ -964,24 +967,89 @@ impl LinkSecurity {
     }
 }
 
-/// `server_url` (a `nostromo://pair?…` link) with its `fp` parameter set to
-/// `pin` (without `sha256/`), or removed when there is no pin. Every other
-/// parameter is kept as it was.
-fn with_link_pin(server_url: &str, pin: Option<&str>) -> String {
-    let (base, query) = server_url.split_once('?').unwrap_or((server_url, ""));
-    let mut params: Vec<String> = query
-        .split('&')
-        .filter(|p| !p.is_empty() && p.split('=').next() != Some("fp"))
-        .map(str::to_string)
-        .collect();
+/// The reason a satellite gives its local client when the primary's pairing
+/// link fails [`relayed_pair_link`]: the Mac shows its "couldn't make a
+/// pairing code" state, never a doctored link.
+pub const PAIR_LINK_REFUSED: &str = "pairing_link_refused";
+
+/// The one pairing link a satellite relays to its local Mac, REBUILT from the
+/// primary's `server_url` (never filtered): `v`, `host`, `port`, `code` in that
+/// order, plus `fp=` with this satellite's own pin (without `sha256/`) when
+/// its uplink is pinned. `None` (the link is dropped) unless the input is
+/// exactly `nostromo://pair?…` with no fragment, every parameter name and value
+/// percent-decodes cleanly, no name repeats, every name is one of the four
+/// (or `fp`, which only a pinned satellite ignores: on an unpinned link a name
+/// that decodes to `fp` drops the link), the values are valid (`v` is `1`; a
+/// host of letters, digits and `-._:[]`; a port 1-65535; six digits that equal
+/// `code`, the frame's own code).
+fn relayed_pair_link(server_url: &str, code: &str, pin: Option<&str>) -> Option<String> {
+    let query = server_url.strip_prefix("nostromo://pair?")?;
+    if query.contains('#') {
+        return None;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let (mut v, mut host, mut port, mut link_code) = (None, None, None, None);
+    for param in query.split('&') {
+        let (name, value) = param.split_once('=')?;
+        let (name, value) = (percent_decode(name)?, percent_decode(value)?);
+        if seen.contains(&name) {
+            return None;
+        }
+        seen.push(name.clone());
+        match name.as_str() {
+            "v" => v = Some(value),
+            "host" => host = Some(value),
+            "port" => port = Some(value),
+            "code" => link_code = Some(value),
+            "fp" if pin.is_some() => {}
+            _ => return None,
+        }
+    }
+    let host = host.filter(|h| {
+        !h.is_empty()
+            && h.len() <= 253
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._:[]".contains(c))
+    })?;
+    let port = port
+        .filter(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))?
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p >= 1)?;
+    let link_code =
+        link_code.filter(|c| c.len() == 6 && c.chars().all(|c| c.is_ascii_digit()) && c == code)?;
+    if v.as_deref() != Some("1") {
+        return None;
+    }
+    let mut link = format!("nostromo://pair?v=1&host={host}&port={port}&code={link_code}");
     if let Some(pin) = pin {
-        params.push(format!("fp={}", pin.trim_start_matches("sha256/")));
+        link.push_str("&fp=");
+        link.push_str(pin.trim_start_matches("sha256/"));
     }
-    if params.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", params.join("&"))
+    Some(link)
+}
+
+/// `s` with its `%XX` escapes decoded; `None` for a broken escape or bytes
+/// that are not UTF-8. A `+` stays a `+` (the phone's `URLComponents` reads
+/// it so).
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
     }
+    String::from_utf8(out).ok()
 }
 
 /// What one attach (its `attach` number) of a device holds on a focus (one
@@ -1716,22 +1784,48 @@ impl UplinkRelay {
                 // The key a local Mac shows (and puts in its QR) is this
                 // satellite's own pin, the one the operator verified, whatever
                 // the primary wrote; with no pin, none: a key injected on a
-                // link nobody verified never reaches a phone.
-                let server_url = with_link_pin(&server_url, pin.as_deref());
+                // link nobody verified never reaches a phone. The link itself
+                // is rebuilt from what it must hold, or dropped.
                 let server_fingerprint =
                     pin.as_deref().and_then(crate::ipc::tls::fingerprint_of_pin);
-                if let Some(r) = st.requests.remove(&request_id) {
-                    st.pairings
-                        .insert(pairing_id.clone(), (r.conn_key, r.tx.clone()));
-                    let _ = r.tx.send(ServerMsg::DevicePairing {
+                let Some(r) = st.requests.remove(&request_id) else {
+                    return;
+                };
+                let Some(server_url) = relayed_pair_link(&server_url, &code, pin.as_deref()) else {
+                    warn!(
+                        event = "uplink.pair_link_refused",
+                        "a pairing link from the primary was not relayed"
+                    );
+                    let _ = r.tx.send(ServerMsg::DeviceAdminError {
                         request_id: r.original_id,
-                        pairing_id,
-                        code,
-                        server_url,
-                        expires_at,
-                        server_fingerprint,
+                        reason: PAIR_LINK_REFUSED.to_string(),
                     });
-                }
+                    st.next_request += 1;
+                    let request_id = format!("s{}", st.next_request);
+                    if let Some(up) = &st.up {
+                        send_cancel(
+                            up,
+                            UplinkFrame::Client {
+                                msg: ClientMsg::DevicePairCancel {
+                                    request_id,
+                                    pairing_id,
+                                    origin: Some(r.conn_key),
+                                },
+                            },
+                        );
+                    }
+                    return;
+                };
+                st.pairings
+                    .insert(pairing_id.clone(), (r.conn_key, r.tx.clone()));
+                let _ = r.tx.send(ServerMsg::DevicePairing {
+                    request_id: r.original_id,
+                    pairing_id,
+                    code,
+                    server_url,
+                    expires_at,
+                    server_fingerprint,
+                });
             }
             ServerMsg::DevicePairOutcome {
                 pairing_id,
@@ -1833,6 +1927,10 @@ pub(super) struct Env {
     pub(super) dispatch: LocalDispatch,
     pub(super) relay: Arc<UplinkRelay>,
     pub(super) timings: UplinkTimings,
+    /// `config.toml`, read when a secured token meets a `ws://` config: if the
+    /// file itself still says `ws://` a restart does not help. `None` (tests):
+    /// always "restart".
+    pub(super) config_path: Option<std::path::PathBuf>,
 }
 
 /// The deadline on every step of dialling, talking to and dropping the primary.
@@ -2212,7 +2310,11 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     let transport = match env.setup.uplink.transport() {
         Ok(t) => t,
         Err(e) => {
+            // Only the uplink stops: the daemon keeps serving its Mac, which
+            // is told why (`config_refused`).
             error!("uplink disabled: {e:#}");
+            env.relay
+                .configure_link(&env.setup.host, None, UplinkSecurity::ConfigRefused);
             return;
         }
     };
@@ -2483,7 +2585,7 @@ enum SessionEnd {
     /// The primary does not advertise `"uplink"`.
     NoUplink,
     /// Closed `4002 token replaced`: the token on disk is the one to use now,
-    /// so dial again at once.
+    /// so dial again after [`TOKEN_REPLACED_WAIT`].
     TokenReplaced,
     /// Not dialled, and not to be until something changes on disk or the
     /// daemon restarts (a secured token on a `ws://` config). Already logged.
@@ -2601,7 +2703,7 @@ where
             SessionEnd::TokenReplaced => {
                 info!("uplink: the primary replaced this satellite's token; reconnecting with the new one");
                 backoff = BACKOFF_START;
-                continue;
+                TOKEN_REPLACED_WAIT
             }
             SessionEnd::Parked => BACKOFF_CAP,
             SessionEnd::Ended { up_for } if up_for >= STABLE_AFTER => {
@@ -2813,6 +2915,18 @@ const CLOSE_UNAUTHORIZED: u16 = 4001;
 const CLOSE_TOKEN_REPLACED: u16 = 4002;
 
 /// The link state a transport shows while its handshakes succeed.
+/// Whether `config.toml` at `path` names a `ws://` uplink url (what a restart
+/// would run). `false` when there is no path or the file does not say.
+fn config_on_disk_is_plaintext(path: Option<&Path>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    crate::config::Config::load(Some(path))
+        .ok()
+        .and_then(|c| c.uplink)
+        .is_some_and(|u| crate::ipc::tls::scheme_of(u.url.trim()) == "ws")
+}
+
 fn security_of(transport: &UplinkTransport) -> UplinkSecurity {
     match transport {
         UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
@@ -2887,11 +3001,17 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     if transport == UplinkTransport::Plaintext
         && crate::uplink_cli::secured_marker_path(token_path).exists()
     {
-        if env
-            .relay
-            .set_link_state(UplinkSecurity::RestartNeeded, None)
-        {
-            warn!("the uplink was secured; restart nostromd to use wss://");
+        let state = if config_on_disk_is_plaintext(env.config_path.as_deref()) {
+            UplinkSecurity::ResecureNeeded
+        } else {
+            UplinkSecurity::RestartNeeded
+        };
+        if env.relay.set_link_state(state, None) {
+            if state == UplinkSecurity::ResecureNeeded {
+                warn!("the uplink token was secured but config.toml still says ws://; run `nostromo uplink secure` again");
+            } else {
+                warn!("the uplink was secured; restart nostromd to use wss://");
+            }
         }
         return SessionEnd::Parked;
     }
@@ -2961,7 +3081,15 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
             .set_link_state(UplinkSecurity::RotationIncomplete, None);
     } else {
         // The token on disk worked: the one it replaced is never presented again.
-        let _ = std::fs::remove_file(&previous_path);
+        if let Err(e) = std::fs::remove_file(&previous_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                warn!(
+                    event = "uplink.previous_not_deleted",
+                    kind = ?e.kind(),
+                    "the replaced uplink token could not be deleted"
+                );
+            }
+        }
     }
     if !features.iter().any(|f| f == FEATURE_UPLINK) {
         close_bounded(ws, t.close).await;
@@ -4099,22 +4227,132 @@ mod push_facts_tests;
 mod tests {
     use super::*;
 
+    const BASE: &str = "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456";
+
     #[test]
-    fn a_relayed_link_carries_only_the_given_pin_and_keeps_its_other_parameters() {
-        let link = "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp=FORGED";
+    fn a_relayed_link_is_rebuilt_with_only_this_satellites_pin() {
+        let forged = format!("{BASE}&fp=FORGED");
         assert_eq!(
-            with_link_pin(link, Some("sha256/MINE")),
-            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp=MINE"
+            relayed_pair_link(&forged, "123456", Some("sha256/MINE")).as_deref(),
+            Some(format!("{BASE}&fp=MINE").as_str())
         );
         assert_eq!(
-            with_link_pin(link, None),
-            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456"
+            relayed_pair_link(BASE, "123456", None).as_deref(),
+            Some(BASE)
         );
-        // An `fp` anywhere, or twice, is gone; a key merely starting with fp is not.
+        // Rebuilt in the fixture's order whatever order it came in.
         assert_eq!(
-            with_link_pin("nostromo://pair?fp=A&v=1&fpx=1&fp=B", None),
-            "nostromo://pair?v=1&fpx=1"
+            relayed_pair_link(
+                "nostromo://pair?code=123456&port=47101&host=10.0.0.5&v=1",
+                "123456",
+                None
+            )
+            .as_deref(),
+            Some(BASE)
         );
+    }
+
+    #[test]
+    fn the_fixture_link_is_reproduced_byte_for_byte() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/tls/pair-link-with-fp.json"
+        ))
+        .unwrap();
+        let url = fixture["url"].as_str().unwrap();
+        let pin = fixture["pin"].as_str().unwrap();
+        assert_eq!(
+            relayed_pair_link(url, "123456", Some(pin)).as_deref(),
+            Some(url)
+        );
+    }
+
+    // Kills: "names compared without decoding", "unknown parameter passed through".
+    #[test]
+    fn a_hostile_link_is_dropped_on_an_unpinned_link() {
+        for bad in [
+            format!("{BASE}&f%70=FORGED"),
+            format!("{BASE}&%66p=FORGED"),
+            format!("{BASE}&%66%70=FORGED"),
+            format!("{BASE}&FP=FORGED"),
+            format!("{BASE}&fp=A&fp=B"),
+            format!("{BASE}&fp="),
+            format!("{BASE}&fp=FORGED"),
+            format!("{BASE}&extra=1"),
+            format!("{BASE}#fp=FORGED"),
+            format!("{BASE}&code=123456"),
+            format!("{BASE}&"),
+            format!("{BASE}&%zz=1"),
+            "nostromo://evil@pair?v=1&host=10.0.0.5&port=47101&code=123456".into(),
+            "https://pair?v=1&host=10.0.0.5&port=47101&code=123456".into(),
+            "NOSTROMO://pair?v=1&host=10.0.0.5&port=47101&code=123456".into(),
+            "nostromo://pair/x?v=1&host=10.0.0.5&port=47101&code=123456".into(),
+            "nostromo://pair?v=2&host=10.0.0.5&port=47101&code=123456".into(),
+            "nostromo://pair?v=1&host=10.0.0.5/x&port=47101&code=123456".into(),
+            "nostromo://pair?v=1&host=&port=47101&code=123456".into(),
+            "nostromo://pair?v=1&host=10.0.0.5&port=0&code=123456".into(),
+            "nostromo://pair?v=1&host=10.0.0.5&port=65536&code=123456".into(),
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=12345".into(),
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=654321".into(),
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101".into(),
+        ] {
+            assert_eq!(relayed_pair_link(&bad, "123456", None), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_link_ignores_one_primary_fp_but_drops_anything_else_odd() {
+        let mine = Some("sha256/MINE");
+        let want = format!("{BASE}&fp=MINE");
+        for ok in [format!("{BASE}&f%70=FORGED"), format!("{BASE}&fp=")] {
+            assert_eq!(
+                relayed_pair_link(&ok, "123456", mine).as_deref(),
+                Some(want.as_str()),
+                "{ok}"
+            );
+        }
+        for bad in [
+            format!("{BASE}&FP=FORGED"),
+            format!("{BASE}&fp=A&fp=B"),
+            format!("{BASE}&fp=A&f%70=B"),
+            format!("{BASE}&extra=1"),
+            format!("{BASE}#fp=FORGED"),
+        ] {
+            assert_eq!(relayed_pair_link(&bad, "123456", mine), None, "{bad}");
+        }
+    }
+
+    // Kills: "no delay after 4002".
+    #[tokio::test(start_paused = true)]
+    async fn the_reconnect_loop_waits_a_moment_after_close_4002() {
+        let starts = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let seen = Arc::clone(&starts);
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            SessionEnd::Failed("x".into()),
+            SessionEnd::TokenReplaced,
+            SessionEnd::TokenReplaced,
+        ])));
+        let live = paused_live(&Arc::new(AtomicU64::new(0)));
+        let task = tokio::spawn(async move {
+            reconnect_loop(
+                move || {
+                    seen.lock().unwrap().push(tokio::time::Instant::now());
+                    let next = script.lock().unwrap().pop_front();
+                    async move { next.unwrap_or(SessionEnd::Parked) }
+                },
+                &live,
+                TEST_SLACK,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        task.abort();
+        let starts = starts.lock().unwrap();
+        let gaps: Vec<u128> = starts
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            .collect();
+        // 1 s after the failure, then 250 ms after each 4002 (never at once).
+        assert_eq!(gaps, [1000, 250, 250], "{gaps:?}");
     }
     use crate::ipc::devices::DeviceSummary;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4175,7 +4413,7 @@ mod tests {
             request_id,
             pairing_id: "p1".into(),
             code: "123456".into(),
-            server_url: "nostromo://pair".into(),
+            server_url: "nostromo://pair?v=1&host=h&port=1&code=123456".into(),
             expires_at: chrono::Utc::now(),
             server_fingerprint: None,
         });
@@ -4231,8 +4469,8 @@ mod tests {
         relay.from_primary(ServerMsg::DevicePairing {
             request_id,
             pairing_id: "p9".into(),
-            code: "1".into(),
-            server_url: "u".into(),
+            code: "123456".into(),
+            server_url: "nostromo://pair?v=1&host=h&port=1&code=123456".into(),
             expires_at: chrono::Utc::now(),
             server_fingerprint: None,
         });
@@ -4387,8 +4625,8 @@ mod tests {
         relay.from_primary(ServerMsg::DevicePairing {
             request_id,
             pairing_id: "p1".into(),
-            code: "1".into(),
-            server_url: "u".into(),
+            code: "123456".into(),
+            server_url: "nostromo://pair?v=1&host=h&port=1&code=123456".into(),
             expires_at: chrono::Utc::now(),
             server_fingerprint: None,
         });
@@ -6647,6 +6885,7 @@ mod tests {
                 dispatch: LocalDispatch::for_test(Arc::clone(&mgr), dir.path().to_path_buf()),
                 relay: UplinkRelay::new(SatelliteAdmin::Full),
                 timings: UplinkTimings::default(),
+                config_path: None,
             };
             let (out, out_rx) = mpsc::channel(OUT_QUEUE);
             Self {
@@ -7156,8 +7395,8 @@ mod tests {
         relay.from_primary(ServerMsg::DevicePairing {
             request_id,
             pairing_id: "p1".into(),
-            code: "1".into(),
-            server_url: "u".into(),
+            code: "123456".into(),
+            server_url: "nostromo://pair?v=1&host=h&port=1&code=123456".into(),
             expires_at: chrono::Utc::now(),
             server_fingerprint: None,
         });

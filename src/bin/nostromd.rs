@@ -425,8 +425,9 @@ async fn main() -> Result<()> {
     let satellite = match config.resolved_mode() {
         nostromo::config::DaemonMode::Primary => None,
         nostromo::config::DaemonMode::Satellite => Some(
+            // A refused url/pin stops only the uplink (its Mac is told why).
             config
-                .satellite_setup()
+                .satellite_setup_unchecked()
                 .context("satellite mode is misconfigured")?,
         ),
     };
@@ -664,6 +665,9 @@ async fn main() -> Result<()> {
     // ── Satellite uplink ──────────────────────────────────────────────────────
     if let Some(setup) = satellite {
         info!(host = %setup.host, egress = ?setup.uplink.egress, "satellite mode: dialing the primary");
+        if let Ok(path) = nostromo::config::default_config_path() {
+            server.set_uplink_config_path(path);
+        }
         server.bind_uplink(
             setup,
             nostromo::config::default_uplink_tag_key_path(),

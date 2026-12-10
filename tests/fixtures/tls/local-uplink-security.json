@@ -37,6 +37,16 @@
     {
       "type": "uplink_security_state",
       "host": "kobe",
+      "uplink_security": "resecure_needed"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "config_refused"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
       "uplink_security": "rotation_incomplete"
     }
   ]

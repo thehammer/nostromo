@@ -704,6 +704,17 @@ fn setup(url: &str, pin: Option<&str>, token_path: &Path) -> SatelliteSetup {
 /// A satellite daemon (its own Unix socket and `bind_uplink`) dialing `url`
 /// with `pin`, its token read from `token_path` (written by the caller).
 fn start_sat(url: &str, pin: Option<&str>, token_path: &Path) -> Sat {
+    start_sat_with_config_path(url, pin, token_path, None)
+}
+
+/// [`start_sat`], the daemon also told where its `config.toml` is (what
+/// nostromd does), so it can tell "restart" from "secure again".
+fn start_sat_with_config_path(
+    url: &str,
+    pin: Option<&str>,
+    token_path: &Path,
+    config_path: Option<&Path>,
+) -> Sat {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("sat.sock");
     let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
@@ -721,6 +732,9 @@ fn start_sat(url: &str, pin: Option<&str>, token_path: &Path) -> Sat {
         nostromo::terminal::TerminalManager::in_memory(),
     )
     .expect("bind the satellite's socket");
+    if let Some(path) = config_path {
+        server.set_uplink_config_path(path.to_path_buf());
+    }
     server.bind_uplink_with_timings(
         setup(url, pin, token_path),
         tmp.path().join("tag-key"),
@@ -2586,14 +2600,16 @@ async fn the_daemon_never_asks_to_rotate_its_token_on_its_own() {
 // ══ 8. the relay of a pairing link ════════════════════════════════════════════
 
 /// The local Mac asks for a phone code through the satellite; the fake primary
-/// answers with `server_url` and `server_fingerprint` of its choosing. What the
-/// Mac is given, as `(server_url, server_fingerprint)`.
-async fn relayed_pairing(
+/// answers with `server_url` and `server_fingerprint` of its choosing (code
+/// `123456`). What answers the Mac's own request id (a `DevicePairing`, or a
+/// `DeviceAdminError` when the satellite refuses the link), and the pairing id
+/// the primary used.
+async fn relayed_pairing_reply(
     fake: &FakePrimary,
     mac: &mut Conn,
     server_url: &str,
     server_fingerprint: Option<&str>,
-) -> (String, Option<String>, String) {
+) -> (ServerMsg, String) {
     let rid = request_id();
     mac.send(&ClientMsg::DevicePairStart {
         request_id: rid.clone(),
@@ -2630,20 +2646,60 @@ async fn relayed_pairing(
         },
     });
     let want = rid.clone();
-    match mac
-        .next_matching("the relayed DevicePairing", move |m| {
-            matches!(m, ServerMsg::DevicePairing { request_id, .. } if *request_id == want)
+    let reply = mac
+        .next_matching("the answer to the Mac's pair start", move |m| {
+            matches!(m, ServerMsg::DevicePairing { request_id, .. }
+                | ServerMsg::DeviceAdminError { request_id, .. } if *request_id == want)
         })
-        .await
-    {
-        ServerMsg::DevicePairing {
-            server_url,
-            server_fingerprint,
-            pairing_id,
-            ..
-        } => (server_url, server_fingerprint, pairing_id),
-        _ => unreachable!(),
+        .await;
+    (reply, pairing_id)
+}
+
+/// What the Mac is given for a pairing it expects to succeed, as
+/// `(server_url, server_fingerprint, pairing_id)`.
+async fn relayed_pairing(
+    fake: &FakePrimary,
+    mac: &mut Conn,
+    server_url: &str,
+    server_fingerprint: Option<&str>,
+) -> (String, Option<String>, String) {
+    match relayed_pairing_reply(fake, mac, server_url, server_fingerprint).await {
+        (
+            ServerMsg::DevicePairing {
+                server_url,
+                server_fingerprint,
+                pairing_id,
+                ..
+            },
+            _,
+        ) => (server_url, server_fingerprint, pairing_id),
+        (other, _) => panic!("the Mac was not given the pairing link for {server_url}: {other:?}"),
     }
+}
+
+/// The satellite drops a link it will not relay: the Mac is told
+/// `pairing_link_refused` (never a `DevicePairing`) and a `device_pair_cancel`
+/// for that pairing goes up to the primary.
+async fn assert_pairing_link_refused(fake: &FakePrimary, mac: &mut Conn, sent: &str) {
+    let (reply, pairing_id) =
+        relayed_pairing_reply(fake, mac, sent, Some("DEAD BEEF DEAD BEEF")).await;
+    match reply {
+        ServerMsg::DeviceAdminError { reason, .. } => {
+            assert_eq!(reason, "pairing_link_refused", "for {sent}")
+        }
+        other => panic!("the Mac was given a link for {sent}: {other:?}"),
+    }
+    fake.wait_frame("the cancel of the refused pairing", |f| {
+        frame_type_is(f, "device_pair_cancel") && msg_of(f).0["pairing_id"] == pairing_id.as_str()
+    })
+    .await;
+    mac.sync().await;
+    assert!(
+        !mac.take_all()
+            .iter()
+            .any(|m| matches!(m, ServerMsg::DevicePairing { .. })),
+        "a DevicePairing reached the Mac for {sent}"
+    );
 }
 
 /// A satellite on `fake`, and its local Mac at admin level `full`.
@@ -2673,32 +2729,94 @@ async fn relay_rig(fake: &FakePrimary, url: &str, pin: Option<&str>, files: &Fil
     (sat, mac)
 }
 
-fn without_fp(url: &str) -> Vec<(String, String)> {
-    link_query(url)
-        .into_iter()
-        .filter(|(k, _)| k != "fp")
-        .collect()
-}
-
 const FORGED_FP: &str = "FORGEDforgedFORGEDforgedFORGEDforgedFORGED0";
 
-// Kills: "relay keeps the primary's fp on a plaintext link".
+/// The query every hostile link below starts from: a good link.
+const GOOD_QUERY: &str = "v=1&host=10.0.0.5&port=47101&code=123456";
+
+/// Links a satellite must never relay, whatever its pin: not rebuildable into
+/// exactly the four parameters. `(what is wrong, the link)`.
+fn broken_links() -> Vec<(&'static str, String)> {
+    let q = GOOD_QUERY;
+    vec![
+        (
+            "an unknown parameter",
+            format!("nostromo://pair?{q}&extra=1"),
+        ),
+        ("a fragment", format!("nostromo://pair?{q}#fp={FORGED_FP}")),
+        (
+            "userinfo in the authority",
+            format!("nostromo://evil@pair?{q}"),
+        ),
+        ("another scheme", format!("https://pair?{q}")),
+        (
+            "a repeated code",
+            format!("nostromo://pair?{q}&code=123456"),
+        ),
+        (
+            "a code that is not the frame's own",
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=654321".to_string(),
+        ),
+        (
+            "another version",
+            "nostromo://pair?v=2&host=10.0.0.5&port=47101&code=123456".to_string(),
+        ),
+        (
+            "no code",
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101".to_string(),
+        ),
+        (
+            "a slash smuggled into the host",
+            "nostromo://pair?v=1&host=10.0.0.5%2Fevil&port=47101&code=123456".to_string(),
+        ),
+        (
+            "an at sign smuggled into the host",
+            "nostromo://pair?v=1&host=a%40b&port=47101&code=123456".to_string(),
+        ),
+        (
+            "port 0",
+            "nostromo://pair?v=1&host=10.0.0.5&port=0&code=123456".to_string(),
+        ),
+        (
+            "a port past 65535",
+            "nostromo://pair?v=1&host=10.0.0.5&port=65536&code=123456".to_string(),
+        ),
+        (
+            "a broken percent escape",
+            "nostromo://pair?v=1&host=10.0.0.5%G1&port=47101&code=123456".to_string(),
+        ),
+        (
+            "a parameter with no value separator",
+            format!("nostromo://pair?{q}&fp"),
+        ),
+    ]
+}
+
+// Kills: "relay keeps the primary's fp on a plaintext link"; "names compared
+// without decoding".
 #[tokio::test]
-async fn over_a_plaintext_link_the_primarys_fp_and_fingerprint_never_reach_the_local_mac() {
+async fn over_a_plaintext_link_a_clean_link_reaches_the_local_mac_unchanged_and_the_primarys_fingerprint_does_not(
+) {
     let fake = fake_primary(None, Mode::Ws).await;
     let files = Files::with("tok-RELAY", &ws(fake.port));
     let (_sat, mut mac) = relay_rig(&fake, &ws(fake.port), None, &files).await;
-    let sent = format!("nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp={FORGED_FP}");
+    let sent = format!("nostromo://pair?{GOOD_QUERY}");
     let (url, fingerprint, pairing_id) =
         relayed_pairing(&fake, &mut mac, &sent, Some("DEAD BEEF DEAD BEEF")).await;
-    assert_eq!(
-        link_param(&url, "fp"),
-        None,
-        "a forged fp reached the Mac: {url}"
-    );
-    assert!(!url.contains(FORGED_FP), "{url}");
+    assert_eq!(url, sent, "the link is relayed unchanged");
     assert_eq!(fingerprint, None, "a fingerprint from a plaintext primary");
-    assert_eq!(without_fp(&url), without_fp(&sent), "the other link params");
+
+    // Names and values the primary percent-encoded come out decoded, in the
+    // one fixed order.
+    let (url, fingerprint, _) = relayed_pairing(
+        &fake,
+        &mut mac,
+        "nostromo://pair?port=47101&%76=1&code=123456&h%6Fst=10%2E0%2E0%2E5",
+        None,
+    )
+    .await;
+    assert_eq!(url, sent, "a rebuilt link, not the primary's bytes");
+    assert_eq!(fingerprint, None);
 
     // A secured outcome is relayed unchanged.
     fake.send(&UplinkFrame::Server {
@@ -2733,8 +2851,62 @@ async fn over_a_plaintext_link_the_primarys_fp_and_fingerprint_never_reach_the_l
     }
 }
 
+// Kills: "relay keeps the primary's fp on a plaintext link"; "names compared
+// without decoding"; "unknown parameter passed through".
 #[tokio::test]
-async fn over_a_pinned_link_the_pairing_link_carries_the_satellites_own_pin_whatever_the_primary_sent(
+async fn over_a_plaintext_link_a_pairing_link_with_an_fp_or_anything_else_unexpected_is_refused_and_cancelled(
+) {
+    let fake = fake_primary(None, Mode::Ws).await;
+    let files = Files::with("tok-RELAY", &ws(fake.port));
+    let (_sat, mut mac) = relay_rig(&fake, &ws(fake.port), None, &files).await;
+    let q = GOOD_QUERY;
+    let mut hostile = vec![
+        ("fp spelt f%70", format!("nostromo://pair?{q}&f%70=FORGED")),
+        ("fp spelt %66p", format!("nostromo://pair?{q}&%66p=FORGED")),
+        ("an upper-case FP", format!("nostromo://pair?{q}&FP=FORGED")),
+        ("a plain fp", format!("nostromo://pair?{q}&fp={FORGED_FP}")),
+        ("a repeated fp", format!("nostromo://pair?{q}&fp=A&fp=B")),
+        ("an empty fp", format!("nostromo://pair?{q}&fp=")),
+    ];
+    hostile.extend(broken_links());
+    for (what, sent) in hostile {
+        eprintln!("refusing: {what}");
+        assert_pairing_link_refused(&fake, &mut mac, &sent).await;
+    }
+    // The same rig still relays a good link afterwards.
+    let sent = format!("nostromo://pair?{q}");
+    let (url, _, _) = relayed_pairing(&fake, &mut mac, &sent, None).await;
+    assert_eq!(url, sent);
+}
+
+/// `tests/fixtures/tls/pair-link-with-fp.json`'s link up to and including
+/// `&fp=`, its host, port and code. (The fixture's key is a public key only, so
+/// no identity has its pin: the tests put this satellite's own pin after the
+/// prefix.)
+fn fixture_link_prefix() -> String {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/pair-link-with-fp.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let url = v["url"].as_str().unwrap();
+    let fp = v["fp"].as_str().unwrap();
+    assert_eq!(v["code"], "123456", "the relay helper sends code 123456");
+    let prefix = url.strip_suffix(fp).expect("the url ends with its fp");
+    assert_eq!(
+        prefix,
+        format!(
+            "nostromo://pair?v={}&host={}&port={}&code={}&fp=",
+            v["v"],
+            v["host"].as_str().unwrap(),
+            v["port"],
+            v["code"].as_str().unwrap()
+        )
+    );
+    prefix.to_string()
+}
+
+// Kills: "names compared without decoding".
+#[tokio::test]
+async fn over_a_pinned_link_the_pairing_link_carries_exactly_the_satellites_own_pin_whatever_the_primary_sent(
 ) {
     let key = new_key();
     let fake = fake_primary(Some(acceptor_of(&key.identity)), Mode::Ws).await;
@@ -2742,25 +2914,83 @@ async fn over_a_pinned_link_the_pairing_link_carries_the_satellites_own_pin_what
     let files = Files::with("tok-RELAY", &wss(fake.port));
     let (_sat, mut mac) = relay_rig(&fake, &wss(fake.port), Some(&pin), &files).await;
     let mine = fingerprint_of(key.identity.spki_der());
-    for (sent, fingerprint) in [
+    let prefix = fixture_link_prefix();
+    // The fixture's link with this satellite's own pin where its fp was.
+    let expected = format!("{prefix}{}", pin_part(&pin));
+    let without_fp = prefix.strip_suffix("&fp=").unwrap().to_string();
+    let q = GOOD_QUERY;
+    for (what, sent, fingerprint) in [
         (
-            format!("nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp={FORGED_FP}"),
+            "the primary's own fp",
+            format!("{prefix}{FORGED_FP}"),
             Some("DEAD BEEF DEAD BEEF"),
         ),
+        ("no fp", without_fp.clone(), None),
         (
-            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456".to_string(),
+            "the parameters in another order, percent-encoded",
+            "nostromo://pair?port=47101&%76=1&code=123456&h%6Fst=192%2E168%2E1%2E20".to_string(),
+            None,
+        ),
+        (
+            "fp spelt f%70 (the same name once decoded)",
+            format!("{without_fp}&f%70={FORGED_FP}"),
+            None,
+        ),
+        (
+            "fp spelt %66%70 with the satellite's own pin",
+            format!("{without_fp}&%66%70={}", pin_part(&pin)),
             None,
         ),
     ] {
         let (url, got, _) = relayed_pairing(&fake, &mut mac, &sent, fingerprint).await;
-        assert_eq!(
-            link_param(&url, "fp").as_deref(),
-            Some(pin_part(&pin)),
-            "the link carries this satellite's own pin: {url}"
-        );
-        assert_eq!(got.as_deref(), Some(mine.as_str()));
-        assert_eq!(without_fp(&url), without_fp(&sent), "the other link params");
+        assert_eq!(url, expected, "{what}");
+        assert!(!url.contains("FORGED"), "{what}: {url}");
+        assert_eq!(got.as_deref(), Some(mine.as_str()), "{what}");
     }
+    // A plain good link also gets the pin, and nothing else of the primary's.
+    let (url, _, _) = relayed_pairing(
+        &fake,
+        &mut mac,
+        &format!("nostromo://pair?{q}&fp={FORGED_FP}"),
+        None,
+    )
+    .await;
+    assert_eq!(url, format!("nostromo://pair?{q}&fp={}", pin_part(&pin)));
+}
+
+// Kills: "unknown parameter passed through"; "names compared without decoding".
+#[tokio::test]
+async fn over_a_pinned_link_a_pairing_link_with_an_unknown_parameter_or_another_defect_is_refused_and_cancelled(
+) {
+    let key = new_key();
+    let fake = fake_primary(Some(acceptor_of(&key.identity)), Mode::Ws).await;
+    let pin = key.identity.pin().to_string();
+    let files = Files::with("tok-RELAY", &wss(fake.port));
+    let (_sat, mut mac) = relay_rig(&fake, &wss(fake.port), Some(&pin), &files).await;
+    let q = GOOD_QUERY;
+    let mut hostile = vec![
+        ("an upper-case FP", format!("nostromo://pair?{q}&FP=x")),
+        (
+            "an unknown parameter",
+            format!("nostromo://pair?{q}&extra=1"),
+        ),
+        (
+            "an unknown parameter beside the fp",
+            format!("nostromo://pair?{q}&fp={FORGED_FP}&extra=1"),
+        ),
+        ("a repeated fp", format!("nostromo://pair?{q}&fp=A&fp=B")),
+        (
+            "a repeated fp, once encoded",
+            format!("nostromo://pair?{q}&fp=A&%66p=B"),
+        ),
+    ];
+    hostile.extend(broken_links());
+    for (what, sent) in hostile {
+        eprintln!("refusing: {what}");
+        assert_pairing_link_refused(&fake, &mut mac, &sent).await;
+    }
+    let (url, _, _) = relayed_pairing(&fake, &mut mac, &format!("nostromo://pair?{q}"), None).await;
+    assert_eq!(url, format!("nostromo://pair?{q}&fp={}", pin_part(&pin)));
 }
 
 // ══ 9. mixed versions ═════════════════════════════════════════════════════════
@@ -2958,8 +3188,12 @@ async fn no_token_code_key_or_frame_text_reaches_any_log_line_while_pairing_secu
 // ══ status ════════════════════════════════════════════════════════════════════
 
 async fn run_status(url: &str, pin: Option<&str>) -> String {
+    run_status_with_token(url, pin, None).await
+}
+
+async fn run_status_with_token(url: &str, pin: Option<&str>, token_path: Option<&Path>) -> String {
     let mut out: Vec<u8> = Vec::new();
-    let r = uplink_cli::status(url, pin, &mut out).await;
+    let r = uplink_cli::status(url, pin, token_path, &mut out).await;
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if let Err(e) = r {
         text.push_str(&format!("\n{e:#}"));
@@ -3006,4 +3240,307 @@ async fn status_prints_the_url_the_pin_and_what_the_probe_found_and_sends_nothin
         0,
         "status sent something after the handshake"
     );
+}
+
+// A secured token under a ws:// url says what to do, not "restart".
+
+// Kills: "status says nothing about a secured token under ws://".
+#[tokio::test]
+async fn status_says_to_secure_again_when_a_secured_token_sits_under_a_ws_url_and_only_then() {
+    let files = Files::with("tok-NEW", &ws(dead_port()));
+    let url = ws(dead_port());
+
+    let text = run_status_with_token(&url, None, Some(&files.token)).await;
+    assert!(
+        !text.contains(uplink_cli::RESECURE_LINE),
+        "no marker, yet: {text}"
+    );
+
+    files.as_secure_left_them("tok-NEW", "tok-OLD");
+    let text = run_status_with_token(&url, None, Some(&files.token)).await;
+    assert!(text.contains(uplink_cli::RESECURE_LINE), "{text}");
+    assert!(text.contains(&url), "{text}");
+
+    // A wss:// url under the same marker is how it should be.
+    let text = run_status_with_token(&wss(dead_port()), None, Some(&files.token)).await;
+    assert!(
+        !text.contains(uplink_cli::RESECURE_LINE),
+        "a wss:// url was told to secure again: {text}"
+    );
+}
+
+// ══ the daemon's stuck states ═════════════════════════════════════════════════
+
+// Kills: "a secured token under ws:// always says restart".
+#[tokio::test]
+async fn a_plaintext_daemon_with_a_secured_token_whose_config_still_says_ws_says_resecure_needed_and_never_dials(
+) {
+    let spy = fake_primary(None, Mode::Ws).await;
+    let files = Files::with("tok-OLD", &ws(spy.port));
+    files.as_secure_left_them("tok-NEW", "tok-OLD");
+    let sat = start_sat_with_config_path(&ws(spy.port), None, &files.token, Some(&files.config));
+    let mut mac = follower(&sat).await;
+    wait_security(&mut mac, "resecure_needed", LONG).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(
+        spy.accepts(),
+        0,
+        "the daemon dialled ws:// with a secured token"
+    );
+    assert_ne!(
+        latest_security(&mac).unwrap()["uplink_security"],
+        "restart_needed"
+    );
+}
+
+#[tokio::test]
+async fn a_plaintext_daemon_with_a_secured_token_whose_config_now_says_wss_says_restart_needed() {
+    let (pin, _) = vector();
+    for (what, config) in [("wss://", true), ("no config file at all", false)] {
+        let spy = fake_primary(None, Mode::Ws).await;
+        let files = Files::with("tok-OLD", &ws(spy.port));
+        files.as_secure_left_them("tok-NEW", "tok-OLD");
+        if config {
+            std::fs::write(
+                &files.config,
+                format!(
+                    "{}pin = \"{pin}\"\n",
+                    config_text(&wss(spy.port), &files.token)
+                ),
+            )
+            .unwrap();
+        } else {
+            std::fs::remove_file(&files.config).unwrap();
+        }
+        let sat =
+            start_sat_with_config_path(&ws(spy.port), None, &files.token, Some(&files.config));
+        let mut mac = follower(&sat).await;
+        wait_security(&mut mac, "restart_needed", LONG).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            latest_security(&mac).unwrap()["uplink_security"],
+            "restart_needed",
+            "config: {what}"
+        );
+        assert_eq!(spy.accepts(), 0, "the daemon dialled ws:// ({what})");
+    }
+}
+
+// Kills: "a refused [uplink] config stops the daemon silently".
+#[tokio::test]
+async fn a_refused_uplink_config_tells_the_local_mac_config_refused_and_never_dials() {
+    let (pin, _) = vector();
+    for (what, url, pin) in [
+        ("a pin on ws://", "ws", pin.as_str()),
+        ("a malformed pin", "wss", "sha256/not-a-pin"),
+    ] {
+        let spy = fake_primary(None, Mode::Ws).await;
+        let url = match url {
+            "ws" => ws(spy.port),
+            _ => wss(spy.port),
+        };
+        let files = Files::with("tok-REFUSED", &url);
+        let sat = start_sat(&url, Some(pin), &files.token);
+        let mut mac = follower(&sat).await;
+        wait_security(&mut mac, "config_refused", LONG).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(
+            latest_security(&mac).unwrap()["uplink_security"],
+            "config_refused",
+            "{what}"
+        );
+        assert_eq!(spy.accepts(), 0, "the daemon dialled with {what}");
+    }
+}
+
+// ══ uplink secure: the config is checked first, and kept ══════════════════════
+
+/// Everything `uplink secure` refusing for a config it cannot edit must leave
+/// alone, and the primary's side of it: no rotation was asked for (the code is
+/// still good, no pending token).
+async fn assert_secure_refused_before_the_rotation(
+    rig: &Rig,
+    id: &Identity,
+    sat_id: &str,
+    code: &str,
+    files: &Files,
+    before: &(Option<String>, Option<String>, bool, String),
+    run: &(i32, String),
+) {
+    let (exit, text) = run;
+    assert_eq!(*exit, EXIT_FAILED, "{text}");
+    assert!(
+        text.lines().any(|l| l.starts_with("Nothing was changed:")),
+        "{text}"
+    );
+    assert_eq!(&files.snapshot(), before, "a refusal changed the disk");
+    assert!(
+        record(rig, sat_id)["pending_token_hash"].is_null(),
+        "the primary was asked to rotate the token: {}",
+        record(rig, sat_id)
+    );
+    code_still_good(rig, id, code).await;
+}
+
+// Kills: "config not checked before the rotate".
+#[tokio::test]
+async fn uplink_secure_with_an_inline_uplink_table_is_refused_before_the_primary_is_asked_anything()
+{
+    let (rig, id, sat_id, t0) = primary_with_satellite().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let code = satellite_code(&mut admin).await;
+    let files = Files::with(&t0, &ws(rig.ws_port));
+    std::fs::write(
+        &files.config,
+        format!(
+            "host_name = \"{HOST}\"\nuplink = {{ url = \"{}\", token_path = \"{}\" }}\n",
+            ws(rig.ws_port),
+            files.token.display()
+        ),
+    )
+    .unwrap();
+    let before = files.snapshot();
+    let run = run_secure(&files, id.pin(), &code, &ws(rig.ws_port), None).await;
+    assert_secure_refused_before_the_rotation(&rig, &id, &sat_id, &code, &files, &before, &run)
+        .await;
+    assert!(!run.1.contains(&t0), "the token was printed");
+}
+
+// Kills: "config not checked before the rotate".
+#[tokio::test]
+async fn uplink_secure_with_a_config_file_it_cannot_write_is_refused_before_the_primary_is_asked_anything(
+) {
+    use std::os::unix::fs::PermissionsExt;
+    // Root writes through a read-only file; the check is for the account that
+    // runs nostromd.
+    // SAFETY: geteuid cannot fail and has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: running as root, 0400 does not stop a write");
+        return;
+    }
+    let (rig, id, sat_id, t0) = primary_with_satellite().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let code = satellite_code(&mut admin).await;
+    let files = Files::with(&t0, &ws(rig.ws_port));
+    std::fs::set_permissions(&files.config, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let before = files.snapshot();
+    let run = run_secure(&files, id.pin(), &code, &ws(rig.ws_port), None).await;
+    std::fs::set_permissions(&files.config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_secure_refused_before_the_rotation(&rig, &id, &sat_id, &code, &files, &before, &run)
+        .await;
+}
+
+// Kills: "other top-level tables dropped".
+#[tokio::test]
+async fn uplink_secure_changes_only_the_url_and_adds_the_pin_keeping_every_other_line_and_the_files_privacy(
+) {
+    const RELAY_TOKEN: &str = "rly_TEST_not_a_real_secret_0123456789";
+    install_log_capture();
+    let (rig, id, _sat_id, t0) = primary_with_satellite().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let code = satellite_code(&mut admin).await;
+    let files = Files::with(&t0, &ws(rig.ws_port));
+    let old_url_line = format!("url = \"{}\" # my uplink", ws(rig.ws_port));
+    let before = format!(
+        "# my satellite, hand-edited\nhost_name = \"{HOST}\"\n\n[uplink]\n# where the primary listens\n{old_url_line}\ntoken_path = \"{}\"\negress = \"personal\"\nshare_transcripts = false\n\n[relay] # the relay\n# not for the log\ntoken = \"{RELAY_TOKEN}\"\n\n[push]\n# push settings\nenabled = false\n\n[devices]\n# devices settings\nrequire_tls = false\n",
+        files.token.display()
+    );
+    std::fs::write(&files.config, &before).unwrap();
+
+    let (exit, out) = run_secure(&files, id.pin(), &code, &ws(rig.ws_port), None).await;
+    assert_eq!(exit, 0, "{out}");
+
+    let after = files.config_now();
+    let new_url_line = format!("url = \"{}\" # my uplink", wss(rig.ws_port));
+    let pin_line = format!("pin = \"{}\"", id.pin());
+    let expected: Vec<String> = before
+        .lines()
+        .map(|l| {
+            if l == old_url_line {
+                new_url_line.clone()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    let (pins, rest): (Vec<&str>, Vec<&str>) = after.lines().partition(|l| l.starts_with("pin ="));
+    assert_eq!(pins, vec![pin_line.as_str()], "{after}");
+    assert_eq!(
+        rest, expected,
+        "only the url line changed (its comment kept) and a pin line was added:\n{after}"
+    );
+    let doc: toml::Table = toml::from_str(&after).unwrap();
+    assert_eq!(doc["uplink"]["pin"].as_str(), Some(id.pin()), "{after}");
+    assert_eq!(doc["relay"]["token"].as_str(), Some(RELAY_TOKEN), "{after}");
+    assert_eq!(mode_of(&files.config), 0o600);
+
+    // Nothing of the file is echoed or logged.
+    let logs = captured_logs();
+    for line in before.lines().filter(|l| l.trim().len() > 8) {
+        assert!(!out.contains(line), "the command printed `{line}`");
+    }
+    assert!(!out.contains(RELAY_TOKEN));
+    assert!(!logs.contains("rly_TEST") && !logs.contains("not for the log"));
+}
+
+// ══ uplink pair / secure refuse root ══════════════════════════════════════════
+
+#[test]
+fn root_and_sudo_are_refused_and_an_ordinary_account_is_not() {
+    use std::ffi::OsStr;
+    assert!(uplink_cli::refuses_root(0, None));
+    assert!(uplink_cli::refuses_root(501, Some(OsStr::new("501"))));
+    assert!(!uplink_cli::refuses_root(501, None));
+}
+
+/// Run `nostromo <args>` as if under sudo (`SUDO_UID` set), with nothing of this
+/// machine's environment: its stdout, its exit code, and what is left in its
+/// otherwise empty home.
+fn nostromo_under_sudo(args: &[&str]) -> (String, Option<i32>, Vec<String>) {
+    let home = TempDir::new().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_nostromo"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SUDO_UID", "501")
+        .output()
+        .expect("run the nostromo binary");
+    let left: Vec<String> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        output.status.code(),
+        left,
+    )
+}
+
+// Kills: "uplink secure / pair run under sudo".
+#[test]
+fn uplink_secure_and_uplink_pair_under_sudo_say_to_run_as_the_nostromd_account_and_touch_nothing() {
+    let pin = format!("sha256/{}", "A".repeat(43));
+    for args in [
+        vec!["uplink", "secure", "--pin", pin.as_str(), "123456"],
+        vec![
+            "uplink",
+            "pair",
+            "--url",
+            "wss://127.0.0.1:1",
+            "--pin",
+            pin.as_str(),
+            "123456",
+        ],
+    ] {
+        let (stdout, code, left) = nostromo_under_sudo(&args);
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            vec![uplink_cli::ROOT_REFUSAL],
+            "{args:?}"
+        );
+        assert_eq!(code, Some(1), "{args:?}");
+        assert!(left.is_empty(), "{args:?} left {left:?} in the home");
+    }
 }

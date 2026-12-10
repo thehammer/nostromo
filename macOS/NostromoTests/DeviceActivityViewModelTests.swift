@@ -467,6 +467,13 @@ final class UplinkSecurityCopyTests: XCTestCase {
                 "The primary now needs a secure link. Run `nostromo device pair --satellite kobe` on the primary "
                 + "and the `uplink secure` line it prints here.",
             "restart_needed": "This Mac's link was secured. Restart nostromd to use it.",
+            "resecure_needed":
+                "This Mac's link was only half secured: its config still says ws://. Run `nostromo uplink secure` "
+                + "again with a new code from `nostromo device pair --satellite kobe` on the primary.",
+            "config_refused":
+                "This Mac's [uplink] settings are refused, so it doesn't connect to the primary: a pin needs a wss:// "
+                + "url, and the pin must be the sha256/… line from `nostromo tls show` on the primary. Fix config.toml "
+                + "and restart nostromd; `nostromo uplink status` says which.",
             "rotation_incomplete":
                 "Securing this Mac's link didn't finish. Run `uplink secure` again with a new code from the primary.",
         ]

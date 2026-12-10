@@ -5295,6 +5295,13 @@ pub enum UplinkSecurity {
     /// The token was secured, but this daemon still runs the `ws://` config:
     /// it does not connect until restarted.
     RestartNeeded,
+    /// The token was secured, but `config.toml` itself still says `ws://` (a
+    /// stop between the token and the config write, or a manual edit): a
+    /// restart does not help; `nostromo uplink secure` must run again.
+    ResecureNeeded,
+    /// `[uplink]` is refused (a pin with a `ws://` url, or a pin that is not
+    /// usable): the uplink does not start; the daemon serves its Mac.
+    ConfigRefused,
     /// The new token was no longer valid on the primary; the old one was used
     /// again (over `wss://`) and the link must be secured again.
     RotationIncomplete,

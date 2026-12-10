@@ -150,6 +150,8 @@ enum UplinkSecurity: String, Decodable, Equatable, CaseIterable {
     case keyChanged = "key_changed"
     case secureLinkNeeded = "secure_link_needed"
     case restartNeeded = "restart_needed"
+    case resecureNeeded = "resecure_needed"
+    case configRefused = "config_refused"
     case rotationIncomplete = "rotation_incomplete"
     case unknown
 
