@@ -23,6 +23,11 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
     /// How the device last connected: `tls` or `plain`. Absent (an older daemon, never seen) and any value this
     /// build does not know read as nil.
     let lastTransport: DeviceTransport?
+    /// The device's current token was minted or replaced over TLS and never seen over plaintext: what "Secure"
+    /// means. Absent reads as false.
+    let tokenSecured: Bool
+    /// When a token this device replaced was last used (and refused). Absent or unreadable reads as nil.
+    let oldTokenSeenAt: Date?
 
     var isRevoked: Bool { revokedAt != nil }
 
@@ -32,16 +37,19 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         case revokedAt = "revoked_at", revokedBy = "revoked_by"
         case tier, actKeyFingerprint = "act_key_fingerprint"
         case lastTransport = "last_transport"
+        case tokenSecured = "token_secured", oldTokenSeenAt = "old_token_seen_at"
     }
 
     init(id: String, name: String, kind: String, pairedAt: Date, lastSeenAt: Date? = nil,
          connected: Bool = false, revokedAt: Date? = nil, revokedBy: String? = nil,
-         tier: String? = nil, actKeyFingerprint: String? = nil, lastTransport: DeviceTransport? = nil) {
+         tier: String? = nil, actKeyFingerprint: String? = nil, lastTransport: DeviceTransport? = nil,
+         tokenSecured: Bool = false, oldTokenSeenAt: Date? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt; self.connected = connected
         self.revokedAt = revokedAt; self.revokedBy = revokedBy
         self.tier = tier; self.actKeyFingerprint = actKeyFingerprint
         self.lastTransport = lastTransport
+        self.tokenSecured = tokenSecured; self.oldTokenSeenAt = oldTokenSeenAt
     }
 
     init(from decoder: Decoder) throws {
@@ -58,6 +66,8 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         actKeyFingerprint = try c.decodeIfPresent(String.self, forKey: .actKeyFingerprint)
         lastTransport = (try? c.decodeIfPresent(String.self, forKey: .lastTransport)).flatMap { $0 }
             .flatMap(DeviceTransport.init(rawValue:))
+        tokenSecured = (try? c.decodeIfPresent(Bool.self, forKey: .tokenSecured)).flatMap { $0 } ?? false
+        oldTokenSeenAt = (try? c.decodeIfPresent(Date.self, forKey: .oldTokenSeenAt)).flatMap { $0 }
     }
 
     /// What the device may do, as this build reads it.
@@ -79,17 +89,9 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
 
 enum DeviceActTier: Equatable { case watch, pending, act }
 
-/// How a device last reached the daemon's listener.
+/// How a device last reached the daemon's listener (diagnostic; "Secure" is `tokenSecured`).
 enum DeviceTransport: String, Equatable {
     case tls, plain
-
-    /// The words after the kind in the Devices list.
-    var label: String {
-        switch self {
-        case .tls: return "Secure"
-        case .plain: return "Not secure"
-        }
-    }
 }
 
 /// The words for a device's kind (`iphone`, `ipad`, `watch`, `satellite`, or a kind a newer daemon adds).
@@ -103,10 +105,11 @@ enum DeviceKindCopy {
         }
     }
 
-    /// The kind, then how the device last connected when that is known: `iPhone · Secure`.
+    /// The kind, then whether its token is secure once it has connected: `iPhone · Secure` /
+    /// `iPhone · Not secure`; a device that never connected shows its kind only.
     static func kindAndConnection(_ device: DeviceSummary) -> String {
-        guard let transport = device.lastTransport else { return label(device.kind) }
-        return "\(label(device.kind)) \u{00B7} \(transport.label)"
+        guard device.lastSeenAt != nil else { return label(device.kind) }
+        return "\(label(device.kind)) \u{00B7} \(device.tokenSecured ? "Secure" : "Not secure")"
     }
 }
 
@@ -139,6 +142,8 @@ struct DevicePairingWire: Decodable, Equatable {
 /// newer daemon cannot make the whole frame fail and leave the window counting down a dead code.
 enum DevicePairOutcomeKind: Decodable, Equatable {
     case paired, expired, cancelled, lockedOut, connectionLost, failed
+    /// The code replaced a paired device's token over TLS (it keeps its record).
+    case secured
     case unknown(String)
 
     init(from decoder: Decoder) throws {
@@ -150,6 +155,7 @@ enum DevicePairOutcomeKind: Decodable, Equatable {
         case "locked_out": self = .lockedOut
         case "connection_lost": self = .connectionLost
         case "failed": self = .failed
+        case "secured": self = .secured
         default: self = .unknown(raw)
         }
     }

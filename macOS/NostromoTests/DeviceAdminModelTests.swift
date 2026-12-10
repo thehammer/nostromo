@@ -161,6 +161,7 @@ final class DeviceAdminModelTests: XCTestCase {
         let cases: [(DevicePairOutcomeKind, DeviceAdminModel.PairState)] = [
             (.paired, .paired(name: "Ada's iPhone")), (.expired, .expired), (.lockedOut, .lockedOut),
             (.connectionLost, .connectionLost), (.cancelled, .idle), (.failed, .failed),
+            (.secured, .secured(name: "Ada's iPhone")),
         ]
         for (kind, state) in cases {
             let t = FakeTransport()
@@ -168,9 +169,55 @@ final class DeviceAdminModelTests: XCTestCase {
             connect(m)
             m.beginPairing(gesture: human)
             m.handle(pairing("r1", "p1"))
-            m.handle(outcome("p1", kind, name: kind == .paired ? "Ada's iPhone" : nil))
+            m.handle(outcome("p1", kind, name: kind == .paired || kind == .secured ? "Ada's iPhone" : nil))
             XCTAssertEqual(m.pair, state, "\(kind)")
         }
+    }
+
+    private static let fixtures = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()   // NostromoTests
+        .deletingLastPathComponent()   // macOS
+        .deletingLastPathComponent()   // <repo>
+        .appendingPathComponent("tests/fixtures")
+
+    /// A frame from the daemon's golden files, decoded by the real client.
+    private func fixtureFrame(_ path: String) throws -> ServerMsg {
+        let raw = try Data(contentsOf: Self.fixtures.appendingPathComponent(path))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: raw) as? [String: Any], path)
+        return NostromodClient(socketPath: "/dev/null").decode(type_: json["type"] as? String ?? "", json: json, raw: raw)
+    }
+
+    // A rotation's code, brought up here, was used to secure a device: the sheet says so and names the device.
+    func testTheDaemonsSecuredOutcomeMovesTheShownCodeToSecuredWithTheDevicesName() throws {
+        connect()
+        model.beginPairing(gesture: human)
+        model.handle(pairing("r1", "p1"))
+        let frame = try fixtureFrame("tls/server-device-pair-outcome-secured.json")
+        guard case .devicePairOutcome(let w) = frame else { return XCTFail("must decode to .devicePairOutcome") }
+        XCTAssertEqual(w.outcome, .secured)
+        XCTAssertEqual(w.pairingId, "p1")
+        model.handle(frame)
+        XCTAssertEqual(model.pair, .secured(name: "Ada's iPhone"))
+        XCTAssertNotEqual(model.pair, .paired(name: "Ada's iPhone"), "securing is not pairing")
+    }
+
+    func testTheSecuredStateCopySaysWhoWasSecuredAndHowWithoutCallingItPairing() {
+        let copy = DeviceAdminCopy.secured(name: "Ada's iPhone")
+        XCTAssertEqual(copy, "Secured \u{201C}Ada's iPhone\u{201D}. Its token was replaced over the encrypted connection.")
+        XCTAssertFalse(copy.contains("Paired"))
+        XCTAssertNotEqual(copy, DeviceAdminCopy.paired(name: "Ada's iPhone"))
+    }
+
+    // Under a Devices row whose replaced token was used after the device was secured. The date is the reader's
+    // to format; the words around it are the daemon's contract with the person (nothing to do if it still works).
+    func testTheOldTokenLineSaysWhenAndWhatToDoAndNamesNoToken() {
+        let line = DeviceAdminCopy.oldTokenSeen(at: Date(timeIntervalSince1970: 1_700_000_000))
+        let head = "An old token for this device was used "
+        let tail = ", after it was secured. If it still works, nothing to do; if it stopped working, remove it and pair it again."
+        XCTAssertTrue(line.hasPrefix(head), line)
+        XCTAssertTrue(line.hasSuffix(tail), line)
+        let when = String(line.dropFirst(head.count).dropLast(tail.count))
+        XCTAssertFalse(when.trimmingCharacters(in: .whitespaces).isEmpty, "the line says when")
     }
 
     func testAnOutcomeForAnotherPairingIsIgnored() {

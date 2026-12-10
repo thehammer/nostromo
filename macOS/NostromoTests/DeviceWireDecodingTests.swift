@@ -32,6 +32,7 @@ final class DeviceWireDecodingTests: XCTestCase {
         let expected: [(String, DevicePairOutcomeKind)] = [
             ("paired", .paired), ("expired", .expired), ("cancelled", .cancelled),
             ("locked_out", .lockedOut), ("connection_lost", .connectionLost), ("failed", .failed),
+            ("secured", .secured),
         ]
         for (wire, kind) in expected {
             guard case .devicePairOutcome(let w) = decode(["type": "device_pair_outcome", "pairing_id": "p1", "outcome": wire])
