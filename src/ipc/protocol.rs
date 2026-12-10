@@ -1246,6 +1246,11 @@ pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
 /// content (untouched by PR #695).
 pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
 
+/// Advertised in `Welcome.features` by a primary whose TLS identity is loaded
+/// (`ipc::tls`), on every transport. A hint for UI only: a plaintext `Welcome`
+/// can be forged, so no client takes a pin from it, and it carries none.
+pub const FEATURE_TLS: &str = "tls_v1";
+
 /// The optional capability advertised in `Welcome.features`: this daemon takes
 /// `session_commands_get` (answered with `session_commands`), and writes
 /// `local_command` turn origins and slash-command echo turns.
@@ -3068,6 +3073,18 @@ pub enum ClientMsg {
     },
     /// An authenticated device removes its own pairing.
     DeviceUnpairSelf,
+    /// A paired device or a satellite asks for a new token for itself (two
+    /// phases: the old one keeps working until the new one is first used over
+    /// TLS). Only on a TLS connection, and only with a fresh pairing `code`
+    /// from a secured issuer; a device holding an Act grant also signs
+    /// `act::proof::rotate_bytes` with its Act key (`proof`, base64url DER).
+    /// The code is never logged, echoed or kept after the check.
+    DeviceRotateToken {
+        request_id: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
+    },
     /// Step 2 of the Act grant: the device proves it holds a key. `public_key`
     /// is the X9.63 point and `signature` the DER ECDSA over the grant bytes
     /// (see `ipc::act::proof`), both base64url. Handled for a `Paired` peer
@@ -4981,9 +4998,14 @@ pub enum ServerMsg {
         pairing_id: String,
         /// Digits only.
         code: String,
-        /// `nostromo://pair?v=1&host=<h>&port=<p>&code=<c>`.
+        /// `nostromo://pair?v=1&host=<h>&port=<p>&code=<c>`, and
+        /// `&fp=<pin without "sha256/">` when the TLS identity is loaded.
         server_url: String,
         expires_at: chrono::DateTime<chrono::Utc>,
+        /// The TLS key's fingerprint (`4F2A 91C3 7B10 E5D2`) for a person to
+        /// compare, when the identity is loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_fingerprint: Option<String>,
     },
     DevicePairOutcome {
         pairing_id: String,
@@ -5010,6 +5032,12 @@ pub enum ServerMsg {
     DeviceAdminError {
         request_id: String,
         reason: String,
+    },
+    /// To the one connection that asked (`DeviceRotateToken`): its new token.
+    /// Never broadcast, retained or logged.
+    DeviceTokenRotated {
+        request_id: String,
+        token: crate::ipc::devices::Secret,
     },
 
     // ── device Act tier ───────────────────────────────────────────────────────
@@ -5078,6 +5106,10 @@ pub enum ServerMsg {
         expires_at_ms: u64,
         addresses: Vec<String>,
         port: u16,
+        /// `sha256/…` of the listener's TLS key, when it is loaded.
+        /// Information only: the watch takes its pin from the phone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
     },
     /// Routed attach, satellite to phone: where one of the focus's questions
     /// stands. Admitted by the router only as a reply to a routed

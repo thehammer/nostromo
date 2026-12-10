@@ -30,6 +30,42 @@ enum Command {
     /// Push notifications: classify hosts, set work owners, show status.
     #[command(subcommand)]
     Push(Push),
+    /// The device listener's TLS key: show it, or replace it.
+    #[command(subcommand)]
+    Tls(Tls),
+}
+
+#[derive(Subcommand)]
+enum Tls {
+    /// The pin, fingerprint and certificate (read from the files; works with
+    /// the daemon down). Never the key.
+    Show,
+    /// Replace the TLS key. Every device and satellite must be secured again.
+    Rotate {
+        /// Do it (without this, explains and changes nothing).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn run_tls(tls: Tls) -> anyhow::Result<i32> {
+    let dir = nostromo::ipc::tls::default_tls_dir();
+    let config = nostromo::config::Config::load(None).ok();
+    let now = chrono::Utc::now();
+    let text = match tls {
+        Tls::Show => device_cli::tls_show_text(
+            &dir,
+            config
+                .as_ref()
+                .map(|c| c.devices.require_tls)
+                .unwrap_or_default(),
+            Some(&nostromo::ipc::devices::default_devices_path()),
+            now,
+        ),
+        Tls::Rotate { yes } => device_cli::tls_rotate_text(&dir, yes, now)?,
+    };
+    print!("{text}");
+    Ok(device_cli::EXIT_OK)
 }
 
 #[derive(Subcommand)]
@@ -132,6 +168,7 @@ async fn main() {
         Some(Command::Device(device)) => run(device).await,
         Some(Command::Uplink(uplink)) => run_uplink(uplink).await,
         Some(Command::Push(push)) => run_push(push),
+        Some(Command::Tls(tls)) => run_tls(tls),
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();

@@ -88,6 +88,9 @@ struct PairDeviceView: View {
         case .paired(let name):
             Text(DeviceAdminCopy.paired(name: name)).font(.title3)
             Button("Done", action: close).keyboardShortcut(.defaultAction)
+        case .secured(let name):
+            Text(DeviceAdminCopy.secured(name: name)).font(.title3)
+            Button("Done", action: close).keyboardShortcut(.defaultAction)
         case .expired:
             message(DeviceAdminCopy.expired)
             newCode

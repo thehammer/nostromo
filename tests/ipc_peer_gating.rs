@@ -13547,6 +13547,48 @@ fn a_paired_peer_is_a_network_peer_with_one_verb_more_than_a_tcp_peer() {
     ));
 }
 
+#[test]
+fn token_rotation_is_a_self_verb_a_satellite_may_send_and_the_network_policy_refuses() {
+    // Like `DeviceUnpairSelf`, `DeviceRotateToken` is run by `DeviceHub::dispatch`
+    // for a `Paired` or `Satellite` connection's own record (over TLS only:
+    // `tls_listener.rs`); the network policy itself never lets it through, so
+    // a TCP peer is refused.
+    let rotate = ClientMsg::DeviceRotateToken {
+        request_id: "r".into(),
+        code: "123456".into(),
+        proof: None,
+    };
+    assert!(nostromo::ipc::peer::satellite_allowed(&rotate));
+    assert_eq!(
+        nostromo::ipc::peer::network_policy(&rotate),
+        nostromo::ipc::peer::NetworkPolicy::Refused
+    );
+    let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+    assert!(refuse_for_network(&rotate, &tags));
+}
+
+#[tokio::test]
+async fn a_tcp_client_asking_to_rotate_a_token_is_refused_and_given_no_token() {
+    let h = spawn_server().await;
+    let (mut tcp, _) = h.tcp(vec![]).await;
+    let frames = attack(
+        &mut tcp,
+        ClientMsg::DeviceRotateToken {
+            request_id: "r".into(),
+            code: "123456".into(),
+            proof: None,
+        },
+    )
+    .await;
+    assert_refused(&frames, "device_rotate_token");
+    assert!(
+        !frames
+            .iter()
+            .any(|m| matches!(m, ServerMsg::DeviceTokenRotated { .. })),
+        "{frames:?}"
+    );
+}
+
 // ── Teri, Fred and work data never reaches a device ───────────────────────────
 
 #[tokio::test]

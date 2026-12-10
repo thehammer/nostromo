@@ -1,0 +1,22 @@
+{
+  "reasons": [
+    "tls_required",
+    "token_not_current",
+    "rate_limited",
+    "proof_required",
+    "bad_proof",
+    "code_invalid",
+    "code_expired",
+    "issuer_not_secure",
+    "not_permitted"
+  ],
+  "close_codes": {
+    "unauthorized": 4001,
+    "token_replaced": 4002
+  },
+  "example": {
+    "type": "device_admin_error",
+    "request_id": "r1",
+    "reason": "token_not_current"
+  }
+}

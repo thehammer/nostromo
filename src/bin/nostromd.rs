@@ -80,7 +80,9 @@ async fn main() -> Result<()> {
         .json();
 
     tracing_subscriber::registry()
-        .with(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
+        .with(nostromo::ipc::tls::quiet_wire_libraries(
+            EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()),
+        ))
         .with(file_layer)
         .init();
 
@@ -508,16 +510,16 @@ async fn main() -> Result<()> {
     let bound_tcp_addr = tcp_listener.local_addr()?;
     info!(addr = %bound_tcp_addr, "IPC TCP listener bound");
 
-    // Phase 0 carries no authentication.  Warn loudly when the daemon is
-    // reachable from off-host so operators understand the risk and can choose
-    // to restrict access (firewall / VPN) while auth is not yet implemented.
+    // The TCP listener has no authentication and no encryption. What a peer
+    // there may do is default-deny read-only metadata (`peer::network_policy`;
+    // the retired Pty verbs do nothing), but that metadata crosses in the clear.
     if !bound_tcp_addr.ip().is_loopback() {
         warn!(
             addr = %bound_tcp_addr,
-            "TCP IPC listener is reachable from the network (non-loopback). \
-             Phase 0 has NO authentication — any LAN host can issue PtySpawn \
-             and session commands. Restrict with a firewall or set \
-             NOSTROMD_TCP_ADDR=127.0.0.1:47100 to disable LAN access."
+            "TCP IPC listener is reachable from the network (non-loopback). It has no \
+             authentication and no encryption: any host that reaches it can read session \
+             and focus metadata (every command is refused). Devices use the WebSocket \
+             listener; set NOSTROMD_TCP_ADDR=127.0.0.1:47100 to keep TCP on this machine."
         );
     }
 
@@ -556,8 +558,40 @@ async fn main() -> Result<()> {
                 Ok(setup) => {
                     info!(addr = %setup.bound, pair_host = %setup.pair_host, "IPC WebSocket listener bound");
                     device_registry = Some(Arc::clone(setup.hub.registry()));
-                    if let Some(warning) = config.plaintext_transport_warning(setup.bound) {
-                        warn!("{warning}");
+                    // TLS on the same port, with the daemon's pinned key. A key
+                    // that cannot be used turns TLS off (never a new key).
+                    let tls_dir = nostromo::ipc::tls::default_tls_dir();
+                    let fingerprint =
+                        match nostromo::ipc::tls::load_or_create(&tls_dir, chrono::Utc::now()) {
+                            Ok(loaded) => {
+                                let fingerprint = loaded.identity.fingerprint().to_string();
+                                let state = nostromo::ipc::tls::TlsState::new(loaded.identity);
+                                nostromo::ipc::tls::spawn_reissue_timer(
+                                    Arc::clone(&state),
+                                    tls_dir.clone(),
+                                );
+                                setup.hub.set_tls(state);
+                                Some(fingerprint)
+                            }
+                            Err(e) => {
+                                error!("TLS is off for the device listener: {e}");
+                                None
+                            }
+                        };
+                    if let Some(kind) = config.devices.require_tls.invalid_type() {
+                        error!(
+                            "require_tls must be true or false; it is a {kind}: plaintext from the \
+                             network is refused until it is fixed"
+                        );
+                    }
+                    setup
+                        .hub
+                        .set_require_tls(config.devices.require_tls.is_on());
+                    match config.transport_startup_line(setup.bound, fingerprint.as_deref()) {
+                        Some((nostromo::config::StartupLevel::Info, line)) => info!("{line}"),
+                        Some((nostromo::config::StartupLevel::Warn, line)) => warn!("{line}"),
+                        Some((nostromo::config::StartupLevel::Error, line)) => error!("{line}"),
+                        None => {}
                     }
                     server.bind_ws(
                         setup.listener,

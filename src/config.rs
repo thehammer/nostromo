@@ -366,6 +366,67 @@ pub struct DevicesConfig {
     /// switch is the person-only way to change it while the daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub approvals_from_devices: bool,
+    /// `require_tls`: refuse plaintext connections from the network with HTTP
+    /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
+    /// other value is **on** with a startup error (a security switch fails
+    /// safe). Read once at startup. See `docs/device-tls.md`.
+    pub require_tls: RequireTls,
+}
+
+/// `[devices] require_tls`, failing closed: anything but `true` or `false`
+/// reads as on, and remembers what it was so startup and `nostromo tls show`
+/// can say so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequireTls {
+    on: bool,
+    /// The TOML type of a value that is not a boolean.
+    invalid_type: Option<&'static str>,
+}
+
+impl RequireTls {
+    pub fn is_on(self) -> bool {
+        self.on
+    }
+
+    /// The TOML type of the configured value, when it is not a boolean.
+    pub fn invalid_type(self) -> Option<&'static str> {
+        self.invalid_type
+    }
+}
+
+impl From<bool> for RequireTls {
+    fn from(on: bool) -> Self {
+        Self {
+            on,
+            invalid_type: None,
+        }
+    }
+}
+
+impl Serialize for RequireTls {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(self.on)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequireTls {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::Boolean(on) => on.into(),
+            other => Self {
+                on: true,
+                invalid_type: Some(other.type_str()),
+            },
+        })
+    }
+}
+
+/// How loud a startup line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupLevel {
+    Info,
+    Warn,
+    Error,
 }
 
 /// `[device_sharing]`. Each key is `false` unless it is the boolean `true`; any
@@ -1128,22 +1189,41 @@ impl Config {
             .or_else(|| self.ws_addr.clone())
     }
 
-    /// A warning for the startup log when the WebSocket listener is reachable
-    /// beyond this machine but no `pair_host` is set: the default host is the
-    /// default-route address (usually Wi-Fi/LAN, not WireGuard), so long-lived
-    /// bearer tokens would cross it as plaintext `ws://`.
-    pub fn plaintext_transport_warning(&self, bound: SocketAddr) -> Option<String> {
-        let pair_host_set = self
-            .pair_host
-            .as_deref()
-            .is_some_and(|h| !h.trim().is_empty());
-        (!bound.ip().is_loopback() && !pair_host_set).then(|| {
-            format!(
-                "WebSocket listener {bound} is reachable beyond this machine and pair_host is not set. \
-                 The transport is plaintext ws:// carrying long-lived bearer tokens: bind it to a \
-                 WireGuard address only, and set pair_host to that address, not a Wi-Fi/LAN one."
-            )
-        })
+    /// The startup line about the device listener's transport, given the TLS
+    /// identity's fingerprint when it loaded. `None`: nothing to say (a
+    /// loopback listener with neither TLS nor `require_tls`).
+    pub fn transport_startup_line(
+        &self,
+        bound: SocketAddr,
+        fingerprint: Option<&str>,
+    ) -> Option<(StartupLevel, String)> {
+        match (self.devices.require_tls.is_on(), fingerprint) {
+            (true, Some(_)) => Some((
+                StartupLevel::Info,
+                "require_tls on: plaintext from the network is refused (426)".to_string(),
+            )),
+            (true, None) => Some((
+                StartupLevel::Error,
+                "require_tls on but the TLS identity did not load: every connection from the \
+                 network is refused (426) until it does"
+                    .to_string(),
+            )),
+            (false, Some(fp)) => Some((
+                StartupLevel::Info,
+                format!(
+                    "TLS available on {bound} (fingerprint {fp}); plaintext still accepted (require_tls off)"
+                ),
+            )),
+            (false, None) if !bound.ip().is_loopback() => Some((
+                StartupLevel::Warn,
+                format!(
+                    "WebSocket listener {bound} is reachable beyond this machine and TLS is off: \
+                     device tokens cross the network as plaintext. Fix the TLS identity \
+                     (`nostromo tls show`) or bind the listener to a WireGuard address only."
+                ),
+            )),
+            (false, None) => None,
+        }
     }
 
     /// The host devices are told to connect to: `pair_host`, else the bound
@@ -1647,21 +1727,32 @@ mod ws_addr_tests {
     }
 
     #[test]
-    fn a_non_loopback_bind_without_a_pair_host_warns_about_plaintext() {
+    fn the_transport_line_says_what_tls_and_require_tls_mean_here() {
         let wide: SocketAddr = "0.0.0.0:47101".parse().unwrap();
         let loopback: SocketAddr = "127.0.0.1:47101".parse().unwrap();
-        let warning = parse("").plaintext_transport_warning(wide).unwrap();
-        assert!(warning.contains("WireGuard"), "{warning}");
-        assert!(parse("")
-            .plaintext_transport_warning("127.0.0.1:47101".parse().unwrap())
-            .is_none());
-        assert!(parse("pair_host = \"10.9.0.1\"")
-            .plaintext_transport_warning(wide)
-            .is_none());
-        assert!(parse("pair_host = \"  \"")
-            .plaintext_transport_warning(wide)
-            .is_some());
-        assert!(parse("").plaintext_transport_warning(loopback).is_none());
+        let fp = Some("4F2A 91C3 7B10 E5D2");
+        let on = parse("[devices]\nrequire_tls = true\n");
+        assert_eq!(
+            on.transport_startup_line(wide, fp),
+            Some((
+                StartupLevel::Info,
+                "require_tls on: plaintext from the network is refused (426)".to_string()
+            ))
+        );
+        let (level, _) = on.transport_startup_line(wide, None).unwrap();
+        assert_eq!(level, StartupLevel::Error, "fails closed, loudly");
+        assert_eq!(
+            parse("").transport_startup_line(wide, fp),
+            Some((
+                StartupLevel::Info,
+                "TLS available on 0.0.0.0:47101 (fingerprint 4F2A 91C3 7B10 E5D2); plaintext still accepted (require_tls off)"
+                    .to_string()
+            ))
+        );
+        let (level, warning) = parse("").transport_startup_line(wide, None).unwrap();
+        assert_eq!(level, StartupLevel::Warn);
+        assert!(warning.contains("TLS is off"), "{warning}");
+        assert!(parse("").transport_startup_line(loopback, None).is_none());
     }
 
     #[test]
@@ -2379,6 +2470,35 @@ mod devices_tests {
                 cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn require_tls_is_off_only_when_false_or_absent_and_any_other_value_turns_it_on() {
+        assert!(!devices("").require_tls.is_on(), "off by default");
+        assert!(!devices("[devices]\nrequire_tls = false\n")
+            .require_tls
+            .is_on());
+        let on = devices("[devices]\nrequire_tls = true\n").require_tls;
+        assert!(on.is_on());
+        assert_eq!(on.invalid_type(), None);
+        // A security switch fails safe: a value that is not a boolean is on,
+        // and remembers its type for the startup error; the rest still loads.
+        for (bad, kind) in [
+            ("\"yes\"", "string"),
+            ("\"false\"", "string"),
+            ("1", "integer"),
+            ("0", "integer"),
+            ("[true]", "array"),
+            ("{ a = 1 }", "table"),
+        ] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\nrequire_tls = {bad}\napprovals_from_devices = true\n"
+            ))
+            .unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert!(cfg.devices.require_tls.is_on(), "{bad}");
+            assert_eq!(cfg.devices.require_tls.invalid_type(), Some(kind), "{bad}");
+            assert!(cfg.devices.approvals_from_devices, "{bad}: the rest loads");
         }
     }
 }

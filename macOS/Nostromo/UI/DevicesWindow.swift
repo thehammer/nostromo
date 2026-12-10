@@ -134,9 +134,13 @@ struct DevicesView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(device.name).font(.headline)
-                            Text("\(DeviceKindCopy.label(device.kind)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
+                            Text("\(DeviceKindCopy.kindAndConnection(device)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
+                            if let seen = device.replacedCredentialSeenAt {
+                                Text(DeviceAdminCopy.oldTokenSeen(at: seen)).font(.subheadline)
+                                    .foregroundColor(.orange)
+                            }
                             if let status = model.revokeStatus[device.id] {
                                 Text(status).font(.subheadline)
                             }

@@ -74,6 +74,15 @@ enum DeviceAdminCopy {
     }
 
     static func paired(name: String) -> String { "Paired: \(name)" }
+    static func secured(name: String) -> String {
+        "Secured \u{201C}\(name)\u{201D}. Its token was replaced over the encrypted connection."
+    }
+    /// Under a device row whose replaced token was used after it was secured.
+    static func oldTokenSeen(at date: Date) -> String {
+        let when = date.formatted(date: .abbreviated, time: .shortened)
+        return "An old token for this device was used \(when), after it was secured. If it still works, nothing "
+            + "to do; if it stopped working, remove it and pair it again."
+    }
 
     // MARK: Act (device actions)
 
@@ -345,6 +354,8 @@ final class DeviceAdminModel: ObservableObject {
         case issuing
         case showing(DevicePairingInfo)
         case paired(name: String)
+        /// A paired device used the code to replace its token over TLS.
+        case secured(name: String)
         case expired
         case lockedOut
         case connectionLost
@@ -930,6 +941,7 @@ final class DeviceAdminModel: ObservableObject {
             lastError = "server_unreachable"
             requestList()
         case .failed: pair = .failed
+        case .secured: pair = .secured(name: w.name ?? "")
         case .unknown: pair = .issueFailed
         }
     }

@@ -73,10 +73,15 @@ pub fn key_id(key: &PublicKey) -> String {
 /// generations, which cannot be precomputed or done while a raise is open. The
 /// earlier 32 bits took about 2^32, within reach of a precomputed table.
 pub fn fingerprint(key: &PublicKey) -> String {
-    let hex: String = key.digest()[..8]
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect();
+    fingerprint_of_digest(&key.digest())
+}
+
+/// The human-compared form of a SHA-256 digest: its first 64 bits as 16
+/// upper-case hex digits in four groups (`4F2A 91C3 7B10 E5D2`). The one
+/// formatter for every fingerprint a person compares (an Act key here, the
+/// daemon's TLS key in `ipc::tls`).
+pub fn fingerprint_of_digest(digest: &[u8; 32]) -> String {
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02X}")).collect();
     hex.as_bytes()
         .chunks(4)
         .map(|g| std::str::from_utf8(g).unwrap_or_default())
@@ -105,6 +110,24 @@ pub fn grant_bytes(
         clean(grant_id)?,
         clean(challenge)?,
         clean(key_id)?
+    )
+    .into_bytes())
+}
+
+/// `"nostromo-rotate/1\n{device_id}\n{request_id}\n{server_pin}"`: what a device
+/// holding an Act grant signs to rotate its token. `server_pin` is the
+/// listener's own `sha256/…` pin, so a proof made for one server is no proof
+/// for another.
+pub fn rotate_bytes(
+    device_id: &str,
+    request_id: &str,
+    server_pin: &str,
+) -> Result<Vec<u8>, ProofError> {
+    Ok(format!(
+        "nostromo-rotate/1\n{}\n{}\n{}",
+        clean(device_id)?,
+        clean(request_id)?,
+        clean(server_pin)?
     )
     .into_bytes())
 }

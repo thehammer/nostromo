@@ -1,0 +1,5 @@
+{
+  "type": "device_token_rotated",
+  "request_id": "r1",
+  "token": "TOKEN-PLACEHOLDER-0123456789abcdefghijklmno"
+}

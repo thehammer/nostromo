@@ -43,6 +43,7 @@ pub fn outcome_report(outcome: PairOutcomeKind, name: Option<&str>) -> (String, 
         PairOutcomeKind::Cancelled => (CANCELLED_LINE.to_string(), EXIT_CANCELLED),
         PairOutcomeKind::ConnectionLost => (LOST_CONNECTION_LINE.to_string(), EXIT_FAILED),
         PairOutcomeKind::Failed => (FAILED_LINE.to_string(), EXIT_FAILED),
+        PairOutcomeKind::Secured => (format!("Secured {}.", name.unwrap_or("device")), EXIT_OK),
     }
 }
 
@@ -125,6 +126,28 @@ fn kind_name(d: &DeviceSummary) -> &'static str {
     }
 }
 
+/// Whether a device's token is secure: `Secure` (minted or replaced over TLS
+/// and never seen on plaintext: `token_secured`), `Not secure`, or `—` (it
+/// never connected).
+pub fn security_cell(d: &DeviceSummary) -> &'static str {
+    match (d.last_seen_at, d.token_secured) {
+        (None, _) => "—",
+        (Some(_), true) => "Secure",
+        (Some(_), false) => "Not secure",
+    }
+}
+
+/// The warning under the table for a row whose replaced token was used.
+pub fn old_token_line(d: &DeviceSummary) -> Option<String> {
+    let at = d.old_token_seen_at?;
+    let local = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+    let name = &d.name;
+    Some(format!(
+        "! {name}: an old token was used {local}, after it was secured. If {name} still works, \
+         nothing to do; if it stopped working, remove it and pair it again."
+    ))
+}
+
 fn table(rows: &[Vec<String>]) -> String {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..cols)
@@ -168,17 +191,23 @@ pub fn format_device_list(
             "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for d in active {
+        for d in active.iter().copied() {
             rows.push(vec![
                 d.name.clone(),
                 kind_name(d).to_string(),
                 tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
+                security_cell(d).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active.iter().filter_map(|d| old_token_line(d)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     let revoked: Vec<&DeviceSummary> = devices.iter().filter(|d| d.revoked_at.is_some()).collect();
     if !revoked.is_empty() {
@@ -204,16 +233,24 @@ pub fn format_device_list(
             "ADMIN".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for h in hosts.iter().filter(|h| h.revoked_at.is_none()) {
+        let active_hosts: Vec<&DeviceSummary> =
+            hosts.iter().filter(|h| h.revoked_at.is_none()).collect();
+        for h in active_hosts.iter().copied() {
             rows.push(vec![
                 h.name.clone(),
                 h.admin.unwrap_or_default().as_str().to_string(),
                 ago(h.paired_at, now),
                 last_seen(h, now),
+                security_cell(h).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active_hosts.iter().filter_map(|h| old_token_line(h)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     out
 }
@@ -556,17 +593,152 @@ pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Re
     Ok(EXIT_OK)
 }
 
+/// One query value of the pairing URL.
+fn link_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .map(str::to_string)
+}
+
 /// `host` and `port` out of the pairing URL.
 fn server_of(url: &str) -> String {
-    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let get = |key: &str| {
-        query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
-            .unwrap_or("?")
-            .to_string()
-    };
+    let get = |key: &str| link_param(url, key).unwrap_or_else(|| "?".to_string());
     format!("{}:{}", get("host"), get("port"))
+}
+
+/// What `device pair` prints under the code when the server's TLS key is
+/// loaded: its fingerprint for a person to compare and, for a satellite, the
+/// exact command to run there. Nothing when the link carries no pin.
+pub fn pairing_key_lines(
+    server_url: &str,
+    server_fingerprint: Option<&str>,
+    satellite: Option<&str>,
+) -> Vec<String> {
+    let (Some(fp), Some(pin)) = (server_fingerprint, link_param(server_url, "fp")) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("Server key: {fp}")];
+    if satellite.is_some() {
+        let get = |key: &str| link_param(server_url, key).unwrap_or_else(|| "?".to_string());
+        lines.push(format!(
+            "New satellite: nostromo uplink pair --url wss://{}:{} --pin sha256/{pin} {}",
+            get("host"),
+            get("port"),
+            get("code"),
+        ));
+        lines.push(format!(
+            "Already enrolled: nostromo uplink secure --pin sha256/{pin} {}",
+            get("code"),
+        ));
+    }
+    lines
+}
+
+/// `nostromo tls show`: read from the files (the daemon may be down). Never
+/// the key. With `devices` (the registry file, read only), it also says which
+/// active devices and satellites are not secure yet: the answer to "ready for
+/// `require_tls`?".
+pub fn tls_show_text(
+    dir: &std::path::Path,
+    require_tls: crate::config::RequireTls,
+    devices: Option<&std::path::Path>,
+    _now: DateTime<Utc>,
+) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = String::new();
+    let loaded = crate::ipc::tls::load(dir);
+    match &loaded {
+        Ok(None) => {
+            out.push_str(&format!(
+                "No TLS identity yet in {}. nostromd creates one when it starts.\n",
+                dir.display()
+            ));
+        }
+        Ok(Some(id)) => {
+            out.push_str(&format!("Pin: {}\n", id.pin()));
+            out.push_str(&format!("Fingerprint: {}\n", id.fingerprint()));
+            out.push_str(&format!(
+                "Certificate: valid until {} (reissued automatically with the same key)\n",
+                id.not_after().format("%Y-%m-%d")
+            ));
+        }
+        Err(e) => out.push_str(&format!("TLS is off: {e}\n")),
+    }
+    if let Some(published) = crate::ipc::tls::published_pin(dir) {
+        let fp = crate::ipc::tls::fingerprint_of_pin(&published).unwrap_or(published.clone());
+        let matches = match &loaded {
+            Ok(Some(id)) => id.pin() == published,
+            _ => false,
+        };
+        let verdict = if matches {
+            "the key file matches it"
+        } else {
+            "the key file does NOT match it"
+        };
+        out.push_str(&format!("Published key: {fp} ({verdict})\n"));
+    }
+    match crate::ipc::tls::last_reissue(dir) {
+        Some((at, result)) => out.push_str(&format!(
+            "Last reissue: {} ({result})\n",
+            at.format("%Y-%m-%d %H:%M UTC")
+        )),
+        None => out.push_str("Last reissue: never\n"),
+    }
+    let require = match (require_tls.is_on(), require_tls.invalid_type()) {
+        (_, Some(_)) => "on (the config value is not true or false; fix it)",
+        (true, None) => "on",
+        (false, None) => "off",
+    };
+    out.push_str(&format!("require_tls: {require}\n"));
+    match std::fs::metadata(dir.join(crate::ipc::tls::KEY_FILE)) {
+        Ok(m) => out.push_str(&format!(
+            "Key file: {:04o}\n",
+            m.permissions().mode() & 0o7777
+        )),
+        Err(_) => out.push_str("Key file: none\n"),
+    }
+    if let Some(path) = devices {
+        match crate::ipc::devices::not_secure_names(path) {
+            Ok(names) if names.is_empty() => {
+                out.push_str("Every device and satellite is secure.\n")
+            }
+            Ok(names) => out.push_str(&format!("Not secure yet: {}\n", names.join(", "))),
+            Err(_) => out.push_str(&format!("Devices: {} cannot be read\n", path.display())),
+        }
+    }
+    out
+}
+
+/// What `nostromo tls rotate` tells a person before anything changes.
+pub const TLS_ROTATE_EXPLAIN: &str =
+    "This replaces the daemon's TLS key. Every device and satellite \
+pinned the old key and will refuse the new one until it is secured again (Settings ▸ Connection on \
+each device; `nostromo uplink secure --pin …` on each satellite). The old key is kept as \
+server-key.pem.retired-<time>. Run `nostromo tls rotate --yes` to do it.\n";
+
+/// `nostromo tls rotate [--yes]`. Without `yes`, explains and changes nothing.
+pub fn tls_rotate_text(dir: &std::path::Path, yes: bool, now: DateTime<Utc>) -> Result<String> {
+    if !yes {
+        return Ok(TLS_ROTATE_EXPLAIN.to_string());
+    }
+    let rotated = crate::ipc::tls::rotate(dir, now)?;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Old key: {}\n",
+        rotated.old_fingerprint.as_deref().unwrap_or("none")
+    ));
+    out.push_str(&format!("New key: {}\n", rotated.identity.fingerprint()));
+    out.push_str(&format!("New pin: {}\n", rotated.identity.pin()));
+    if let Some(retired) = &rotated.retired {
+        out.push_str(&format!("The old key is kept at {}.\n", retired.display()));
+    }
+    out.push_str(
+        "Every device and satellite must be secured again (Settings ▸ Connection on each device; \
+         `nostromo uplink secure --pin …` on each satellite). Restart nostromd.\n",
+    );
+    Ok(out)
 }
 
 /// Run `device pair`: show the code, stay running until the outcome, and map it
@@ -584,6 +756,7 @@ pub async fn pair(
     let mut state = client.connection_state();
     let request_id = new_request_id();
     let is_satellite = satellite.is_some();
+    let satellite_host = satellite.clone();
     client.send(ClientMsg::DevicePairStart {
         request_id: request_id.clone(),
         name_hint,
@@ -592,20 +765,27 @@ pub async fn pair(
         egress,
         origin: None,
     })?;
-    let (pairing_id, code, url, expires_at) = await_reply(&mut rx, &request_id, |m| match m {
+    let reply = await_reply(&mut rx, &request_id, |m| match m {
         ServerMsg::DevicePairing {
             request_id: id,
             pairing_id,
             code,
             server_url,
             expires_at,
-        } if id == request_id => Some((pairing_id, code, server_url, expires_at)),
+            server_fingerprint,
+        } if id == request_id => {
+            Some((pairing_id, code, server_url, expires_at, server_fingerprint))
+        }
         _ => None,
     })
     .await?;
+    let (pairing_id, code, url, expires_at, fingerprint) = reply;
 
     writeln!(out, "Server: {}", server_of(&url))?;
     writeln!(out, "Code:   {}", spaced_code(&code))?;
+    for line in pairing_key_lines(&url, fingerprint.as_deref(), satellite_host.as_deref()) {
+        writeln!(out, "{line}")?;
+    }
     writeln!(out)?;
     write!(out, "{}", render_qr(&url))?;
     writeln!(out)?;
@@ -673,6 +853,9 @@ mod tests {
         DeviceSummary {
             tier: None,
             act_key_fingerprint: None,
+            last_transport: None,
+            token_secured: false,
+            old_token_seen_at: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,

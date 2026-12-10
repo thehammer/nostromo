@@ -164,6 +164,7 @@ fn the_pair_watch_verb_the_code_and_a_refusal_are_committed_and_decode() {
             "fd00::5".into(),
         ],
         port: 47101,
+        pin: None,
     };
     check(watch_dir(), "server-device-watch-pairing.json", &pairing);
     let wire = committed(watch_dir(), "server-device-watch-pairing.json");

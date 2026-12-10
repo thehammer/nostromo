@@ -48,6 +48,62 @@ final class DeviceActWireDecodingTests: XCTestCase {
 
     // MARK: devices
 
+    // "Secure" is `token_secured`: the current token was minted over TLS and never seen in the clear. How the
+    // device last connected (`last_transport`) is diagnostic and decides nothing.
+    func testTheDevicesFrameSaysWhetherEachDevicesTokenIsSecureAndTheLastTransportDecidesNothing() throws {
+        let frame: [String: Any] = [
+            "type": "devices",
+            "devices": [
+                ["id": "dev_1", "name": "iPhone", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_seen_at": "2026-12-02T00:00:00Z", "last_transport": "tls", "token_secured": true],
+                // Last connected over TLS, but its token was minted in the clear: not secure.
+                ["id": "dev_2", "name": "iPad", "kind": "ipad", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_seen_at": "2026-12-02T00:00:00Z", "last_transport": "tls"],
+                // Never connected: the kind alone.
+                ["id": "dev_3", "name": "Old", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z"],
+                ["id": "dev_4", "name": "New", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_seen_at": "2026-12-02T00:00:00Z", "last_transport": "quic"],
+            ],
+            "hosts": [],
+        ]
+        guard case .devices(let w) = try decode(json: frame) else { return XCTFail("must decode to .devices") }
+        XCTAssertEqual(w.devices.map(\.lastTransport), [.tls, .tls, nil, nil])
+        XCTAssertEqual(w.devices.map(\.isSecured), [true, false, false, false])
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[0]), "iPhone \u{00B7} Secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[1]), "iPad \u{00B7} Not secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[2]), "iPhone")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[3]), "iPhone \u{00B7} Not secure")
+    }
+
+    func testTheDevicesFixtureCarriesTokenSecuredAndWhenAnOldTokenWasSeen() throws {
+        let list = try devices("tls/server-device-list-last-transport.json")
+        XCTAssertEqual(list.map(\.id), ["dev_1", "dev_2", "dev_3"])
+        XCTAssertEqual(list.map(\.isSecured), [true, false, false], "absent reads as false")
+        XCTAssertEqual(list[0].replacedCredentialSeenAt, ISO8601DateFormatter().date(from: "2026-11-26T08:00:00Z"))
+        XCTAssertNil(list[1].replacedCredentialSeenAt)
+        XCTAssertNil(list[2].replacedCredentialSeenAt)
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[0]), "iPhone \u{00B7} Secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[1]), "iPad \u{00B7} Not secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[2]), "iPhone", "never connected")
+    }
+
+    func testAnOldTokenSeenAtThatCannotBeReadReadsAsNilAndTheRestOfTheRowStillDecodes() throws {
+        let row: ([String: Any]) -> [String: Any] = { extra in
+            var r: [String: Any] = ["id": "d", "name": "iPhone", "kind": "iphone",
+                                    "paired_at": "2026-12-01T00:00:00Z", "token_secured": true]
+            r.merge(extra) { _, new in new }
+            return r
+        }
+        let unreadables: [Any] = ["not a date", 7, ["a": 1], NSNull()]
+        for unreadable in unreadables {
+            guard case .devices(let w) = try decode(json: [
+                "type": "devices", "devices": [row(["old_token_seen_at": unreadable])], "hosts": [],
+            ]) else { return XCTFail("a row with an unreadable old_token_seen_at must still decode") }
+            XCTAssertNil(w.devices[0].replacedCredentialSeenAt, "\(unreadable)")
+            XCTAssertTrue(w.devices[0].isSecured, "\(unreadable)")
+        }
+    }
+
     func testTheDevicesFrameCarriesEachDevicesTierAndTheActKeyFingerprint() throws {
         let list = try devices("act/frame-devices-act-tiers.json")
         XCTAssertEqual(list.map(\.id), ["dev_1", "dev_2", "dev_3"])

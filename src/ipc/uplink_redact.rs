@@ -742,6 +742,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
+        | ServerMsg::DeviceTokenRotated { .. }
         | ServerMsg::PairRefused { .. }
         | ServerMsg::Unauthorized { .. }
         | ServerMsg::DeviceUnpaired

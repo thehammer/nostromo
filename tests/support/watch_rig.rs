@@ -220,6 +220,7 @@ pub async fn ask(conn: &mut Conn, msg: &ClientMsg, action_id: &str) -> Answer {
             expires_at_ms,
             addresses,
             port,
+            ..
         } => Answer::Code(Code {
             code,
             request_id,

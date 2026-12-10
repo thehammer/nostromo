@@ -46,6 +46,10 @@ struct Open {
     /// A code a phone asked for to pair a watch: redeemable by the HTTP watch
     /// path only, never over a WebSocket `Pair`. Single use like any code.
     watch_for: Option<String>,
+    /// Started by a secure issuer: a local admin connection on the primary,
+    /// or a satellite whose uplink was TLS and whose token was secured. Only
+    /// such a code may secure (rotate the token of) a paired device.
+    issuer_secure: bool,
 }
 
 impl Open {
@@ -103,10 +107,38 @@ impl Taken {
 }
 
 impl Taken {
+    /// Tell the issuer the code secured the paired device `name` (its token
+    /// was replaced over TLS; the record is kept).
+    pub fn notify_secured(&self, name: &str, kind: DeviceKind) {
+        self.pairing
+            .finish(PairOutcomeKind::Secured, Some((name, kind, false)));
+    }
+
     /// Tell the issuer the code was redeemed but the device could not be saved.
     pub fn notify_failed(&self) {
         self.pairing.finish(PairOutcomeKind::Failed, None);
     }
+}
+
+/// Which codes may secure a paired record (token rotation).
+#[derive(Debug, Clone, Copy)]
+pub enum RotationClass<'a> {
+    /// A phone or iPad: a phone code (never a watch's or a satellite's).
+    Phone,
+    /// A satellite: a satellite code whose name hint is this name
+    /// (case-insensitive).
+    Satellite { name: &'a str },
+}
+
+/// Why a code did not secure a paired record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotationRefused {
+    /// No open pairing of the right class matches (a wrong try).
+    Invalid,
+    /// The code expired (a wrong try, like any code that matches no open one).
+    Expired,
+    /// The code matches but its issuer is not secure: not used up, no wrong try.
+    IssuerNotSecure,
 }
 
 /// An open pairing's identity, for the reply to `DevicePairStart`.
@@ -174,6 +206,7 @@ impl PairingTable {
         kind: DeviceKind,
         admin: Option<SatelliteAdmin>,
         egress: Option<Egress>,
+        issuer_secure: bool,
         now: Instant,
     ) -> Option<Started> {
         self.sweep(now);
@@ -187,12 +220,20 @@ impl PairingTable {
             return None;
         }
         Some(self.start(
-            issuer, origin, outcome_tx, name_hint, kind, admin, egress, now,
+            issuer,
+            origin,
+            outcome_tx,
+            name_hint,
+            kind,
+            admin,
+            egress,
+            issuer_secure,
+            now,
         ))
     }
 
     /// Open a pairing owned by `issuer`. The code is six digits, distinct from
-    /// every code open or remembered.
+    /// every code open or remembered. `issuer_secure`: see [`Open`].
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
@@ -203,10 +244,20 @@ impl PairingTable {
         kind: DeviceKind,
         admin: Option<SatelliteAdmin>,
         egress: Option<Egress>,
+        issuer_secure: bool,
         now: Instant,
     ) -> Started {
         self.start_inner(
-            issuer, origin, outcome_tx, name_hint, kind, admin, egress, None, now,
+            issuer,
+            origin,
+            outcome_tx,
+            name_hint,
+            kind,
+            admin,
+            egress,
+            None,
+            issuer_secure,
+            now,
         )
     }
 
@@ -238,6 +289,7 @@ impl PairingTable {
             None,
             None,
             Some(phone_device.to_string()),
+            false,
             now,
         )
     }
@@ -253,6 +305,7 @@ impl PairingTable {
         admin: Option<SatelliteAdmin>,
         egress: Option<Egress>,
         watch_for: Option<String>,
+        issuer_secure: bool,
         now: Instant,
     ) -> Started {
         self.prune(now);
@@ -284,6 +337,7 @@ impl PairingTable {
             proof_socket: None,
             wrong: 0,
             watch_for,
+            issuer_secure,
         });
         Started {
             pairing_id: id,
@@ -438,6 +492,53 @@ impl PairingTable {
         })
     }
 
+    /// A token rotation's code: take the open pairing of `class` that `code`
+    /// opens, from a secure issuer. A code that matches nothing, or matches a
+    /// pairing of another class (or a satellite code naming another host), is
+    /// a wrong try against every open pairing, as for a `Pair`. A match whose
+    /// issuer is not secure is refused without using it up or counting a try.
+    pub fn take_for_rotation(
+        &mut self,
+        code: &str,
+        class: RotationClass<'_>,
+        now: Instant,
+    ) -> Result<Taken, RotationRefused> {
+        self.sweep(now);
+        let Some(i) = self.find(code) else {
+            return Err(match self.wrong_code(code) {
+                CheckAnswer::Refused(PairRefusedReason::Expired) => RotationRefused::Expired,
+                _ => RotationRefused::Invalid,
+            });
+        };
+        let o = &self.open[i];
+        let fits = o.watch_for.is_none()
+            && match class {
+                RotationClass::Phone => !o.kind.is_satellite(),
+                RotationClass::Satellite { name } => {
+                    o.kind.is_satellite()
+                        && o.name_hint
+                            .as_deref()
+                            .is_some_and(|hint| hint.eq_ignore_ascii_case(name))
+                }
+            };
+        if !fits {
+            self.count_wrong();
+            return Err(RotationRefused::Invalid);
+        }
+        if !o.issuer_secure {
+            return Err(RotationRefused::IssuerNotSecure);
+        }
+        let o = self.open.remove(i);
+        Ok(Taken {
+            kind: o.kind,
+            admin: o.admin,
+            egress: o.egress,
+            name_hint: o.name_hint.clone(),
+            matched_device: None,
+            pairing: o,
+        })
+    }
+
     /// A redeem over the HTTP watch path: the device is **always** a watch,
     /// whatever the client said. Redeems a code locked to a watch, or a Mac's
     /// (unlocked) phone code; a satellite's enrolment code is a wrong code.
@@ -532,6 +633,7 @@ mod tests {
             DeviceKind::Iphone,
             None,
             None,
+            true,
             now,
         );
         Fixture {
@@ -666,6 +768,7 @@ mod tests {
             DeviceKind::Ipad,
             None,
             None,
+            true,
             f.now,
         );
         for _ in 0..5 {
@@ -687,6 +790,7 @@ mod tests {
             DeviceKind::Satellite,
             Some(SatelliteAdmin::Full),
             None,
+            true,
             f.now,
         );
         assert_eq!(
@@ -785,9 +889,17 @@ mod tests {
     fn the_challenge_differs_per_code() {
         let mut f = fixture();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let other = f
-            .table
-            .start("c", None, tx, None, DeviceKind::Iphone, None, None, f.now);
+        let other = f.table.start(
+            "c",
+            None,
+            tx,
+            None,
+            DeviceKind::Iphone,
+            None,
+            None,
+            true,
+            f.now,
+        );
         let ch = |t: &mut PairingTable, code: &str, now| match t.check(code, None, never, now) {
             CheckAnswer::Offer { challenge, .. } => challenge,
             other => panic!("{other:?}"),
@@ -795,6 +907,131 @@ mod tests {
         let a = ch(&mut f.table, &f.started.code.clone(), f.now);
         let b = ch(&mut f.table, &other.code, f.now);
         assert_ne!(a, b);
+    }
+
+    // ── codes that secure a paired record (token rotation) ─────────────────
+
+    fn opened(
+        table: &mut PairingTable,
+        kind: DeviceKind,
+        hint: Option<&str>,
+        issuer_secure: bool,
+        now: Instant,
+    ) -> (Started, mpsc::UnboundedReceiver<ServerMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let started = table.start(
+            "conn-x",
+            None,
+            tx,
+            hint.map(String::from),
+            kind,
+            None,
+            None,
+            issuer_secure,
+            now,
+        );
+        (started, rx)
+    }
+
+    #[test]
+    fn a_code_from_an_issuer_that_is_not_secure_is_refused_without_using_it_or_a_try() {
+        let mut t = PairingTable::new(Duration::from_secs(300));
+        let now = Instant::now();
+        let (s, _rx) = opened(&mut t, DeviceKind::Iphone, None, false, now);
+        for _ in 0..MAX_WRONG_ATTEMPTS + 1 {
+            assert_eq!(
+                t.take_for_rotation(&s.code, RotationClass::Phone, now)
+                    .err(),
+                Some(RotationRefused::IssuerNotSecure)
+            );
+        }
+        assert_eq!(t.open_count(), 1, "neither used up nor locked out");
+    }
+
+    #[test]
+    fn a_rotation_takes_only_a_code_of_the_record_s_class() {
+        let now = Instant::now();
+        let mut t = PairingTable::new(Duration::from_secs(300));
+        let (sat, _a) = opened(&mut t, DeviceKind::Satellite, Some("Kobe"), true, now);
+        assert_eq!(
+            t.take_for_rotation(&sat.code, RotationClass::Phone, now)
+                .err(),
+            Some(RotationRefused::Invalid),
+            "a phone cannot use a satellite code"
+        );
+        assert_eq!(
+            t.take_for_rotation(&sat.code, RotationClass::Satellite { name: "sendai" }, now)
+                .err(),
+            Some(RotationRefused::Invalid),
+            "a satellite code names its host"
+        );
+        let taken = t
+            .take_for_rotation(&sat.code, RotationClass::Satellite { name: "kobe" }, now)
+            .expect("the host's own code, any case");
+        assert_eq!(taken.kind, DeviceKind::Satellite);
+        assert_eq!(t.open_count(), 0, "used up");
+
+        let mut t = PairingTable::new(Duration::from_secs(300));
+        let (phone, _b) = opened(&mut t, DeviceKind::Iphone, None, true, now);
+        assert_eq!(
+            t.take_for_rotation(&phone.code, RotationClass::Satellite { name: "kobe" }, now)
+                .err(),
+            Some(RotationRefused::Invalid)
+        );
+        assert!(t
+            .take_for_rotation(&phone.code, RotationClass::Phone, now)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_watch_code_never_secures_a_phone_and_a_wrong_class_counts_a_try() {
+        let now = Instant::now();
+        let mut t = PairingTable::new(Duration::from_secs(300));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = t.start_watch("conn-p", "dev_p", tx, now);
+        for _ in 0..MAX_WRONG_ATTEMPTS {
+            assert_eq!(
+                t.take_for_rotation(&watch.code, RotationClass::Phone, now)
+                    .err(),
+                Some(RotationRefused::Invalid)
+            );
+        }
+        assert_eq!(outcome(&mut rx), PairOutcomeKind::LockedOut);
+    }
+
+    #[test]
+    fn an_expired_code_is_expired_for_a_rotation_and_the_issuer_hears_secured_on_success() {
+        let now = Instant::now();
+        let mut t = PairingTable::new(Duration::from_secs(300));
+        let (old, mut rx_old) = opened(&mut t, DeviceKind::Iphone, None, true, now);
+        let later = now + Duration::from_secs(301);
+        assert_eq!(
+            t.take_for_rotation(&old.code, RotationClass::Phone, later)
+                .err(),
+            Some(RotationRefused::Expired)
+        );
+        assert_eq!(outcome(&mut rx_old), PairOutcomeKind::Expired);
+
+        let (fresh, mut rx) = opened(&mut t, DeviceKind::Iphone, None, true, later);
+        let taken = t
+            .take_for_rotation(&fresh.code, RotationClass::Phone, later)
+            .unwrap();
+        taken.notify_secured("Hammer's iPhone", DeviceKind::Iphone);
+        match rx.try_recv().unwrap() {
+            ServerMsg::DevicePairOutcome {
+                outcome,
+                name,
+                kind,
+                replaced,
+                ..
+            } => {
+                assert_eq!(outcome, PairOutcomeKind::Secured);
+                assert_eq!(name.as_deref(), Some("Hammer's iPhone"));
+                assert_eq!(kind, Some(DeviceKind::Iphone));
+                assert!(!replaced);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // ── the caps on pairings a satellite relays ───────────────────────────
@@ -815,6 +1052,7 @@ mod tests {
             DeviceKind::Iphone,
             None,
             None,
+            false,
             now,
         )
     }
