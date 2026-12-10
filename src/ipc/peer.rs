@@ -1455,6 +1455,9 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             servers: None,
             ..
         } => message.starts_with("requires_secure_connection"),
+        // A token rotation asked for over plaintext: a closed reason and the
+        // asker's own request id, written to that connection only.
+        ServerMsg::DeviceAdminError { reason, .. } => reason == "tls_required",
         _ => false,
     }
 }
@@ -1479,6 +1482,9 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         return match classify_server_msg(msg) {
             ServerClass::Admin => admin != SatelliteAdmin::Off,
             ServerClass::SatelliteControl => true,
+            // Its own rotated token, at every level: only ever written to the
+            // uplink that asked for it.
+            _ if matches!(msg, ServerMsg::DeviceTokenRotated { .. }) => true,
             _ => false,
         };
     }

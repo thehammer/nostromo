@@ -3114,6 +3114,7 @@ fn stub_device(tier: ActTier) -> DeviceSummary {
     DeviceSummary {
         tier: Some(tier),
         act_key_fingerprint: None,
+        last_transport: None,
         id: "dev_stub".into(),
         name: "Phone".into(),
         kind: DeviceKind::Iphone,

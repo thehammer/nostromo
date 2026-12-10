@@ -802,6 +802,7 @@ mod tests {
         DeviceSummary {
             tier: None,
             act_key_fingerprint: None,
+            last_transport: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,

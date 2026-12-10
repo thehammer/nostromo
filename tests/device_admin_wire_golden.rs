@@ -31,6 +31,7 @@ fn summary(id: &str, name: &str, kind: DeviceKind) -> DeviceSummary {
     DeviceSummary {
         tier: None,
         act_key_fingerprint: None,
+        last_transport: None,
         id: id.into(),
         name: name.into(),
         kind,
@@ -134,6 +135,7 @@ fn server_fixtures() -> Vec<(&'static str, ServerMsg)> {
                 code: "123456".into(),
                 server_url: "nostromo://pair?v=1&host=kobe&port=7777&code=123456".into(),
                 expires_at: at(25, 12, 5),
+                server_fingerprint: None,
             },
         ),
         ("frame-device-pair-outcome-paired.json", paired),

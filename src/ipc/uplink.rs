@@ -3845,6 +3845,7 @@ mod tests {
             code: "123456".into(),
             server_url: "nostromo://pair".into(),
             expires_at: chrono::Utc::now(),
+            server_fingerprint: None,
         });
         match rx.try_recv().unwrap() {
             ServerMsg::DevicePairing { request_id, .. } => assert_eq!(request_id, "mine"),
@@ -3901,6 +3902,7 @@ mod tests {
             code: "1".into(),
             server_url: "u".into(),
             expires_at: chrono::Utc::now(),
+            server_fingerprint: None,
         });
         let _ = rx.try_recv().unwrap();
         relay.set_up(None);
@@ -4056,6 +4058,7 @@ mod tests {
             code: "1".into(),
             server_url: "u".into(),
             expires_at: chrono::Utc::now(),
+            server_fingerprint: None,
         });
         let _ = rx.try_recv();
         relay.drop_connection("conn-1");
@@ -6824,6 +6827,7 @@ mod tests {
             code: "1".into(),
             server_url: "u".into(),
             expires_at: chrono::Utc::now(),
+            server_fingerprint: None,
         });
         // The queue is now full of something else.
         up_tx

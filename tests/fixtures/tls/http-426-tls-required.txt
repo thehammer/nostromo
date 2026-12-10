@@ -1,0 +1,8 @@
+HTTP/1.1 426 Upgrade Required
+Content-Type: application/json
+Cache-Control: no-store
+Connection: close
+X-Nostromo-Refused: tls_required
+Content-Length: 24
+
+{"error":"tls_required"}

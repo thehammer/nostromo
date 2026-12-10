@@ -570,6 +570,12 @@ impl Conn {
             .expect("the WebSocket upgrade completes")
     }
 
+    /// A connection over a WebSocket the caller opened itself (a TLS one,
+    /// `tests/support/tls_rig.rs`).
+    pub fn from_ws(ws: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Conn {
+        Conn::new(Io::Ws(Box::new(ws)))
+    }
+
     // ── writing ───────────────────────────────────────────────────────────────
 
     pub async fn send(&mut self, msg: &ClientMsg) {

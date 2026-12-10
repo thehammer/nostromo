@@ -1,0 +1,11 @@
+{
+  "comment": "A pairing link from a daemon whose TLS identity is loaded: fp is the pin without \"sha256/\". The key is pin-vector.json's.",
+  "url": "nostromo://pair?v=1&host=192.168.1.20&port=47101&code=123456&fp=rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "v": 1,
+  "host": "192.168.1.20",
+  "port": 47101,
+  "code": "123456",
+  "fp": "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "pin": "sha256/rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "fingerprint": "AE18 911D FE76 FBC9"
+}

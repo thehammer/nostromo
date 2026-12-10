@@ -1,0 +1,7 @@
+{
+  "comment": "A throwaway P-256 public key (the KEY_A of tests/act_wire_golden.rs; it protects nothing). pin = \"sha256/\" + base64url-no-pad(SHA-256(spki_der)); fingerprint = first 8 bytes of that SHA-256, upper-case hex, four groups of four.",
+  "public_key_x963_hex": "04b20cab7dc8e830b5d4238d50b798bcfe4264e62a62053921f28acf2c73d4f22ddfac693276c6d24478d4e7e98787bcec5a93e442d1ed4b3ac7395f64e32abade",
+  "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d03010703420004b20cab7dc8e830b5d4238d50b798bcfe4264e62a62053921f28acf2c73d4f22ddfac693276c6d24478d4e7e98787bcec5a93e442d1ed4b3ac7395f64e32abade",
+  "pin": "sha256/rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "fingerprint": "AE18 911D FE76 FBC9"
+}

@@ -2456,7 +2456,7 @@ where
                         }
                         // Pairing and device administration (see `DeviceHub::dispatch`).
                         match hub.get() {
-                            Some(h) => match h.dispatch(&msg, trust, origin.ws_device(), origin.is_secure(), &conn_key, &targeted_tx) {
+                            Some(h) => match h.dispatch_on(&msg, trust, origin.ws_device(), origin.is_secure(), &conn_key, &targeted_tx) {
                                 Dispatched::Handled => continue,
                                 Dispatched::Unpaired => {
                                     replay_messages(&mut writer, [ServerMsg::DeviceUnpaired]).await;

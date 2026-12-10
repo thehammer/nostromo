@@ -644,12 +644,23 @@ impl DeviceHub {
         self.pairing.lock().unwrap().drop_connection(conn_key);
     }
 
+    /// [`Self::dispatch_on`] for a connection that is not TLS.
+    pub fn dispatch(
+        self: &Arc<Self>,
+        msg: &ClientMsg,
+        trust: PeerTrust,
+        ws_device: Option<&str>,
+        conn_key: &str,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) -> Dispatched {
+        self.dispatch_on(msg, trust, ws_device, false, conn_key, reply)
+    }
+
     /// Run a device-admin, `DeviceUnpairSelf` or `DeviceRotateToken` verb for
     /// this connection. Admin verbs are for local peers only; a network peer's
     /// is left for the normal refusal path. `secure`: the connection arrived
     /// over TLS.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch(
+    pub fn dispatch_on(
         self: &Arc<Self>,
         msg: &ClientMsg,
         trust: PeerTrust,

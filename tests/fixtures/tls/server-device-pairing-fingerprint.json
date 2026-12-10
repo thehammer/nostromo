@@ -1,0 +1,9 @@
+{
+  "type": "device_pairing",
+  "request_id": "r1",
+  "pairing_id": "p1",
+  "code": "123456",
+  "server_url": "nostromo://pair?v=1&host=192.168.1.20&port=47101&code=123456&fp=rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "expires_at": "2026-11-25T12:05:00Z",
+  "server_fingerprint": "AE18 911D FE76 FBC9"
+}
