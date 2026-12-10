@@ -171,6 +171,10 @@ public enum ServerMsg {
     case unauthorized(reason: String)
     /// The answer to `device_unpair_self`.
     case deviceUnpaired
+    /// The answer to this connection's `device_rotate_token`: its new token (T3).
+    case deviceTokenRotated(requestId: String, token: SecretToken)
+    /// A device verb was refused (`device_admin_error`). An unknown reason reads as `notPermitted`.
+    case deviceAdminError(requestId: String, reason: DeviceAdminRefusal)
     /// How many permission requests a focus has held: the count only, the one approval frame a
     /// network peer receives. `host` is the satellite it came from (see `HostedServerMsg`).
     case approvalPending(tag: String, count: Int)

@@ -36,12 +36,13 @@ public enum PairingCopy {
 
     // MARK: Address form (App Transport Security)
 
-    /// Shown under the address field. iOS lets this app open a plain `ws://` socket only to an IP
-    /// address (a VPN address included), a `.local` name or a single-word name: the exception is
-    /// `NSAllowsLocalNetworking`, and it cannot be widened to the operator's own domain at run time.
+    /// Shown under the address field. iOS lets this app reach the server (plain `ws://`, or the pinned
+    /// self-signed TLS key) only at an IP address (a VPN address included), a `.local` name or a
+    /// single-word name: the exception is `NSAllowsLocalNetworking`, and it cannot be widened to the
+    /// operator's own domain at run time. A full domain name cannot be secured either: use the address.
     public static let addressHint =
         "Use the server's IP address (for example 10.0.0.5 or its VPN address) or a .local name. "
-        + "A full domain name such as mac.example.com can't be used."
+        + "A full domain name such as mac.example.com can't be used or secured."
 
     /// Added under "can't reach" when `address` is a full domain name, which iOS blocks for this app
     /// whether or not the server is up. `nil` for an address that is not blocked on those grounds.

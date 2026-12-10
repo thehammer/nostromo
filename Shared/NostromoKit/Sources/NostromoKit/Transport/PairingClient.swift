@@ -7,6 +7,10 @@
 // daemon and closes after `Pair`.
 //
 // Nothing here sends the token or its hash; only the HMAC proof over the server's fresh challenge.
+//
+// TLS (T3): new pairings are TLS only. The public initialiser takes the server's pin, so the pairing
+// socket is always `wss://` pinned to it (from the QR's `fp`, or a key the operator compared); there
+// is no way to pair over plaintext from this app.
 
 import Foundation
 import CryptoKit
@@ -21,6 +25,8 @@ public enum PairingError: Error, Equatable {
     case localNetworkDenied
     /// The address has no `ws://` URL (a malformed host). Nothing was sent.
     case badAddress
+    /// The server's key is not the pinned one. Nothing was sent.
+    case serverKeyChanged(seen: String)
 }
 
 /// The answer to a `PairCheck`.
@@ -46,17 +52,31 @@ public final class PairingClient {
     public let host: String
     public let port: UInt16
 
+    /// The key the pairing socket accepts.
+    public let pin: ServerPin?
     private let probe: LocalNetworkProbing
     private let responseTimeout: TimeInterval
-    private var channel: WebSocketChannel?
+    private var channel: DeviceChannel?
+    private let makeChannel: DeviceChannelFactory
 
-    public init(host: String, port: UInt16,
-                probe: LocalNetworkProbing = NWLocalNetworkProbe(),
-                responseTimeout: TimeInterval = 10) {
+    /// A pairing socket `wss://host:port/` that accepts only `pin`.
+    public convenience init(host: String, port: UInt16, pin: ServerPin,
+                            probe: LocalNetworkProbing = NWLocalNetworkProbe(),
+                            responseTimeout: TimeInterval = 10) {
+        self.init(host: host, port: port, transportPin: pin, probe: probe, responseTimeout: responseTimeout)
+    }
+
+    /// Tests only: `transportPin == nil` is a plaintext socket to an in-process test server.
+    init(host: String, port: UInt16, transportPin: ServerPin?,
+         probe: LocalNetworkProbing = NWLocalNetworkProbe(),
+         responseTimeout: TimeInterval = 10,
+         makeChannel: @escaping DeviceChannelFactory = WebSocketChannel.make) {
         self.host = host
         self.port = port
+        self.pin = transportPin
         self.probe = probe
         self.responseTimeout = responseTimeout
+        self.makeChannel = makeChannel
     }
 
     /// Whether a pairing socket is currently held (the caller may need to re-check, with a fresh
@@ -112,7 +132,7 @@ public final class PairingClient {
 
     /// Sends one request and returns the next frame the daemon answers with.
     private func exchange(_ request: some Encodable) async throws -> ServerMsg {
-        let channel: WebSocketChannel
+        let channel: DeviceChannel
         do { channel = try openIfNeeded() } catch { throw PairingError.badAddress }
         do {
             let body = try JSONEncoder().encode(request)
@@ -132,15 +152,16 @@ public final class PairingClient {
             let failure = (error is TimeoutError) ? ConnectionFailure.transport(.timedOut)
                                                   : channel.failure(for: error)
             close()
+            if case .serverKeyChanged(let seen) = failure { throw PairingError.serverKeyChanged(seen: seen) }
             let refined = await probe.refine(failure, host: host, port: port)
             log.info("pairing socket failed: \(String(describing: refined), privacy: .public)")
             throw refined == .localNetworkDenied ? PairingError.localNetworkDenied : PairingError.unreachable
         }
     }
 
-    private func openIfNeeded() throws -> WebSocketChannel {
+    private func openIfNeeded() throws -> DeviceChannel {
         if let channel { return channel }
-        let fresh = try WebSocketChannel(host: host, port: port, bearer: nil)
+        let fresh = try makeChannel(host, port, nil, pin)
         fresh.resume()
         channel = fresh
         return fresh

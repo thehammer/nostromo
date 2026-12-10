@@ -14,6 +14,15 @@
 //   `Unauthorized` frame or close code 4001 → `.notPaired`, and stop: a revoked token will not come
 //   back, so reconnecting would only hammer the daemon.
 //
+// TLS (T3): every attempt reads the credential afresh (from `credentialStore` when given). A pinned
+// credential connects `wss://` with that pin and nothing else; a pinless one keeps `ws://`.
+//   pin mismatch → `.serverKeyChanged`, retried at the longest backoff ("Try now" still works)
+//   HTTP 426     → `.secureConnectionNeeded`, and stop until the device is secured
+//   close 4002   → `token replaced`: reconnect at once with the credential's current token
+//   after a rotation (`previousToken` set): the first Welcome with the new token marks it secured and
+//   forgets the old one for good; an `Unauthorized` for the new token before it ever worked is retried
+//   once, pinned, with the old one, which is then restored (`securingDidNotFinish`).
+//
 // The phone answers and changes nothing over this transport except through five signed Act verbs
 // (`OutboundPolicy.actDeviceTypes`, only for a device the Mac's human granted Act); `OutboundPolicy`
 // drops every other such verb before it is encoded onto the socket (B10, Q4, Q7).
@@ -96,6 +105,11 @@ public final class WebSocketClient: ObservableObject {
     @Published public private(set) var isReconnectingQuietly: Bool = false
     /// `Welcome.features` from the server: `"ws"`, `"pair"`, `"hosts"`, ...
     @Published public private(set) var serverFeatures: Set<String> = []
+    /// A rotation's new token was refused before it ever worked and the old one was restored: "Securing
+    /// didn't finish." Cleared by `acknowledgeSecuringNotice()`.
+    @Published public private(set) var securingDidNotFinish = false
+    /// Bumped whenever this client wrote the credential (a rotation settled or rolled back).
+    @Published public private(set) var credentialRevision = 0
     /// The last `seq` seen per topic: what the next Subscribe asks to resume from.
     public var resumePoints: [String: UInt64] { seqTracker.resume }
 
@@ -111,7 +125,9 @@ public final class WebSocketClient: ObservableObject {
 
     // MARK: - Private state
 
+    /// The credential at start; `credentialStore`, when given, is read again for every attempt.
     private let credential: DeviceCredential
+    private let credentialStore: DeviceCredentialStore?
     private let probe: LocalNetworkProbing
     private let initialBackoff: TimeInterval
     private let maxBackoff: TimeInterval
@@ -124,10 +140,10 @@ public final class WebSocketClient: ObservableObject {
     private var grace = ReconnectGrace()
     /// The channel the app cancelled itself: the end of THAT connection is not a failure. Bound to
     /// the channel, so a drop that ended some other channel is never taken for a deliberate one.
-    private var droppedOnPurposeChannel: WebSocketChannel?
+    private var droppedOnPurposeChannel: DeviceChannel?
     /// A channel that ended on its own (a failed ping) and is waiting for `run()` to notice: the app
     /// must not claim its end as deliberate.
-    private var endedChannel: WebSocketChannel?
+    private var endedChannel: DeviceChannel?
     /// The backoff wait, which `retryNow()` cancels to wake the loop.
     private var backoffWait: Task<Void, Never>?
     /// `retryNow()` arrived while an attempt was running: the next wait is skipped.
@@ -136,15 +152,25 @@ public final class WebSocketClient: ObservableObject {
     private var generation = 0
 
     private var runTask: Task<Void, Never>?
-    private var channel: WebSocketChannel?
+    private var channel: DeviceChannel?
     private let encoder = JSONEncoder()
     /// Survives reconnects (and is cleared when the address changes: another daemon's numbers mean
     /// nothing here).
     private var seqTracker = SeqTracker()
+    /// Opens each attempt's channel. A test replaces it to script the socket.
+    var makeChannel: DeviceChannelFactory = WebSocketChannel.make
+    /// The next attempt presents the rotation's previous token (once).
+    private var tryPreviousToken = false
+    /// The previous token was already tried once since the last rotation.
+    private var triedPreviousToken = false
+    /// A connection with a rotation's new token has succeeded: the old one is never presented again,
+    /// even if the Keychain still held it.
+    private var retiredTokens: Set<String> = []
 
     // MARK: - Init
 
     public init(host: String, port: UInt16 = 47101, credential: DeviceCredential,
+                credentialStore: DeviceCredentialStore? = nil,
                 probe: LocalNetworkProbing = NWLocalNetworkProbe(),
                 initialBackoff: TimeInterval = 1, maxBackoff: TimeInterval = 30,
                 pingInterval: TimeInterval = 20, handshakeTimeout: TimeInterval = 10,
@@ -154,6 +180,7 @@ public final class WebSocketClient: ObservableObject {
         self.host = host
         self.port = port
         self.credential = credential
+        self.credentialStore = credentialStore
         self.probe = probe
         self.initialBackoff = initialBackoff
         self.maxBackoff = maxBackoff
@@ -237,6 +264,16 @@ public final class WebSocketClient: ObservableObject {
         attemptNow(showConnecting: true)
     }
 
+    /// The "Securing didn't finish" notice was shown.
+    public func acknowledgeSecuringNotice() {
+        securingDidNotFinish = false
+    }
+
+    /// The credential this attempt uses: the store's, else the one given at start.
+    func currentCredential() -> DeviceCredential {
+        credentialStore?.load() ?? credential
+    }
+
     /// What a ping failure does: the channel ended on its own. Internal so a test can make a natural
     /// drop arrive at an exact moment.
     func failCurrentChannel() {
@@ -262,7 +299,7 @@ public final class WebSocketClient: ObservableObject {
         channel.cancel()
     }
 
-    private func pingFailed(_ channel: WebSocketChannel) {
+    private func pingFailed(_ channel: DeviceChannel) {
         if droppedOnPurposeChannel !== channel { endedChannel = channel }
         channel.cancel()
     }
@@ -318,9 +355,30 @@ public final class WebSocketClient: ObservableObject {
             droppedOnPurposeChannel = nil
             if outcome.wasConnected { grace.connected(); setQuiet(false) }
 
+            if outcome.failure == .tokenReplaced, !outcome.afterTokenReplaced {
+                // Close 4002: this token was replaced by a rotated one. Reconnect at once with the
+                // credential's current token; never a banner, never "not paired".
+                backoff = initialBackoff
+                lastEndedByTokenReplaced = true
+                setState(.connecting)
+                continue
+            }
+            lastEndedByTokenReplaced = false
+            if outcome.retryWithPreviousToken {
+                // A rotation's new token was refused before it ever worked: one try with the old one.
+                tryPreviousToken = true
+                triedPreviousToken = true
+                continue
+            }
+
             let failure = await probe.refine(outcome.failure, host: host, port: port)
             if Task.isCancelled { return }
             let next = failure.state
+            if outcome.usedPreviousToken, !outcome.wasConnected {
+                // The one try with the previous token did not reach an answer (a network failure):
+                // keep presenting it until the server answers, so a blip never reads as unpaired.
+                if case .notPaired = next {} else { tryPreviousToken = true }
+            }
             var stayedQuiet = false
             switch grace.attemptFailed(state: next, at: now()) {
             case .publish(let published):
@@ -335,8 +393,17 @@ public final class WebSocketClient: ObservableObject {
                 if generation == mine { runTask = nil }
                 return
             }
+            if next == .secureConnectionNeeded {
+                // The server refuses plaintext and will keep refusing it: stop until the device is
+                // secured (which starts a new client).
+                if generation == mine { runTask = nil }
+                return
+            }
             if outcome.wasConnected { backoff = initialBackoff }
             if stayedQuiet { backoff = initialBackoff }
+            // Another key at the pinned address: keep trying, slowly (a hostile network heals when he
+            // is home); Try now still wakes the loop.
+            if case .serverKeyChanged = next { backoff = maxBackoff }
             if retryPending {
                 retryPending = false
                 backoff = initialBackoff
@@ -353,12 +420,34 @@ public final class WebSocketClient: ObservableObject {
     private struct Outcome {
         let failure: ConnectionFailure
         let wasConnected: Bool
+        /// The last attempt also ended with close 4002: do not loop on it.
+        var afterTokenReplaced = false
+        /// A rotation's new token was refused before it ever worked; try the previous one once.
+        var retryWithPreviousToken = false
+        /// This attempt presented the rotation's previous token.
+        var usedPreviousToken = false
+    }
+
+    private var lastEndedByTokenReplaced = false
+
+    /// The token for this attempt: the credential's current one, or (once, right after the new one was
+    /// refused) a rotation's previous one, never a retired one.
+    private func tokenForAttempt(_ credential: DeviceCredential) -> (token: String, isPrevious: Bool) {
+        defer { tryPreviousToken = false }
+        if tryPreviousToken, credential.serverPin != nil, let previous = credential.previousToken,
+           !retiredTokens.contains(previous) {
+            return (previous, true)
+        }
+        return (credential.token, false)
     }
 
     /// One connection, from the upgrade to its end.
     private func connectOnce() async -> Outcome {
-        // A host that has no URL fails here, loudly: no token goes anywhere else instead.
-        guard let channel = try? WebSocketChannel(host: host, port: port, bearer: credential.token) else {
+        let credential = currentCredential()
+        let (token, isPrevious) = tokenForAttempt(credential)
+        // A host that has no URL fails here, loudly: no token goes anywhere else instead. The pin, if
+        // any, decides the scheme: a pinned credential is only ever used on `wss://` with that pin.
+        guard let channel = try? makeChannel(host, port, token, credential.serverPin) else {
             return Outcome(failure: .badAddress, wasConnected: false)
         }
         self.channel = channel
@@ -396,18 +485,30 @@ public final class WebSocketClient: ObservableObject {
             channel.cancel()
         }
 
+        let afterTokenReplaced = lastEndedByTokenReplaced
+        func ended(_ failure: ConnectionFailure) -> Outcome {
+            var outcome = Outcome(failure: failure, wasConnected: wasConnected, afterTokenReplaced: afterTokenReplaced,
+                                  usedPreviousToken: isPrevious)
+            if case .notPaired = failure.state, !wasConnected, !isPrevious, !triedPreviousToken,
+               credential.serverPin != nil, let previous = credential.previousToken, !retiredTokens.contains(previous) {
+                outcome.retryWithPreviousToken = true
+            }
+            return outcome
+        }
+
         while !Task.isCancelled {
             let data: Data
             do { data = try await channel.receive() } catch {
-                return Outcome(failure: channel.failure(for: error), wasConnected: wasConnected)
+                return ended(channel.failure(for: error))
             }
             let hosted = ServerMsg.decodeHosted(from: data)
             if case .unauthorized(let reason) = hosted.msg {
-                return Outcome(failure: .unauthorizedFrame(reason: reason), wasConnected: wasConnected)
+                return ended(.unauthorizedFrame(reason: reason))
             }
             if !wasConnected {
                 wasConnected = true
                 deadline.cancel()
+                settleRotation(credential: credential, presented: token, wasPrevious: isPrevious)
                 serverFeatures = Set(ServerMsg.welcomeFeatures(from: data))
                 if !subscribeAtOnce {
                     // A daemon run other than the one the numbers came from (it restarted) numbers
@@ -438,11 +539,29 @@ public final class WebSocketClient: ObservableObject {
             messages.send(hosted.msg)
             hostedMessages.send(hosted)
         }
-        return Outcome(failure: .other, wasConnected: wasConnected)
+        return Outcome(failure: .other, wasConnected: wasConnected, afterTokenReplaced: afterTokenReplaced)
+    }
+
+    /// A connection with `presented` succeeded. After a rotation (`previousToken` set) this is where
+    /// it ends: the new token worked (secured, the old one forgotten for good), or the old one worked
+    /// after the new one was refused (restored; "Securing didn't finish").
+    private func settleRotation(credential: DeviceCredential, presented: String, wasPrevious: Bool) {
+        triedPreviousToken = false
+        guard let previous = credential.previousToken else { return }
+        guard let store = credentialStore else { return }
+        if wasPrevious {
+            try? store.save(credential.with(token: previous, tokenSecured: false, previousToken: .some(nil)))
+            securingDidNotFinish = true
+        } else {
+            // From here on the old token is never presented again, whatever the Keychain says.
+            retiredTokens.insert(previous)
+            try? store.save(credential.with(tokenSecured: true, previousToken: .some(nil)))
+        }
+        credentialRevision += 1
     }
 
     /// A WebSocket ping every `pingInterval`; a failed ping ends the read loop through the channel.
-    private func startPinging(_ channel: WebSocketChannel) -> Task<Void, Never> {
+    private func startPinging(_ channel: DeviceChannel) -> Task<Void, Never> {
         Task { [weak self, pingInterval] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(pingInterval * 1_000_000_000))

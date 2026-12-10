@@ -92,15 +92,22 @@ final class AppTransportSecurityTests: XCTestCase {
         client.stop()
     }
 
-    func testAPairingSocketReachesLoopbackOnIPv4AndIPv6() async throws {
+    /// Pairing is TLS only (T3): a pairing socket is pinned, so against a plaintext listener it never
+    /// completes and never falls back to `ws://`. Whether ATS lets the pinned self-signed key through on a
+    /// device is a by-hand check (PR body); the Simulator does not enforce ATS for these addresses.
+    func testAPinnedPairingSocketNeverFallsBackToPlaintext() async throws {
         let offer = #"{"type":"pair_offer","name_hint":"Loopback","server_id":"srv-ats","challenge":"c"}"#
         let server = try await LoopbackWebSocketServer.start(reply: { _ in offer })
         defer { server.stop() }
+        let pin = try XCTUnwrap(ServerPin("sha256/rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"))
         for host in hosts {
-            let pairing = PairingClient(host: host, port: server.port, probe: NeverDenied(), responseTimeout: 5)
-            let answer = try await pairing.check(code: "123456")
-            XCTAssertEqual(answer.serverId, "srv-ats", host)
+            let pairing = PairingClient(host: host, port: server.port, pin: pin, probe: NeverDenied(), responseTimeout: 5)
+            do {
+                _ = try await pairing.check(code: "123456")
+                XCTFail("\(host): a pinned pairing socket must not complete against a plaintext server")
+            } catch {}
             pairing.close()
         }
+        XCTAssertTrue(server.receivedTexts.isEmpty, "no pairing frame reached the plaintext server")
     }
 }

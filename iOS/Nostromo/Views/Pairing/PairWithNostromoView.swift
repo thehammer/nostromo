@@ -4,7 +4,8 @@
 // and nothing else (PRD-AC1) but the "Forgotten on this iPhone" notice after an un-pair that could
 // not reach the server (PRD AC31). It asks for no permission: the camera is requested only when the
 // scanner appears, and iOS's Local Network question only after a scan or a typed submit.
-// With a hardware keyboard, Return activates Enter Code Instead and a typed digit starts the code.
+// With a hardware keyboard, Return activates Enter Code Instead and a typed digit opens the typed
+// path (the address first: the code is asked for only after the server key is checked, T3).
 
 import SwiftUI
 import NostromoKit

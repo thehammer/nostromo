@@ -457,6 +457,32 @@ public struct ClientDeviceUnpairSelf: Encodable, Equatable {
     enum CodingKeys: String, CodingKey { case type_ = "type" }
 }
 
+/// A paired device asks for a new token for itself (T1 "Token rotation"): only on its own pinned TLS
+/// connection, with a fresh pairing `code` from a secured issuer, and `proof` (the Act key's signature
+/// over `ActProof.rotateBytes`) when the device holds an Act grant. Mirrors `ClientMsg::DeviceRotateToken`.
+/// `proof` is omitted from the wire when nil. Never printed: the code is redacted.
+public struct ClientDeviceRotateToken: Encodable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
+                                       CustomReflectable {
+    let type_ = "device_rotate_token"
+    public let requestId: String
+    public let code: String
+    public let proof: String?
+    public init(requestId: String, code: String, proof: String?) {
+        self.requestId = requestId; self.code = code; self.proof = proof
+    }
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", code, proof }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type_, forKey: .type_)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(code, forKey: .code)
+        try c.encodeIfPresent(proof, forKey: .proof)
+    }
+    public var description: String { "ClientDeviceRotateToken(request: \(requestId), code: <redacted>, proof: \(proof == nil ? "none" : "<present>"))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["requestId": requestId]) }
+}
+
 /// What kind of device is pairing (`DeviceKind` in `src/ipc/devices.rs`; a phone never sends
 /// `satellite`).
 public enum DeviceKindWire: String, Codable, Equatable {

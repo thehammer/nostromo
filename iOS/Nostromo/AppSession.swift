@@ -8,10 +8,16 @@
 //   1. clear the Keychain credential,
 //   2. wipe the store, which empties memory and deletes the cache file,
 //   3. only then show the screen.
+//
+// TLS (T3): the credential carries the primary's pin. The client, the pairing flow, the notification
+// extension and the unpairer all take it from the Keychain item (a pinned pairing is only ever used on
+// `wss://` with that pin). Securing an existing pairing ("Secure this iPhone") is driven by
+// `PairingFlowModel` / `DeviceSecurer`; this session restarts the client on the new token.
 
 import SwiftUI
 import UIKit
 import Combine
+import LocalAuthentication
 import NostromoKit
 
 @MainActor
@@ -48,6 +54,16 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
     /// not reach the server.
     @Published private(set) var forgottenNotice: String?
+    /// The credential as last read (Settings ▸ Connection redraws when the client secures it).
+    @Published private(set) var credentialRevision = 0
+    /// "Securing didn't finish. Scan a new code to try again.": the rotation's new token was refused
+    /// before it worked and the old one was restored.
+    @Published var securingNotice: String?
+    /// A banner asked for Settings ▸ Connection.
+    @Published var connectionSettingsRequested = false
+    /// The primary's `Welcome.features` lists `tls_v1`: a UI hint only, never a pin.
+    @Published private(set) var serverOffersTLS = false
+    private var rotationWatch: AnyCancellable?
 
     let credentials: DeviceCredentialStore
     private let cache: ContentCache
@@ -110,7 +126,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     private func startPaired(credential: DeviceCredential, address: String, port: UInt16) {
-        let client = WebSocketClient(host: address, port: port, credential: credential)
+        // The client reads the Keychain item for every attempt: after a rotation (or a 4002) it uses
+        // the current token, and a pinned credential only ever connects `wss://` with its pin.
+        let client = WebSocketClient(host: address, port: port, credential: credential, credentialStore: credentials)
         let credentials = self.credentials
         let store = DaemonStore(client: client, cache: cache, chatCache: chatCache,
                                 actCredential: { credentials.load() }, actDrafts: actDrafts)
@@ -131,6 +149,16 @@ final class AppSession: ObservableObject, PairingSideEffects {
         stateWatch = client.$state.sink { [weak self] state in
             if case .notPaired = state { self?.handleNotPaired() }
         }
+        rotationWatch = client.$credentialRevision.combineLatest(client.$securingDidNotFinish, client.$serverFeatures)
+            .sink { [weak self, weak client] _, didNotFinish, features in
+                guard let self else { return }
+                self.credentialRevision += 1
+                self.serverOffersTLS = features.contains("tls_v1")
+                if didNotFinish {
+                    self.securingNotice = SecurityCopy.securingDidNotFinish
+                    client?.acknowledgeSecuringNotice()
+                }
+            }
         phase = .paired
         client.start()
     }
@@ -148,6 +176,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         PushCoordinator.shared.reset()
         client = nil
         stateWatch = nil
+        rotationWatch = nil
         phase = .noLongerPaired            // 3. the screen
     }
 
@@ -186,6 +215,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     var credential: DeviceCredential? { credentials.load() }
     var serverAddress: String { ConnectionSettings.lastAddress ?? "" }
+    var serverPort: UInt16 { ConnectionSettings.webSocketPort }
 
     /// Changing the address keeps the pairing; the same credential reconnects there (PRD-AC33). If
     /// the new address answers "not paired", `handleNotPaired` takes it from there.
@@ -212,6 +242,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         PushCoordinator.shared.reset()
         client = nil
         stateWatch = nil
+        rotationWatch = nil
         forgottenNotice = reached ? nil : PairingCopy.forgotten(kind: kindName)
         phase = .unpaired
     }
@@ -231,9 +262,11 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     // MARK: - Pairing
 
+    /// Pairing is TLS only: every pairing socket is pinned to the key from the QR's `fp` or the key the
+    /// operator compared.
     func makePairingModel() -> PairingFlowModel {
-        PairingFlowModel(kind: kind, credentials: credentials, effects: self) { address, port in
-            PairingClient(host: address, port: port)
+        PairingFlowModel(kind: kind, credentials: credentials, effects: self) { address, port, pin in
+            PairingClient(host: address, port: port, pin: pin)
         }
     }
 
@@ -267,8 +300,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
         approvalOpening = true
         defer { approvalOpening = false }
         var detail: PushDetailWire?
-        if !payload.resolved, let address = SharedPushState.app.address, let token = credentials.load()?.token {
-            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, token: token)
+        if !payload.resolved, let address = SharedPushState.app.address, let credential = credentials.load() {
+            // The credential's current token and pin, read now: pinned `wss://` for a secured pairing.
+            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
             detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
         }
         // The host (and the session the primary named) get a few seconds to appear in the store.
@@ -335,6 +369,26 @@ final class AppSession: ObservableObject, PairingSideEffects {
         _ = await DeviceUnpairer.unpair(host: address, port: port, credential: credential)
     }
 
+    /// An Act device signs the rotation with its Act key (one Face ID prompt); a View-only one sends no
+    /// proof.
+    var rotationSigner: RotationSigner? {
+        guard let store, store.deviceActStore.tier == .act else { return nil }
+        return ActRotationSigner(session: store.actSession, reason: SecurityCopy.faceIDReason(kind: kindName))
+    }
+
+    /// The pairing was secured (the new token is saved): reconnect with it, at the code's address.
+    func didSecure(address: String, port: UInt16) {
+        if address != serverAddress || port != serverPort {
+            changeAddress(to: address, port: port)
+        }
+        client?.stop()
+        client?.start()
+        credentialRevision += 1
+    }
+
+    /// A banner's Settings button.
+    func openConnectionSettings() { connectionSettingsRequested = true }
+
     func didPair(_ credential: DeviceCredential, address: String, port: UInt16) {
         client?.stop()
         store?.stop()
@@ -353,6 +407,18 @@ final class AppSession: ObservableObject, PairingSideEffects {
             }
             self?.successName = nil
         }
+    }
+}
+
+/// Signs the rotation bytes once with the Act key: a fresh Face ID prompt, never the open session's.
+struct ActRotationSigner: RotationSigner {
+    let session: ActSession
+    let reason: String
+
+    @MainActor func sign(_ bytes: Data) async -> Data? {
+        guard let context = await session.authenticateForAllow(reason: reason) else { return nil }
+        defer { context.invalidate() }
+        return try? session.signer(with: context)?.sign(bytes)
     }
 }
 

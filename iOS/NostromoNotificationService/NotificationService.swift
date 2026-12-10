@@ -71,8 +71,10 @@ final class NotificationService: UNNotificationServiceExtension {
         let defaults = UserDefaults(suiteName: SharedPushState.defaultAppGroup) ?? .standard
         return NotificationEnricher(
             state: SharedPushState(defaults: defaults),
-            // The token comes from the shared Keychain item; before the first unlock it is not
-            // readable and the notification is delivered as it came.
-            token: { KeychainDeviceCredentialStore().load()?.token })
+            // The shared Keychain item, read fresh for this push (never a cached copy): its current
+            // token and its pin (pinned `wss://` for a secured pairing; never a rotation's previous
+            // token). Before the first unlock it is not readable and the notification is delivered as
+            // it came. Nothing here ever writes the credential.
+            credential: { KeychainDeviceCredentialStore().load() })
     }
 }

@@ -1,7 +1,8 @@
 // Nostromo iOS — ConfirmPairingView.swift
 //
 // Shown only after a successful `PairCheck` (D4). The name is editable; the D6 line says what
-// pairing will do to this device's current pairing. Nothing here mentions mail, calendar or todos.
+// pairing will do to this device's current pairing. Nothing here mentions mail, calendar or todos. The
+// server key is the one the pairing socket is pinned to (T3).
 
 import SwiftUI
 import NostromoKit
@@ -32,6 +33,9 @@ struct ConfirmPairingView: View {
                 LabeledContent("Address", value: confirmation.address)
                 LabeledContent("Port", value: String(confirmation.port))
                 LabeledContent("Code", value: confirmation.code)
+                LabeledContent("Server key") {
+                    Text(confirmation.pin.fingerprint).font(.system(.body, design: .monospaced))
+                }
                 TextField("Name", text: $model.name)
                     .textInputAutocapitalization(.words)
                     .autocorrectionDisabled()

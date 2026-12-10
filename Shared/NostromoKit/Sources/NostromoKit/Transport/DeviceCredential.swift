@@ -3,30 +3,89 @@
 // The phone's pairing: the token the server gave it and what it needs to show and use it. The token
 // lives only in the Keychain (`…ThisDeviceOnly`, so it never reaches a backup or another device) and
 // is never written to UserDefaults, the content cache, a log or a view (W11-5). The item is NOT keyed
-// by address, so changing the server address keeps the pairing (PRD-AC33).
+// by address, so changing the server address keeps the pairing (PRD-AC33). One item holds the token,
+// the pin and the rotation state, so each change is one atomic write; the notification extension
+// reads it fresh for every push.
 
 import Foundation
 import Security
 
-public struct DeviceCredential: Codable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
+public struct DeviceCredential: Codable, Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible,
                                 CustomReflectable {
     public let token: String
     public let deviceId: String
     public let serverId: String
     public let name: String
+    /// The primary's TLS key (T3). Set: this credential is only ever used on `wss://` with this pin.
+    /// nil: a pairing from before TLS, still on `ws://` until it is secured.
+    public let serverPin: ServerPin?
+    /// The token was minted over TLS (a pinned pairing, or a rotation whose new token has worked).
+    public let tokenSecured: Bool
+    /// The token a rotation replaced, kept only until the first connection with the new one succeeds
+    /// (the primary drops an unused pending token after 24 h). Never presented once the new one
+    /// worked; never used by the notification extension.
+    public let previousToken: String?
 
-    public init(token: String, deviceId: String, serverId: String, name: String) {
+    public init(token: String, deviceId: String, serverId: String, name: String,
+                serverPin: ServerPin? = nil, tokenSecured: Bool = false, previousToken: String? = nil) {
         self.token = token
         self.deviceId = deviceId
         self.serverId = serverId
         self.name = name
+        self.serverPin = serverPin
+        self.tokenSecured = tokenSecured
+        self.previousToken = previousToken
     }
 
-    // Never prints the token.
-    public var description: String { "DeviceCredential(device: \(deviceId), name: \(name), token: <redacted>)" }
+    /// Secure: pinned, and its token was minted over TLS.
+    public var isSecure: Bool { serverPin != nil && tokenSecured }
+
+    /// A copy with some fields replaced (the identity, the name and the server stay).
+    public func with(token: String? = nil, serverPin: ServerPin?? = nil, tokenSecured: Bool? = nil,
+                     previousToken: String?? = nil) -> DeviceCredential {
+        DeviceCredential(token: token ?? self.token, deviceId: deviceId, serverId: serverId, name: name,
+                         serverPin: serverPin ?? self.serverPin, tokenSecured: tokenSecured ?? self.tokenSecured,
+                         previousToken: previousToken ?? self.previousToken)
+    }
+
+    // MARK: - Codable: an item written before T3 has no pin, is not secured and has no previous token.
+
+    enum CodingKeys: String, CodingKey {
+        case token, deviceId, serverId, name, serverPin, tokenSecured, previousToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        token = try c.decode(String.self, forKey: .token)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        serverId = try c.decode(String.self, forKey: .serverId)
+        name = try c.decode(String.self, forKey: .name)
+        serverPin = try c.decodeIfPresent(ServerPin.self, forKey: .serverPin)
+        tokenSecured = try c.decodeIfPresent(Bool.self, forKey: .tokenSecured) ?? false
+        previousToken = try c.decodeIfPresent(String.self, forKey: .previousToken)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(token, forKey: .token)
+        try c.encode(deviceId, forKey: .deviceId)
+        try c.encode(serverId, forKey: .serverId)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(serverPin, forKey: .serverPin)
+        try c.encode(tokenSecured, forKey: .tokenSecured)
+        try c.encodeIfPresent(previousToken, forKey: .previousToken)
+    }
+
+    // Never prints a token (current or previous).
+    public var description: String {
+        "DeviceCredential(device: \(deviceId), name: \(name), token: <redacted>, "
+            + "pin: \(serverPin?.fingerprint ?? "none"), secured: \(tokenSecured), "
+            + "previous: \(previousToken == nil ? "none" : "<redacted>"))"
+    }
     public var debugDescription: String { description }
     public var customMirror: Mirror {
-        Mirror(self, children: ["deviceId": deviceId, "serverId": serverId, "name": name])
+        Mirror(self, children: ["deviceId": deviceId, "serverId": serverId, "name": name,
+                                "serverPin": serverPin as Any, "tokenSecured": tokenSecured])
     }
 }
 
