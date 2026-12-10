@@ -80,7 +80,9 @@ async fn main() -> Result<()> {
         .json();
 
     tracing_subscriber::registry()
-        .with(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
+        .with(nostromo::ipc::tls::quiet_wire_libraries(
+            EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()),
+        ))
         .with(file_layer)
         .init();
 
@@ -559,30 +561,32 @@ async fn main() -> Result<()> {
                     // TLS on the same port, with the daemon's pinned key. A key
                     // that cannot be used turns TLS off (never a new key).
                     let tls_dir = nostromo::ipc::tls::default_tls_dir();
-                    let names =
-                        nostromo::ipc::tls::CertNames::for_listener(&setup.pair_host, setup.bound);
-                    let fingerprint = match nostromo::ipc::tls::load_or_create(
-                        &tls_dir,
-                        &names,
-                        chrono::Utc::now(),
-                    ) {
-                        Ok(loaded) => {
-                            let fingerprint = loaded.identity.fingerprint().to_string();
-                            let state = nostromo::ipc::tls::TlsState::new(loaded.identity);
-                            nostromo::ipc::tls::spawn_reissue_timer(
-                                Arc::clone(&state),
-                                tls_dir.clone(),
-                                names,
-                            );
-                            setup.hub.set_tls(state);
-                            Some(fingerprint)
-                        }
-                        Err(e) => {
-                            error!("TLS is off for the device listener: {e}");
-                            None
-                        }
-                    };
-                    setup.hub.set_require_tls(config.devices.require_tls);
+                    let fingerprint =
+                        match nostromo::ipc::tls::load_or_create(&tls_dir, chrono::Utc::now()) {
+                            Ok(loaded) => {
+                                let fingerprint = loaded.identity.fingerprint().to_string();
+                                let state = nostromo::ipc::tls::TlsState::new(loaded.identity);
+                                nostromo::ipc::tls::spawn_reissue_timer(
+                                    Arc::clone(&state),
+                                    tls_dir.clone(),
+                                );
+                                setup.hub.set_tls(state);
+                                Some(fingerprint)
+                            }
+                            Err(e) => {
+                                error!("TLS is off for the device listener: {e}");
+                                None
+                            }
+                        };
+                    if let Some(kind) = config.devices.require_tls.invalid_type() {
+                        error!(
+                            "require_tls must be true or false; it is a {kind}: plaintext from the \
+                             network is refused until it is fixed"
+                        );
+                    }
+                    setup
+                        .hub
+                        .set_require_tls(config.devices.require_tls.is_on());
                     match config.transport_startup_line(setup.bound, fingerprint.as_deref()) {
                         Some((nostromo::config::StartupLevel::Info, line)) => info!("{line}"),
                         Some((nostromo::config::StartupLevel::Warn, line)) => warn!("{line}"),

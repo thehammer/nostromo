@@ -114,6 +114,24 @@ pub fn grant_bytes(
     .into_bytes())
 }
 
+/// `"nostromo-rotate/1\n{device_id}\n{request_id}\n{server_pin}"`: what a device
+/// holding an Act grant signs to rotate its token. `server_pin` is the
+/// listener's own `sha256/…` pin, so a proof made for one server is no proof
+/// for another.
+pub fn rotate_bytes(
+    device_id: &str,
+    request_id: &str,
+    server_pin: &str,
+) -> Result<Vec<u8>, ProofError> {
+    Ok(format!(
+        "nostromo-rotate/1\n{}\n{}\n{}",
+        clean(device_id)?,
+        clean(request_id)?,
+        clean(server_pin)?
+    )
+    .into_bytes())
+}
+
 /// `"nostromo-act/1\n{kind}\n{device_id}\n{host}\n{tag}\n{action_id}\n{created_at_ms}\n{body_sha256_b64url}"`.
 pub fn action_bytes(
     kind: &str,

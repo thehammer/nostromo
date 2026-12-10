@@ -16,7 +16,7 @@
 
 #![allow(dead_code)]
 
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use nostromo::ipc::devices::{DeviceKind, Egress, SatelliteAdmin};
 use nostromo::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
-use nostromo::ipc::tls::{self, CertNames, Identity, TlsState};
+use nostromo::ipc::tls::{self, Identity, TlsState};
 use nostromo::ipc::uplink_wire::UplinkFrame;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
@@ -198,6 +198,39 @@ pub async fn tls_stream_with(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TLS handshake"))?
 }
 
+/// [`tls_stream`] from the loopback source address `source` (a second client
+/// address). `None` when this host cannot bind it (macOS has only 127.0.0.1).
+pub async fn tls_stream_from(
+    port: u16,
+    pin: &str,
+    source: IpAddr,
+) -> Option<std::io::Result<TlsStream<TcpStream>>> {
+    let socket = tokio::net::TcpSocket::new_v4().ok()?;
+    socket.bind(std::net::SocketAddr::new(source, 0)).ok()?;
+    let tcp = socket
+        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .await;
+    let tcp = match tcp {
+        Ok(tcp) => tcp,
+        Err(e) => return Some(Err(e)),
+    };
+    let name = ServerName::try_from("127.0.0.1".to_string()).expect("a server name");
+    Some(
+        match tokio::time::timeout(
+            READ_TIMEOUT,
+            TlsConnector::from(client_config(pin)).connect(name, tcp),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "TLS handshake",
+            )),
+        },
+    )
+}
+
 /// The DER of the certificate the server presented on `stream`.
 pub fn peer_cert(stream: &TlsStream<TcpStream>) -> Vec<u8> {
     stream
@@ -216,15 +249,10 @@ pub fn tls_dir(rig: &Rig) -> PathBuf {
     rig.tmp.path().join("tls")
 }
 
-/// The certificate names of a rig's listener.
-pub fn names_for(rig: &Rig) -> CertNames {
-    CertNames::for_listener("127.0.0.1", SocketAddr::from(([127, 0, 0, 1], rig.ws_port)))
-}
-
 /// Create the rig's identity in its temp dir and hand it to the listener, as
 /// `nostromd` does at startup. The listener serves TLS from now on.
 pub fn secure(rig: &Rig) -> Identity {
-    let loaded = tls::load_or_create(&tls_dir(rig), &names_for(rig), Utc::now())
+    let loaded = tls::load_or_create(&tls_dir(rig), Utc::now())
         .expect("a TLS identity in the rig's temp dir");
     rig.hub.set_tls(TlsState::new(loaded.identity.clone()));
     loaded.identity
@@ -377,12 +405,25 @@ pub async fn tls_token_outcome(port: u16, pin: &str, token: &str) -> Result<(), 
 
 // ── the device's own verbs ────────────────────────────────────────────────────
 
-/// `DeviceRotateToken` on `conn`, and the frame that answers it
+/// `DeviceRotateToken` on `conn` carrying `code` (and `proof`, which only a
+/// device that holds an Act grant needs), and the frame that answers it
 /// (`DeviceTokenRotated` or `DeviceAdminError`).
-pub async fn rotate_on(conn: &mut Conn) -> ServerMsg {
-    let rid = request_id();
+pub async fn rotate_on(conn: &mut Conn, code: &str, proof: Option<&str>) -> ServerMsg {
+    rotate_with_id(conn, &request_id(), code, proof).await
+}
+
+/// [`rotate_on`] under a request id the caller chose (a proof signs it).
+pub async fn rotate_with_id(
+    conn: &mut Conn,
+    rid: &str,
+    code: &str,
+    proof: Option<&str>,
+) -> ServerMsg {
+    let rid = rid.to_string();
     conn.send(&ClientMsg::DeviceRotateToken {
         request_id: rid.clone(),
+        code: code.to_string(),
+        proof: proof.map(str::to_string),
     })
     .await;
     conn.next_matching("the answer to DeviceRotateToken", move |m| {
@@ -393,6 +434,26 @@ pub async fn rotate_on(conn: &mut Conn) -> ServerMsg {
         )
     })
     .await
+}
+
+/// The bytes an Act device signs to rotate, written here from the wire
+/// contract (never from the daemon's `rotate_bytes`).
+pub fn rotate_message(device_id: &str, request_id: &str, server_pin: &str) -> Vec<u8> {
+    format!("nostromo-rotate/1\n{device_id}\n{request_id}\n{server_pin}").into_bytes()
+}
+
+/// [`rotate_on`] by an Act device: a fresh request id and the proof `key`
+/// makes for it.
+pub async fn rotate_signed(
+    conn: &mut Conn,
+    key: &super::watch::DeviceKey,
+    device_id: &str,
+    server_pin: &str,
+    code: &str,
+) -> ServerMsg {
+    let rid = request_id();
+    let proof = key.sign(&rotate_message(device_id, &rid, server_pin));
+    rotate_with_id(conn, &rid, code, Some(proof.as_str())).await
 }
 
 /// The new token of a `DeviceTokenRotated` (panics on anything else).
@@ -562,16 +623,31 @@ pub struct UplinkSat {
     pub seen: Vec<Value>,
 }
 
-/// Enrol `name` as a satellite in `rig`'s registry: `(device_id, token)`.
+/// Enrol `name` as a satellite in `rig`'s registry, as a plaintext enrolment
+/// at admin level `revoke_only` (what every satellite was until now):
+/// `(device_id, token)`.
 pub fn enrol_satellite(rig: &Rig, name: &str, egress: Egress) -> (String, String) {
+    enrol_satellite_as(rig, name, egress, SatelliteAdmin::RevokeOnly, false)
+}
+
+/// [`enrol_satellite`] at admin level `admin`; `secure` says the enrolment
+/// happened over TLS (the record's token is `token_secured`).
+pub fn enrol_satellite_as(
+    rig: &Rig,
+    name: &str,
+    egress: Egress,
+    admin: SatelliteAdmin,
+    secure: bool,
+) -> (String, String) {
     let r = rig
         .registry
-        .redeem_with_egress(
+        .redeem_with_transport(
             name,
             DeviceKind::Satellite,
-            Some(SatelliteAdmin::RevokeOnly),
+            Some(admin),
             Some(egress),
             None,
+            secure,
         )
         .expect("a satellite record");
     (r.device_id, r.token)
@@ -645,17 +721,62 @@ impl UplinkSat {
     }
 
     /// The satellite's own verb, and the `server` frame that answers it.
-    pub async fn rotate(&mut self) -> Value {
+    pub async fn rotate(&mut self, code: &str, proof: Option<&str>) -> Value {
         let rid = request_id();
         self.send(&UplinkFrame::Client {
             msg: ClientMsg::DeviceRotateToken {
                 request_id: rid.clone(),
+                code: code.to_string(),
+                proof: proof.map(str::to_string),
             },
         })
         .await;
         let frame = self
             .next("the answer to the satellite's rotate", move |f| {
                 f["uplink"] == "server" && f["msg"]["request_id"] == rid.as_str()
+            })
+            .await;
+        frame["msg"].clone()
+    }
+
+    /// Ask the primary for a **phone** pairing code, as a Mac relaying one for
+    /// a local client does (the satellite needs admin level `full`): the
+    /// `server` frame that answers it.
+    pub async fn pair_start(&mut self) -> Value {
+        self.pair_start_for(None).await
+    }
+
+    /// `DevicePairStart` with `satellite` set: an enrolment code, which an
+    /// uplink may never ask for (answered `not_permitted`).
+    pub async fn pair_start_for(&mut self, satellite: Option<&str>) -> Value {
+        let rid = request_id();
+        self.send(&UplinkFrame::Client {
+            msg: ClientMsg::DevicePairStart {
+                request_id: rid.clone(),
+                name_hint: None,
+                satellite: satellite.map(str::to_string),
+                admin: None,
+                egress: None,
+                origin: Some("local-client".to_string()),
+            },
+        })
+        .await;
+        let frame = self
+            .next("the answer to the satellite's pair start", move |f| {
+                f["uplink"] == "server" && f["msg"]["request_id"] == rid.as_str()
+            })
+            .await;
+        frame["msg"].clone()
+    }
+
+    /// The `device_pair_outcome` the primary sends for `pairing_id`.
+    pub async fn outcome_of(&mut self, pairing_id: &str) -> Value {
+        let id = pairing_id.to_string();
+        let frame = self
+            .next("a pairing outcome", move |f| {
+                f["uplink"] == "server"
+                    && f["msg"]["type"] == "device_pair_outcome"
+                    && f["msg"]["pairing_id"] == id.as_str()
             })
             .await;
         frame["msg"].clone()

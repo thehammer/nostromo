@@ -55,22 +55,14 @@ fn run_tls(tls: Tls) -> anyhow::Result<i32> {
     let text = match tls {
         Tls::Show => device_cli::tls_show_text(
             &dir,
-            config.as_ref().is_some_and(|c| c.devices.require_tls),
+            config
+                .as_ref()
+                .map(|c| c.devices.require_tls)
+                .unwrap_or_default(),
+            Some(&nostromo::ipc::devices::default_devices_path()),
             now,
         ),
-        Tls::Rotate { yes } => {
-            let pair_host = config
-                .as_ref()
-                .and_then(|c| c.pair_host.clone())
-                .filter(|h| !h.trim().is_empty())
-                .unwrap_or_else(|| "nostromo".to_string());
-            let bound = config
-                .as_ref()
-                .and_then(|c| c.ws_listen_addr())
-                .unwrap_or_else(|| ([127, 0, 0, 1], 47101).into());
-            let names = nostromo::ipc::tls::CertNames::for_listener(&pair_host, bound);
-            device_cli::tls_rotate_text(&dir, &names, yes, now)?
-        }
+        Tls::Rotate { yes } => device_cli::tls_rotate_text(&dir, yes, now)?,
     };
     print!("{text}");
     Ok(device_cli::EXIT_OK)

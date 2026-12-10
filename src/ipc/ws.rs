@@ -43,7 +43,9 @@ use super::act::primary::ActHub;
 use super::codec::read_frame;
 use super::decisions::DecisionRegistry;
 use super::device_hub::{DeviceHub, HubSlot};
-use super::devices::{DeviceKind, DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck};
+use super::devices::{
+    hash_token, DeviceKind, DeviceStanding, RevokedBy, SatelliteAdmin, TokenCheck,
+};
 use super::peer::SensitiveTags;
 use super::protocol::{ClientMsg, ServerMsg, MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION};
 use super::router::{
@@ -70,6 +72,10 @@ pub const FEATURE_UPLINK: &str = "uplink";
 
 /// Close code for "this server refuses you" (revoked, unknown, not paired).
 pub const CLOSE_UNAUTHORIZED: u16 = 4001;
+/// Close code for "the token this connection was admitted with was replaced"
+/// (a rotated token was first used over TLS). Never with an `Unauthorized`
+/// frame: the device is still paired, under its new token.
+pub const CLOSE_TOKEN_REPLACED: u16 = 4002;
 
 /// The first byte of a TLS connection (a handshake record).
 const TLS_HANDSHAKE_RECORD: u8 = 0x16;
@@ -289,7 +295,8 @@ impl UpgradeLimiter {
 }
 
 enum Admission {
-    Paired(String),
+    /// The device id, and the hash of the token it was admitted with.
+    Paired(String, String),
     PairingOnly,
     Rejected(&'static str),
 }
@@ -428,40 +435,69 @@ async fn serve(
     let n = tokio::time::timeout_at(deadline, stream.peek(&mut first))
         .await
         .map_err(|_| timed_out())??;
-    let (io, route) = if n == 1 && first[0] == TLS_HANDSHAKE_RECORD {
-        // No identity loaded: TLS is not served (never a plaintext answer).
-        let Some(tls) = hub.tls() else {
-            return Ok(());
-        };
-        let mut accepted = tokio::time::timeout_at(deadline, tls.acceptor().accept(stream))
-            .await
-            .map_err(|_| timed_out())?
-            .map_err(|_| anyhow::anyhow!("the TLS handshake failed"))?;
-        // The same routing as plaintext, on the decrypted head, which is read
-        // (not peeked) and given back first by the `Rewind`.
-        let (route, head) =
-            tokio::time::timeout_at(deadline, watch_http::route_buffered(&mut accepted))
+    let (io, route) =
+        if n == 1 && first[0] == TLS_HANDSHAKE_RECORD {
+            // No identity loaded: TLS is not served (never a plaintext answer).
+            let Some(tls) = hub.tls() else {
+                return Ok(());
+            };
+            // A handshake costs the server a key agreement and a signature: an
+            // address over the unauthenticated limit is closed before it, and a
+            // handshake that leads to no request is charged once (see below).
+            if limiter.over_limit(ip, Instant::now()) {
+                return Ok(());
+            }
+            let charge = || {
+                let _ = limiter.allow(ip, Instant::now());
+            };
+            let mut accepted =
+                match tokio::time::timeout_at(deadline, tls.acceptor().accept(stream)).await {
+                    Ok(Ok(accepted)) => accepted,
+                    Ok(Err(_)) => {
+                        charge();
+                        anyhow::bail!("the TLS handshake failed");
+                    }
+                    Err(_) => {
+                        charge();
+                        return Err(timed_out());
+                    }
+                };
+            // The same routing as plaintext, on the decrypted head, which is read
+            // (not peeked) and given back first by the `Rewind`.
+            let (route, head) =
+                match tokio::time::timeout_at(deadline, watch_http::route_buffered(&mut accepted))
+                    .await
+                {
+                    Ok(Ok(routed)) => routed,
+                    // Never the error's text: it is rustls's or the peer's.
+                    Ok(Err(_)) => {
+                        charge();
+                        anyhow::bail!("the TLS connection ended before a request");
+                    }
+                    Err(_) => {
+                        charge();
+                        return Err(timed_out());
+                    }
+                };
+            (
+                ListenerIo::Tls(Box::new(Rewind::new(head, accepted))),
+                route,
+            )
+        } else {
+            // `require_tls`: plaintext from the network is answered 426, before any
+            // upgrade or routing, with or without a token (never looked at).
+            if hub.refuses_plaintext_from(ip) {
+                refuse_plaintext(stream, ip, &limiter, deadline).await;
+                return Ok(());
+            }
+            // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP;
+            // every other connection is decided on its first bytes and goes to the
+            // WebSocket handshake exactly as before. Nothing is consumed by the look.
+            let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
                 .await
                 .map_err(|_| timed_out())??;
-        (
-            ListenerIo::Tls(Box::new(Rewind::new(head, accepted))),
-            route,
-        )
-    } else {
-        // `require_tls`: plaintext from the network is answered 426, before any
-        // upgrade or routing, with or without a token (never looked at).
-        if hub.refuses_plaintext_from(ip) {
-            refuse_plaintext(stream, ip, &limiter, deadline).await;
-            return Ok(());
-        }
-        // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP;
-        // every other connection is decided on its first bytes and goes to the
-        // WebSocket handshake exactly as before. Nothing is consumed by the look.
-        let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
-            .await
-            .map_err(|_| timed_out())??;
-        (ListenerIo::Plain(stream), route)
-    };
+            (ListenerIo::Plain(stream), route)
+        };
     let secure = io.is_secure();
     if route == Route::Http {
         return watch_http::serve_http(io, ip, slot, hub, shared, limiter, watch, deadline).await;
@@ -469,25 +505,33 @@ async fn serve(
     let admission: Arc<Mutex<Option<Admission>>> = Arc::new(Mutex::new(None));
     let decided_slot = Arc::clone(&admission);
     let registry = Arc::clone(hub.registry());
+    let presenter = Arc::clone(&hub);
+    let charged = Arc::new(AtomicBool::new(false));
+    let charged_in_callback = Arc::clone(&charged);
+    let upgrade_limiter = Arc::clone(&limiter);
     #[allow(clippy::result_large_err)] // the callback's `ErrorResponse` is fixed by tungstenite
     let callback = move |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+        charged_in_callback.store(true, Ordering::SeqCst);
         // Browsers always send `Origin` on a WebSocket upgrade and native apps
         // never do: refuse a page that tries to reach this port.
         if req.headers().contains_key("origin") {
             return Err(forbidden());
         }
-        let decided = match bearer(req).map(|t| registry.validate(t)) {
+        let token = bearer(req);
+        let decided = match token.map(|t| presenter.present_token(t, secure, Some(ip))) {
             // A watch's token is for the HTTP path only: no live session.
             Some(TokenCheck::Active { id }) if registry.kind_of(&id) == Some(DeviceKind::Watch) => {
                 Admission::Rejected("not_paired")
             }
-            Some(TokenCheck::Active { id }) => Admission::Paired(id),
+            Some(TokenCheck::Active { id }) => {
+                Admission::Paired(id, hash_token(token.unwrap_or_default()))
+            }
             Some(TokenCheck::Revoked) => Admission::Rejected("revoked"),
             Some(TokenCheck::Unknown) => Admission::Rejected("unknown"),
             None => Admission::PairingOnly,
         };
         // Only a connection that is not authenticated counts against the limit.
-        if !matches!(decided, Admission::Paired(_)) && !limiter.allow(ip, Instant::now()) {
+        if !matches!(decided, Admission::Paired(..)) && !upgrade_limiter.allow(ip, Instant::now()) {
             return Err(too_many_requests());
         }
         *decided_slot.lock().unwrap() = Some(decided);
@@ -499,16 +543,32 @@ async fn serve(
         deadline,
         accept_hdr_async_with_config(io, callback, Some(ws_config())),
     )
-    .await
-    .map_err(|_| timed_out())??;
+    .await;
+    // A TLS handshake that ended without a request reaching the callback (a
+    // bare handshake, or a head that never completed) is charged here, once.
+    let ws = match ws {
+        Ok(Ok(ws)) => ws,
+        failed => {
+            if secure && !charged.load(Ordering::SeqCst) {
+                let _ = limiter.allow(ip, Instant::now());
+            }
+            // Never the error's text: under TLS it is rustls's, and it may
+            // quote what the peer sent.
+            return Err(match failed {
+                Ok(Err(_)) => anyhow::anyhow!("the WebSocket handshake failed"),
+                _ => timed_out(),
+            });
+        }
+    };
     let admitted = admission.lock().unwrap().take();
     match admitted {
-        Some(Admission::Paired(id)) => {
+        Some(Admission::Paired(id, token_hash)) => {
             // Authenticated: no longer counted against the unauthenticated caps.
             drop(slot);
             run_paired(
                 ws,
                 id,
+                token_hash,
                 hub,
                 shared,
                 limits.max_sockets_per_device,
@@ -519,7 +579,7 @@ async fn serve(
             )
             .await
         }
-        Some(Admission::PairingOnly) => run_pairing_only(ws, hub, slot).await,
+        Some(Admission::PairingOnly) => run_pairing_only(ws, hub, slot, secure).await,
         Some(Admission::Rejected(reason)) => {
             reject(ws, reason).await;
             Ok(())
@@ -625,6 +685,7 @@ async fn run_pairing_only(
     mut ws: WebSocketStream<ListenerIo>,
     hub: Arc<DeviceHub>,
     _slot: UnauthSlot,
+    secure: bool,
 ) -> Result<()> {
     let socket_id = hub.next_socket_id();
     let deadline = tokio::time::Instant::now() + PAIRING_SOCKET_LIFETIME;
@@ -680,7 +741,7 @@ async fn run_pairing_only(
                 kind,
                 replace,
             }) => {
-                let reply = hub.pair(socket_id, &code, &name, kind, replace);
+                let reply = hub.pair(socket_id, &code, &name, kind, replace, secure);
                 // One `Pair` per socket: reply, then close.
                 let _ = ws.send(text(&reply)).await;
                 let _ = ws.send(close_msg(1000, "done")).await;
@@ -923,6 +984,7 @@ where
 async fn run_paired(
     ws: WebSocketStream<ListenerIo>,
     device_id: String,
+    token_hash: String,
     hub: Arc<DeviceHub>,
     shared: Arc<WsShared>,
     max_sockets: usize,
@@ -931,10 +993,9 @@ async fn run_paired(
     (ping_every, pong_timeout): (Duration, Duration),
     secure: bool,
 ) -> Result<()> {
-    // Recorded before the connect's touch, which writes it with `last_seen_at`.
-    hub.registry()
-        .note_transport(&device_id, super::devices::LastTransport::of(secure));
-    let Some(_conn) = hub.try_connected(&device_id, max_sockets) else {
+    // How it arrived is recorded only once it is admitted under the cap, before
+    // the connect's touch writes it with `last_seen_at`.
+    let Some(_conn) = hub.try_connected_over(&device_id, max_sockets, Some(secure)) else {
         let mut ws = ws;
         let _ = ws.send(close_msg(1008, "too many connections")).await;
         let _ = ws.flush().await;
@@ -1017,6 +1078,7 @@ async fn run_paired(
             admitted: Arc::clone(&admitted),
             snapshot: false,
             secure,
+            admitted_token: token_hash.clone(),
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),
@@ -1176,6 +1238,16 @@ async fn run_paired(
                     break;
                 }
                 match registry.standing(&device_id) {
+                    // Still paired, but this connection's token was replaced (a
+                    // rotated token was first used over TLS): close it with no
+                    // `Unauthorized`, so the device never reads it as unpaired.
+                    Some(DeviceStanding::Active)
+                        if !registry.is_current_token(&device_id, &token_hash) =>
+                    {
+                        why = "token replaced";
+                        closing = Some(close_msg(CLOSE_TOKEN_REPLACED, "token replaced"));
+                        break;
+                    }
                     Some(DeviceStanding::Active) => {}
                     // The device removed itself: the handler says so, then closes.
                     Some(DeviceStanding::Revoked(RevokedBy::Device)) => {}

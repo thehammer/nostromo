@@ -70,11 +70,16 @@ fn control_frames() -> Vec<(&'static str, ServerMsg)> {
                 json!({"type": "device_admin_level", "level": "revoke_only", "pair_from": ["kobe"]}),
             ),
         ),
+        // An admin refusal (the hub's own reason). `not_permitted` is not used
+        // here: it is also a token-rotation refusal, which a paired device
+        // receives for its own request (`device_hub::ROTATE_REFUSALS`).
         (
             "device_admin_error",
-            server(
-                json!({"type": "device_admin_error", "request_id": "r", "reason": "not_permitted"}),
-            ),
+            server(json!({
+                "type": "device_admin_error",
+                "request_id": "r",
+                "reason": "not_permitted_on_this_mac"
+            })),
         ),
     ]
 }

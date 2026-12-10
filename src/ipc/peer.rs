@@ -1455,9 +1455,11 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             servers: None,
             ..
         } => message.starts_with("requires_secure_connection"),
-        // A token rotation asked for over plaintext: a closed reason and the
-        // asker's own request id, written to that connection only.
-        ServerMsg::DeviceAdminError { reason, .. } => reason == "tls_required",
+        // A refused token rotation: a closed reason and the asker's own
+        // request id, written to that connection only.
+        ServerMsg::DeviceAdminError { reason, .. } => {
+            crate::ipc::device_hub::ROTATE_REFUSALS.contains(&reason.as_str())
+        }
         _ => false,
     }
 }
@@ -3725,6 +3727,8 @@ mod tests {
             },
             ClientMsg::DeviceRotateToken {
                 request_id: "r".into(),
+                code: "123456".into(),
+                proof: None,
             },
             ClientMsg::DeviceApprovalsSet {
                 request_id: "r".into(),

@@ -663,7 +663,7 @@ async fn handle(
             Some(b) => b,
             None => return None,
         };
-        let reply = pair(hub, &body);
+        let reply = pair(hub, &body, stream.is_secure());
         drop(slot);
         return Some(reply);
     }
@@ -678,7 +678,7 @@ async fn handle(
         Ok(t) => t,
         Err(reply) => return Some(reply),
     };
-    let id = match token.map(|t| hub.registry().validate(t)) {
+    let id = match token.map(|t| hub.present_token(t, stream.is_secure(), Some(ip))) {
         Some(TokenCheck::Active { id }) => id,
         other => {
             // Unknown (or no) token, or a revoked one: counted like an
@@ -775,7 +775,7 @@ async fn read_body(
 
 /// `POST /v1/watch/pair`: `{"code", "name"}`. The kind is forced to `watch`;
 /// any `kind` in the body is ignored.
-fn pair(hub: &DeviceHub, body: &[u8]) -> Reply {
+fn pair(hub: &DeviceHub, body: &[u8], secure: bool) -> Reply {
     let parsed: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => return Reply::error(400, "malformed"),
@@ -790,7 +790,7 @@ fn pair(hub: &DeviceHub, body: &[u8]) -> Reply {
     if code.len() > 64 || name.len() > 256 {
         return Reply::error(400, "malformed");
     }
-    match hub.pair_watch_http(code) {
+    match hub.pair_watch_http(code, secure) {
         Ok(paired) => {
             let mut body = json!({
                 "device_id": paired.device_id,
@@ -1526,6 +1526,7 @@ async fn snapshot(
             snapshot: true,
             // A snapshot verb set has no rotation; its transport was noted.
             secure: false,
+            admitted_token: String::new(),
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),

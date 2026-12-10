@@ -6,7 +6,8 @@ every connection can be encrypted without a VPN, and nothing that works today st
 on `require_tls`.
 
 Code: `src/ipc/tls.rs` (identity, pin, acceptor, the stream type), `src/ipc/ws.rs::serve` (the first-byte split and
-the 426), `src/ipc/devices.rs` (token rotation, `last_transport`). Tests: `tests/tls_listener.rs`,
+the 426, the 4002 close), `src/ipc/device_hub.rs` (the rotation checks), `src/ipc/pairing.rs` (codes that secure a
+device), `src/ipc/devices.rs` (pending, superseded and secured tokens, `last_transport`). Tests: `tests/tls_listener.rs`,
 `tests/tls_identity.rs`, `tests/device_token_rotation.rs`, `tests/tls_wire_golden.rs`.
 
 ## The design
@@ -17,11 +18,15 @@ the 426), `src/ipc/devices.rs` (token rotation, `last_transport`). Tests: `tests
 * **Same port, first byte.** A connection whose first byte is `0x16` (a TLS handshake record) is a TLS connection;
   anything else is the plaintext path, unchanged. Under TLS the decrypted request is routed exactly as a plaintext
   one is (WebSocket upgrade with or without a token, the watch's `/v1/watch/…`). The TLS handshake runs inside the
-  same handshake deadline (10 s) and holds the same unauthenticated slot as a plaintext upgrade.
-* **Settings.** TLS 1.3 and 1.2 (the ring provider's suites: ECDHE with AES-GCM or ChaCha20-Poly1305), ALPN
-  `http/1.1`, no client certificates, SNI ignored (clients connect by address).
-* `PeerTrust` does not change. A connection only carries `secure: true|false`, used for `last_transport`, for token
-  rotation (TLS only) and for `require_tls`.
+  same handshake deadline (10 s) and holds the same unauthenticated slot as a plaintext upgrade. An address over the
+  unauthenticated upgrade limit is closed before its handshake, and a handshake that leads to no request (fails,
+  times out, or ends without a complete request head) is charged to that limit once.
+* **Settings.** **TLS 1.3 only** (the ring provider's suites: AES-GCM or ChaCha20-Poly1305), ALPN `http/1.1`, no
+  client certificates, SNI ignored (clients connect by address). iOS 17 and rustls clients speak 1.3. rustls's own
+  log lines are held to `error` (`rustls=error`, even with `RUST_LOG=trace`): a handshake warning is noise any peer
+  can cause and may carry what it sent.
+* `PeerTrust` does not change. A connection only carries `secure: true|false` and the hash of the token it was
+  admitted with, used for `last_transport`, `token_secured`, token rotation (TLS only) and `require_tls`.
 
 ## The pin and the fingerprint
 
@@ -43,11 +48,19 @@ the 426), `src/ipc/devices.rs` (token rotation, `last_transport`). Tests: `tests
 | `server-cert.pem` | 0644 | the certificate |
 | `reissue-status.json` | 0644 | when the certificate was last reissued and how it went |
 | `server-key.pem.retired-<UTC>` | 0600 | a key replaced by `nostromo tls rotate --yes` |
+| `~/.nostromo/tls-pin` | 0644 | the pin this server published (`sha256/…`), in the TLS directory's **parent** |
 
-The certificate: X.509 v3, `CN=nostromo <pair_host>`, SANs `pair_host`, the bound address (or this host's addresses
-for a wildcard bind) and `nostromo`, a random serial, **397 days** from issue, EKU serverAuth.
+The certificate: X.509 v3, subject `CN=nostromo`, one SAN, DNS `nostromo`, a random serial, **397 days** from
+issue, EKU serverAuth. No address and no host name: clients check the pin, never a name, and listing every interface
+address would hand the LAN layout to any unauthenticated peer.
 
-* **No key file:** one is made at startup; the log says `TLS identity created; fingerprint 4F2A 91C3 7B10 E5D2`.
+* **No key file, and no `tls-pin`:** a key is made at startup and its pin written to `tls-pin`; the log says `TLS
+  identity created; fingerprint 4F2A 91C3 7B10 E5D2`.
+* **No key file, but `tls-pin` exists** (the key was lost): TLS is **off**, one error: `server-key.pem is missing,
+  but this server published key <fingerprint>. Restore the file, or run `nostromo tls rotate --yes` (every device
+  and satellite must then be secured again).` A key is generated only if this server never published one.
+* **A key file but no `tls-pin`** (an earlier build): the key is loaded and its marker written.
+* **A key file for another pin than `tls-pin`:** TLS is off with the same kind of error, naming both fingerprints.
 * **A key that cannot be used** (unreadable, not PKCS#8, not P-256, or open to other users): TLS is **off**, one
   error says what to fix (`chmod 600 …`, or `nostromo tls rotate --yes`), plaintext carries on. **A new key is never
   made silently**: that would make every pinned device refuse the daemon.
@@ -57,7 +70,10 @@ for a wildcard bind) and `nostromo`, a random serial, **397 days** from issue, E
 ## Pairing
 
 * `nostromo device pair` prints, under the code, `Server key: 4F2A 91C3 7B10 E5D2`, and for `--satellite <host>` the
-  line to run there: `nostromo uplink pair --url wss://<pair_host>:<port> --pin sha256/<…> <code>`.
+  two lines to run there, one per case:
+  `New satellite: nostromo uplink pair --url wss://<pair_host>:<port> --pin sha256/<…> <code>` and
+  `Already enrolled: nostromo uplink secure --pin sha256/<…> <code>`. When a code secures a device the outcome line
+  is `Secured <name>.`
 * The QR's link gains `&fp=<pin without "sha256/">`; `v` stays `1` (older apps ignore unknown keys).
 * `DevicePairing.server_fingerprint` carries the fingerprint for the Mac app.
 * The watch pairing answers (`POST /v1/watch/pair`, `device_watch_pairing`) gain `"pin": "sha256/…"`.
@@ -66,29 +82,112 @@ for a wildcard bind) and `nostromo`, a random serial, **397 days** from issue, E
 
 1. **Install the daemon on the primary.** Nothing visible changes: plaintext keeps working. `nostromo tls show`
    prints the pin and fingerprint.
-2. **Secure each device:** a phone or iPad paired again (or secured from Settings ▸ Connection, T3) pins the key from
-   the QR and connects with `wss://`. A satellite: `nostromo uplink secure --pin sha256/…` (T2).
-3. Each device then rotates its token once over TLS (below), so a token that once crossed the network in the clear
-   stops working.
-4. Check `nostromo device list`: the `CONNECTION` column says `Secure` for each device (the Mac's Devices list says
-   "Secure" / "Not secure").
+2. **Satellites first** (T2): on the primary `nostromo device pair --satellite <host>`; on the satellite the
+   `Already enrolled:` line. Its uplink then uses `wss://` with the pin, and its token is replaced with the code.
+3. **Then each phone and iPad** (T3): Settings ▸ Connection ▸ Secure this iPhone, scanning a secured Mac's (or the
+   primary's) pairing QR. The device keeps its name, Act grant and acceptances; only its token changes. The sheet says
+   **Secured "<name>"**.
+4. Check `nostromo device list` (the `SECURITY` column says `Secure`), the Mac's Devices list (`iPhone · Secure`), or
+   `nostromo tls show` (`Every device and satellite is secure.` or `Not secure yet: iPad, kobe`).
 5. When every device is `Secure`, set `[devices] require_tls = true` in `config.toml` and restart nostromd.
 
-## Token rotation
+## Token rotation (securing a device)
 
-`device_rotate_token { request_id }` from a paired phone or iPad or a satellite, for **itself only**, accepted **only
-over TLS** (`device_admin_error { reason: "tls_required" }` otherwise). The answer `device_token_rotated { request_id,
-token }` goes to that connection only. Two phases:
+Every device and satellite token so far was minted and sent in cleartext. Rotation exists to make a captured token
+worthless, so a token alone can rotate nothing: **rotation is a re-authentication that keeps the record**. It needs
+a **fresh pairing code** the operator brings up on a secured Mac or on the primary's own terminal (human-present, out
+of band, five minutes, single use) and, on a device that holds an Act grant, a **signature from its Act key**
+(Secure Enclave, Face ID). The device keeps its id, name, kind, Act grant and every Mac's acceptance; only the token
+changes.
 
-* the record keeps its token and gains one **pending** token (hash and issue time, in `devices.json`);
-* the old token keeps working until the pending one is **first used**; from then on the old one is `unknown` (never
-  `revoked`, which would make an app delete its pairing);
-* a pending token unused for 24 h is dropped (the old one keeps working); a second rotation replaces the pending one;
-  a revoke clears both. A watch has no WebSocket and cannot rotate.
+### The request
+
+`device_rotate_token { request_id, code, proof? }` from a paired phone or iPad or a satellite link, for **itself
+only** (a watch has no WebSocket and cannot rotate). `code` is never logged, echoed or kept after the check. `proof` is
+base64url DER ECDSA P-256/SHA-256 over
+
+```
+nostromo-rotate/1\n{device_id}\n{request_id}\n{server_pin}
+```
+
+where `server_pin` is the listener's own `sha256/…` pin (fields with control characters are refused). Vector:
+`tests/fixtures/tls/rotate-proof-vector.json`.
+
+### The checks, in order (the first failure answers; nothing changes on disk)
+
+The answer is `device_admin_error { request_id, reason }` to that connection only, with exactly one of
+(`tests/fixtures/tls/rotate-refusal-reasons.json`):
+
+1. `tls_required`: the connection is not TLS.
+2. `token_not_current`: the connection was admitted with a token that is no longer the record's current one.
+3. `rate_limited`: more than 5 rotate requests from this device in 60 minutes (each request past checks 1-2 counts).
+4. `proof_required` / `bad_proof`: the record holds an Act grant and `proof` is absent / does not verify. Checked
+   before the code, so a bad proof never uses a code up. A record without Act ignores `proof`.
+5. `code_invalid` / `code_expired`: through the pairing table's own rules (a wrong code counts against every open
+   pairing; 5 lock them out). A phone or iPad needs a phone code; a satellite needs a satellite code naming its host.
+   Another class, or another host, is `code_invalid` and a wrong try.
+6. `issuer_not_secure`: the code was not started by a secure issuer: a local admin connection on the primary, or a
+   satellite whose uplink is TLS **and** whose own token is secured at that moment. Satellite codes can only be
+   started on the primary. Not used up, no wrong try.
+7. `not_permitted`: anything else (record not active, a kind that cannot rotate, a save that failed).
+
+### On success
+
+* The code is used up. Its issuer receives `device_pair_outcome { outcome: "secured", name, kind, replaced: false }`,
+  so the Mac sheet says **Secured "Hammer's iPhone"** (`nostromo device pair` says `Secured <name>.`).
+* The record gets a **pending** token (hash and issue time), replacing any earlier pending one (which is then
+  superseded). The current token keeps working. Saved once.
+* `device_token_rotated { request_id, token }` goes to that connection only; never broadcast, retained or logged.
+
+### Promotion, and `token_secured`
+
+* A pending token presented **over TLS** within 24 h becomes current: the old token is superseded, the record is
+  `token_secured`, and every live connection of that device still on the old token is closed with **close 4002,
+  reason `token replaced`** and **no** `Unauthorized` frame (an app reads 4001 / `Unauthorized` as "unpaired").
+* A pending token presented **over plaintext** is never promoted: answered exactly like an unknown token, the pending
+  is dropped (it crossed the network in the clear), the old token stays current, and a warning is logged.
+* A pending token unused for 24 h is dropped silently; the old one stays current and is not superseded.
+* **`token_secured`**: the current token was minted over TLS (a pairing on a TLS socket, a watch pairing over TLS, a
+  promotion over TLS) and has never been presented over plaintext. Presented over plaintext, it is no longer
+  secured (a warning, and the devices list changes). Records from before this build load as not secured: they were
+  all minted in cleartext. **"Secure" means `token_secured`**; `last_transport` (`tls`/`plain`, the last connection)
+  is diagnostic only.
+
+### A replaced token turning up: refused, flagged, never auto-revoked
+
+* The record keeps the hashes of the last 4 tokens it replaced. One of them presented is answered **exactly** like an
+  unknown token (`Unauthorized { reason: "unknown" }`, close 4001; the HTTP path's unknown answer), so the presenter
+  learns nothing. The record gets `old_token_seen_at` (shown on its row) and a warning is logged with the device id,
+  the transport and the peer address, never the token.
+* It is **not** revoked: auto-revoke would hand anyone holding a dead token a way to lock the real device out. The
+  operator decides. `old_token_seen_at` is cleared by the next rotation and by a revoke.
+
+### What this protects, and what remains
+
+* Someone who captured a token in cleartext cannot rotate it: they lack the code (shown only on a secured Mac or the
+  primary's terminal, and carried to a Mac only over a TLS uplink), and for an Act device the Face ID key. Once the
+  real device secures itself, the captured token is dead, every connection still using it is closed, and any later
+  use is refused and shown on the device row.
+* **What remains:** (a) until a device is secured, a captured token reads what that device can read, as today; (b)
+  someone holding both the old token and a live code (seeing the Mac screen, or malware on a secured Mac or on the
+  primary) can secure a View-only device to themselves within the code's 5 minutes; the sheet then says "Secured
+  <name>" while the real device fails and later shows unpaired. That holder could equally pair a new rogue device
+  with the same code today, so a code was and remains a full-trust secret; (c) Act devices are not exposed to (b)
+  (the Face ID key); (d) satellites are secured only with codes printed on the primary's own terminal; (e) a local
+  forwarder on the primary (ssh -L, socat, tailscale serve) is loopback and exempt from `require_tls`.
+* **If a token was captured, or a row shows "old token used" and the device stopped working:** remove the device
+  (Mac Devices ▸ Remove, or `nostromo device revoke <name>` on the primary), pair it again over TLS (QR from a secured
+  Mac or `nostromo device pair` on the primary), and raise Act again if it had it. A satellite: `nostromo device
+  revoke <host>`, then `nostromo device pair --satellite <host>` on the primary and `nostromo uplink pair --url wss://…
+  --pin sha256/… <code>` on the satellite.
 
 ## `require_tls`
 
-`[devices] require_tls` (default **off**), read at startup. When on, a **plaintext** connection from a
+`[devices] require_tls` (default **off**), read at startup. `true` turns it on and `false` (or no key) leaves it off;
+**any other value turns it on** (a security switch fails safe), with a startup error naming the key and the value's
+TOML type, and `nostromo tls show` says `require_tls: on (the config value is not true or false; fix it)`. Refusing
+to start instead would take the local Mac and every satellite down with it, while a 426 only makes an un-secured
+device show "can't reach", never unpaired. When on, a **plaintext** connection from a
 **non-loopback** peer is answered, before any upgrade or routing and without its token being read:
 
 ```
@@ -104,7 +203,8 @@ Content-Length: 24
 
 for WebSocket upgrades with or without a token, pairing-only sockets and watch HTTP alike. Never an `Unauthorized`
 frame or close 4001: an older app treats those as "unpaired" and deletes its pairing, while a 426 is "can't reach".
-It is counted against the unauthenticated upgrade limiter. Loopback (`127.0.0.0/8`, `::1`) is exempt. If the key did
+It is counted against the unauthenticated upgrade limiter. Loopback (`127.0.0.0/8`, `::1`, and IPv4-mapped loopback `::ffff:127.0.0.0/104`) is exempt; private, link-local,
+unique-local, CGNAT and unspecified addresses are not. If the key did
 not load, the daemon logs an error and still refuses plaintext from the network (fail closed); TLS is then off too.
 
 Startup lines: `require_tls on: plaintext from the network is refused (426)`, or `TLS available on <addr>
@@ -112,14 +212,17 @@ Startup lines: `require_tls on: plaintext from the network is refused (426)`, or
 
 ## Commands
 
-* `nostromo tls show`: pin, fingerprint, certificate expiry, last reissue, `require_tls`, the key file's mode. Reads
-  the files; works with the daemon down. Never the key.
+* `nostromo tls show`: pin, fingerprint, certificate expiry, the published key (`tls-pin`) and whether the key file
+  matches it, last reissue, `require_tls`, the key file's mode, and `Not secure yet: iPad, kobe` or `Every device and
+  satellite is secure.` (read from `devices.json`, read only). Works with the daemon down. Never the key.
+* `nostromo device list`: the `SECURITY` column (`Secure` / `Not secure` / `—` never connected), and a line under
+  the table for each device whose replaced token was used after it was secured.
 * `nostromo tls rotate --yes`: retires the key (`server-key.pem.retired-<UTC>`, 0600), makes a new one, prints both
   fingerprints. Every device and satellite must then be secured again; restart nostromd. Without `--yes` it explains
   and changes nothing.
 
 ## What is never logged
 
-Key bytes or PEM, a device token, a rotated token, a pairing code, frame content, a request head refused with 426
+Key bytes or PEM, a device token or its hash, a rotated token, a pairing code, a rotation proof, frame content, a request head refused with 426
 (it may hold a bearer token), and the text of a TLS or decode error (a failed handshake is logged as "the TLS
 handshake failed"). `Identity` and `IdentityError` print a fingerprint and a path, never the key.

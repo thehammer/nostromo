@@ -1,0 +1,10 @@
+{
+  "comment": "A throwaway P-256 key (it protects nothing) signing the rotation proof: ECDSA P-256 / SHA-256 over rotate_bytes, DER, base64url without padding. rotate_bytes = \"nostromo-rotate/1\\n{device_id}\\n{request_id}\\n{server_pin}\". Swift checks its byte builder against rotate_bytes_hex and verifies signature_der_b64url with CryptoKit.",
+  "public_key_x963_hex": "04d44c0772ed0153fde0dcde274e890d15da18fe01d520eb614960b523b242af3b599aa591bb7dc226ea7e3824683798af4199b08b86714a322d7109313ea8771a",
+  "device_id": "dev_1",
+  "request_id": "r1",
+  "server_pin": "sha256/rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "rotate_bytes_utf8": "nostromo-rotate/1\ndev_1\nr1\nsha256/rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM",
+  "rotate_bytes_hex": "6e6f7374726f6d6f2d726f746174652f310a6465765f310a72310a7368613235362f72686952486635322d386c79376254536d3868325962782d52354b33776a4e38667938495657535357414d",
+  "signature_der_b64url": "MEYCIQCj8pjYnmSz9vWey9rR2epwqduuRPqvlGU2IaZjd_vL6wIhAJJccEP8cj2e8NUcc9CSY6c22GutZNro9pFVvy5PBVTi"
+}

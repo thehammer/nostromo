@@ -799,6 +799,10 @@ pub(super) enum PeerOrigin {
         snapshot: bool,
         /// The connection arrived over TLS (`ipc::tls`).
         secure: bool,
+        /// `devices::hash_token` of the token the connection was admitted
+        /// with: a rotation from a connection whose token was since replaced
+        /// is refused (`token_not_current`).
+        admitted_token: String,
     },
 }
 
@@ -920,6 +924,14 @@ impl PeerOrigin {
     /// Did this connection arrive over TLS? (Never for Unix or TCP.)
     fn is_secure(&self) -> bool {
         matches!(self, PeerOrigin::Ws { secure: true, .. })
+    }
+
+    /// The hash of the token a WebSocket peer was admitted with.
+    fn admitted_token(&self) -> Option<&str> {
+        match self {
+            PeerOrigin::Ws { admitted_token, .. } => Some(admitted_token),
+            _ => None,
+        }
     }
 
     /// The device id of a WebSocket peer.
@@ -2456,7 +2468,7 @@ where
                         }
                         // Pairing and device administration (see `DeviceHub::dispatch`).
                         match hub.get() {
-                            Some(h) => match h.dispatch_on(&msg, trust, origin.ws_device(), origin.is_secure(), &conn_key, &targeted_tx) {
+                            Some(h) => match h.dispatch_on(&msg, trust, origin.ws_device(), origin.is_secure(), origin.admitted_token(), &conn_key, &targeted_tx) {
                                 Dispatched::Handled => continue,
                                 Dispatched::Unpaired => {
                                     replay_messages(&mut writer, [ServerMsg::DeviceUnpaired]).await;

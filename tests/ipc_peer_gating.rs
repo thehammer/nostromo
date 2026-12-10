@@ -13555,6 +13555,8 @@ fn token_rotation_is_a_self_verb_a_satellite_may_send_and_the_network_policy_ref
     // a TCP peer is refused.
     let rotate = ClientMsg::DeviceRotateToken {
         request_id: "r".into(),
+        code: "123456".into(),
+        proof: None,
     };
     assert!(nostromo::ipc::peer::satellite_allowed(&rotate));
     assert_eq!(
@@ -13573,6 +13575,8 @@ async fn a_tcp_client_asking_to_rotate_a_token_is_refused_and_given_no_token() {
         &mut tcp,
         ClientMsg::DeviceRotateToken {
             request_id: "r".into(),
+            code: "123456".into(),
+            proof: None,
         },
     )
     .await;

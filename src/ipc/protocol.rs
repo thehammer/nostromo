@@ -3074,10 +3074,16 @@ pub enum ClientMsg {
     /// An authenticated device removes its own pairing.
     DeviceUnpairSelf,
     /// A paired device or a satellite asks for a new token for itself (two
-    /// phases: the old one keeps working until the new one is first used).
-    /// Only on a TLS connection; refused `tls_required` otherwise.
+    /// phases: the old one keeps working until the new one is first used over
+    /// TLS). Only on a TLS connection, and only with a fresh pairing `code`
+    /// from a secured issuer; a device holding an Act grant also signs
+    /// `act::proof::rotate_bytes` with its Act key (`proof`, base64url DER).
+    /// The code is never logged, echoed or kept after the check.
     DeviceRotateToken {
         request_id: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
     },
     /// Step 2 of the Act grant: the device proves it holds a key. `public_key`
     /// is the X9.63 point and `signature` the DER ECDSA over the grant bytes

@@ -32,6 +32,8 @@ fn summary(id: &str, name: &str, kind: DeviceKind) -> DeviceSummary {
         tier: None,
         act_key_fingerprint: None,
         last_transport: None,
+        token_secured: false,
+        old_token_seen_at: None,
         id: id.into(),
         name: name.into(),
         kind,

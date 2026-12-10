@@ -209,9 +209,18 @@ pub struct DeviceSummary {
     /// confirmed with (`4F2A 91C3 7B10 E5D2`). Never the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_key_fingerprint: Option<String>,
-    /// How the device last connected: over TLS or plaintext.
+    /// How the device last connected: over TLS or plaintext (diagnostic only;
+    /// "Secure" is `token_secured`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_transport: Option<LastTransport>,
+    /// The current token was minted or replaced over TLS and has never been
+    /// presented over plaintext: what "Secure" means.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_secured: bool,
+    /// When a token this device replaced was last presented (refused). The
+    /// operator decides: nothing to do if the device still works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_token_seen_at: Option<DateTime<Utc>>,
 }
 
 /// How a device's last connection reached the listener.
@@ -258,6 +267,9 @@ pub enum PairOutcomeKind {
     ConnectionLost,
     /// The code was redeemed but the device could not be saved.
     Failed,
+    /// The code was used to replace a paired device's token over TLS (token
+    /// rotation); the device keeps its record.
+    Secured,
 }
 
 /// What the daemon calls every watch (made unique like any name).
@@ -288,7 +300,18 @@ struct DeviceRecord {
     /// first use makes it the token and the old one invalid.
     pending: Option<PendingToken>,
     last_transport: Option<LastTransport>,
+    /// See [`DeviceSummary::token_secured`].
+    token_secured: bool,
+    /// Hashes of tokens this record replaced (an old current at a promotion,
+    /// a replaced pending), most recent last, at most
+    /// [`MAX_SUPERSEDED_TOKENS`]. Presented, they are refused like unknown
+    /// tokens and flagged (`old_token_seen_at`), never auto-revoked.
+    superseded: Vec<String>,
+    old_token_seen_at: Option<DateTime<Utc>>,
 }
+
+/// How many replaced token hashes a record remembers.
+pub const MAX_SUPERSEDED_TOKENS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingToken {
@@ -323,6 +346,12 @@ struct RecordWire {
     pending_issued_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_transport: Option<LastTransport>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    token_secured: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    superseded_token_hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_token_seen_at: Option<DateTime<Utc>>,
 }
 
 impl From<RecordWire> for DeviceRecord {
@@ -348,6 +377,9 @@ impl From<RecordWire> for DeviceRecord {
                 _ => None,
             },
             last_transport: w.last_transport,
+            token_secured: w.token_secured,
+            superseded: w.superseded_token_hashes,
+            old_token_seen_at: w.old_token_seen_at,
         }
     }
 }
@@ -375,6 +407,9 @@ impl From<DeviceRecord> for RecordWire {
             pending_token_hash: r.pending.as_ref().map(|p| p.hash.clone()),
             pending_issued_at: r.pending.as_ref().map(|p| p.issued_at),
             last_transport: r.last_transport,
+            token_secured: r.token_secured,
+            superseded_token_hashes: r.superseded,
+            old_token_seen_at: r.old_token_seen_at,
         }
     }
 }
@@ -420,7 +455,24 @@ impl DeviceRecord {
                 .and_then(|a| PublicKey::parse(&a.public_key))
                 .map(|k| proof::fingerprint(&k)),
             last_transport: self.last_transport,
+            token_secured: self.token_secured,
+            old_token_seen_at: self.old_token_seen_at,
         }
+    }
+
+    /// Remember a token hash this record no longer accepts.
+    fn supersede(&mut self, hash: String) {
+        self.superseded.push(hash);
+        if self.superseded.len() > MAX_SUPERSEDED_TOKENS {
+            self.superseded.remove(0);
+        }
+    }
+
+    /// Forget every token but the current one (a revoke).
+    fn clear_rotation(&mut self) {
+        self.pending = None;
+        self.superseded.clear();
+        self.old_token_seen_at = None;
     }
 }
 
@@ -509,6 +561,26 @@ pub enum TokenCheck {
     Unknown,
 }
 
+/// What presenting a token did ([`DeviceRegistry::present`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presented {
+    pub check: TokenCheck,
+    /// Something the devices list shows changed (`token_secured`,
+    /// `old_token_seen_at`): broadcast it.
+    pub changed: bool,
+}
+
+/// An active record, as a token rotation needs it.
+#[derive(Debug, Clone)]
+pub struct RotationSubject {
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `Some` when the record holds an Act grant: the key, or `None` inside
+    /// when the stored key does not parse (no proof can then verify).
+    pub act_key: Option<Option<PublicKey>>,
+    pub token_secured: bool,
+}
+
 /// A device's current standing, by id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStanding {
@@ -595,6 +667,25 @@ pub fn default_devices_path() -> PathBuf {
         .join("devices.json")
 }
 
+/// The names of the active records in the registry file at `path` whose
+/// token is not secured, in file order. Reads only (works with the daemon
+/// down); a missing file has none.
+pub fn not_secure_names(path: &Path) -> Result<Vec<String>> {
+    let file: RegistryFile = match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RegistryFile::default(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    Ok(file
+        .devices
+        .into_iter()
+        .filter(|d| d.active() && !d.token_secured)
+        .map(|d| d.name)
+        .collect())
+}
+
 impl DeviceRegistry {
     /// Load the registry at `path`, minting its `server_id` on first load.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self> {
@@ -667,20 +758,55 @@ impl DeviceRegistry {
             .any(|d| d.active())
     }
 
-    /// Resolve a bearer token. Compares against every record's hash.
+    /// Look a bearer token up: what it is now, with no side effects (no
+    /// promotion, nothing flagged). Compares against every record's current
+    /// hash. The listener uses [`Self::present`].
     pub fn validate(&self, token: &str) -> TokenCheck {
-        self.validate_at(token, Utc::now())
+        let hash = hash_token(token);
+        let state = self.state.lock().unwrap();
+        let mut found = None;
+        for rec in &state.devices {
+            if ct_eq(rec.token_hash.as_bytes(), hash.as_bytes()) {
+                found = Some(rec);
+            }
+        }
+        match found {
+            Some(rec) if rec.active() => TokenCheck::Active { id: rec.id.clone() },
+            Some(_) => TokenCheck::Revoked,
+            None => TokenCheck::Unknown,
+        }
     }
 
-    /// [`Self::validate`] at `now`. A record's pending (rotated) token, when it
-    /// is presented within [`PENDING_TOKEN_TTL`] of its issue, becomes the
-    /// record's token here, and the old one stops working (it is then
-    /// `Unknown`, never `Revoked`). A pending token past its time is dropped.
-    pub fn validate_at(&self, token: &str, now: DateTime<Utc>) -> TokenCheck {
+    /// [`Self::present`] without a peer address.
+    pub fn validate_at(&self, token: &str, now: DateTime<Utc>, secure: bool) -> TokenCheck {
+        self.present(token, now, secure, None).check
+    }
+
+    /// A token presented to the listener at `now`, over TLS when `secure`:
+    ///
+    /// * the current token: `Active`; a secured one over plaintext stops
+    ///   being secured (`warn!`);
+    /// * a pending (rotated) token within [`PENDING_TOKEN_TTL`] of its issue,
+    ///   **over TLS**: it becomes current, the old one is superseded, the
+    ///   record is secured and the epoch moves (connections on the old token
+    ///   close); **over plaintext**: it is dropped (it crossed the network in
+    ///   the clear) and answered `Unknown`;
+    /// * a superseded token: `Unknown`, exactly like one never issued, and the
+    ///   record is flagged (`old_token_seen_at`, `warn!`); never revoked;
+    /// * a pending token past its time is dropped silently (not superseded).
+    ///
+    /// No token or hash is ever logged.
+    pub fn present(
+        &self,
+        token: &str,
+        now: DateTime<Utc>,
+        secure: bool,
+        peer: Option<std::net::IpAddr>,
+    ) -> Presented {
         let hash = hash_token(token);
         let mut state = self.state.lock().unwrap();
-        let mut found: Option<usize> = None;
-        let mut pending: Option<usize> = None;
+        let (mut found, mut pending, mut superseded) = (None, None, None);
+        let mut dirty = false;
         for (i, rec) in state.devices.iter_mut().enumerate() {
             if ct_eq(rec.token_hash.as_bytes(), hash.as_bytes()) {
                 found = Some(i);
@@ -691,6 +817,7 @@ impl DeviceRegistry {
                 .is_some_and(|p| now - p.issued_at >= PENDING_TOKEN_TTL)
             {
                 rec.pending = None;
+                dirty = true;
             }
             if rec
                 .pending
@@ -699,28 +826,97 @@ impl DeviceRegistry {
             {
                 pending = Some(i);
             }
+            if rec
+                .superseded
+                .iter()
+                .any(|h| ct_eq(h.as_bytes(), hash.as_bytes()))
+            {
+                superseded = Some(i);
+            }
         }
-        if let (None, Some(i)) = (found, pending) {
+        let transport = if secure { "tls" } else { "plain" };
+        let peer = peer.map_or_else(|| "-".to_string(), |p| p.to_string());
+        let (check, changed, promoted) = if let Some(i) = found {
             let rec = &mut state.devices[i];
             if !rec.active() {
-                return TokenCheck::Unknown;
+                (TokenCheck::Revoked, false, false)
+            } else {
+                let lost = !secure && rec.token_secured;
+                if lost {
+                    rec.token_secured = false;
+                    dirty = true;
+                    tracing::warn!(
+                        device = %rec.id,
+                        peer = %peer,
+                        "a secured device token arrived over plaintext; the device is no longer secure"
+                    );
+                }
+                (TokenCheck::Active { id: rec.id.clone() }, lost, false)
             }
-            let id = rec.id.clone();
-            if let Some(p) = rec.pending.take() {
-                rec.token_hash = p.hash;
+        } else if let Some(i) = pending.filter(|i| state.devices[*i].active()) {
+            let rec = &mut state.devices[i];
+            let p = rec.pending.take().expect("matched a pending token");
+            dirty = true;
+            if secure {
+                let old = std::mem::replace(&mut rec.token_hash, p.hash);
+                rec.supersede(old);
+                rec.token_secured = true;
+                tracing::info!(device = %rec.id, "rotated device token in use; the old one no longer works");
+                (TokenCheck::Active { id: rec.id.clone() }, true, true)
+            } else {
+                tracing::warn!(
+                    device = %rec.id,
+                    "a rotated token arrived over plaintext and was discarded"
+                );
+                (TokenCheck::Unknown, false, false)
             }
+        } else if let Some(i) = superseded.filter(|i| state.devices[*i].active()) {
+            let rec = &mut state.devices[i];
+            rec.old_token_seen_at = Some(now);
+            dirty = true;
+            tracing::warn!(
+                device = %rec.id,
+                transport,
+                peer = %peer,
+                "a token this device replaced was presented and refused; if the device stopped working, remove it and pair it again"
+            );
+            (TokenCheck::Unknown, true, false)
+        } else {
+            (TokenCheck::Unknown, false, false)
+        };
+        if dirty {
             if let Err(e) = self.save(&state) {
-                // In effect in memory; the old token comes back with a restart.
-                tracing::warn!("could not save the device registry after a token rotation: {e:#}");
+                // In effect in memory; a restart may bring the old state back.
+                tracing::warn!("could not save the device registry after a token check: {e:#}");
             }
-            tracing::info!(device = %id, "rotated device token in use; the old one no longer works");
-            return TokenCheck::Active { id };
         }
-        match found.map(|i| &state.devices[i]) {
-            Some(rec) if rec.active() => TokenCheck::Active { id: rec.id.clone() },
-            Some(_) => TokenCheck::Revoked,
-            None => TokenCheck::Unknown,
+        drop(state);
+        if promoted {
+            self.bump();
         }
+        Presented { check, changed }
+    }
+
+    /// Is `token_hash` the current token of the active record `id`? A
+    /// connection admitted with a token that was since replaced is not.
+    pub fn is_current_token(&self, id: &str, token_hash: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.devices.iter().any(|d| {
+            d.id == id && d.active() && ct_eq(d.token_hash.as_bytes(), token_hash.as_bytes())
+        })
+    }
+
+    /// The active record `id` as a rotation needs it: name, kind, the Act key
+    /// when it holds a grant, and whether its token is secured.
+    pub fn rotation_subject(&self, id: &str) -> Option<RotationSubject> {
+        let state = self.state.lock().unwrap();
+        let d = state.devices.iter().find(|d| d.id == id && d.active())?;
+        Some(RotationSubject {
+            name: d.name.clone(),
+            kind: d.kind,
+            act_key: d.act.as_ref().map(|a| PublicKey::parse(&a.public_key)),
+            token_secured: d.token_secured,
+        })
     }
 
     /// Issue a new token for the active phone, iPad or satellite `id`, kept as
@@ -737,10 +933,14 @@ impl DeviceRegistry {
         if !(rec.kind.is_phone_or_ipad() || rec.kind.is_satellite()) {
             anyhow::bail!("this kind of device cannot rotate its token");
         }
-        rec.pending = Some(PendingToken {
+        let replaced = rec.pending.replace(PendingToken {
             hash: hash_token(&token),
             issued_at: now,
         });
+        if let Some(old) = replaced {
+            rec.supersede(old.hash);
+        }
+        rec.old_token_seen_at = None;
         self.save(&state)?;
         Ok(token)
     }
@@ -789,6 +989,20 @@ impl DeviceRegistry {
         egress: Option<Egress>,
         replace_device: Option<&str>,
     ) -> Result<Redeemed> {
+        self.redeem_with_transport(name, kind, admin, egress, replace_device, false)
+    }
+
+    /// [`Self::redeem_with_egress`], minted over TLS when `secure` (the new
+    /// token is then `token_secured`).
+    pub fn redeem_with_transport(
+        &self,
+        name: &str,
+        kind: DeviceKind,
+        admin: Option<SatelliteAdmin>,
+        egress: Option<Egress>,
+        replace_device: Option<&str>,
+        secure: bool,
+    ) -> Result<Redeemed> {
         let token = random_token();
         let now = Utc::now();
         // A watch's name is the daemon's, whatever the client sent.
@@ -809,7 +1023,7 @@ impl DeviceRegistry {
                     rec.revoked_at = Some(now);
                     rec.revoked_by = Some(RevokedBy::Replaced);
                     rec.act = None;
-                    rec.pending = None;
+                    rec.clear_rotation();
                     self.act_raises.lock().unwrap().remove(&rec.id);
                     replaced = true;
                 }
@@ -833,6 +1047,9 @@ impl DeviceRegistry {
                 act: None,
                 pending: None,
                 last_transport: None,
+                token_secured: secure,
+                superseded: Vec::new(),
+                old_token_seen_at: None,
             });
             self.save(&state)?;
             (device_id, final_name, replaced)
@@ -965,7 +1182,7 @@ impl DeviceRegistry {
                 rec.revoked_by = Some(by);
             }
             rec.act = None;
-            rec.pending = None;
+            rec.clear_rotation();
             self.act_raises.lock().unwrap().remove(&rec.id);
             let revoked = Revoked {
                 id: rec.id.clone(),

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -20,7 +20,7 @@ use super::devices::{
     ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, PairRefusedReason,
     RevokeError, RevokedBy, SatelliteAdmin, Secret,
 };
-use super::pairing::{CheckAnswer, PairingTable};
+use super::pairing::{CheckAnswer, PairingTable, RotationClass, RotationRefused};
 use super::peer::PeerTrust;
 use super::protocol::{ClientMsg, ServerMsg};
 use super::router::Router;
@@ -144,6 +144,45 @@ pub struct DeviceHub {
     require_tls: std::sync::atomic::AtomicBool,
     /// Tests only: judge a loopback peer as if it came from the network.
     loopback_is_network: std::sync::atomic::AtomicBool,
+    /// Token rotation requests per device id (the rate limit), in memory.
+    rotate_hits: Mutex<HashMap<String, std::collections::VecDeque<Instant>>>,
+}
+
+/// Token rotation requests one device may make in [`ROTATE_WINDOW`].
+pub const ROTATE_LIMIT: usize = 5;
+pub const ROTATE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// Every reason a token rotation is refused with, in the order the checks run
+/// (THE WIRE §5.2; `tests/fixtures/tls/rotate-refusal-reasons.json`).
+pub const ROTATE_REFUSALS: [&str; 9] = [
+    "tls_required",
+    "token_not_current",
+    "rate_limited",
+    "proof_required",
+    "bad_proof",
+    "code_invalid",
+    "code_expired",
+    "issuer_not_secure",
+    ROTATE_NOT_PERMITTED,
+];
+
+/// A rotation refused for any other reason (record not active, a kind that
+/// cannot rotate, a save that failed).
+const ROTATE_NOT_PERMITTED: &str = "not_permitted";
+
+/// A device's or satellite's request to rotate its own token, as the
+/// connection that carries it knows it.
+#[derive(Debug, Clone, Copy)]
+pub struct RotateRequest<'a> {
+    pub request_id: &'a str,
+    pub device_id: &'a str,
+    /// `devices::hash_token` of the token this connection was admitted with.
+    pub admitted_token_hash: &'a str,
+    /// The connection is TLS.
+    pub secure: bool,
+    /// Never logged, echoed or kept after the check.
+    pub code: &'a str,
+    pub proof: Option<&'a str>,
 }
 
 /// The most card digests one watch attach remembers as passed; the oldest
@@ -278,6 +317,7 @@ impl DeviceHub {
             tls: OnceLock::new(),
             require_tls: std::sync::atomic::AtomicBool::new(false),
             loopback_is_network: std::sync::atomic::AtomicBool::new(false),
+            rotate_hits: Mutex::new(HashMap::new()),
         })
     }
 
@@ -418,18 +458,24 @@ impl DeviceHub {
     /// Redeem a code over the HTTP watch path: the device is **always** a
     /// watch. The issuer (the phone's connection, or the Mac that started an
     /// unlocked code) is told `device_pair_outcome` with `kind: "watch"`.
-    pub fn pair_watch_http(&self, code: &str) -> Result<WatchPaired, PairRefusedReason> {
+    /// `secure`: the request arrived over TLS (the token is then secured).
+    pub fn pair_watch_http(
+        &self,
+        code: &str,
+        secure: bool,
+    ) -> Result<WatchPaired, PairRefusedReason> {
         let taken = self
             .pairing
             .lock()
             .unwrap()
             .take_watch(code, Instant::now())?;
-        let redeemed = match self.registry.redeem_with_egress(
+        let redeemed = match self.registry.redeem_with_transport(
             super::devices::WATCH_NAME,
             DeviceKind::Watch,
             None,
             None,
             None,
+            secure,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -455,6 +501,22 @@ impl DeviceHub {
         &self.registry
     }
 
+    /// A bearer token presented to the listener (see
+    /// `DeviceRegistry::present`); a change the devices list shows is
+    /// broadcast.
+    pub fn present_token(
+        &self,
+        token: &str,
+        secure: bool,
+        peer: Option<std::net::IpAddr>,
+    ) -> super::devices::TokenCheck {
+        let presented = self.registry.present(token, Utc::now(), secure, peer);
+        if presented.changed {
+            self.broadcast_devices();
+        }
+        presented.check
+    }
+
     /// The host table and routed-request table for satellite uplinks.
     pub fn router(&self) -> &Router {
         &self.router
@@ -478,6 +540,19 @@ impl DeviceHub {
     /// Record an authenticated connection of `device_id`, unless it already
     /// has `max` sockets open.
     pub fn try_connected(self: &Arc<Self>, device_id: &str, max: usize) -> Option<ConnGuard> {
+        self.try_connected_over(device_id, max, None)
+    }
+
+    /// [`Self::try_connected`], recording how the connection arrived
+    /// (`last_transport`, over TLS when `secure`) once it is admitted under
+    /// the cap and before the connect's touch writes it with `last_seen_at`.
+    /// A connection refused at the cap records nothing.
+    pub fn try_connected_over(
+        self: &Arc<Self>,
+        device_id: &str,
+        max: usize,
+        secure: Option<bool>,
+    ) -> Option<ConnGuard> {
         {
             let mut conns = self.conns.lock().unwrap();
             let n = conns.entry(device_id.to_string()).or_insert(0);
@@ -485,6 +560,10 @@ impl DeviceHub {
                 return None;
             }
             *n += 1;
+        }
+        if let Some(secure) = secure {
+            self.registry
+                .note_transport(device_id, super::devices::LastTransport::of(secure));
         }
         Some(self.connected_guard(device_id))
     }
@@ -547,7 +626,8 @@ impl DeviceHub {
         }
     }
 
-    /// Redeem a code: the one thing that uses it up.
+    /// Redeem a code: the one thing that uses it up. `secure`: the pairing
+    /// socket is TLS (the new token is then secured).
     pub fn pair(
         &self,
         socket: u64,
@@ -555,6 +635,7 @@ impl DeviceHub {
         name: &str,
         kind: DeviceKind,
         replace: bool,
+        secure: bool,
     ) -> ServerMsg {
         let taken =
             self.pairing
@@ -571,12 +652,13 @@ impl DeviceHub {
         } else {
             name
         };
-        let redeemed = match self.registry.redeem_with_egress(
+        let redeemed = match self.registry.redeem_with_transport(
             proposed,
             kind,
             taken.admin,
             taken.egress,
             taken.matched_device.as_deref(),
+            secure,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -617,24 +699,124 @@ impl DeviceHub {
         }
     }
 
-    /// A device's or satellite's own token rotation (two phases; see
-    /// `DeviceRegistry::validate_at`). Only over TLS: a token minted on a
-    /// plaintext connection would cross the network in the clear. The answer
-    /// goes to the asking connection only and is never logged.
-    fn rotate_token(&self, request_id: &str, device_id: &str, secure: bool) -> ServerMsg {
-        if !secure {
-            return admin_error(request_id, "tls_required");
+    /// A device's or satellite's own token rotation (THE WIRE §5): a
+    /// re-authentication that keeps the record. The checks run in order and
+    /// the first that fails answers, with nothing changed on disk:
+    /// TLS; the connection's token is still current; the rate limit; on a
+    /// record holding an Act grant, a proof by its Act key (before the code,
+    /// so a bad proof never uses one up); a fresh pairing code of the
+    /// record's class; from a secure issuer. On success the code is used up,
+    /// its issuer is told `secured`, and the record gets a pending token
+    /// (promoted at its first use over TLS). The answer goes to the asking
+    /// connection only; neither the code nor the token is ever logged.
+    pub fn rotate_token_at(
+        &self,
+        req: &RotateRequest<'_>,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> ServerMsg {
+        let outcome = self.rotate_checked(req, now, wall);
+        let reason = match &outcome {
+            Ok(_) => "secured",
+            Err(reason) => reason,
+        };
+        info!(device = %req.device_id, outcome = reason, "device token rotation");
+        match outcome {
+            Ok(token) => ServerMsg::DeviceTokenRotated {
+                request_id: req.request_id.to_string(),
+                token: Secret(token),
+            },
+            Err(reason) => admin_error(req.request_id, reason),
         }
-        match self.registry.rotate_token_at(device_id, Utc::now()) {
-            Ok(token) => {
-                info!(device = %device_id, "device token rotation issued");
-                ServerMsg::DeviceTokenRotated {
-                    request_id: request_id.to_string(),
-                    token: Secret(token),
-                }
+    }
+
+    fn rotate_checked(
+        &self,
+        req: &RotateRequest<'_>,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Result<String, &'static str> {
+        if !req.secure {
+            return Err("tls_required");
+        }
+        if !self
+            .registry
+            .is_current_token(req.device_id, req.admitted_token_hash)
+        {
+            return Err("token_not_current");
+        }
+        if !self.rotate_allowed(req.device_id, now) {
+            return Err("rate_limited");
+        }
+        let subject = self
+            .registry
+            .rotation_subject(req.device_id)
+            .ok_or(ROTATE_NOT_PERMITTED)?;
+        let class = if subject.kind.is_phone_or_ipad() {
+            RotationClass::Phone
+        } else if subject.kind.is_satellite() {
+            RotationClass::Satellite {
+                name: &subject.name,
             }
-            Err(_) => admin_error(request_id, NOT_PERMITTED),
+        } else {
+            return Err(ROTATE_NOT_PERMITTED);
+        };
+        if let Some(key) = &subject.act_key {
+            let proof = req.proof.ok_or("proof_required")?;
+            let pin = self.tls_pin().ok_or("bad_proof")?;
+            let signed = super::act::proof::rotate_bytes(req.device_id, req.request_id, &pin);
+            let verified = match (key, signed) {
+                (Some(key), Ok(bytes)) => super::act::proof::verify(key, &bytes, proof),
+                _ => false,
+            };
+            if !verified {
+                return Err("bad_proof");
+            }
         }
+        let taken = self
+            .pairing
+            .lock()
+            .unwrap()
+            .take_for_rotation(req.code, class, now)
+            .map_err(|refused| match refused {
+                RotationRefused::Invalid => "code_invalid",
+                RotationRefused::Expired => "code_expired",
+                RotationRefused::IssuerNotSecure => "issuer_not_secure",
+            })?;
+        match self.registry.rotate_token_at(req.device_id, wall) {
+            Ok(token) => {
+                taken.notify_secured(&subject.name, subject.kind);
+                // `old_token_seen_at` was cleared.
+                self.broadcast_devices();
+                Ok(token)
+            }
+            Err(e) => {
+                warn!(device = %req.device_id, "could not save a token rotation: {e:#}");
+                taken.notify_failed();
+                Err(ROTATE_NOT_PERMITTED)
+            }
+        }
+    }
+
+    /// Count a rotation request of `device_id` at `now`: false when it already
+    /// made [`ROTATE_LIMIT`] in the last [`ROTATE_WINDOW`] (not counted then).
+    fn rotate_allowed(&self, device_id: &str, now: Instant) -> bool {
+        let mut hits = self.rotate_hits.lock().unwrap();
+        hits.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= ROTATE_WINDOW)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = hits.entry(device_id.to_string()).or_default();
+        if q.len() >= ROTATE_LIMIT {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 
     // ── admin side ────────────────────────────────────────────────────────────
@@ -653,27 +835,43 @@ impl DeviceHub {
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
-        self.dispatch_on(msg, trust, ws_device, false, conn_key, reply)
+        self.dispatch_on(msg, trust, ws_device, false, None, conn_key, reply)
     }
 
     /// Run a device-admin, `DeviceUnpairSelf` or `DeviceRotateToken` verb for
     /// this connection. Admin verbs are for local peers only; a network peer's
     /// is left for the normal refusal path. `secure`: the connection arrived
-    /// over TLS.
+    /// over TLS. `admitted_token`: the hash of the token a WebSocket
+    /// connection was admitted with.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_on(
         self: &Arc<Self>,
         msg: &ClientMsg,
         trust: PeerTrust,
         ws_device: Option<&str>,
         secure: bool,
+        admitted_token: Option<&str>,
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
         // A device's or a satellite's own token, never another's.
-        if let ClientMsg::DeviceRotateToken { request_id } = msg {
+        if let ClientMsg::DeviceRotateToken {
+            request_id,
+            code,
+            proof,
+        } = msg
+        {
             return match (trust, ws_device) {
                 (PeerTrust::Paired | PeerTrust::Satellite { .. }, Some(id)) => {
-                    let _ = reply.send(self.rotate_token(request_id, id, secure));
+                    let req = RotateRequest {
+                        request_id,
+                        device_id: id,
+                        admitted_token_hash: admitted_token.unwrap_or_default(),
+                        secure,
+                        code,
+                        proof: proof.as_deref(),
+                    };
+                    let _ = reply.send(self.rotate_token_at(&req, Instant::now(), Utc::now()));
                     Dispatched::Handled
                 }
                 _ => Dispatched::NotHandled,
@@ -689,7 +887,7 @@ impl DeviceHub {
             };
         }
         if let PeerTrust::Satellite { admin } = trust {
-            return self.dispatch_satellite(msg, admin, ws_device, conn_key, reply);
+            return self.dispatch_satellite(msg, admin, ws_device, secure, conn_key, reply);
         }
         if trust.is_network() {
             return Dispatched::NotHandled;
@@ -718,6 +916,8 @@ impl DeviceHub {
                     Some(host) => (DeviceKind::Satellite, Some(host.clone())),
                     None => (DeviceKind::Iphone, name_hint.clone()),
                 };
+                // A local admin connection on the primary is a secure issuer:
+                // its codes may secure a paired device.
                 let started = self.pairing.lock().unwrap().start(
                     conn_key,
                     None,
@@ -726,6 +926,7 @@ impl DeviceHub {
                     kind,
                     admin.filter(|_| satellite.is_some()),
                     (*egress).filter(|_| satellite.is_some()),
+                    true,
                     Instant::now(),
                 );
                 self.schedule_expiry();
@@ -815,6 +1016,7 @@ impl DeviceHub {
         msg: &ClientMsg,
         snapshot: SatelliteAdmin,
         ws_device: Option<&str>,
+        secure: bool,
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
@@ -872,6 +1074,14 @@ impl DeviceHub {
                 origin,
                 ..
             } if level == SatelliteAdmin::Full => {
+                // A code a satellite relays may secure a paired device only
+                // when the uplink is TLS and the satellite's own token is
+                // secured now: else the code may have crossed the network in
+                // the clear on its way to the Mac that shows it.
+                let issuer_secure = secure
+                    && ws_device
+                        .and_then(|id| self.registry.rotation_subject(id))
+                        .is_some_and(|s| s.token_secured);
                 let started = self.pairing.lock().unwrap().start_capped(
                     conn_key,
                     origin.clone(),
@@ -880,6 +1090,7 @@ impl DeviceHub {
                     DeviceKind::Iphone,
                     None,
                     None,
+                    issuer_secure,
                     Instant::now(),
                 );
                 let Some(started) = started else {
@@ -1735,7 +1946,7 @@ mod tests {
         };
         std::fs::create_dir(dir.path().join("devices.json.tmp")).unwrap();
 
-        let reply = hub.pair(7, &started, "Phone", DeviceKind::Iphone, false);
+        let reply = hub.pair(7, &started, "Phone", DeviceKind::Iphone, false, false);
         assert!(matches!(reply, ServerMsg::PairRefused { .. }), "{reply:?}");
         let heard = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await

@@ -6,28 +6,42 @@
 //!
 //! What these pin (the numbers are the plan's cases):
 //! 1. one port serves both: a first byte `0x16` is TLS, anything else is
-//!    plaintext exactly as before, and one device may use both at once;
+//!    plaintext exactly as before, and one device may use both at once; TLS is
+//!    1.3 only;
 //! 2. pairing over TLS, and the pairing link carries `fp=` and the fingerprint;
 //! 3. the watch's HTTP path over TLS, with `Origin` still refused;
 //! 4. a satellite's uplink over TLS;
 //! 5. a wrong pin never gets a request through;
 //! 6. a stalled or garbled handshake is cut at the handshake deadline and holds
-//!    its unauthenticated slot meanwhile;
+//!    its unauthenticated slot meanwhile; a handshake that leads to no request
+//!    is charged to the address like an unauthenticated upgrade;
 //! 7. `require_tls`: exactly the 426 bytes for network plaintext, loopback
-//!    exempt, fail closed with no identity;
-//! 8. two-phase token rotation, over TLS only, for the device itself;
+//!    exempt, fail closed with no identity; how loopback is decided;
+//! 8. token rotation is a re-authentication: a fresh code from a secure issuer
+//!    (and a signature from the Act key on a device that holds Act), over TLS
+//!    only, for the device itself, at most five an hour; a thief holding the old
+//!    token can neither rotate it nor use it once the real device has secured
+//!    itself; the replaced token is refused as unknown and flagged, never
+//!    revoked; `token_secured` says what "Secure" means;
 //! 9. `last_transport` per device, listed and persisted;
 //! 11. with no identity nothing claims TLS;
-//! 12. no key, token, code or frame text in any log line.
+//! 12. no key, token, code, proof or frame text in any log line, with the `log`
+//!     crate bridged and TRACE on.
 //!
 //! The identity itself (files, modes, reissue, rotate, the CLI) is
-//! `tests/tls_identity.rs`; the wire shapes are `tests/tls_wire_golden.rs`.
+//! `tests/tls_identity.rs`; the wire shapes are `tests/tls_wire_golden.rs`; the
+//! registry's side of rotation (promotion, the clock, `devices.json`) is
+//! `tests/device_token_rotation.rs`.
 
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use nostromo::device_cli::{connection_cell, format_device_list, pairing_key_lines};
-use nostromo::ipc::devices::{DeviceKind, DeviceStanding, DeviceSummary, Egress, LastTransport};
+use nostromo::device_cli::{format_device_list, outcome_report, pairing_key_lines};
+use nostromo::ipc::device_hub::{RotateRequest, ROTATE_LIMIT, ROTATE_WINDOW};
+use nostromo::ipc::devices::{
+    DeviceKind, DeviceStanding, DeviceSummary, Egress, LastTransport, PairOutcomeKind,
+    PairRefusedReason, SatelliteAdmin,
+};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg, Topic, FEATURE_TLS};
 use nostromo::ipc::tls::{self, Identity};
 use nostromo::ipc::ws::WsLimits;
@@ -107,6 +121,55 @@ fn watch_pair_body(code: &str) -> String {
     json!({"code": code, "name": "Watch"}).to_string()
 }
 
+/// `(device_id, token)` of a `Paired` reply.
+fn paired_ids(reply: ServerMsg) -> (String, String) {
+    match reply {
+        ServerMsg::Paired {
+            device_id, token, ..
+        } => (device_id, token.0),
+        other => panic!("expected Paired, got {other:?}"),
+    }
+}
+
+/// An open pairing as the rig's admin helpers know it.
+fn rig_pairing(p: &KeyedPairing) -> Pairing {
+    Pairing {
+        pairing_id: p.pairing_id.clone(),
+        code: p.code.clone(),
+        server_url: p.server_url.clone(),
+        request_id: String::new(),
+    }
+}
+
+/// `conn`'s device, secured with a fresh code from `admin` (the primary's own
+/// socket: a secure issuer): the new, pending token.
+async fn secure_with_a_local_code(admin: &mut Conn, conn: &mut Conn) -> String {
+    let code = pair_start_keyed(admin, None).await.code;
+    new_token(rotate_on(conn, &code, None).await)
+}
+
+/// What a connection that presents `token` is told, and how it is closed:
+/// every frame the daemon sent (as text) and the close code. `pin` `None` is
+/// plaintext.
+async fn denial(port: u16, pin: Option<&str>, token: &str) -> (Vec<String>, Option<u16>) {
+    let mut conn = match pin {
+        Some(pin) => tls_ws(port, pin, Some(token)).await,
+        None => Conn::ws(port, Some(token)).await,
+    };
+    let _ = conn
+        .try_send_text(serde_json::to_string(&Conn::hello(&[], false)).unwrap())
+        .await;
+    let code = conn.expect_close().await;
+    (conn.raw.clone(), code)
+}
+
+/// A `WARN` line naming `device_id` is in the log.
+fn warned_about(device_id: &str) -> bool {
+    captured_logs()
+        .lines()
+        .any(|l| l.contains("WARN") && l.contains(device_id))
+}
+
 // ── 1. one port, chosen by the first byte ─────────────────────────────────────
 
 #[tokio::test]
@@ -139,29 +202,46 @@ async fn the_same_token_still_works_over_plaintext_and_one_device_may_use_both_a
 }
 
 #[tokio::test]
-async fn the_listener_offers_alpn_http_1_1_and_serves_a_tls_1_2_only_client() {
+async fn the_listener_offers_alpn_http_1_1_and_negotiates_tls_1_3() {
     let rig = Rig::new().await;
     let id = secure(&rig);
     let watch = mint_watch(&rig, "Watch");
+    // A client that offers both versions gets 1.3.
     let s = tls_stream(rig.ws_port, id.pin()).await.expect("TLS");
     assert_eq!(s.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    assert_eq!(
+        s.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
     drop(s);
 
-    let only_12 = client_config_for(id.pin(), &[&rustls::version::TLS12]);
-    let mut s12 = tls_stream_with(rig.ws_port, only_12, "127.0.0.1")
+    let only_13 = client_config_for(id.pin(), &[&rustls::version::TLS13]);
+    let mut s13 = tls_stream_with(rig.ws_port, only_13, "127.0.0.1")
         .await
-        .expect("TLS 1.2 is served");
-    assert_eq!(
-        s12.get_ref().1.protocol_version(),
-        Some(rustls::ProtocolVersion::TLSv1_2)
-    );
-    // And it carries a whole request.
-    s12.write_all(&post(SNAPSHOT, Some(&watch.token), "{}"))
+        .expect("TLS 1.3 is served");
+    s13.write_all(&post(SNAPSHOT, Some(&watch.token), "{}"))
         .await
         .unwrap();
-    let (raw, closed) = read_to_close(&mut s12, READ_TIMEOUT).await;
+    let (raw, closed) = read_to_close(&mut s13, READ_TIMEOUT).await;
     assert!(closed);
     assert_eq!(parse_response(raw).status, 200);
+}
+
+#[tokio::test]
+async fn a_tls_1_2_only_client_fails_the_handshake_and_the_listener_is_unharmed() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let only_12 = client_config_for(id.pin(), &[&rustls::version::TLS12]);
+    for _ in 0..3 {
+        let failed = tls_stream_with(rig.ws_port, only_12.clone(), "127.0.0.1").await;
+        assert!(failed.is_err(), "a TLS 1.2 handshake was completed");
+    }
+    // Nothing reached the daemon's request handling, and 1.3 still works.
+    assert!(!rig.hub.is_connected(&phone.device_id));
+    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+        .await
+        .expect("a TLS 1.3 client is served after the failures");
 }
 
 #[tokio::test]
@@ -246,7 +326,7 @@ async fn a_phone_pairs_over_tls_and_the_link_carries_the_pin_and_the_fingerprint
 }
 
 #[test]
-fn device_pair_prints_the_server_key_and_for_a_satellite_the_command_to_run_there() {
+fn device_pair_prints_the_server_key_and_for_a_satellite_both_commands_to_run_there() {
     let fp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM";
     let url = format!("nostromo://pair?v=1&host=100.64.0.7&port=47101&code=123456&fp={fp}");
     assert_eq!(
@@ -258,13 +338,21 @@ fn device_pair_prints_the_server_key_and_for_a_satellite_the_command_to_run_ther
         vec![
             "Server key: AE18 911D FE76 FBC9".to_string(),
             format!(
-                "On kobe, run: nostromo uplink pair --url wss://100.64.0.7:47101 --pin sha256/{fp} 123456"
+                "New satellite: nostromo uplink pair --url wss://100.64.0.7:47101 --pin sha256/{fp} 123456"
             ),
+            format!("Already enrolled: nostromo uplink secure --pin sha256/{fp} 123456"),
         ]
     );
     let bare = "nostromo://pair?v=1&host=100.64.0.7&port=47101&code=123456";
     assert!(pairing_key_lines(bare, None, None).is_empty());
     assert!(pairing_key_lines(bare, None, Some("kobe")).is_empty());
+}
+
+#[test]
+fn device_pair_says_secured_when_a_code_secures_a_device_or_a_satellite() {
+    let (line, exit) = outcome_report(PairOutcomeKind::Secured, Some("kobe"));
+    assert_eq!(line, "Secured kobe.");
+    assert_eq!(exit, nostromo::device_cli::EXIT_OK);
 }
 
 // ── 3. the watch's HTTP path over TLS ─────────────────────────────────────────
@@ -695,15 +783,24 @@ async fn a_426_counts_against_the_unauthenticated_upgrade_limit() {
     }
     // The 21st unauthenticated attempt from this address in the minute is
     // over the limit, even over TLS...
+    // (an address over the limit is closed before its TLS handshake, or
+    // answered 429 at the upgrade).
     let over = try_tls_ws(rig.ws_port, id.pin(), None, "/", &[])
         .await
         .err()
         .expect("over the upgrade limit");
-    assert_eq!(over.status(), Some(429), "{over:?}");
-    // ...and a paired device is not limited.
-    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+    assert!(
+        matches!(over, TlsFail::Tls(_)) || over.status() == Some(429),
+        "{over:?}"
+    );
+    // ...and while the address is over the limit even a paired device's TLS
+    // handshake is closed unanswered: the handshake is work the server does
+    // before it can see any token (S2).
+    let paired = try_tls_ws(rig.ws_port, id.pin(), Some(&phone.token), "/", &[])
         .await
-        .expect("a paired phone is served");
+        .err()
+        .expect("an address over the limit gets no TLS handshake");
+    assert!(matches!(paired, TlsFail::Tls(_)), "{paired:?}");
 }
 
 #[tokio::test]
@@ -726,14 +823,42 @@ async fn a_refused_plaintext_request_never_checks_its_token_so_a_pending_rotatio
 
 // ── 8. token rotation ─────────────────────────────────────────────────────────
 
+/// One rotation request straight at the hub, at the instant `now`, from a
+/// connection admitted with `admitted_token`.
+fn hub_rotate(
+    rig: &Rig,
+    device_id: &str,
+    admitted_token: &str,
+    secure: bool,
+    code: &str,
+    proof: Option<&str>,
+    now: Instant,
+) -> ServerMsg {
+    let admitted = token_hash(admitted_token);
+    rig.hub.rotate_token_at(
+        &RotateRequest {
+            request_id: "rq-1",
+            device_id,
+            admitted_token_hash: &admitted,
+            secure,
+            code,
+            proof,
+        },
+        now,
+        Utc::now(),
+    )
+}
+
 #[tokio::test]
 async fn a_rotate_over_plaintext_is_refused_tls_required_and_nothing_is_issued() {
     let rig = Rig::new().await;
-    let _id = secure(&rig);
+    let id = secure(&rig);
     let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
     let mut plain = rig.device(&phone.token, &[], vec![]).await;
     assert_eq!(
-        admin_error_reason(rotate_on(&mut plain).await),
+        admin_error_reason(rotate_on(&mut plain, &pairing.code, None).await),
         "tls_required"
     );
     plain.sync().await;
@@ -745,6 +870,16 @@ async fn a_rotate_over_plaintext_is_refused_tls_required_and_nothing_is_issued()
         record(&rig, &phone.device_id)
     );
     assert!(!plain.raw.iter().any(|r| r.contains("device_token_rotated")));
+    // The refusal came first: the code was not looked at, used up or counted.
+    let mut sock = tls_ws(rig.ws_port, id.pin(), None).await;
+    pairing_hello(&mut sock).await;
+    assert!(
+        matches!(
+            sock.pair_check(&pairing.code, None).await,
+            ServerMsg::PairOffer { .. }
+        ),
+        "a plaintext rotate used the code up"
+    );
 }
 
 #[tokio::test]
@@ -754,10 +889,11 @@ async fn a_rotate_over_tls_answers_that_connection_alone_and_the_old_token_works
     let id = secure(&rig);
     let phone = rig.mint_device("iPhone");
     let old = phone.token.clone();
+    let mut admin = rig.unix(vec![], false).await;
     let mut conn = tls_device(&rig, id.pin(), &old, vec![]).await;
     let mut sibling = tls_device(&rig, id.pin(), &old, vec![]).await;
 
-    let new = new_token(rotate_on(&mut conn).await);
+    let new = secure_with_a_local_code(&mut admin, &mut conn).await;
     assert_ne!(new, old);
     assert!(new.len() >= 32, "an unguessable token");
     // To that connection only.
@@ -785,7 +921,7 @@ async fn a_rotate_over_tls_answers_that_connection_alone_and_the_old_token_works
     tls_token_outcome(rig.ws_port, id.pin(), &old)
         .await
         .expect("old, TLS");
-    // The first use of the new one makes it the token...
+    // The first use of the new one over TLS makes it the token...
     tls_token_outcome(rig.ws_port, id.pin(), &new)
         .await
         .expect("the new token");
@@ -805,6 +941,921 @@ async fn a_rotate_over_tls_answers_that_connection_alone_and_the_old_token_works
     assert_eq!(rec["token_hash"], json!(token_hash(&new)), "{rec}");
     assert!(rec.get("pending_token_hash").is_none(), "{rec}");
     assert!(rec.get("pending_issued_at").is_none(), "{rec}");
+}
+
+#[tokio::test]
+async fn a_thief_with_the_old_token_cannot_rotate_it_and_is_dead_once_the_real_device_secures_itself(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    // Minted in the clear: its token is the one that may have been captured.
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+
+    // The thief connects over TLS (it needs no pin) and asks to rotate with no
+    // code, and with a guess.
+    let mut thief = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut thief, "", None).await),
+        "code_invalid"
+    );
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut thief, &wrong_code(&pairing.code), None).await),
+        "code_invalid"
+    );
+    assert!(
+        record(&rig, &phone.device_id)
+            .get("pending_token_hash")
+            .is_none(),
+        "a refused rotation issued a token"
+    );
+
+    // The real device, with the code the operator brought up, secures itself.
+    let mut device = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = new_token(rotate_on(&mut device, &pairing.code, None).await);
+    let real_new_token = tls_token_outcome(rig.ws_port, id.pin(), &new).await;
+    let old_token = tls_token_outcome(rig.ws_port, id.pin(), &phone.token).await;
+    assert_eq!(
+        (real_new_token, old_token),
+        (Ok(()), Err("unknown".to_string())),
+        "the thief's token must be dead and the device's new one must work"
+    );
+}
+
+/// `sat` relays a phone code; a thief with a phone's old token that rotates with
+/// it five times is told `issuer_not_secure` each time, and the code is
+/// neither used up nor counted against (five wrong tries would lock it out).
+async fn assert_a_relayed_code_is_not_secure_enough(
+    rig: &Rig,
+    pin: &str,
+    sat: &mut UplinkSat,
+    what: &str,
+) {
+    let relayed = sat.pair_start().await;
+    assert_eq!(relayed["type"], "device_pairing", "{what}: {relayed}");
+    let code = relayed["code"].as_str().expect("a code").to_string();
+    let phone = rig.mint_device(&format!("iPhone ({what})"));
+    let mut thief = tls_device(rig, pin, &phone.token, vec![]).await;
+    for n in 1..=ROTATE_LIMIT {
+        assert_eq!(
+            admin_error_reason(rotate_on(&mut thief, &code, None).await),
+            "issuer_not_secure",
+            "{what}: attempt {n}"
+        );
+    }
+    assert!(
+        record(rig, &phone.device_id)
+            .get("pending_token_hash")
+            .is_none(),
+        "{what}: a token was issued"
+    );
+    let mut sock = tls_ws(rig.ws_port, pin, None).await;
+    pairing_hello(&mut sock).await;
+    assert!(
+        matches!(
+            sock.pair_check(&code, None).await,
+            ServerMsg::PairOffer { .. }
+        ),
+        "{what}: the code was used up or locked out by a refusal that is neither"
+    );
+}
+
+#[tokio::test]
+async fn a_code_a_mac_relays_over_a_plaintext_uplink_is_issuer_not_secure_and_is_not_used_up() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    // The Mac's token is secured, but this connection is in the clear.
+    let (_, token) = enrol_satellite_as(
+        &rig,
+        "plain-mac",
+        Egress::Personal,
+        SatelliteAdmin::Full,
+        true,
+    );
+    let mut sat = UplinkSat::connect(&rig, None, "plain-mac", Egress::Personal, &token).await;
+    assert_a_relayed_code_is_not_secure_enough(&rig, id.pin(), &mut sat, "plaintext link").await;
+}
+
+#[tokio::test]
+async fn a_code_a_mac_relays_with_a_token_that_is_not_secured_is_issuer_not_secure_and_is_not_used_up(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    // Enrolled in the clear: its token may have been captured, whatever the
+    // link it uses today.
+    let (_, token) = enrol_satellite_as(
+        &rig,
+        "old-mac",
+        Egress::Personal,
+        SatelliteAdmin::Full,
+        false,
+    );
+    let mut sat =
+        UplinkSat::connect(&rig, Some(id.pin()), "old-mac", Egress::Personal, &token).await;
+    assert_a_relayed_code_is_not_secure_enough(&rig, id.pin(), &mut sat, "unsecured token").await;
+}
+
+#[tokio::test]
+async fn an_uplink_can_never_ask_for_a_satellite_enrolment_code() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let (_, token) = enrol_satellite_as(&rig, "kobe", Egress::Personal, SatelliteAdmin::Full, true);
+    let mut sat = UplinkSat::connect(&rig, Some(id.pin()), "kobe", Egress::Personal, &token).await;
+    let answer = sat.pair_start_for(Some("mars")).await;
+    assert_eq!(answer["type"], "device_admin_error", "{answer}");
+    assert_eq!(answer["reason"], "not_permitted_on_this_mac", "{answer}");
+    // A phone code, at this level, is the one thing it may ask for.
+    assert_eq!(sat.pair_start().await["type"], "device_pairing");
+}
+
+#[tokio::test]
+async fn the_issuer_of_a_code_hears_secured_with_the_devices_name_and_the_code_is_gone() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("Ada's iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    new_token(rotate_on(&mut conn, &pairing.code, None).await);
+
+    match admin
+        .outcome_of(&rig_pairing(&pairing), Duration::from_secs(2))
+        .await
+    {
+        ServerMsg::DevicePairOutcome {
+            outcome,
+            name,
+            kind,
+            replaced,
+            ..
+        } => {
+            assert_eq!(outcome, PairOutcomeKind::Secured);
+            assert_eq!(name.as_deref(), Some("Ada's iPhone"));
+            assert_eq!(kind, Some(DeviceKind::Iphone));
+            assert!(!replaced);
+        }
+        _ => unreachable!(),
+    }
+    // Used up: no second device can pair with it, and no second rotation.
+    let (reply, _) = rig
+        .redeem(&pairing.code, "Someone", DeviceKind::Iphone, false)
+        .await;
+    assert!(
+        matches!(
+            reply,
+            ServerMsg::PairRefused {
+                reason: PairRefusedReason::Invalid
+            }
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut conn, &pairing.code, None).await),
+        "code_invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_mac_relaying_a_code_over_a_secured_link_is_told_secured_and_the_code_is_gone() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let (_, token) = enrol_satellite_as(&rig, "kobe", Egress::Personal, SatelliteAdmin::Full, true);
+    let mut sat = UplinkSat::connect(&rig, Some(id.pin()), "kobe", Egress::Personal, &token).await;
+    let relayed = sat.pair_start().await;
+    assert_eq!(relayed["type"], "device_pairing", "{relayed}");
+    let code = relayed["code"].as_str().unwrap().to_string();
+    let pairing_id = relayed["pairing_id"].as_str().unwrap().to_string();
+
+    let phone = rig.mint_device("Ada's iPhone");
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = new_token(rotate_on(&mut conn, &code, None).await);
+
+    let outcome = sat.outcome_of(&pairing_id).await;
+    assert_eq!(outcome["outcome"], "secured", "{outcome}");
+    assert_eq!(outcome["name"], "Ada's iPhone", "{outcome}");
+    assert_eq!(outcome["kind"], "iphone", "{outcome}");
+    assert_eq!(outcome["replaced"], false, "{outcome}");
+    let (reply, _) = rig
+        .redeem(&code, "Someone", DeviceKind::Iphone, false)
+        .await;
+    assert!(
+        matches!(
+            reply,
+            ServerMsg::PairRefused {
+                reason: PairRefusedReason::Invalid
+            }
+        ),
+        "{reply:?}"
+    );
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the new token");
+}
+
+// ── 8a. a device that holds Act signs the rotation ────────────────────────────
+
+#[tokio::test]
+async fn an_act_device_needs_the_proof_of_its_key_and_a_refused_proof_leaves_the_code_open() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = act_phone(&rig, "Act iPhone");
+    let device_id = phone.minted.device_id.clone();
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.minted.token, vec![]).await;
+
+    // Right code, no proof.
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut conn, &pairing.code, None).await),
+        "proof_required"
+    );
+    // Right code, a proof that is not a signature at all; and one by another key.
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut conn, &pairing.code, Some("!!not-a-signature!!")).await),
+        "bad_proof"
+    );
+    let stranger = DeviceKey::new();
+    assert_eq!(
+        admin_error_reason(
+            rotate_signed(&mut conn, &stranger, &device_id, id.pin(), &pairing.code).await
+        ),
+        "bad_proof"
+    );
+    // None of them used the code up: the right proof with it rotates.
+    let new =
+        new_token(rotate_signed(&mut conn, &phone.key, &device_id, id.pin(), &pairing.code).await);
+    match admin
+        .outcome_of(&rig_pairing(&pairing), Duration::from_secs(2))
+        .await
+    {
+        ServerMsg::DevicePairOutcome { outcome, name, .. } => {
+            assert_eq!(outcome, PairOutcomeKind::Secured);
+            assert_eq!(name.as_deref(), Some("Act iPhone"));
+        }
+        _ => unreachable!(),
+    }
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the new token");
+}
+
+#[tokio::test]
+async fn a_proof_made_for_another_request_device_or_server_is_refused_bad_proof() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = act_phone(&rig, "Act iPhone");
+    let device_id = phone.minted.device_id.clone();
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.minted.token, vec![]).await;
+
+    let rid = request_id();
+    for (what, bytes) in [
+        (
+            "another request",
+            rotate_message(&device_id, "some-other-request", id.pin()),
+        ),
+        (
+            "another device",
+            rotate_message("dev_someone_else", &rid, id.pin()),
+        ),
+        (
+            "another server",
+            rotate_message(&device_id, &rid, WRONG_PIN),
+        ),
+    ] {
+        let proof = phone.key.sign(&bytes);
+        assert_eq!(
+            admin_error_reason(
+                rotate_with_id(&mut conn, &rid, &pairing.code, Some(proof.as_str())).await
+            ),
+            "bad_proof",
+            "{what}"
+        );
+    }
+    // The same key over the right bytes, under the same request id.
+    let proof = phone.key.sign(&rotate_message(&device_id, &rid, id.pin()));
+    new_token(rotate_with_id(&mut conn, &rid, &pairing.code, Some(proof.as_str())).await);
+}
+
+#[tokio::test]
+async fn a_device_without_act_ignores_a_proof() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    new_token(rotate_on(&mut conn, &pairing.code, Some("not-a-proof")).await);
+}
+
+// ── 8b. a satellite rotates with a code for its own host ──────────────────────
+
+#[tokio::test]
+async fn a_satellite_rotates_only_with_a_code_the_primary_started_for_its_own_host() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let (_, token) = enrol_satellite(&rig, "kobe", Egress::Personal);
+    let mut admin = rig.unix(vec![], false).await;
+    let for_mars = pair_start_keyed(&mut admin, Some("mars")).await;
+    let for_a_phone = pair_start_keyed(&mut admin, None).await;
+    let mut sat = UplinkSat::connect(&rig, Some(id.pin()), "kobe", Egress::Personal, &token).await;
+
+    // Another host's enrolment code, and a phone's code: wrong codes for kobe.
+    for (what, code) in [
+        ("a code for another host", &for_mars.code),
+        ("a phone's code", &for_a_phone.code),
+    ] {
+        let refused = sat.rotate(code, None).await;
+        assert_eq!(refused["type"], "device_admin_error", "{what}: {refused}");
+        assert_eq!(refused["reason"], "code_invalid", "{what}: {refused}");
+    }
+
+    // A code for kobe (the host name is matched without regard to case).
+    let for_kobe = pair_start_keyed(&mut admin, Some("Kobe")).await;
+    let answer = sat.rotate(&for_kobe.code, None).await;
+    assert_eq!(answer["type"], "device_token_rotated", "{answer}");
+    match admin
+        .outcome_of(&rig_pairing(&for_kobe), Duration::from_secs(2))
+        .await
+    {
+        ServerMsg::DevicePairOutcome {
+            outcome,
+            name,
+            kind,
+            ..
+        } => {
+            assert_eq!(outcome, PairOutcomeKind::Secured);
+            assert_eq!(name.as_deref(), Some("kobe"), "the satellite's own name");
+            assert_eq!(kind, Some(DeviceKind::Satellite));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_code_of_the_wrong_class_counts_as_a_wrong_try_and_five_lock_the_code_out() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let satellite_code = pair_start_keyed(&mut admin, Some("kobe")).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    // A phone with a satellite's code: `code_invalid`, five times.
+    for n in 1..=5 {
+        assert_eq!(
+            admin_error_reason(rotate_on(&mut conn, &satellite_code.code, None).await),
+            "code_invalid",
+            "attempt {n}"
+        );
+    }
+    match admin
+        .outcome_of(&rig_pairing(&satellite_code), Duration::from_secs(2))
+        .await
+    {
+        ServerMsg::DevicePairOutcome { outcome, .. } => {
+            assert_eq!(outcome, PairOutcomeKind::LockedOut)
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_code_that_expired_is_refused_code_expired() {
+    let rig = Rig::with_ttl(Duration::from_millis(300)).await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    // The issuer is told when it expires: no sleeping on the clock here.
+    match admin
+        .outcome_of(&rig_pairing(&pairing), Duration::from_secs(5))
+        .await
+    {
+        ServerMsg::DevicePairOutcome { outcome, .. } => {
+            assert_eq!(outcome, PairOutcomeKind::Expired)
+        }
+        _ => unreachable!(),
+    }
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut conn, &pairing.code, None).await),
+        "code_expired"
+    );
+}
+
+// ── 8c. who may ask, in what order, and how often ─────────────────────────────
+
+#[test]
+fn the_rotation_limit_is_five_an_hour() {
+    assert_eq!(ROTATE_LIMIT, 5);
+    assert_eq!(ROTATE_WINDOW, Duration::from_secs(60 * 60));
+}
+
+#[tokio::test]
+async fn the_sixth_rotate_request_in_an_hour_is_rate_limited_and_the_window_slides() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let other = rig.mint_device("Other iPhone");
+    let t = Instant::now();
+    let reason = |m: ServerMsg| admin_error_reason(m);
+
+    // Every request counts, whatever its outcome: here, five wrong codes.
+    for n in 1..=ROTATE_LIMIT {
+        assert_eq!(
+            reason(hub_rotate(
+                &rig,
+                &phone.device_id,
+                &phone.token,
+                true,
+                "",
+                None,
+                t
+            )),
+            "code_invalid",
+            "request {n}"
+        );
+    }
+    assert_eq!(
+        reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            true,
+            "",
+            None,
+            t + Duration::from_secs(10)
+        )),
+        "rate_limited"
+    );
+    // A request the limit itself refused is not counted: pile some on.
+    for _ in 0..20 {
+        assert_eq!(
+            reason(hub_rotate(
+                &rig,
+                &phone.device_id,
+                &phone.token,
+                true,
+                "",
+                None,
+                t + Duration::from_secs(30 * 60)
+            )),
+            "rate_limited"
+        );
+    }
+    // Another device has its own allowance.
+    assert_eq!(
+        reason(hub_rotate(
+            &rig,
+            &other.device_id,
+            &other.token,
+            true,
+            "",
+            None,
+            t
+        )),
+        "code_invalid"
+    );
+    // Just inside the hour: still limited. Past it: allowed again, though
+    // the refused requests above fall inside the window.
+    assert_eq!(
+        reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            true,
+            "",
+            None,
+            t + ROTATE_WINDOW - Duration::from_secs(1)
+        )),
+        "rate_limited"
+    );
+    assert_eq!(
+        reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            true,
+            "",
+            None,
+            t + ROTATE_WINDOW + Duration::from_secs(1)
+        )),
+        "code_invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_request_refused_for_plaintext_or_a_replaced_token_does_not_count_toward_the_limit() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let t = Instant::now();
+    for _ in 0..10 {
+        assert_eq!(
+            admin_error_reason(hub_rotate(
+                &rig,
+                &phone.device_id,
+                &phone.token,
+                false,
+                "",
+                None,
+                t
+            )),
+            "tls_required"
+        );
+        assert_eq!(
+            admin_error_reason(hub_rotate(
+                &rig,
+                &phone.device_id,
+                "a token that is not the current one",
+                true,
+                "",
+                None,
+                t
+            )),
+            "token_not_current"
+        );
+    }
+    for n in 1..=ROTATE_LIMIT {
+        assert_eq!(
+            admin_error_reason(hub_rotate(
+                &rig,
+                &phone.device_id,
+                &phone.token,
+                true,
+                "",
+                None,
+                t
+            )),
+            "code_invalid",
+            "request {n}: the refusals before the limit were counted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_checks_answer_in_order_tls_then_the_current_token_then_the_rate() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let t = Instant::now();
+    // Not TLS, and not the current token, and (below) over the limit: TLS first.
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            "not current",
+            false,
+            "123456",
+            None,
+            t
+        )),
+        "tls_required"
+    );
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            "not current",
+            true,
+            "123456",
+            None,
+            t
+        )),
+        "token_not_current"
+    );
+    for _ in 0..ROTATE_LIMIT {
+        let _ = hub_rotate(&rig, &phone.device_id, &phone.token, true, "", None, t);
+    }
+    // Over the limit: a stale token is still told so, before the rate.
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            "not current",
+            true,
+            "123456",
+            None,
+            t
+        )),
+        "token_not_current"
+    );
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            false,
+            "123456",
+            None,
+            t
+        )),
+        "tls_required"
+    );
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            true,
+            "123456",
+            None,
+            t
+        )),
+        "rate_limited"
+    );
+}
+
+#[tokio::test]
+async fn an_act_devices_proof_is_judged_before_its_code_and_after_the_rate() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "Act iPhone");
+    let token = &phone.minted.token;
+    let device_id = &phone.minted.device_id;
+    let t = Instant::now();
+    // A wrong code with no proof, and with a junk one: the proof is what is
+    // wrong first (so a bad proof can never use a code up).
+    assert_eq!(
+        admin_error_reason(hub_rotate(&rig, device_id, token, true, "000000", None, t)),
+        "proof_required"
+    );
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            device_id,
+            token,
+            true,
+            "000000",
+            Some("junk"),
+            t
+        )),
+        "bad_proof"
+    );
+    for _ in 0..(ROTATE_LIMIT - 2) {
+        let _ = hub_rotate(&rig, device_id, token, true, "000000", None, t);
+    }
+    assert_eq!(
+        admin_error_reason(hub_rotate(&rig, device_id, token, true, "000000", None, t)),
+        "rate_limited",
+        "the limit comes before the proof"
+    );
+}
+
+#[tokio::test]
+async fn a_rotate_from_a_connection_admitted_on_a_replaced_token_is_refused_token_not_current() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = pair_start_keyed(&mut admin, None).await;
+    // The device's token is replaced (a pending one is presented over TLS)...
+    let new = rig
+        .registry
+        .rotate_token_at(&phone.device_id, Utc::now())
+        .unwrap();
+    assert_eq!(
+        rig.registry.validate_at(&new, Utc::now(), true),
+        nostromo::ipc::devices::TokenCheck::Active {
+            id: phone.device_id.clone()
+        }
+    );
+    // ...and a session that was admitted before that asks to rotate: refused,
+    // even with a good code (which it does not use up).
+    let t = Instant::now();
+    assert_eq!(
+        admin_error_reason(hub_rotate(
+            &rig,
+            &phone.device_id,
+            &phone.token,
+            true,
+            &pairing.code,
+            None,
+            t
+        )),
+        "token_not_current"
+    );
+    // The session on the new token may, with the same code.
+    assert!(matches!(
+        hub_rotate(&rig, &phone.device_id, &new, true, &pairing.code, None, t),
+        ServerMsg::DeviceTokenRotated { .. }
+    ));
+}
+
+// ── 8d. what happens to the token a rotation replaces ─────────────────────────
+
+#[tokio::test]
+async fn a_live_session_on_the_old_token_is_closed_4002_with_no_unauthorized_when_the_new_one_is_used(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let mut thief = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let mut thief_in_the_clear = rig.device(&phone.token, &[], vec![]).await;
+    let mut real = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = secure_with_a_local_code(&mut admin, &mut real).await;
+
+    // Until the new token is used, the sessions on the old one carry on.
+    thief.sync().await;
+    thief_in_the_clear.sync().await;
+    assert_eq!((thief.closed, thief_in_the_clear.closed), (None, None));
+
+    let mut promoted = tls_device(&rig, id.pin(), &new, vec![]).await;
+    for (what, conn) in [
+        ("the thief over TLS", &mut thief),
+        ("the thief in the clear", &mut thief_in_the_clear),
+        ("the real device's own old session", &mut real),
+    ] {
+        assert_eq!(
+            conn.expect_close_within(READ_TIMEOUT).await,
+            Some(CLOSE_TOKEN_REPLACED),
+            "{what}"
+        );
+        assert!(
+            !conn.raw.iter().any(|r| r.contains("unauthorized")),
+            "{what} was told Unauthorized, which a device reads as unpaired: {:?}",
+            conn.raw
+        );
+    }
+    // The session on the new token is untouched.
+    promoted.sync().await;
+    assert_eq!(promoted.closed, None);
+    assert_eq!(
+        CLOSE_TOKEN_REPLACED,
+        nostromo::ipc::ws::CLOSE_TOKEN_REPLACED
+    );
+}
+
+#[tokio::test]
+async fn a_pending_token_presented_over_plaintext_is_answered_unknown_dropped_and_never_promoted() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let pending = secure_with_a_local_code(&mut admin, &mut conn).await;
+
+    // It crossed the network in the clear: answered like any unknown token.
+    let (frames, closed) = denial(rig.ws_port, None, &pending).await;
+    assert_eq!(closed, Some(CLOSE_UNAUTHORIZED));
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&frames[0]).unwrap(),
+        json!({"type": "unauthorized", "reason": "unknown"})
+    );
+    // The old token is still the token; the pending one is gone for good.
+    let rec = record(&rig, &phone.device_id);
+    assert_eq!(rec["token_hash"], json!(token_hash(&phone.token)), "{rec}");
+    assert!(rec.get("pending_token_hash").is_none(), "{rec}");
+    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+        .await
+        .expect("the old token still works");
+    assert_eq!(
+        tls_token_outcome(rig.ws_port, id.pin(), &pending).await,
+        Err("unknown".to_string()),
+        "a pending token that crossed the network in the clear was promoted"
+    );
+    assert!(
+        warned_about(&phone.device_id),
+        "no warning about a rotated token seen in the clear"
+    );
+    assert!(
+        !captured_logs().contains(&pending),
+        "the pending token was logged"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_token_is_answered_exactly_like_an_unknown_one_and_flags_the_device_without_revoking_it(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![Topic::Devices], false).await;
+    let mut real = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = secure_with_a_local_code(&mut admin, &mut real).await;
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the new token is promoted");
+
+    // The old token, over TLS and over plaintext, is answered exactly like a
+    // token nobody was ever issued: the same frames, the same close code.
+    let never = "this-token-was-never-issued-0123456789abcdefg";
+    for pin in [Some(id.pin()), None] {
+        let (never_frames, never_close) = denial(rig.ws_port, pin, never).await;
+        let (old_frames, old_close) = denial(rig.ws_port, pin, &phone.token).await;
+        assert_eq!(old_frames, never_frames, "pin: {}", pin.is_some());
+        assert_eq!(old_close, never_close);
+        assert_eq!(old_close, Some(CLOSE_UNAUTHORIZED));
+        assert!(
+            old_frames
+                .iter()
+                .any(|f| f.contains(r#""reason":"unknown""#)),
+            "{old_frames:?}"
+        );
+    }
+
+    // It is flagged on the device list and in the `devices` broadcast, still
+    // active, and the real device is unaffected.
+    admin
+        .next_matching("a devices frame carrying the flag", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.old_token_seen_at.is_some()))
+        })
+        .await;
+    let (devices, _) = admin.device_list().await;
+    let row = named(&devices, "iPhone");
+    assert!(row.old_token_seen_at.is_some(), "{row:?}");
+    assert_eq!(row.revoked_at, None);
+    assert_eq!(
+        rig.registry.standing(&phone.device_id),
+        Some(DeviceStanding::Active)
+    );
+    assert!(record(&rig, &phone.device_id)["old_token_seen_at"].is_string());
+    let listed = admin
+        .raw
+        .iter()
+        .rev()
+        .find(|r| r.contains("\"devices\"") && r.contains("old_token_seen_at"));
+    assert!(listed.is_some(), "the devices frame never carried the flag");
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the real device's token still works");
+
+    // A warning with the device, and neither the token nor its hash.
+    assert!(
+        warned_about(&phone.device_id),
+        "no warning about the replaced token"
+    );
+    let logs = captured_logs();
+    for secret in [
+        phone.token.clone(),
+        token_hash(&phone.token),
+        new,
+        token_hash(never),
+    ] {
+        assert!(!logs.contains(&secret), "a token or its hash was logged");
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_pending_token_is_refused_like_an_unknown_one_and_the_next_rotation_clears_the_flag(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let first = secure_with_a_local_code(&mut admin, &mut conn).await;
+    let second = secure_with_a_local_code(&mut admin, &mut conn).await;
+    assert_ne!(first, second);
+
+    let never = "this-token-was-never-issued-0123456789abcdefg";
+    let (never_frames, never_close) = denial(rig.ws_port, Some(id.pin()), never).await;
+    let (first_frames, first_close) = denial(rig.ws_port, Some(id.pin()), &first).await;
+    assert_eq!((first_frames, first_close), (never_frames, never_close));
+    assert!(record(&rig, &phone.device_id)["old_token_seen_at"].is_string());
+    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+        .await
+        .expect("the current token is unaffected");
+
+    // A successful rotation clears the flag.
+    secure_with_a_local_code(&mut admin, &mut conn).await;
+    assert!(
+        record(&rig, &phone.device_id)
+            .get("old_token_seen_at")
+            .is_none(),
+        "{}",
+        record(&rig, &phone.device_id)
+    );
+    tls_token_outcome(rig.ws_port, id.pin(), &second)
+        .await
+        .expect_err("the second pending token was replaced by the third");
+}
+
+#[tokio::test]
+async fn a_second_rotate_replaces_the_first_pending_token() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![], false).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let first = secure_with_a_local_code(&mut admin, &mut conn).await;
+    let second = secure_with_a_local_code(&mut admin, &mut conn).await;
+    assert_ne!(first, second);
+
+    assert_eq!(
+        tls_token_outcome(rig.ws_port, id.pin(), &first).await,
+        Err("unknown".to_string())
+    );
+    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+        .await
+        .expect("the old token, still");
+    tls_token_outcome(rig.ws_port, id.pin(), &second)
+        .await
+        .expect("the second token");
+    assert_eq!(
+        tls_token_outcome(rig.ws_port, id.pin(), &phone.token).await,
+        Err("unknown".to_string())
+    );
 }
 
 #[tokio::test]
@@ -830,6 +1881,10 @@ async fn a_rotated_token_unused_for_a_day_is_dropped_and_the_old_one_still_works
     tls_token_outcome(rig.ws_port, id.pin(), &stale.token)
         .await
         .expect("the old token outlives a dropped rotation");
+    // Dropped, not replaced: presenting it did not flag the device.
+    assert!(record(&rig, &stale.device_id)
+        .get("old_token_seen_at")
+        .is_none());
     // Control: 23 hours is within the day.
     tls_token_outcome(rig.ws_port, id.pin(), &fresh_new)
         .await
@@ -837,57 +1892,49 @@ async fn a_rotated_token_unused_for_a_day_is_dropped_and_the_old_one_still_works
 }
 
 #[tokio::test]
-async fn a_second_rotate_replaces_the_first_pending_token() {
+async fn a_revoke_ends_the_old_the_pending_and_the_replaced_token_together() {
     let rig = Rig::new().await;
     let id = secure(&rig);
     let phone = rig.mint_device("iPhone");
-    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
-    let first = new_token(rotate_on(&mut conn).await);
-    let second = new_token(rotate_on(&mut conn).await);
-    assert_ne!(first, second);
-
-    assert_eq!(
-        tls_token_outcome(rig.ws_port, id.pin(), &first).await,
-        Err("unknown".to_string())
-    );
-    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
-        .await
-        .expect("the old token, still");
-    tls_token_outcome(rig.ws_port, id.pin(), &second)
-        .await
-        .expect("the second token");
-    assert_eq!(
-        tls_token_outcome(rig.ws_port, id.pin(), &phone.token).await,
-        Err("unknown".to_string())
-    );
-}
-
-#[tokio::test]
-async fn a_revoke_ends_the_old_and_the_pending_token_together() {
-    let rig = Rig::new().await;
-    let id = secure(&rig);
-    let phone = rig.mint_device("iPhone");
-    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
-    let pending = new_token(rotate_on(&mut conn).await);
     let mut admin = rig.unix(vec![], false).await;
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let replaced = secure_with_a_local_code(&mut admin, &mut conn).await;
+    tls_token_outcome(rig.ws_port, id.pin(), &replaced)
+        .await
+        .expect("promoted");
+    // The old token is now replaced; show it once so the device is flagged.
+    let _ = tls_token_outcome(rig.ws_port, id.pin(), &phone.token).await;
+    assert!(record(&rig, &phone.device_id)["old_token_seen_at"].is_string());
+    let mut conn = tls_device(&rig, id.pin(), &replaced, vec![]).await;
+    let pending = secure_with_a_local_code(&mut admin, &mut conn).await;
+
     assert!(matches!(
         admin.revoke(&phone.device_id).await,
         ServerMsg::DeviceRevoked { .. }
     ));
-
     assert_eq!(
-        plain_token_outcome(rig.ws_port, &phone.token).await,
+        plain_token_outcome(rig.ws_port, &replaced).await,
         Err("revoked".to_string())
     );
-    assert!(
-        tls_token_outcome(rig.ws_port, id.pin(), &pending)
-            .await
-            .is_err(),
-        "a pending token outlived the revoke"
-    );
-    assert!(record(&rig, &phone.device_id)
-        .get("pending_token_hash")
-        .is_none());
+    for (what, token) in [
+        ("the pending one", &pending),
+        ("the replaced one", &phone.token),
+    ] {
+        assert!(
+            tls_token_outcome(rig.ws_port, id.pin(), token)
+                .await
+                .is_err(),
+            "{what} outlived the revoke"
+        );
+    }
+    let rec = record(&rig, &phone.device_id);
+    for key in [
+        "pending_token_hash",
+        "superseded_token_hashes",
+        "old_token_seen_at",
+    ] {
+        assert!(rec.get(key).is_none(), "{key} outlived the revoke: {rec}");
+    }
 }
 
 #[tokio::test]
@@ -896,8 +1943,9 @@ async fn a_phone_rotates_only_its_own_token() {
     let id = secure(&rig);
     let mine = rig.mint_device("Ada's iPhone");
     let theirs = rig.mint_device("Bo's iPhone");
+    let mut admin = rig.unix(vec![], false).await;
     let mut conn = tls_device(&rig, id.pin(), &mine.token, vec![]).await;
-    let new = new_token(rotate_on(&mut conn).await);
+    let new = secure_with_a_local_code(&mut admin, &mut conn).await;
 
     assert!(record(&rig, &theirs.device_id)
         .get("pending_token_hash")
@@ -952,18 +2000,20 @@ async fn a_satellite_rotates_its_own_token_over_tls_and_is_refused_over_plaintex
     let rig = Rig::new().await;
     let id = secure(&rig);
     let (sat_id, token) = enrol_satellite(&rig, "kobe", Egress::Personal);
+    let mut admin = rig.unix(vec![], false).await;
     let rig_ref = &rig;
     let gone = move || !rig_ref.hub.router().is_connected("kobe");
 
     let mut plain = UplinkSat::connect(&rig, None, "kobe", Egress::Personal, &token).await;
-    let refused = plain.rotate().await;
+    let refused = plain.rotate("123456", None).await;
     assert_eq!(refused["type"], "device_admin_error", "{refused}");
     assert_eq!(refused["reason"], "tls_required", "{refused}");
     plain.close().await;
     Rig::wait_until("the plaintext uplink to go", gone).await;
 
+    let code = pair_start_keyed(&mut admin, Some("kobe")).await.code;
     let mut sat = UplinkSat::connect(&rig, Some(id.pin()), "kobe", Egress::Personal, &token).await;
-    let answer = sat.rotate().await;
+    let answer = sat.rotate(&code, None).await;
     assert_eq!(answer["type"], "device_token_rotated", "{answer}");
     let new = answer["token"].as_str().expect("a token").to_string();
     assert_ne!(new, token);
@@ -980,6 +2030,122 @@ async fn a_satellite_rotates_its_own_token_over_tls_and_is_refused_over_plaintex
         Err("unknown".to_string())
     );
     again.close().await;
+}
+
+// ── 8e. token_secured: what "Secure" means ────────────────────────────────────
+
+fn secured_in_registry(rig: &Rig, id: &str) -> bool {
+    let (devices, hosts) = rig.registry.summaries(|_| false);
+    devices
+        .iter()
+        .chain(hosts.iter())
+        .find(|d| d.id == id)
+        .unwrap_or_else(|| panic!("{id} listed"))
+        .token_secured
+}
+
+#[tokio::test]
+async fn a_device_paired_over_tls_is_token_secured_and_one_paired_in_the_clear_is_not() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let mut admin = rig.unix(vec![], false).await;
+
+    let over_tls = pair_start_keyed(&mut admin, None).await;
+    let (tls_id, _) = paired_ids(tls_redeem(&rig, id.pin(), &over_tls.code, "Over TLS").await);
+    let in_the_clear = pair_start_keyed(&mut admin, None).await;
+    let (plain_id, _) = paired_ids(
+        rig.redeem(
+            &in_the_clear.code,
+            "In the clear",
+            DeviceKind::Iphone,
+            false,
+        )
+        .await
+        .0,
+    );
+
+    assert!(secured_in_registry(&rig, &tls_id));
+    assert!(!secured_in_registry(&rig, &plain_id));
+    assert_eq!(record(&rig, &tls_id)["token_secured"], json!(true));
+    assert!(record(&rig, &plain_id).get("token_secured").is_none());
+    let (devices, _) = admin.device_list().await;
+    assert!(named(&devices, "Over TLS").token_secured);
+    assert!(!named(&devices, "In the clear").token_secured);
+}
+
+#[tokio::test]
+async fn a_watch_paired_over_tls_is_token_secured_and_one_paired_in_the_clear_is_not() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let mut admin = rig.unix(vec![], false).await;
+    let over_tls = admin.pair_start(None).await;
+    let resp = tls_exchange(
+        rig.ws_port,
+        id.pin(),
+        &post(PAIR, None, &watch_pair_body(&over_tls.code)),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let tls_watch = resp.json()["device_id"].as_str().unwrap().to_string();
+
+    let in_the_clear = admin.pair_start(None).await;
+    let resp = http_pair(rig.ws_port, &in_the_clear.code, "Watch").await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let plain_watch = resp.json()["device_id"].as_str().unwrap().to_string();
+
+    assert!(secured_in_registry(&rig, &tls_watch));
+    assert!(!secured_in_registry(&rig, &plain_watch));
+}
+
+#[tokio::test]
+async fn a_rotation_secures_the_token_and_the_secured_token_seen_in_the_clear_loses_it_with_a_warning(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![Topic::Devices], false).await;
+    assert!(!secured_in_registry(&rig, &phone.device_id));
+    let mut conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = secure_with_a_local_code(&mut admin, &mut conn).await;
+    assert!(
+        !secured_in_registry(&rig, &phone.device_id),
+        "a pending token is not yet the token"
+    );
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("promoted over TLS");
+    assert!(secured_in_registry(&rig, &phone.device_id));
+    assert_eq!(record(&rig, &phone.device_id)["token_secured"], json!(true));
+    // The promotion is broadcast (frames from before it may still be in flight).
+    admin
+        .next_matching("a devices frame that says it is secure", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.name == "iPhone" && d.token_secured))
+        })
+        .await;
+    let mut lister = rig.unix(vec![], false).await;
+    let (devices, _) = lister.device_list().await;
+    assert!(named(&devices, "iPhone").token_secured);
+
+    // In the clear it is still served (require_tls is off), and no longer secure.
+    plain_token_outcome(rig.ws_port, &new)
+        .await
+        .expect("served in the clear");
+    admin
+        .next_matching("a devices frame that says it is not secure", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.name == "iPhone" && !d.token_secured))
+        })
+        .await;
+    assert!(!secured_in_registry(&rig, &phone.device_id));
+    assert!(record(&rig, &phone.device_id)
+        .get("token_secured")
+        .is_none());
+    assert!(
+        warned_about(&phone.device_id),
+        "no warning that a secured token was used in the clear"
+    );
+    assert!(!captured_logs().contains(&new), "the token was logged");
 }
 
 // ── 9. last_transport ─────────────────────────────────────────────────────────
@@ -1076,7 +2242,8 @@ async fn a_watch_and_a_satellite_are_recorded_by_how_they_came_in() {
     assert_eq!(of(&hosts, &sat_id), Some(LastTransport::Tls));
 }
 
-fn summary(name: &str, transport: Option<&str>) -> DeviceSummary {
+/// A row of the `devices` frame. `seen`: it has connected before.
+fn summary(name: &str, seen: bool, secured: bool, old_token_seen: Option<&str>) -> DeviceSummary {
     let mut v = json!({
         "id": format!("dev_{name}"),
         "name": name,
@@ -1084,27 +2251,27 @@ fn summary(name: &str, transport: Option<&str>) -> DeviceSummary {
         "paired_at": "2026-11-20T10:00:00Z",
         "tier": "watch",
     });
-    if let Some(t) = transport {
-        v["last_transport"] = json!(t);
+    if seen {
+        v["last_seen_at"] = json!("2026-11-25T09:30:00Z");
+        // The transport of the last connection is diagnostic: it says nothing
+        // about whether the token is secure.
+        v["last_transport"] = json!("tls");
+    }
+    if secured {
+        v["token_secured"] = json!(true);
+    }
+    if let Some(at) = old_token_seen {
+        v["old_token_seen_at"] = json!(at);
     }
     serde_json::from_value(v).unwrap()
 }
 
 #[test]
-fn device_list_prints_a_connection_column_secure_not_secure_or_a_dash() {
-    assert_eq!(connection_cell(Some(LastTransport::Tls)), "Secure");
-    assert_eq!(connection_cell(Some(LastTransport::Plain)), "Not secure");
-    assert_eq!(connection_cell(None), "—");
-    assert_ne!(
-        connection_cell(Some(LastTransport::Unknown)),
-        "Secure",
-        "a transport this build does not know is never called secure"
-    );
-
+fn device_list_prints_a_security_column_secure_not_secure_or_a_dash() {
     let devices = vec![
-        summary("Tokyo", Some("tls")),
-        summary("Kitchen", Some("plain")),
-        summary("Drawer", None),
+        summary("Tokyo", true, true, None),
+        summary("Kitchen", true, false, None),
+        summary("Drawer", false, false, None),
     ];
     let now: chrono::DateTime<Utc> = "2026-11-25T10:00:00Z".parse().unwrap();
     let out = format_device_list(&devices, &[], false, now);
@@ -1117,13 +2284,67 @@ fn device_list_prints_a_connection_column_secure_not_secure_or_a_dash() {
     };
     let header = out.lines().next().unwrap().trim_end();
     assert!(header.starts_with("NAME"), "{out}");
-    assert!(header.ends_with("CONNECTION"), "the last column: {out}");
+    assert!(
+        header.to_uppercase().ends_with("SECURITY"),
+        "the last column is Security: {out}"
+    );
+    assert!(!header.to_uppercase().contains("CONNECTION"), "{out}");
     assert!(
         line("Tokyo").ends_with("Secure") && !line("Tokyo").ends_with("Not secure"),
         "{out}"
     );
     assert!(line("Kitchen").ends_with("Not secure"), "{out}");
     assert!(line("Drawer").ends_with('—'), "{out}");
+}
+
+#[test]
+fn a_device_connected_over_tls_with_a_token_minted_in_the_clear_is_not_called_secure() {
+    // `last_transport` is "tls" on this row (summary() sets it), but its token
+    // was never secured: "Secure" is `token_secured`.
+    let devices = vec![summary("Phone", true, false, None)];
+    let now: chrono::DateTime<Utc> = "2026-11-25T10:00:00Z".parse().unwrap();
+    let out = format_device_list(&devices, &[], false, now);
+    let row = out
+        .lines()
+        .find(|l| l.starts_with("Phone"))
+        .unwrap()
+        .trim_end();
+    assert!(row.ends_with("Not secure"), "{out}");
+}
+
+#[test]
+fn device_list_flags_an_old_token_that_turned_up_after_the_device_was_secured() {
+    let devices = vec![
+        summary("Ada's iPhone", true, true, Some("2026-11-26T08:00:00Z")),
+        summary("Bo's iPhone", true, true, None),
+    ];
+    let now: chrono::DateTime<Utc> = "2026-11-26T10:00:00Z".parse().unwrap();
+    let out = format_device_list(&devices, &[], false, now);
+    let flags: Vec<&str> = out.lines().filter(|l| l.starts_with("! ")).collect();
+    assert_eq!(flags.len(), 1, "one flag, for the one row: {out}");
+    let flag = flags[0];
+    assert!(
+        flag.starts_with("! Ada's iPhone: an old token was used "),
+        "{flag}"
+    );
+    assert!(
+        flag.ends_with(
+            ", after it was secured. If Ada's iPhone still works, nothing to do; \
+             if it stopped working, remove it and pair it again."
+        ),
+        "{flag}"
+    );
+    let when = flag
+        .strip_prefix("! Ada's iPhone: an old token was used ")
+        .and_then(|r| {
+            r.strip_suffix(
+                ", after it was secured. If Ada's iPhone still works, nothing to do; \
+                 if it stopped working, remove it and pair it again.",
+            )
+        })
+        .unwrap();
+    assert!(!when.trim().is_empty(), "the line says when: {flag}");
+    assert!(!out.contains("Bo's iPhone: an old token"), "{out}");
 }
 
 // ── 11. with no identity, nothing claims TLS ──────────────────────────────────
@@ -1224,6 +2445,10 @@ async fn with_the_identity_loaded_every_transport_says_tls_v1_and_no_welcome_car
 
 // ── 12. privacy ───────────────────────────────────────────────────────────────
 
+/// What a TLS 1.2-only client sends in the clear on its way to being refused:
+/// the server name it asks for. Distinctive, so a log line holding it is found.
+const SNI_CANARY: &str = "sni-canary-7f3a.example";
+
 #[tokio::test]
 async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
     let rig = Rig::new().await;
@@ -1236,15 +2461,65 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
     let token = paired_token(tls_redeem(&rig, id.pin(), &pairing.code, "Ada's iPhone").await);
 
     // A refused and a granted rotation, and the first use of the new token.
+    let mut codes = vec![pairing.code.clone()];
     let mut plain = rig.device(&token, &[], vec![]).await;
+    let for_plaintext = pair_start_keyed(&mut admin, None).await;
+    codes.push(for_plaintext.code.clone());
     assert_eq!(
-        admin_error_reason(rotate_on(&mut plain).await),
+        admin_error_reason(rotate_on(&mut plain, &for_plaintext.code, None).await),
         "tls_required"
     );
     let mut conn = tls_device(&rig, id.pin(), &token, vec![]).await;
-    let rotated = new_token(rotate_on(&mut conn).await);
+    let guess = wrong_code(&for_plaintext.code);
+    codes.push(guess.clone());
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut conn, &guess, None).await),
+        "code_invalid"
+    );
+    let granted = pair_start_keyed(&mut admin, None).await;
+    codes.push(granted.code.clone());
+    let rotated = new_token(rotate_on(&mut conn, &granted.code, None).await);
     // The first use of the rotated token (a full handshake: Hello, Subscribe).
     let mut conn = tls_device(&rig, id.pin(), &rotated, vec![]).await;
+    // The old token turning up again, over TLS and in the clear.
+    for pin in [Some(id.pin()), None] {
+        let (_, closed) = denial(rig.ws_port, pin, &token).await;
+        assert_eq!(closed, Some(CLOSE_UNAUTHORIZED));
+    }
+
+    // An Act device: a proof refused, then a proof granted.
+    let act = act_phone(&rig, "Act iPhone");
+    let mut act_conn = tls_device(&rig, id.pin(), &act.minted.token, vec![]).await;
+    let for_act = pair_start_keyed(&mut admin, None).await;
+    codes.push(for_act.code.clone());
+    let stranger = DeviceKey::new();
+    let bad_rid = request_id();
+    let bad_proof = stranger.sign(&rotate_message(&act.minted.device_id, &bad_rid, id.pin()));
+    assert_eq!(
+        admin_error_reason(
+            rotate_with_id(
+                &mut act_conn,
+                &bad_rid,
+                &for_act.code,
+                Some(bad_proof.as_str())
+            )
+            .await
+        ),
+        "bad_proof"
+    );
+    let good_rid = request_id();
+    let good_proof = act
+        .key
+        .sign(&rotate_message(&act.minted.device_id, &good_rid, id.pin()));
+    let act_rotated = new_token(
+        rotate_with_id(
+            &mut act_conn,
+            &good_rid,
+            &for_act.code,
+            Some(good_proof.as_str()),
+        )
+        .await,
+    );
 
     // A frame with text, and one that does not decode.
     conn.send_text(
@@ -1259,6 +2534,7 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
 
     // A watch, paired and read over TLS.
     let watch_pairing = admin.pair_start(None).await;
+    codes.push(watch_pairing.code.clone());
     let resp = tls_exchange(
         rig.ws_port,
         id.pin(),
@@ -1274,6 +2550,13 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
     .await;
     assert_eq!(snap.status, 200);
 
+    // Ten clients that cannot speak TLS 1.3 and say who they want to talk to.
+    let only_12 = client_config_for(id.pin(), &[&rustls::version::TLS12]);
+    for _ in 0..10 {
+        let failed = tls_stream_with(rig.ws_port, only_12.clone(), SNI_CANARY).await;
+        assert!(failed.is_err(), "a TLS 1.2 handshake was completed");
+    }
+
     let logs = captured_logs();
     assert!(
         logs.contains(&format!(
@@ -1286,11 +2569,20 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
     for (what, secret) in [
         ("the phone's token", &token),
         ("the rotated token", &rotated),
+        ("the Act device's rotated token", &act_rotated),
         ("the watch's token", &watch_token),
+        ("a good proof", &good_proof),
+        ("a refused proof", &bad_proof),
     ] {
         assert!(!logs.contains(secret.as_str()), "{what} was logged");
     }
-    for code in [&pairing.code, &watch_pairing.code] {
+    for hashed in [&token, &rotated, &act_rotated] {
+        assert!(
+            !logs.contains(&token_hash(hashed)),
+            "a token hash was logged"
+        );
+    }
+    for code in &codes {
         assert!(
             !contains_digit_run(&logs, code),
             "a pairing code was logged"
@@ -1301,4 +2593,190 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
         !logs.contains("DECODE-MARKER"),
         "decode-error text was logged"
     );
+    // The `log` crate is bridged and TRACE is on, and still: rustls says nothing
+    // about clients that fail the handshake, and a server name is no one's to log.
+    let rustls_lines: Vec<&str> = logs.lines().filter(|l| l.contains("rustls")).collect();
+    assert!(rustls_lines.is_empty(), "rustls lines: {rustls_lines:?}");
+    assert!(
+        !logs.contains("sni-canary"),
+        "a client's server name was logged"
+    );
+}
+
+// ── S2. a handshake counts against the address ────────────────────────────────
+
+/// Complete a TLS handshake and close without sending a request.
+async fn bare_handshake(port: u16, pin: &str) {
+    drop(tls_stream(port, pin).await);
+}
+
+#[tokio::test]
+async fn thirty_bare_tls_handshakes_from_one_address_use_up_its_unauthenticated_allowance() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    for _ in 0..30 {
+        bare_handshake(rig.ws_port, id.pin()).await;
+    }
+    // An unauthenticated TLS upgrade from that address is refused: either the
+    // connection is closed before the handshake, or it is told 429.
+    let refused = try_tls_ws(rig.ws_port, id.pin(), None, "/", &[])
+        .await
+        .err()
+        .expect("an unauthenticated upgrade from a hammering address was served");
+    assert!(
+        matches!(refused, TlsFail::Tls(_)) || refused.status() == Some(429),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_paired_tls_upgrade_is_served_after_one_bare_handshake_from_its_address() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    bare_handshake(rig.ws_port, id.pin()).await;
+    tls_token_outcome(rig.ws_port, id.pin(), &phone.token)
+        .await
+        .expect("a paired device is served");
+    // And an unauthenticated one too: one handshake is nowhere near the limit.
+    let mut sock = tls_ws(rig.ws_port, id.pin(), None).await;
+    assert!(has_tls_feature(&pairing_hello(&mut sock).await));
+}
+
+#[tokio::test]
+async fn a_second_address_is_not_held_to_the_first_ones_bare_handshakes() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let other: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    // macOS answers only for 127.0.0.1: nothing to test there (Linux, where the
+    // sandbox and CI run, answers for the whole of 127/8).
+    let Some(probe) = tls_stream_from(rig.ws_port, id.pin(), other).await else {
+        eprintln!("skipped: this host cannot bind the source address 127.0.0.2");
+        return;
+    };
+    drop(probe.expect("a handshake from 127.0.0.2"));
+    for _ in 0..30 {
+        bare_handshake(rig.ws_port, id.pin()).await;
+    }
+    let refused = try_tls_ws(rig.ws_port, id.pin(), None, "/", &[])
+        .await
+        .err()
+        .expect("127.0.0.1 is over its limit");
+    assert!(
+        matches!(refused, TlsFail::Tls(_)) || refused.status() == Some(429),
+        "{refused:?}"
+    );
+
+    // 127.0.0.2 is unaffected: its upgrade is answered 101.
+    let mut stream = tls_stream_from(rig.ws_port, id.pin(), other)
+        .await
+        .expect("bindable")
+        .expect("a handshake from 127.0.0.2 after 127.0.0.1 was limited");
+    stream.write_all(&upgrade_request(None)).await.unwrap();
+    let mut head = [0u8; 12];
+    tokio::time::timeout(READ_TIMEOUT, stream.read_exact(&mut head))
+        .await
+        .expect("an answer")
+        .expect("the status line");
+    assert_eq!(
+        &head[..],
+        b"HTTP/1.1 101",
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+}
+
+// ── S5. how loopback is decided ───────────────────────────────────────────────
+
+fn ip(s: &str) -> std::net::IpAddr {
+    s.parse().unwrap()
+}
+
+/// A hub with `require_tls` on, and the verdicts for `addresses`.
+async fn refused_by_a_requiring_hub(addresses: &[&str]) -> Vec<(String, bool)> {
+    let rig = Rig::new().await;
+    rig.hub.set_require_tls(true);
+    addresses
+        .iter()
+        .map(|a| (a.to_string(), rig.hub.refuses_plaintext_from(ip(a))))
+        .collect()
+}
+
+#[tokio::test]
+async fn with_require_tls_loopback_in_every_spelling_is_exempt() {
+    for (address, refused) in
+        refused_by_a_requiring_hub(&["127.0.0.1", "127.4.5.6", "::1", "::ffff:127.0.0.1"]).await
+    {
+        assert!(!refused, "{address} is loopback and must be served");
+    }
+}
+
+#[tokio::test]
+async fn with_require_tls_private_and_shared_ipv4_ranges_are_the_network() {
+    for (address, refused) in refused_by_a_requiring_hub(&[
+        "10.0.0.1",
+        "192.168.1.10",
+        "172.16.0.1",
+        "100.64.0.1",
+        "0.0.0.0",
+    ])
+    .await
+    {
+        assert!(refused, "{address} is not loopback and must be refused");
+    }
+}
+
+#[tokio::test]
+async fn with_require_tls_ipv6_link_local_unique_local_documentation_and_unspecified_are_the_network(
+) {
+    for (address, refused) in
+        refused_by_a_requiring_hub(&["fe80::1", "fd00::1", "2001:db8::1", "::"]).await
+    {
+        assert!(refused, "{address} is not loopback and must be refused");
+    }
+}
+
+#[tokio::test]
+async fn with_require_tls_a_v4_mapped_address_is_judged_by_the_address_inside_it() {
+    for (address, refused) in
+        refused_by_a_requiring_hub(&["::ffff:10.0.0.1", "::ffff:192.168.1.10"]).await
+    {
+        assert!(
+            refused,
+            "{address} maps a network address and must be refused"
+        );
+    }
+    assert!(
+        !refused_by_a_requiring_hub(&["::ffff:127.0.0.1"]).await[0].1,
+        "a mapped loopback is loopback"
+    );
+}
+
+#[tokio::test]
+async fn with_require_tls_off_nothing_is_refused() {
+    let rig = Rig::new().await;
+    for a in [
+        "10.0.0.1",
+        "192.168.1.10",
+        "fe80::1",
+        "::ffff:10.0.0.1",
+        "0.0.0.0",
+        "::",
+    ] {
+        assert!(!rig.hub.refuses_plaintext_from(ip(a)), "{a}");
+    }
+    rig.hub.set_require_tls(true);
+    assert!(rig.hub.refuses_plaintext_from(ip("10.0.0.1")));
+    rig.hub.set_require_tls(false);
+    assert!(!rig.hub.refuses_plaintext_from(ip("10.0.0.1")));
+}
+
+#[tokio::test]
+async fn treating_loopback_as_network_removes_the_exemption() {
+    let rig = Rig::new().await;
+    rig.hub.set_require_tls(true);
+    rig.hub.treat_loopback_as_network();
+    for a in ["127.0.0.1", "127.4.5.6", "::1", "::ffff:127.0.0.1"] {
+        assert!(rig.hub.refuses_plaintext_from(ip(a)), "{a}");
+    }
 }

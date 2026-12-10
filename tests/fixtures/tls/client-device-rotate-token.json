@@ -1,4 +1,5 @@
 {
   "type": "device_rotate_token",
-  "request_id": "r1"
+  "request_id": "r1",
+  "code": "123456"
 }

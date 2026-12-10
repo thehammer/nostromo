@@ -19,7 +19,6 @@
 //! names the fingerprint only and every [`IdentityError`] names a path and a fix.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -113,59 +112,59 @@ pub fn fingerprint_of_spki(spki_der: &[u8]) -> String {
 
 // ── the certificate's names ───────────────────────────────────────────────────
 
-/// Who the certificate names. Clients connect by address and check the pin,
-/// not the names; they are there for a person reading the certificate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertNames {
-    /// The subject is `CN=nostromo <host>`.
-    pub host: String,
-    /// Subject alternative names: IP addresses or DNS names. `nostromo` is
-    /// always added.
-    pub sans: Vec<String>,
+/// The certificate's only name: subject `CN=nostromo` and one DNS SAN
+/// `nostromo`. Clients connect by address and check the pin, never a name;
+/// listing interface addresses would hand the LAN layout to any peer.
+pub const CERT_NAME: &str = "nostromo";
+
+/// The marker of the key this server published: one line `sha256/…` in the
+/// **parent** of the TLS directory (`~/.nostromo/tls-pin`). Once it exists, a
+/// missing key is never silently replaced.
+pub const PIN_MARKER_FILE: &str = "tls-pin";
+
+/// Where the marker of `dir`'s key lives.
+pub fn pin_marker_path(dir: &Path) -> PathBuf {
+    dir.parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(PIN_MARKER_FILE)
 }
 
-impl CertNames {
-    /// The names of a listener: `pair_host`, the bound address when it is
-    /// specific (else this host's interface addresses), and `nostromo`.
-    pub fn for_listener(pair_host: &str, bound: SocketAddr) -> Self {
-        let mut sans = vec![pair_host.to_string()];
-        if bound.ip().is_unspecified() {
-            sans.extend(
-                super::watch_http::interface_ips()
-                    .into_iter()
-                    .map(|ip| ip.to_string()),
-            );
-        } else {
-            sans.push(bound.ip().to_string());
-        }
-        Self {
-            host: pair_host.to_string(),
-            sans,
-        }
-    }
+/// The pin this server published (the marker), when there is one.
+pub fn published_pin(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(pin_marker_path(dir)).ok()?;
+    let pin = text.trim();
+    pin.starts_with("sha256/").then(|| pin.to_string())
+}
 
-    fn san_types(&self) -> Vec<rcgen::SanType> {
-        let mut out: Vec<rcgen::SanType> = Vec::new();
-        let names = self
-            .sans
-            .iter()
-            .map(String::as_str)
-            .chain(std::iter::once("nostromo"));
-        for name in names {
-            let name = name.trim().trim_start_matches('[').trim_end_matches(']');
-            let san = match name.parse::<IpAddr>() {
-                Ok(ip) => rcgen::SanType::IpAddress(ip),
-                Err(_) => match rcgen::Ia5String::try_from(name.to_string()) {
-                    Ok(dns) if !name.is_empty() => rcgen::SanType::DnsName(dns),
-                    _ => continue,
-                },
-            };
-            if !out.contains(&san) {
-                out.push(san);
-            }
-        }
-        out
-    }
+/// The fingerprint form of a `sha256/…` pin (`4F2A 91C3 7B10 E5D2`).
+pub fn fingerprint_of_pin(pin: &str) -> Option<String> {
+    let digest = URL_SAFE_NO_PAD.decode(pin.strip_prefix("sha256/")?).ok()?;
+    let digest: [u8; 32] = digest.try_into().ok()?;
+    Some(super::act::proof::fingerprint_of_digest(&digest))
+}
+
+fn write_marker(dir: &Path, pin: &str) -> Result<(), IdentityError> {
+    write_file(&pin_marker_path(dir), format!("{pin}\n").as_bytes(), 0o644)
+}
+
+/// The daemon's log filter with the wire libraries held to errors, even with
+/// `RUST_LOG=trace`: rustls's handshake warnings (a client's bad hello, an
+/// alert) are noise any peer can cause and may carry what the peer sent, and
+/// tungstenite at TRACE prints the upgrade request (its `Authorization`
+/// header) and every message it reads.
+pub fn quiet_wire_libraries(
+    filter: tracing_subscriber::EnvFilter,
+) -> tracing_subscriber::EnvFilter {
+    [
+        "rustls=error",
+        "tungstenite=error",
+        "tokio_tungstenite=error",
+    ]
+    .into_iter()
+    .fold(filter, |f, d| {
+        f.add_directive(d.parse().expect("a valid directive"))
+    })
 }
 
 // ── the identity ──────────────────────────────────────────────────────────────
@@ -236,6 +235,15 @@ impl Identity {
 pub enum IdentityError {
     /// The key file is readable or writable by others.
     TooOpen { path: PathBuf, mode: u32 },
+    /// There is no key file, but this server published a key (the marker):
+    /// never replaced silently.
+    KeyMissing { path: PathBuf, published: String },
+    /// The key file is not the key this server published (the marker).
+    KeyMismatch {
+        path: PathBuf,
+        published: String,
+        found: String,
+    },
     /// The key file could not be read.
     Unreadable { path: PathBuf, reason: String },
     /// The key file is not a PKCS#8 key this daemon can use.
@@ -275,6 +283,23 @@ impl std::fmt::Display for IdentityError {
                 f,
                 "the TLS key {} is not an ECDSA P-256 key; replace it with `nostromo tls rotate --yes` \
                  (every device must then be secured again)",
+                path.display()
+            ),
+            IdentityError::KeyMissing { path, published } => write!(
+                f,
+                "{} is missing, but this server published key {published}. Restore the file, or run \
+                 `nostromo tls rotate --yes` (every device and satellite must then be secured again).",
+                path.display()
+            ),
+            IdentityError::KeyMismatch {
+                path,
+                published,
+                found,
+            } => write!(
+                f,
+                "{} holds key {found}, but this server published key {published}. Restore the \
+                 published key, or run `nostromo tls rotate --yes` (every device and satellite must \
+                 then be secured again).",
                 path.display()
             ),
             IdentityError::Write { path, reason } => {
@@ -426,20 +451,17 @@ fn to_offset(t: DateTime<Utc>) -> time::OffsetDateTime {
 }
 
 /// Make a certificate for `key`, valid from `now` for [`VALIDITY_DAYS`].
-fn issue(
-    key: &LoadedKey,
-    names: &CertNames,
-    now: DateTime<Utc>,
-) -> Result<Identity, IdentityError> {
+fn issue(key: &LoadedKey, now: DateTime<Utc>) -> Result<Identity, IdentityError> {
     use rand::RngCore;
     let mut params = rcgen::CertificateParams::default();
     let mut dn = rcgen::DistinguishedName::new();
-    dn.push(
-        rcgen::DnType::CommonName,
-        format!("nostromo {}", names.host),
-    );
+    dn.push(rcgen::DnType::CommonName, CERT_NAME);
     params.distinguished_name = dn;
-    params.subject_alt_names = names.san_types();
+    params.subject_alt_names = vec![rcgen::SanType::DnsName(
+        rcgen::Ia5String::try_from(CERT_NAME.to_string()).map_err(|_| IdentityError::Generate {
+            what: "certificate",
+        })?,
+    )];
     let mut serial = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut serial);
     serial[0] &= 0x7f; // positive
@@ -515,15 +537,16 @@ fn read_cert(dir: &Path, key: &LoadedKey) -> Option<Identity> {
 }
 
 /// Make a new key and certificate in `dir` (the key does not exist).
-fn create(dir: &Path, names: &CertNames, now: DateTime<Utc>) -> Result<Identity, IdentityError> {
+fn create(dir: &Path, now: DateTime<Utc>) -> Result<Identity, IdentityError> {
     ensure_dir(dir)?;
     let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|_| IdentityError::Generate { what: "key" })?;
     let pem = pair.serialize_pem();
     let key = key_from_pair(pair, &key_path(dir))?;
-    let identity = issue(&key, names, now)?;
+    let identity = issue(&key, now)?;
     write_file(&key_path(dir), pem.as_bytes(), 0o600)?;
     write_cert(dir, &identity)?;
+    write_marker(dir, identity.pin())?;
     info!(
         "TLS identity created; fingerprint {}",
         identity.fingerprint()
@@ -531,22 +554,40 @@ fn create(dir: &Path, names: &CertNames, now: DateTime<Utc>) -> Result<Identity,
     Ok(identity)
 }
 
-/// Load the identity in `dir`, making it when there is no key yet. The
-/// certificate is made again (same key) when it is missing, unreadable, for
-/// another key, or has fewer than [`REISSUE_BEFORE_DAYS`] left at `now`. A key
-/// that cannot be used is an error, and nothing is written.
-pub fn load_or_create(
-    dir: &Path,
-    names: &CertNames,
-    now: DateTime<Utc>,
-) -> Result<Loaded, IdentityError> {
+/// Load the identity in `dir`, making it only when there is no key **and**
+/// this server never published one (no [`PIN_MARKER_FILE`]). The certificate
+/// is made again (same key) when it is missing, unreadable, for another key,
+/// or has fewer than [`REISSUE_BEFORE_DAYS`] left at `now`. A key that cannot
+/// be used, a missing key that was published, or a key that is not the
+/// published one is an error, and nothing is written. A key loaded with no
+/// marker (an earlier build) gets its marker.
+pub fn load_or_create(dir: &Path, now: DateTime<Utc>) -> Result<Loaded, IdentityError> {
+    let published = published_pin(dir);
     let Some(key) = read_key(dir)? else {
+        if let Some(pin) = published {
+            return Err(IdentityError::KeyMissing {
+                path: key_path(dir),
+                published: fingerprint_of_pin(&pin).unwrap_or(pin),
+            });
+        }
         return Ok(Loaded {
-            identity: create(dir, names, now)?,
+            identity: create(dir, now)?,
             created: true,
             reissued: false,
         });
     };
+    let pin = pin_of_spki(&key.spki);
+    match published {
+        Some(published) if published != pin => {
+            return Err(IdentityError::KeyMismatch {
+                path: key_path(dir),
+                published: fingerprint_of_pin(&published).unwrap_or(published),
+                found: fingerprint_of_spki(&key.spki),
+            });
+        }
+        Some(_) => {}
+        None => write_marker(dir, &pin)?,
+    }
     match read_cert(dir, &key) {
         Some(identity) if !identity.reissue_due(now) => Ok(Loaded {
             identity,
@@ -554,7 +595,7 @@ pub fn load_or_create(
             reissued: false,
         }),
         _ => {
-            let identity = reissue_with(dir, &key, names, now)?;
+            let identity = reissue_with(dir, &key, now)?;
             Ok(Loaded {
                 identity,
                 created: false,
@@ -582,10 +623,9 @@ pub fn load(dir: &Path) -> Result<Option<Identity>, IdentityError> {
 fn reissue_with(
     dir: &Path,
     key: &LoadedKey,
-    names: &CertNames,
     now: DateTime<Utc>,
 ) -> Result<Identity, IdentityError> {
-    let result = issue(key, names, now).and_then(|identity| {
+    let result = issue(key, now).and_then(|identity| {
         write_cert(dir, &identity)?;
         Ok(identity)
     });
@@ -608,7 +648,6 @@ fn reissue_with(
 pub fn reissue_if_due(
     dir: &Path,
     current: &Identity,
-    names: &CertNames,
     now: DateTime<Utc>,
 ) -> Result<Option<Identity>, IdentityError> {
     if !current.reissue_due(now) {
@@ -622,12 +661,13 @@ pub fn reissue_if_due(
         Err(e) => Err(e),
     }
     .inspect_err(|e| record_reissue(dir, now, &format!("failed: {e}")))?;
-    reissue_with(dir, &key, names, now).map(Some)
+    reissue_with(dir, &key, now).map(Some)
 }
 
 /// Retire the key (renamed to `server-key.pem.retired-<UTC stamp>`, 0600) and
-/// make a new identity. Every device and satellite must pin the new key.
-pub fn rotate(dir: &Path, names: &CertNames, now: DateTime<Utc>) -> Result<Rotated, IdentityError> {
+/// make a new identity (and its marker). Every device and satellite must pin
+/// the new key.
+pub fn rotate(dir: &Path, now: DateTime<Utc>) -> Result<Rotated, IdentityError> {
     use std::os::unix::fs::PermissionsExt;
     let path = key_path(dir);
     let old_fingerprint = match load(dir) {
@@ -652,7 +692,7 @@ pub fn rotate(dir: &Path, names: &CertNames, now: DateTime<Utc>) -> Result<Rotat
     } else {
         None
     };
-    let identity = create(dir, names, now)?;
+    let identity = create(dir, now)?;
     Ok(Rotated {
         old_fingerprint,
         identity,
@@ -814,7 +854,7 @@ impl TlsState {
     pub fn new(identity: Identity) -> Arc<Self> {
         let resolver = Arc::new(Resolver(RwLock::new(certified(&identity))));
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("the ring provider supports TLS 1.3 and 1.2")
             .with_no_client_auth()
             .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
@@ -845,13 +885,13 @@ impl TlsState {
 /// Check every [`REISSUE_CHECK_EVERY`] whether the certificate is due, and
 /// reissue and swap it when it is. A failure is logged and tried again at the
 /// next check; TLS keeps serving the certificate it has.
-pub fn spawn_reissue_timer(state: Arc<TlsState>, dir: PathBuf, names: CertNames) {
+pub fn spawn_reissue_timer(state: Arc<TlsState>, dir: PathBuf) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(REISSUE_CHECK_EVERY);
         tick.tick().await;
         loop {
             tick.tick().await;
-            match reissue_if_due(&dir, &state.identity(), &names, Utc::now()) {
+            match reissue_if_due(&dir, &state.identity(), Utc::now()) {
                 Ok(Some(identity)) => state.swap(identity),
                 Ok(None) => {}
                 Err(e) => error!("TLS certificate reissue failed: {e}"),
@@ -977,10 +1017,6 @@ impl AsyncWrite for ListenerIo {
 mod tests {
     use super::*;
 
-    fn names() -> CertNames {
-        CertNames::for_listener("10.9.0.1", "10.9.0.1:47101".parse().unwrap())
-    }
-
     #[test]
     fn the_426_answer_is_well_formed_and_its_length_is_right() {
         let text = std::str::from_utf8(HTTP_426_TLS_REQUIRED).unwrap();
@@ -994,7 +1030,7 @@ mod tests {
     fn a_certificate_s_validity_and_serial_are_read_back() {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
-        let loaded = load_or_create(dir.path(), &names(), now).unwrap();
+        let loaded = load_or_create(&dir.path().join("tls"), now).unwrap();
         assert!(loaded.created);
         assert_eq!(loaded.identity.not_before(), now);
         assert_eq!(

@@ -14,6 +14,13 @@
 //!   shape is asserted first).
 //! * `http-426-tls-required.txt`: the refusal, byte for byte, equal to
 //!   `tls::HTTP_426_TLS_REQUIRED`.
+//! * `rotate-proof-vector.json`: a fixed P-256 key, the exact bytes an Act
+//!   device signs to rotate its token, and a valid DER signature over them
+//!   (made outside Rust: `openssl dgst -sha256 -sign`), checked here against
+//!   `proof::rotate_bytes` and `proof::verify`. Kit and the Mac read the same
+//!   file. Never regenerated (unless it is absent and `UPDATE_GOLDEN=1`).
+//! * `rotate-refusal-reasons.json`: the nine reasons a rotation is refused
+//!   with, in the order the checks run, and the two close codes.
 //!
 //! After an intended change to a frame's shape, regenerate the frame files
 //! with `UPDATE_GOLDEN=1 cargo test --test tls_wire_golden` and review the
@@ -26,11 +33,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use nostromo::ipc::device_hub::{DeviceHub, Dispatched};
-use nostromo::ipc::devices::{DeviceKind, DeviceRegistry, DeviceSummary, LastTransport, Secret};
+use nostromo::ipc::act::proof;
+use nostromo::ipc::device_hub::{DeviceHub, Dispatched, RotateRequest};
+use nostromo::ipc::devices::{
+    hash_token, DeviceKind, DeviceRegistry, DeviceSummary, LastTransport, PairOutcomeKind, Secret,
+};
 use nostromo::ipc::peer::PeerTrust;
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
-use nostromo::ipc::tls::{self, CertNames, TlsState};
+use nostromo::ipc::tls::{self, TlsState};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::{broadcast, mpsc};
@@ -157,13 +167,9 @@ fn world() -> World {
     );
     let (tx, rx) = broadcast::channel(64);
     hub.set_broadcast(tx);
-    let identity = tls::load_or_create(
-        &tmp.path().join("tls"),
-        &CertNames::for_listener("192.168.1.20", "192.168.1.20:47101".parse().unwrap()),
-        Utc::now(),
-    )
-    .unwrap()
-    .identity;
+    let identity = tls::load_or_create(&tmp.path().join("tls"), Utc::now())
+        .unwrap()
+        .identity;
     hub.set_tls(TlsState::new(identity.clone()));
     World {
         _tmp: tmp,
@@ -185,7 +191,7 @@ impl World {
         let (reply, mut rx) = mpsc::unbounded_channel();
         let done = self
             .hub
-            .dispatch_on(&msg, trust, device, secure, "conn", &reply);
+            .dispatch_on(&msg, trust, device, secure, None, "conn", &reply);
         assert_eq!(done, Dispatched::Handled, "{msg:?}");
         rx.try_recv().expect("an answer")
     }
@@ -263,6 +269,45 @@ async fn device_pairing_with_the_fingerprint_matches_its_golden_file_and_the_hub
     );
 }
 
+impl World {
+    /// A fresh code from the primary's own client (a secure issuer).
+    fn local_code(&self) -> String {
+        match self.dispatch(
+            ClientMsg::DevicePairStart {
+                request_id: "start".into(),
+                name_hint: None,
+                satellite: None,
+                admin: None,
+                egress: None,
+                origin: None,
+            },
+            PeerTrust::LocalOther,
+            None,
+            false,
+        ) {
+            ServerMsg::DevicePairing { code, .. } => code,
+            other => panic!("not a pairing: {other:?}"),
+        }
+    }
+
+    /// A rotation as the hub sees it for a connection admitted with `token`.
+    fn rotate(&self, device: &str, token: &str, secure: bool, code: &str) -> ServerMsg {
+        let admitted = hash_token(token);
+        self.hub.rotate_token_at(
+            &RotateRequest {
+                request_id: "r1",
+                device_id: device,
+                admitted_token_hash: &admitted,
+                secure,
+                code,
+                proof: None,
+            },
+            std::time::Instant::now(),
+            Utc::now(),
+        )
+    }
+}
+
 #[tokio::test]
 async fn device_token_rotated_matches_its_golden_file_and_the_hubs_frame() {
     let w = world();
@@ -270,23 +315,16 @@ async fn device_token_rotated_matches_its_golden_file_and_the_hubs_frame() {
         .registry
         .redeem("iPhone", DeviceKind::Iphone, None, None)
         .unwrap();
-    let rotate = ClientMsg::DeviceRotateToken {
-        request_id: "r1".into(),
-    };
+    let code = w.local_code();
     // Over plaintext: refused, nothing issued.
-    match w.dispatch(
-        rotate.clone(),
-        PeerTrust::Paired,
-        Some(&phone.device_id),
-        false,
-    ) {
+    match w.rotate(&phone.device_id, &phone.token, false, &code) {
         ServerMsg::DeviceAdminError { request_id, reason } => {
             assert_eq!(request_id, "r1");
             assert_eq!(reason, "tls_required");
         }
         other => panic!("rotated over plaintext: {other:?}"),
     }
-    let made = w.dispatch(rotate, PeerTrust::Paired, Some(&phone.device_id), true);
+    let made = w.rotate(&phone.device_id, &phone.token, true, &code);
     let normalised = match made {
         ServerMsg::DeviceTokenRotated { request_id, token } => {
             assert_eq!(request_id, "r1");
@@ -325,12 +363,262 @@ fn device_rotate_token_matches_its_golden_file() {
         "client-device-rotate-token.json",
         &ClientMsg::DeviceRotateToken {
             request_id: "r1".into(),
+            code: "123456".into(),
+            proof: None,
         },
     );
     assert_eq!(
         json_of("client-device-rotate-token.json"),
-        json!({"type": "device_rotate_token", "request_id": "r1"})
+        json!({"type": "device_rotate_token", "request_id": "r1", "code": "123456"})
     );
+}
+
+#[test]
+fn device_rotate_token_with_a_proof_matches_its_golden_file() {
+    let vector = json_of("rotate-proof-vector.json");
+    let sig = vector["signature_der_b64url"].as_str().unwrap();
+    check(
+        "client-device-rotate-token-with-proof.json",
+        &ClientMsg::DeviceRotateToken {
+            request_id: "r1".into(),
+            code: "123456".into(),
+            proof: Some(sig.to_string()),
+        },
+    );
+    assert_eq!(
+        json_of("client-device-rotate-token-with-proof.json"),
+        json!({"type": "device_rotate_token", "request_id": "r1", "code": "123456", "proof": sig})
+    );
+}
+
+#[test]
+fn a_device_rotate_token_that_older_apps_never_wrote_has_no_code_and_does_not_decode_as_one() {
+    // The request without a code is the wire this change replaces: a daemon
+    // must not read it as a rotation with an empty code and a good answer.
+    let old: Result<ClientMsg, _> =
+        serde_json::from_str(r#"{"type":"device_rotate_token","request_id":"r1"}"#);
+    match old {
+        Err(_) => {}
+        Ok(ClientMsg::DeviceRotateToken { code, .. }) => {
+            assert!(code.is_empty(), "an absent code must not invent one")
+        }
+        Ok(other) => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn device_pair_outcome_secured_matches_its_golden_file_and_the_hubs_frame() {
+    let w = world();
+    let phone = w
+        .registry
+        .redeem("Ada's iPhone", DeviceKind::Iphone, None, None)
+        .unwrap();
+    // The hub's own frame: the issuer of the code is told `secured`.
+    let (reply, mut rx) = mpsc::unbounded_channel();
+    let started = w.hub.dispatch_on(
+        &ClientMsg::DevicePairStart {
+            request_id: "start".into(),
+            name_hint: None,
+            satellite: None,
+            admin: None,
+            egress: None,
+            origin: None,
+        },
+        PeerTrust::LocalOther,
+        None,
+        false,
+        None,
+        "admin",
+        &reply,
+    );
+    assert_eq!(started, Dispatched::Handled);
+    let code = match rx.try_recv().expect("a pairing") {
+        ServerMsg::DevicePairing { code, .. } => code,
+        other => panic!("{other:?}"),
+    };
+    assert!(matches!(
+        w.rotate(&phone.device_id, &phone.token, true, &code),
+        ServerMsg::DeviceTokenRotated { .. }
+    ));
+    let told = rx.try_recv().expect("the issuer is told");
+    let normalised = match told {
+        ServerMsg::DevicePairOutcome {
+            pairing_id,
+            outcome,
+            name,
+            kind,
+            replaced,
+        } => {
+            assert!(!pairing_id.is_empty());
+            assert_eq!(outcome, PairOutcomeKind::Secured);
+            assert_eq!(name.as_deref(), Some("Ada's iPhone"));
+            assert_eq!(kind, Some(DeviceKind::Iphone));
+            assert!(!replaced);
+            ServerMsg::DevicePairOutcome {
+                pairing_id: "p1".into(),
+                outcome,
+                name,
+                kind,
+                replaced,
+            }
+        }
+        other => panic!("not an outcome: {other:?}"),
+    };
+    check("server-device-pair-outcome-secured.json", &normalised);
+    assert_eq!(
+        json_of("server-device-pair-outcome-secured.json"),
+        json!({
+            "type": "device_pair_outcome",
+            "pairing_id": "p1",
+            "outcome": "secured",
+            "name": "Ada's iPhone",
+            "kind": "iphone",
+            "replaced": false,
+        })
+    );
+}
+
+// ── the rotation proof ────────────────────────────────────────────────────────
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Make `rotate-proof-vector.json` when it is absent and `UPDATE_GOLDEN=1`
+/// (never replaced once it exists: it is the contract). The signature is made
+/// by ring here; the committed file's was made by `openssl`, so both sides of
+/// the check are independent of the daemon.
+fn make_proof_vector_if_asked() {
+    let path = dir().join("rotate-proof-vector.json");
+    if !updating() || path.exists() {
+        return;
+    }
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let pin = json_of("pin-vector.json")["pin"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let message = format!("nostromo-rotate/1\ndev_1\nr1\n{pin}").into_bytes();
+    let sig = pair.sign(&rng, &message).unwrap();
+    let file = json!({
+        "comment": "A throwaway P-256 key (it protects nothing) signing the rotation proof.",
+        "public_key_x963_hex": hex(pair.public_key().as_ref()),
+        "device_id": "dev_1",
+        "request_id": "r1",
+        "server_pin": pin,
+        "rotate_bytes_utf8": String::from_utf8(message.clone()).unwrap(),
+        "rotate_bytes_hex": hex(&message),
+        "signature_der_b64url": URL_SAFE_NO_PAD.encode(sig.as_ref()),
+    });
+    std::fs::write(&path, rendered(&file)).unwrap();
+}
+
+#[test]
+fn the_rotation_proof_vector_matches_rotate_bytes_and_its_signature_verifies() {
+    make_proof_vector_if_asked();
+    let v = json_of("rotate-proof-vector.json");
+    let (device_id, request_id, pin) = (
+        v["device_id"].as_str().unwrap(),
+        v["request_id"].as_str().unwrap(),
+        v["server_pin"].as_str().unwrap(),
+    );
+    assert_eq!(pin, json_of("pin-vector.json")["pin"].as_str().unwrap());
+
+    let bytes = proof::rotate_bytes(device_id, request_id, pin).expect("clean fields");
+    assert_eq!(
+        bytes,
+        v["rotate_bytes_utf8"].as_str().unwrap().as_bytes(),
+        "the bytes an Act device signs to rotate"
+    );
+    assert_eq!(hex(&bytes), v["rotate_bytes_hex"].as_str().unwrap());
+    assert_eq!(
+        String::from_utf8(bytes.clone()).unwrap(),
+        format!("nostromo-rotate/1\n{device_id}\n{request_id}\n{pin}")
+    );
+
+    let point = unhex(v["public_key_x963_hex"].as_str().unwrap());
+    let key = proof::PublicKey::from_bytes(&point).expect("an uncompressed P-256 point");
+    let signature = v["signature_der_b64url"].as_str().unwrap();
+    assert!(
+        proof::verify(&key, &bytes, signature),
+        "a valid DER signature over rotate_bytes does not verify"
+    );
+    // It is a proof for this request, this device and this server, and no other.
+    for (what, other) in [
+        ("another request", proof::rotate_bytes(device_id, "r2", pin)),
+        (
+            "another device",
+            proof::rotate_bytes("dev_2", request_id, pin),
+        ),
+        (
+            "another server",
+            proof::rotate_bytes(device_id, request_id, "sha256/other"),
+        ),
+    ] {
+        assert!(
+            !proof::verify(&key, &other.unwrap(), signature),
+            "the proof also covers {what}"
+        );
+    }
+}
+
+#[test]
+fn a_control_character_in_any_field_of_the_rotation_bytes_is_refused() {
+    for (device, request, pin) in [
+        ("dev\n1", "r1", "sha256/x"),
+        ("dev_1", "r\n1", "sha256/x"),
+        ("dev_1", "r1", "sha256/x\ny"),
+        ("dev_1", "r1", "sha256/\0"),
+    ] {
+        assert!(
+            proof::rotate_bytes(device, request, pin).is_err(),
+            "{device:?} {request:?} {pin:?}"
+        );
+    }
+}
+
+#[test]
+fn the_refusal_reasons_and_close_codes_match_their_golden_file() {
+    let file = json_of("rotate-refusal-reasons.json");
+    assert_eq!(
+        file["reasons"],
+        json!([
+            "tls_required",
+            "token_not_current",
+            "rate_limited",
+            "proof_required",
+            "bad_proof",
+            "code_invalid",
+            "code_expired",
+            "issuer_not_secure",
+            "not_permitted"
+        ]),
+        "the nine reasons, in the order the checks run"
+    );
+    assert_eq!(
+        file["close_codes"],
+        json!({
+            "unauthorized": nostromo::ipc::ws::CLOSE_UNAUTHORIZED,
+            "token_replaced": nostromo::ipc::ws::CLOSE_TOKEN_REPLACED,
+        })
+    );
+    assert_eq!(nostromo::ipc::ws::CLOSE_UNAUTHORIZED, 4001);
+    assert_eq!(nostromo::ipc::ws::CLOSE_TOKEN_REPLACED, 4002);
+    // The example is the frame the serialiser writes for a refusal.
+    let example = ServerMsg::DeviceAdminError {
+        request_id: "r1".into(),
+        reason: "token_not_current".into(),
+    };
+    assert_eq!(serde_json::to_value(&example).unwrap(), file["example"]);
+    let back: ServerMsg = serde_json::from_value(file["example"].clone()).unwrap();
+    assert_eq!(serde_json::to_value(&back).unwrap(), file["example"]);
 }
 
 fn summary(v: Value) -> DeviceSummary {
@@ -353,6 +641,8 @@ fn a_device_list_with_last_transport_matches_its_golden_file() {
         true,
     ));
     d1.last_transport = Some(LastTransport::Tls);
+    d1.token_secured = true;
+    d1.old_token_seen_at = Some(at("2026-11-26T08:00:00Z"));
     let mut d2 = summary(phone(
         "dev_2",
         "Ada's iPad",
@@ -369,6 +659,7 @@ fn a_device_list_with_last_transport_matches_its_golden_file() {
         "admin": "revoke_only", "egress": "work",
     }));
     host.last_transport = Some(LastTransport::Tls);
+    host.token_secured = true;
     check(
         "server-device-list-last-transport.json",
         &ServerMsg::Devices {
@@ -384,6 +675,17 @@ fn a_device_list_with_last_transport_matches_its_golden_file() {
         "absent, not null"
     );
     assert_eq!(file["hosts"][0]["last_transport"], "tls");
+    // `token_secured` and `old_token_seen_at` are absent unless they say something.
+    assert_eq!(file["devices"][0]["token_secured"], true);
+    assert_eq!(
+        file["devices"][0]["old_token_seen_at"],
+        "2026-11-26T08:00:00Z"
+    );
+    assert!(file["devices"][1].get("token_secured").is_none());
+    assert!(file["devices"][1].get("old_token_seen_at").is_none());
+    assert!(file["devices"][2].get("token_secured").is_none());
+    assert_eq!(file["hosts"][0]["token_secured"], true);
+    assert!(file["hosts"][0].get("old_token_seen_at").is_none());
 }
 
 #[test]

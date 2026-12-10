@@ -367,10 +367,58 @@ pub struct DevicesConfig {
     #[serde(deserialize_with = "lenient_false")]
     pub approvals_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
-    /// 426 (loopback is exempt). Off unless it is exactly `true`. Read once at
-    /// startup. See `docs/device-tls.md`.
-    #[serde(deserialize_with = "lenient_false")]
-    pub require_tls: bool,
+    /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
+    /// other value is **on** with a startup error (a security switch fails
+    /// safe). Read once at startup. See `docs/device-tls.md`.
+    pub require_tls: RequireTls,
+}
+
+/// `[devices] require_tls`, failing closed: anything but `true` or `false`
+/// reads as on, and remembers what it was so startup and `nostromo tls show`
+/// can say so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequireTls {
+    on: bool,
+    /// The TOML type of a value that is not a boolean.
+    invalid_type: Option<&'static str>,
+}
+
+impl RequireTls {
+    pub fn is_on(self) -> bool {
+        self.on
+    }
+
+    /// The TOML type of the configured value, when it is not a boolean.
+    pub fn invalid_type(self) -> Option<&'static str> {
+        self.invalid_type
+    }
+}
+
+impl From<bool> for RequireTls {
+    fn from(on: bool) -> Self {
+        Self {
+            on,
+            invalid_type: None,
+        }
+    }
+}
+
+impl Serialize for RequireTls {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(self.on)
+    }
+}
+
+impl<'de> Deserialize<'de> for RequireTls {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::Boolean(on) => on.into(),
+            other => Self {
+                on: true,
+                invalid_type: Some(other.type_str()),
+            },
+        })
+    }
 }
 
 /// How loud a startup line is.
@@ -1149,7 +1197,7 @@ impl Config {
         bound: SocketAddr,
         fingerprint: Option<&str>,
     ) -> Option<(StartupLevel, String)> {
-        match (self.devices.require_tls, fingerprint) {
+        match (self.devices.require_tls.is_on(), fingerprint) {
             (true, Some(_)) => Some((
                 StartupLevel::Info,
                 "require_tls on: plaintext from the network is refused (426)".to_string(),
@@ -2414,9 +2462,6 @@ mod devices_tests {
         assert!(!devices("[devices]\n").approvals_from_devices);
         assert!(devices("[devices]\napprovals_from_devices = true\n").approvals_from_devices);
         assert!(!devices("[devices]\napprovals_from_devices = false\n").approvals_from_devices);
-        assert!(!devices("").require_tls, "require_tls is off by default");
-        assert!(devices("[devices]\nrequire_tls = true\n").require_tls);
-        assert!(!devices("[devices]\nrequire_tls = \"yes\"\n").require_tls);
         // A bad value warns and stays off; the rest of the file still loads.
         for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
             let cfg =
@@ -2425,6 +2470,35 @@ mod devices_tests {
                 cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn require_tls_is_off_only_when_false_or_absent_and_any_other_value_turns_it_on() {
+        assert!(!devices("").require_tls.is_on(), "off by default");
+        assert!(!devices("[devices]\nrequire_tls = false\n")
+            .require_tls
+            .is_on());
+        let on = devices("[devices]\nrequire_tls = true\n").require_tls;
+        assert!(on.is_on());
+        assert_eq!(on.invalid_type(), None);
+        // A security switch fails safe: a value that is not a boolean is on,
+        // and remembers its type for the startup error; the rest still loads.
+        for (bad, kind) in [
+            ("\"yes\"", "string"),
+            ("\"false\"", "string"),
+            ("1", "integer"),
+            ("0", "integer"),
+            ("[true]", "array"),
+            ("{ a = 1 }", "table"),
+        ] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\nrequire_tls = {bad}\napprovals_from_devices = true\n"
+            ))
+            .unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert!(cfg.devices.require_tls.is_on(), "{bad}");
+            assert_eq!(cfg.devices.require_tls.invalid_type(), Some(kind), "{bad}");
+            assert!(cfg.devices.approvals_from_devices, "{bad}: the rest loads");
         }
     }
 }

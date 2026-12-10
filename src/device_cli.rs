@@ -15,9 +15,7 @@ use tokio::sync::broadcast;
 
 use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
-use crate::ipc::devices::{
-    DeviceSummary, Egress, LastTransport, PairOutcomeKind, RevokedBy, SatelliteAdmin,
-};
+use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
 use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
@@ -45,6 +43,7 @@ pub fn outcome_report(outcome: PairOutcomeKind, name: Option<&str>) -> (String, 
         PairOutcomeKind::Cancelled => (CANCELLED_LINE.to_string(), EXIT_CANCELLED),
         PairOutcomeKind::ConnectionLost => (LOST_CONNECTION_LINE.to_string(), EXIT_FAILED),
         PairOutcomeKind::Failed => (FAILED_LINE.to_string(), EXIT_FAILED),
+        PairOutcomeKind::Secured => (format!("Secured {}.", name.unwrap_or("device")), EXIT_OK),
     }
 }
 
@@ -127,14 +126,26 @@ fn kind_name(d: &DeviceSummary) -> &'static str {
     }
 }
 
-/// How a device last connected: `Secure` (TLS), `Not secure` (plaintext) or
-/// `—` (not known yet, or a value a newer daemon wrote).
-pub fn connection_cell(t: Option<LastTransport>) -> &'static str {
-    match t {
-        Some(LastTransport::Tls) => "Secure",
-        Some(LastTransport::Plain) => "Not secure",
-        Some(LastTransport::Unknown) | None => "—",
+/// Whether a device's token is secure: `Secure` (minted or replaced over TLS
+/// and never seen on plaintext: `token_secured`), `Not secure`, or `—` (it
+/// never connected).
+pub fn security_cell(d: &DeviceSummary) -> &'static str {
+    match (d.last_seen_at, d.token_secured) {
+        (None, _) => "—",
+        (Some(_), true) => "Secure",
+        (Some(_), false) => "Not secure",
     }
+}
+
+/// The warning under the table for a row whose replaced token was used.
+pub fn old_token_line(d: &DeviceSummary) -> Option<String> {
+    let at = d.old_token_seen_at?;
+    let local = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+    let name = &d.name;
+    Some(format!(
+        "! {name}: an old token was used {local}, after it was secured. If {name} still works, \
+         nothing to do; if it stopped working, remove it and pair it again."
+    ))
 }
 
 fn table(rows: &[Vec<String>]) -> String {
@@ -180,19 +191,23 @@ pub fn format_device_list(
             "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
-            "CONNECTION".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for d in active {
+        for d in active.iter().copied() {
             rows.push(vec![
                 d.name.clone(),
                 kind_name(d).to_string(),
                 tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
-                connection_cell(d.last_transport).to_string(),
+                security_cell(d).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active.iter().filter_map(|d| old_token_line(d)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     let revoked: Vec<&DeviceSummary> = devices.iter().filter(|d| d.revoked_at.is_some()).collect();
     if !revoked.is_empty() {
@@ -218,18 +233,24 @@ pub fn format_device_list(
             "ADMIN".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
-            "CONNECTION".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for h in hosts.iter().filter(|h| h.revoked_at.is_none()) {
+        let active_hosts: Vec<&DeviceSummary> =
+            hosts.iter().filter(|h| h.revoked_at.is_none()).collect();
+        for h in active_hosts.iter().copied() {
             rows.push(vec![
                 h.name.clone(),
                 h.admin.unwrap_or_default().as_str().to_string(),
                 ago(h.paired_at, now),
                 last_seen(h, now),
-                connection_cell(h.last_transport).to_string(),
+                security_cell(h).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active_hosts.iter().filter_map(|h| old_token_line(h)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     out
 }
@@ -599,12 +620,16 @@ pub fn pairing_key_lines(
         return Vec::new();
     };
     let mut lines = vec![format!("Server key: {fp}")];
-    if let Some(host) = satellite {
+    if satellite.is_some() {
         let get = |key: &str| link_param(server_url, key).unwrap_or_else(|| "?".to_string());
         lines.push(format!(
-            "On {host}, run: nostromo uplink pair --url wss://{}:{} --pin sha256/{pin} {}",
+            "New satellite: nostromo uplink pair --url wss://{}:{} --pin sha256/{pin} {}",
             get("host"),
             get("port"),
+            get("code"),
+        ));
+        lines.push(format!(
+            "Already enrolled: nostromo uplink secure --pin sha256/{pin} {}",
             get("code"),
         ));
     }
@@ -612,12 +637,19 @@ pub fn pairing_key_lines(
 }
 
 /// `nostromo tls show`: read from the files (the daemon may be down). Never
-/// the key.
-pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Utc>) -> String {
+/// the key. With `devices` (the registry file, read only), it also says which
+/// active devices and satellites are not secure yet: the answer to "ready for
+/// `require_tls`?".
+pub fn tls_show_text(
+    dir: &std::path::Path,
+    require_tls: crate::config::RequireTls,
+    devices: Option<&std::path::Path>,
+    _now: DateTime<Utc>,
+) -> String {
     use std::os::unix::fs::PermissionsExt;
     let mut out = String::new();
-    let require = if require_tls { "on" } else { "off" };
-    match crate::ipc::tls::load(dir) {
+    let loaded = crate::ipc::tls::load(dir);
+    match &loaded {
         Ok(None) => {
             out.push_str(&format!(
                 "No TLS identity yet in {}. nostromd creates one when it starts.\n",
@@ -634,6 +666,19 @@ pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Ut
         }
         Err(e) => out.push_str(&format!("TLS is off: {e}\n")),
     }
+    if let Some(published) = crate::ipc::tls::published_pin(dir) {
+        let fp = crate::ipc::tls::fingerprint_of_pin(&published).unwrap_or(published.clone());
+        let matches = match &loaded {
+            Ok(Some(id)) => id.pin() == published,
+            _ => false,
+        };
+        let verdict = if matches {
+            "the key file matches it"
+        } else {
+            "the key file does NOT match it"
+        };
+        out.push_str(&format!("Published key: {fp} ({verdict})\n"));
+    }
     match crate::ipc::tls::last_reissue(dir) {
         Some((at, result)) => out.push_str(&format!(
             "Last reissue: {} ({result})\n",
@@ -641,6 +686,11 @@ pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Ut
         )),
         None => out.push_str("Last reissue: never\n"),
     }
+    let require = match (require_tls.is_on(), require_tls.invalid_type()) {
+        (_, Some(_)) => "on (the config value is not true or false; fix it)",
+        (true, None) => "on",
+        (false, None) => "off",
+    };
     out.push_str(&format!("require_tls: {require}\n"));
     match std::fs::metadata(dir.join(crate::ipc::tls::KEY_FILE)) {
         Ok(m) => out.push_str(&format!(
@@ -648,6 +698,15 @@ pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Ut
             m.permissions().mode() & 0o7777
         )),
         Err(_) => out.push_str("Key file: none\n"),
+    }
+    if let Some(path) = devices {
+        match crate::ipc::devices::not_secure_names(path) {
+            Ok(names) if names.is_empty() => {
+                out.push_str("Every device and satellite is secure.\n")
+            }
+            Ok(names) => out.push_str(&format!("Not secure yet: {}\n", names.join(", "))),
+            Err(_) => out.push_str(&format!("Devices: {} cannot be read\n", path.display())),
+        }
     }
     out
 }
@@ -660,16 +719,11 @@ each device; `nostromo uplink secure --pin …` on each satellite). The old key 
 server-key.pem.retired-<time>. Run `nostromo tls rotate --yes` to do it.\n";
 
 /// `nostromo tls rotate [--yes]`. Without `yes`, explains and changes nothing.
-pub fn tls_rotate_text(
-    dir: &std::path::Path,
-    names: &crate::ipc::tls::CertNames,
-    yes: bool,
-    now: DateTime<Utc>,
-) -> Result<String> {
+pub fn tls_rotate_text(dir: &std::path::Path, yes: bool, now: DateTime<Utc>) -> Result<String> {
     if !yes {
         return Ok(TLS_ROTATE_EXPLAIN.to_string());
     }
-    let rotated = crate::ipc::tls::rotate(dir, names, now)?;
+    let rotated = crate::ipc::tls::rotate(dir, now)?;
     let mut out = String::new();
     out.push_str(&format!(
         "Old key: {}\n",
@@ -800,6 +854,8 @@ mod tests {
             tier: None,
             act_key_fingerprint: None,
             last_transport: None,
+            token_secured: false,
+            old_token_seen_at: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,

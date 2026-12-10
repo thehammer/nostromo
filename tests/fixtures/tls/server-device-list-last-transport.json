@@ -11,7 +11,9 @@
       "revoked_at": null,
       "revoked_by": null,
       "tier": "watch",
-      "last_transport": "tls"
+      "last_transport": "tls",
+      "token_secured": true,
+      "old_token_seen_at": "2026-11-26T08:00:00Z"
     },
     {
       "id": "dev_2",
@@ -49,7 +51,8 @@
       "revoked_by": null,
       "admin": "revoke_only",
       "egress": "work",
-      "last_transport": "tls"
+      "last_transport": "tls",
+      "token_secured": true
     }
   ]
 }
