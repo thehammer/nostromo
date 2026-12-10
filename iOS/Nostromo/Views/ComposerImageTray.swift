@@ -2,7 +2,7 @@
 //
 // The pictures waiting to go with the next message, above the text field: each a 56 pt thumbnail
 // with a visible Remove button (no gesture, no context menu), "Too narrow to read after shrinking"
-// under one shrunk past reading, the line a screen capture adds ("Will add: This picture shows content
+// under one shrunk past reading, the line a screen capture adds ("Will add: The screenshot shows content
 // from kobe."), the total size under them only once it is past 80 % of the cap,
 // and one plain sentence when they can no longer go (the host stopped taking pictures, or lowered
 // its limits): the tray stays so he can remove them. Pure drawing of `HostedChatActions.imageTray`;

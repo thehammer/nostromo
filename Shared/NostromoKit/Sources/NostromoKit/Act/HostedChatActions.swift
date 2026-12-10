@@ -304,8 +304,13 @@ public final class HostedChatActions: ObservableObject {
     /// The line the pictures in the tray add to the message (`SourceHostLine`), nil when none. Shown
     /// under the tray before Send, and the very text `send` signs.
     public var sourceHostLine: String? {
-        SourceHostLine.sourceLine(pictures: imageTray.images, destination: host)
+        SourceHostLine.sourceLine(pictures: imageTray.images, destination: host, primaryName: primaryHostName)
     }
+
+    /// The primary's real host name, when the phone knows it. Today nothing tells it: the primary's
+    /// Welcome carries no host name and the pairing record's `name` is this phone's own. Nil makes
+    /// the source line say `the primary host`; set it only to a name the primary itself reported.
+    public var primaryHostName: String?
 
     /// The text that would go now: the draft with the tray's source line (see `outgoingText`).
     public var outgoingText: String {
@@ -435,7 +440,8 @@ public final class HostedChatActions: ObservableObject {
         guard availability == .ok else { return .unavailable(availability) }
         let pictures = imageTray.images
         let outgoing = Self.outgoingText(typed: text, hasPictures: !pictures.isEmpty,
-                                         sourceLine: SourceHostLine.sourceLine(pictures: pictures, destination: host))
+                                         sourceLine: SourceHostLine.sourceLine(pictures: pictures, destination: host,
+                                                                  primaryName: primaryHostName))
         if !pictures.isEmpty {
             let attach = attachAvailability
             guard attach == .ok else { return .imagesUnavailable(attach) }

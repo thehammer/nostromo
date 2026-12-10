@@ -167,16 +167,35 @@ final class ScreenCaptureEligibilityTests: XCTestCase {
     // MARK: - Perri's tab
 
     func testPerrisQueueOfThePrimaryAloneIsThePrimaryTab() {
-        XCTAssertEqual(VisibleScreen.perri(shownHosts: ["Sendai"], primary: "Sendai"), .primaryTab(.perri))
+        XCTAssertEqual(VisibleScreen.perri(satellites: [], primaryHasContent: true), .primaryTab(.perri))
+        XCTAssertEqual(VisibleScreen.perri(satellites: [], primaryHasContent: false), .primaryTab(.perri))
     }
 
     func testPerrisQueueShowingASatellitesRowsIsAListOfThoseHosts() {
-        XCTAssertEqual(VisibleScreen.perri(shownHosts: ["studio"], primary: "Sendai"), .list(hosts: ["studio"]))
-        guard case .list(let hosts) = VisibleScreen.perri(shownHosts: ["Sendai", "kobe"], primary: "Sendai") else {
-            return XCTFail("a satellite's rows make it a list")
-        }
-        XCTAssertTrue(hosts.contains("kobe"))
-        XCTAssertFalse(allows(.perri(shownHosts: ["Sendai", "kobe"], primary: "Sendai")),
+        XCTAssertEqual(VisibleScreen.perri(satellites: ["studio"], primaryHasContent: false),
+                       .list(hosts: ["studio"], includesPrimary: false))
+        XCTAssertEqual(VisibleScreen.perri(satellites: ["studio", "kobe"], primaryHasContent: true),
+                       .list(hosts: ["studio", "kobe"], includesPrimary: true))
+        XCTAssertFalse(allows(.perri(satellites: ["tokyo", "kobe"], primaryHasContent: true)),
                        "a work Mac's rows on screen forbid it")
+    }
+
+    // MARK: - The primary is a host by identity
+
+    func testThePrimaryIsPersonalEvenWhenNoHostEgressIsKnown() {
+        XCTAssertTrue(allows(.list(hosts: [], includesPrimary: true), egress: [:]))
+        XCTAssertFalse(allows(.list(hosts: ["studio"], includesPrimary: true), egress: [:]),
+                       "a satellite still has to be known personal")
+        XCTAssertTrue(allows(.list(hosts: ["studio"], includesPrimary: true), egress: ["studio": .personal]))
+        XCTAssertFalse(allows(.list(hosts: ["kobe"], includesPrimary: true)), "a work satellite beside it forbids")
+    }
+
+    func testAListShowingNoRowsOfAnyHostIsNotMadeForbiddenByTheEmptyEgressTable() {
+        XCTAssertTrue(allows(.list(hosts: [], includesPrimary: false), egress: [:]))
+    }
+
+    func testASatelliteNamedLikeThePrimaryIsNotTheTrustedPrimary() {
+        XCTAssertFalse(allows(.list(hosts: ["This Mac"]), egress: [:]),
+                       "only the primary flag, never a name, is the primary")
     }
 }

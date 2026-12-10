@@ -1157,8 +1157,9 @@ def screen_report_violations(sources):
     wanted = {
         "FredView.swift": r"\.reportsScreen\(\.primaryTab\(\.fred\)\)",
         "TeriView.swift": r"\.reportsScreen\(\.primaryTab\(\.teri\)\)",
-        "FocusListView.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(sections\.map\(\\\.host\.name\)\)\)\)",
-        "MergedQueueList.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(rows\.map",
+        "FocusListView.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(sections\.filter\s*\{\s*!\$0\.host\.isPrimary\s*\}"
+                               r"\.map\(\\\.host\.name\)\),\s*includesPrimary:\s*sections\.contains\s*\{\s*\$0\.host\.isPrimary\s*\}\)\)",
+        "MergedQueueList.swift": r"\.reportsScreen\(\.list\(hosts:\s*Set\(rows\.compactMap\(\\\.host\)\),\s*includesPrimary:",
         "MotherQueueView.swift": r"\.reportsScreen\(store\.canMutate\s*\?",
         "PerriView.swift": r"\.reportsScreen\(VisibleScreen\.perri\(",
         "HostedChatView.swift": r"\.reportsScreen\(\.chat\(host:\s*host\)\)",
@@ -1170,6 +1171,26 @@ def screen_report_violations(sources):
             out.append("%s does not report what it shows" % name)
     if not re.search(r"\.reportsPrompt\(covers\.anyUp\)", code_of(sources["HostedChatView.swift"])):
         out.append("the chat does not report the prompts it presents")
+    return out
+
+
+def shown_host_report_violations(sources):
+    """`sources`: file name -> source. The primary is reported BY IDENTITY (`includesPrimary` / the
+    Kit's `perri(satellites:primaryHasContent:)`), never under the app's display label: `HostNames.primary`
+    is "This Mac", which to an agent on another host reads as that host's own Mac. So no argument of a
+    `.reportsScreen(`, no `VisibleScreen` construction, no `.withShownHosts(` and no `.satellite(` may
+    name it or its literal."""
+    out = []
+    forbidden = re.compile(r"\bHostNames\.primary\b|\"This Mac\"")
+    openers = re.compile(r"\.reportsScreen\(|\bVisibleScreen\s*\.\s*\w+\(|\.withShownHosts\(|\.satellite\(")
+    for name, source in sorted(sources.items()):
+        code = code_of(source)
+        for m in openers.finditer(code):
+            end = balanced(code, m.end() - 1)
+            if end == -1:
+                continue
+            if forbidden.search(code[m.start():end]):
+                out.append("%s reports the display label for the primary: %s" % (name, " ".join(code[m.start():end].split())[:90]))
     return out
 
 
@@ -2006,8 +2027,8 @@ class ScreenshotOfferBitesTests(unittest.TestCase):
         self.assertTrue(offer_root_violations(real.replace("promptUp() || tab == .fred || tab == .teri", "promptUp() || tab == .fred")))
         files = dict(app_files())
         for name, bad in (("FredView.swift", ".reportsScreen(.primaryTab(.fred))"), ("TeriView.swift", ".reportsScreen(.primaryTab(.teri))"),
-                          ("FocusListView.swift", ".reportsScreen(.list(hosts: Set(sections.map(\\.host.name))))"),
-                          ("MergedQueueList.swift", ".reportsScreen(.list(hosts: Set(rows.map"),
+                          ("FocusListView.swift", ".reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }"),
+                          ("MergedQueueList.swift", ".reportsScreen(.list(hosts: Set(rows.compactMap(\\.host))"),
                           ("PerriView.swift", ".reportsScreen(VisibleScreen.perri("),
                           ("HostedChatView.swift", ".reportsScreen(.chat(host: host))"),
                           ("DeviceSettingsView.swift", ".reportsScreen(.settings)")):
@@ -2082,7 +2103,7 @@ class ScreenshotFollowupBitesTests(unittest.TestCase):
 
 
 class SourceLineWiringTests(unittest.TestCase):
-    """The line a screen capture adds ("This picture shows content from kobe.") is shown under the tray's
+    """The line a screen capture adds ("The screenshot shows content from kobe.") is shown under the tray's
     pictures, and both places that capture the screen say which hosts it showed. The rule and the text
     assembly are pinned by `swift test`; these pin that the views draw and stamp what the Kit gives."""
 
@@ -2099,6 +2120,50 @@ class SourceLineWiringTests(unittest.TestCase):
             code = code_of(_read(path))
             self.assertIn("ScreenCaptureEligibility.shownHosts(of:", code, path)
             self.assertIn(stamp, code, path)
+
+    def test_no_view_reports_the_primary_under_its_display_label(self):
+        self.assertEqual(shown_host_report_violations(dict(app_files())), [])
+
+    def test_that_scan_sees_every_screen_report_so_it_is_not_vacuous(self):
+        files = dict(app_files())
+        reports = [n for n, src in files.items() if ".reportsScreen(" in code_of(src)]
+        self.assertGreaterEqual(len(reports), 8, reports)
+        for name in ("FocusListView.swift", "MergedQueueList.swift", "MotherQueueView.swift", "PerriView.swift"):
+            self.assertIn(name, reports)
+
+    def test_bites_when_a_list_reports_the_display_label_as_a_host(self):
+        files = dict(app_files())
+        for name, old, new in (
+                ("FocusListView.swift", "includesPrimary: sections.contains { $0.host.isPrimary }",
+                 "includesPrimary: false).union([HostNames.primary]"),
+                ("MergedQueueList.swift", "Set(rows.compactMap(\\.host))", "Set(rows.map { $0.host ?? HostNames.primary })"),
+                ("MotherQueueView.swift", ".list(hosts: [], includesPrimary: true)", ".list(hosts: [HostNames.primary])"),
+                ("PerriView.swift", "satellites: Set(hosted.map(\\.host.name))",
+                 "satellites: Set(hosted.map(\\.host.name)).union([HostNames.primary])")):
+            self.assertIn(old, files[name], "stale: %s" % name)
+            mutated = dict(files)
+            mutated[name] = files[name].replace(old, new, 1)
+            self.assertTrue(shown_host_report_violations(mutated), name)
+
+    def test_bites_on_the_literal_label_or_a_satellite_made_of_it(self):
+        files = dict(app_files())
+        for bad in ('.reportsScreen(.list(hosts: ["This Mac"]))', ".reportsScreen(.chat(host: HostNames.primary))",
+                    "let s = VisibleScreen.list(hosts: [HostNames.primary], includesPrimary: false)",
+                    "let p = p.withShownHosts([.satellite(HostNames.primary)])"):
+            mutated = dict(files)
+            mutated["FredView.swift"] = files["FredView.swift"] + "\nlet v = %s\n" % bad
+            self.assertTrue(shown_host_report_violations(mutated), bad)
+
+    def test_the_label_in_a_comment_or_used_for_display_only_is_not_a_report(self):
+        files = dict(app_files())
+        mutated = dict(files)
+        mutated["FredView.swift"] = files["FredView.swift"] + "\n// .reportsScreen(.list(hosts: [HostNames.primary]))\nlet title = HostNames.primary\n"
+        self.assertEqual(shown_host_report_violations(mutated), [])
+
+    def test_the_tray_has_no_wording_of_its_own_for_the_line(self):
+        code = code_of(_read(IMAGE_TRAY))
+        self.assertNotIn("shows content from", code)
+        self.assertNotIn("show content from", code)
 
     def test_the_composer_asks_the_text_it_would_send_for_its_note_counter_and_gate(self):
         code = code_of(_read(COMPOSER))

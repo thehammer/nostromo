@@ -46,7 +46,7 @@ public enum ComposerRules {
     /// the pictures add (`HostedChatActions.sourceHostLine`): it counts toward the text limit.
     @MainActor
     public static func sendEnabled(draft: String, hasImages: Bool, picturesSendable: Bool, sendInFlight: Bool,
-                                   unlocking: Bool, sourceLine: String? = nil) -> Bool {
+                                   unlocking: Bool, sourceLine: String?) -> Bool {
         guard !sendInFlight, !unlocking else { return false }
         if hasImages && !picturesSendable { return false }
         return canSend(HostedChatActions.outgoingText(typed: draft, hasPictures: hasImages, sourceLine: sourceLine))

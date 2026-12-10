@@ -28,7 +28,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     private static let gate = ImageLimitsWire(maxImages: 3, maxImageBytes: 1_048_576, maxTotalBytes: 1_572_864,
                                               maxEdgePx: 2048)
     private static let capable: Set<String> = ["act", "device_act_images_v1"]
-    private static let kobeLine = "This picture shows content from kobe."
+    private static let kobeLine = "The screenshot shows content from kobe."
 
     private struct Setup {
         let rig: ActRig
@@ -44,7 +44,9 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     }
 
     /// A picture whose screen showed `hosts` (as `source` says it was taken).
-    private func pic(_ fill: UInt8 = 1, hosts: Set<String> = [], source: ImageSource = .appScreen) -> PreparedImage {
+    private func sat(_ names: String...) -> Set<ShownHost> { Set(names.map(ShownHost.satellite)) }
+
+    private func pic(_ fill: UInt8 = 1, hosts: Set<ShownHost> = [], source: ImageSource = .appScreen) -> PreparedImage {
         ImageFixtures.prepared(bytes: 2_000, fill: fill, source: source).withShownHosts(hosts)
     }
 
@@ -93,7 +95,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     func testAScreenshotOfAnotherHostsContentSendsTheLineAfterTheTypedTextAndPreviewedIsSignedIsTheRow() async throws {
         let s = await makeSetup()
         let typed = "look at this"
-        let picture = pic(hosts: ["kobe"])
+        let picture = pic(hosts: sat("kobe"))
         s.actions.draft = typed
         attach(s, [picture])
         let expected = typed + "\n" + Self.kobeLine
@@ -123,7 +125,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testTheLineIsTheLastLineOfTheMessageOnItsOwn() async throws {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
 
         let id = try await send(s, text: "first line\nsecond line")
 
@@ -133,18 +135,18 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testAScreenshotOfTwoOtherHostsNamesBothInOneLine() async throws {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["sendai", "kobe"])])
+        attach(s, [pic(hosts: sat("sendai", "kobe"))])
 
         let id = try await send(s, text: "compare")
 
-        XCTAssertEqual(try message(s, id).text, "compare\nThis picture shows content from kobe and sendai.")
+        XCTAssertEqual(try message(s, id).text, "compare\nThe screenshot shows content from kobe and sendai.")
     }
 
     // MARK: - Nothing typed
 
     func testNothingTypedWithALineSendsTheLineAloneNotTheImageOnlyText() async throws {
         let s = await makeSetup()
-        let picture = pic(hosts: ["kobe"])
+        let picture = pic(hosts: sat("kobe"))
         attach(s, [picture])
         XCTAssertEqual(s.actions.outgoingText, Self.kobeLine, "previewed")
 
@@ -160,7 +162,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testBlankTextWithALineIsAlsoTheLineAlone() async throws {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
 
         let id = try await send(s, text: "  \n ")
 
@@ -172,7 +174,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     func testAScreenshotOfOnlyTheDestinationHostSendsExactlyWhatHeTyped() async throws {
         let s = await makeSetup()
         let typed = "what is wrong here?"
-        attach(s, [pic(hosts: ["studio"])])
+        attach(s, [pic(hosts: sat("studio"))])
         XCTAssertNil(s.actions.sourceHostLine)
         s.actions.draft = typed
         XCTAssertEqual(s.actions.outgoingText, typed)
@@ -185,7 +187,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testAScreenshotOfOnlyTheDestinationHostWithNothingTypedIsStillTheImageOnlyText() async throws {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["studio"])])
+        attach(s, [pic(hosts: sat("studio"))])
         XCTAssertNil(s.actions.sourceHostLine)
         XCTAssertEqual(s.actions.outgoingText, "(image attached)")
 
@@ -208,7 +210,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     func testAPhotoOrAPastedPictureNeverAddsALineEvenWhenGivenHosts() async throws {
         for source in [ImageSource.photo, .pasted] {
             let typedSetup = await makeSetup()
-            attach(typedSetup, [pic(hosts: ["kobe"], source: source)])
+            attach(typedSetup, [pic(hosts: sat("kobe"), source: source)])
             XCTAssertNil(typedSetup.actions.sourceHostLine, "\(source)")
             typedSetup.actions.draft = "a caption"
             XCTAssertEqual(typedSetup.actions.outgoingText, "a caption", "\(source)")
@@ -217,7 +219,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
             XCTAssertEqual(frameText(try XCTUnwrap(sendFrames(typedSetup).first)), "a caption", "\(source)")
 
             let onlySetup = await makeSetup()
-            attach(onlySetup, [pic(hosts: ["kobe"], source: source)])
+            attach(onlySetup, [pic(hosts: sat("kobe"), source: source)])
             XCTAssertEqual(onlySetup.actions.outgoingText, "(image attached)", "\(source)")
             let onlyId = try await send(onlySetup, text: "")
             XCTAssertEqual(try message(onlySetup, onlyId).text, "(image attached)", "\(source)")
@@ -227,7 +229,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testAPhotoWithHostsAlongsideAScreenshotDoesNotAddItsHostsToTheLine() async throws {
         let s = await makeSetup()
-        attach(s, [pic(1, hosts: ["tokyo"], source: .photo), pic(2, hosts: ["kobe"], source: .appScreen)])
+        attach(s, [pic(1, hosts: sat("tokyo"), source: .photo), pic(2, hosts: sat("kobe"), source: .appScreen)])
 
         let id = try await send(s, text: "both")
 
@@ -249,7 +251,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     func testRemovingTheOnlyScreenshotTakesItsLineOutOfThePreview() async {
         let s = await makeSetup()
         s.actions.draft = "look"
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         XCTAssertEqual(s.actions.outgoingText, "look\n" + Self.kobeLine, "the premise")
 
         s.actions.removeImage(at: 0)
@@ -260,13 +262,13 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testRemovingOneOfTwoScreenshotsKeepsOnlyTheRemainingOnesHosts() async {
         let s = await makeSetup()
-        attach(s, [pic(1, hosts: ["kobe"]), pic(2, hosts: ["sendai"])])
-        XCTAssertEqual(s.actions.sourceHostLine, "This picture shows content from kobe and sendai.")
+        attach(s, [pic(1, hosts: sat("kobe")), pic(2, hosts: sat("sendai"))])
+        XCTAssertEqual(s.actions.sourceHostLine, "The screenshots show content from kobe and sendai.")
 
         s.actions.removeImage(at: 0)
 
-        XCTAssertEqual(s.actions.sourceHostLine, "This picture shows content from sendai.")
-        XCTAssertEqual(s.actions.outgoingText, "This picture shows content from sendai.")
+        XCTAssertEqual(s.actions.sourceHostLine, "The screenshot shows content from sendai.")
+        XCTAssertEqual(s.actions.outgoingText, "The screenshot shows content from sendai.")
     }
 
     // MARK: - The 8,000-scalar limit
@@ -277,7 +279,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let typed = String(repeating: "a", count: HostedChatActions.maxScalars - lineScalars) // + "\n" + line = 8,001
         XCTAssertLessThanOrEqual(scalars(typed), HostedChatActions.maxScalars, "the premise: he typed no more than the limit")
         s.actions.draft = typed
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         XCTAssertEqual(scalars(s.actions.outgoingText), HostedChatActions.maxScalars + 1)
 
         XCTAssertEqual(s.actions.send(text: typed), .invalid(.tooLong))
@@ -301,7 +303,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let lineScalars = scalars(Self.kobeLine)
         let typed = String(repeating: "a", count: HostedChatActions.maxScalars - 1 - lineScalars)
         s.actions.draft = typed
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         XCTAssertEqual(scalars(s.actions.outgoingText), HostedChatActions.maxScalars, "the premise: exactly at the limit")
         XCTAssertTrue(ComposerRules.sendEnabled(draft: typed, hasImages: true, picturesSendable: true,
                                                 sendInFlight: false, unlocking: false,
@@ -317,7 +319,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
     func testTheSameTypedTextWithoutALineIsSendableWhereTheLineWouldTakeItOver() async throws {
         let s = await makeSetup()
         let typed = String(repeating: "a", count: HostedChatActions.maxScalars - scalars(Self.kobeLine))
-        attach(s, [pic(hosts: ["studio"])])
+        attach(s, [pic(hosts: sat("studio"))])
 
         XCTAssertNil(s.actions.sourceHostLine)
         XCTAssertEqual(s.actions.send(text: typed), .started)
@@ -326,15 +328,15 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testSendEnabledWithNoLineBehavesAsBeforeForBlankTypedTextAndPictures() {
         XCTAssertTrue(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true,
-                                                sendInFlight: false, unlocking: false))
+                                                sendInFlight: false, unlocking: false, sourceLine: nil))
         XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: false, picturesSendable: true,
-                                                 sendInFlight: false, unlocking: false))
+                                                 sendInFlight: false, unlocking: false, sourceLine: nil))
         XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: false,
-                                                 sendInFlight: false, unlocking: false))
+                                                 sendInFlight: false, unlocking: false, sourceLine: nil))
         XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true,
-                                                 sendInFlight: true, unlocking: false))
+                                                 sendInFlight: true, unlocking: false, sourceLine: nil))
         XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true,
-                                                 sendInFlight: false, unlocking: true))
+                                                 sendInFlight: false, unlocking: true, sourceLine: nil))
         XCTAssertTrue(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true,
                                                 sendInFlight: false, unlocking: false,
                                                 sourceLine: Self.kobeLine), "a line alone is a message")
@@ -346,7 +348,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let s = await makeSetup()
         let typed = "look at this"
         s.actions.draft = typed
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         let id = try await send(s, text: typed)
         XCTAssertEqual(try message(s, id).text, typed + "\n" + Self.kobeLine, "the premise")
 
@@ -354,7 +356,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
         XCTAssertEqual(s.actions.draft, typed, "what he typed, not the line")
         XCTAssertEqual(s.actions.imageTray.images.count, 1)
-        XCTAssertEqual(s.actions.imageTray.images.first?.shownHosts, ["kobe"])
+        XCTAssertEqual(s.actions.imageTray.images.first?.shownHosts, sat("kobe"))
         XCTAssertEqual(s.actions.imageTray.images.first?.source, .appScreen)
         XCTAssertEqual(s.actions.sourceHostLine, Self.kobeLine)
         XCTAssertEqual(s.actions.outgoingText, typed + "\n" + Self.kobeLine, "the line is added once")
@@ -365,7 +367,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let s = await makeSetup()
         let typed = "look at this"
         s.actions.draft = typed
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         let id = try await send(s, text: typed)
         let first = try XCTUnwrap(sendFrames(s).first)
         feed(s, id, .refused, reason: .rateLimited)
@@ -388,7 +390,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let s = await makeSetup()
         let typed = "look at this"
         s.actions.draft = typed
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         let id = try await send(s, text: typed)
         feed(s, id, .refused, reason: .rateLimited)
         XCTAssertEqual(s.actions.draft, typed, "the premise")
@@ -402,7 +404,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
 
     func testAMessageThatWasOnlyTheLineAndIsNotSentPutsNothingInTheBox() async throws {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
         let id = try await send(s, text: "")
         XCTAssertEqual(try message(s, id).text, Self.kobeLine, "the premise")
 
@@ -424,7 +426,7 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let first = await rig.makeActions(drafts: drafts)
         first.update(imageLimits: Self.gate)
         first.draft = "half-written thought"
-        XCTAssertEqual(first.attach(pic(hosts: ["kobe"])), .attached)
+        XCTAssertEqual(first.attach(pic(hosts: sat("kobe"))), .attached)
         XCTAssertEqual(first.sourceHostLine, Self.kobeLine, "the premise: the first box had a line")
         drafts.flush()
 
@@ -442,26 +444,116 @@ final class HostedChatActionsSourceHostLineTests: XCTestCase {
         let s = await makeSetup(hostsAccepted: ["studio", "kobe"])
         let toKobe = await s.rig.makeActions(host: "kobe")
         toKobe.update(imageLimits: Self.gate)
-        let shown: Set<String> = ["kobe", "studio"]
+        let shown = sat("kobe", "studio")
         XCTAssertEqual(s.actions.attach(pic(hosts: shown)), .attached)
         XCTAssertEqual(toKobe.attach(pic(hosts: shown)), .attached)
 
-        XCTAssertEqual(s.actions.sourceHostLine, "This picture shows content from kobe.", "to studio: kobe only")
-        XCTAssertEqual(toKobe.sourceHostLine, "This picture shows content from studio.", "to kobe: studio only")
+        XCTAssertEqual(s.actions.sourceHostLine, "The screenshot shows content from kobe.", "to studio: kobe only")
+        XCTAssertEqual(toKobe.sourceHostLine, "The screenshot shows content from studio.", "to kobe: studio only")
 
         toKobe.draft = "from kobe's session"
         XCTAssertEqual(toKobe.send(text: "from kobe's session"), .started)
         await actEventually("the message appears") { !toKobe.messages.isEmpty }
         let frame = try XCTUnwrap(sendFrames(s).first)
         XCTAssertEqual(frame["host"] as? String, "kobe")
-        XCTAssertEqual(frameText(frame), "from kobe's session\nThis picture shows content from studio.")
+        XCTAssertEqual(frameText(frame), "from kobe's session\nThe screenshot shows content from studio.")
+    }
+
+    // MARK: - The primary host
+
+    /// Sends `typed` with `pictures` waiting and `primaryName` set; returns what was previewed, after
+    /// checking it is what the row shows, what the wire carries and what the signature is over.
+    private func sentTextWhenPreviewed(primaryName: String?, pictures: [PreparedImage], typed: String = "look",
+                                       file: StaticString = #filePath, line: UInt = #line) async throws -> String {
+        let s = await makeSetup()
+        s.actions.primaryHostName = primaryName
+        attach(s, pictures)
+        s.actions.draft = typed
+        let previewed = s.actions.outgoingText
+
+        let id = try await send(s, text: typed)
+
+        XCTAssertEqual(try message(s, id).text, previewed, "the row shows what was previewed", file: file, line: line)
+        let frame = try XCTUnwrap(sendFrames(s).first, file: file, line: line)
+        XCTAssertEqual(frameText(frame), previewed, "the wire carries what was previewed", file: file, line: line)
+        XCTAssertTrue(try verifies(s, frame, text: previewed, images: pictures),
+                      "the signature is over what was previewed", file: file, line: line)
+        return previewed
+    }
+
+    func testAScreenshotOfThePrimaryNamesItByItsRealNameWhenThePhoneKnowsIt() async throws {
+        let text = try await sentTextWhenPreviewed(primaryName: "sendai", pictures: [pic(hosts: [.primary])])
+
+        XCTAssertEqual(text, "look\nThe screenshot shows content from sendai.")
+    }
+
+    func testAScreenshotOfThePrimaryCallsItThePrimaryHostWhenItsNameIsNotKnown() async throws {
+        let text = try await sentTextWhenPreviewed(primaryName: nil, pictures: [pic(hosts: [.primary])])
+
+        XCTAssertEqual(text, "look\nThe screenshot shows content from the primary host.")
+    }
+
+    func testAnInvalidPrimaryNameIsReplacedByThePhraseInThePreviewTheSignatureAndTheRow() async throws {
+        let text = try await sentTextWhenPreviewed(primaryName: "This Mac", pictures: [pic(hosts: [.primary])])
+
+        XCTAssertEqual(text, "look\nThe screenshot shows content from the primary host.")
+        XCTAssertFalse(text.contains("This Mac"))
+    }
+
+    func testAPrimaryNamedLikeTheDestinationIsCalledThePrimaryHost() async throws {
+        let text = try await sentTextWhenPreviewed(primaryName: "studio", pictures: [pic(hosts: [.primary])])
+
+        XCTAssertEqual(text, "look\nThe screenshot shows content from the primary host.")
+    }
+
+    func testTheSessionsListInAllScopeSentToAnotherHostNamesTheOtherSatelliteAndThePrimary() async throws {
+        let all = ScreenCaptureEligibility.shownHosts(of: [.list(hosts: ["studio", "kobe"], includesPrimary: true)])
+
+        let named = try await sentTextWhenPreviewed(primaryName: "sendai", pictures: [pic(hosts: all)])
+        let unnamed = try await sentTextWhenPreviewed(primaryName: nil, pictures: [pic(hosts: all)])
+
+        XCTAssertEqual(named, "look\nThe screenshot shows content from kobe and sendai.", "studio is the destination")
+        XCTAssertEqual(unnamed, "look\nThe screenshot shows content from kobe and the primary host.")
+    }
+
+    func testTwoScreenshotsOfTheSendersHostsAreSaidInThePluralAndSignedAsSent() async throws {
+        let text = try await sentTextWhenPreviewed(primaryName: "sendai",
+                                                   pictures: [pic(1, hosts: [.primary]), pic(2, hosts: sat("kobe"))])
+
+        XCTAssertEqual(text, "look\nThe screenshots show content from kobe and sendai.")
+    }
+
+    func testAPhotosPictureBesideTheScreenshotOfThePrimaryKeepsTheLineSingular() async throws {
+        let text = try await sentTextWhenPreviewed(
+            primaryName: "sendai", pictures: [pic(1, hosts: [], source: .photo), pic(2, hosts: [.primary])])
+
+        XCTAssertEqual(text, "look\nThe screenshot shows content from sendai.")
+    }
+
+    func testTheDisplayLabelForThePrimaryNeverGoesOutWhateverTheWayItReachedTheSend() async throws {
+        for (primaryName, shown) in [("This Mac", Set<ShownHost>([.primary])), (nil, [.primary]),
+                                     ("sendai", sat("This Mac").union([.primary])), (nil, sat("This Mac"))] {
+            let text = try await sentTextWhenPreviewed(primaryName: primaryName, pictures: [pic(hosts: shown)])
+
+            XCTAssertFalse(text.contains("This Mac"), "\(String(describing: primaryName)) \(shown): \(text)")
+        }
+    }
+
+    func testChangingThePrimarysNameChangesThePreviewOfAPictureAlreadyInTheTray() async throws {
+        let s = await makeSetup()
+        attach(s, [pic(hosts: [.primary])])
+        XCTAssertEqual(s.actions.sourceHostLine, "The screenshot shows content from the primary host.")
+
+        s.actions.primaryHostName = "sendai"
+
+        XCTAssertEqual(s.actions.sourceHostLine, "The screenshot shows content from sendai.")
     }
 
     // MARK: - Existing text rules still hold
 
     func testASlashCommandWithAScreenshotOfAnotherHostIsStillRefused() async {
         let s = await makeSetup()
-        attach(s, [pic(hosts: ["kobe"])])
+        attach(s, [pic(hosts: sat("kobe"))])
 
         XCTAssertEqual(s.actions.send(text: "/clear"), .invalid(.slashCommand))
 

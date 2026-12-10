@@ -112,24 +112,24 @@ final class ActViewModelsTests: XCTestCase {
     // MARK: - Composer: Send enabled
 
     func testSendIsEnabledForSendableTextWithNothingInFlightAndNoPrompt() {
-        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil))
     }
 
     func testSendIsDisabledWhileASendIsInFlight() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: false, sourceLine: nil))
     }
 
     func testSendIsDisabledWhileTheSessionIsUnlocking() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: true, sourceLine: nil))
     }
 
     func testSendIsDisabledWhenBothAreTrue() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: true, unlocking: true, sourceLine: nil))
     }
 
     func testSendStaysDisabledForUnsendableTextWhateverElseIsTrue() {
         for draft in ["", "   ", "/clear", String(repeating: "a", count: 8_001)] {
-            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false), "\"\(draft.prefix(10))\"")
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil), "\"\(draft.prefix(10))\"")
         }
     }
 
@@ -137,35 +137,35 @@ final class ActViewModelsTests: XCTestCase {
 
     func testSendIsEnabledForPicturesAloneWithABlankBox() {
         for draft in ["", "   ", "\n\t "] {
-            XCTAssertTrue(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false),
+            XCTAssertTrue(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil),
                           "\"\(draft)\"")
         }
     }
 
     func testSendIsEnabledForPicturesWithSendableText() {
-        XCTAssertTrue(ComposerRules.sendEnabled(draft: "what is this?", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false))
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "what is this?", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil))
     }
 
     func testPicturesDoNotMakeTextThatCannotBeSentSendable() {
         for draft in ["/clear", "  /compact", String(repeating: "a", count: 8_001)] {
-            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false),
+            XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil),
                            "\"\(draft.prefix(10))\"")
         }
     }
 
     func testPicturesDoNotSwitchSendOnWhileASendIsInFlightOrThePromptIsUp() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: false))
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: true))
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: true))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: false, sourceLine: nil))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: true, picturesSendable: true, sendInFlight: false, unlocking: true, sourceLine: nil))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "go", hasImages: true, picturesSendable: true, sendInFlight: true, unlocking: true, sourceLine: nil))
     }
 
     func testABlankBoxWithNoPicturesStaysOff() {
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
-        XCTAssertFalse(ComposerRules.sendEnabled(draft: "  \n", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil))
+        XCTAssertFalse(ComposerRules.sendEnabled(draft: "  \n", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil))
     }
 
     func testTextThatCanBeSentIsStillSendableWithNoPictures() {
-        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false))
+        XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: true, sendInFlight: false, unlocking: false, sourceLine: nil))
     }
 
     // MARK: - Pictures: words
@@ -197,13 +197,13 @@ final class ActViewModelsTests: XCTestCase {
     func testSendIsOffWhilePicturesWaitThatTheMacCannotTakeWhateverTheText() {
         for draft in ["", "go", "what is this?"] {
             XCTAssertFalse(ComposerRules.sendEnabled(draft: draft, hasImages: true, picturesSendable: false,
-                                                     sendInFlight: false, unlocking: false), "\"\(draft)\"")
+                                                     sendInFlight: false, unlocking: false, sourceLine: nil), "\"\(draft)\"")
         }
     }
 
     func testTextAloneStaysSendableWhenPicturesCannotBeSentBecauseThereAreNone() {
         XCTAssertTrue(ComposerRules.sendEnabled(draft: "go", hasImages: false, picturesSendable: false,
-                                                sendInFlight: false, unlocking: false))
+                                                sendInFlight: false, unlocking: false, sourceLine: nil))
     }
 
     func testTheWordsOfAPictureProblemAreExactAndEachHasItsOwn() {

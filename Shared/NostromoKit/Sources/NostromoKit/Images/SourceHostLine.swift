@@ -8,38 +8,65 @@
 // signed and sent):
 //   * only a picture captured by "This screen" (`ImageSource.appScreen`) can carry it: a photo or a
 //     pasted picture never does, whatever it was given;
-//   * the hosts are those the screens visible at capture reported (`PreparedImage.shownHosts`),
-//     minus the destination itself, as the app names them, sorted;
+//   * the hosts are those the screens visible at capture reported (`PreparedImage.shownHosts`), BY
+//     IDENTITY (the primary as the primary, a satellite by its host name), minus the destination
+//     itself. The app's display label for the primary ("This Mac") is never used: to an agent on
+//     another host it reads as that host's own Mac, the opposite of the point;
+//   * the primary is named by its real host name when the phone knows one that passes
+//     `HostName.isValid` (and that is not also the destination's or another shown host's name, which
+//     would read as the same host), else by the fixed phrase `the primary host`, last;
+//   * every satellite name must pass `HostName.isValid` (the rule `DaemonStore` already applies); one
+//     that fails is left out, and when that leaves no name for a capture that did show another host
+//     the line says `another host`;
 //   * none left (every screen was the destination's, or the screen reported no host content:
 //     Settings, a Queue with no host rows) means NO line;
-//   * otherwise one plain line: `This picture shows content from <a>.`, `… from <a> and <b>.`,
-//     `… from <a>, <b> and <c>.`
-// A host name goes through the approval card's own sanitiser (`ApprovalDisplayModel.contextText`):
-// a line break or bidi control in it shows as its visible token, so the line stays one line, read
-// left to right as written.
+//   * otherwise one plain line: `The screenshot shows content from <a>.` for one screen picture,
+//     `The screenshots show content from <a> and <b>.` for two or more (so a Photos picture beside
+//     it is not taken to be the subject); names sorted, `a, b and c`.
 
 import Foundation
 
 public enum SourceHostLine {
 
-    /// The line for a picture that showed `shownHosts`, sent to a session on `destination`; nil when
-    /// no host other than the destination was shown.
-    public static func sourceLine(shownHosts: Set<String>, destination: String) -> String? {
-        let others = Set(shownHosts.filter { $0 != destination }.map { name in
-            ApprovalDisplayModel.contextText(name, keepingLineFeeds: false)
-        }.filter { !$0.isEmpty }).sorted()
-        guard let last = others.last else { return nil }
-        let names = others.count == 1 ? last : others.dropLast().joined(separator: ", ") + " and " + last
-        return "This picture shows content from \(names)."
+    /// How the line names the primary when no usable real name is known.
+    public static let primaryPhrase = "the primary host"
+    /// What the line says when a host was shown but no valid name can be given for it.
+    public static let unnamedPhrase = "another host"
+
+    /// The line for `screenshots` screen pictures that showed `shownHosts`, sent to a session on the
+    /// satellite `destination`; nil when no host other than the destination was shown.
+    /// `primaryName` is the primary's real host name when the phone knows it.
+    public static func sourceLine(shownHosts: Set<ShownHost>, destination: String, primaryName: String? = nil,
+                                  screenshots: Int = 1) -> String? {
+        let others = shownHosts.filter { $0 != .satellite(destination) }
+        guard !others.isEmpty else { return nil }
+        var names = Set<String>()
+        for case .satellite(let name) in others where HostName.isValid(name) { names.insert(name) }
+        var sorted = names
+        var phraseLast: String?
+        if others.contains(.primary) {
+            if let primaryName, HostName.isValid(primaryName), primaryName != destination,
+               !names.contains(primaryName) {
+                sorted.insert(primaryName)
+            } else {
+                phraseLast = primaryPhrase
+            }
+        }
+        var list = sorted.sorted()
+        if let phraseLast { list.append(phraseLast) }
+        if list.isEmpty { list = [unnamedPhrase] }
+        let joined = list.count == 1 ? list[0] : list.dropLast().joined(separator: ", ") + " and " + list[list.count - 1]
+        return screenshots == 1 ? "The screenshot shows content from \(joined)."
+                                : "The screenshots show content from \(joined)."
     }
 
     /// The line for the pictures about to go: the hosts of every picture captured from the app's own
     /// screen, together; photos and pasted pictures add none.
-    public static func sourceLine(pictures: [PreparedImage], destination: String) -> String? {
-        let shown = pictures.filter { $0.source == .appScreen }.reduce(into: Set<String>()) {
-            $0.formUnion($1.shownHosts)
-        }
-        return sourceLine(shownHosts: shown, destination: destination)
+    public static func sourceLine(pictures: [PreparedImage], destination: String, primaryName: String? = nil) -> String? {
+        let screens = pictures.filter { $0.source == .appScreen }
+        let shown = screens.reduce(into: Set<ShownHost>()) { $0.formUnion($1.shownHosts) }
+        return sourceLine(shownHosts: shown, destination: destination, primaryName: primaryName,
+                          screenshots: screens.count)
     }
 
     /// What the tray says under the pictures, so he sees exactly what goes.
