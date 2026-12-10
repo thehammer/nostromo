@@ -323,9 +323,11 @@ final class RotationClientTests: XCTestCase {
     /// Just rotated: the Keychain holds the new token and, until it works, the old one.
     private func justRotated() throws -> DeviceCredential { try credential(token: rotNewToken, previous: rotOldToken) }
 
-    private func makeClient(_ store: RecordingCredentialStore, _ factory: ScriptedChannelFactory) throws -> WebSocketClient {
+    private func makeClient(_ store: RecordingCredentialStore, _ factory: ScriptedChannelFactory,
+                            startUp: DeviceCredential? = nil) throws -> WebSocketClient {
         let backoff = self.backoff, deadline = self.deadline
-        let client = WebSocketClient(host: rotHost, port: rotPort, credential: try XCTUnwrap(store.load()),
+        let initial = try startUp ?? XCTUnwrap(store.load())
+        let client = WebSocketClient(host: rotHost, port: rotPort, credential: initial,
                                      credentialStore: store, probe: FakeLocalNetworkProbe(),
                                      initialBackoff: 1, maxBackoff: 30, pingInterval: 3600, handshakeTimeout: 10,
                                      sleep: { await backoff.sleep($0) },
@@ -514,5 +516,51 @@ final class RotationClientTests: XCTestCase {
         XCTAssertEqual(backoff.calls, 0, "no backoff wait either: the loop stopped")
         XCTAssertFalse(everNotPaired)
         XCTAssertEqual(store.load()?.token, rotOldToken)
+    }
+
+    // MARK: With a store, only the store's credential is ever used
+
+    /// An older, pinless copy the app had at start-up: never a stand-in for the store's credential.
+    private let startUpToken = "tok_U3RhcnRVcC1wbGFpbnRleHQtY29weQ"
+    private func startUpCopy() throws -> DeviceCredential { try credential(token: startUpToken, pinned: false) }
+
+    func testAStoreThatHoldsNothingOpensNoChannelAndNeverFallsBackToTheStartUpCopy() async throws {
+        let store = RecordingCredentialStore(nil)
+        let factory = makeFactory { _ in .welcome }
+        let client = try makeClient(store, factory, startUp: try startUpCopy())
+
+        client.start()
+        await assertEventually("the attempt failed and waits", timeout: 5) { self.backoff.calls >= 1 }
+        backoff.release(0)
+        await assertEventually("a second attempt failed and waits", timeout: 5) { self.backoff.calls >= 2 }
+
+        XCTAssertTrue(factory.opens.isEmpty, "no channel without a credential from the store: \(factory.opens)")
+        XCTAssertFalse(client.connected)
+        XCTAssertFalse(everNotPaired, "an unreadable Keychain is not an unpairing: \(states)")
+    }
+
+    func testAStoreClearedAfterAPinnedConnectionNeverLeadsToAPinlessOpenOrTheStartUpToken() async throws {
+        let pinned = try credential(token: rotNewToken, secured: true)
+        let store = RecordingCredentialStore(pinned)
+        let factory = makeFactory { _ in .welcome }
+        let client = try makeClient(store, factory, startUp: try startUpCopy())
+        client.start()
+        await assertEventually("connected", timeout: 5) { client.connected }
+
+        store.put(nil)
+        factory.channel(0)?.end(with: .transport(.networkConnectionLost))
+        await assertEventually("a backoff wait", timeout: 5) { self.backoff.calls >= 1 }
+        backoff.release(0)
+        await assertEventually("the store-less attempt failed and waits", timeout: 5) { self.backoff.calls >= 2 }
+        XCTAssertEqual(factory.opens.count, 1, "nothing opened while the store held nothing")
+
+        store.put(pinned)
+        backoff.release(1)
+        await assertEventually("reconnected with the store's credential", timeout: 5) { client.connected && factory.opens.count == 2 }
+
+        XCTAssertFalse(factory.opens.contains { $0.pin == nil }, "never a pinless open: \(factory.opens)")
+        XCTAssertFalse(factory.bearers.contains(startUpToken), "never the start-up token: \(factory.bearers)")
+        XCTAssertEqual(factory.bearers, [rotNewToken, rotNewToken])
+        XCTAssertFalse(everNotPaired, "\(states)")
     }
 }

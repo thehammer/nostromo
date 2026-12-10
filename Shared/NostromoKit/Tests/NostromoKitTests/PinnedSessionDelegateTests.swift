@@ -70,12 +70,17 @@ final class PinnedSessionDelegateTests: XCTestCase {
         }
     }
 
-    func testAChallengeForAnotherHostGetsDefaultHandlingAndRecordsNothing() throws {
-        let d = try delegate(expecting: TLSFixtures.p256Expired)
-        let decision = d.decide(method: serverTrust, host: "192.168.1.21",
-                                trust: try TLSFixtures.trust(TLSFixtures.p256Expired))
-        XCTAssertEqual(decision, .performDefaultHandling, "the pinned key is never accepted for another host")
-        XCTAssertNil(d.lastOutcome)
+    /// Review (PR #713): a pinned session trusts one key at one host; a server-trust challenge for any
+    /// other host is cancelled, never handed to the system's own certificate check (which would let a
+    /// publicly trusted certificate carry the token past the pin).
+    func testAServerTrustChallengeForAnotherHostIsCancelledAndRecordsNothing() throws {
+        for expected in [TLSFixtures.p256Expired, nil] {
+            let d = try delegate(expecting: expected)
+            let decision = d.decide(method: serverTrust, host: "192.168.1.21",
+                                    trust: try TLSFixtures.trust(TLSFixtures.p256Expired))
+            XCTAssertEqual(decision, .cancel, "the pinned key is never accepted for another host, nor the system's check")
+            XCTAssertNil(d.lastOutcome)
+        }
     }
 
     func testAnotherAuthenticationMethodGetsDefaultHandlingAndRecordsNothing() throws {
@@ -88,9 +93,19 @@ final class PinnedSessionDelegateTests: XCTestCase {
         }
     }
 
-    func testAServerTrustChallengeWithNoTrustIsNeverAccepted() throws {
-        let d = try delegate(expecting: TLSFixtures.p256Expired)
-        XCTAssertNotEqual(d.decide(method: serverTrust, host: ipHost, trust: nil), .useCredential)
+    func testAServerTrustChallengeWithNoTrustIsCancelled() throws {
+        for expected in [TLSFixtures.p256Expired, nil] {
+            let d = try delegate(expecting: expected)
+            XCTAssertEqual(d.decide(method: serverTrust, host: ipHost, trust: nil), .cancel, String(describing: expected))
+            XCTAssertNil(d.lastOutcome, String(describing: expected))
+        }
+    }
+
+    func testAProbeGivesAnotherMethodDefaultHandling() throws {
+        let d = try delegate(expecting: nil)
+        XCTAssertEqual(d.decide(method: NSURLAuthenticationMethodHTTPBasic, host: ipHost,
+                                trust: try TLSFixtures.trust(TLSFixtures.p256Expired)), .performDefaultHandling)
+        XCTAssertNil(d.lastOutcome)
     }
 
     // MARK: - Probe mode
@@ -138,7 +153,8 @@ final class PinnedSessionDelegateTests: XCTestCase {
     func testADifferentIPv6AddressIsAnotherHost() throws {
         let d = try delegate(host: "[::1]", expecting: TLSFixtures.p256Expired)
         XCTAssertEqual(d.decide(method: serverTrust, host: "::2",
-                                trust: try TLSFixtures.trust(TLSFixtures.p256Expired)), .performDefaultHandling)
+                                trust: try TLSFixtures.trust(TLSFixtures.p256Expired)), .cancel)
+        XCTAssertNil(d.lastOutcome)
     }
 
     // MARK: - Through URLSessionDelegate
@@ -185,15 +201,15 @@ final class PinnedSessionDelegateTests: XCTestCase {
         }
     }
 
-    func testThroughTheSessionDelegateAnotherHostOrMethodIsDefaultHandlingWithNoCredential() throws {
+    func testThroughTheSessionDelegateAnotherHostIsCancelledAndAnotherMethodIsDefaultHandling() throws {
         let d = try delegate(expecting: TLSFixtures.p256Expired)
-        let cases = [try challenge(host: "10.0.0.9", cert: TLSFixtures.p256Expired),
-                     try challenge(method: NSURLAuthenticationMethodHTTPBasic, cert: TLSFixtures.p256Expired)]
-        for c in cases {
-            for answer in answers(d, c) {
-                XCTAssertEqual(answer.disposition, .performDefaultHandling)
-                XCTAssertNil(answer.credential)
-            }
+        for answer in answers(d, try challenge(host: "10.0.0.9", cert: TLSFixtures.p256Expired)) {
+            XCTAssertEqual(answer.disposition, .cancelAuthenticationChallenge)
+            XCTAssertNil(answer.credential)
+        }
+        for answer in answers(d, try challenge(method: NSURLAuthenticationMethodHTTPBasic, cert: TLSFixtures.p256Expired)) {
+            XCTAssertEqual(answer.disposition, .performDefaultHandling)
+            XCTAssertNil(answer.credential)
         }
     }
 

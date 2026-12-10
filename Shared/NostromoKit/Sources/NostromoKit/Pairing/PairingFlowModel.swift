@@ -62,6 +62,9 @@ public struct KeyCheck: Equatable {
     public let port: UInt16
     public let pin: ServerPin
     public let purpose: KeyCheckPurpose
+    /// Securing: the fingerprint of the different key this device pinned before (the server's key was
+    /// changed, or this is not the same server). nil when there was none, or it is the same key.
+    public var replacesKey: String? = nil
     /// What the person compares: `4F2A 91C3 7B10 E5D2`.
     public var fingerprint: String { pin.fingerprint }
 }
@@ -73,8 +76,11 @@ public struct SecureOffer: Equatable {
     public let pin: ServerPin
     public let code: String
     /// The code names another address than the one this device uses: the operator confirms it is the
-    /// same server (or pairs with the new one instead).
+    /// same server (or pairs with the new one instead). Only ever set for a pinless pairing.
     public let previousAddress: String?
+    /// The fingerprint of the different key this device pinned before; only from Settings ▸ Secure this
+    /// iPhone (an explicit re-secure after the server key changed).
+    public var replacesKey: String? = nil
 }
 
 /// What pairing will do to the pairing this device already has.
@@ -217,12 +223,21 @@ public final class PairingFlowModel: ObservableObject {
            secureOnly || !credential.isSecure {
             let changed = PinnedSessionDelegate.normalized(current.address) != PinnedSessionDelegate.normalized(link.host)
                 || current.port != link.port
-            // A token minted over TLS never goes to another address than the one it was paired at; a
-            // pinless one (it crossed the network in cleartext already) may, once the operator says the
-            // new address is the same server.
-            if !(changed && credential.isSecure) {
+            let saved = credential.serverPin
+            let keyDiffers = saved.map { !$0.matches(pin) } ?? false
+            // A pinned pairing's token never goes to another address: only a pinless one (its token
+            // crossed the network in cleartext already) may, once the operator says it is the same
+            // server. Otherwise the code is offered as a pairing (the D6 path) below.
+            if !(changed && saved != nil) {
+                // A saved key is replaced only by an explicit re-secure from Settings; a scanned code
+                // with another key is a changed key, and nothing is sent.
+                if keyDiffers && !secureOnly {
+                    step = .failed(.serverKeyChanged(seen: pin.fingerprint), address: link.host, confirmation: nil)
+                    return
+                }
                 step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
-                                                   previousAddress: changed ? current.address : nil))
+                                                   previousAddress: changed ? current.address : nil,
+                                                   replacesKey: keyDiffers ? saved?.fingerprint : nil))
                 return
             }
         }
@@ -245,7 +260,11 @@ public final class PairingFlowModel: ObservableObject {
         step = .probing(address: address)
         switch await probe.probe(host: address, port: port) {
         case .success(let pin):
-            step = .checkingKey(KeyCheck(address: address, port: port, pin: pin, purpose: purpose))
+            var check = KeyCheck(address: address, port: port, pin: pin, purpose: purpose)
+            if purpose == .secure, let saved = credentials.load()?.serverPin, !saved.matches(pin) {
+                check.replacesKey = saved.fingerprint
+            }
+            step = .checkingKey(check)
         case .failure(let failure):
             let reason: PairingFailure
             switch failure {
@@ -278,7 +297,7 @@ public final class PairingFlowModel: ObservableObject {
             await begin(address: check.address, port: check.port, code: code, pin: check.pin)
         case .secure:
             await secure(SecureOffer(address: check.address, port: check.port, pin: check.pin, code: code,
-                                     previousAddress: nil))
+                                     previousAddress: nil, replacesKey: check.replacesKey))
         }
     }
 

@@ -118,6 +118,7 @@ struct EnterCodeView: View {
 /// Escape is It doesn't match. VoiceOver reads the fingerprint group by group, character by character.
 struct KeyCheckView: View {
     let check: KeyCheck
+    let kindName: String
     let onMatches: () -> Void
     let onDoesNotMatch: () -> Void
 
@@ -133,9 +134,20 @@ struct KeyCheckView: View {
                         .speechSpellsOutCharacters())
                 LabeledContent("Address", value: check.address)
             }
+            if let oldKey = check.replacesKey {
+                Section {
+                    Label(SecurityCopy.replacesKey(kind: kindName, old: oldKey), systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(.red)
+                }
+            }
             Section {
-                Button(SecurityCopy.itMatches, action: onMatches)
-                    .keyboardShortcut(.defaultAction)
+                // A key that replaces the saved one is never the keyboard default.
+                if check.replacesKey == nil {
+                    Button(SecurityCopy.itMatches, action: onMatches)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button(SecurityCopy.itMatches, action: onMatches)
+                }
                 Button(SecurityCopy.itDoesNotMatch, role: .destructive, action: onDoesNotMatch)
                     .keyboardShortcut(.cancelAction)
             }

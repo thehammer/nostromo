@@ -129,6 +129,15 @@ final class SecurityCopyTests: XCTestCase {
                        + "Secure this iPhone again in Settings.")
     }
 
+    func testReplacesKeyNamesTheKindAndTheSavedKey() {
+        XCTAssertEqual(SecurityCopy.replacesKey(kind: "iPhone", old: "AE18 911D FE76 FBC9"),
+                       "This isn't the server key this iPhone saved (AE18 911D FE76 FBC9). "
+                       + "Continue only if your server's key was changed on purpose.")
+        XCTAssertEqual(SecurityCopy.replacesKey(kind: "iPad", old: "4F2A 91C3 7B10 E5D2"),
+                       "This isn't the server key this iPad saved (4F2A 91C3 7B10 E5D2). "
+                       + "Continue only if your server's key was changed on purpose.")
+    }
+
     func testSecuringDidNotFinish() {
         XCTAssertEqual(SecurityCopy.securingDidNotFinish, "Securing didn't finish. Scan a new code to try again.")
     }
@@ -150,6 +159,7 @@ final class SecurityCopyTests: XCTestCase {
             SecurityCopy.compareOption, SecurityCopy.compareKey(fingerprint: fp), SecurityCopy.enterSecureCode,
             SecurityCopy.secureConnectionNeededBanner(kind: "iPhone"),
             SecurityCopy.serverKeyChangedBanner(seen: fp, kind: "iPhone"), SecurityCopy.securingDidNotFinish,
+            SecurityCopy.replacesKey(kind: "iPhone", old: fp),
             PairingCopy.addressHint,
         ]
         sentences += try TLSFixtures.refusalReasons().compactMap { DeviceAdminRefusal(rawValue: $0) }

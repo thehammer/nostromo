@@ -271,9 +271,12 @@ public final class WebSocketClient: ObservableObject {
         securingDidNotFinish = false
     }
 
-    /// The credential this attempt uses: the store's, else the one given at start.
-    func currentCredential() -> DeviceCredential {
-        credentialStore?.load() ?? credential
+    /// The credential this attempt uses: the store's when there is one, else the one given at start.
+    /// nil when the store cannot be read now: the attempt is not made. Never the start-up copy in its
+    /// place, which may be an older, pinless credential: that would send an old token over `ws://`.
+    func currentCredential() -> DeviceCredential? {
+        guard let credentialStore else { return credential }
+        return credentialStore.load()
     }
 
     /// What a ping failure does: the channel ended on its own. Internal so a test can make a natural
@@ -443,7 +446,10 @@ public final class WebSocketClient: ObservableObject {
 
     /// One connection, from the upgrade to its end.
     private func connectOnce() async -> Outcome {
-        let credential = currentCredential()
+        // The Keychain cannot be read now (or the item is gone): nothing is sent; try again later.
+        guard let credential = currentCredential() else {
+            return Outcome(failure: .other, wasConnected: false)
+        }
         let (token, isPrevious) = tokenForAttempt(credential)
         // A host that has no URL fails here, loudly: no token goes anywhere else instead. The pin, if
         // any, decides the scheme: a pinned credential is only ever used on `wss://` with that pin.
@@ -550,12 +556,17 @@ public final class WebSocketClient: ObservableObject {
         guard let previous = credential.previousToken else { return }
         guard let store = credentialStore else { return }
         if wasPrevious {
-            try? store.save(credential.with(token: previous, tokenSecured: false, previousToken: .some(nil)))
+            do { try store.save(credential.with(token: previous, tokenSecured: false, previousToken: .some(nil))) } catch {
+                log.error("restoring the previous token was not saved: \(String(describing: error), privacy: .public)")
+            }
             securingDidNotFinish = true
         } else {
             // From here on the old token is never presented again, whatever the Keychain says.
             retiredTokens.insert(previous)
-            try? store.save(credential.with(tokenSecured: true, previousToken: .some(nil)))
+            do { try store.save(credential.with(tokenSecured: true, previousToken: .some(nil))) } catch {
+                // The in-memory retirement above still holds for this run.
+                log.error("securing the new token was not saved: \(String(describing: error), privacy: .public)")
+            }
         }
         credentialRevision += 1
     }

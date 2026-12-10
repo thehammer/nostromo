@@ -110,6 +110,9 @@ private struct ConnectionSection: View {
                         .speechSpellsOutCharacters())
             } else {
                 Label(SecurityCopy.notSecureRow, systemImage: "lock.open")
+            }
+            // Not secure yet, or the server now shows another key: secure (again) from here.
+            if credential?.isSecure != true || session.serverKeyChanged {
                 DisclosureGroup(SecurityCopy.secureAction(kind: session.kindName)) {
                     VStack(alignment: .leading, spacing: 4) {
                         Button(SecurityCopy.scanOption) { securing = .scan }

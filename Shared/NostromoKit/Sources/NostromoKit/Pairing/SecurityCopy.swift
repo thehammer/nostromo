@@ -61,6 +61,10 @@ public enum SecurityCopy {
         "This code is for Nostromo at \(new), but this \(kind) uses \(old). Secure it only if they are the same server."
     }
     public static func pairInstead(address: String) -> String { "Pair with \(address) Instead" }
+    /// Re-securing with a different key than the one this device pinned.
+    public static func replacesKey(kind: String, old: String) -> String {
+        "This isn't the server key this \(kind) saved (\(old)). Continue only if your server's key was changed on purpose."
+    }
     public static let securing = "Securing…"
     /// The Face ID prompt's reason when an Act device signs the rotation.
     public static func faceIDReason(kind: String) -> String { "Secure this \(kind)'s connection to Nostromo" }

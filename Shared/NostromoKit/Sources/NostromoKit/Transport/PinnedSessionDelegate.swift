@@ -7,7 +7,10 @@
 //   the pin this device saved          -> `.useCredential` with `URLCredential(trust:)`
 //   the key is another key             -> cancel, `lastOutcome = .mismatch(seen: fingerprint)`
 //   the key is not P-256 (or no leaf)  -> cancel, `lastOutcome = .notP256`
-//   another method, or another host    -> `.performDefaultHandling` (nothing of ours is accepted)
+//   server trust for another host      -> cancel (never the system's own check: a pinned session
+//                                         trusts one key, at one host)
+//   another method                     -> `.performDefaultHandling` (it can only come after the
+//                                         pinned handshake succeeded)
 //
 // It never calls `SecTrustEvaluateWithError`: the certificate's names and dates are not the identity
 // (the primary has no DNS name, and reissues with the same key). Only the key is.
@@ -62,9 +65,8 @@ public final class PinnedSessionDelegate: NSObject, URLSessionDelegate, URLSessi
 
     /// The decision for a challenge. Pure apart from recording the outcome.
     public func decide(method: String, host challengeHost: String, trust: SecTrust?) -> Decision {
-        guard method == NSURLAuthenticationMethodServerTrust,
-              Self.normalized(challengeHost) == Self.normalized(host),
-              let trust else { return .performDefaultHandling }
+        guard method == NSURLAuthenticationMethodServerTrust else { return .performDefaultHandling }
+        guard Self.normalized(challengeHost) == Self.normalized(host), let trust else { return .cancel }
         guard let seen = ServerPin.pin(from: trust) else {
             record(.notP256)
             return .cancel

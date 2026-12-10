@@ -63,6 +63,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var connectionSettingsRequested = false
     /// The primary's `Welcome.features` lists `tls_v1`: a UI hint only, never a pin.
     @Published private(set) var serverOffersTLS = false
+    /// The server at the address shows another key than the pinned one: Settings ▸ Connection offers
+    /// to secure this device again.
+    @Published private(set) var serverKeyChanged = false
     private var rotationWatch: AnyCancellable?
 
     let credentials: DeviceCredentialStore
@@ -147,6 +150,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
             Task { await self?.routeApproval(payload) }
         }
         stateWatch = client.$state.sink { [weak self] state in
+            if case .serverKeyChanged = state { self?.serverKeyChanged = true }
+            else if state == .connected { self?.serverKeyChanged = false }
             if case .notPaired = state { self?.handleNotPaired() }
         }
         rotationWatch = client.$credentialRevision.combineLatest(client.$securingDidNotFinish, client.$serverFeatures)

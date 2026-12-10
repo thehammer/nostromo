@@ -86,7 +86,8 @@ struct PairingFlowView: View {
         case .probing:
             ProgressView("Reading the server key…").frame(maxWidth: .infinity, maxHeight: .infinity)
         case .checkingKey(let check):
-            KeyCheckView(check: check, onMatches: model.keyMatches, onDoesNotMatch: model.keyDoesNotMatch)
+            KeyCheckView(check: check, kindName: model.kindName,
+                         onMatches: model.keyMatches, onDoesNotMatch: model.keyDoesNotMatch)
         case .enteringCode(let check):
             EnterCodeView(code: $code, title: check.purpose == .secure ? SecurityCopy.enterSecureCode : "Code") { digits in
                 Task { await model.submitCode(digits) }
@@ -173,6 +174,12 @@ struct SecureOfferView: View {
                 }
                 LabeledContent("Address", value: offer.address)
             }
+            if let oldKey = offer.replacesKey {
+                Section {
+                    Label(SecurityCopy.replacesKey(kind: kindName, old: oldKey), systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(.red)
+                }
+            }
             if let old = offer.previousAddress {
                 Section {
                     Label(SecurityCopy.addressChanged(kind: kindName, old: old, new: offer.address),
@@ -183,7 +190,7 @@ struct SecureOfferView: View {
             }
             Section {
                 // With an address change the operator must choose deliberately: no default action.
-                if offer.previousAddress == nil {
+                if offer.previousAddress == nil, offer.replacesKey == nil {
                     Button(SecurityCopy.secureOfferTitle(kind: kindName), action: onSecure)
                         .keyboardShortcut(.defaultAction)
                 } else {
