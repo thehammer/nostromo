@@ -109,4 +109,23 @@ final class ConnectionNoticeTests: XCTestCase {
     func testTheRetryButtonSaysTryNow() {
         XCTAssertEqual(ConnectionNotice.tryNow, "Try now")
     }
+
+    // MARK: - TLS (T3)
+
+    func testSecureConnectionNeededIsItsOwnNotice() {
+        XCTAssertEqual(line(.secureConnectionNeeded, lastKnownAt: earlierToday), .secureConnectionNeeded)
+        XCTAssertEqual(line(.secureConnectionNeeded, isStale: false, lastKnownAt: nil), .secureConnectionNeeded)
+    }
+
+    func testAChangedServerKeyIsItsOwnNoticeCarryingWhatWasSeen() {
+        XCTAssertEqual(line(.serverKeyChanged(seen: "7B10 E5D2 4F2A 91C3"), lastKnownAt: earlierToday),
+                       .serverKeyChanged(seen: "7B10 E5D2 4F2A 91C3"))
+        XCTAssertEqual(line(.serverKeyChanged(seen: ""), isStale: false, lastKnownAt: nil), .serverKeyChanged(seen: ""))
+    }
+
+    func testTheTLSNoticesAreNeverTheUnreachableBanner() {
+        for state: ConnectionState in [.secureConnectionNeeded, .serverKeyChanged(seen: "AB")] {
+            XCTAssertNil(unreachable(line(state, lastKnownAt: earlierToday)), "\(state) is not can't-reach")
+        }
+    }
 }

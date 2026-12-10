@@ -159,4 +159,54 @@ final class PairLinkTests: XCTestCase {
         XCTAssertFalse(PairLink.isValidCode(""))
         XCTAssertFalse(PairLink.isValidCode("\u{0661}\u{0662}\u{0663}\u{0664}\u{0665}\u{0666}"))
     }
+
+    // MARK: - fp: the server's pin (T1/T3)
+
+    private func withFp(_ fp: String?...) -> URL {
+        var items: [(String, String?)] = [("v", "1"), ("host", "192.168.1.20"), ("port", "47101"), ("code", "123456")]
+        for value in fp { items.append(("fp", value)) }
+        return link(items)
+    }
+
+    func testTheFixtureLinkParsesWithItsPin() throws {
+        let fixture = try TLSFixtures.wireJSON("pair-link-with-fp.json")
+        let url = try XCTUnwrap(URL(string: try TLSFixtures.string(fixture, "url")))
+        let parsed = try PairLink.parse(url).get()
+        XCTAssertEqual(parsed.host, try TLSFixtures.string(fixture, "host"))
+        XCTAssertEqual(parsed.port, 47101)
+        XCTAssertEqual(parsed.code, try TLSFixtures.string(fixture, "code"))
+        XCTAssertEqual(parsed.serverPin?.value, try TLSFixtures.string(fixture, "pin"))
+        XCTAssertEqual(parsed.serverPin?.fp, try TLSFixtures.string(fixture, "fp"))
+        XCTAssertEqual(parsed.serverPin?.fingerprint, try TLSFixtures.string(fixture, "fingerprint"))
+    }
+
+    func testALinkWithoutFpHasNoPin() throws {
+        let parsed = try PairLink.parse(valid()).get()
+        XCTAssertNil(parsed.serverPin)
+    }
+
+    func testABadFpIsABadPin() {
+        let fp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+        let bad = [
+            "",                                 // empty
+            String(fp.dropLast()),              // 42 characters
+            fp + "A",                           // 44 characters
+            fp + "=",                           // padding
+            String(fp.dropLast()) + "=",        // padding in place of the last character
+            "sha256/" + fp,                     // the pin, not the fp
+            String(fp.dropLast()) + "N",        // a non-canonical last character
+            fp.replacingOccurrences(of: "-", with: "+"),   // the standard alphabet
+            fp.replacingOccurrences(of: "-", with: "."),
+            fp.replacingOccurrences(of: "-", with: "!"),
+        ]
+        for value in bad {
+            assertFails(withFp(value), .badPin)
+        }
+    }
+
+    func testARepeatedFpIsAmbiguousAndRefused() {
+        let fp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+        assertFails(withFp(fp, fp), .notAPairLink)
+        assertFails(withFp(fp, "_FO9-tvHZze9UcF5b9sTQzBTNFOA6SewH84suzQQhgQ"), .notAPairLink)
+    }
 }
