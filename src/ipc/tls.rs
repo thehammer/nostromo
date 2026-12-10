@@ -1269,10 +1269,11 @@ pub async fn connect_uplink(
     // Only now, with the scheme confirmed: the token never rides a
     // connection its transport did not allow.
     if let Some(token) = token {
-        let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
-            "Bearer {token}"
-        ))
-        .map_err(|_| ConnectFail::Unreachable("the token is not a valid header value".into()))?;
+        let value =
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| {
+                    ConnectFail::Unreachable("the token is not a valid header value".into())
+                })?;
         req.headers_mut().insert("Authorization", value);
     }
     let (connector, verifier) = match transport {
@@ -1280,7 +1281,9 @@ pub async fn connect_uplink(
             let verifier = PinnedVerifier::new(pin)
                 .map_err(|e| ConnectFail::Unreachable(format!("the pin is not usable: {e}")))?;
             (
-                Some(Connector::Rustls(pinned_client_config(Arc::clone(&verifier)))),
+                Some(Connector::Rustls(pinned_client_config(Arc::clone(
+                    &verifier,
+                )))),
                 Some(verifier),
             )
         }
@@ -1425,6 +1428,20 @@ mod tests {
             "1950"
         );
         assert!(der_time(0x17, b"5001010000Z").is_none());
+    }
+
+    #[test]
+    fn a_url_s_authority_gives_its_host_and_port() {
+        assert_eq!(
+            split_authority("10.0.0.5:47101"),
+            Some(("10.0.0.5".into(), 47101))
+        );
+        assert_eq!(split_authority("[::1]:47101"), Some(("::1".into(), 47101)));
+        assert_eq!(
+            split_authority("tokyo.local"),
+            Some(("tokyo.local".into(), 443))
+        );
+        assert_eq!(split_authority("10.0.0.5:x"), None);
     }
 
     #[test]

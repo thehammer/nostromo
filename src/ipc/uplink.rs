@@ -1130,7 +1130,11 @@ impl UplinkRelay {
 
     /// The pin this satellite vouches for: the operator's, on a pinned link.
     fn link_pin(&self) -> Option<String> {
-        self.link.lock().unwrap().as_ref().and_then(|l| l.pin.clone())
+        self.link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|l| l.pin.clone())
     }
 
     /// Cards the forwarder withheld from a device's attach, for the life of
@@ -1714,9 +1718,8 @@ impl UplinkRelay {
                 // the primary wrote; with no pin, none: a key injected on a
                 // link nobody verified never reaches a phone.
                 let server_url = with_link_pin(&server_url, pin.as_deref());
-                let server_fingerprint = pin
-                    .as_deref()
-                    .and_then(crate::ipc::tls::fingerprint_of_pin);
+                let server_fingerprint =
+                    pin.as_deref().and_then(crate::ipc::tls::fingerprint_of_pin);
                 if let Some(r) = st.requests.remove(&request_id) {
                     st.pairings
                         .insert(pairing_id.clone(), (r.conn_key, r.tx.clone()));
@@ -2221,8 +2224,7 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         UplinkTransport::PublicRoots => (None, UplinkSecurity::PublicRoots),
         UplinkTransport::Plaintext => (None, UplinkSecurity::Plaintext),
     };
-    env.relay
-        .configure_link(&env.setup.host, pin, first_state);
+    env.relay.configure_link(&env.setup.host, pin, first_state);
     let key_path = env.tag_key_path.clone();
     let host_key = match load_or_create_tag_key(&key_path) {
         Ok(k) => k,
@@ -2779,7 +2781,9 @@ async fn hello_welcome(env: &Env, ws: &mut Ws) -> Result<Vec<String>, WelcomeFai
                     }
                 }
                 Some(Ok(Message::Close(f))) => {
-                    if f.as_ref().is_some_and(|f| u16::from(f.code) == CLOSE_UNAUTHORIZED) {
+                    if f.as_ref()
+                        .is_some_and(|f| u16::from(f.code) == CLOSE_UNAUTHORIZED)
+                    {
                         return Err(WelcomeFail::Unauthorized);
                     }
                     return Err(WelcomeFail::Other(format!(
@@ -2887,6 +2891,18 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
         Ok(ws) => ws,
         Err(why) => return SessionEnd::Failed(why),
     };
+    // The handshake succeeded (pinned: the key matched): a changed key or a
+    // refused plaintext link is over. An unfinished rotation stays shown.
+    if env.relay.link_state() != Some(UplinkSecurity::RotationIncomplete) {
+        env.relay.set_link_state(
+            match transport {
+                UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
+                UplinkTransport::PublicRoots => UplinkSecurity::PublicRoots,
+                UplinkTransport::Plaintext => UplinkSecurity::Plaintext,
+            },
+            None,
+        );
+    }
     let mut fell_back = false;
     let features = match hello_welcome(env, &mut ws).await {
         Ok(f) => f,
@@ -2900,7 +2916,9 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
         {
             close_bounded(ws, t.close).await;
             let Ok(previous) = read_token(&previous_path) else {
-                return SessionEnd::Failed("the primary refused this satellite (unauthorized)".into());
+                return SessionEnd::Failed(
+                    "the primary refused this satellite (unauthorized)".into(),
+                );
             };
             ws = match dial(env, &transport, &previous).await {
                 Ok(ws) => ws,
@@ -2942,16 +2960,6 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     } else {
         // The token on disk worked: the one it replaced is never presented again.
         let _ = std::fs::remove_file(&previous_path);
-        if env.relay.link_state() != Some(UplinkSecurity::RotationIncomplete) {
-            env.relay.set_link_state(
-                match transport {
-                    UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
-                    UplinkTransport::PublicRoots => UplinkSecurity::PublicRoots,
-                    UplinkTransport::Plaintext => UplinkSecurity::Plaintext,
-                },
-                None,
-            );
-        }
     }
     if !features.iter().any(|f| f == FEATURE_UPLINK) {
         close_bounded(ws, t.close).await;
@@ -4088,6 +4096,24 @@ mod push_facts_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_link_carries_only_the_given_pin_and_keeps_its_other_parameters() {
+        let link = "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp=FORGED";
+        assert_eq!(
+            with_link_pin(link, Some("sha256/MINE")),
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456&fp=MINE"
+        );
+        assert_eq!(
+            with_link_pin(link, None),
+            "nostromo://pair?v=1&host=10.0.0.5&port=47101&code=123456"
+        );
+        // An `fp` anywhere, or twice, is gone; a key merely starting with fp is not.
+        assert_eq!(
+            with_link_pin("nostromo://pair?fp=A&v=1&fpx=1&fp=B", None),
+            "nostromo://pair?v=1&fpx=1"
+        );
+    }
     use crate::ipc::devices::DeviceSummary;
     use std::sync::atomic::{AtomicU64, Ordering};
 

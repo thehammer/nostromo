@@ -368,7 +368,10 @@ pub async fn pair_with(args: &PairArgs<'_>, out: &mut impl Write) -> Result<i32>
             return pair(args.url, args.code, args.host_name, args.token_path, out).await;
         }
         ("ws", Some(_)) => {
-            writeln!(out, "A pinned enrolment must use wss://: give --url wss://<host>:<port>.")?;
+            writeln!(
+                out,
+                "A pinned enrolment must use wss://: give --url wss://<host>:<port>."
+            )?;
             return Ok(EXIT_FAILED);
         }
         ("wss", None) => {
@@ -497,7 +500,10 @@ pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> 
         }
     };
     let Some(url) = wss_url(args.url) else {
-        writeln!(out, "[uplink] url is not usable: it must be ws://<host>:<port> or wss://<host>:<port>.")?;
+        writeln!(
+            out,
+            "[uplink] url is not usable: it must be ws://<host>:<port> or wss://<host>:<port>."
+        )?;
         return Ok(EXIT_FAILED);
     };
     let old = match read_token_file(args.token_path) {
@@ -512,20 +518,26 @@ pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> 
         }
     };
     let transport = UplinkTransport::Pinned(pin.clone());
-    let mut ws =
-        match tokio::time::timeout(REPLY_TIMEOUT, tls::connect_uplink(&url, &transport, Some(&old)))
-            .await
-        {
-            Ok(Ok(ws)) => ws,
-            Ok(Err(fail)) => {
-                writeln!(out, "{}", connect_fail_line(&fail, &url))?;
-                return Ok(EXIT_FAILED);
-            }
-            Err(_) => {
-                writeln!(out, "Couldn't reach the primary at {}: no answer.", server_of(&url))?;
-                return Ok(EXIT_FAILED);
-            }
-        };
+    let mut ws = match tokio::time::timeout(
+        REPLY_TIMEOUT,
+        tls::connect_uplink(&url, &transport, Some(&old)),
+    )
+    .await
+    {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(fail)) => {
+            writeln!(out, "{}", connect_fail_line(&fail, &url))?;
+            return Ok(EXIT_FAILED);
+        }
+        Err(_) => {
+            writeln!(
+                out,
+                "Couldn't reach the primary at {}: no answer.",
+                server_of(&url)
+            )?;
+            return Ok(EXIT_FAILED);
+        }
+    };
     if let Err(line) = satellite_hello(&mut ws, host).await? {
         let _ = ws.close(None).await;
         writeln!(out, "{line}")?;
@@ -598,7 +610,10 @@ pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> 
         tls::fingerprint_of_pin(&pin).unwrap_or_default(),
         server_of(&url)
     )?;
-    writeln!(out, "Token replaced; it becomes the only one when nostromd restarts.")?;
+    writeln!(
+        out,
+        "Token replaced; it becomes the only one when nostromd restarts."
+    )?;
     writeln!(out, "Restart nostromd now: {}", restart_command())?;
     Ok(EXIT_OK)
 }
