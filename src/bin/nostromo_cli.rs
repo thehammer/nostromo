@@ -103,15 +103,30 @@ enum Uplink {
     /// Redeem a satellite enrolment code (from `nostromo device pair --satellite <host>`
     /// on the primary) and save the token for the uplink.
     Pair {
-        /// The primary's WebSocket URL, e.g. ws://10.0.0.5:47101
+        /// The primary's URL: wss://10.0.0.5:47101 (with --pin), or ws://… (not encrypted)
         #[arg(long)]
         url: String,
+        /// The primary's key, from `nostromo tls show` on the primary (sha256/…). Required for wss://.
+        #[arg(long)]
+        pin: Option<String>,
         /// The code shown on the primary.
         code: String,
         /// Where to save the token (default: the `[uplink]` token_path, else ~/.nostromo/uplink-token).
         #[arg(long)]
         token_path: Option<std::path::PathBuf>,
     },
+    /// Secure this satellite's link: switch the uplink to wss:// pinned to the primary's key and
+    /// replace its token. Run the `Already enrolled:` line `nostromo device pair --satellite <host>`
+    /// prints on the primary.
+    Secure {
+        /// The primary's key, as the primary printed it (sha256/…).
+        #[arg(long)]
+        pin: String,
+        /// The code from `nostromo device pair --satellite <this host>` on the primary.
+        code: Option<String>,
+    },
+    /// Show the uplink's url, its pin, and whether the primary's key matches (sends no token).
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -213,13 +228,62 @@ async fn run(device: Device) -> anyhow::Result<i32> {
 }
 
 async fn run_uplink(uplink: Uplink) -> anyhow::Result<i32> {
-    let Uplink::Pair {
-        url,
-        code,
-        token_path,
-    } = uplink;
     let config = nostromo::config::Config::load(None)?;
-    let host = config.satellite_setup().map(|s| s.host).or_else(|_| {
+    let config_path = nostromo::config::default_config_path()?;
+    let mut out = std::io::stdout();
+    match uplink {
+        Uplink::Pair {
+            url,
+            pin,
+            code,
+            token_path,
+        } => {
+            let host = satellite_host(&config)?;
+            let token_path = token_path
+                .or_else(|| config.uplink.as_ref().map(|u| u.token_path.clone()))
+                .unwrap_or_else(nostromo::config::default_uplink_token_path);
+            let args = nostromo::uplink_cli::PairArgs {
+                url: &url,
+                pin: pin.as_deref(),
+                code: &code,
+                host_name: &host,
+                token_path: &token_path,
+                config_path: &config_path,
+            };
+            nostromo::uplink_cli::pair_with(&args, &mut out).await
+        }
+        Uplink::Secure { pin, code } => {
+            let host = satellite_host(&config)?;
+            let Some(uplink) = config.uplink.as_ref().filter(|u| !u.url.is_empty()) else {
+                eprintln!(
+                    "This Mac has no [uplink] url yet: enrol it with `nostromo uplink pair --url wss://… --pin sha256/… <code>`."
+                );
+                return Ok(nostromo::uplink_cli::EXIT_FAILED);
+            };
+            let args = nostromo::uplink_cli::SecureArgs {
+                pin: &pin,
+                code: code.as_deref().unwrap_or(""),
+                host_name: &host,
+                url: &uplink.url,
+                token_path: &uplink.token_path,
+                config_path: &config_path,
+                fail_after: None,
+            };
+            nostromo::uplink_cli::secure(&args, &mut out).await
+        }
+        Uplink::Status => {
+            let Some(uplink) = config.uplink.as_ref().filter(|u| !u.url.is_empty()) else {
+                writeln!(out, "No [uplink] url: this Mac is not a satellite.")?;
+                return Ok(nostromo::uplink_cli::EXIT_FAILED);
+            };
+            nostromo::uplink_cli::status(&uplink.url, uplink.pin.as_deref(), &mut out).await
+        }
+    }
+}
+
+/// This satellite's host name: from its setup, else `host_name`.
+fn satellite_host(config: &nostromo::config::Config) -> anyhow::Result<String> {
+    config.satellite_setup().map(|s| s.host).or_else(|_| {
         let name = config
             .host_name
             .clone()
@@ -231,12 +295,7 @@ async fn run_uplink(uplink: Uplink) -> anyhow::Result<i32> {
                 "host_name {name:?} is not a valid host name (^[a-z][a-z0-9-]{{0,15}}$); fix config.toml first"
             ))
         }
-    })?;
-    let token_path = token_path
-        .or_else(|| config.uplink.as_ref().map(|u| u.token_path.clone()))
-        .unwrap_or_else(nostromo::config::default_uplink_token_path);
-    let mut out = std::io::stdout();
-    nostromo::uplink_cli::pair(&url, &code, &host, &token_path, &mut out).await
+    })
 }
 
 fn run_push(push: Push) -> anyhow::Result<i32> {

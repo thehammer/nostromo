@@ -5258,6 +5258,46 @@ pub enum ServerMsg {
     KeepAwakeState {
         state: crate::data::keep_awake::KeepAwakeState,
     },
+    /// A satellite's link to its primary, as its local Mac shows it: how the
+    /// link is secured, or what is wrong with it. Written by a satellite to its
+    /// local `devices` followers only (when one subscribes, and on change):
+    /// never a network peer, never the uplink. `server_fingerprint` is this
+    /// satellite's own pin as a fingerprint (present only when pinned: the pin
+    /// the operator gave, never one read from a frame); `seen_fingerprint` is
+    /// the key the primary presented instead, for `key_changed` only.
+    UplinkSecurityState {
+        /// This satellite's host name (for the command lines the Mac shows).
+        host: String,
+        uplink_security: UplinkSecurity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_fingerprint: Option<String>,
+    },
+}
+
+/// How a satellite's uplink to its primary is secured, or why it is not up
+/// (see `ServerMsg::UplinkSecurityState` and `docs/device-tls.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UplinkSecurity {
+    /// `wss://` checked against the pin the operator gave.
+    Pinned,
+    /// `wss://` checked against public certificate authorities (no pin).
+    PublicRoots,
+    /// `ws://`: not encrypted.
+    Plaintext,
+    /// The primary presented another key than the pin (sticky until a pinned
+    /// handshake succeeds).
+    KeyChanged,
+    /// The primary refused plaintext (`require_tls`, HTTP 426).
+    SecureLinkNeeded,
+    /// The token was secured, but this daemon still runs the `ws://` config:
+    /// it does not connect until restarted.
+    RestartNeeded,
+    /// The new token was no longer valid on the primary; the old one was used
+    /// again (over `wss://`) and the link must be secured again.
+    RotationIncomplete,
 }
 
 impl ServerMsg {

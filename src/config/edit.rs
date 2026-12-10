@@ -100,6 +100,13 @@ pub fn set_device_sharing_keys(config_path: &Path, share: bool, also: bool) -> R
     write_doc(config_path, &doc)
 }
 
+/// Set `[uplink] url` and `pin` (a pinned `wss://` uplink), keeping every
+/// other key and comment. `pin: None` removes the key.
+pub fn set_uplink_url_pin(config_path: &Path, url: &str, pin: Option<&str>) -> Result<()> {
+    let _ = (config_path, url, pin);
+    unimplemented!("T2: set_uplink_url_pin")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

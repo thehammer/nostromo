@@ -1013,6 +1013,169 @@ impl AsyncWrite for ListenerIo {
     }
 }
 
+// ── the client side: a satellite's pinned uplink ─────────────────────────────
+
+/// Why a `sha256/…` pin is not usable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinError {
+    /// It does not start with `sha256/`.
+    Prefix,
+    /// It is not 43 base64url characters after the prefix.
+    Length,
+    /// It holds a character outside base64url (or padding).
+    Alphabet,
+}
+
+impl std::fmt::Display for PinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            PinError::Prefix => "a pin starts with sha256/",
+            PinError::Length => "a pin is sha256/ and 43 characters",
+            PinError::Alphabet => "a pin holds only letters, digits, - and _",
+        })
+    }
+}
+
+impl std::error::Error for PinError {}
+
+/// Check a pin given by the operator: `sha256/` and 43 base64url characters
+/// (a SHA-256 digest, no padding). Returns it trimmed.
+pub fn parse_pin(pin: &str) -> Result<String, PinError> {
+    let _ = pin;
+    unimplemented!("T2: parse_pin")
+}
+
+/// The client half of the pin: a rustls verifier that trusts exactly the key
+/// whose SPKI hashes to the pin, ignoring names and dates (the certificate is
+/// self-signed and reissued with the same key), and that **does** check the
+/// handshake signature with that key. A handshake that presented another key
+/// is remembered ([`PinnedVerifier::mismatch`]), so the caller can tell "the
+/// key changed" from "unreachable".
+pub struct PinnedVerifier {
+    digest: [u8; 32],
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+    seen: std::sync::Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for PinnedVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedVerifier").finish_non_exhaustive()
+    }
+}
+
+impl PinnedVerifier {
+    /// A verifier for `pin` (see [`parse_pin`]).
+    pub fn new(pin: &str) -> Result<Arc<Self>, PinError> {
+        let _ = pin;
+        unimplemented!("T2: PinnedVerifier::new")
+    }
+
+    /// The pin of the key a handshake presented instead of the pinned one, if
+    /// one did (the latest).
+    pub fn mismatch(&self) -> Option<String> {
+        self.seen.lock().ok().and_then(|s| s.clone())
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let _ = (&self.digest, &self.algs);
+        unimplemented!("T2: verify_server_cert")
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        unimplemented!("T2: verify_tls12_signature")
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        unimplemented!("T2: verify_tls13_signature")
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// A rustls client config for a pinned uplink: the ring provider, TLS 1.3
+/// only, ALPN `http/1.1`, no client certificate, `verifier` as the only trust.
+pub fn pinned_client_config(verifier: Arc<PinnedVerifier>) -> Arc<rustls::ClientConfig> {
+    let _ = verifier;
+    unimplemented!("T2: pinned_client_config")
+}
+
+/// A WebSocket to the primary (over TLS or not).
+pub type UplinkWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+/// Why an uplink connection did not open, classified for the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectFail {
+    /// A pinned handshake met another key: its fingerprint (`7B10 …`).
+    KeyChanged { seen_fingerprint: String },
+    /// The primary refused plaintext (`426`, `X-Nostromo-Refused:
+    /// tls_required`).
+    SecureLinkNeeded,
+    /// The url's scheme does not fit the transport (never dialled).
+    WrongScheme,
+    /// Anything else: no route, refused, a silent close, a timeout, a TLS
+    /// failure other than the pin. The text names no secret.
+    Unreachable(String),
+}
+
+/// Open the uplink's WebSocket to `url` with `transport`'s rules, presenting
+/// `token` (if any) as a bearer token. The scheme is checked against the
+/// transport **before** the `Authorization` header is built: a pinned or
+/// public-roots transport dials `wss://` only, a plaintext one `ws://` only,
+/// and nothing ever falls back from TLS to plaintext.
+pub async fn connect_uplink(
+    url: &str,
+    transport: &crate::config::UplinkTransport,
+    token: Option<&str>,
+) -> Result<UplinkWs, ConnectFail> {
+    let _ = (url, transport, token);
+    unimplemented!("T2: connect_uplink")
+}
+
+/// What `nostromo uplink status` found, by a TLS handshake only (no token, no
+/// request).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// `wss://`, the primary's key is the pinned one.
+    KeyMatches,
+    /// `wss://`, the primary presented another key (its fingerprint).
+    KeyChanged { fingerprint: String },
+    /// No answer, or no TLS handshake.
+    Unreachable,
+    /// `ws://`: nothing to probe.
+    Plaintext,
+    /// `wss://` without a pin.
+    NotPinned,
+}
+
+/// Probe `url` for `pin` (see [`Probe`]): a TCP connect and a TLS handshake
+/// within `limit`, nothing sent after it.
+pub async fn probe(url: &str, pin: Option<&str>, limit: Duration) -> Probe {
+    let _ = (url, pin, limit);
+    unimplemented!("T2: probe")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

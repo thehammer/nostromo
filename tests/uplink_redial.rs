@@ -120,6 +120,7 @@ fn start_sat(url: String, token: &str, name: &str, timings: UplinkTimings) -> Sa
                 publish_topics: None,
                 device_admin: SatelliteAdmin::Full,
                 share_transcripts: true,
+                pin: None,
             },
             phi_repos: vec!["admin-portal".into()],
         },

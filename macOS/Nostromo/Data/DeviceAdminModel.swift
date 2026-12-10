@@ -253,6 +253,16 @@ enum DeviceAdminCopy {
     static let tryAgain = "Try again"
     static let stopping = "Stopping\u{2026}"
 
+    /// `Server key 4F2A 91C3 7B10 E5D2` (non-breaking spaces in the fingerprint).
+    static func serverKey(_ fingerprint: String) -> String {
+        fatalError("T2: serverKey")
+    }
+
+    /// The Devices screen's header line for this Mac's link to the primary, or nil for none.
+    static func uplinkSecurityLine(_ state: UplinkSecurityStateWire) -> String? {
+        fatalError("T2: uplinkSecurityLine")
+    }
+
     /// `4F2A 91C3 7B10 E5D2` with non-breaking spaces, so a narrow window never splits a group of four.
     static func fingerprintText(_ fingerprint: String) -> String {
         fingerprint.replacingOccurrences(of: " ", with: "\u{00A0}")
@@ -337,6 +347,8 @@ struct DevicePairingInfo: Equatable, CustomStringConvertible, CustomDebugStringC
     let code: String
     let serverUrl: String
     let expiresAt: Date
+    /// Shown under the code as `Server key …` when the daemon sent it.
+    var serverFingerprint: String? = nil
     var description: String { "DevicePairingInfo(<redacted>)" }
     var debugDescription: String { description }
 }
@@ -371,6 +383,8 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var devices: [DeviceSummary] = []
     @Published private(set) var hasList = false
     @Published private(set) var level: DeviceAdminLevelWire?
+    /// This Mac's link to the primary, when this Mac is a satellite (its daemon says; nil on a primary).
+    @Published private(set) var uplinkSecurity: UplinkSecurityStateWire?
     @Published private(set) var connected = false
     @Published private(set) var devicesSupported = false
     /// Whether the daemon advertised `device_approvals_v1`.
@@ -907,6 +921,8 @@ final class DeviceAdminModel: ObservableObject {
             closedFocuses = Set(w.closed)
             gatesReceived = true
         case .deviceApprovalsState(let w): handleApprovalsState(w)
+        case .uplinkSecurityState(let w):
+            uplinkSecurity = w
         case .deviceAdminLevel(let w):
             level = w
             if lastError == "not_permitted_on_this_mac" || lastError == "server_unreachable" { lastError = nil }

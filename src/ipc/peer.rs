@@ -1176,6 +1176,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::MotherNoticeState { .. } => ServerClass::LocalOnly,
         // Whether this Mac is kept awake: local peers only.
         ServerMsg::KeepAwakeState { .. } => ServerClass::LocalOnly,
+        // A satellite's link to its primary: its own Mac only.
+        ServerMsg::UplinkSecurityState { .. } => ServerClass::LocalOnly,
         // The author's open PRs: repos, titles, check names and the focuses
         // that own them. Local peers only (SP3), and only on request.
         ServerMsg::AuthoredPrs { .. }

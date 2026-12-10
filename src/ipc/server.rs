@@ -7116,6 +7116,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::ClaudeLoginState { .. } => true,
         // The keep-awake state: every local subscriber (a network peer never gets it).
         ServerMsg::KeepAwakeState { .. } => true,
+        // Sent to `devices` followers directly, never broadcast.
+        ServerMsg::UplinkSecurityState { .. } => false,
         ServerMsg::Activity(_)
         | ServerMsg::ActivitySnapshot { .. }
         | ServerMsg::ActivityHealth { .. } => subscribed(topics, Topic::Activity),

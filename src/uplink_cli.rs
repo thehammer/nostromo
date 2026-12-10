@@ -18,6 +18,8 @@ use crate::ipc::protocol::{ClientMsg, ServerMsg, PROTOCOL_VERSION};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
+/// A usage error (a missing code).
+pub const EXIT_USAGE: i32 = 2;
 
 /// How long to wait for the primary's answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -119,6 +121,98 @@ pub async fn pair(
         }
         _ => bail!("the primary closed the connection without answering"),
     }
+}
+
+/// `<token>.previous`: the token `uplink secure` replaced, kept until the new
+/// one has worked once (mode 0600).
+pub fn previous_token_path(token_path: &Path) -> std::path::PathBuf {
+    sibling(token_path, "previous")
+}
+
+/// `<token>.secured`: an empty marker (0600) saying the token in `token_path`
+/// was minted over TLS and must never be sent on `ws://`.
+pub fn secured_marker_path(token_path: &Path) -> std::path::PathBuf {
+    sibling(token_path, "secured")
+}
+
+fn sibling(token_path: &Path, ext: &str) -> std::path::PathBuf {
+    let mut name = token_path.as_os_str().to_owned();
+    name.push(".");
+    name.push(ext);
+    std::path::PathBuf::from(name)
+}
+
+/// What `nostromo uplink pair` was given.
+#[derive(Debug, Clone)]
+pub struct PairArgs<'a> {
+    /// The primary's url, `ws://` or `wss://`.
+    pub url: &'a str,
+    /// `--pin`: required for `wss://`.
+    pub pin: Option<&'a str>,
+    /// The enrolment code from `nostromo device pair --satellite <host>`.
+    pub code: &'a str,
+    /// This satellite's host name.
+    pub host_name: &'a str,
+    /// Where the token is written (0600).
+    pub token_path: &'a Path,
+    /// `config.toml`, where a pinned enrolment writes `[uplink] url` and `pin`.
+    pub config_path: &'a Path,
+}
+
+/// `nostromo uplink pair`: with `--pin`, over pinned TLS (the token never
+/// crosses plaintext), writing the token, the secured marker and `[uplink]
+/// url` and `pin`; a `wss://` url without `--pin` is refused; a `ws://` url
+/// pairs as before, with a warning. Nothing is written on any failure.
+pub async fn pair_with(args: &PairArgs<'_>, out: &mut impl Write) -> Result<i32> {
+    let _ = (args, out);
+    unimplemented!("T2: pair_with")
+}
+
+/// A step of `uplink secure`'s writes, after which a test makes it stop (a
+/// crash between two files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureStep {
+    /// `uplink-token.previous` written.
+    Previous,
+    /// The secured marker written.
+    Marker,
+    /// The new `uplink-token` written.
+    Token,
+}
+
+/// What `nostromo uplink secure` was given.
+#[derive(Debug, Clone)]
+pub struct SecureArgs<'a> {
+    /// `--pin sha256/…` from the primary.
+    pub pin: &'a str,
+    /// The code from `nostromo device pair --satellite <this host>` (empty:
+    /// a usage error).
+    pub code: &'a str,
+    /// This satellite's host name.
+    pub host_name: &'a str,
+    /// The current `[uplink] url` (`ws://` or `wss://`; the same host and port
+    /// are dialled over `wss://`).
+    pub url: &'a str,
+    /// The current token, replaced on success.
+    pub token_path: &'a Path,
+    /// `config.toml`, whose `[uplink] url` and `pin` are rewritten.
+    pub config_path: &'a Path,
+    /// Tests only: stop (an error) after this write.
+    pub fail_after: Option<SecureStep>,
+}
+
+/// `nostromo uplink secure`: replace this satellite's token over pinned TLS
+/// with a code from the primary's terminal. See `docs/device-tls.md`.
+pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> {
+    let _ = (args, out);
+    unimplemented!("T2: secure")
+}
+
+/// `nostromo uplink status`: the url, whether it is pinned, and a TLS probe
+/// that sends no token.
+pub async fn status(url: &str, pin: Option<&str>, out: &mut impl Write) -> Result<i32> {
+    let _ = (url, pin, out);
+    unimplemented!("T2: status")
 }
 
 /// The `host:port` of a WebSocket URL, for the confirmation line.

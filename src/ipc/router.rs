@@ -352,7 +352,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
         | ServerMsg::DeviceAdminLevel { .. }
-        | ServerMsg::KeepAwakeState { .. } => MsgTag::Untagged,
+        | ServerMsg::KeepAwakeState { .. }
+        | ServerMsg::UplinkSecurityState { .. } => MsgTag::Untagged,
     }
 }
 
