@@ -15,7 +15,9 @@ use tokio::sync::broadcast;
 
 use crate::ipc::act::{ActTier, ActTierChange, ACT_RAISE_TTL};
 use crate::ipc::client::{ConnectionState, DaemonClient};
-use crate::ipc::devices::{DeviceSummary, Egress, PairOutcomeKind, RevokedBy, SatelliteAdmin};
+use crate::ipc::devices::{
+    DeviceSummary, Egress, LastTransport, PairOutcomeKind, RevokedBy, SatelliteAdmin,
+};
 use crate::ipc::protocol::{default_socket_path, ClientMsg, ServerMsg, Topic};
 
 /// Ada's copy: mail, calendar and todos are not shared in this version.
@@ -125,6 +127,16 @@ fn kind_name(d: &DeviceSummary) -> &'static str {
     }
 }
 
+/// How a device last connected: `Secure` (TLS), `Not secure` (plaintext) or
+/// `—` (not known yet, or a value a newer daemon wrote).
+pub fn connection_cell(t: Option<LastTransport>) -> &'static str {
+    match t {
+        Some(LastTransport::Tls) => "Secure",
+        Some(LastTransport::Plain) => "Not secure",
+        Some(LastTransport::Unknown) | None => "—",
+    }
+}
+
 fn table(rows: &[Vec<String>]) -> String {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..cols)
@@ -168,6 +180,7 @@ pub fn format_device_list(
             "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "CONNECTION".to_string(),
         ]];
         for d in active {
             rows.push(vec![
@@ -176,6 +189,7 @@ pub fn format_device_list(
                 tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
+                connection_cell(d.last_transport).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
@@ -204,6 +218,7 @@ pub fn format_device_list(
             "ADMIN".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "CONNECTION".to_string(),
         ]];
         for h in hosts.iter().filter(|h| h.revoked_at.is_none()) {
             rows.push(vec![
@@ -211,6 +226,7 @@ pub fn format_device_list(
                 h.admin.unwrap_or_default().as_str().to_string(),
                 ago(h.paired_at, now),
                 last_seen(h, now),
+                connection_cell(h.last_transport).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
@@ -556,17 +572,118 @@ pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Re
     Ok(EXIT_OK)
 }
 
+/// One query value of the pairing URL.
+fn link_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .map(str::to_string)
+}
+
 /// `host` and `port` out of the pairing URL.
 fn server_of(url: &str) -> String {
-    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let get = |key: &str| {
-        query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
-            .unwrap_or("?")
-            .to_string()
-    };
+    let get = |key: &str| link_param(url, key).unwrap_or_else(|| "?".to_string());
     format!("{}:{}", get("host"), get("port"))
+}
+
+/// What `device pair` prints under the code when the server's TLS key is
+/// loaded: its fingerprint for a person to compare and, for a satellite, the
+/// exact command to run there. Nothing when the link carries no pin.
+pub fn pairing_key_lines(
+    server_url: &str,
+    server_fingerprint: Option<&str>,
+    satellite: Option<&str>,
+) -> Vec<String> {
+    let (Some(fp), Some(pin)) = (server_fingerprint, link_param(server_url, "fp")) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("Server key: {fp}")];
+    if let Some(host) = satellite {
+        let get = |key: &str| link_param(server_url, key).unwrap_or_else(|| "?".to_string());
+        lines.push(format!(
+            "On {host}, run: nostromo uplink pair --url wss://{}:{} --pin sha256/{pin} {}",
+            get("host"),
+            get("port"),
+            get("code"),
+        ));
+    }
+    lines
+}
+
+/// `nostromo tls show`: read from the files (the daemon may be down). Never
+/// the key.
+pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Utc>) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = String::new();
+    let require = if require_tls { "on" } else { "off" };
+    match crate::ipc::tls::load(dir) {
+        Ok(None) => {
+            out.push_str(&format!(
+                "No TLS identity yet in {}. nostromd creates one when it starts.\n",
+                dir.display()
+            ));
+        }
+        Ok(Some(id)) => {
+            out.push_str(&format!("Pin: {}\n", id.pin()));
+            out.push_str(&format!("Fingerprint: {}\n", id.fingerprint()));
+            out.push_str(&format!(
+                "Certificate: valid until {} (reissued automatically with the same key)\n",
+                id.not_after().format("%Y-%m-%d")
+            ));
+        }
+        Err(e) => out.push_str(&format!("TLS is off: {e}\n")),
+    }
+    match crate::ipc::tls::last_reissue(dir) {
+        Some((at, result)) => out.push_str(&format!(
+            "Last reissue: {} ({result})\n",
+            at.format("%Y-%m-%d %H:%M UTC")
+        )),
+        None => out.push_str("Last reissue: never\n"),
+    }
+    out.push_str(&format!("require_tls: {require}\n"));
+    match std::fs::metadata(dir.join(crate::ipc::tls::KEY_FILE)) {
+        Ok(m) => out.push_str(&format!(
+            "Key file: {:04o}\n",
+            m.permissions().mode() & 0o7777
+        )),
+        Err(_) => out.push_str("Key file: none\n"),
+    }
+    out
+}
+
+/// What `nostromo tls rotate` tells a person before anything changes.
+pub const TLS_ROTATE_EXPLAIN: &str = "This replaces the daemon's TLS key. Every device and satellite \
+pinned the old key and will refuse the new one until it is secured again (Settings ▸ Connection on \
+each device; `nostromo uplink secure --pin …` on each satellite). The old key is kept as \
+server-key.pem.retired-<time>. Run `nostromo tls rotate --yes` to do it.\n";
+
+/// `nostromo tls rotate [--yes]`. Without `yes`, explains and changes nothing.
+pub fn tls_rotate_text(
+    dir: &std::path::Path,
+    names: &crate::ipc::tls::CertNames,
+    yes: bool,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    if !yes {
+        return Ok(TLS_ROTATE_EXPLAIN.to_string());
+    }
+    let rotated = crate::ipc::tls::rotate(dir, names, now)?;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Old key: {}\n",
+        rotated.old_fingerprint.as_deref().unwrap_or("none")
+    ));
+    out.push_str(&format!("New key: {}\n", rotated.identity.fingerprint()));
+    out.push_str(&format!("New pin: {}\n", rotated.identity.pin()));
+    if let Some(retired) = &rotated.retired {
+        out.push_str(&format!("The old key is kept at {}.\n", retired.display()));
+    }
+    out.push_str(
+        "Every device and satellite must be secured again (Settings ▸ Connection on each device; \
+         `nostromo uplink secure --pin …` on each satellite). Restart nostromd.\n",
+    );
+    Ok(out)
 }
 
 /// Run `device pair`: show the code, stay running until the outcome, and map it
@@ -584,6 +701,7 @@ pub async fn pair(
     let mut state = client.connection_state();
     let request_id = new_request_id();
     let is_satellite = satellite.is_some();
+    let satellite_host = satellite.clone();
     client.send(ClientMsg::DevicePairStart {
         request_id: request_id.clone(),
         name_hint,
@@ -592,20 +710,31 @@ pub async fn pair(
         egress,
         origin: None,
     })?;
-    let (pairing_id, code, url, expires_at) = await_reply(&mut rx, &request_id, |m| match m {
+    let reply = await_reply(&mut rx, &request_id, |m| match m {
         ServerMsg::DevicePairing {
             request_id: id,
             pairing_id,
             code,
             server_url,
             expires_at,
-        } if id == request_id => Some((pairing_id, code, server_url, expires_at)),
+            server_fingerprint,
+        } if id == request_id => Some((
+            pairing_id,
+            code,
+            server_url,
+            expires_at,
+            server_fingerprint,
+        )),
         _ => None,
     })
     .await?;
+    let (pairing_id, code, url, expires_at, fingerprint) = reply;
 
     writeln!(out, "Server: {}", server_of(&url))?;
     writeln!(out, "Code:   {}", spaced_code(&code))?;
+    for line in pairing_key_lines(&url, fingerprint.as_deref(), satellite_host.as_deref()) {
+        writeln!(out, "{line}")?;
+    }
     writeln!(out)?;
     write!(out, "{}", render_qr(&url))?;
     writeln!(out)?;

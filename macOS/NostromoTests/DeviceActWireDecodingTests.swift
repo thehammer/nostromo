@@ -48,6 +48,28 @@ final class DeviceActWireDecodingTests: XCTestCase {
 
     // MARK: devices
 
+    func testTheDevicesFrameCarriesHowEachDeviceLastConnectedAndAnUnknownValueReadsAsNil() throws {
+        let frame: [String: Any] = [
+            "type": "devices",
+            "devices": [
+                ["id": "dev_1", "name": "iPhone", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_transport": "tls"],
+                ["id": "dev_2", "name": "iPad", "kind": "ipad", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_transport": "plain"],
+                ["id": "dev_3", "name": "Old", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z"],
+                ["id": "dev_4", "name": "New", "kind": "iphone", "paired_at": "2026-12-01T00:00:00Z",
+                 "last_transport": "quic"],
+            ],
+            "hosts": [],
+        ]
+        guard case .devices(let w) = try decode(json: frame) else { return XCTFail("must decode to .devices") }
+        XCTAssertEqual(w.devices.map(\.lastTransport), [.tls, .plain, nil, nil])
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[0]), "iPhone \u{00B7} Secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[1]), "iPad \u{00B7} Not secure")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[2]), "iPhone")
+        XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[3]), "iPhone")
+    }
+
     func testTheDevicesFrameCarriesEachDevicesTierAndTheActKeyFingerprint() throws {
         let list = try devices("act/frame-devices-act-tiers.json")
         XCTAssertEqual(list.map(\.id), ["dev_1", "dev_2", "dev_3"])

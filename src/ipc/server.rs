@@ -797,6 +797,8 @@ pub(super) enum PeerOrigin {
         /// it answers the phone's start-up list requests and ends as soon as its
         /// replay is written, never entering the broadcast loop.
         snapshot: bool,
+        /// The connection arrived over TLS (`ipc::tls`).
+        secure: bool,
     },
 }
 
@@ -913,6 +915,11 @@ impl PeerOrigin {
     /// Is this a watch's snapshot-only session?
     fn is_snapshot(&self) -> bool {
         matches!(self, PeerOrigin::Ws { snapshot: true, .. })
+    }
+
+    /// Did this connection arrive over TLS? (Never for Unix or TCP.)
+    fn is_secure(&self) -> bool {
+        matches!(self, PeerOrigin::Ws { secure: true, .. })
     }
 
     /// The device id of a WebSocket peer.
@@ -1306,11 +1313,15 @@ where
 
     let mut welcome = welcome_msg(&session_mgr.lock().unwrap(), operator_nonce.clone());
     // A daemon that serves device pairing is a primary: satellites may uplink.
-    if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.get()) {
+    if let (ServerMsg::Welcome { features, .. }, Some(h)) = (&mut welcome, hub.get()) {
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
         features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
+        // TLS is served on the device listener (a hint: never a pin).
+        if h.tls().is_some() {
+            features.push(super::protocol::FEATURE_TLS.to_string());
+        }
     }
     // The Mac's "Approvals from devices" switch is for local peers: only the
     // verified Mac app can use it, and it shows the switch only with this.
@@ -2445,7 +2456,7 @@ where
                         }
                         // Pairing and device administration (see `DeviceHub::dispatch`).
                         match hub.get() {
-                            Some(h) => match h.dispatch(&msg, trust, origin.ws_device(), &conn_key, &targeted_tx) {
+                            Some(h) => match h.dispatch(&msg, trust, origin.ws_device(), origin.is_secure(), &conn_key, &targeted_tx) {
                                 Dispatched::Handled => continue,
                                 Dispatched::Unpaired => {
                                     replay_messages(&mut writer, [ServerMsg::DeviceUnpaired]).await;
@@ -5142,6 +5153,7 @@ fn handle_client_msg(
         ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }

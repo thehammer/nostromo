@@ -1301,6 +1301,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::Unauthorized { .. }
         | ServerMsg::DeviceUnpaired => ServerClass::Open,
 
+        // A rotated token: like `Paired`, written only to the connection that
+        // asked (its own token), never broadcast.
+        ServerMsg::DeviceTokenRotated { .. } => ServerClass::Open,
+
         // Push replies (W13): sent only to the one paired device that asked
         // (never broadcast), and carrying counts, host names, vocabulary phrases
         // and the device's own settings.
@@ -1557,7 +1561,7 @@ pub use super::uplink_redact::{is_uplink_metadata_shape, redact_for_uplink_metad
 /// What a satellite's uplink may send the primary: its handshake, topic
 /// selection, `Ping`, and the device-administration verbs (which
 /// `DeviceHub::dispatch` then judges per level; `DeviceUnpairSelf` is a
-/// phone's verb and is not here). Everything else, in particular every
+/// phone's verb and is not here), and `DeviceRotateToken` for its own token. Everything else, in particular every
 /// routable read verb, is refused before it reaches `handle_client_msg`, the
 /// router or any other dispatch: a satellite publishes, it does not consume
 /// another host's state.
@@ -1574,6 +1578,8 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
             | ClientMsg::DeviceSetAdmin { .. }
             | ClientMsg::DeviceSetTier { .. }
             | ClientMsg::DeviceAcceptancesReport { .. }
+            // Its own token, over TLS (judged by `DeviceHub::dispatch`).
+            | ClientMsg::DeviceRotateToken { .. }
     )
 }
 
@@ -1777,12 +1783,14 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // verified app only.
         | ClientMsg::AuthoredPrMerge { .. }
         // Pairing verbs are accepted only on a token-less pairing socket (ws.rs
-        // checks before dispatch); `DeviceUnpairSelf` is allowed to a `Paired`
-        // peer by `DeviceHub::dispatch`, not here. Every device-admin verb is
+        // checks before dispatch); `DeviceUnpairSelf` and `DeviceRotateToken`
+        // are allowed to a `Paired` peer (and the latter to a satellite, over
+        // TLS) by `DeviceHub::dispatch`, not here. Every device-admin verb is
         // refused for every network peer.
         | ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
@@ -1896,6 +1904,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
@@ -3708,6 +3717,9 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            ClientMsg::DeviceRotateToken {
+                request_id: "r".into(),
+            },
             ClientMsg::DeviceApprovalsSet {
                 request_id: "r".into(),
                 enabled: true,
@@ -3998,7 +4010,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 136;
+    const CLIENT_MSG_VARIANTS: usize = 137;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4142,6 +4154,7 @@ mod tests {
             ClientMsg::DeviceApprovalsSet { .. } => 133,
             ClientMsg::DeviceApprovalsGet { .. } => 134,
             ClientMsg::DeviceActPairWatch { .. } => 135,
+            ClientMsg::DeviceRotateToken { .. } => 136,
         }
     }
 

@@ -14,6 +14,12 @@
 //!   completes, the peer is sent `Unauthorized` and the socket is closed with
 //!   code 4001, so a device can tell "this server refuses me" from "I can't
 //!   reach the server".
+//!
+//! TLS and plaintext share the port, chosen by the first byte (`0x16` is TLS;
+//! see `ipc::tls` and `docs/device-tls.md`). With `[devices] require_tls` on, a
+//! plaintext connection from the network is answered HTTP 426 before any of
+//! the above (never `Unauthorized` or 4001, which an older app reads as
+//! "unpaired").
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
@@ -23,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::{SinkExt, StreamExt};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -48,6 +54,7 @@ use super::server::{
     UplinkAdmission,
 };
 use super::session_manager::SessionManager;
+use super::tls::{ListenerIo, Rewind, HTTP_426_TLS_REQUIRED};
 use super::uplink_wire::{wrap_server_bytes, UplinkFrame};
 use super::watch_http::{self, Route, WatchHttp};
 use crate::terminal::TerminalManager;
@@ -63,6 +70,9 @@ pub const FEATURE_UPLINK: &str = "uplink";
 
 /// Close code for "this server refuses you" (revoked, unknown, not paired).
 pub const CLOSE_UNAUTHORIZED: u16 = 4001;
+
+/// The first byte of a TLS connection (a handshake record).
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 /// How long a pairing-only socket may stay open.
 const PAIRING_SOCKET_LIFETIME: Duration = Duration::from_secs(60);
@@ -408,17 +418,50 @@ async fn serve(
     limits: Arc<WsLimits>,
 ) -> Result<()> {
     // One deadline for the whole of what is not yet authenticated: deciding
-    // where the connection goes, and then the handshake (or the HTTP request).
+    // where the connection goes, the TLS handshake, and then the WebSocket
+    // handshake (or the HTTP request). The unauthenticated slot is held
+    // throughout.
     let deadline = tokio::time::Instant::now() + limits.handshake_timeout;
-    // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP; every
-    // other connection is decided on its first bytes and goes to the WebSocket
-    // handshake exactly as before. Nothing is consumed by the look.
-    let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
+    let timed_out = || anyhow::anyhow!("the WebSocket handshake timed out");
+    // TLS or plaintext, on the first byte. Nothing is consumed by the look.
+    let mut first = [0u8; 1];
+    let n = tokio::time::timeout_at(deadline, stream.peek(&mut first))
         .await
-        .map_err(|_| anyhow::anyhow!("the WebSocket handshake timed out"))??;
+        .map_err(|_| timed_out())??;
+    let (io, route) = if n == 1 && first[0] == TLS_HANDSHAKE_RECORD {
+        // No identity loaded: TLS is not served (never a plaintext answer).
+        let Some(tls) = hub.tls() else {
+            return Ok(());
+        };
+        let mut accepted = tokio::time::timeout_at(deadline, tls.acceptor().accept(stream))
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|_| anyhow::anyhow!("the TLS handshake failed"))?;
+        // The same routing as plaintext, on the decrypted head, which is read
+        // (not peeked) and given back first by the `Rewind`.
+        let (route, head) =
+            tokio::time::timeout_at(deadline, watch_http::route_buffered(&mut accepted))
+                .await
+                .map_err(|_| timed_out())??;
+        (ListenerIo::Tls(Box::new(Rewind::new(head, accepted))), route)
+    } else {
+        // `require_tls`: plaintext from the network is answered 426, before any
+        // upgrade or routing, with or without a token (never looked at).
+        if hub.refuses_plaintext_from(ip) {
+            refuse_plaintext(stream, ip, &limiter, deadline).await;
+            return Ok(());
+        }
+        // A request for a watch path (`/v1/watch/…`, no `Upgrade`) is HTTP;
+        // every other connection is decided on its first bytes and goes to the
+        // WebSocket handshake exactly as before. Nothing is consumed by the look.
+        let route = tokio::time::timeout_at(deadline, watch_http::route(&stream))
+            .await
+            .map_err(|_| timed_out())??;
+        (ListenerIo::Plain(stream), route)
+    };
+    let secure = io.is_secure();
     if route == Route::Http {
-        return watch_http::serve_http(stream, ip, slot, hub, shared, limiter, watch, deadline)
-            .await;
+        return watch_http::serve_http(io, ip, slot, hub, shared, limiter, watch, deadline).await;
     }
     let admission: Arc<Mutex<Option<Admission>>> = Arc::new(Mutex::new(None));
     let decided_slot = Arc::clone(&admission);
@@ -451,7 +494,7 @@ async fn serve(
     // not hold a task and a descriptor for ever.
     let ws = tokio::time::timeout_at(
         deadline,
-        accept_hdr_async_with_config(stream, callback, Some(ws_config())),
+        accept_hdr_async_with_config(io, callback, Some(ws_config())),
     )
     .await
     .map_err(|_| anyhow::anyhow!("the WebSocket handshake timed out"))??;
@@ -469,6 +512,7 @@ async fn serve(
                 limits.uplink.clone(),
                 limits.handshake_timeout,
                 (limits.ping_every, limits.pong_timeout),
+                secure,
             )
             .await
         }
@@ -479,6 +523,48 @@ async fn serve(
         }
         None => Ok(()),
     }
+}
+
+/// Answer a plaintext connection 426 (`require_tls`). The request head is read
+/// so the answer is not lost to a reset, but never parsed or logged: it may
+/// carry a bearer token. Counted against the unauthenticated upgrade limiter;
+/// an address over it is closed unanswered.
+async fn refuse_plaintext(
+    mut stream: TcpStream,
+    ip: IpAddr,
+    limiter: &UpgradeLimiter,
+    deadline: tokio::time::Instant,
+) {
+    if !limiter.allow(ip, Instant::now()) {
+        return;
+    }
+    let mut seen = 0usize;
+    let mut tail: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while seen <= watch_http::MAX_HEAD_BYTES {
+        match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => {
+                seen += n;
+                // Only the last few bytes are kept, to find the blank line.
+                tail.extend_from_slice(&chunk[..n]);
+                if watch_http::head_end(&tail).is_some() {
+                    break;
+                }
+                let keep = tail.len().saturating_sub(3);
+                tail.drain(..keep);
+            }
+            _ => break,
+        }
+    }
+    let _ = tokio::time::timeout_at(deadline, async {
+        let _ = stream.write_all(HTTP_426_TLS_REQUIRED).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        // Whatever else the client sent is read and dropped until it closes,
+        // so the close is not a reset that could lose the answer.
+        while matches!(stream.read(&mut chunk).await, Ok(n) if n > 0) {}
+    })
+    .await;
 }
 
 fn close_msg(code: u16, reason: &'static str) -> Message {
@@ -493,7 +579,7 @@ fn text(msg: &ServerMsg) -> Message {
 }
 
 /// `Unauthorized { reason }`, then close 4001.
-async fn reject(mut ws: WebSocketStream<TcpStream>, reason: &str) {
+async fn reject(mut ws: WebSocketStream<ListenerIo>, reason: &str) {
     let _ = ws
         .send(text(&ServerMsg::Unauthorized {
             reason: reason.to_string(),
@@ -514,13 +600,17 @@ fn close_for_bad_frame(msg: &Message) -> Option<Message> {
 
 // ── pairing-only socket ───────────────────────────────────────────────────────
 
-fn pairing_welcome() -> ServerMsg {
+fn pairing_welcome(hub: &DeviceHub) -> ServerMsg {
+    let mut features: Vec<String> = [FEATURE_WS, FEATURE_PAIR, FEATURE_DEVICES]
+        .map(String::from)
+        .to_vec();
+    if hub.tls().is_some() {
+        features.push(super::protocol::FEATURE_TLS.to_string());
+    }
     ServerMsg::Welcome {
         protocol_version: PROTOCOL_VERSION,
         daemon_pid: std::process::id(),
-        features: [FEATURE_WS, FEATURE_PAIR, FEATURE_DEVICES]
-            .map(String::from)
-            .to_vec(),
+        features,
         operator_nonce: None,
         enabled_agents: None,
         disabled_agents: None,
@@ -529,7 +619,7 @@ fn pairing_welcome() -> ServerMsg {
 }
 
 async fn run_pairing_only(
-    mut ws: WebSocketStream<TcpStream>,
+    mut ws: WebSocketStream<ListenerIo>,
     hub: Arc<DeviceHub>,
     _slot: UnauthSlot,
 ) -> Result<()> {
@@ -576,7 +666,7 @@ async fn run_pairing_only(
                         .await;
                     return Ok(());
                 }
-                pairing_welcome()
+                pairing_welcome(&hub)
             }
             Ok(ClientMsg::PairCheck { code, proof }) => {
                 hub.pair_check(socket_id, &code, proof.as_deref())
@@ -828,7 +918,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn run_paired(
-    ws: WebSocketStream<TcpStream>,
+    ws: WebSocketStream<ListenerIo>,
     device_id: String,
     hub: Arc<DeviceHub>,
     shared: Arc<WsShared>,
@@ -836,7 +926,11 @@ async fn run_paired(
     uplink_limits: UplinkLimits,
     hello_timeout: Duration,
     (ping_every, pong_timeout): (Duration, Duration),
+    secure: bool,
 ) -> Result<()> {
+    // Recorded before the connect's touch, which writes it with `last_seen_at`.
+    hub.registry()
+        .note_transport(&device_id, super::devices::LastTransport::of(secure));
     let Some(_conn) = hub.try_connected(&device_id, max_sockets) else {
         let mut ws = ws;
         let _ = ws.send(close_msg(1008, "too many connections")).await;
@@ -919,6 +1013,7 @@ async fn run_paired(
             role_refused: Arc::clone(&role_refused),
             admitted: Arc::clone(&admitted),
             snapshot: false,
+            secure,
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),

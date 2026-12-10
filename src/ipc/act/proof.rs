@@ -73,7 +73,15 @@ pub fn key_id(key: &PublicKey) -> String {
 /// generations, which cannot be precomputed or done while a raise is open. The
 /// earlier 32 bits took about 2^32, within reach of a precomputed table.
 pub fn fingerprint(key: &PublicKey) -> String {
-    let hex: String = key.digest()[..8]
+    fingerprint_of_digest(&key.digest())
+}
+
+/// The human-compared form of a SHA-256 digest: its first 64 bits as 16
+/// upper-case hex digits in four groups (`4F2A 91C3 7B10 E5D2`). The one
+/// formatter for every fingerprint a person compares (an Act key here, the
+/// daemon's TLS key in `ipc::tls`).
+pub fn fingerprint_of_digest(digest: &[u8; 32]) -> String {
+    let hex: String = digest[..8]
         .iter()
         .map(|b| format!("{b:02X}"))
         .collect();

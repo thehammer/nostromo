@@ -30,6 +30,50 @@ enum Command {
     /// Push notifications: classify hosts, set work owners, show status.
     #[command(subcommand)]
     Push(Push),
+    /// The device listener's TLS key: show it, or replace it.
+    #[command(subcommand)]
+    Tls(Tls),
+}
+
+#[derive(Subcommand)]
+enum Tls {
+    /// The pin, fingerprint and certificate (read from the files; works with
+    /// the daemon down). Never the key.
+    Show,
+    /// Replace the TLS key. Every device and satellite must be secured again.
+    Rotate {
+        /// Do it (without this, explains and changes nothing).
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn run_tls(tls: Tls) -> anyhow::Result<i32> {
+    let dir = nostromo::ipc::tls::default_tls_dir();
+    let config = nostromo::config::Config::load(None).ok();
+    let now = chrono::Utc::now();
+    let text = match tls {
+        Tls::Show => device_cli::tls_show_text(
+            &dir,
+            config.as_ref().is_some_and(|c| c.devices.require_tls),
+            now,
+        ),
+        Tls::Rotate { yes } => {
+            let pair_host = config
+                .as_ref()
+                .and_then(|c| c.pair_host.clone())
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| "nostromo".to_string());
+            let bound = config
+                .as_ref()
+                .and_then(|c| c.ws_listen_addr())
+                .unwrap_or_else(|| ([127, 0, 0, 1], 47101).into());
+            let names = nostromo::ipc::tls::CertNames::for_listener(&pair_host, bound);
+            device_cli::tls_rotate_text(&dir, &names, yes, now)?
+        }
+    };
+    print!("{text}");
+    Ok(device_cli::EXIT_OK)
 }
 
 #[derive(Subcommand)]
@@ -132,6 +176,7 @@ async fn main() {
         Some(Command::Device(device)) => run(device).await,
         Some(Command::Uplink(uplink)) => run_uplink(uplink).await,
         Some(Command::Push(push)) => run_push(push),
+        Some(Command::Tls(tls)) => run_tls(tls),
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();

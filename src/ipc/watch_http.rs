@@ -5,8 +5,9 @@
 //! phone's `ws://`. It talks plain HTTP to the **same listener and port**
 //! (`ws::serve` peeks the request head and routes a `/v1/watch/…` request
 //! here): no new port, no new bind, no new interface. Whatever can reach the
-//! phone's `ws://` can reach this, and nothing else; plain HTTP with a bearer
-//! token is the same exposure the operator accepted for `ws://` (decision D8).
+//! phone's `ws://` can reach this, and nothing else. Over TLS (`https://` on the
+//! same port, `ipc::tls`) the decrypted request is routed and served exactly
+//! the same; under `require_tls` a plaintext one never reaches this module.
 //!
 //! Two endpoints, HTTP/1.1, one request per connection (`Connection: close`),
 //! JSON in and out, `Cache-Control: no-store`:
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
@@ -48,6 +49,7 @@ use super::peer::{refuse_for_network, PeerTrust};
 use super::protocol::{AttachRefusal, ClientMsg, ServerMsg, Topic};
 use super::router::Routed;
 use super::server::{handle_client, targeted_outbound, PeerOrigin};
+use super::tls::ListenerIo;
 use super::ws::{UnauthSlot, UpgradeLimiter, WsShared};
 use crate::approvals::device::{card_fits_a_wrist, DenyOnly};
 
@@ -210,7 +212,7 @@ fn classify(prefix: &[u8]) -> Class {
 }
 
 /// The index just past the blank line that ends a head, if `bytes` has one.
-fn head_end(bytes: &[u8]) -> Option<usize> {
+pub(super) fn head_end(bytes: &[u8]) -> Option<usize> {
     bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -238,25 +240,58 @@ pub(super) async fn route(stream: &TcpStream) -> std::io::Result<Route> {
         if n == 0 {
             return Ok(Route::Ws);
         }
-        match classify(&buf[..n]) {
-            Class::Ws => return Ok(Route::Ws),
-            Class::Undecided => {}
-            Class::WatchPath => match head_end(&buf[..n]) {
-                Some(end) if end <= MAX_HEAD_BYTES => {
-                    return Ok(if has_upgrade(&buf[..end]) {
-                        Route::Ws
-                    } else {
-                        Route::Http
-                    });
-                }
-                // Too big, or not ended yet inside the limit.
-                _ if n > MAX_HEAD_BYTES => return Ok(Route::Http),
-                _ => {}
-            },
+        if let Some(route) = decide(&buf[..n]) {
+            return Ok(route);
         }
         // Nothing more to decide on yet: wait for more bytes (the caller's
         // deadline ends a client that never sends them).
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// [`route`] for a stream that cannot be peeked (a TLS connection's decrypted
+/// bytes): the head is **read** until the same decision can be made, and
+/// returned for the caller to give back first (`tls::Rewind`). At most
+/// [`MAX_HEAD_BYTES`] + 1 bytes are read. The caller bounds the wait.
+pub(super) async fn route_buffered<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> std::io::Result<(Route, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    loop {
+        if let Some(route) = decide(&buf) {
+            return Ok((route, buf));
+        }
+        let room = (MAX_HEAD_BYTES + 1).saturating_sub(buf.len()).min(chunk.len());
+        if room == 0 {
+            return Ok((Route::Http, buf));
+        }
+        let n = stream.read(&mut chunk[..room]).await?;
+        if n == 0 {
+            return Ok((Route::Ws, buf));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Where the start of a request `buf` goes, once that can be told.
+fn decide(buf: &[u8]) -> Option<Route> {
+    if buf.is_empty() {
+        return None;
+    }
+    match classify(buf) {
+        Class::Ws => Some(Route::Ws),
+        Class::Undecided => None,
+        Class::WatchPath => match head_end(buf) {
+            Some(end) if end <= MAX_HEAD_BYTES => Some(if has_upgrade(&buf[..end]) {
+                Route::Ws
+            } else {
+                Route::Http
+            }),
+            // Too big, or not ended yet inside the limit.
+            _ if buf.len() > MAX_HEAD_BYTES => Some(Route::Http),
+            _ => None,
+        },
     }
 }
 
@@ -507,7 +542,7 @@ async fn write_reply<W: AsyncWriteExt + Unpin>(stream: &mut W, reply: &Reply, li
 /// closed. `Err(reply)`: it is too big. Bytes read past the blank line are the
 /// start of the body and are returned.
 async fn read_head(
-    stream: &mut TcpStream,
+    stream: &mut ListenerIo,
     deadline: TokioInstant,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, Reply> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
@@ -534,7 +569,7 @@ async fn read_head(
 /// Serve one watch HTTP request on a connection `ws::serve` routed here.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_http(
-    mut stream: TcpStream,
+    mut stream: ListenerIo,
     ip: IpAddr,
     slot: UnauthSlot,
     hub: Arc<DeviceHub>,
@@ -573,7 +608,7 @@ pub(super) async fn serve_http(
 /// Everything after the head is read; `None` cuts the connection unanswered.
 #[allow(clippy::too_many_arguments)]
 async fn handle(
-    stream: &mut TcpStream,
+    stream: &mut ListenerIo,
     head: &[u8],
     leftover: Vec<u8>,
     ip: IpAddr,
@@ -664,6 +699,12 @@ async fn handle(
     // Authenticated: no longer counted against the unauthenticated caps. An
     // action has its own budget: reads can never use up the watch's answer.
     drop(slot);
+    // How it reached us, written with `last_seen_at`.
+    hub.registry().note_transport(
+        &id,
+        super::devices::LastTransport::of(stream.is_secure()),
+    );
+    hub.registry().touch(&id);
     let budget = if head.target == PATH_ACT {
         Budget::Act
     } else {
@@ -713,7 +754,7 @@ fn content_length(head: &Head) -> Result<usize, Reply> {
 /// The `length` body bytes, `leftover` first. `None`: the peer went quiet or
 /// away before sending them (cut).
 async fn read_body(
-    stream: &mut TcpStream,
+    stream: &mut ListenerIo,
     leftover: Vec<u8>,
     length: usize,
     deadline: TokioInstant,
@@ -750,15 +791,22 @@ fn pair(hub: &DeviceHub, body: &[u8]) -> Reply {
         return Reply::error(400, "malformed");
     }
     match hub.pair_watch_http(code) {
-        Ok(paired) => Reply::ok(json!({
-            "device_id": paired.device_id,
-            "token": paired.token.0,
-            "primary": {
-                "name": primary_name(),
-                "port": hub.ws_port(),
-                "addresses": hub.watch_addresses(),
-            },
-        })),
+        Ok(paired) => {
+            let mut body = json!({
+                "device_id": paired.device_id,
+                "token": paired.token.0,
+                "primary": {
+                    "name": primary_name(),
+                    "port": hub.ws_port(),
+                    "addresses": hub.watch_addresses(),
+                },
+            });
+            // Information only: the watch takes its pin from the phone.
+            if let Some(pin) = hub.tls_pin() {
+                body["pin"] = json!(pin);
+            }
+            Reply::ok(body)
+        }
         Err(PairRefusedReason::Expired) => Reply::error(410, "expired"),
         Err(PairRefusedReason::Invalid) => Reply::error(400, "invalid"),
     }
@@ -1476,6 +1524,8 @@ async fn snapshot(
             role_refused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             admitted: Arc::default(),
             snapshot: true,
+            // A snapshot verb set has no rotation; its transport was noted.
+            secure: false,
         },
         shared.seq.subscribe_counted(),
         shared.tx.clone(),

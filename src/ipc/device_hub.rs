@@ -138,6 +138,12 @@ pub struct DeviceHub {
     /// watch's Allow is checked against before it is forwarded (see
     /// [`Self::wrist_passed`]).
     wrist_passes: Mutex<HashMap<String, WristPasses>>,
+    /// The listener's TLS, once the identity is loaded (`ipc::tls`).
+    tls: OnceLock<Arc<super::tls::TlsState>>,
+    /// `[devices] require_tls`: refuse plaintext from the network (426).
+    require_tls: std::sync::atomic::AtomicBool,
+    /// Tests only: judge a loopback peer as if it came from the network.
+    loopback_is_network: std::sync::atomic::AtomicBool,
 }
 
 /// The most card digests one watch attach remembers as passed; the oldest
@@ -269,7 +275,68 @@ impl DeviceHub {
             bound: OnceLock::new(),
             pair_watch: Mutex::new(PairWatchState::default()),
             wrist_passes: Mutex::new(HashMap::new()),
+            tls: OnceLock::new(),
+            require_tls: std::sync::atomic::AtomicBool::new(false),
+            loopback_is_network: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Serve TLS on the listener with this identity (the first call wins).
+    pub fn set_tls(&self, state: Arc<super::tls::TlsState>) {
+        let _ = self.tls.set(state);
+    }
+
+    /// The listener's TLS, when the identity is loaded.
+    pub fn tls(&self) -> Option<Arc<super::tls::TlsState>> {
+        self.tls.get().cloned()
+    }
+
+    /// `[devices] require_tls`: refuse plaintext from the network with 426.
+    pub fn set_require_tls(&self, on: bool) {
+        self.require_tls.store(on, Ordering::SeqCst);
+    }
+
+    pub fn require_tls(&self) -> bool {
+        self.require_tls.load(Ordering::SeqCst)
+    }
+
+    /// Tests only: treat a loopback peer as a network one, so the refusal of
+    /// plaintext under `require_tls` can be seen from 127.0.0.1.
+    #[cfg(feature = "test-support")]
+    pub fn treat_loopback_as_network(&self) {
+        self.loopback_is_network.store(true, Ordering::SeqCst);
+    }
+
+    /// Must a plaintext connection from `ip` be refused (426)? Only with
+    /// `require_tls` on, and never from loopback (`127.0.0.0/8`, `::1`).
+    pub fn refuses_plaintext_from(&self, ip: std::net::IpAddr) -> bool {
+        let loopback = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        };
+        self.require_tls() && (!loopback || self.loopback_is_network.load(Ordering::SeqCst))
+    }
+
+    /// The pin (`sha256/…`) of the loaded identity.
+    pub fn tls_pin(&self) -> Option<String> {
+        self.tls.get().map(|t| t.identity().pin().to_string())
+    }
+
+    /// The pairing link: `fp=` carries the pin (without `sha256/`) when the
+    /// identity is loaded; `v` stays 1 (older apps ignore unknown keys).
+    fn pair_link(&self, code: &str) -> (String, Option<String>) {
+        let mut url = format!(
+            "nostromo://pair?v=1&host={}&port={}&code={}",
+            self.pair_host, self.ws_port, code
+        );
+        let identity = self.tls.get().map(|t| t.identity());
+        if let Some(id) = &identity {
+            let fp = id.pin().trim_start_matches("sha256/");
+            url.push_str(&format!("&fp={fp}"));
+        }
+        (url, identity.map(|id| id.fingerprint().to_string()))
     }
 
     /// Record that the watch attach `conn_key` (of `device_id` to `host`) was
@@ -550,6 +617,26 @@ impl DeviceHub {
         }
     }
 
+    /// A device's or satellite's own token rotation (two phases; see
+    /// `DeviceRegistry::validate_at`). Only over TLS: a token minted on a
+    /// plaintext connection would cross the network in the clear. The answer
+    /// goes to the asking connection only and is never logged.
+    fn rotate_token(&self, request_id: &str, device_id: &str, secure: bool) -> ServerMsg {
+        if !secure {
+            return admin_error(request_id, "tls_required");
+        }
+        match self.registry.rotate_token_at(device_id, Utc::now()) {
+            Ok(token) => {
+                info!(device = %device_id, "device token rotation issued");
+                ServerMsg::DeviceTokenRotated {
+                    request_id: request_id.to_string(),
+                    token: Secret(token),
+                }
+            }
+            Err(_) => admin_error(request_id, NOT_PERMITTED),
+        }
+    }
+
     // ── admin side ────────────────────────────────────────────────────────────
 
     /// Cancel every pairing a connection owns. Called when it goes away.
@@ -557,17 +644,30 @@ impl DeviceHub {
         self.pairing.lock().unwrap().drop_connection(conn_key);
     }
 
-    /// Run a device-admin or `DeviceUnpairSelf` verb for this connection.
-    /// Admin verbs are for local peers only; a network peer's is left for the
-    /// normal refusal path.
+    /// Run a device-admin, `DeviceUnpairSelf` or `DeviceRotateToken` verb for
+    /// this connection. Admin verbs are for local peers only; a network peer's
+    /// is left for the normal refusal path. `secure`: the connection arrived
+    /// over TLS.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
         self: &Arc<Self>,
         msg: &ClientMsg,
         trust: PeerTrust,
         ws_device: Option<&str>,
+        secure: bool,
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
+        // A device's or a satellite's own token, never another's.
+        if let ClientMsg::DeviceRotateToken { request_id } = msg {
+            return match (trust, ws_device) {
+                (PeerTrust::Paired | PeerTrust::Satellite { .. }, Some(id)) => {
+                    let _ = reply.send(self.rotate_token(request_id, id, secure));
+                    Dispatched::Handled
+                }
+                _ => Dispatched::NotHandled,
+            };
+        }
         if matches!(msg, ClientMsg::DeviceUnpairSelf) {
             return match (trust, ws_device) {
                 (PeerTrust::Paired, Some(id)) => {
@@ -618,15 +718,14 @@ impl DeviceHub {
                     Instant::now(),
                 );
                 self.schedule_expiry();
+                let (server_url, server_fingerprint) = self.pair_link(&started.code);
                 ServerMsg::DevicePairing {
                     request_id: request_id.clone(),
                     pairing_id: started.pairing_id,
-                    server_url: format!(
-                        "nostromo://pair?v=1&host={}&port={}&code={}",
-                        self.pair_host, self.ws_port, started.code
-                    ),
+                    server_url,
                     code: started.code,
                     expires_at: started.expires_at,
+                    server_fingerprint,
                 }
             }
             ClientMsg::DevicePairCancel {
@@ -777,15 +876,14 @@ impl DeviceHub {
                     return Dispatched::Handled;
                 };
                 self.schedule_expiry();
+                let (server_url, server_fingerprint) = self.pair_link(&started.code);
                 ServerMsg::DevicePairing {
                     request_id: request_id.to_string(),
                     pairing_id: started.pairing_id,
-                    server_url: format!(
-                        "nostromo://pair?v=1&host={}&port={}&code={}",
-                        self.pair_host, self.ws_port, started.code
-                    ),
+                    server_url,
                     code: started.code,
                     expires_at: started.expires_at,
+                    server_fingerprint,
                 }
             }
             // Raising Act on a device is the widest thing an uplink can ask for:
@@ -1243,6 +1341,7 @@ impl DeviceHub {
             expires_at_ms: started.expires_at.timestamp_millis().max(0) as u64,
             addresses: self.watch_addresses(),
             port: self.ws_port,
+            pin: self.tls_pin(),
         });
     }
 

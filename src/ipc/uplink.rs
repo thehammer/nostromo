@@ -1598,6 +1598,7 @@ impl UplinkRelay {
                 code,
                 server_url,
                 expires_at,
+                server_fingerprint,
             } => {
                 if let Some(r) = st.requests.remove(&request_id) {
                     st.pairings
@@ -1608,6 +1609,7 @@ impl UplinkRelay {
                         code,
                         server_url,
                         expires_at,
+                        server_fingerprint,
                     });
                 }
             }

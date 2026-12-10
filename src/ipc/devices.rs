@@ -209,7 +209,35 @@ pub struct DeviceSummary {
     /// confirmed with (`4F2A 91C3 7B10 E5D2`). Never the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act_key_fingerprint: Option<String>,
+    /// How the device last connected: over TLS or plaintext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transport: Option<LastTransport>,
 }
+
+/// How a device's last connection reached the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastTransport {
+    Tls,
+    Plain,
+    /// A value a newer daemon wrote.
+    #[serde(other)]
+    Unknown,
+}
+
+impl LastTransport {
+    pub fn of(secure: bool) -> Self {
+        if secure {
+            LastTransport::Tls
+        } else {
+            LastTransport::Plain
+        }
+    }
+}
+
+/// How long a rotated token waits for its first use before it is dropped (the
+/// old token stays valid).
+pub const PENDING_TOKEN_TTL: chrono::Duration = chrono::Duration::hours(24);
 
 /// Why a pairing code was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +284,16 @@ struct DeviceRecord {
     revoked_by: Option<RevokedBy>,
     /// Phones and iPads only: set when the device confirmed an Act grant.
     act: Option<ActGrantRecord>,
+    /// A rotated token not used yet: its hash and when it was issued. The
+    /// first use makes it the token and the old one invalid.
+    pending: Option<PendingToken>,
+    last_transport: Option<LastTransport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingToken {
+    hash: String,
+    issued_at: DateTime<Utc>,
 }
 
 /// A [`DeviceRecord`] as `devices.json` holds it. The kind is read as text so a
@@ -279,6 +317,12 @@ struct RecordWire {
     revoked_by: Option<RevokedBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     act: Option<ActGrantRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_token_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_issued_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_transport: Option<LastTransport>,
 }
 
 impl From<RecordWire> for DeviceRecord {
@@ -299,6 +343,11 @@ impl From<RecordWire> for DeviceRecord {
             revoked_at: w.revoked_at,
             revoked_by: w.revoked_by,
             act: w.act,
+            pending: match (w.pending_token_hash, w.pending_issued_at) {
+                (Some(hash), Some(issued_at)) => Some(PendingToken { hash, issued_at }),
+                _ => None,
+            },
+            last_transport: w.last_transport,
         }
     }
 }
@@ -323,6 +372,9 @@ impl From<DeviceRecord> for RecordWire {
             revoked_at: r.revoked_at,
             revoked_by: r.revoked_by,
             act: r.act,
+            pending_token_hash: r.pending.as_ref().map(|p| p.hash.clone()),
+            pending_issued_at: r.pending.as_ref().map(|p| p.issued_at),
+            last_transport: r.last_transport,
         }
     }
 }
@@ -367,6 +419,7 @@ impl DeviceRecord {
                 .as_ref()
                 .and_then(|a| PublicKey::parse(&a.public_key))
                 .map(|k| proof::fingerprint(&k)),
+            last_transport: self.last_transport,
         }
     }
 }
@@ -616,18 +669,84 @@ impl DeviceRegistry {
 
     /// Resolve a bearer token. Compares against every record's hash.
     pub fn validate(&self, token: &str) -> TokenCheck {
+        self.validate_at(token, Utc::now())
+    }
+
+    /// [`Self::validate`] at `now`. A record's pending (rotated) token, when it
+    /// is presented within [`PENDING_TOKEN_TTL`] of its issue, becomes the
+    /// record's token here, and the old one stops working (it is then
+    /// `Unknown`, never `Revoked`). A pending token past its time is dropped.
+    pub fn validate_at(&self, token: &str, now: DateTime<Utc>) -> TokenCheck {
         let hash = hash_token(token);
-        let state = self.state.lock().unwrap();
-        let mut found: Option<&DeviceRecord> = None;
-        for rec in &state.devices {
+        let mut state = self.state.lock().unwrap();
+        let mut found: Option<usize> = None;
+        let mut pending: Option<usize> = None;
+        for (i, rec) in state.devices.iter_mut().enumerate() {
             if ct_eq(rec.token_hash.as_bytes(), hash.as_bytes()) {
-                found = Some(rec);
+                found = Some(i);
+            }
+            if rec.pending.as_ref().is_some_and(|p| now - p.issued_at >= PENDING_TOKEN_TTL) {
+                rec.pending = None;
+            }
+            if rec
+                .pending
+                .as_ref()
+                .is_some_and(|p| ct_eq(p.hash.as_bytes(), hash.as_bytes()))
+            {
+                pending = Some(i);
             }
         }
-        match found {
+        if let (None, Some(i)) = (found, pending) {
+            let rec = &mut state.devices[i];
+            if !rec.active() {
+                return TokenCheck::Unknown;
+            }
+            let id = rec.id.clone();
+            if let Some(p) = rec.pending.take() {
+                rec.token_hash = p.hash;
+            }
+            if let Err(e) = self.save(&state) {
+                // In effect in memory; the old token comes back with a restart.
+                tracing::warn!("could not save the device registry after a token rotation: {e:#}");
+            }
+            tracing::info!(device = %id, "rotated device token in use; the old one no longer works");
+            return TokenCheck::Active { id };
+        }
+        match found.map(|i| &state.devices[i]) {
             Some(rec) if rec.active() => TokenCheck::Active { id: rec.id.clone() },
             Some(_) => TokenCheck::Revoked,
             None => TokenCheck::Unknown,
+        }
+    }
+
+    /// Issue a new token for the active phone, iPad or satellite `id`, kept as
+    /// its **pending** token (replacing any earlier one) until first used. The
+    /// current token keeps working. Returns the new token's only plaintext.
+    pub fn rotate_token_at(&self, id: &str, now: DateTime<Utc>) -> Result<String> {
+        let token = random_token();
+        let mut state = self.state.lock().unwrap();
+        let rec = state
+            .devices
+            .iter_mut()
+            .find(|d| d.id == id && d.active())
+            .ok_or_else(|| anyhow::anyhow!("no active device"))?;
+        if !(rec.kind.is_phone_or_ipad() || rec.kind.is_satellite()) {
+            anyhow::bail!("this kind of device cannot rotate its token");
+        }
+        rec.pending = Some(PendingToken {
+            hash: hash_token(&token),
+            issued_at: now,
+        });
+        self.save(&state)?;
+        Ok(token)
+    }
+
+    /// Record how `id` is connected now (kept in memory; written with the
+    /// next [`Self::touch`] that saves).
+    pub fn note_transport(&self, id: &str, transport: LastTransport) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(rec) = state.devices.iter_mut().find(|d| d.id == id) {
+            rec.last_transport = Some(transport);
         }
     }
 
@@ -686,6 +805,7 @@ impl DeviceRegistry {
                     rec.revoked_at = Some(now);
                     rec.revoked_by = Some(RevokedBy::Replaced);
                     rec.act = None;
+                    rec.pending = None;
                     self.act_raises.lock().unwrap().remove(&rec.id);
                     replaced = true;
                 }
@@ -707,6 +827,8 @@ impl DeviceRegistry {
                 revoked_at: None,
                 revoked_by: None,
                 act: None,
+                pending: None,
+                last_transport: None,
             });
             self.save(&state)?;
             (device_id, final_name, replaced)
@@ -839,6 +961,7 @@ impl DeviceRegistry {
                 rec.revoked_by = Some(by);
             }
             rec.act = None;
+            rec.pending = None;
             self.act_raises.lock().unwrap().remove(&rec.id);
             let revoked = Revoked {
                 id: rec.id.clone(),

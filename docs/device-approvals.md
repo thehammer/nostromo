@@ -306,8 +306,9 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
 
 ## Threat notes
 
-* The phone to primary hop is plain `ws://` with a bearer token (D8). A party that can read LAN traffic can read a
-  card, as it can read transcripts today. It **cannot** forge an Allow: the satellite checks the Secure Enclave
+* The phone to primary hop is `wss://` pinned to the daemon's key once the phone is secured, and plain `ws://`
+  with a bearer token until then or for an older app (D8; see [device-tls.md](device-tls.md)). A party that can
+  read LAN traffic can read a card sent over plain `ws://`, as it can read transcripts there. It **cannot** forge an Allow: the satellite checks the Secure Enclave
   signature against the key it pinned when its human accepted the device. Per-Allow Face ID is enforced by the phone
   app; the Mac cannot verify it beyond the key's own `.userPresence` policy.
 * The satellite trusts the primary's `device_id` on a routed attach only to decide whether to **show** a card (a

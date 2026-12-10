@@ -54,6 +54,7 @@ pub mod sharing_hub;
 pub mod stream_json;
 pub mod task_output;
 pub mod tasks;
+pub mod tls;
 pub mod uplink;
 #[cfg(test)]
 mod uplink_gate_tests;

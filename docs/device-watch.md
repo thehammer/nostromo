@@ -15,9 +15,14 @@ over Bluetooth, else a known Wi-Fi network, else the watch's own cellular link; 
 internet for it.
 
 **What stays the same as `ws://`:** no new port, no new bind, no new interface. Whatever can reach the phone's `ws://`
-(the home LAN, the VPN) can reach the watch path, and nothing else can. Plain HTTP with a bearer token is the same
-exposure the operator already accepted for `ws://` (decision D8): the token crosses the network in the clear, so the
-same advice holds (bind to a WireGuard address and set `pair_host` to it).
+(the home LAN, the VPN) can reach the watch path, and nothing else can.
+
+**HTTPS on the same port.** The listener also serves TLS on that port, chosen by the connection's first byte
+([device-tls.md](device-tls.md)): `https://<host>:<port>/v1/watch/…` reaches exactly the same paths, pinned to the
+daemon's key. `POST /v1/watch/pair` and the phone's `device_watch_pairing` answer carry `"pin": "sha256/…"` when the
+key is loaded (information only: the watch takes its pin from the phone over WatchConnectivity). Plain HTTP keeps
+working until `[devices] require_tls = true`; then a plaintext request from the network is answered `426 Upgrade
+Required` with `{"error":"tls_required"}` before it is parsed (loopback is exempt).
 
 ## The `watch` kind
 
