@@ -32,6 +32,7 @@ struct ComposerAttachButton: View {
     @State private var picked: [PhotosPickerItem] = []
     @State private var pending: Pending?
     @State private var windowBox = WindowBox()
+    @Environment(\.visibleScreens) private var visibleScreens
 
     private enum Pending { case screen, photos }
 
@@ -103,8 +104,13 @@ struct ComposerAttachButton: View {
             return
         }
         let limits = actions.imageLimits
+        // What the screens showed at this instant: the picture is said to show those hosts' content.
+        let shown = ScreenCaptureEligibility.shownHosts(of: visibleScreens?.current ?? [])
         Task {
-            await attach { try DeviceImagePipeline.prepare(image: image, source: .appScreen, limits: limits) }
+            await attach {
+                try DeviceImagePipeline.prepare(image: image, source: .appScreen, limits: limits)
+                    .withShownHosts(shown)
+            }
         }
     }
 

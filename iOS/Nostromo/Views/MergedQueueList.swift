@@ -23,7 +23,7 @@ struct MergedQueueList: View {
         content(rows)
             .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
             // A row with no host is the primary's own.
-            .reportsScreen(.list(hosts: Set(rows.map { $0.host ?? HostNames.primary })))
+            .reportsScreen(.list(hosts: Set(rows.compactMap(\.host)), includesPrimary: rows.contains { $0.host == nil }))
     }
 
     @ViewBuilder

@@ -17,33 +17,50 @@ public enum PrimaryTab: Equatable, Sendable {
     case teri
 }
 
+/// A host whose content a screen shows, by IDENTITY: the primary is the primary, never a display label
+/// ("This Mac" is the app's label for it and says nothing to an agent on another host); a satellite is
+/// its host name.
+public enum ShownHost: Hashable, Sendable {
+    case primary
+    case satellite(String)
+}
+
 /// What a root view of the app is showing, as it reports it for the eligibility rule.
 public enum VisibleScreen: Equatable, Sendable {
     /// A session's chat on `host`.
     case chat(host: String)
-    /// A list (Sessions, Queue, Perri) and the hosts whose rows it shows under the current `HostScope`.
-    case list(hosts: Set<String>)
+    /// A list (Sessions, Queue, Perri): the satellites whose rows it shows under the current `HostScope`
+    /// (by host name), and whether it shows the primary's own rows.
+    case list(hosts: Set<String>, includesPrimary: Bool = false)
     case primaryTab(PrimaryTab)
     case settings
     /// A screen that shows no host's content (pairing, a notice).
     case other
 
     /// Perri's own queue is the primary's; any satellite's rows shown make it a list of those hosts.
-    public static func perri(shownHosts: Set<String>, primary: String) -> VisibleScreen {
-        shownHosts.isSubset(of: [primary]) ? .primaryTab(.perri) : .list(hosts: shownHosts)
+    public static func perri(satellites: Set<String>, primaryHasContent: Bool) -> VisibleScreen {
+        satellites.isEmpty ? .primaryTab(.perri) : .list(hosts: satellites, includesPrimary: primaryHasContent)
     }
 
     /// The hosts whose content this screen shows.
-    fileprivate var hosts: Set<String> {
+    fileprivate var hosts: Set<ShownHost> {
         switch self {
-        case .chat(let host): return [host]
-        case .list(let hosts): return hosts
+        case .chat(let host): return [.satellite(host)]
+        case .list(let hosts, let includesPrimary):
+            return Set(hosts.map(ShownHost.satellite)).union(includesPrimary ? [.primary] : [])
         case .primaryTab, .settings, .other: return []
         }
     }
 }
 
 public enum ScreenCaptureEligibility {
+
+    /// The hosts whose content `screens` show together: what a picture of them is said to show
+    /// (`SourceHostLine`). A screen that reports no host (Settings, Fred, Teri, a notice, a Queue
+    /// with no host rows) adds none.
+    public static func shownHosts(of screens: [VisibleScreen]) -> Set<ShownHost> {
+        screens.reduce(into: Set<ShownHost>()) { $0.formUnion($1.hosts) }
+    }
 
     /// Whether this phone can send a picture into a session at all: it holds Act, the primary lists
     /// the picture feature, and at least one personal host is known.
@@ -77,7 +94,12 @@ public enum ScreenCaptureEligibility {
                               setting: Bool, promptUp: Bool = false) -> Bool {
         guard setting, actAvailable, !promptUp else { return false }
         if case .primaryTab(let tab) = screen, tab == .fred || tab == .teri { return false }
-        return screen.hosts.allSatisfy { hostEgress[$0] == .personal }
+        return screen.hosts.allSatisfy { host in
+            switch host {
+            case .primary: return true   // the primary's own content is personal
+            case .satellite(let name): return hostEgress[name] == .personal
+            }
+        }
     }
 
     /// Every screen in `screens` must allow it (a sheet over a list shows both). With none reported

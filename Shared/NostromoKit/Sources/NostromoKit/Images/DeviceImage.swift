@@ -99,6 +99,10 @@ public struct PreparedImage: Equatable {
     public let thumbnail: CGImage
     /// The pipeline made it smaller than the picture it was given.
     public let scaledDown: Bool
+    /// The hosts whose content the screen showed when this picture was captured (`.appScreen` only; empty
+    /// for a photo or a pasted picture, whose content the app does not know). Names only. Memory only:
+    /// it goes with the picture and is never persisted or logged. `SourceHostLine` reads it.
+    public private(set) var shownHosts: Set<ShownHost> = []
 
     /// Shrunk so far that it cannot be read (`DeviceImageLimits.minReadableShortSidePx`). He may
     /// still send it; the tray says so.
@@ -120,8 +124,15 @@ public struct PreparedImage: Equatable {
         self.thumbnail = thumbnail
     }
 
+    /// This picture, saying which hosts' content its screen showed.
+    public func withShownHosts(_ hosts: Set<ShownHost>) -> PreparedImage {
+        var copy = self
+        copy.shownHosts = hosts
+        return copy
+    }
+
     public static func == (a: PreparedImage, b: PreparedImage) -> Bool {
-        a.sha256 == b.sha256 && a.source == b.source && a.byteCount == b.byteCount
+        a.sha256 == b.sha256 && a.source == b.source && a.byteCount == b.byteCount && a.shownHosts == b.shownHosts
     }
 }
 

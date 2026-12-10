@@ -42,14 +42,14 @@ public enum ComposerRules {
     /// the message is then only the pictures), no send of this box is already unlocking, signing or
     /// going out, and the Face ID prompt is not up. Text that is not blank must be sendable on its own.
     /// Pictures that can no longer go (`picturesSendable` false: the host stopped taking them, or
-    /// they no longer fit its limits) keep Send off until he removes them.
+    /// they no longer fit its limits) keep Send off until he removes them. `sourceLine` is the line
+    /// the pictures add (`HostedChatActions.sourceHostLine`): it counts toward the text limit.
     @MainActor
     public static func sendEnabled(draft: String, hasImages: Bool, picturesSendable: Bool, sendInFlight: Bool,
-                                   unlocking: Bool) -> Bool {
+                                   unlocking: Bool, sourceLine: String?) -> Bool {
         guard !sendInFlight, !unlocking else { return false }
         if hasImages && !picturesSendable { return false }
-        if hasImages && draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
-        return canSend(draft)
+        return canSend(HostedChatActions.outgoingText(typed: draft, hasPictures: hasImages, sourceLine: sourceLine))
     }
 }
 
