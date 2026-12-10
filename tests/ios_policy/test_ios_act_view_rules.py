@@ -2081,6 +2081,32 @@ class ScreenshotFollowupBitesTests(unittest.TestCase):
         self.assertTrue(offer_view_violations("SendScreenSheet.swift", real + "\nlet v = image.jpegData(compressionQuality: 0.8)\n"))
 
 
+class SourceLineWiringTests(unittest.TestCase):
+    """The line a screen capture adds ("This picture shows content from kobe.") is shown under the tray's
+    pictures, and both places that capture the screen say which hosts it showed. The rule and the text
+    assembly are pinned by `swift test`; these pin that the views draw and stamp what the Kit gives."""
+
+    TRAY_LINE = "Text(SourceHostLine.trayText(line))"
+    STAMPS = ((ATTACH, ".withShownHosts(shown)"), (OFFER_CENTER, "prepared.withShownHosts(shown)"))
+
+    def test_the_tray_draws_the_line_the_kit_will_add(self):
+        code = code_of(_read(IMAGE_TRAY))
+        self.assertIn("if let line = actions.sourceHostLine", code)
+        self.assertIn(self.TRAY_LINE, code)
+
+    def test_both_capture_sites_say_which_hosts_the_screen_showed(self):
+        for path, stamp in self.STAMPS:
+            code = code_of(_read(path))
+            self.assertIn("ScreenCaptureEligibility.shownHosts(of:", code, path)
+            self.assertIn(stamp, code, path)
+
+    def test_the_composer_asks_the_text_it_would_send_for_its_note_counter_and_gate(self):
+        code = code_of(_read(COMPOSER))
+        self.assertIn("sourceLine: actions.sourceHostLine", code)
+        self.assertIn("ComposerRules.note(for: outgoing", code)
+        self.assertIn("ComposerRules.counterText(for: outgoing", code)
+
+
 class SuiteNeverSkipsTests(unittest.TestCase):
     """Source-level guard (via ast, so this docstring may name what it forbids) that this module
     defines no skip decorator and makes no skipTest call."""
