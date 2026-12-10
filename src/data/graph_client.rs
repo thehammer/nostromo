@@ -166,6 +166,46 @@ pub fn failure_reason(what: &str, e: &anyhow::Error) -> String {
     format!("{what}: unexpected response from Microsoft Graph")
 }
 
+/// A closed, content-free class for logging a failed Graph call: never a URL,
+/// response body, delta token or decode error's text (those can carry mail
+/// subjects and addresses). One of a fixed set of strings.
+pub fn failure_class(e: &anyhow::Error) -> &'static str {
+    if let Some(http) = e.downcast_ref::<GraphHttpError>() {
+        return match http.status.as_u16() {
+            401 => "http_401",
+            403 => "http_403",
+            429 => "http_429",
+            400..=499 => "http_4xx",
+            500..=599 => "http_5xx",
+            _ => "http_other",
+        };
+    }
+    for cause in e.chain() {
+        if let Some(r) = cause.downcast_ref::<reqwest::Error>() {
+            return if r.is_timeout() {
+                "timeout"
+            } else if r.is_connect() {
+                "connect"
+            } else if r.is_decode() {
+                "decode"
+            } else {
+                "request"
+            };
+        }
+        if cause.downcast_ref::<std::io::Error>().is_some() {
+            return "local_io";
+        }
+    }
+    "unexpected_response"
+}
+
+/// The kind of the I/O error behind `e`, if there is one (a closed set).
+pub fn io_kind(e: &anyhow::Error) -> Option<std::io::ErrorKind> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind)
+}
+
 // ── Internal types ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,7 +360,10 @@ impl GraphClient {
                         if self.has_valid_token().await {
                             return Ok(None);
                         }
-                        warn!("token refresh failed, falling through to device flow: {e:#}");
+                        warn!(
+                            class = failure_class(&e),
+                            "token refresh failed, falling through to device flow"
+                        );
                     }
                 }
             }
@@ -449,7 +492,9 @@ impl GraphClient {
             for item in page_values(&page, &url)? {
                 match serde_json::from_value::<T>(item.clone()) {
                     Ok(t) => items.push(t),
-                    Err(e) => warn!("skipping delta item, deserialise error: {e}"),
+                    Err(e) => {
+                        warn!(class = ?e.classify(), "skipping delta item, deserialise error")
+                    }
                 }
             }
 
@@ -495,7 +540,9 @@ impl GraphClient {
             for item in page_values(&page, &url)? {
                 match serde_json::from_value::<T>(item.clone()) {
                     Ok(t) => items.push(t),
-                    Err(e) => warn!("skipping paged item, deserialise error: {e}"),
+                    Err(e) => {
+                        warn!(class = ?e.classify(), "skipping paged item, deserialise error")
+                    }
                 }
             }
 
@@ -653,12 +700,14 @@ impl GraphClient {
                 Ok(r) => match r.json().await {
                     Ok(v) => v,
                     Err(e) => {
-                        warn!("device poll JSON error: {e}");
+                        let e = anyhow::Error::from(e);
+                        warn!(class = failure_class(&e), "device poll JSON error");
                         continue;
                     }
                 },
                 Err(e) => {
-                    warn!("device poll request error: {e}");
+                    let e = anyhow::Error::from(e);
+                    warn!(class = failure_class(&e), "device poll request error");
                     continue;
                 }
             };
@@ -686,7 +735,11 @@ impl GraphClient {
 
                 match persist_token(&self.cache_path, &tok) {
                     Ok(_) => info!("graph token persisted to {}", self.cache_path.display()),
-                    Err(e) => warn!("could not persist graph token: {e:#}"),
+                    Err(e) => warn!(
+                        class = failure_class(&e),
+                        io_kind = ?io_kind(&e),
+                        "could not persist graph token"
+                    ),
                 }
                 *self.token.lock().await = Some(tok);
                 break;

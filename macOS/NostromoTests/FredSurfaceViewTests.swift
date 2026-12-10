@@ -116,7 +116,8 @@ final class FredSurfaceViewTests: XCTestCase {
                           calendar: CalendarSnapshot? = nil,
                           isConnected: Bool = true,
                           timeZone: TimeZone = FredSurfaceViewTests.chicago,
-                          detail: FredDetailActions? = nil) -> FredSurfaceView {
+                          detail: FredDetailActions? = nil,
+                          onRetry: (() -> Void)? = nil) -> FredSurfaceView {
         let clock = self.clock
         let view = FredSurfaceView(
             model: FredSurfaceModel(mailbox: mailbox, calendar: calendar, isConnected: isConnected),
@@ -124,7 +125,8 @@ final class FredSurfaceViewTests: XCTestCase {
             pasteboard: pasteboard,
             timeZone: timeZone,
             scheduler: fakeScheduler.scheduler,
-            detail: detail)
+            detail: detail,
+            onRetry: onRetry)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 420),
                          styleMask: [.titled], backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
@@ -966,6 +968,111 @@ final class FredSurfaceViewTests: XCTestCase {
         XCTAssertNotNil(try bannerMessage("fred.today.banner"))
         XCTAssertEqual(try rowCount(inboxTable), 1)
         XCTAssertEqual(try rowCount(todayTable), 2)
+    }
+
+    // MARK: - Retry on a stale or failed pane
+
+    private let bothBanners = ["fred.inbox.banner", "fred.today.banner"]
+
+    private func staleMailbox() throws -> MailboxSnapshot {
+        try mailbox(state: "stale", unread: 12,
+                    items: [Mail(from: "Alice <a@x.com>", subject: "Hi")],
+                    stale: true, error: "Graph timeout", updatedAt: now.addingTimeInterval(-14 * 60))
+    }
+
+    private func staleCalendar() throws -> CalendarSnapshot {
+        try calendar(state: "stale", events: [engSync], stale: true,
+                     error: "Calendar timeout", updatedAt: now.addingTimeInterval(-14 * 60))
+    }
+
+    func testStaleBannersOfBothPanesOfferRetryAndPressingItCallsTheClosureOnce() throws {
+        var presses = 0
+        makeView(mailbox: try staleMailbox(), calendar: try staleCalendar(), onRetry: { presses += 1 })
+        for id in bothBanners {
+            let b = try banner(id)
+            XCTAssertNotNil(try bannerMessage(id), "\(id) is showing")
+            XCTAssertTrue(b.isRetryVisible, "\(id): a stale pane offers Retry")
+            let before = presses
+            b.pressRetry()
+            XCTAssertEqual(presses, before + 1, "\(id): one press, one call")
+        }
+        XCTAssertEqual(presses, 2)
+    }
+
+    func testErrorBannersOfBothPanesOfferRetryAndPressingItCallsTheClosureOnce() throws {
+        var presses = 0
+        makeView(mailbox: try mailbox(state: "error", unread: 0, items: [], error: "connection refused"),
+                 calendar: try calendar(state: "error", events: [], error: "calendar down"),
+                 onRetry: { presses += 1 })
+        for id in bothBanners {
+            let b = try banner(id)
+            XCTAssertTrue(b.isRetryVisible, "\(id): a failed pane offers Retry")
+            let before = presses
+            b.pressRetry()
+            XCTAssertEqual(presses, before + 1, "\(id): one press, one call")
+        }
+    }
+
+    func testRetryFollowsTheStateAsNewSnapshotsArrive() throws {
+        makeView(mailbox: try inboxSample(), calendar: try calendar(events: [engSync]), onRetry: {})
+        for id in bothBanners {
+            XCTAssertFalse(try banner(id).isRetryVisible, "\(id): nothing to retry while fresh")
+        }
+        render(mailbox: try staleMailbox(), calendar: try staleCalendar())
+        for id in bothBanners {
+            XCTAssertTrue(try banner(id).isRetryVisible, "\(id): Retry appears when the data goes stale")
+        }
+        render(mailbox: try inboxSample(), calendar: try calendar(events: [engSync]))
+        for id in bothBanners {
+            XCTAssertFalse(try banner(id).isRetryVisible, "\(id): Retry goes away when the data is fresh again")
+        }
+    }
+
+    func testStatesThatAreNotARetryableFailureNeverOfferRetry() throws {
+        var presses = 0
+        let retry = { presses += 1 }
+        let cases: [(String, MailboxSnapshot, CalendarSnapshot)] = [
+            ("fresh", try inboxSample(), try calendar(events: [engSync])),
+            ("rate limited",
+             try mailbox(state: "rate_limited", unread: 12, items: [Mail(from: "Alice <a@x.com>", subject: "Hi")]),
+             try calendar(state: "rate_limited", events: [engSync])),
+            ("unauthenticated",
+             try mailbox(state: "unauthenticated", unread: 0, error: "sign-in required"),
+             try calendar(state: "not_configured", error: "no Microsoft account configured")),
+        ]
+        for (name, mail, cal) in cases {
+            makeView(mailbox: mail, calendar: cal, onRetry: retry)
+            for id in bothBanners {
+                let b = try banner(id)
+                XCTAssertFalse(b.isRetryVisible, "\(name) / \(id): Retry is not offered")
+                b.pressRetry()
+            }
+        }
+        XCTAssertEqual(presses, 0, "pressing a hidden Retry must do nothing")
+    }
+
+    func testTheDisconnectedBannerNeverOffersRetry() throws {
+        var presses = 0
+        makeView(mailbox: try staleMailbox(), calendar: try staleCalendar(), isConnected: false,
+                 onRetry: { presses += 1 })
+        let disconnected = try banner("fred.disconnected.banner")
+        XCTAssertEqual(try bannerMessage("fred.disconnected.banner"), "Disconnected from nostromd")
+        XCTAssertFalse(disconnected.isRetryVisible, "there is no daemon to ask")
+        disconnected.pressRetry()
+        XCTAssertEqual(presses, 0)
+    }
+
+    func testWithoutAnOnRetryHandlerThereIsNeverARetryButton() throws {
+        makeView(mailbox: try staleMailbox(), calendar: try staleCalendar())
+        for id in bothBanners {
+            XCTAssertNotNil(try bannerMessage(id), "\(id): the stale banner still shows")
+            XCTAssertFalse(try banner(id).isRetryVisible, "\(id): no button that does nothing")
+        }
+        render(mailbox: try mailbox(state: "error", unread: 0, items: [], error: "boom"),
+               calendar: try calendar(state: "error", events: [], error: "boom"))
+        for id in bothBanners {
+            XCTAssertFalse(try banner(id).isRetryVisible, "\(id): no button that does nothing")
+        }
     }
 
     // MARK: - Sign-in (device flow)

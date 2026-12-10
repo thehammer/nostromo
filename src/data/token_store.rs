@@ -182,4 +182,104 @@ mod tests {
         assert!(!path.with_extension("json.tmp").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    fn leftover_temps(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    /// The Fred mailbox and calendar both write the one token file; a writer
+    /// must never fail because another one is writing, and a reader must never
+    /// see a half-written file.
+    #[test]
+    fn many_threads_persisting_the_same_file_all_succeed_and_leave_one_valid_0600_file() {
+        const THREADS: usize = 16;
+        const WRITES: usize = 20;
+        let root = scratch();
+        let path = root.join("graph-token.json");
+        persist(&path, &serde_json::json!({"writer": "seed", "n": 0})).unwrap();
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut problems = Vec::new();
+                    for n in 0..WRITES {
+                        if let Err(e) = persist(&path, &serde_json::json!({"writer": t, "n": n})) {
+                            problems.push(format!("persist failed: {e:#}"));
+                        }
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                                    problems.push(format!("read a torn file: {text:?}"));
+                                }
+                            }
+                            Err(e) => problems.push(format!("read failed: {e}")),
+                        }
+                    }
+                    problems
+                })
+            })
+            .collect();
+        let problems: Vec<String> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        assert!(problems.is_empty(), "{problems:?}");
+
+        assert_eq!(mode(&path), 0o600);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(v.get("writer").is_some(), "{v}");
+        assert_eq!(leftover_temps(&root), Vec::<String>::new());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn many_threads_persisting_into_a_cache_dir_that_does_not_exist_yet_all_succeed() {
+        const THREADS: usize = 16;
+        let root = scratch();
+        let dir = root.join("cache").join("nostromo");
+        let path = dir.join("graph-token.json");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    persist(&path, &serde_json::json!({"writer": t})).map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(leftover_temps(&dir), Vec::<String>::new());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_cache_directory_removed_between_writes_is_recreated_by_the_next_persist() {
+        let root = scratch();
+        let dir = root.join("cache");
+        let path = dir.join("graph-token.json");
+        for round in 0..5 {
+            persist(&path, &serde_json::json!({"round": round})).unwrap();
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(v["round"], round);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        persist(&path, &serde_json::json!({"round": "last"})).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

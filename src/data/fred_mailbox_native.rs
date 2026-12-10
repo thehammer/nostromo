@@ -33,7 +33,7 @@ use crate::{
         fred_detail::GraphFredDetail,
         fred_mailbox::{MailboxItem, MailboxSnapshot},
         fred_supervisor::{self, Heartbeat, LogEvery, Supervision},
-        graph_client::{failure_reason, GraphClient, ThrottleBackoff},
+        graph_client::{failure_class, failure_reason, io_kind, GraphClient, ThrottleBackoff},
         http_backoff::BACKOFF_BASE,
         work::model::SourceState,
         work::service::install_fred_detail_service,
@@ -325,7 +325,12 @@ impl FredMailboxNativeSource {
             Ok(Some(prompt)) => return (MailboxSnapshot::unauthenticated(prompt), None),
             Ok(None) => {}
             Err(e) => {
-                warn!("graph ensure_authed error: {e:#}");
+                warn!(
+                    fetcher = "mailbox",
+                    class = failure_class(&e),
+                    io_kind = ?io_kind(&e),
+                    "graph ensure_authed error"
+                );
                 return failure(backoff, "Mail sign-in failed", &e);
             }
         }
@@ -341,7 +346,11 @@ impl FredMailboxNativeSource {
                 }
             }
             Err(e) => {
-                warn!("mailbox delta failed: {e:#}");
+                warn!(
+                    fetcher = "mailbox",
+                    class = failure_class(&e),
+                    "mailbox delta failed"
+                );
                 return failure(backoff, "Mail fetch failed", &e);
             }
         }
@@ -362,7 +371,11 @@ impl FredMailboxNativeSource {
                     unread.dirty = false;
                 }
                 Err(e) => {
-                    warn!("inbox unread count failed: {e:#}");
+                    warn!(
+                        fetcher = "mailbox",
+                        class = failure_class(&e),
+                        "inbox unread count failed"
+                    );
                     return failure(backoff, "Mail unread count failed", &e);
                 }
             }

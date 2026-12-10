@@ -22,7 +22,7 @@ use crate::{
         fred_calendar::{next_and_sweater, CalendarEvent, CalendarSnapshot},
         fred_mailbox_native::{shared_graph_client, FredTiming},
         fred_supervisor::{self, Heartbeat, LogEvery},
-        graph_client::{failure_reason, GraphClient, ThrottleBackoff},
+        graph_client::{failure_class, failure_reason, io_kind, GraphClient, ThrottleBackoff},
         work::model::SourceState,
     },
 };
@@ -260,7 +260,12 @@ impl FredCalendarNativeSource {
             Ok(Some(prompt)) => return (CalendarSnapshot::unauthenticated(prompt), None),
             Ok(None) => {}
             Err(e) => {
-                warn!("graph ensure_authed error: {e:#}");
+                warn!(
+                    fetcher = "calendar",
+                    class = failure_class(&e),
+                    io_kind = ?io_kind(&e),
+                    "graph ensure_authed error"
+                );
                 return failure(backoff, "Calendar sign-in failed", &e);
             }
         }
@@ -277,7 +282,11 @@ impl FredCalendarNativeSource {
                 )
             }
             Err(e) => {
-                warn!("calendar fetch failed: {e:#}");
+                warn!(
+                    fetcher = "calendar",
+                    class = failure_class(&e),
+                    "calendar fetch failed"
+                );
                 failure(backoff, "Calendar fetch failed", &e)
             }
         }
