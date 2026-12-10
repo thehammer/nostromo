@@ -16,11 +16,23 @@ struct SendScreenSheet: View {
     let onCancel: () -> Void
 
     @State private var selection: SendDestination.ID?
+    /// The prepared picture itself, decoded once (no second encode: what he reads is what is signed).
+    @State private var shown: UIImage?
+
+    init(picture: PreparedImage, destinations: [SendDestination], preselected: SendDestination?,
+         onContinue: @escaping (SendDestination) -> Void, onCancel: @escaping () -> Void) {
+        self.picture = picture
+        self.destinations = destinations
+        self.preselected = preselected
+        self.onContinue = onContinue
+        self.onCancel = onCancel
+        _shown = State(initialValue: UIImage(data: picture.data))
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Image(decorative: picture.thumbnail, scale: 1)
+                picturePreview
                     .resizable()
                     .scaledToFit()
                     .frame(maxHeight: 280)
@@ -58,6 +70,12 @@ struct SendScreenSheet: View {
             .onAppear { selection = preselected?.id }
         }
         .interactiveDismissDisabled()
+    }
+
+    /// The prepared picture scaled down to fit (the 168 px thumbnail only if it cannot be decoded).
+    private var picturePreview: Image {
+        if let shown { return Image(uiImage: shown) }
+        return Image(decorative: picture.thumbnail, scale: 1)
     }
 
     private func row(_ destination: SendDestination) -> some View {

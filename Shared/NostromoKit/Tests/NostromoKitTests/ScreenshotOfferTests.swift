@@ -257,13 +257,27 @@ final class ScreenshotOfferTests: XCTestCase {
         }
     }
 
-    func testAnUnavailableTrayLeavesTheNotAddedNotice() {
-        let (store, _) = makeStore()
-        handOff(store)
-        let done = store.deliver(isReady: true) { _ in .unavailable(.hostTooOld) }
-        XCTAssertTrue(done)
-        XCTAssertEqual(store.notice, ActCopy.pictureNotAdded)
-        XCTAssertNil(store.pendingTarget)
+    func testATrayOnAHostOrPrimaryTooOldForPicturesSaysSoInsteadOfTheGenericNotice() {
+        for why in [HostedChatActions.AttachAvailability.hostTooOld, .primaryTooOld] {
+            let (store, _) = makeStore()
+            handOff(store)
+            let done = store.deliver(isReady: true) { _ in .unavailable(why) }
+            XCTAssertTrue(done)
+            XCTAssertEqual(store.notice, ActCopy.hostTakesNoPictures, "\(why)")
+            XCTAssertNil(store.pendingTarget)
+        }
+    }
+
+    func testAnyOtherUnavailableTrayLeavesTheNotAddedNotice() {
+        for why in [HostedChatActions.AttachAvailability.sendUnavailable(.notCurrent), .sendUnavailable(.focusClosed),
+                    .sendUnavailable(.watch)] {
+            let (store, _) = makeStore()
+            handOff(store)
+            let done = store.deliver(isReady: true) { _ in .unavailable(why) }
+            XCTAssertTrue(done)
+            XCTAssertEqual(store.notice, ActCopy.pictureNotAdded, "\(why)")
+            XCTAssertNil(store.pendingTarget)
+        }
     }
 
     func testAnAttachedPictureLeavesNoNoticeEvenAfterAnEarlierOne() {
@@ -304,6 +318,223 @@ final class ScreenshotOfferTests: XCTestCase {
         _ = store.deliver(isReady: true) { _ in calls += 1; return .attached }
         XCTAssertEqual(calls, 0, "the older picture no longer goes to the chat")
         XCTAssertEqual(store.offer.picture?.data, screen(2).data)
+    }
+
+    // MARK: - Dismiss, and what it must not take
+
+    func testDismissAfterContinueDoesNotDropThePictureOnItsWayToAChat() {
+        // SwiftUI may report the sheet closing (after Continue) as a dismissal: that must not take the picture.
+        let (store, timers) = makeStore()
+        handOff(store, picture: screen(5))
+
+        store.dismiss()
+
+        XCTAssertEqual(store.pendingTarget, studio, "the picture still waits for its chat")
+        XCTAssertEqual(timers.live(delay: 8), 1, "its patience is still running")
+        var received: [PreparedImage] = []
+        let done = store.deliver(isReady: true) { received.append($0); return .attached }
+        XCTAssertTrue(done)
+        XCTAssertEqual(received.count, 1, "attached exactly once")
+        XCTAssertEqual(received.first?.data, screen(5).data)
+        XCTAssertNil(store.notice)
+        XCTAssertNil(store.pendingTarget)
+    }
+
+    func testDismissAfterContinueStillLetsThePatienceGiveUpWithANotice() {
+        let (store, timers) = makeStore()
+        handOff(store)
+        store.dismiss()
+        timers.fireLive(delay: 8)
+        XCTAssertEqual(store.notice, ActCopy.pictureNotAdded)
+        XCTAssertNil(store.pendingTarget)
+    }
+
+    func testDismissWhileChoosingDropsThePictureAndNamesNoChat() {
+        let (store, _) = makeStore()
+        store.screenshotTaken(screen())
+        store.choose()
+        store.dismiss()
+        XCTAssertNil(store.offer.picture)
+        XCTAssertNil(store.pendingTarget)
+    }
+
+    func testDismissClearsANoticeWhenNoPictureIsOnItsWay() {
+        let (store, _) = makeStore()
+        handOff(store)
+        _ = store.deliver(isReady: true) { _ in .refused(.tooMany) }
+        XCTAssertNotNil(store.notice)
+
+        store.dismiss()
+
+        XCTAssertNil(store.notice)
+    }
+
+    // MARK: - Is a banner up
+
+    func testABannerIsUpForAnOfferAndForANoticeAndForNothingElse() {
+        let (store, _) = makeStore()
+        XCTAssertFalse(store.bannerUp, "idle")
+
+        store.screenshotTaken(screen())
+        XCTAssertTrue(store.bannerUp, "offered")
+
+        store.choose()
+        XCTAssertFalse(store.bannerUp, "choosing (the sheet is up, not the banner)")
+
+        store.dismiss()
+        XCTAssertFalse(store.bannerUp, "dismissed")
+
+        handOff(store)
+        XCTAssertFalse(store.bannerUp, "a picture on its way to a chat shows no banner")
+        _ = store.deliver(isReady: true) { _ in .refused(.tooMany) }
+        XCTAssertTrue(store.bannerUp, "a notice is a banner")
+
+        store.dismiss()
+        XCTAssertFalse(store.bannerUp, "the notice taken down")
+    }
+
+    func testAClearedNoticeIsNoLongerABanner() {
+        let (store, _) = makeStore()
+        handOff(store)
+        _ = store.deliver(isReady: true) { _ in .refused(.tooMany) }
+        store.clearNotice()
+        XCTAssertFalse(store.bannerUp)
+    }
+
+    // MARK: - Delivery by the chat's attach availability
+
+    func testAnOkChatGetsThePictureExactlyOnce() {
+        let (store, _) = makeStore()
+        handOff(store, picture: screen(3))
+        var received: [PreparedImage] = []
+
+        let first = store.deliver(availability: .ok) { received.append($0); return .attached }
+        let second = store.deliver(availability: .ok) { received.append($0); return .attached }
+
+        XCTAssertTrue(first)
+        XCTAssertFalse(second)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.data, screen(3).data)
+        XCTAssertNil(store.notice)
+        XCTAssertNil(store.pendingTarget)
+    }
+
+    func testAPrimaryTooOldForPicturesRefusesAtOnceWithTheHostTakesNoPicturesNotice() {
+        let (store, timers) = makeStore()
+        handOff(store)
+        var calls = 0
+
+        let done = store.deliver(availability: .primaryTooOld) { _ in calls += 1; return .attached }
+
+        XCTAssertTrue(done, "said at once, not after the eight seconds")
+        XCTAssertEqual(store.notice, ActCopy.hostTakesNoPictures)
+        XCTAssertNil(store.pendingTarget)
+        XCTAssertEqual(calls, 0, "the picture is not offered to a tray that cannot take it")
+
+        timers.fireAll()   // the patience timer must not replace the notice
+        XCTAssertEqual(store.notice, ActCopy.hostTakesNoPictures)
+    }
+
+    func testAHostThatListsNoPicturesIsGivenTwoSecondsToBeHeardBeforeItIsRefused() {
+        let (store, timers) = makeStore()
+        handOff(store)
+        var calls = 0
+
+        let atFirst = store.deliver(availability: .hostTooOld) { _ in calls += 1; return .attached }
+        XCTAssertFalse(atFirst, "a chat just opened answers this way until its host's gate arrives")
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(store.pendingTarget, studio, "the picture still waits")
+
+        timers.now = timers.now.addingTimeInterval(ScreenshotOfferStore.hostGateGrace - 0.1)
+        let nearly = store.deliver(availability: .hostTooOld) { _ in calls += 1; return .attached }
+        XCTAssertFalse(nearly)
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(store.pendingTarget, studio)
+
+        timers.now = timers.now.addingTimeInterval(0.1)
+        let atLast = store.deliver(availability: .hostTooOld) { _ in calls += 1; return .attached }
+
+        XCTAssertTrue(atLast)
+        XCTAssertEqual(store.notice, ActCopy.hostTakesNoPictures)
+        XCTAssertNil(store.pendingTarget, "the picture is dropped")
+        XCTAssertEqual(calls, 0, "the tray was never offered the picture")
+    }
+
+    func testAHostThatThenListsPicturesGetsTheWaitingPicture() {
+        let (store, timers) = makeStore()
+        handOff(store, picture: screen(4))
+        _ = store.deliver(availability: .hostTooOld) { _ in .attached }
+        timers.now = timers.now.addingTimeInterval(1.5)
+        var received: [PreparedImage] = []
+
+        let done = store.deliver(availability: .ok) { received.append($0); return .attached }
+
+        XCTAssertTrue(done)
+        XCTAssertEqual(received.first?.data, screen(4).data)
+        XCTAssertNil(store.notice)
+    }
+
+    func testTheHostGateGraceStartsOverAfterTheChatHearsSomethingElse() {
+        let (store, timers) = makeStore()
+        handOff(store)
+        func hostTooOld() -> Bool { store.deliver(availability: .hostTooOld) { _ in .attached } }
+
+        XCTAssertFalse(hostTooOld())                                              // t = 0, the grace starts
+        timers.now = timers.now.addingTimeInterval(1.5)
+        let waiting = store.deliver(availability: .sendUnavailable(.notCurrent)) { _ in .attached }
+        XCTAssertFalse(waiting)                                                   // t = 1.5, heard otherwise
+
+        timers.now = timers.now.addingTimeInterval(1)                             // t = 2.5: over 2 s since the first
+        XCTAssertFalse(hostTooOld(), "a fresh grace has begun, the first one no longer counts")
+        XCTAssertNil(store.notice)
+
+        timers.now = timers.now.addingTimeInterval(1.9)                           // 1.9 s into the fresh grace
+        XCTAssertFalse(hostTooOld())
+
+        timers.now = timers.now.addingTimeInterval(0.1)                           // 2.0 s into it
+        XCTAssertTrue(hostTooOld())
+        XCTAssertEqual(store.notice, ActCopy.hostTakesNoPictures)
+    }
+
+    func testAChatThatIsNotCurrentYetWaitsWithoutANotice() {
+        let (store, _) = makeStore()
+        handOff(store)
+        var calls = 0
+
+        let done = store.deliver(availability: .sendUnavailable(.notCurrent)) { _ in calls += 1; return .attached }
+
+        XCTAssertFalse(done)
+        XCTAssertEqual(calls, 0)
+        XCTAssertNil(store.notice)
+        XCTAssertEqual(store.pendingTarget, studio)
+    }
+
+    func testAChatWhoseSendingIsFinallyUnavailableIsAskedAndItsAnswerIsTheNotice() {
+        let (store, _) = makeStore()
+        handOff(store)
+        var calls = 0
+
+        let done = store.deliver(availability: .sendUnavailable(.focusClosed)) { _ in
+            calls += 1
+            return .unavailable(.sendUnavailable(.focusClosed))
+        }
+
+        XCTAssertTrue(done)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(store.notice, ActCopy.pictureNotAdded)
+        XCTAssertNil(store.pendingTarget)
+    }
+
+    func testNothingIsDeliveredByAvailabilityWhenNoPictureIsOnItsWay() {
+        let (store, _) = makeStore()
+        var calls = 0
+        for availability in [HostedChatActions.AttachAvailability.ok, .primaryTooOld, .hostTooOld,
+                             .sendUnavailable(.notCurrent)] {
+            let done = store.deliver(availability: availability) { _ in calls += 1; return .attached }
+            XCTAssertFalse(done)
+        }
+        XCTAssertEqual(calls, 0)
+        XCTAssertNil(store.notice)
     }
 
     // MARK: - The setting

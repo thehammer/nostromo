@@ -51,6 +51,20 @@ public enum ScreenCaptureEligibility {
         canAct && primaryServesImages && personalHostKnown
     }
 
+    /// Whether a prompt the screen must not be photographed under is up: any ONE of these facts is
+    /// enough. The app's call site passes every fact from live state (a policy rule keeps it so).
+    public static func promptUp(unlocking: Bool, faceIDPromptUp: Bool, grantOffered: Bool,
+                                pairingConfirmation: Bool, decisionSheet: Bool, pushItemTapped: Bool) -> Bool {
+        unlocking || faceIDPromptUp || grantOffered || pairingConfirmation || decisionSheet || pushItemTapped
+    }
+
+    /// Whether THIS window answers a screenshot. The system's notification names no scene, and on an iPad
+    /// two windows can both be in front, so one screenshot would raise an offer in each. Only the window
+    /// whose scene is in front AND is the key window offers; when no window is key, none does.
+    public static func windowMayOffer(sceneInFront: Bool, isKeyWindow: Bool) -> Bool {
+        sceneInFront && isKeyWindow
+    }
+
     /// The one rule. True only when ALL of:
     ///   - the setting is on;
     ///   - `actAvailable`;

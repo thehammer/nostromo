@@ -93,6 +93,9 @@ public struct ScreenshotOffer {
 public final class ScreenshotOfferStore: ObservableObject {
     /// How long a hand-off waits for the chat to be ready to take the picture.
     public static let deliveryPatience: TimeInterval = 8
+    /// How long a chat that is current and still lists no picture feature for its host is given to hear
+    /// the host's gate before the host is taken to be too old (the gate follows the chat's snapshot).
+    public static let hostGateGrace: TimeInterval = 2
 
     /// Runs `work` after `seconds` on the main actor; returns what cancels it. Replaced in tests.
     public typealias Scheduler = (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
@@ -107,6 +110,8 @@ public final class ScreenshotOfferStore: ObservableObject {
     private let schedule: Scheduler
     private var cancelExpiry: (() -> Void)?
     private var cancelPatience: (() -> Void)?
+    /// When the chat first answered "the host takes no pictures" for the picture on its way.
+    private var hostTooOldSince: Date?
 
     public init(now: @escaping () -> Date = Date.init,
                 schedule: @escaping Scheduler = ScreenshotOfferStore.mainQueueScheduler) {
@@ -123,6 +128,9 @@ public final class ScreenshotOfferStore: ObservableObject {
     /// Where the picture on its way is going (the chat to watch), nil when none is.
     public var pendingTarget: SendTarget? { delivery?.target }
 
+    /// Whether a banner is on screen: an offer, or the word about a picture that could not be added.
+    public var bannerUp: Bool { offer.isOffered || notice != nil }
+
     /// A new screenshot's picture: it replaces any on offer and any still waiting for a chat.
     public func screenshotTaken(_ picture: PreparedImage) {
         endDelivery()
@@ -138,7 +146,11 @@ public final class ScreenshotOfferStore: ObservableObject {
         cancelExpiry = nil
     }
 
+    /// Cancel or swipe-down in the sheet, Dismiss in the banner. A picture already on its way to a chat
+    /// (after Continue) is not his to drop here: SwiftUI may report the sheet closing as a dismissal, and
+    /// that must not take the picture. It leaves by `deliver`, its patience, a new screenshot or backgrounding.
     public func dismiss() {
+        guard delivery == nil else { return }
         offer.dismiss()
         cancelExpiry?()
         cancelExpiry = nil
@@ -171,10 +183,32 @@ public final class ScreenshotOfferStore: ObservableObject {
         switch attach(pending.picture) {
         case .attached: notice = nil
         case .refused(let refusal): notice = ActCopy.text(for: refusal)
-        case .unavailable: notice = ActCopy.pictureNotAdded
+        case .unavailable(let why): notice = Self.notice(forUnavailable: why)
         }
         endDelivery()
         return true
+    }
+
+    /// `deliver(isReady:attach:)` for a chat that reports its `attachAvailability`: waits while the chat
+    /// has not heard its host, and says at once (not after the 8 s patience) that a primary or host too
+    /// old for pictures takes none. A host that lists no pictures is given `hostGateGrace` first, as a chat
+    /// just opened answers the same way until its host's gate arrives.
+    @discardableResult
+    public func deliver(availability: HostedChatActions.AttachAvailability,
+                        attach: (PreparedImage) -> HostedChatActions.AttachOutcome) -> Bool {
+        guard delivery != nil else { return false }
+        switch availability {
+        case .primaryTooOld:
+            return refuseDelivery(ActCopy.hostTakesNoPictures)
+        case .hostTooOld:
+            let since = hostTooOldSince ?? now()
+            hostTooOldSince = since
+            guard now().timeIntervalSince(since) >= Self.hostGateGrace else { return false }
+            return refuseDelivery(ActCopy.hostTakesNoPictures)
+        case .ok, .sendUnavailable:
+            hostTooOldSince = nil
+            return deliver(isReady: Self.chatCanAnswer(availability), attach: attach)
+        }
     }
 
     public func clearNotice() { notice = nil }
@@ -187,6 +221,19 @@ public final class ScreenshotOfferStore: ObservableObject {
         case .sendUnavailable(.notCurrent), .hostTooOld: return false
         case .ok, .primaryTooOld, .sendUnavailable: return true
         }
+    }
+
+    private static func notice(forUnavailable why: HostedChatActions.AttachAvailability) -> String {
+        switch why {
+        case .primaryTooOld, .hostTooOld: return ActCopy.hostTakesNoPictures
+        case .ok, .sendUnavailable: return ActCopy.pictureNotAdded
+        }
+    }
+
+    private func refuseDelivery(_ words: String) -> Bool {
+        notice = words
+        endDelivery()
+        return true
     }
 
     private func expire() {
@@ -202,6 +249,7 @@ public final class ScreenshotOfferStore: ObservableObject {
 
     private func endDelivery() {
         delivery = nil
+        hostTooOldSince = nil
         cancelPatience?()
         cancelPatience = nil
     }
