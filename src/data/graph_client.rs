@@ -17,6 +17,7 @@
 //! call (or if the file is missing) it uses the supplied `initial_path`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -30,6 +31,21 @@ const LOGIN_BASE: &str = "https://login.microsoftonline.com";
 /// Graph's minimum device-code polling interval.
 const MIN_DEVICE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const SCOPES: &str = "Mail.Read Calendars.Read offline_access";
+
+// ── Deadlines ─────────────────────────────────────────────────────────────────
+// Every wait on the network or on a child process has one of these, so nothing
+// the Fred fetchers do can park for good after the network drops.
+
+/// Longest to wait for a TCP + TLS connection to Microsoft.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest for one whole request, body included. Fred's pages are small
+/// (`$top=25` with a `$select`, one day of events): Graph answers them in well
+/// under a second, so 30 s is generous for a slow link and still ends a dead
+/// connection quickly. A long delta sync is many pages, each its own request.
+pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest `m365 util accesstoken get` may run before it is killed. The CLI
+/// starts Node and may refresh a token itself, which takes a few seconds.
+pub const M365_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -66,6 +82,15 @@ pub struct GraphOptions {
     pub use_m365_cli: bool,
     /// Floor for the device-code polling interval.
     pub min_device_poll: std::time::Duration,
+    /// See [`CONNECT_TIMEOUT`].
+    pub connect_timeout: std::time::Duration,
+    /// See [`REQUEST_TIMEOUT`].
+    pub request_timeout: std::time::Duration,
+    /// See [`M365_TIMEOUT`].
+    pub m365_timeout: std::time::Duration,
+    /// The `m365` program to run (production: `m365` from `PATH`; tests point
+    /// it at a script).
+    pub m365_program: std::ffi::OsString,
 }
 
 impl Default for GraphOptions {
@@ -75,6 +100,10 @@ impl Default for GraphOptions {
             login_base: LOGIN_BASE.to_owned(),
             use_m365_cli: true,
             min_device_poll: MIN_DEVICE_POLL,
+            connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+            m365_timeout: M365_TIMEOUT,
+            m365_program: "m365".into(),
         }
     }
 }
@@ -183,6 +212,10 @@ pub struct GraphClient {
     /// multiple concurrent poll tasks (each with its own device code) when
     /// `ensure_authed` is called repeatedly while sign-in is pending.
     device_flow_active: Arc<Mutex<bool>>,
+    /// Counts completed Graph pages and token acquisitions; the fetchers'
+    /// iteration deadline restarts whenever it moves (see
+    /// `fred_supervisor::within_deadline`).
+    progress: Arc<AtomicU64>,
     /// The prompt of the device flow in flight (cleared when it ends), so every
     /// caller sharing this client shows the same code instead of starting its own.
     pending_prompt: Arc<Mutex<Option<DeviceFlowPrompt>>>,
@@ -226,6 +259,8 @@ impl GraphClient {
     ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("nostromo/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(opts.connect_timeout)
+            .timeout(opts.request_timeout)
             .build()
             .context("building reqwest client")?;
 
@@ -238,6 +273,7 @@ impl GraphClient {
             client_id,
             tenant,
             device_flow_active: Arc::new(Mutex::new(false)),
+            progress: Arc::new(AtomicU64::new(0)),
             pending_prompt: Arc::new(Mutex::new(None)),
             opts,
         })
@@ -248,28 +284,42 @@ impl GraphClient {
         self.pending_prompt.lock().await.clone()
     }
 
+    /// How many Graph pages and tokens have arrived so far. The Fred loops'
+    /// iteration deadline restarts whenever this moves.
+    pub fn progress(&self) -> Arc<AtomicU64> {
+        self.progress.clone()
+    }
+
     /// Ensure the client is authenticated.
     ///
     /// Returns `None` when a valid token is present.
     /// Returns `Some(DeviceFlowPrompt)` when interactive sign-in is needed; a
     /// background task will complete the flow and update the token.
+    ///
+    /// No lock is held across a network call or the `m365` shell-out: the
+    /// mailbox and calendar sources share this client, and one stuck call under
+    /// a lock would stall both.
     pub async fn ensure_authed(&self) -> Result<Option<DeviceFlowPrompt>> {
-        let mut guard = self.token.lock().await;
+        // Read the token under the lock, then let go before any I/O.
+        let current = self.token.lock().await.clone();
 
-        // Check if we already have a valid token.
-        if let Some(ref tok) = *guard {
+        if let Some(tok) = current {
             if !tok.is_expired() {
                 return Ok(None);
             }
             // Try refreshing.
-            if let Some(ref rt) = tok.refresh_token.clone() {
+            if let Some(rt) = tok.refresh_token.as_deref() {
                 match self.do_refresh(rt).await {
                     Ok(new_tok) => {
                         persist_token(&self.cache_path, &new_tok)?;
-                        *guard = Some(new_tok);
+                        *self.token.lock().await = Some(new_tok);
                         return Ok(None);
                     }
                     Err(e) => {
+                        // Another caller may have refreshed while we waited.
+                        if self.has_valid_token().await {
+                            return Ok(None);
+                        }
                         warn!("token refresh failed, falling through to device flow: {e:#}");
                     }
                 }
@@ -277,30 +327,52 @@ impl GraphClient {
         }
 
         // No valid token — try m365 CLI first, fall back to device flow.
-        drop(guard); // release lock before async I/O
-
         if self.opts.use_m365_cli {
-            if let Some(tok) = try_m365_token().await {
+            if let Some(tok) = try_m365_token(&self.opts.m365_program, self.opts.m365_timeout).await
+            {
                 info!("graph token acquired via m365 CLI");
+                self.progress.fetch_add(1, Ordering::Relaxed);
                 persist_token(&self.cache_path, &tok)?;
                 *self.token.lock().await = Some(tok);
                 return Ok(None);
             }
         }
 
-        // Held across the start so two sources sharing this client cannot
-        // both begin a device flow (two sign-in codes).
-        let mut active = self.device_flow_active.lock().await;
-        if *active {
-            drop(active);
-            // Sign-in still pending: keep showing its prompt (the token is
-            // stored before the prompt is cleared, so `None` here means the
-            // flow just completed).
-            return Ok(self.pending_prompt().await);
+        // Claim the device flow so two sources sharing this client cannot both
+        // begin one (two sign-in codes). The claim is released before the
+        // network request that starts it.
+        {
+            let mut active = self.device_flow_active.lock().await;
+            if *active {
+                drop(active);
+                // Sign-in still pending: keep showing its prompt. No prompt yet
+                // means the flow is starting (or has just completed: the token
+                // is stored before the prompt is cleared).
+                if let Some(prompt) = self.pending_prompt().await {
+                    return Ok(Some(prompt));
+                }
+                if self.has_valid_token().await {
+                    return Ok(None);
+                }
+                bail!("sign-in is starting");
+            }
+            *active = true;
         }
-        let prompt = self.start_device_flow().await?;
-        *active = true;
-        Ok(Some(prompt))
+        match self.start_device_flow().await {
+            Ok(prompt) => Ok(Some(prompt)),
+            Err(e) => {
+                *self.device_flow_active.lock().await = false;
+                Err(e)
+            }
+        }
+    }
+
+    async fn has_valid_token(&self) -> bool {
+        self.token
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|t| !t.is_expired())
     }
 
     /// Fetch a JSON resource from Graph (full URL or path under GRAPH_BASE).
@@ -339,7 +411,9 @@ impl GraphClient {
         }
 
         let resp = ensure_success(resp, &url).await?;
-        resp.json::<T>().await.context("deserialising Graph JSON")
+        let page = resp.json::<T>().await.context("deserialising Graph JSON")?;
+        self.progress.fetch_add(1, Ordering::Relaxed);
+        Ok(page)
     }
 
     /// Fetch a delta page set.
@@ -468,6 +542,7 @@ impl GraphClient {
         let new_tok = self.do_refresh(&refresh_token).await?;
         persist_token(&self.cache_path, &new_tok)?;
         *self.token.lock().await = Some(new_tok);
+        self.progress.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -628,9 +703,15 @@ impl GraphClient {
 /// Try to get a Graph access token by shelling out to the `m365` CLI.
 ///
 /// Runs: `m365 util accesstoken get --resource https://graph.microsoft.com`
-/// Returns `None` if m365 is not installed, not authenticated, or returns an error.
-async fn try_m365_token() -> Option<TokenState> {
-    let output = tokio::process::Command::new("m365")
+/// Returns `None` if m365 is not installed, not authenticated, returns an error,
+/// or does not finish within `limit` (the child is killed; the next poll tries
+/// again).
+async fn try_m365_token(
+    program: &std::ffi::OsStr,
+    limit: std::time::Duration,
+) -> Option<TokenState> {
+    let mut command = tokio::process::Command::new(program);
+    command
         .args([
             "util",
             "accesstoken",
@@ -638,9 +719,19 @@ async fn try_m365_token() -> Option<TokenState> {
             "--resource",
             "https://graph.microsoft.com",
         ])
-        .output()
-        .await
-        .ok()?;
+        .stdin(std::process::Stdio::null())
+        // Dropping the future (the deadline below) kills the child.
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(limit, command.output()).await {
+        Ok(result) => result.ok()?,
+        Err(_) => {
+            warn!(
+                "m365 accesstoken get did not finish in {}s; killed it, will try again next poll",
+                limit.as_secs()
+            );
+            return None;
+        }
+    };
 
     if !output.status.success() {
         debug!("m365 accesstoken get failed (exit {})", output.status);

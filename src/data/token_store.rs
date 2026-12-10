@@ -1,11 +1,16 @@
 //! Token-file I/O shared by the Graph and Google clients.
 //!
 //! Files are written to a temp path and renamed (mode 0600) inside a directory
-//! with mode 0700. Logging rule: the path only, never the contents.
+//! with mode 0700. Every write has its own temp name, so two tasks persisting
+//! the same token file at once cannot remove or rename each other's temp
+//! (the old shared `.json.tmp` name made the loser's rename fail with
+//! `No such file or directory`). Logging rule: the path only, never the
+//! contents.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -45,7 +50,11 @@ pub fn persist<T: Serialize>(path: &Path, tok: &T) -> Result<()> {
 
     let data = serde_json::to_string_pretty(tok).context("serialising token")?;
 
-    let tmp = path.with_extension("json.tmp");
+    // The name every write used before temps were unique: a leftover of an
+    // older run (or crash) is cleaned up here rather than left behind.
+    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+
+    let tmp = unique_tmp_path(path);
     let result = write_tmp_and_rename(&tmp, path, data.as_bytes());
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -54,6 +63,16 @@ pub fn persist<T: Serialize>(path: &Path, tok: &T) -> Result<()> {
 
     debug!("token cached at {}", path.display());
     Ok(())
+}
+
+/// A temp path next to `path` that no other write (this process or another)
+/// is using: the process id plus a per-process counter.
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
+    PathBuf::from(name)
 }
 
 fn write_tmp_and_rename(tmp: &Path, path: &Path, data: &[u8]) -> Result<()> {

@@ -12,7 +12,10 @@ enum FredBindings {
             mailbox: store.fredMailbox,
             calendar: store.fredCalendar,
             isConnected: store.client.connected.value),
-            detail: detailActions(store))
+            detail: detailActions(store),
+            // The existing manual-refresh frame with `fred: true`: the daemon wakes
+            // the Fred pollers (it does not depend on Teri's store being wired).
+            onRetry: { store.client.send(.refresh(source: nil, fred: true)) })
         // `@Published` publishes before the property changes, so combine the
         // emitted values rather than re-reading the store.
         Publishers.CombineLatest3(store.$fredMailbox,

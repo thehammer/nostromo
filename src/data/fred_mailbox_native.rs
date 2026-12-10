@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
-use tracing::{debug, warn};
+use tokio::sync::{mpsc, watch, Mutex};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::Config,
@@ -32,6 +32,7 @@ use crate::{
         fred_calendar::CalendarSnapshot,
         fred_detail::GraphFredDetail,
         fred_mailbox::{MailboxItem, MailboxSnapshot},
+        fred_supervisor::{self, Heartbeat, LogEvery, Supervision},
         graph_client::{failure_reason, GraphClient, ThrottleBackoff},
         http_backoff::BACKOFF_BASE,
         work::model::SourceState,
@@ -58,6 +59,8 @@ pub struct FredTiming {
     /// The first step of the exponential wait after a throttle without
     /// `Retry-After` (2 s in production, then 4 s, 8 s ...). Tests shorten it.
     pub backoff_base: Duration,
+    /// Deadlines, watchdog and success-log timing of the poll loops.
+    pub supervision: Supervision,
 }
 
 impl Default for FredTiming {
@@ -68,6 +71,7 @@ impl Default for FredTiming {
             unread_count_ttl: Duration::from_secs(30),
             day_offset: None,
             backoff_base: BACKOFF_BASE,
+            supervision: Supervision::default(),
         }
     }
 }
@@ -142,7 +146,7 @@ impl FredMailboxNativeSource {
     /// client from `config`, then polls.
     pub fn spawn(config: Config) -> watch::Receiver<Option<MailboxSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<()>();
+        let (dirty_tx, dirty_rx) = mpsc::unbounded_channel::<()>();
 
         let dirty_path = config.fred_state_dir().join("mailbox.dirty");
         dirty_file::spawn_watcher(dirty_path, dirty_tx);
@@ -163,7 +167,7 @@ impl FredMailboxNativeSource {
                 config,
                 timing: FredTiming::default(),
             };
-            source.run(graph, tx, &mut dirty_rx).await;
+            source.start(graph, tx, dirty_rx);
         });
 
         rx
@@ -188,59 +192,99 @@ impl FredMailboxNativeSource {
         graph: GraphClient,
         config: Config,
         timing: FredTiming,
-        mut dirty_rx: mpsc::UnboundedReceiver<()>,
+        dirty_rx: mpsc::UnboundedReceiver<()>,
     ) -> watch::Receiver<Option<MailboxSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        tokio::spawn(async move {
-            let source = FredMailboxNativeSource { config, timing };
-            source.run(graph, tx, &mut dirty_rx).await;
-        });
+        FredMailboxNativeSource { config, timing }.start(graph, tx, dirty_rx);
         rx
+    }
+
+    /// Run the poll loop under the watchdog (see `fred_supervisor`). The dirty
+    /// receiver and the publisher outlive a restart of the loop.
+    fn start(
+        self,
+        graph: GraphClient,
+        tx: watch::Sender<Option<MailboxSnapshot>>,
+        dirty_rx: mpsc::UnboundedReceiver<()>,
+    ) {
+        let poll = self.timing.mailbox_poll;
+        let supervision = self.timing.supervision.clone();
+        let source = Arc::new(self);
+        let tx = Arc::new(tx);
+        let dirty_rx = Arc::new(Mutex::new(dirty_rx));
+        fred_supervisor::supervise("mailbox", poll, supervision, move |heartbeat| {
+            let (source, graph) = (source.clone(), graph.clone());
+            let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
+            async move { source.run(graph, tx, dirty_rx, heartbeat).await }
+        });
     }
 
     async fn run(
         &self,
         graph: GraphClient,
-        tx: watch::Sender<Option<MailboxSnapshot>>,
-        dirty_rx: &mut mpsc::UnboundedReceiver<()>,
+        tx: Arc<watch::Sender<Option<MailboxSnapshot>>>,
+        dirty_rx: Arc<Mutex<mpsc::UnboundedReceiver<()>>>,
+        heartbeat: Heartbeat,
     ) {
         let delta_file = self.delta_cache_dir().join("mailbox.delta");
 
         // Always start with a fresh full sync — the in-memory store is empty on
-        // every launch, so reusing a stale delta token would return 0 items.
+        // every launch (and on every restart of this loop), so reusing a stale
+        // delta token would return 0 items.
         let _ = std::fs::remove_file(&delta_file);
 
         // In-memory message store: id -> item.
         let mut store: HashMap<String, GraphMessage> = HashMap::new();
         let mut unread = UnreadCount::default();
         let mut backoff = ThrottleBackoff::with_base(self.timing.backoff_base);
+        let mut success_log = LogEvery::new(self.timing.supervision.success_log_every);
+        let progress = graph.progress();
 
         loop {
             let previous = tx.borrow().clone();
-            let (next, throttled_for) = self
-                .refresh(
+            let outcome = fred_supervisor::within_deadline(
+                self.timing.supervision.iteration_timeout,
+                &progress,
+                self.refresh(
                     &graph,
                     &delta_file,
                     &mut store,
                     &mut unread,
                     &mut backoff,
                     previous.as_ref(),
+                ),
+            )
+            .await;
+            let (next, throttled_for) = outcome.unwrap_or_else(|_| {
+                warn!(fetcher = "mailbox", "fetch iteration exceeded its deadline");
+                (
+                    MailboxSnapshot::failed(
+                        previous.as_ref(),
+                        "Mail fetch timed out: could not reach Microsoft Graph".to_owned(),
+                    ),
+                    None,
                 )
-                .await;
+            });
+            if matches!(next.state, SourceState::Fresh | SourceState::Empty) && success_log.due() {
+                info!(fetcher = "mailbox", "fred mailbox fetch ok");
+            }
             let _ = tx.send(Some(next));
 
             if let Some(quiet) = throttled_for {
                 // Graph is throttling us: stay silent for the whole wait, dirty
                 // signals included, and forget the ones that piled up meanwhile.
+                heartbeat.beat(quiet);
                 tokio::time::sleep(quiet).await;
-                while dirty_rx.try_recv().is_ok() {}
+                while dirty_rx.lock().await.try_recv().is_ok() {}
                 continue;
             }
 
             // Poll every few seconds, or immediately on dirty signal.
+            heartbeat.beat(self.timing.mailbox_poll);
+            let mut dirty = dirty_rx.lock().await;
             tokio::select! {
                 _ = tokio::time::sleep(self.timing.mailbox_poll) => {}
-                _ = dirty_rx.recv() => {
+                _ = dirty.recv() => {
                     debug!("mailbox dirty signal received");
                 }
             }
