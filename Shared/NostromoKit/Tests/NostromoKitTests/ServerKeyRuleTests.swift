@@ -4,10 +4,11 @@
 // the pairing flow (`ServerKeyRule`):
 //
 //   no key offered                                  -> .noKey (nothing is sent)
-//   no pin saved for this host                      -> .proceed
-//   the saved pin for this host is the offered key  -> .proceed
-//   another key than the one saved for this host    -> Settings' explicit replace: .replace(old:)
+//   no pin saved at all                             -> .proceed
+//   the saved pin is the offered key (any host)     -> .proceed
+//   another key, at the saved host (canonical)     -> Settings' explicit replace: .replace(old:)
 //                                                      anything else: .serverKeyChanged(seen:)
+//   another key, at any other host                 -> .differentServer(saved:), every entry
 //
 // "Any pin" means any: a pinned pairing whose token is not secured yet counts like a secured one.
 // The port is not part of the rule.
@@ -131,21 +132,116 @@ final class ServerKeyRuleTests: XCTestCase {
 
     // MARK: Which host the saved key applies to
 
-    func testAKeyMetAtAnotherHostThanTheSavedOneIsNotAChangedKey() {
+    /// Key-first: another key at another host is not "a changed key" (nothing says it is the same
+    /// server) and not a free pass either: it is a different server, whatever the entry.
+    func testAnotherKeyAtAnotherHostIsADifferentServerForEveryEntryEvenSettings() {
         for entry in [KeyEntry.scan, .link, .typed, .settingsReplace] {
             for state in [Saved.pinnedNotSecured, .secured] {
                 let verdict = ServerKeyRule.verdict(credential: credential(state), savedHost: "10.0.0.9", host: host,
                                                     offered: other, entry: entry)
-                XCTAssertEqual(verdict, .proceed, "\(entry), \(state): the saved key belongs to another server")
+                XCTAssertEqual(verdict, .differentServer(saved: saved), "\(entry), \(state)")
             }
         }
     }
 
-    func testWithNoSavedHostNoSavedKeyAppliesToAnyHost() {
+    func testTheSavedKeyAtAnotherHostProceedsForEveryEntry() {
+        for entry in [KeyEntry.scan, .link, .typed, .settingsReplace] {
+            for state in [Saved.pinnedNotSecured, .secured] {
+                let verdict = ServerKeyRule.verdict(credential: credential(state), savedHost: "10.0.0.9", host: host,
+                                                    offered: saved, entry: entry)
+                XCTAssertEqual(verdict, .proceed, "\(entry), \(state): the same key is the same server at any address")
+            }
+        }
+    }
+
+    func testAnotherKeyWithNoSavedHostIsADifferentServer() {
         for entry in [KeyEntry.scan, .link, .typed, .settingsReplace] {
             let verdict = ServerKeyRule.verdict(credential: credential(.secured), savedHost: nil, host: host,
                                                 offered: other, entry: entry)
-            XCTAssertEqual(verdict, .proceed, "\(entry)")
+            XCTAssertEqual(verdict, .differentServer(saved: saved), "\(entry)")
+        }
+    }
+
+    func testWithNoSavedKeyAnotherHostProceeds() {
+        for entry in [KeyEntry.scan, .link, .typed, .settingsReplace] {
+            for state in [Saved.unpaired, .pinless] {
+                let verdict = ServerKeyRule.verdict(credential: credential(state), savedHost: "10.0.0.9", host: host,
+                                                    offered: other, entry: entry)
+                XCTAssertEqual(verdict, .proceed, "\(entry), \(state)")
+            }
+        }
+    }
+
+    // MARK: sameHost
+
+    func testSameHostTreatsTheseSpellingsAsOneHost() {
+        let rows: [(String, String)] = [
+            ("10.0.0.5", "10.0.0.5"),
+            ("Mac.Local.", "mac.local"),
+            ("10.0.0.5.", "10.0.0.5"),
+            ("[fd00::1]", "fd00::1"),
+            ("fe80::1", "[FE80:0:0:0:0:0:0:1]"),
+            ("::ffff:10.0.0.5", "10.0.0.5"),
+            ("::ffff:a00:5", "10.0.0.5"),
+            ("[::FFFF:A00:5]", "10.0.0.5"),
+            ("[::ffff:a00:5]", "::ffff:10.0.0.5"),
+            ("010.000.000.005", "010.000.000.005"),
+        ]
+        for (a, b) in rows {
+            XCTAssertTrue(ServerKeyRule.sameHost(a, b), "\(a) == \(b)")
+            XCTAssertTrue(ServerKeyRule.sameHost(b, a), "\(b) == \(a)")
+        }
+    }
+
+    func testSameHostNeverEquatesAnIPv4SpelledOddlyOrAHostNameWithAnAddress() {
+        let rows: [(String, String)] = [
+            ("010.000.000.005", "10.0.0.5"),
+            ("10.5", "10.0.0.5"),
+            ("0xa.0.0.5", "10.0.0.5"),
+            ("::ffff:010.000.000.005", "10.0.0.5"),
+            ("mac.local", "10.0.0.5"),
+            ("mac.local", "::ffff:a00:5"),
+            ("10.0.0.5", "10.0.0.6"),
+            ("10.0.0.5..", "10.0.0.5"),
+            ("fe80::1", "fe80::2"),
+            ("mac.local", "other.local"),
+        ]
+        for (a, b) in rows {
+            XCTAssertFalse(ServerKeyRule.sameHost(a, b), "\(a) != \(b)")
+            XCTAssertFalse(ServerKeyRule.sameHost(b, a), "\(b) != \(a)")
+        }
+    }
+
+    // MARK: Aliases of the saved host are the saved host
+
+    func testAnAliasOfTheSavedHostWithAnotherKeyIsAChangedKeyNotADifferentServer() {
+        let rows: [(saved: String, met: String)] = [
+            ("10.0.0.5", "10.0.0.5."),
+            ("10.0.0.5", "::ffff:10.0.0.5"),
+            ("10.0.0.5", "::ffff:a00:5"),
+            ("10.0.0.5", "[::FFFF:A00:5]"),
+            ("mac.local", "Mac.Local."),
+            ("fe80::1", "[FE80:0:0:0:0:0:0:1]"),
+        ]
+        for row in rows {
+            for entry in [KeyEntry.scan, .link, .typed] {
+                let verdict = ServerKeyRule.verdict(credential: credential(.secured), savedHost: row.saved,
+                                                    host: row.met, offered: other, entry: entry)
+                XCTAssertEqual(verdict, .serverKeyChanged(seen: other.fingerprint), "\(row.saved) ~ \(row.met), \(entry)")
+            }
+            let replace = ServerKeyRule.verdict(credential: credential(.secured), savedHost: row.saved,
+                                                host: row.met, offered: other, entry: .settingsReplace)
+            XCTAssertEqual(replace, .replace(old: saved), "\(row.saved) ~ \(row.met)")
+        }
+    }
+
+    func testAnOddSpellingOfTheSavedAddressIsADifferentServerNotTheSavedHost() {
+        for met in ["010.000.000.005", "10.5", "0xa.0.0.5", "mac.local"] {
+            for entry in [KeyEntry.scan, .link, .typed, .settingsReplace] {
+                let verdict = ServerKeyRule.verdict(credential: credential(.secured), savedHost: host, host: met,
+                                                    offered: other, entry: entry)
+                XCTAssertEqual(verdict, .differentServer(saved: saved), "\(met), \(entry)")
+            }
         }
     }
 

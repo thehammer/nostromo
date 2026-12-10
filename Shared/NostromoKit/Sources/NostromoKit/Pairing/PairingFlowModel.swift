@@ -26,9 +26,14 @@
 //         acceptances; the code goes out only in `device_rotate_token` on the pinned connection
 //         (`DeviceSecurer`), never on a pairing socket and never with `Pair`. Settings ▸ Compare server
 //         key is the typed form of the same thing.
-//   One key rule for every entry (`ServerKeyRule`): when ANY pin is saved for the host, a scanned,
-//         linked or typed code that meets another key fails as "server key changed" and nothing is
-//         sent. Only Settings ▸ Secure this iPhone / Compare server key, by hand, replaces a saved key.
+//   One key rule for every entry (`ServerKeyRule`), decided on the KEY: when a pin is saved, a
+//         scanned, linked or typed code that meets another key at the saved host fails as "server key
+//         changed" and nothing is sent; at any other host it is a different server (no proof, never
+//         "same server", the different-server confirmation names both keys). Only Settings ▸ Secure
+//         this iPhone / Compare server key, by hand, replaces a saved key at the saved host.
+//   The D6 proof goes only to a key this device has verified: its saved pin; or, for a pinless
+//         pairing, a key from the in-app scanner, Settings or a typed fingerprint compare, never a
+//         key that only a `nostromo://` link named.
 
 import Foundation
 
@@ -103,15 +108,18 @@ public struct PairingConfirmation: Equatable {
     public let existing: PairingReplacement
     /// The key the pairing socket was pinned to; the new credential keeps it.
     public let pin: ServerPin
+    /// The fingerprint of the key this device has pinned now, when it is not `pin` (another server).
+    public let previousKey: String?
 
     public init(address: String, port: UInt16, code: String, offer: PairOffer, existing: PairingReplacement,
-                pin: ServerPin) {
+                pin: ServerPin, previousKey: String? = nil) {
         self.address = address
         self.port = port
         self.code = code
         self.offer = offer
         self.existing = existing
         self.pin = pin
+        self.previousKey = previousKey
     }
 }
 
@@ -192,6 +200,8 @@ public final class PairingFlowModel: ObservableObject {
 
     private var server: PairingServer?
     private var oldCredential: DeviceCredential?
+    /// How the code being offered to secure arrived (for `pairInsteadOfSecuring`).
+    private var offerEntry: KeyEntry = .link
 
     /// `makeServer` opens a pairing socket pinned to the given key; there is no plaintext pairing.
     public init(kind: DeviceKindWire, credentials: DeviceCredentialStore,
@@ -234,12 +244,11 @@ public final class PairingFlowModel: ObservableObject {
             return
         case .replace(let old):
             replaced = old
-        case .proceed, .noKey:
+        case .proceed, .noKey, .differentServer:
             break
         }
         if let current, let credential, entry == .settingsReplace || !credential.isSecure {
-            let changed = PinnedSessionDelegate.normalized(current.address) != PinnedSessionDelegate.normalized(link.host)
-                || current.port != link.port
+            let changed = !ServerKeyRule.sameHost(current.address, link.host) || current.port != link.port
             // A pinned pairing's token never goes to another address: only a pinless one (its token
             // crossed the network in cleartext already) may, once the operator says it is the same
             // server. Otherwise the code is offered as a pairing (the D6 path) below.
@@ -247,16 +256,17 @@ public final class PairingFlowModel: ObservableObject {
                 step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
                                                    previousAddress: changed ? current.address : nil,
                                                    replacesKey: replaced?.fingerprint))
+                offerEntry = entry
                 return
             }
         }
-        await begin(address: link.host, port: link.port, code: link.code, pin: pin)
+        await begin(address: link.host, port: link.port, code: link.code, pin: pin, entry: entry)
     }
 
     /// The code was for another address and the operator chose to pair with it instead of securing.
     public func pairInsteadOfSecuring() async {
         guard case .offeringSecure(let offer) = step else { return }
-        await begin(address: offer.address, port: offer.port, code: offer.code, pin: offer.pin)
+        await begin(address: offer.address, port: offer.port, code: offer.code, pin: offer.pin, entry: offerEntry)
     }
 
     // MARK: - Typed codes: the key first
@@ -278,7 +288,7 @@ public final class PairingFlowModel: ObservableObject {
                 return
             case .replace(let old):
                 check.replacesKey = old.fingerprint
-            case .proceed, .noKey:
+            case .proceed, .noKey, .differentServer:
                 break
             }
             step = .checkingKey(check)
@@ -354,16 +364,20 @@ public final class PairingFlowModel: ObservableObject {
 
     /// Checks the code with the server over TLS pinned to `pin`, then shows the confirmation (D4).
     /// Never uses the code up. A pairing never replaces the key saved for this host (`ServerKeyRule`):
-    /// another key fails here and nothing is sent.
-    public func begin(address: String, port: UInt16, code: String, pin: ServerPin) async {
+    /// another key there fails here and nothing is sent. `entry`: how `pin` arrived (`.typed`: the
+    /// person compared its fingerprint).
+    public func begin(address: String, port: UInt16, code: String, pin: ServerPin, entry: KeyEntry = .typed) async {
         server?.close()
         server = nil
-        if case .serverKeyChanged(let seen) = ServerKeyRule.verdict(
-            credential: credentials.load(), savedHost: effects.currentServer?.address, host: address,
-            offered: pin, entry: .typed) {
+        let saved = credentials.load()
+        let verdict = ServerKeyRule.verdict(credential: saved, savedHost: effects.currentServer?.address,
+                                            host: address, offered: pin, entry: .typed)
+        if case .serverKeyChanged(let seen) = verdict {
             step = .failed(.serverKeyChanged(seen: seen), address: address, confirmation: nil)
             return
         }
+        var previousKey: String?
+        if case .differentServer(let old) = verdict { previousKey = old.fingerprint }
         step = .checking
         let server = makeServer(address, port, pin)
         self.server = server
@@ -376,18 +390,19 @@ public final class PairingFlowModel: ObservableObject {
             var offer = try await server.check(code: code, proof: nil)
             var existing = PairingReplacement.none
             if let old = oldCredential, let current {
-                // Prove we know this server, on this socket, without sending the token (D6).
-                let proof = PairingClient.proof(token: old.token, challenge: offer.challenge, code: code)
-                offer = try await server.check(code: code, proof: proof)
-                if offer.knowsDevice == true {
-                    existing = .sameServer
-                } else {
-                    existing = .differentServer(oldAddress: current.address, oldPort: current.port)
+                existing = .differentServer(oldAddress: current.address, oldPort: current.port)
+                // Prove we know this server, on this socket, without sending the token (D6), and only
+                // to a key this device has verified. Otherwise its `knowsDevice` is never asked.
+                if Self.mayProve(to: pin, credential: old, entry: entry) {
+                    let proof = PairingClient.proof(token: old.token, challenge: offer.challenge, code: code)
+                    offer = try await server.check(code: code, proof: proof)
+                    if offer.knowsDevice == true { existing = .sameServer }
                 }
             }
             if name.isEmpty { name = offer.nameHint ?? kindName }
             step = .confirming(PairingConfirmation(address: address, port: port, code: code,
-                                                   offer: offer, existing: existing, pin: pin))
+                                                   offer: offer, existing: existing, pin: pin,
+                                                   previousKey: previousKey))
         } catch {
             server.close()
             self.server = nil
@@ -448,6 +463,13 @@ public final class PairingFlowModel: ObservableObject {
         server?.close()
         server = nil
         step = .idle
+    }
+
+    /// The saved pin, when there is one; for a pinless pairing, a key the person verified (the in-app
+    /// scanner, Settings, or a typed fingerprint compare), never one only a link named.
+    private static func mayProve(to pin: ServerPin, credential: DeviceCredential, entry: KeyEntry) -> Bool {
+        if let saved = credential.serverPin { return saved.matches(pin) }
+        return entry != .link
     }
 
     private static func failure(_ error: Error) -> PairingFailure {

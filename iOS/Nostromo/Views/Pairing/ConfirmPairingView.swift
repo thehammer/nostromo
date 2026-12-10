@@ -27,6 +27,14 @@ struct ConfirmPairingView: View {
                         .foregroundStyle(.red)
                 }
             }
+            if let previousKey = confirmation.previousKey {
+                Section {
+                    Label(PairingCopy.differentServerKey(kind: kindName, old: previousKey,
+                                                         new: confirmation.pin.fingerprint),
+                          systemImage: "key.slash")
+                        .foregroundStyle(.red)
+                }
+            }
             Section {
                 Text(PairingCopy.confirmation(kind: kindName, address: confirmation.address))
                     .font(.headline)
@@ -51,7 +59,8 @@ struct ConfirmPairingView: View {
                         if isPairing { ProgressView() }
                     }
                 }
-                .keyboardShortcut(.defaultAction)
+                // Another server key: Pair is chosen by hand, never by Return.
+                .keyboardShortcut(confirmation.previousKey == nil ? .defaultAction : nil)
                 .disabled(isPairing)
             }
         }

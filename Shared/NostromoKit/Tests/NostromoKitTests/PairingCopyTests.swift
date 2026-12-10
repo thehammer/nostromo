@@ -93,6 +93,13 @@ final class PairingCopyTests: XCTestCase {
 
     // MARK: - Settings
 
+    func testTheDifferentServerKeyLineNamesTheKindAndBothKeys() {
+        XCTAssertEqual(PairingCopy.differentServerKey(kind: "iPhone", old: "4F2A 91C3 7B10 E5D2", new: "A1B2 C3D4 E5F6 0718"),
+                       "This iPhone is paired with a server whose key is 4F2A 91C3 7B10 E5D2. The code you scanned is for a server with key A1B2 C3D4 E5F6 0718.")
+        XCTAssertEqual(PairingCopy.differentServerKey(kind: "iPad", old: "AAAA", new: "BBBB"),
+                       "This iPad is paired with a server whose key is AAAA. The code you scanned is for a server with key BBBB.")
+    }
+
     func testForgottenNamesTheRealKind() {
         XCTAssertEqual(PairingCopy.forgotten(kind: "iPhone"),
                        "Forgotten on this iPhone. Revoke it from your Mac's Devices list when you can.")

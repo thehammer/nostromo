@@ -24,7 +24,8 @@ Eight properties, each checkable as text (TL3-2, TL3-6):
    and `Transport/DeviceSecurer.swift` across the app, extension and Kit sources, and
    `"device_rotate_token"` is in none of `OutboundPolicy`'s sets in `Transport/WebSocketClient.swift`.
 7. No raw sockets to the primary. `URLSession(` / `URLSession.init(`, `URLSession.shared`,
-   `.webSocketTask(` and `NWConnection(` appear in the app's, the extension's and Kit's sources only in
+   `.webSocketTask(` and `NWConnection(` (and the indirect spellings `URLSession.self`, `.init`,
+   `.Type`, and the same for `NWConnection`) appear in the app's, the extension's and Kit's sources only in
    a short allow-list, each entry with its reason: the pinned/pinless device channel (it decides scheme
    and pin together), the key probe (reads the key, sends nothing), the legacy TCP 47100 client (out
    of scope) and the local-network probe (a TCP connect that sends nothing).
@@ -97,6 +98,9 @@ PAIR_VERB_RE = re.compile(r'\b(?:ClientPair|ClientPairCheck|PairingClient)\b|"pa
 ROTATE_RE = re.compile(r'\bdevice_rotate_token\b|\bClientDeviceRotateToken\b')
 URLSESSION_SHARED_RE = re.compile(r"\bURLSession\.shared\b")
 WEBSOCKET_TASK_RE = re.compile(r"\.webSocketTask\s*\(")
+# The metatype and initialiser reached by name, not by a call: `URLSession.self.init(…)`,
+# `let T: URLSession.Type = …`, `NWConnection.init`.
+INDIRECT_SOCKET_RE = re.compile(r"\b(?:URLSession|NWConnection)\s*\.\s*(?:self|init|Type)\b")
 REPLACE_PATH_RE = re.compile(r"\.settingsReplace\b|\bpurpose\s*:\s*\.secure\b")
 
 
@@ -334,6 +338,7 @@ def raw_socket_violations(files):
                     for line, _args in _calls(code, name)]
         out += _matches(rel, source, URLSESSION_SHARED_RE)
         out += _matches(rel, source, WEBSOCKET_TASK_RE)
+        out += _matches(rel, source, INDIRECT_SOCKET_RE)
     return out
 
 
@@ -597,6 +602,14 @@ class ReplacePathBitesTests(unittest.TestCase):
         self.assertTrue(raw_socket_violations([("Transport/Other.swift",
                                                 "let c = NWConnection(host: h, port: p, using: .tcp)")]))
         self.assertTrue(raw_socket_violations([("Transport/Other.swift", "let c = NWConnection.init(to: e, using: .tcp)")]))
+        # Indirect spellings: the metatype, then an initialiser call the `URLSession(` scan cannot see.
+        for src in ("let s = URLSession.self.init(configuration: c)",
+                    "let make = URLSession.init\nlet s = make(c)",
+                    "let t: URLSession.Type = URLSession.self\nlet s = t.init(configuration: c)",
+                    "let s = type(of: URLSession.shared).init(configuration: c)",
+                    "let k = NWConnection.self",
+                    "let s = URLSession . init(configuration: c)"):
+            self.assertTrue(raw_socket_violations([("Transport/Other.swift", src)]), src)
 
     def test_replace_path_passes_on_the_settings_only_shape(self):
         files = [

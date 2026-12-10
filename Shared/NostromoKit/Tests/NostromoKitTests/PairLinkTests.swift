@@ -209,4 +209,57 @@ final class PairLinkTests: XCTestCase {
         assertFails(withFp(fp, fp), .notAPairLink)
         assertFails(withFp(fp, "_FO9-tvHZze9UcF5b9sTQzBTNFOA6SewH84suzQQhgQ"), .notAPairLink)
     }
+
+    // MARK: - Strictness: only the five names, spelled plainly, each once
+
+    private let goodFp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+    private let base = "v=1&host=192.168.1.5&port=47101&code=123456"
+
+    private func raw(_ string: String) -> URL { URL(string: string)! }
+
+    func testAGoodRawLinkWithFpParses() {
+        guard case .success(let parsed) = PairLink.parse(raw("nostromo://pair?\(base)&fp=\(goodFp)")) else {
+            return XCTFail("the control link must parse")
+        }
+        XCTAssertEqual(parsed.serverPin?.fp, goodFp)
+    }
+
+    func testALinkWithAPercentEncodedOrMisspelledOrUnknownParameterNameIsNotAPairLink() {
+        let tails = [
+            "f%70=\(goodFp)",          // fp spelled with an escape
+            "%66%70=\(goodFp)",
+            "FP=\(goodFp)",            // names are case-sensitive
+            "x=1",                      // unknown name
+            "fp%00=\(goodFp)",
+        ]
+        for tail in tails {
+            assertFails(raw("nostromo://pair?\(base)&\(tail)"), .notAPairLink)
+        }
+        assertFails(raw("nostromo://pair?v=1&host=192.168.1.5&port=47101&co%64e=123456"), .notAPairLink)
+        assertFails(raw("nostromo://pair?%76=1&host=192.168.1.5&port=47101&code=123456"), .notAPairLink)
+    }
+
+    func testALinkThatRepeatsAnyParameterIsNotAPairLink() {
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)&fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)&f%70=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&code=654321"), .notAPairLink)
+    }
+
+    func testALinkWithAFragmentOrUserInfoIsNotAPairLink() {
+        assertFails(raw("nostromo://pair?\(base)#fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)#x"), .notAPairLink)
+        assertFails(raw("nostromo://u:p@pair?\(base)&fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://u@pair?\(base)"), .notAPairLink)
+    }
+
+    func testAMissingVersionIsStillAnUnsupportedVersion() {
+        assertFails(raw("nostromo://pair?host=192.168.1.5&port=47101&code=123456"), .unsupportedVersion)
+    }
+
+    func testPercentEncodedValuesAreDecodedOnce() {
+        // %2531 is "%31" after one decoding: not a digit, so the code is refused; never decoded twice.
+        assertFails(raw("nostromo://pair?v=1&host=192.168.1.5&port=47101&code=%2531%2532%2533456"), .badCode)
+        assertParses(raw("nostromo://pair?v=1&host=%31%39%32.168.1.5&port=47101&code=123456"),
+                     host: "192.168.1.5", port: 47101, code: "123456")
+    }
 }

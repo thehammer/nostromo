@@ -32,16 +32,25 @@ public struct PairLink: Hashable {
         self.serverPin = serverPin
     }
 
+    /// The only parameter names a link may carry, exactly as written (no case folding, no escapes).
+    static let names: Set<String> = ["v", "host", "port", "code", "fp"]
+
     public static func parse(_ url: URL) -> Result<PairLink, ParseError> {
         guard url.scheme?.lowercased() == "nostromo", url.host?.lowercased() == "pair",
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+              url.user == nil, url.password == nil, url.fragment == nil,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.percentEncodedFragment == nil,
+              let items = components.percentEncodedQueryItems
         else { return .failure(.notAPairLink) }
 
-        // A repeated key is ambiguous: refuse rather than pick one.
+        // Names are literal: an escaped, unknown or repeated name refuses the whole link. Values are
+        // decoded once.
         var values: [String: String] = [:]
         for item in items {
-            if values[item.name] != nil { return .failure(.notAPairLink) }
-            values[item.name] = item.value ?? ""
+            guard names.contains(item.name), values[item.name] == nil,
+                  let value = (item.value ?? "").removingPercentEncoding
+            else { return .failure(.notAPairLink) }
+            values[item.name] = value
         }
 
         guard values["v"] == "1" else { return .failure(.unsupportedVersion) }
