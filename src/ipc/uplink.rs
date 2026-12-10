@@ -25,13 +25,11 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::approvals::device::ApprovalsGate;
-use crate::config::SatelliteSetup;
+use crate::config::{SatelliteSetup, UplinkTransport};
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::act::activity_log::ActivityLog;
 use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
@@ -46,7 +44,7 @@ use crate::ipc::peer::{
     SensitiveTags,
 };
 use crate::ipc::protocol::{
-    AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
+    AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, UplinkSecurity, PROTOCOL_VERSION,
 };
 use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
@@ -57,6 +55,7 @@ use crate::ipc::uplink_wire::UplinkFrame;
 use crate::push::wire::AgentClass;
 
 use super::ws::FEATURE_UPLINK;
+use crate::ipc::tls::ConnectFail;
 
 /// First step of the reconnect backoff, and its cap.
 const BACKOFF_START: Duration = Duration::from_secs(1);
@@ -930,6 +929,59 @@ pub struct UplinkRelay {
     attach_seq: std::sync::atomic::AtomicU64,
     /// Cards the forwarder withheld from an attach (never their content).
     cards_withheld: std::sync::atomic::AtomicU64,
+    /// How the link to the primary is secured, for the local Mac (`None`
+    /// until the uplink starts).
+    link: Mutex<Option<LinkSecurity>>,
+    /// The one fallback to the previous token (after `uplink secure`) was
+    /// tried in this run.
+    previous_tried: std::sync::atomic::AtomicBool,
+}
+
+/// The link's security as the local Mac is told it
+/// ([`ServerMsg::UplinkSecurityState`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkSecurity {
+    host: String,
+    /// The operator's pin, when the transport is pinned: the only pin this
+    /// satellite ever vouches for (in this frame and in relayed pairing links).
+    pin: Option<String>,
+    state: UplinkSecurity,
+    /// The key a pinned handshake met instead (`KeyChanged` only).
+    seen: Option<String>,
+}
+
+impl LinkSecurity {
+    fn frame(&self) -> ServerMsg {
+        ServerMsg::UplinkSecurityState {
+            host: self.host.clone(),
+            uplink_security: self.state,
+            server_fingerprint: self
+                .pin
+                .as_deref()
+                .and_then(crate::ipc::tls::fingerprint_of_pin),
+            seen_fingerprint: self.seen.clone(),
+        }
+    }
+}
+
+/// `server_url` (a `nostromo://pair?…` link) with its `fp` parameter set to
+/// `pin` (without `sha256/`), or removed when there is no pin. Every other
+/// parameter is kept as it was.
+fn with_link_pin(server_url: &str, pin: Option<&str>) -> String {
+    let (base, query) = server_url.split_once('?').unwrap_or((server_url, ""));
+    let mut params: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty() && p.split('=').next() != Some("fp"))
+        .map(str::to_string)
+        .collect();
+    if let Some(pin) = pin {
+        params.push(format!("fp={}", pin.trim_start_matches("sha256/")));
+    }
+    if params.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", params.join("&"))
+    }
 }
 
 /// What one attach (its `attach` number) of a device holds on a focus (one
@@ -1027,7 +1079,58 @@ impl UplinkRelay {
             offers: Mutex::new(HashMap::new()),
             attach_seq: std::sync::atomic::AtomicU64::new(0),
             cards_withheld: std::sync::atomic::AtomicU64::new(0),
+            link: Mutex::new(None),
+            previous_tried: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The uplink starts: `host`, the operator's pin when the transport is
+    /// pinned, and the state to show first.
+    fn configure_link(&self, host: &str, pin: Option<String>, state: UplinkSecurity) {
+        let link = LinkSecurity {
+            host: host.to_string(),
+            pin,
+            state,
+            seen: None,
+        };
+        *self.link.lock().unwrap() = Some(link.clone());
+        let st = self.state.lock().unwrap();
+        for tx in st.subscribers.values() {
+            let _ = tx.send(link.frame());
+        }
+    }
+
+    /// The link is now `state` (`seen`: the key met instead, for
+    /// `KeyChanged`). Local `devices` followers are told on a change. Returns
+    /// whether it changed.
+    fn set_link_state(&self, state: UplinkSecurity, seen: Option<String>) -> bool {
+        let frame = {
+            let mut link = self.link.lock().unwrap();
+            let Some(link) = link.as_mut() else {
+                return false;
+            };
+            if link.state == state && link.seen == seen {
+                return false;
+            }
+            link.state = state;
+            link.seen = seen;
+            link.frame()
+        };
+        let st = self.state.lock().unwrap();
+        for tx in st.subscribers.values() {
+            let _ = tx.send(frame.clone());
+        }
+        true
+    }
+
+    /// The link's state now (`None` before the uplink starts).
+    fn link_state(&self) -> Option<UplinkSecurity> {
+        self.link.lock().unwrap().as_ref().map(|l| l.state)
+    }
+
+    /// The pin this satellite vouches for: the operator's, on a pinned link.
+    fn link_pin(&self) -> Option<String> {
+        self.link.lock().unwrap().as_ref().and_then(|l| l.pin.clone())
     }
 
     /// Cards the forwarder withheld from a device's attach, for the life of
@@ -1480,8 +1583,12 @@ impl UplinkRelay {
     /// A local client now follows the device list: tell it the level and the
     /// latest list (when known).
     pub fn subscribe_devices(&self, conn_key: &str, tx: &LocalTx) {
+        let link = self.link.lock().unwrap().as_ref().map(LinkSecurity::frame);
         let mut st = self.state.lock().unwrap();
         st.subscribers.insert(conn_key.to_string(), tx.clone());
+        if let Some(frame) = link {
+            let _ = tx.send(frame);
+        }
         if let Some((level, pair_from)) = st.level.clone() {
             let _ = tx.send(ServerMsg::DeviceAdminLevel { level, pair_from });
         }
@@ -1590,6 +1697,8 @@ impl UplinkRelay {
             }
             return;
         }
+        // Read before `state`: the link's lock is never taken under it.
+        let pin = self.link_pin();
         let mut st = self.state.lock().unwrap();
         match msg {
             ServerMsg::DevicePairing {
@@ -1598,8 +1707,16 @@ impl UplinkRelay {
                 code,
                 server_url,
                 expires_at,
-                server_fingerprint,
+                server_fingerprint: _,
             } => {
+                // The key a local Mac shows (and puts in its QR) is this
+                // satellite's own pin, the one the operator verified, whatever
+                // the primary wrote; with no pin, none: a key injected on a
+                // link nobody verified never reaches a phone.
+                let server_url = with_link_pin(&server_url, pin.as_deref());
+                let server_fingerprint = pin
+                    .as_deref()
+                    .and_then(crate::ipc::tls::fingerprint_of_pin);
                 if let Some(r) = st.requests.remove(&request_id) {
                     st.pairings
                         .insert(pairing_id.clone(), (r.conn_key, r.tx.clone()));
@@ -2087,6 +2204,25 @@ pub(super) fn spawn(env: Env) {
 /// [`spawn`] with the wall clock a session, the loop and the watchdog read: a
 /// test moves it to make the machine "sleep" while connected.
 fn spawn_with_clock(env: Env, clock: Clock) {
+    // A pin that is not usable, or a pin on ws://: the uplink never starts
+    // (never unpinned, never plaintext).
+    let transport = match env.setup.uplink.transport() {
+        Ok(t) => t,
+        Err(e) => {
+            error!("uplink disabled: {e:#}");
+            return;
+        }
+    };
+    if let Some(w) = crate::config::UplinkConfig::transport_warning(&transport) {
+        warn!("{w}");
+    }
+    let (pin, first_state) = match &transport {
+        UplinkTransport::Pinned(pin) => (Some(pin.clone()), UplinkSecurity::Pinned),
+        UplinkTransport::PublicRoots => (None, UplinkSecurity::PublicRoots),
+        UplinkTransport::Plaintext => (None, UplinkSecurity::Plaintext),
+    };
+    env.relay
+        .configure_link(&env.setup.host, pin, first_state);
     let key_path = env.tag_key_path.clone();
     let host_key = match load_or_create_tag_key(&key_path) {
         Ok(k) => k,
@@ -2344,6 +2480,12 @@ fn next_backoff(current: Duration) -> Duration {
 enum SessionEnd {
     /// The primary does not advertise `"uplink"`.
     NoUplink,
+    /// Closed `4002 token replaced`: the token on disk is the one to use now,
+    /// so dial again at once.
+    TokenReplaced,
+    /// Not dialled, and not to be until something changes on disk or the
+    /// daemon restarts (a secured token on a `ws://` config). Already logged.
+    Parked,
     /// The connection was admitted and then ended, after this long.
     Ended { up_for: Duration },
     /// It never got going.
@@ -2454,6 +2596,12 @@ where
                 warn!("the primary does not advertise uplink support; trying again in 10 minutes");
                 NO_UPLINK_RETRY
             }
+            SessionEnd::TokenReplaced => {
+                info!("uplink: the primary replaced this satellite's token; reconnecting with the new one");
+                backoff = BACKOFF_START;
+                continue;
+            }
+            SessionEnd::Parked => BACKOFF_CAP,
             SessionEnd::Ended { up_for } if up_for >= STABLE_AFTER => {
                 info!("uplink to the primary closed; reconnecting");
                 backoff = BACKOFF_START;
@@ -2521,8 +2669,17 @@ fn read_token(path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
-type Ws =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+/// After the fallback worked: the previous token becomes the token again, and
+/// it is not secured (it was minted in the clear).
+fn restore_previous(token_path: &Path, previous_path: &Path) -> std::io::Result<()> {
+    std::fs::rename(previous_path, token_path)?;
+    match std::fs::remove_file(crate::uplink_cli::secured_marker_path(token_path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+type Ws = crate::ipc::tls::UplinkWs;
 
 /// Write one frame, giving up after `limit`: a peer that stopped reading would
 /// otherwise block the write (and everything after it) for ever.
@@ -2570,36 +2727,17 @@ impl Drop for Admitted<'_> {
     }
 }
 
-async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) -> SessionEnd {
-    let t = env.timings;
-    let token = match read_token(&env.setup.uplink.token_path) {
-        Ok(t) => t,
-        Err(e) => return SessionEnd::Failed(e),
-    };
-    let mut req = match env.setup.uplink.url.as_str().into_client_request() {
-        Ok(r) => r,
-        Err(e) => return SessionEnd::Failed(format!("bad uplink url: {e}")),
-    };
-    // Never an `Origin` header: the primary refuses a browser-shaped upgrade.
-    match HeaderValue::from_str(&format!("Bearer {token}")) {
-        Ok(v) => {
-            req.headers_mut().insert("Authorization", v);
-        }
-        Err(_) => return SessionEnd::Failed("the token is not a valid header value".into()),
-    }
-    let mut ws = match tokio::time::timeout(t.connect, tokio_tungstenite::connect_async(req)).await
-    {
-        Ok(Ok((ws, _))) => ws,
-        Ok(Err(e)) => return SessionEnd::Failed(e.to_string()),
-        Err(_) => {
-            return SessionEnd::Failed(format!(
-                "no connection to {} after {}s",
-                env.setup.uplink.url,
-                t.connect.as_secs_f32()
-            ))
-        }
-    };
+/// Why the primary did not welcome this satellite.
+enum WelcomeFail {
+    /// `Unauthorized` (or a 4001 close): the token is not one it knows.
+    Unauthorized,
+    /// Anything else.
+    Other(String),
+}
 
+/// Hello as this satellite and read the primary's `Welcome`: its features.
+async fn hello_welcome(env: &Env, ws: &mut Ws) -> Result<Vec<String>, WelcomeFail> {
+    let t = env.timings;
     let hello = UplinkFrame::Client {
         msg: ClientMsg::Hello {
             client_id: format!("satellite-{}", env.setup.host),
@@ -2613,9 +2751,9 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
             }),
         },
     };
-    if let Err(e) = send_frame(&mut ws, &hello, t.send).await {
-        return SessionEnd::Failed(e);
-    }
+    send_frame(ws, &hello, t.send)
+        .await
+        .map_err(WelcomeFail::Other)?;
     // The primary's `Welcome`, which says whether it serves uplinks.
     let welcome = tokio::time::timeout(t.welcome, async {
         loop {
@@ -2636,27 +2774,185 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                             .and_then(|t| t.as_str())
                             .unwrap_or("");
                         if ty == "unauthorized" {
-                            return Err(
-                                "the primary refused this satellite (unauthorized)".to_string()
-                            );
+                            return Err(WelcomeFail::Unauthorized);
                         }
                     }
                 }
                 Some(Ok(Message::Close(f))) => {
-                    return Err(format!("closed by the primary: {f:?}"));
+                    if f.as_ref().is_some_and(|f| u16::from(f.code) == CLOSE_UNAUTHORIZED) {
+                        return Err(WelcomeFail::Unauthorized);
+                    }
+                    return Err(WelcomeFail::Other(format!(
+                        "closed by the primary (code {})",
+                        f.map_or(0, |f| u16::from(f.code))
+                    )));
                 }
                 Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e.to_string()),
-                None => return Err("closed before Welcome".to_string()),
+                Some(Err(_)) => {
+                    return Err(WelcomeFail::Other(
+                        "the connection failed before Welcome".into(),
+                    ))
+                }
+                None => return Err(WelcomeFail::Other("closed before Welcome".to_string())),
             }
         }
     })
     .await;
-    let features = match welcome {
-        Err(_) => return SessionEnd::Failed("no Welcome from the primary".into()),
-        Ok(Err(e)) => return SessionEnd::Failed(e),
-        Ok(Ok(f)) => f,
+    match welcome {
+        Err(_) => Err(WelcomeFail::Other("no Welcome from the primary".into())),
+        Ok(r) => r,
+    }
+}
+
+/// The primary's close codes this side reads.
+const CLOSE_UNAUTHORIZED: u16 = 4001;
+const CLOSE_TOKEN_REPLACED: u16 = 4002;
+
+/// Dial the primary with `token` under `transport`'s rules, and record what a
+/// failure says about the link (a changed key, a refusal of plaintext) for the
+/// local Mac. An ordinary failure (no route, a silent close) changes nothing:
+/// a changed key stays shown until a pinned handshake succeeds.
+async fn dial(env: &Env, transport: &UplinkTransport, token: &str) -> Result<Ws, String> {
+    let t = env.timings;
+    let url = env.setup.uplink.url.as_str();
+    match tokio::time::timeout(
+        t.connect,
+        crate::ipc::tls::connect_uplink(url, transport, Some(token)),
+    )
+    .await
+    {
+        Ok(Ok(ws)) => Ok(ws),
+        Ok(Err(ConnectFail::KeyChanged { seen_fingerprint })) => {
+            if env
+                .relay
+                .set_link_state(UplinkSecurity::KeyChanged, Some(seen_fingerprint.clone()))
+            {
+                error!(
+                    "uplink: the primary's key changed (it presented {seen_fingerprint}); not connecting until it matches the pin. Check `nostromo tls show` on the primary."
+                );
+            }
+            Err("primary key changed".into())
+        }
+        Ok(Err(ConnectFail::SecureLinkNeeded)) => {
+            if env
+                .relay
+                .set_link_state(UplinkSecurity::SecureLinkNeeded, None)
+            {
+                warn!(
+                    "uplink: the primary refuses plaintext (require_tls); secure this link with `nostromo uplink secure` (see `nostromo device pair --satellite {}` on the primary)",
+                    env.setup.host
+                );
+            }
+            Err("the primary needs a secure link (426 tls_required)".into())
+        }
+        Ok(Err(ConnectFail::WrongScheme)) => {
+            Err("the uplink url does not fit its transport".into())
+        }
+        Ok(Err(ConnectFail::Unreachable(why))) => Err(why),
+        Err(_) => Err(format!(
+            "no connection to {} after {}s",
+            env.setup.uplink.url,
+            t.connect.as_secs_f32()
+        )),
+    }
+}
+
+async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) -> SessionEnd {
+    let t = env.timings;
+    let transport = match env.setup.uplink.transport() {
+        Ok(t) => t,
+        Err(e) => return SessionEnd::Failed(format!("{e:#}")),
     };
+    let token_path = &env.setup.uplink.token_path;
+    // Read at every dial: `uplink secure` may have replaced it.
+    let token = match read_token(token_path) {
+        Ok(t) => t,
+        Err(e) => return SessionEnd::Failed(e),
+    };
+    // A secured token never goes on ws://: this daemon runs the config it
+    // started with, so it waits for a restart (the new config is wss://).
+    if transport == UplinkTransport::Plaintext
+        && crate::uplink_cli::secured_marker_path(token_path).exists()
+    {
+        if env
+            .relay
+            .set_link_state(UplinkSecurity::RestartNeeded, None)
+        {
+            warn!("the uplink was secured; restart nostromd to use wss://");
+        }
+        return SessionEnd::Parked;
+    }
+    let previous_path = crate::uplink_cli::previous_token_path(token_path);
+    let mut ws = match dial(env, &transport, &token).await {
+        Ok(ws) => ws,
+        Err(why) => return SessionEnd::Failed(why),
+    };
+    let mut fell_back = false;
+    let features = match hello_welcome(env, &mut ws).await {
+        Ok(f) => f,
+        // The new token from `uplink secure` was refused before it ever
+        // worked (the primary dropped it unused after 24 h): the old one,
+        // once, over wss:// only.
+        Err(WelcomeFail::Unauthorized)
+            if matches!(transport, UplinkTransport::Pinned(_))
+                && previous_path.exists()
+                && !env.relay.previous_tried.swap(true, Ordering::SeqCst) =>
+        {
+            close_bounded(ws, t.close).await;
+            let Ok(previous) = read_token(&previous_path) else {
+                return SessionEnd::Failed("the primary refused this satellite (unauthorized)".into());
+            };
+            ws = match dial(env, &transport, &previous).await {
+                Ok(ws) => ws,
+                Err(why) => return SessionEnd::Failed(why),
+            };
+            match hello_welcome(env, &mut ws).await {
+                Ok(f) => {
+                    fell_back = true;
+                    f
+                }
+                Err(_) => {
+                    close_bounded(ws, t.close).await;
+                    return SessionEnd::Failed(
+                        "the primary refused this satellite's new and previous tokens (unauthorized)".into(),
+                    );
+                }
+            }
+        }
+        Err(WelcomeFail::Unauthorized) => {
+            close_bounded(ws, t.close).await;
+            return SessionEnd::Failed("the primary refused this satellite (unauthorized)".into());
+        }
+        Err(WelcomeFail::Other(e)) => {
+            close_bounded(ws, t.close).await;
+            return SessionEnd::Failed(e);
+        }
+    };
+    if fell_back {
+        // The old token is the one again: it was minted in the clear, so it is
+        // not secured; the pin stays. Securing must be done again.
+        match restore_previous(token_path, &previous_path) {
+            Ok(()) => warn!(
+                "uplink: the new token was no longer valid on the primary; using the previous one again. Run `nostromo uplink secure` again with a new code."
+            ),
+            Err(e) => error!("uplink: could not put the previous token back: {e}"),
+        }
+        env.relay
+            .set_link_state(UplinkSecurity::RotationIncomplete, None);
+    } else {
+        // The token on disk worked: the one it replaced is never presented again.
+        let _ = std::fs::remove_file(&previous_path);
+        if env.relay.link_state() != Some(UplinkSecurity::RotationIncomplete) {
+            env.relay.set_link_state(
+                match transport {
+                    UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
+                    UplinkTransport::PublicRoots => UplinkSecurity::PublicRoots,
+                    UplinkTransport::Plaintext => UplinkSecurity::Plaintext,
+                },
+                None,
+            );
+        }
+    }
     if !features.iter().any(|f| f == FEATURE_UPLINK) {
         close_bounded(ws, t.close).await;
         return SessionEnd::NoUplink;
@@ -2717,6 +3013,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     let mut pace = tokio::time::interval(PUBLISH_SPACING);
     pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut may_publish = true;
+    let mut replaced = false;
     let personal = env.setup.uplink.egress == Egress::Personal;
     let reason: Result<(), String> = loop {
         tokio::select! {
@@ -2764,9 +3061,13 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                             Ok(_) | Err(_) => note_dropped("a frame that is not a server or request envelope"),
                         }
                     }
+                    Some(Ok(Message::Close(Some(f)))) if u16::from(f.code) == CLOSE_TOKEN_REPLACED => {
+                        replaced = true;
+                        break Ok(());
+                    }
                     Some(Ok(Message::Close(_))) | None => break Ok(()),
                     Some(Ok(_)) => {}
-                    Some(Err(e)) => break Err(e.to_string()),
+                    Some(Err(_)) => break Err("the connection to the primary failed".to_string()),
                 }
             }
         }
@@ -2779,6 +3080,9 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     close_bounded(ws, t.close).await;
     if let Err(e) = reason {
         info!("uplink ended: {e}");
+    }
+    if replaced {
+        return SessionEnd::TokenReplaced;
     }
     SessionEnd::Ended {
         up_for: admitted_at.elapsed(),

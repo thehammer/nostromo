@@ -103,8 +103,23 @@ pub fn set_device_sharing_keys(config_path: &Path, share: bool, also: bool) -> R
 /// Set `[uplink] url` and `pin` (a pinned `wss://` uplink), keeping every
 /// other key and comment. `pin: None` removes the key.
 pub fn set_uplink_url_pin(config_path: &Path, url: &str, pin: Option<&str>) -> Result<()> {
-    let _ = (config_path, url, pin);
-    unimplemented!("T2: set_uplink_url_pin")
+    edit_locked(config_path, |doc| {
+        let item = doc
+            .as_table_mut()
+            .entry("uplink")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = item
+            .as_table_mut()
+            .context("uplink in config.toml is not an [uplink] table")?;
+        table["url"] = value(url);
+        match pin {
+            Some(pin) => table["pin"] = value(pin),
+            None => {
+                table.remove("pin");
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

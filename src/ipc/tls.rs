@@ -1041,8 +1041,45 @@ impl std::error::Error for PinError {}
 /// Check a pin given by the operator: `sha256/` and 43 base64url characters
 /// (a SHA-256 digest, no padding). Returns it trimmed.
 pub fn parse_pin(pin: &str) -> Result<String, PinError> {
-    let _ = pin;
-    unimplemented!("T2: parse_pin")
+    let pin = pin.trim();
+    let body = pin.strip_prefix("sha256/").ok_or(PinError::Prefix)?;
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(PinError::Alphabet);
+    }
+    if body.len() != 43 {
+        return Err(PinError::Length);
+    }
+    // 43 characters of the alphabet are 258 bits: the last character must
+    // carry no stray low bits (a canonical encoding of 32 bytes).
+    match URL_SAFE_NO_PAD.decode(body) {
+        Ok(d) if d.len() == 32 => Ok(pin.to_string()),
+        _ => Err(PinError::Alphabet),
+    }
+}
+
+/// The 32-byte digest inside a valid pin.
+fn pin_digest(pin: &str) -> Result<[u8; 32], PinError> {
+    let pin = parse_pin(pin)?;
+    URL_SAFE_NO_PAD
+        .decode(&pin["sha256/".len()..])
+        .ok()
+        .and_then(|d| d.try_into().ok())
+        .ok_or(PinError::Alphabet)
+}
+
+/// Equal in time that does not depend on where the bytes differ.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The DER SubjectPublicKeyInfo of a DER certificate (any key type).
+fn cert_spki(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    rustls::server::ParsedCertificate::try_from(cert)
+        .ok()
+        .map(|c| c.subject_public_key_info().as_ref().to_vec())
 }
 
 /// The client half of the pin: a rustls verifier that trusts exactly the key
@@ -1066,8 +1103,11 @@ impl std::fmt::Debug for PinnedVerifier {
 impl PinnedVerifier {
     /// A verifier for `pin` (see [`parse_pin`]).
     pub fn new(pin: &str) -> Result<Arc<Self>, PinError> {
-        let _ = pin;
-        unimplemented!("T2: PinnedVerifier::new")
+        Ok(Arc::new(Self {
+            digest: pin_digest(pin)?,
+            algs: provider().signature_verification_algorithms,
+            seen: std::sync::Mutex::new(None),
+        }))
     }
 
     /// The pin of the key a handshake presented instead of the pinned one, if
@@ -1080,32 +1120,49 @@ impl PinnedVerifier {
 impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let _ = (&self.digest, &self.algs);
-        unimplemented!("T2: verify_server_cert")
+        // The pin is the identity: names and dates are not checked (the
+        // certificate is self-signed and reissued with the same key).
+        let refused = || {
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            )
+        };
+        let spki = cert_spki(end_entity).ok_or_else(refused)?;
+        let seen: [u8; 32] = Sha256::digest(&spki).into();
+        if ct_eq_32(&seen, &self.digest) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        if let Ok(mut slot) = self.seen.lock() {
+            *slot = Some(pin_of_spki(&spki));
+        }
+        Err(refused())
     }
 
+    // The signature over the handshake, with the certificate's own key: what
+    // proves the peer holds the pinned key and is not replaying its
+    // certificate. TLS 1.2 is never offered; the trait requires the method.
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        unimplemented!("T2: verify_tls12_signature")
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        unimplemented!("T2: verify_tls13_signature")
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -1116,8 +1173,53 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
 /// A rustls client config for a pinned uplink: the ring provider, TLS 1.3
 /// only, ALPN `http/1.1`, no client certificate, `verifier` as the only trust.
 pub fn pinned_client_config(verifier: Arc<PinnedVerifier>) -> Arc<rustls::ClientConfig> {
-    let _ = verifier;
-    unimplemented!("T2: pinned_client_config")
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the ring provider speaks TLS 1.3")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+/// The scheme of `url`, lower-cased (`""` when it has none).
+fn scheme_of(url: &str) -> String {
+    url.trim()
+        .split_once("://")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// What a failed WebSocket dial says, with no secret in it: the HTTP status
+/// and nothing of the request, or the kind of failure.
+fn describe_ws_error(e: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error as E;
+    match e {
+        E::Http(resp) => format!("the primary answered HTTP {}", resp.status().as_u16()),
+        E::Io(io) => format!("no connection ({:?})", io.kind()),
+        E::Tls(_) => "the TLS handshake failed".to_string(),
+        E::ConnectionClosed | E::AlreadyClosed => {
+            "the primary closed the connection during the handshake".to_string()
+        }
+        E::Url(_) => "the uplink url is not usable".to_string(),
+        _ => "the WebSocket handshake failed".to_string(),
+    }
+}
+
+/// Is `e` the primary's `426 tls_required` refusal of plaintext?
+fn is_tls_required(e: &tokio_tungstenite::tungstenite::Error) -> bool {
+    match e {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            resp.status().as_u16() == 426
+                && resp
+                    .headers()
+                    .get("X-Nostromo-Refused")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.trim() == "tls_required")
+        }
+        _ => false,
+    }
 }
 
 /// A WebSocket to the primary (over TLS or not).
@@ -1149,8 +1251,57 @@ pub async fn connect_uplink(
     transport: &crate::config::UplinkTransport,
     token: Option<&str>,
 ) -> Result<UplinkWs, ConnectFail> {
-    let _ = (url, transport, token);
-    unimplemented!("T2: connect_uplink")
+    use crate::config::UplinkTransport;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::Connector;
+    let scheme = scheme_of(url);
+    let fits = match transport {
+        UplinkTransport::Pinned(_) | UplinkTransport::PublicRoots => scheme == "wss",
+        UplinkTransport::Plaintext => scheme == "ws",
+    };
+    if !fits {
+        return Err(ConnectFail::WrongScheme);
+    }
+    let mut req = url
+        .trim()
+        .into_client_request()
+        .map_err(|_| ConnectFail::Unreachable("the uplink url is not usable".into()))?;
+    // Only now, with the scheme confirmed: the token never rides a
+    // connection its transport did not allow.
+    if let Some(token) = token {
+        let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
+            "Bearer {token}"
+        ))
+        .map_err(|_| ConnectFail::Unreachable("the token is not a valid header value".into()))?;
+        req.headers_mut().insert("Authorization", value);
+    }
+    let (connector, verifier) = match transport {
+        UplinkTransport::Pinned(pin) => {
+            let verifier = PinnedVerifier::new(pin)
+                .map_err(|e| ConnectFail::Unreachable(format!("the pin is not usable: {e}")))?;
+            (
+                Some(Connector::Rustls(pinned_client_config(Arc::clone(&verifier)))),
+                Some(verifier),
+            )
+        }
+        // tokio-tungstenite's own rustls config with the platform's roots.
+        UplinkTransport::PublicRoots => (None, None),
+        UplinkTransport::Plaintext => (Some(Connector::Plain), None),
+    };
+    match tokio_tungstenite::connect_async_tls_with_config(req, None, false, connector).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(e) => {
+            if let Some(seen) = verifier.as_ref().and_then(|v| v.mismatch()) {
+                return Err(ConnectFail::KeyChanged {
+                    seen_fingerprint: fingerprint_of_pin(&seen).unwrap_or_default(),
+                });
+            }
+            if is_tls_required(&e) {
+                return Err(ConnectFail::SecureLinkNeeded);
+            }
+            Err(ConnectFail::Unreachable(describe_ws_error(&e)))
+        }
+    }
 }
 
 /// What `nostromo uplink status` found, by a TLS handshake only (no token, no
@@ -1172,8 +1323,62 @@ pub enum Probe {
 /// Probe `url` for `pin` (see [`Probe`]): a TCP connect and a TLS handshake
 /// within `limit`, nothing sent after it.
 pub async fn probe(url: &str, pin: Option<&str>, limit: Duration) -> Probe {
-    let _ = (url, pin, limit);
-    unimplemented!("T2: probe")
+    let Some(rest) = url.trim().split_once("://").map(|(_, r)| r) else {
+        return Probe::Unreachable;
+    };
+    match scheme_of(url).as_str() {
+        "ws" => return Probe::Plaintext,
+        "wss" => {}
+        _ => return Probe::Unreachable,
+    }
+    let Some(pin) = pin else {
+        return Probe::NotPinned;
+    };
+    let Ok(verifier) = PinnedVerifier::new(pin) else {
+        return Probe::Unreachable;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((host, port)) = split_authority(authority) else {
+        return Probe::Unreachable;
+    };
+    let Ok(name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+        return Probe::Unreachable;
+    };
+    let connector = tokio_rustls::TlsConnector::from(pinned_client_config(Arc::clone(&verifier)));
+    let handshake = async {
+        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+        connector.connect(name, tcp).await
+    };
+    match tokio::time::timeout(limit, handshake).await {
+        Ok(Ok(mut stream)) => {
+            // Nothing is sent: a close_notify and the socket goes.
+            use tokio::io::AsyncWriteExt;
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+            Probe::KeyMatches
+        }
+        _ => match verifier.mismatch().and_then(|p| fingerprint_of_pin(&p)) {
+            Some(fingerprint) => Probe::KeyChanged { fingerprint },
+            None => Probe::Unreachable,
+        },
+    }
+}
+
+/// `host` and `port` of a url's authority (`[v6]:port` too). The port
+/// defaults to 443 (wss).
+fn split_authority(authority: &str) -> Option<(String, u16)> {
+    let authority = authority.rsplit('@').next()?;
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None => 443,
+        };
+        return Some((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+        None => Some((authority.to_string(), 443)),
+    }
 }
 
 #[cfg(test)]
