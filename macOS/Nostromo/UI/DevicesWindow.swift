@@ -137,7 +137,7 @@ struct DevicesView: View {
                             Text("\(DeviceKindCopy.kindAndConnection(device)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
-                            if let seen = device.oldTokenSeenAt {
+                            if let seen = device.replacedCredentialSeenAt {
                                 Text(DeviceAdminCopy.oldTokenSeen(at: seen)).font(.subheadline)
                                     .foregroundColor(.orange)
                             }

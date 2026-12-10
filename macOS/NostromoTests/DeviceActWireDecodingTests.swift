@@ -68,7 +68,7 @@ final class DeviceActWireDecodingTests: XCTestCase {
         ]
         guard case .devices(let w) = try decode(json: frame) else { return XCTFail("must decode to .devices") }
         XCTAssertEqual(w.devices.map(\.lastTransport), [.tls, .tls, nil, nil])
-        XCTAssertEqual(w.devices.map(\.tokenSecured), [true, false, false, false])
+        XCTAssertEqual(w.devices.map(\.isSecured), [true, false, false, false])
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[0]), "iPhone \u{00B7} Secure")
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[1]), "iPad \u{00B7} Not secure")
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(w.devices[2]), "iPhone")
@@ -78,10 +78,10 @@ final class DeviceActWireDecodingTests: XCTestCase {
     func testTheDevicesFixtureCarriesTokenSecuredAndWhenAnOldTokenWasSeen() throws {
         let list = try devices("tls/server-device-list-last-transport.json")
         XCTAssertEqual(list.map(\.id), ["dev_1", "dev_2", "dev_3"])
-        XCTAssertEqual(list.map(\.tokenSecured), [true, false, false], "absent reads as false")
-        XCTAssertEqual(list[0].oldTokenSeenAt, ISO8601DateFormatter().date(from: "2026-11-26T08:00:00Z"))
-        XCTAssertNil(list[1].oldTokenSeenAt)
-        XCTAssertNil(list[2].oldTokenSeenAt)
+        XCTAssertEqual(list.map(\.isSecured), [true, false, false], "absent reads as false")
+        XCTAssertEqual(list[0].replacedCredentialSeenAt, ISO8601DateFormatter().date(from: "2026-11-26T08:00:00Z"))
+        XCTAssertNil(list[1].replacedCredentialSeenAt)
+        XCTAssertNil(list[2].replacedCredentialSeenAt)
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[0]), "iPhone \u{00B7} Secure")
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[1]), "iPad \u{00B7} Not secure")
         XCTAssertEqual(DeviceKindCopy.kindAndConnection(list[2]), "iPhone", "never connected")
@@ -99,8 +99,8 @@ final class DeviceActWireDecodingTests: XCTestCase {
             guard case .devices(let w) = try decode(json: [
                 "type": "devices", "devices": [row(["old_token_seen_at": unreadable])], "hosts": [],
             ]) else { return XCTFail("a row with an unreadable old_token_seen_at must still decode") }
-            XCTAssertNil(w.devices[0].oldTokenSeenAt, "\(unreadable)")
-            XCTAssertTrue(w.devices[0].tokenSecured, "\(unreadable)")
+            XCTAssertNil(w.devices[0].replacedCredentialSeenAt, "\(unreadable)")
+            XCTAssertTrue(w.devices[0].isSecured, "\(unreadable)")
         }
     }
 

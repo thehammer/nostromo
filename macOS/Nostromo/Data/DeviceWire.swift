@@ -25,9 +25,9 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
     let lastTransport: DeviceTransport?
     /// The device's current token was minted or replaced over TLS and never seen over plaintext: what "Secure"
     /// means. Absent reads as false.
-    let tokenSecured: Bool
+    let isSecured: Bool
     /// When a token this device replaced was last used (and refused). Absent or unreadable reads as nil.
-    let oldTokenSeenAt: Date?
+    let replacedCredentialSeenAt: Date?
 
     var isRevoked: Bool { revokedAt != nil }
 
@@ -37,19 +37,19 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         case revokedAt = "revoked_at", revokedBy = "revoked_by"
         case tier, actKeyFingerprint = "act_key_fingerprint"
         case lastTransport = "last_transport"
-        case tokenSecured = "token_secured", oldTokenSeenAt = "old_token_seen_at"
+        case isSecured = "token_secured", replacedCredentialSeenAt = "old_token_seen_at"
     }
 
     init(id: String, name: String, kind: String, pairedAt: Date, lastSeenAt: Date? = nil,
          connected: Bool = false, revokedAt: Date? = nil, revokedBy: String? = nil,
          tier: String? = nil, actKeyFingerprint: String? = nil, lastTransport: DeviceTransport? = nil,
-         tokenSecured: Bool = false, oldTokenSeenAt: Date? = nil) {
+         isSecured: Bool = false, replacedCredentialSeenAt: Date? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt; self.connected = connected
         self.revokedAt = revokedAt; self.revokedBy = revokedBy
         self.tier = tier; self.actKeyFingerprint = actKeyFingerprint
         self.lastTransport = lastTransport
-        self.tokenSecured = tokenSecured; self.oldTokenSeenAt = oldTokenSeenAt
+        self.isSecured = isSecured; self.replacedCredentialSeenAt = replacedCredentialSeenAt
     }
 
     init(from decoder: Decoder) throws {
@@ -66,8 +66,8 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         actKeyFingerprint = try c.decodeIfPresent(String.self, forKey: .actKeyFingerprint)
         lastTransport = (try? c.decodeIfPresent(String.self, forKey: .lastTransport)).flatMap { $0 }
             .flatMap(DeviceTransport.init(rawValue:))
-        tokenSecured = (try? c.decodeIfPresent(Bool.self, forKey: .tokenSecured)).flatMap { $0 } ?? false
-        oldTokenSeenAt = (try? c.decodeIfPresent(Date.self, forKey: .oldTokenSeenAt)).flatMap { $0 }
+        isSecured = (try? c.decodeIfPresent(Bool.self, forKey: .isSecured)).flatMap { $0 } ?? false
+        replacedCredentialSeenAt = (try? c.decodeIfPresent(Date.self, forKey: .replacedCredentialSeenAt)).flatMap { $0 }
     }
 
     /// What the device may do, as this build reads it.
@@ -89,7 +89,7 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
 
 enum DeviceActTier: Equatable { case watch, pending, act }
 
-/// How a device last reached the daemon's listener (diagnostic; "Secure" is `tokenSecured`).
+/// How a device last reached the daemon's listener (diagnostic; "Secure" is `isSecured`).
 enum DeviceTransport: String, Equatable {
     case tls, plain
 }
@@ -109,7 +109,7 @@ enum DeviceKindCopy {
     /// `iPhone · Not secure`; a device that never connected shows its kind only.
     static func kindAndConnection(_ device: DeviceSummary) -> String {
         guard device.lastSeenAt != nil else { return label(device.kind) }
-        return "\(label(device.kind)) \u{00B7} \(device.tokenSecured ? "Secure" : "Not secure")"
+        return "\(label(device.kind)) \u{00B7} \(device.isSecured ? "Secure" : "Not secure")"
     }
 }
 
