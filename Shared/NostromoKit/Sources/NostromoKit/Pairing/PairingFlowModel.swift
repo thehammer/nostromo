@@ -216,9 +216,15 @@ public final class PairingFlowModel: ObservableObject {
         if let current = effects.currentServer, let credential = credentials.load(),
            secureOnly || !credential.isSecure {
             let changed = PinnedSessionDelegate.normalized(current.address) != PinnedSessionDelegate.normalized(link.host)
-            step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
-                                               previousAddress: changed ? current.address : nil))
-            return
+                || current.port != link.port
+            // A token minted over TLS never goes to another address than the one it was paired at; a
+            // pinless one (it crossed the network in cleartext already) may, once the operator says the
+            // new address is the same server.
+            if !(changed && credential.isSecure) {
+                step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
+                                                   previousAddress: changed ? current.address : nil))
+                return
+            }
         }
         await begin(address: link.host, port: link.port, code: link.code, pin: pin)
     }

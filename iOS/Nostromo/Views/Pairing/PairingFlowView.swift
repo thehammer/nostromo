@@ -182,8 +182,13 @@ struct SecureOfferView: View {
                 }
             }
             Section {
-                Button(SecurityCopy.secureOfferTitle(kind: kindName), action: onSecure)
-                    .keyboardShortcut(.defaultAction)
+                // With an address change the operator must choose deliberately: no default action.
+                if offer.previousAddress == nil {
+                    Button(SecurityCopy.secureOfferTitle(kind: kindName), action: onSecure)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button(SecurityCopy.secureOfferTitle(kind: kindName), action: onSecure)
+                }
             }
         }
         .navigationTitle(SecurityCopy.secureAction(kind: kindName))
