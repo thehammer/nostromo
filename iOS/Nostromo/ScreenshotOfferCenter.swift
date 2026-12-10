@@ -95,12 +95,14 @@ final class ScreenshotOfferCenter: ObservableObject {
 
     private func capture(_ window: UIWindow, generation mine: Int) {
         guard let image = ScreenCapture.capture(window: window, afterScreenUpdates: false) else { return }
+        // What the screens showed at this instant: the picture is said to show those hosts' content.
+        let shown = ScreenCaptureEligibility.shownHosts(of: screens.current)
         Task { @MainActor [weak self] in
             let prepared = try? await Task.detached(priority: .userInitiated) {
                 try DeviceImagePipeline.prepare(image: image, source: .appScreen)
             }.value
             guard let self, let prepared, mine == self.generation else { return }
-            self.offers.screenshotTaken(prepared)
+            self.offers.screenshotTaken(prepared.withShownHosts(shown))
         }
     }
 }

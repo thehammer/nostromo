@@ -45,6 +45,13 @@ public enum VisibleScreen: Equatable, Sendable {
 
 public enum ScreenCaptureEligibility {
 
+    /// The hosts whose content `screens` show together: what a picture of them is said to show
+    /// (`SourceHostLine`). A screen that reports no host (Settings, Fred, Teri, a notice, a Queue
+    /// with no host rows) adds none.
+    public static func shownHosts(of screens: [VisibleScreen]) -> Set<String> {
+        screens.reduce(into: Set<String>()) { $0.formUnion($1.hosts) }
+    }
+
     /// Whether this phone can send a picture into a session at all: it holds Act, the primary lists
     /// the picture feature, and at least one personal host is known.
     public static func actAvailable(canAct: Bool, primaryServesImages: Bool, personalHostKnown: Bool) -> Bool {

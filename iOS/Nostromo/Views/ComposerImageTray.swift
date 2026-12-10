@@ -2,7 +2,8 @@
 //
 // The pictures waiting to go with the next message, above the text field: each a 56 pt thumbnail
 // with a visible Remove button (no gesture, no context menu), "Too narrow to read after shrinking"
-// under one shrunk past reading, the total size under them only once it is past 80 % of the cap,
+// under one shrunk past reading, the line a screen capture adds ("Will add: This picture shows content
+// from kobe."), the total size under them only once it is past 80 % of the cap,
 // and one plain sentence when they can no longer go (the host stopped taking pictures, or lowered
 // its limits): the tray stays so he can remove them. Pure drawing of `HostedChatActions.imageTray`;
 // the words are the Kit's (`ImageTrayWords`, `ActCopy`). Memory only: nothing here writes a picture
@@ -28,6 +29,13 @@ struct ComposerImageTray: View {
                 if let total = ImageTrayWords.total(bytes: actions.imageTray.totalBytes,
                                                     limits: actions.imageTray.limits) {
                     Text(total).font(.caption).foregroundStyle(.secondary)
+                }
+                // The line these pictures add to his message, so he sees exactly what goes.
+                if let line = actions.sourceHostLine {
+                    Text(SourceHostLine.trayText(line))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let problem = actions.trayProblem {
                     Text(ActCopy.text(for: problem))

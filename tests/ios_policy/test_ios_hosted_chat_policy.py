@@ -318,9 +318,10 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot"},
-    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem"},
+    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
+                                "sourceHostLine", "outgoingText"},
     # The picture tray (Remove is the only control) and the attach button (picture in, never a send).
-    "ComposerImageTray.swift": {"imageTray", "removeImage", "trayProblem"},
+    "ComposerImageTray.swift": {"imageTray", "removeImage", "trayProblem", "sourceHostLine"},
     "ComposerAttachButton.swift": {"attachAvailability", "sendInFlight", "imageLimits", "imageTray", "attach"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
