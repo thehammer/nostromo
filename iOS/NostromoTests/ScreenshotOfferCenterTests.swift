@@ -31,7 +31,7 @@ final class ScreenshotOfferCenterTests: XCTestCase {
                             actAvailable: Bool = true, promptUp: Bool = false) -> ScreenshotOfferCenter {
         let center = ScreenshotOfferCenter(notifications: notifications, defaults: defaults)
         center.window = { [unowned self] in self.window }
-        center.windowIsActive = { _ in true }
+        center.windowMayOffer = { _ in true }
         center.rules = {
             ScreenshotOfferCenter.Rules(hostEgress: egress, actAvailable: actAvailable, promptUp: promptUp)
         }
@@ -83,12 +83,72 @@ final class ScreenshotOfferCenterTests: XCTestCase {
         XCTAssertFalse(center.offers.offer.isOffered)
     }
 
-    func testNothingIsOfferedWhileAPromptIsUpOrBeforeAnyScreenReported() async {
+    func testNothingIsOfferedWhileAPromptIsUp() async {
         let prompted = makeCenter(promptUp: true)
         prompted.screens.set("list", screen: .list(hosts: ["studio"]))
         takeScreenshot()
         await settle { prompted.offers.offer.isOffered }
         XCTAssertFalse(prompted.offers.offer.isOffered)
+    }
+
+    func testNothingIsOfferedBeforeAnyScreenHasBeenReported() async {
+        let center = makeCenter(promptUp: false)
+        takeScreenshot()
+        await settle { center.offers.offer.isOffered }
+        XCTAssertFalse(center.offers.offer.isOffered, "nothing says what is on screen, so it is not safe")
+        XCTAssertNil(center.offers.offer.picture)
+    }
+
+    func testAWindowThatIsNotTheOneToAnswerOffersNothing() async {
+        let center = makeCenter()
+        center.windowMayOffer = { _ in false }
+        center.screens.set("list", screen: .list(hosts: ["studio"]))
+        takeScreenshot()
+        await settle { center.offers.offer.isOffered }
+        XCTAssertFalse(center.offers.offer.isOffered)
+        XCTAssertNil(center.offers.offer.picture)
+    }
+
+    /// A notification center that counts how many times an observer is removed from it.
+    private final class CountingCenter: NotificationCenter, @unchecked Sendable {
+        private(set) var removals = 0
+        override func removeObserver(_ observer: Any) {
+            removals += 1
+            super.removeObserver(observer)
+        }
+    }
+
+    func testALetGoCenterStopsListeningOnTheCenterItWasGiven() {
+        let counting = CountingCenter()
+        var center: ScreenshotOfferCenter? = ScreenshotOfferCenter(notifications: counting, defaults: defaults)
+        XCTAssertNotNil(center)
+        XCTAssertEqual(counting.removals, 0, "still listening while it lives")
+
+        center = nil
+
+        XCTAssertEqual(counting.removals, 1, "its observer is removed from the injected center, once")
+    }
+
+    func testANoticeBannerIsTakenDownBeforeTheNextCaptureAndAFreshOfferFollows() async throws {
+        let center = makeCenter()
+        center.screens.set("list", screen: .list(hosts: ["studio"]))
+        takeScreenshot()
+        await settle { center.offers.offer.isOffered }
+        center.offers.choose()
+        center.offers.continueInChat(SendTarget(host: "studio", tag: "cody-1"))
+        center.offers.deliver(isReady: true) { _ in .refused(.tooMany) }
+        XCTAssertNotNil(center.offers.notice, "the word about a picture not added is up")
+        XCTAssertTrue(center.offers.bannerUp)
+
+        takeScreenshot()
+        await settle { center.offers.notice == nil }
+        XCTAssertNil(center.offers.notice, "the notice banner comes down")
+        XCTAssertFalse(center.offers.offer.isOffered, "the window is not drawn until the screen has lost the banner")
+
+        await settle { center.offers.offer.isOffered }
+        XCTAssertTrue(center.offers.offer.isOffered, "a fresh offer follows")
+        XCTAssertNotNil(center.offers.offer.picture)
+        XCTAssertNil(center.offers.notice)
     }
 
     func testDismissFreesThePicture() async throws {

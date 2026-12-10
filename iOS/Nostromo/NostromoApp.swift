@@ -182,7 +182,10 @@ struct ContentView: View {
     /// A prompt the screen must not be photographed under: Face ID, a grant, the pairing confirmation, or
     /// a decision or notification sheet.
     private var screenshotPromptUp: Bool {
-        criticalPromptActive || decisionSheetUp || session.push?.tapped != nil
+        ScreenCaptureEligibility.promptUp(
+            unlocking: store.actSession.state == .unlocking, faceIDPromptUp: store.actSession.allowPromptUp,
+            grantOffered: store.deviceActStore.actionableOffer != nil, pairingConfirmation: session.pendingLink != nil,
+            decisionSheet: decisionSheetUp, pushItemTapped: session.push?.tapped != nil)
     }
 
     /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
@@ -367,7 +370,7 @@ private struct ScreenshotOfferPresenter: ViewModifier {
 
     /// The banner (an offer, or the word about a picture that could not be added) is drawn over the
     /// top of the app: a chat's approval card under it is not being read.
-    private var bannerUp: Bool { offers.offer.isOffered || offers.notice != nil }
+    private var bannerUp: Bool { offers.bannerUp }
 
     func body(content: Content) -> some View {
         content
@@ -413,7 +416,8 @@ private struct ScreenshotOfferSheetHost: View {
         Color.clear
             .sheet(isPresented: Binding(
                 get: { offers.offer.isChoosing },
-                set: { if !$0 { offers.dismiss() } }
+                // Continue also closes the sheet: only a sheet still choosing is a dismissal.
+                set: { if !$0, offers.offer.isChoosing { offers.dismiss() } }
             )) {
                 if let picture = offers.offer.picture {
                     let list = store.sendDestinations(primaryName: HostNames.primary)
@@ -444,8 +448,7 @@ private struct ScreenshotHandoffWatcher: View {
             while !Task.isCancelled, offers.pendingTarget == target {
                 if store.openChatTarget == target {
                     let actions = store.hostedChatActions(host: target.host, tag: target.tag)
-                    let ready = ScreenshotOfferStore.chatCanAnswer(actions.attachAvailability)
-                    if offers.deliver(isReady: ready, attach: { actions.attach($0) }) { return }
+                    if offers.deliver(availability: actions.attachAvailability, attach: { actions.attach($0) }) { return }
                 }
                 try? await Task.sleep(for: .milliseconds(150))
             }
