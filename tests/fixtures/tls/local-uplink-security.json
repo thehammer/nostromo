@@ -1,0 +1,43 @@
+{
+  "comment": "One uplink_security_state frame per value, as a satellite's daemon writes them to its own Mac (devices followers only). server_fingerprint is the satellite's own pin as a fingerprint (pinned); seen_fingerprint is the key the primary presented instead (key_changed only). tests/tls_wire_golden.rs checks every UplinkSecurity value is here and each frame round-trips; the Mac's UplinkSecurityCopyTests reads the words for each.",
+  "frames": [
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "pinned",
+      "server_fingerprint": "4F2A 91C3 7B10 E5D2"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "public_roots"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "plaintext"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "key_changed",
+      "server_fingerprint": "4F2A 91C3 7B10 E5D2",
+      "seen_fingerprint": "7B10 E5D2 0C44 19AF"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "secure_link_needed"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "restart_needed"
+    },
+    {
+      "type": "uplink_security_state",
+      "host": "kobe",
+      "uplink_security": "rotation_incomplete"
+    }
+  ]
+}
