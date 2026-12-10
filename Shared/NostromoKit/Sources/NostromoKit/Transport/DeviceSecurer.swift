@@ -7,15 +7,23 @@
 //   1. no code, no rotation; with an Act grant, the Act key signs `ActProof.rotateBytes` first (one
 //      Face ID prompt): a cancelled prompt sends nothing
 //   2. a one-shot `wss://` socket pinned to `pin`, with the credential's CURRENT token: Hello, the
-//      Welcome (the pin is saved: this is the server the operator vouched for), the one-shot Subscribe,
-//      then `device_rotate_token { request_id, code, proof? }`. The code goes out only here, on the
-//      pinned connection, never on a pairing socket and never with `Pair`.
+//      Welcome, the one-shot Subscribe, then `device_rotate_token { request_id, code, proof? }`. The
+//      code goes out only here, on the pinned connection, never on a pairing socket and never with
+//      `Pair`. The pin is NOT saved at the Welcome: until the server accepts the code it is only this
+//      connection's candidate (a hostile QR and a made-up code must not leave the phone pinned to the
+//      attacker's key).
 //   3. `device_token_rotated` → ONE Keychain write {token: new, previousToken: old, serverPin,
-//      tokenSecured: false}. If the write fails the old token is kept (the primary drops an unused
-//      pending token after 24 h). The client then reconnects with the new token; its first Welcome
-//      marks it secured and forgets the old one (`WebSocketClient.settleRotation`).
-//   4. `device_admin_error` → the refusal; the credential is unchanged. `token_not_current` is tried
-//      once more, silently, on a fresh connection.
+//      tokenSecured: false}: the only place the pin is saved. If the write fails the old token is kept
+//      (the primary drops an unused pending token after 24 h). The client then reconnects with the new
+//      token; its first Welcome marks it secured and forgets the old one
+//      (`WebSocketClient.settleRotation`).
+//   4. `device_admin_error`, `Unauthorized`, a dropped connection, a timeout or a cancelled Face ID
+//      prompt → the credential is byte-for-byte unchanged. `token_not_current` is tried once more,
+//      silently, on a fresh connection.
+//
+// Residual risk (a device without Act, so no proof): an attacker who relays a LIVE code to the real
+// server could rotate onto its own pinned socket. With Act the proof is signed over this connection's
+// pin, so a relayed rotation is refused `bad_proof`.
 //
 // The token and the code never reach a log, a description or a published property.
 
@@ -108,10 +116,7 @@ public final class DeviceSecurer: DeviceSecuring {
                     switch ServerMsg.decode(from: try await channel.receive()) {
                     case .welcome where !requested:
                         requested = true
-                        // The server behind this pin is the one the operator vouched for.
-                        if credential.serverPin != pin {
-                            try? credentials.save(credential.with(serverPin: .some(pin), tokenSecured: false))
-                        }
+                        // The pin is not saved here: only with the rotated token, below.
                         try await channel.send(try encoder.encode(ClientSubscribe.oneShot))
                         try await channel.send(try encoder.encode(request))
                     case .deviceTokenRotated(let requestId, let token) where requestId == request.requestId:

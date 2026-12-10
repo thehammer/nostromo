@@ -54,7 +54,8 @@ struct PairingFlowView: View {
         }
         .task {
             if let link = initialLink {
-                await model.begin(link: link)
+                // A link (Camera, Safari) never replaces a saved server key: only Settings does.
+                await model.begin(link: link, entry: .link)
             } else if secureEntry == .compareKey {
                 await model.checkKey(address: session.serverAddress, port: session.serverPort, purpose: .secure)
             }
@@ -75,7 +76,7 @@ struct PairingFlowView: View {
             case .scanner:
                 QRScannerView(onLink: { link in
                     address = link.host
-                    Task { await model.begin(link: link, secureOnly: secureEntry != nil) }
+                    Task { await model.begin(link: link, entry: secureEntry != nil ? .settingsReplace : .scan) }
                 }, onEnterCode: secureEntry == nil ? { screen = .entry } : nil,
                    caption: secureEntry == nil ? nil : SecurityCopy.scanCaption(kind: model.kindName))
             case .entry:

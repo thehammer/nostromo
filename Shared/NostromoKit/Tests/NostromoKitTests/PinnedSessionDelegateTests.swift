@@ -14,7 +14,7 @@ import Security
 @testable import NostromoKit
 
 /// A protection space that carries a server trust, as a real TLS challenge's does.
-private final class TrustProtectionSpace: URLProtectionSpace {
+private final class TrustProtectionSpace: URLProtectionSpace, @unchecked Sendable {
     private let trust: SecTrust?
 
     init(host: String, port: Int, method: String, trust: SecTrust?) {

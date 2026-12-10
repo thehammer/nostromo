@@ -20,7 +20,8 @@
 //   HTTP 426     → `.secureConnectionNeeded`, and stop until the device is secured
 //   close 4002   → `token replaced`: reconnect at once with the credential's current token
 //   after a rotation (`previousToken` set): the first Welcome with the new token marks it secured and
-//   forgets the old one for good; an `Unauthorized` for the new token before it ever worked is retried
+//   forgets the old one for good (a Keychain marker written first, then the credential; a failed
+//   write is retried on the next successful connect); an `Unauthorized` for the new token before it ever worked is retried
 //   once, pinned, with the old one, which is then restored (`securingDidNotFinish`).
 //
 // The phone answers and changes nothing over this transport except through five signed Act verbs
@@ -194,7 +195,7 @@ public final class WebSocketClient: ObservableObject {
     }
 
     /// The default for `sleep` (the backoff wait) and `deadlineSleep` (the handshake deadline).
-    public static let realSleep: @Sendable (TimeInterval) async -> Void = { seconds in
+    public nonisolated static let realSleep: @Sendable (TimeInterval) async -> Void = { seconds in
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
@@ -438,10 +439,16 @@ public final class WebSocketClient: ObservableObject {
     private func tokenForAttempt(_ credential: DeviceCredential) -> (token: String, isPrevious: Bool) {
         defer { tryPreviousToken = false }
         if tryPreviousToken, credential.serverPin != nil, let previous = credential.previousToken,
-           !retiredTokens.contains(previous) {
+           !isRetired(previous) {
             return (previous, true)
         }
         return (credential.token, false)
+    }
+
+    /// The rotation's previous token may never be presented again: a connection with the new one
+    /// succeeded in this run, or the Keychain marker says it did in an earlier one.
+    private func isRetired(_ previous: String) -> Bool {
+        retiredTokens.contains(previous) || credentialStore?.isRetired(token: previous) == true
     }
 
     /// One connection, from the upgrade to its end.
@@ -496,7 +503,7 @@ public final class WebSocketClient: ObservableObject {
             var outcome = Outcome(failure: failure, wasConnected: wasConnected, afterTokenReplaced: afterTokenReplaced,
                                   usedPreviousToken: isPrevious)
             if case .notPaired = failure.state, !wasConnected, !isPrevious, !triedPreviousToken,
-               credential.serverPin != nil, let previous = credential.previousToken, !retiredTokens.contains(previous) {
+               credential.serverPin != nil, let previous = credential.previousToken, !isRetired(previous) {
                 outcome.retryWithPreviousToken = true
             }
             return outcome
@@ -561,10 +568,15 @@ public final class WebSocketClient: ObservableObject {
             }
             securingDidNotFinish = true
         } else {
-            // From here on the old token is never presented again, whatever the Keychain says.
+            // From here on the old token is never presented again: in this run (memory), and in a
+            // later one (the marker, written first in its own item, so a failed credential write
+            // below cannot bring the old token back). While the credential still names the old
+            // token, every successful connect lands here again and retries the write.
             retiredTokens.insert(previous)
+            do { try store.retire(token: previous) } catch {
+                log.error("retiring the previous token was not saved: \(String(describing: error), privacy: .public)")
+            }
             do { try store.save(credential.with(tokenSecured: true, previousToken: .some(nil))) } catch {
-                // The in-memory retirement above still holds for this run.
                 log.error("securing the new token was not saved: \(String(describing: error), privacy: .public)")
             }
         }
@@ -578,7 +590,7 @@ public final class WebSocketClient: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(pingInterval * 1_000_000_000))
                 if Task.isCancelled { return }
                 do { try await channel.sendPing() } catch {
-                    if let self { await self.pingFailed(channel) } else { channel.cancel() }
+                    if let self { self.pingFailed(channel) } else { channel.cancel() }
                     return
                 }
             }

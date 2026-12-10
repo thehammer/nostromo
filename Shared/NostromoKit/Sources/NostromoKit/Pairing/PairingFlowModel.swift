@@ -26,6 +26,9 @@
 //         acceptances; the code goes out only in `device_rotate_token` on the pinned connection
 //         (`DeviceSecurer`), never on a pairing socket and never with `Pair`. Settings ▸ Compare server
 //         key is the typed form of the same thing.
+//   One key rule for every entry (`ServerKeyRule`): when ANY pin is saved for the host, a scanned,
+//         linked or typed code that meets another key fails as "server key changed" and nothing is
+//         sent. Only Settings ▸ Secure this iPhone / Compare server key, by hand, replaces a saved key.
 
 import Foundation
 
@@ -211,33 +214,39 @@ public final class PairingFlowModel: ObservableObject {
 
     // MARK: - Scanned codes
 
-    /// A scanned (or system-Camera) pairing link. Without `fp` it is refused and nothing is sent. On a
-    /// device whose pairing is not secure yet it offers to secure it (`secureOnly` from Settings ▸
-    /// Secure this iPhone: always); otherwise it pairs over TLS pinned to `fp`.
-    public func begin(link: PairLink, secureOnly: Bool = false) async {
+    /// A scanned (or system-Camera) pairing link. Without `fp` it is refused and nothing is sent. A key
+    /// other than the one saved for this host is a changed key and nothing is sent, unless `entry` is
+    /// Settings' explicit replace (`ServerKeyRule`). On a device whose pairing is not secure yet (or
+    /// from Settings ▸ Secure this iPhone: always) it offers to secure it; otherwise it pairs over TLS
+    /// pinned to `fp`.
+    public func begin(link: PairLink, entry: KeyEntry = .link) async {
         guard let pin = link.serverPin else {
             step = .failed(.linkNotSecure, address: link.host, confirmation: nil)
             return
         }
-        if let current = effects.currentServer, let credential = credentials.load(),
-           secureOnly || !credential.isSecure {
+        let current = effects.currentServer
+        let credential = credentials.load()
+        var replaced: ServerPin?
+        switch ServerKeyRule.verdict(credential: credential, savedHost: current?.address, host: link.host,
+                                     offered: pin, entry: entry) {
+        case .serverKeyChanged(let seen):
+            step = .failed(.serverKeyChanged(seen: seen), address: link.host, confirmation: nil)
+            return
+        case .replace(let old):
+            replaced = old
+        case .proceed, .noKey:
+            break
+        }
+        if let current, let credential, entry == .settingsReplace || !credential.isSecure {
             let changed = PinnedSessionDelegate.normalized(current.address) != PinnedSessionDelegate.normalized(link.host)
                 || current.port != link.port
-            let saved = credential.serverPin
-            let keyDiffers = saved.map { !$0.matches(pin) } ?? false
             // A pinned pairing's token never goes to another address: only a pinless one (its token
             // crossed the network in cleartext already) may, once the operator says it is the same
             // server. Otherwise the code is offered as a pairing (the D6 path) below.
-            if !(changed && saved != nil) {
-                // A saved key is replaced only by an explicit re-secure from Settings; a scanned code
-                // with another key is a changed key, and nothing is sent.
-                if keyDiffers && !secureOnly {
-                    step = .failed(.serverKeyChanged(seen: pin.fingerprint), address: link.host, confirmation: nil)
-                    return
-                }
+            if !(changed && credential.serverPin != nil) {
                 step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
                                                    previousAddress: changed ? current.address : nil,
-                                                   replacesKey: keyDiffers ? saved?.fingerprint : nil))
+                                                   replacesKey: replaced?.fingerprint))
                 return
             }
         }
@@ -261,8 +270,16 @@ public final class PairingFlowModel: ObservableObject {
         switch await probe.probe(host: address, port: port) {
         case .success(let pin):
             var check = KeyCheck(address: address, port: port, pin: pin, purpose: purpose)
-            if purpose == .secure, let saved = credentials.load()?.serverPin, !saved.matches(pin) {
-                check.replacesKey = saved.fingerprint
+            switch ServerKeyRule.verdict(credential: credentials.load(), savedHost: effects.currentServer?.address,
+                                         host: address, offered: pin,
+                                         entry: purpose == .secure ? .settingsReplace : .typed) {
+            case .serverKeyChanged(let seen):
+                step = .failed(.serverKeyChanged(seen: seen), address: address, confirmation: nil)
+                return
+            case .replace(let old):
+                check.replacesKey = old.fingerprint
+            case .proceed, .noKey:
+                break
             }
             step = .checkingKey(check)
         case .failure(let failure):
@@ -336,9 +353,17 @@ public final class PairingFlowModel: ObservableObject {
     // MARK: - Pairing
 
     /// Checks the code with the server over TLS pinned to `pin`, then shows the confirmation (D4).
-    /// Never uses the code up.
+    /// Never uses the code up. A pairing never replaces the key saved for this host (`ServerKeyRule`):
+    /// another key fails here and nothing is sent.
     public func begin(address: String, port: UInt16, code: String, pin: ServerPin) async {
         server?.close()
+        server = nil
+        if case .serverKeyChanged(let seen) = ServerKeyRule.verdict(
+            credential: credentials.load(), savedHost: effects.currentServer?.address, host: address,
+            offered: pin, entry: .typed) {
+            step = .failed(.serverKeyChanged(seen: seen), address: address, confirmation: nil)
+            return
+        }
         step = .checking
         let server = makeServer(address, port, pin)
         self.server = server

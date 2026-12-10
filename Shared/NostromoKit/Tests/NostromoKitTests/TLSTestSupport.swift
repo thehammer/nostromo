@@ -295,6 +295,10 @@ final class RecordingCredentialStore: DeviceCredentialStore, @unchecked Sendable
     private let lock = NSLock()
     private var credential: DeviceCredential?
     private var _saves: [DeviceCredential] = []
+    private var _operations: [String] = []
+    private var retired: Set<String> = []
+    private var savesToFail = 0
+    private var retireFails = false
     private let failSaves: Bool
 
     init(_ credential: DeviceCredential?, failSaves: Bool = false) {
@@ -305,16 +309,44 @@ final class RecordingCredentialStore: DeviceCredentialStore, @unchecked Sendable
     /// Every save that succeeded, in order.
     var saves: [DeviceCredential] { lock.lock(); defer { lock.unlock() }; return _saves }
 
+    /// Every write the client attempted, in order: "save" (a successful one), "retire" (a successful
+    /// marker write). A refused write is not listed.
+    var operations: [String] { lock.lock(); defer { lock.unlock() }; return _operations }
+
+    /// The next `count` saves are refused (the Keychain is locked, full, ...); later ones succeed.
+    func failNextSaves(_ count: Int) { lock.withLock { savesToFail = count } }
+
+    /// While set, `retire(token:)` is refused.
+    func failRetire(_ fails: Bool) { lock.withLock { retireFails = fails } }
+
     func load() -> DeviceCredential? { lock.lock(); defer { lock.unlock() }; return credential }
 
     func save(_ credential: DeviceCredential) throws {
         if failSaves { throw DeviceCredentialError(status: -25299) }
+        let refused: Bool = lock.withLock {
+            guard savesToFail > 0 else { return false }
+            savesToFail -= 1
+            return true
+        }
+        if refused { throw DeviceCredentialError(status: -25299) }
         lock.lock(); defer { lock.unlock() }
         self.credential = credential
         _saves.append(credential)
+        _operations.append("save")
     }
 
     func clear() throws { lock.lock(); defer { lock.unlock() }; credential = nil }
+
+    /// The retired-token marker (its own Keychain item in the real store).
+    func retire(token: String) throws {
+        let refused: Bool = lock.withLock { retireFails }
+        if refused { throw DeviceCredentialError(status: -25299) }
+        lock.lock(); defer { lock.unlock() }
+        retired.insert(token)
+        _operations.append("retire")
+    }
+
+    func isRetired(token: String) -> Bool { lock.lock(); defer { lock.unlock() }; return retired.contains(token) }
 
     /// Replace what the "Keychain" holds without counting it as the client's save.
     func put(_ credential: DeviceCredential?) { lock.lock(); defer { lock.unlock() }; self.credential = credential }

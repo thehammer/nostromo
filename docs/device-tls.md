@@ -210,13 +210,20 @@ Tests: `Shared/NostromoKit/Tests/NostromoKitTests/` (`ServerPinTests`, `PinnedSe
   no TLS identity: "This Nostromo server doesn't offer a secure connection yet."
 * **Securing an existing pairing** ("Secure this iPhone", Settings ▸ Connection, or scanning a secured Mac's code
   while paired): the device stops its plaintext connection, opens a one-shot `wss://` socket pinned to the scanned or
-  compared key with its current token, saves the pin at the `Welcome`, and sends `device_rotate_token` with the code
-  (and, on an Act device, the Act key's signature: one Face ID prompt, before the socket opens). The code goes out only
-  there. `device_token_rotated` is saved in one Keychain write as `{token: new, previousToken: old, tokenSecured:
-  false}`; the app reconnects with the new token and its first `Welcome` sets `tokenSecured` and forgets the old token
-  for good. If the new token is refused before it ever worked (the pending one was dropped), the app tries the old one
+  compared key with its current token and sends `device_rotate_token` with the code (and, on an Act device, the Act
+  key's signature over this connection's pin: one Face ID prompt, before the socket opens). The code goes out only
+  there. The pin is **not** saved at the `Welcome`: it is written only with the rotated token, in one Keychain write
+  `{token: new, previousToken: old, serverPin, tokenSecured: false}`, so a refused, failed or cancelled securing leaves
+  the credential exactly as it was. The app reconnects with the new token and its first `Welcome` sets `tokenSecured`
+  and forgets the old token for good (a small "retired" Keychain marker is written first, so a failed credential
+  write cannot bring the old token back; the write is retried on the next connect). Without Act there is no proof:
+  an attacker on the path who relays a LIVE code to the real server is the accepted residual risk. If the new token is refused before it ever worked (the pending one was dropped), the app tries the old one
   once, over `wss://`, restores it and says "Securing didn't finish. Scan a new code to try again." Refusals change
   nothing on the phone. There is no automatic rotation.
+* **One key rule for every entry** (`ServerKeyRule`: the scanner, a `nostromo://` link from Camera or Safari, a typed
+  address, Settings). When any pin is saved for the host, secured or not, a code that meets another key fails as
+  **server key changed** and nothing is sent (no `PairCheck`, no proof, no code). Only Settings ▸ Secure this iPhone
+  / Compare server key, by hand, may replace a saved key (with the red warning); a link can never start it.
 * **States.** A key that is not the pinned one is **server key changed** (retried at the longest backoff, Try now
   works); HTTP 426 is **secure connection needed** (no retries until the device is secured). Neither is "can't reach"
   and neither is unpaired: only `Unauthorized` / 4001 is. Close **4002** reconnects at once with the Keychain's

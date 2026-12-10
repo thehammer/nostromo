@@ -8,11 +8,16 @@
 //     device holds Act, and it signs `nostromo-rotate/1\n{device}\n{request}\n{pin}`;
 //   * the code goes only in `device_rotate_token`, after Welcome and Subscribe, on a channel pinned to
 //     the operator's pin carrying the credential's current token;
-//   * `device_token_rotated` is ONE Keychain write {new token, previous = old, pin, not yet secured};
-//     a Keychain that refuses keeps the old token; every refusal leaves the token alone;
-//     `token_not_current` is retried once; a changed key sends nothing.
+//   * `device_token_rotated` is ONE Keychain write {new token, previous = old, pin, not yet secured}:
+//     the only write there is. The pin is not saved at the Welcome: a refusal (any reason),
+//     Unauthorized, a dropped connection, a timeout, a changed key or a cancelled Face ID leaves the
+//     credential byte for byte as it was (from a pinless credential and from a secured one with another
+//     saved key). A Keychain that refuses keeps the old token; `token_not_current` is retried once;
+//     the proof signs the pin of the connection, not the one already saved.
 // WebSocketClient after a rotation
-//   * the first Welcome with the new token secures it and retires the old token for good;
+//   * the first Welcome with the new token secures it and retires the old token for good: the marker
+//     is written first, so a credential write that fails can not bring the old token back, not in this
+//     run and not in a later one; the next successful connect retries the write;
 //   * a new token refused before it ever worked gets exactly one retry, pinned, with the old one
 //     ("Securing didn't finish"); never more;
 //   * close 4002 reconnects at once with whatever token the Keychain now holds, never "not paired";
@@ -290,6 +295,161 @@ final class RotationSecurerTests: XCTestCase {
         XCTAssertTrue(store.saves.isEmpty, "the wrong server's key is never saved")
         XCTAssertEqual(store.load(), unsecured())
     }
+
+    // MARK: The pin is saved with the rotated token, never before
+
+    private func securedAtAnotherKey() throws -> DeviceCredential {
+        DeviceCredential(token: rotOldToken, deviceId: "dev_1", serverId: "srv-1", name: "Hammer's iPhone",
+                         serverPin: try TLSFixtures.certPin(TLSFixtures.p256Other), tokenSecured: true)
+    }
+
+    private func credentialBytes(_ credential: DeviceCredential?) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(try XCTUnwrap(credential))
+    }
+
+    private struct Failure {
+        let label: String
+        let factory: ScriptedChannelFactory
+        let act: RotationSigner?
+        let timeout: TimeInterval
+        let outcome: SecureOutcome
+    }
+
+    /// Every way securing ends without the server accepting the code.
+    private func failures() throws -> [Failure] {
+        var out: [Failure] = []
+        for reason in try TLSFixtures.refusalReasons() {
+            let refusal = try XCTUnwrap(DeviceAdminRefusal(rawValue: reason))
+            out.append(Failure(label: "refused: \(reason)", factory: primary { _, id in rotRefused(id, reason) },
+                               act: nil, timeout: 5, outcome: .refused(refusal)))
+        }
+        let dropped = ScriptedChannelFactory { _, channel in
+            channel.onSend = { ch, text in
+                switch wireType(text) {
+                case "hello": ch.push(tlsWelcomeFrame)
+                case "device_rotate_token": ch.end(with: .transport(.networkConnectionLost))
+                default: break
+                }
+            }
+        }
+        out.append(Failure(label: "connection dropped after the Welcome", factory: dropped, act: nil, timeout: 5,
+                           outcome: .unreachable))
+        let unauthorized = ScriptedChannelFactory { _, channel in
+            channel.onSend = { ch, text in
+                switch wireType(text) {
+                case "hello": ch.push(tlsWelcomeFrame)
+                case "device_rotate_token": ch.push(tlsUnauthorizedFrame)
+                default: break
+                }
+            }
+        }
+        out.append(Failure(label: "Unauthorized", factory: unauthorized, act: nil, timeout: 5, outcome: .unauthorized))
+        out.append(Failure(label: "no answer in time", factory: primary { _, _ in nil }, act: nil, timeout: 0.3,
+                           outcome: .unreachable))
+        let seen = try TLSFixtures.certFingerprint(TLSFixtures.p256Other)
+        let changedKey = ScriptedChannelFactory { _, channel in
+            channel.sendError = URLError(.cancelled)
+            channel.failureToReport = .serverKeyChanged(seen: seen)
+        }
+        out.append(Failure(label: "another key than the pin", factory: changedKey, act: nil, timeout: 5,
+                           outcome: .serverKeyChanged(seen: seen)))
+        out.append(Failure(label: "Face ID cancelled", factory: primary { _, id in rotRotated(id) },
+                           act: FakeRotationSigner(answer: nil), timeout: 5, outcome: .signingCancelled))
+        return out
+    }
+
+    func testNoFailureEverSavesAnythingOrChangesTheCredentialByAByte() async throws {
+        let anotherKey = try securedAtAnotherKey()
+        XCTAssertNotEqual(anotherKey.serverPin, try pin(), "the two keys differ")
+        let starts: [(String, DeviceCredential)] = [("pinless", unsecured()), ("secured, another saved key", anotherKey)]
+        for (startLabel, start) in starts {
+            let before = try credentialBytes(start)
+            for failure in try failures() {
+                let label = "\(startLabel), \(failure.label)"
+                let store = RecordingCredentialStore(start)
+
+                let outcome = await makeSecurer(store, failure.factory, timeout: failure.timeout)
+                    .secure(pin: try pin(), code: rotCode, act: failure.act)
+
+                XCTAssertEqual(outcome, failure.outcome, label)
+                XCTAssertTrue(store.saves.isEmpty, "\(label): not one write")
+                XCTAssertEqual(store.load(), start, label)
+                XCTAssertEqual(try credentialBytes(store.load()), before, "\(label): byte for byte")
+            }
+        }
+    }
+
+    /// A tiny thread-safe cell for what the scripted server saw.
+    private final class Observed: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _credential: DeviceCredential?
+        private var _count = 0
+        func record(_ credential: DeviceCredential?) {
+            lock.withLock { _credential = credential; _count += 1 }
+        }
+        var credential: DeviceCredential? { lock.withLock { _credential } }
+        var count: Int { lock.withLock { _count } }
+    }
+
+    func testWhenTheServerReceivesTheCodeTheCredentialIsStillExactlyWhatItWas() async throws {
+        let anotherKey = try securedAtAnotherKey()
+        let starts: [(String, DeviceCredential)] = [("pinless", unsecured()), ("secured, another saved key", anotherKey)]
+        for (label, start) in starts {
+            let store = RecordingCredentialStore(start)
+            let observed = Observed()
+            let factory = primary { _, id in
+                observed.record(store.load())
+                return rotRotated(id)
+            }
+
+            let outcome = await makeSecurer(store, factory).secure(pin: try pin(), code: rotCode, act: nil)
+
+            XCTAssertEqual(outcome, .rotated, label)
+            XCTAssertEqual(observed.count, 1, label)
+            XCTAssertEqual(observed.credential, start, "\(label): the pin and the secured flag wait for the reply")
+            XCTAssertEqual(store.load()?.serverPin, try pin(), "\(label): the reply saves the connection's pin")
+        }
+    }
+
+    func testASuccessfulSecuringIsExactlyOneWriteWithTheNewTokenTheOldOneAndTheConnectionsPin() async throws {
+        let anotherKey = try securedAtAnotherKey()
+        let starts: [(String, DeviceCredential)] = [("pinless", unsecured()), ("secured, another saved key", anotherKey)]
+        for (label, start) in starts {
+            let store = RecordingCredentialStore(start)
+            let factory = primary { _, id in rotRotated(id) }
+
+            let outcome = await makeSecurer(store, factory).secure(pin: try pin(), code: rotCode, act: nil)
+
+            XCTAssertEqual(outcome, .rotated, label)
+            let expected = DeviceCredential(token: rotNewToken, deviceId: "dev_1", serverId: "srv-1", name: "Hammer's iPhone",
+                                            serverPin: try pin(), tokenSecured: false, previousToken: rotOldToken)
+            XCTAssertEqual(store.saves, [expected], "\(label): one write, and it is the rotation")
+            XCTAssertEqual(store.operations, ["save"], "\(label): nothing else is written")
+            XCTAssertFalse(store.isRetired(token: rotOldToken), "\(label): the old token is retired only once the new one works")
+            XCTAssertEqual(factory.opens.map(\.pin), [try pin()], label)
+        }
+    }
+
+    func testTheProofSignsThePinOfTheConnectionNotTheOneAlreadySaved() async throws {
+        let pinA = try TLSFixtures.certPin(TLSFixtures.p256Other)
+        let pinB = try pin()
+        XCTAssertNotEqual(pinA, pinB)
+        let store = RecordingCredentialStore(try securedAtAnotherKey())
+        let signer = FakeRotationSigner(answer: Data([0x30, 0x01, 0x02]))
+        let factory = primary { _, id in rotRotated(id) }
+        let securer = makeSecurer(store, factory)
+        securer.makeRequestId = { "req-pin" }
+
+        _ = await securer.secure(pin: pinB, code: rotCode, act: signer)
+
+        let withB = try ActProof.rotateBytes(deviceId: "dev_1", requestId: "req-pin", serverPin: pinB)
+        let withA = try ActProof.rotateBytes(deviceId: "dev_1", requestId: "req-pin", serverPin: pinA)
+        XCTAssertNotEqual(withA, withB)
+        XCTAssertEqual(signer.signed, [withB], "the proof is over the pin the code is sent on")
+        XCTAssertEqual(factory.opens.map(\.pin), [pinB])
+    }
 }
 
 // MARK: - WebSocketClient after a rotation
@@ -391,6 +551,92 @@ final class RotationClientTests: XCTestCase {
         await observationWindow(0.3)
         XCTAssertFalse(factory.bearers.contains(rotOldToken), "a retired token is never presented: \(factory.bearers)")
         XCTAssertEqual(factory.opens.count, 2)
+    }
+
+    // MARK: The marker: the old token never comes back
+
+    func testTheNewTokensWelcomeRetiresTheOldTokenFirstAndThenSecuresTheCredential() async throws {
+        let store = RecordingCredentialStore(try justRotated())
+        let factory = makeFactory { _ in .welcome }
+        let client = try makeClient(store, factory)
+
+        client.start()
+        await assertEventually("connected", timeout: 5) { client.connected }
+
+        XCTAssertTrue(store.isRetired(token: rotOldToken), "the marker names the old token")
+        XCTAssertFalse(store.isRetired(token: rotNewToken))
+        XCTAssertEqual(store.operations, ["retire", "save"], "the marker first, then the credential")
+        let after = try XCTUnwrap(store.load())
+        XCTAssertEqual(after.token, rotNewToken)
+        XCTAssertTrue(after.tokenSecured)
+        XCTAssertNil(after.previousToken)
+    }
+
+    func testAFailedCredentialWriteNeverBringsTheOldTokenBackInALaterRun() async throws {
+        let store = RecordingCredentialStore(try justRotated())
+        store.failNextSaves(1)
+        let firstRun = makeFactory { _ in .welcome }
+        let client1 = try makeClient(store, firstRun)
+        client1.start()
+        await assertEventually("connected", timeout: 5) { client1.connected }
+        XCTAssertTrue(store.isRetired(token: rotOldToken), "the marker was written")
+        XCTAssertEqual(store.load(), try justRotated(), "the credential write failed: it still names the old token")
+        client1.stop()
+
+        // A later launch: a new client on the same store; the new token is refused before it works.
+        let laterRun = makeFactory { _ in .unauthorizedFrame }
+        let client2 = try makeClient(store, laterRun)
+        client2.start()
+        await assertEventually("not paired", timeout: 5) { client2.state == .notPaired(reason: "unknown") }
+        await observationWindow(0.3)
+
+        XCTAssertEqual(laterRun.bearers, [rotNewToken], "no retry with the old token")
+        XCTAssertFalse((firstRun.bearers + laterRun.bearers).contains(rotOldToken),
+                       "the old token is never presented again: \(firstRun.bearers + laterRun.bearers)")
+    }
+
+    func testAFailedCredentialWriteIsRetriedByTheNextSuccessfulConnect() async throws {
+        let store = RecordingCredentialStore(try justRotated())
+        store.failNextSaves(1)
+        let factory = makeFactory { _ in .welcome }
+        let client = try makeClient(store, factory)
+        client.start()
+        await assertEventually("connected", timeout: 5) { client.connected }
+        XCTAssertTrue(store.saves.isEmpty, "the first write failed")
+        XCTAssertEqual(store.load()?.previousToken, rotOldToken)
+
+        factory.channel(0)?.end(with: .transport(.networkConnectionLost))
+        await assertEventually("a backoff wait", timeout: 5) { self.backoff.calls >= 1 }
+        backoff.release(0)
+        await assertEventually("the write is retried", timeout: 5) { store.saves.count == 1 }
+
+        let after = try XCTUnwrap(store.load())
+        XCTAssertEqual(after.token, rotNewToken)
+        XCTAssertTrue(after.tokenSecured)
+        XCTAssertNil(after.previousToken)
+        XCTAssertEqual(after.serverPin, try pin())
+        XCTAssertEqual(factory.bearers, [rotNewToken, rotNewToken], "the old token is never presented")
+        XCTAssertFalse(client.securingDidNotFinish)
+    }
+
+    func testWhenNeitherTheMarkerNorTheCredentialCanBeWrittenTheOldTokenIsStillNotPresentedInThisRun() async throws {
+        let store = RecordingCredentialStore(try justRotated())
+        store.failNextSaves(100)
+        store.failRetire(true)
+        let factory = makeFactory { index in index == 0 ? .welcome : .unauthorizedFrame }
+        let client = try makeClient(store, factory)
+        client.start()
+        await assertEventually("connected", timeout: 5) { client.connected }
+        XCTAssertFalse(store.isRetired(token: rotOldToken), "the marker could not be written")
+        XCTAssertEqual(store.load(), try justRotated(), "nor the credential")
+
+        factory.channel(0)?.end(with: .transport(.networkConnectionLost))
+        await assertEventually("a backoff wait", timeout: 5) { self.backoff.calls >= 1 }
+        backoff.release(0)
+        await assertEventually("not paired", timeout: 5) { client.state == .notPaired(reason: "unknown") }
+        await observationWindow(0.3)
+
+        XCTAssertEqual(factory.bearers, [rotNewToken, rotNewToken], "never the old token: \(factory.bearers)")
     }
 
     // MARK: The new token is refused before it ever worked
@@ -562,5 +808,19 @@ final class RotationClientTests: XCTestCase {
         XCTAssertFalse(factory.bearers.contains(startUpToken), "never the start-up token: \(factory.bearers)")
         XCTAssertEqual(factory.bearers, [rotNewToken, rotNewToken])
         XCTAssertFalse(everNotPaired, "\(states)")
+    }
+}
+
+// MARK: - The in-memory store's retired-token marker
+
+final class InMemoryRetirementTests: XCTestCase {
+    func testARetiredTokenIsRetiredAndAnotherTokenIsNot() throws {
+        let store = InMemoryDeviceCredentialStore()
+        XCTAssertFalse(store.isRetired(token: rotOldToken))
+
+        try store.retire(token: rotOldToken)
+
+        XCTAssertTrue(store.isRetired(token: rotOldToken))
+        XCTAssertFalse(store.isRetired(token: rotNewToken))
     }
 }

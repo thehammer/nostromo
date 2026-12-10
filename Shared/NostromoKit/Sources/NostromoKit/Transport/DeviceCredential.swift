@@ -7,6 +7,7 @@
 // the pin and the rotation state, so each change is one atomic write; the notification extension
 // reads it fresh for every push.
 
+import CryptoKit
 import Foundation
 import Security
 
@@ -94,6 +95,19 @@ public protocol DeviceCredentialStore: AnyObject {
     func load() -> DeviceCredential?
     func save(_ credential: DeviceCredential) throws
     func clear() throws
+    /// Records, in its own small item, that a rotation's new token has worked, so `token` (the
+    /// rotation's previous one) is never presented again, even if the credential still names it
+    /// because writing the credential failed. Written BEFORE the credential (`WebSocketClient`).
+    func retire(token: String) throws
+    /// `token` was retired by `retire(token:)`.
+    func isRetired(token: String) -> Bool
+}
+
+extension DeviceCredentialStore {
+    /// SHA-256 of a retired token, hex: the marker never holds the token itself.
+    static func retiredMarker(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 extension DeviceCredentialStore {
@@ -163,11 +177,37 @@ public final class KeychainDeviceCredentialStore: DeviceCredentialStore {
         }
     }
 
-    private func baseQuery() -> [String: Any] {
+    public func retire(token: String) throws {
+        let data = Data(Self.retiredMarker(token).utf8)
+        let query = baseQuery(account: retiredAccount)
+        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = query
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(add as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw DeviceCredentialError(status: status) }
+    }
+
+    public func isRetired(token: String) -> Bool {
+        var query = baseQuery(account: retiredAccount)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data else { return false }
+        return String(decoding: data, as: UTF8.self) == Self.retiredMarker(token)
+    }
+
+    /// The retired-token marker's item (`retire(token:)`): a hash, never a token.
+    private var retiredAccount: String { account + "-retired" }
+
+    private func baseQuery(account: String? = nil) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account ?? self.account,
             kSecUseDataProtectionKeychain as String: true,
         ]
         if let accessGroup { query[kSecAttrAccessGroup as String] = accessGroup }
@@ -181,7 +221,11 @@ public final class InMemoryDeviceCredentialStore: DeviceCredentialStore {
 
     public init(_ credential: DeviceCredential? = nil) { self.credential = credential }
 
+    private var retired: Set<String> = []
+
     public func load() -> DeviceCredential? { credential }
     public func save(_ credential: DeviceCredential) throws { self.credential = credential }
     public func clear() throws { credential = nil }
+    public func retire(token: String) throws { retired.insert(Self.retiredMarker(token)) }
+    public func isRetired(token: String) -> Bool { retired.contains(Self.retiredMarker(token)) }
 }

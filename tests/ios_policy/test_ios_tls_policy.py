@@ -1,6 +1,6 @@
 """Source policy for T3: the iOS app and its notification extension reach the Mac over pinned `wss://`.
 
-Six properties, each checkable as text (TL3-2, TL3-6):
+Eight properties, each checkable as text (TL3-2, TL3-6):
 
 1. App Transport Security. `iOS/Nostromo/Info.plist` and `iOS/NostromoNotificationService/Info.plist`
    hold no `NSAllowsArbitraryLoads*` key and no `NSExceptionDomains` anywhere; the app's
@@ -23,6 +23,16 @@ Six properties, each checkable as text (TL3-2, TL3-6):
    wire types). `device_rotate_token` / `ClientDeviceRotateToken` appear only in `Wire/ClientMsg.swift`
    and `Transport/DeviceSecurer.swift` across the app, extension and Kit sources, and
    `"device_rotate_token"` is in none of `OutboundPolicy`'s sets in `Transport/WebSocketClient.swift`.
+7. No raw sockets to the primary. `URLSession(` / `URLSession.init(`, `URLSession.shared`,
+   `.webSocketTask(` and `NWConnection(` appear in the app's, the extension's and Kit's sources only in
+   a short allow-list, each entry with its reason: the pinned/pinless device channel (it decides scheme
+   and pin together), the key probe (reads the key, sends nothing), the legacy TCP 47100 client (out
+   of scope) and the local-network probe (a TCP connect that sends nothing).
+8. The replace path is Settings-only. In the app, `.settingsReplace` and `purpose: .secure` appear only
+   in `Views/Pairing/PairingFlowView.swift`, each on a line (or the line after one) that names
+   `secureEntry`; `PairingFlowView(` is given `secureEntry:` only by `Views/DeviceSettingsView.swift`,
+   and never together with `link:`; and the view's `initialLink` path calls
+   `begin(link: link, entry: .link)`. A link can never ask to replace a saved server key.
 
 Swift scans run on comment-stripped source (a doc comment may say "never `ws://`"). The stripper keeps
 string literals whole, so a `//` inside `"ws://..."` is not a comment. Its limit: a string scan ends at
@@ -57,6 +67,12 @@ UNPAIRER = "Transport/DeviceUnpairer.swift"
 SECURER = "Transport/DeviceSecurer.swift"
 CLIENT_MSG = "Wire/ClientMsg.swift"
 WS_CLIENT = "Transport/WebSocketClient.swift"
+KEY_PROBE = "Transport/ServerKeyProbe.swift"
+NETWORK_CLIENT = "Transport/NetworkClient.swift"
+CONNECTION_STATE = "Transport/ConnectionState.swift"
+PAIRING_VIEW = "iOS/Nostromo/Views/Pairing/PairingFlowView.swift"
+DEVICE_SETTINGS = "iOS/Nostromo/Views/DeviceSettingsView.swift"
+APP_PREFIX = "iOS/Nostromo/"
 
 # Rule 2: the only file that may spell `ws`. NetworkClient.swift (TCP, out of scope) is not listed
 # because it holds no such literal; add it here with a reason only if that ever changes.
@@ -65,6 +81,13 @@ PLAINTEXT_ALLOWED = {CHANNEL}
 CHANNEL_BUILDERS = {CHANNEL, DETAIL_TRANSPORT, UNPAIRER}
 # Rule 6: the only files that name the rotate verb.
 ROTATE_ALLOWED = {CLIENT_MSG, SECURER}
+# Rule 7: the only files that open a URLSession / web socket task / NWConnection, and why.
+RAW_SOCKET_ALLOWED = {
+    CHANNEL: "the pinned/pinless device channel; decides scheme and pin together",
+    KEY_PROBE: "probe mode: reads the server's key and sends nothing",
+    NETWORK_CLIENT: "the legacy TCP 47100 client, out of scope for TLS",
+    CONNECTION_STATE: "NWLocalNetworkProbe: a TCP connect that sends nothing",
+}
 
 ATS_ONLY = {"NSAllowsLocalNetworking": True}
 PLAINTEXT_RE = re.compile(r'"ws://|\bscheme\s*[:=]\s*"ws"')
@@ -72,6 +95,9 @@ PREVIOUS_TOKEN_RE = re.compile(r"\bpreviousToken\b")
 CREDENTIAL_WRITE_RE = re.compile(r"\.(?:save|clear)\s*\(")
 PAIR_VERB_RE = re.compile(r'\b(?:ClientPair|ClientPairCheck|PairingClient)\b|"pair"|"pair_check"')
 ROTATE_RE = re.compile(r'\bdevice_rotate_token\b|\bClientDeviceRotateToken\b')
+URLSESSION_SHARED_RE = re.compile(r"\bURLSession\.shared\b")
+WEBSOCKET_TASK_RE = re.compile(r"\.webSocketTask\s*\(")
+REPLACE_PATH_RE = re.compile(r"\.settingsReplace\b|\bpurpose\s*:\s*\.secure\b")
 
 
 def _read(path):
@@ -294,6 +320,70 @@ def outbound_policy_violations(source):
 
 
 # --------------------------------------------------------------------------
+# Rule 7: no raw sockets to the primary outside the allow-list
+# --------------------------------------------------------------------------
+
+def raw_socket_violations(files):
+    out = []
+    for rel, source in files:
+        if rel in RAW_SOCKET_ALLOWED:
+            continue
+        code = _strip_comments(source)
+        for name in ("URLSession", "NWConnection"):
+            out += [f"{rel}:{line}: {name}( outside {sorted(RAW_SOCKET_ALLOWED)}"
+                    for line, _args in _calls(code, name)]
+        out += _matches(rel, source, URLSESSION_SHARED_RE)
+        out += _matches(rel, source, WEBSOCKET_TASK_RE)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Rule 8: the replace path is Settings-only
+# --------------------------------------------------------------------------
+
+def replace_path_violations(files):
+    """`.settingsReplace` / `purpose: .secure` only in the pairing view, next to `secureEntry`; the
+    pairing view is given `secureEntry:` only by Device settings, and never together with `link:`."""
+    out = []
+    for rel, source in files:
+        if not rel.startswith(APP_PREFIX):
+            continue
+        code = _strip_comments(source)
+        lines = code.split("\n")
+        for m in REPLACE_PATH_RE.finditer(code):
+            line = _line(code, m.start())
+            if rel != PAIRING_VIEW:
+                out.append(f"{rel}:{line}: {m.group(0)} outside {PAIRING_VIEW}")
+            elif not any("secureEntry" in text for text in lines[max(0, line - 2):line]):
+                out.append(f"{rel}:{line}: {m.group(0)} not tied to secureEntry")
+        for line, args in _calls(code, "PairingFlowView"):
+            has_entry = re.search(r"\bsecureEntry\s*:", args)
+            if has_entry and rel != DEVICE_SETTINGS:
+                out.append(f"{rel}:{line}: PairingFlowView( passes secureEntry: outside {DEVICE_SETTINGS}")
+            if has_entry and re.search(r"\blink\s*:", args):
+                out.append(f"{rel}:{line}: PairingFlowView( passes both link: and secureEntry:")
+    return out
+
+
+def initial_link_violations(source):
+    """The pairing view's `if let link = initialLink { ... }` hands the link to the model as a link."""
+    code = _strip_comments(source)
+    m = re.search(r"\bif\s+let\s+link\s*=\s*initialLink\s*\{", code)
+    if not m:
+        return ["no `if let link = initialLink` in the pairing view"]
+    depth, j = 1, m.end()
+    while j < len(code) and depth:
+        depth += {"{": 1, "}": -1}.get(code[j], 0)
+        j += 1
+    block = code[m.end():j]
+    begins = re.findall(r"\.begin\s*\(\s*link\s*:[^)]*\)", block)
+    if not begins:
+        return ["the initialLink path never calls begin(link:)"]
+    return [f"initialLink path: {b} (want begin(link: link, entry: .link))"
+            for b in begins if not re.fullmatch(r"\.begin\s*\(\s*link\s*:\s*link\s*,\s*entry\s*:\s*\.link\s*\)", b)]
+
+
+# --------------------------------------------------------------------------
 # Tests over the real tree
 # --------------------------------------------------------------------------
 
@@ -360,6 +450,28 @@ class TlsPolicyTests(unittest.TestCase):
 
     def test_rotate_verb_is_not_in_the_websocket_outbound_allow_list(self):
         self.assertEqual(outbound_policy_violations(self.by_rel[WS_CLIENT]), [])
+
+    def test_raw_sockets_are_opened_only_by_the_allow_listed_files(self):
+        for rel in RAW_SOCKET_ALLOWED:
+            self.assertIn(rel, self.by_rel)
+        names = ("URLSession", "NWConnection")
+        seen = {r for r, s in self.files
+                if any(_calls(_strip_comments(s), n) for n in names)
+                or WEBSOCKET_TASK_RE.search(_strip_comments(s))}
+        self.assertTrue(seen, "found no URLSession( / NWConnection( at all: the scan is blind")
+        self.assertTrue(seen <= set(RAW_SOCKET_ALLOWED), f"unexpected: {sorted(seen - set(RAW_SOCKET_ALLOWED))}")
+        self.assertEqual(raw_socket_violations(self.files), [])
+
+    def test_the_replace_path_is_reachable_only_from_settings(self):
+        view = _strip_comments(self.by_rel[PAIRING_VIEW])
+        self.assertTrue(REPLACE_PATH_RE.search(view), "the pairing view no longer names the replace path")
+        settings_calls = _calls(_strip_comments(self.by_rel[DEVICE_SETTINGS]), "PairingFlowView")
+        self.assertTrue(any(re.search(r"\bsecureEntry\s*:", args) for _line_no, args in settings_calls),
+                        "Device settings no longer passes secureEntry: to the pairing view: the scan is blind")
+        self.assertEqual(replace_path_violations(self.files), [])
+
+    def test_a_link_in_the_pairing_view_is_begun_as_a_link(self):
+        self.assertEqual(initial_link_violations(self.by_rel[PAIRING_VIEW]), [])
 
 
 # --------------------------------------------------------------------------
@@ -455,6 +567,83 @@ class BitesTests(unittest.TestCase):
         self.assertEqual(outbound_policy_violations(good), [])
         self.assertTrue(outbound_policy_violations(good.replace('"hello",', '"hello",\n    "device_rotate_token",')))
         self.assertTrue(outbound_policy_violations("enum Other {}"))
+
+
+class ReplacePathBitesTests(unittest.TestCase):
+    VIEW_OK = (
+        "if secureEntry == .compareKey {\n"
+        "    await model.checkKey(address: a, port: p, purpose: .secure)\n"
+        "}\n"
+        "Task { await model.begin(link: link, entry: secureEntry != nil ? .settingsReplace : .scan) }\n"
+    )
+
+    def test_raw_sockets_pass_in_the_allow_list_and_ignore_comments(self):
+        src = "let s = URLSession(configuration: c)\nlet t = s.webSocketTask(with: r)\n"
+        for rel in RAW_SOCKET_ALLOWED:
+            self.assertEqual(raw_socket_violations([(rel, src)]), [], rel)
+        self.assertEqual(raw_socket_violations([("iOS/Nostromo/AppSession.swift",
+                                                 "// URLSession.shared.webSocketTask(with: r)\n"
+                                                 "/// NWConnection(host: h, port: p, using: .tcp)\n"
+                                                 "func urlSession(_ session: URLSession, task: URLSessionTask) {}\n")]), [])
+
+    def test_raw_sockets_bite_outside_the_allow_list(self):
+        self.assertTrue(raw_socket_violations([("iOS/Nostromo/AppSession.swift",
+                                                "let t = URLSession.shared.webSocketTask(with: request)")]))
+        self.assertTrue(raw_socket_violations([("iOS/Nostromo/AppSession.swift",
+                                                "let d = URLSession.shared")]))
+        self.assertTrue(raw_socket_violations([("Transport/Other.swift", "let t = s.webSocketTask(with: request)")]))
+        self.assertTrue(raw_socket_violations([("Transport/Other.swift", "let s = URLSession(configuration: c)")]))
+        self.assertTrue(raw_socket_violations([("Transport/Other.swift", "let s = URLSession.init(configuration: c)")]))
+        self.assertTrue(raw_socket_violations([("Transport/Other.swift",
+                                                "let c = NWConnection(host: h, port: p, using: .tcp)")]))
+        self.assertTrue(raw_socket_violations([("Transport/Other.swift", "let c = NWConnection.init(to: e, using: .tcp)")]))
+
+    def test_replace_path_passes_on_the_settings_only_shape(self):
+        files = [
+            (PAIRING_VIEW, self.VIEW_OK),
+            (DEVICE_SETTINGS, "PairingFlowView(session: session, secureEntry: entry) { securing = nil }"),
+            ("iOS/Nostromo/NostromoApp.swift", "PairingFlowView(session: session, link: session.pendingLink)"),
+        ]
+        self.assertEqual(replace_path_violations(files), [])
+
+    def test_replace_path_bites_when_another_app_file_names_it(self):
+        self.assertTrue(replace_path_violations([("iOS/Nostromo/NostromoApp.swift",
+                                                  "await model.begin(link: link, entry: .settingsReplace)")]))
+        self.assertTrue(replace_path_violations([("iOS/Nostromo/AppSession.swift",
+                                                  "await model.checkKey(address: a, port: p, purpose: .secure)")]))
+
+    def test_replace_path_bites_when_the_view_names_it_apart_from_secure_entry(self):
+        bad = "Task { await model.begin(link: link, entry: .settingsReplace) }\n"
+        self.assertTrue(replace_path_violations([(PAIRING_VIEW, bad)]))
+        far = "if secureEntry != nil { }\nlet x = 1\nawait model.checkKey(address: a, port: p, purpose: .secure)\n"
+        self.assertTrue(replace_path_violations([(PAIRING_VIEW, far)]))
+
+    def test_replace_path_ignores_comments(self):
+        self.assertEqual(replace_path_violations([("iOS/Nostromo/NostromoApp.swift",
+                                                   "// a link never uses .settingsReplace or purpose: .secure\n")]), [])
+
+    def test_replace_path_bites_when_secure_entry_is_passed_from_elsewhere(self):
+        self.assertTrue(replace_path_violations([("iOS/Nostromo/NostromoApp.swift",
+                                                  "PairingFlowView(session: session, secureEntry: .scan)")]))
+
+    def test_replace_path_bites_when_a_link_and_secure_entry_go_together(self):
+        self.assertTrue(replace_path_violations([(DEVICE_SETTINGS,
+                                                  "PairingFlowView(session: session, link: l,\n    secureEntry: entry)")]))
+
+    def test_initial_link_passes_on_begin_link_entry_link(self):
+        src = "if let link = initialLink {\n  await model.begin(link: link, entry: .link)\n} else {}\n"
+        self.assertEqual(initial_link_violations(src), [])
+
+    def test_initial_link_bites_on_any_other_entry_or_none(self):
+        for entry in (".scan", ".settingsReplace", ".typed"):
+            src = "if let link = initialLink {\n  await model.begin(link: link, entry: %s)\n}\n" % entry
+            self.assertTrue(initial_link_violations(src), entry)
+        self.assertTrue(initial_link_violations("if let link = initialLink {\n  await model.begin(link: link)\n}\n"))
+        self.assertTrue(initial_link_violations("if let link = initialLink {\n  let x = 1\n}\n"))
+        self.assertTrue(initial_link_violations("let x = 1"))
+        self.assertTrue(initial_link_violations(
+            "if let link = initialLink {\n  await model.begin(link: link, entry: .link)\n"
+            "  await model.begin(link: link, entry: secureEntry != nil ? .settingsReplace : .link)\n}\n"))
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):
