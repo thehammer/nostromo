@@ -100,13 +100,19 @@ fn the_pin_and_fingerprint_of_the_fixed_key_match_the_vector() {
     assert_eq!(spki, unhex(v["spki_der_hex"].as_str().unwrap()));
     assert_eq!(&spki[..26], &tls::SPKI_P256_PREFIX[..]);
     assert_eq!(tls::pin_of_spki(&spki), v["pin"].as_str().unwrap());
-    assert_eq!(tls::fingerprint_of_spki(&spki), v["fingerprint"].as_str().unwrap());
+    assert_eq!(
+        tls::fingerprint_of_spki(&spki),
+        v["fingerprint"].as_str().unwrap()
+    );
     // The vector's pin is url-safe (it has a '-'), so a standard-alphabet or
     // padded encoding cannot pass by luck.
     let pin = v["pin"].as_str().unwrap();
     let b64 = pin.strip_prefix("sha256/").expect("the sha256/ prefix");
     assert!(b64.contains('-'), "{pin}");
-    assert!(!b64.contains('+') && !b64.contains('/') && !b64.contains('='), "{pin}");
+    assert!(
+        !b64.contains('+') && !b64.contains('/') && !b64.contains('='),
+        "{pin}"
+    );
     assert_eq!(b64.len(), 43);
 }
 
@@ -169,9 +175,17 @@ fn world() -> World {
 }
 
 impl World {
-    fn dispatch(&self, msg: ClientMsg, trust: PeerTrust, device: Option<&str>, secure: bool) -> ServerMsg {
+    fn dispatch(
+        &self,
+        msg: ClientMsg,
+        trust: PeerTrust,
+        device: Option<&str>,
+        secure: bool,
+    ) -> ServerMsg {
         let (reply, mut rx) = mpsc::unbounded_channel();
-        let done = self.hub.dispatch_on(&msg, trust, device, secure, "conn", &reply);
+        let done = self
+            .hub
+            .dispatch_on(&msg, trust, device, secure, "conn", &reply);
         assert_eq!(done, Dispatched::Handled, "{msg:?}");
         rx.try_recv().expect("an answer")
     }
@@ -209,13 +223,19 @@ async fn device_pairing_with_the_fingerprint_matches_its_golden_file_and_the_hub
         } => {
             assert_eq!(request_id, "r1");
             assert!(!pairing_id.is_empty());
-            assert!(code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()), "{code}");
+            assert!(
+                code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()),
+                "{code}"
+            );
             let fp = w.identity.pin().strip_prefix("sha256/").unwrap();
             assert_eq!(
                 server_url,
                 format!("nostromo://pair?v=1&host=192.168.1.20&port=47101&code={code}&fp={fp}")
             );
-            assert_eq!(server_fingerprint.as_deref(), Some(w.identity.fingerprint()));
+            assert_eq!(
+                server_fingerprint.as_deref(),
+                Some(w.identity.fingerprint())
+            );
             assert!(expires_at > Utc::now());
             ServerMsg::DevicePairing {
                 request_id,
@@ -254,7 +274,12 @@ async fn device_token_rotated_matches_its_golden_file_and_the_hubs_frame() {
         request_id: "r1".into(),
     };
     // Over plaintext: refused, nothing issued.
-    match w.dispatch(rotate.clone(), PeerTrust::Paired, Some(&phone.device_id), false) {
+    match w.dispatch(
+        rotate.clone(),
+        PeerTrust::Paired,
+        Some(&phone.device_id),
+        false,
+    ) {
         ServerMsg::DeviceAdminError { request_id, reason } => {
             assert_eq!(request_id, "r1");
             assert_eq!(reason, "tls_required");
@@ -271,7 +296,11 @@ async fn device_token_rotated_matches_its_golden_file_and_the_hubs_frame() {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
             assert_ne!(token.0, phone.token);
-            assert_eq!(format!("{token:?}"), "Secret(<redacted>)", "Debug never prints it");
+            assert_eq!(
+                format!("{token:?}"),
+                "Secret(<redacted>)",
+                "Debug never prints it"
+            );
             ServerMsg::DeviceTokenRotated {
                 request_id,
                 token: Secret("TOKEN-PLACEHOLDER-0123456789abcdefghijklmno".into()),
@@ -350,7 +379,10 @@ fn a_device_list_with_last_transport_matches_its_golden_file() {
     let file = json_of("server-device-list-last-transport.json");
     assert_eq!(file["devices"][0]["last_transport"], "tls");
     assert_eq!(file["devices"][1]["last_transport"], "plain");
-    assert!(file["devices"][2].get("last_transport").is_none(), "absent, not null");
+    assert!(
+        file["devices"][2].get("last_transport").is_none(),
+        "absent, not null"
+    );
     assert_eq!(file["hosts"][0]["last_transport"], "tls");
 }
 
@@ -385,5 +417,8 @@ fn the_426_refusal_is_the_committed_bytes() {
     ] {
         assert!(head.contains(&format!("\r\n{line}")), "{line}");
     }
-    assert!(!head.contains("WWW-Authenticate"), "never an auth challenge");
+    assert!(
+        !head.contains("WWW-Authenticate"),
+        "never an auth challenge"
+    );
 }

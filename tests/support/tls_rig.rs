@@ -77,7 +77,10 @@ pub fn spki_in_cert(cert_der: &[u8]) -> Option<Vec<u8>> {
 
 /// `sha256/` + base64url-no-pad(SHA-256(spki)).
 pub fn pin_of(spki_der: &[u8]) -> String {
-    format!("sha256/{}", URL_SAFE_NO_PAD.encode(Sha256::digest(spki_der)))
+    format!(
+        "sha256/{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(spki_der))
+    )
 }
 
 /// The first 8 bytes of SHA-256(spki), upper-case hex, four groups of four.
@@ -215,10 +218,7 @@ pub fn tls_dir(rig: &Rig) -> PathBuf {
 
 /// The certificate names of a rig's listener.
 pub fn names_for(rig: &Rig) -> CertNames {
-    CertNames::for_listener(
-        "127.0.0.1",
-        SocketAddr::from(([127, 0, 0, 1], rig.ws_port)),
-    )
+    CertNames::for_listener("127.0.0.1", SocketAddr::from(([127, 0, 0, 1], rig.ws_port)))
 }
 
 /// Create the rig's identity in its temp dir and hand it to the listener, as
@@ -348,7 +348,10 @@ pub async fn admitted(mut conn: Conn) -> Result<Conn, String> {
         .await;
     match conn
         .next_matching("a Welcome or an Unauthorized", |m| {
-            matches!(m, ServerMsg::Welcome { .. } | ServerMsg::Unauthorized { .. })
+            matches!(
+                m,
+                ServerMsg::Welcome { .. } | ServerMsg::Unauthorized { .. }
+            )
         })
         .await
     {
@@ -360,7 +363,9 @@ pub async fn admitted(mut conn: Conn) -> Result<Conn, String> {
 
 /// [`admitted`] for `token` over plaintext.
 pub async fn plain_token_outcome(port: u16, token: &str) -> Result<(), String> {
-    admitted(Conn::ws(port, Some(token)).await).await.map(|_| ())
+    admitted(Conn::ws(port, Some(token)).await)
+        .await
+        .map(|_| ())
 }
 
 /// [`admitted`] for `token` over TLS.

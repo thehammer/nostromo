@@ -262,7 +262,9 @@ pub(super) async fn route_buffered<S: AsyncRead + Unpin>(
         if let Some(route) = decide(&buf) {
             return Ok((route, buf));
         }
-        let room = (MAX_HEAD_BYTES + 1).saturating_sub(buf.len()).min(chunk.len());
+        let room = (MAX_HEAD_BYTES + 1)
+            .saturating_sub(buf.len())
+            .min(chunk.len());
         if room == 0 {
             return Ok((Route::Http, buf));
         }
@@ -700,10 +702,8 @@ async fn handle(
     // action has its own budget: reads can never use up the watch's answer.
     drop(slot);
     // How it reached us, written with `last_seen_at`.
-    hub.registry().note_transport(
-        &id,
-        super::devices::LastTransport::of(stream.is_secure()),
-    );
+    hub.registry()
+        .note_transport(&id, super::devices::LastTransport::of(stream.is_secure()));
     hub.registry().touch(&id);
     let budget = if head.target == PATH_ACT {
         Budget::Act

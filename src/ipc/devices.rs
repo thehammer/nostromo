@@ -685,7 +685,11 @@ impl DeviceRegistry {
             if ct_eq(rec.token_hash.as_bytes(), hash.as_bytes()) {
                 found = Some(i);
             }
-            if rec.pending.as_ref().is_some_and(|p| now - p.issued_at >= PENDING_TOKEN_TTL) {
+            if rec
+                .pending
+                .as_ref()
+                .is_some_and(|p| now - p.issued_at >= PENDING_TOKEN_TTL)
+            {
                 rec.pending = None;
             }
             if rec

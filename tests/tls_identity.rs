@@ -27,10 +27,10 @@ use tempfile::TempDir;
 #[path = "support/ws_rig.rs"]
 mod rig;
 use rig::*;
-#[path = "support/watch_rig.rs"]
-mod watch;
 #[path = "support/tls_rig.rs"]
 mod tls_rig;
+#[path = "support/watch_rig.rs"]
+mod watch;
 use tls_rig::*;
 
 fn names() -> CertNames {
@@ -73,7 +73,12 @@ fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
         .unwrap()
         .flatten()
-        .map(|e| (e.file_name().to_string_lossy().into_owned(), read(&e.path())))
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                read(&e.path()),
+            )
+        })
         .collect();
     out.sort();
     out
@@ -134,7 +139,10 @@ fn a_first_start_creates_a_p256_key_0600_and_a_certificate_0644_in_a_0700_direct
 
     // The key is a PKCS#8 P-256 key, and the pin is the formula over its point.
     let key_pem = String::from_utf8(read(&key_path(&dir))).unwrap();
-    assert!(key_pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8 PEM");
+    assert!(
+        key_pem.starts_with("-----BEGIN PRIVATE KEY-----"),
+        "PKCS#8 PEM"
+    );
     let pair = EcdsaKeyPair::from_pkcs8(
         &ECDSA_P256_SHA256_ASN1_SIGNING,
         &pem_body_der(&key_pem),
@@ -161,10 +169,16 @@ fn a_first_start_creates_a_p256_key_0600_and_a_certificate_0644_in_a_0700_direct
 
     // Names a client may check, and the server-auth purpose.
     let der = id.cert_der();
-    assert!(contains(der, &[0x87, 0x04, 127, 0, 0, 1]), "IP SAN 127.0.0.1");
+    assert!(
+        contains(der, &[0x87, 0x04, 127, 0, 0, 1]),
+        "IP SAN 127.0.0.1"
+    );
     assert!(contains(der, b"\x82\x08nostromo"), "DNS SAN nostromo");
     assert!(
-        contains(der, &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+        contains(
+            der,
+            &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+        ),
         "EKU serverAuth"
     );
     assert!(contains(der, b"nostromo 127.0.0.1"), "CN nostromo <host>");
@@ -216,9 +230,16 @@ fn a_key_open_to_other_users_is_refused_untouched_and_never_replaced() {
             .err()
             .unwrap_or_else(|| panic!("a {loose:o} key was used"));
         assert!(err.to_string().contains("chmod 600"), "{loose:o}: {err}");
-        assert!(tls::load(&dir).is_err(), "{loose:o}: read-only load used it");
+        assert!(
+            tls::load(&dir).is_err(),
+            "{loose:o}: read-only load used it"
+        );
         assert_eq!(contents(&dir), before, "{loose:o}: a file changed");
-        assert_eq!(mode(&key_path(&dir)), loose, "the mode was changed behind the operator");
+        assert_eq!(
+            mode(&key_path(&dir)),
+            loose,
+            "the mode was changed behind the operator"
+        );
     }
 }
 
@@ -294,7 +315,11 @@ fn under_thirty_days_left_the_certificate_is_reissued_with_the_same_key() {
     assert!(id.not_before() > first.not_before());
     assert!(id.not_after() > first.not_after());
     assert_eq!((id.not_after() - id.not_before()).num_days(), 397);
-    assert_eq!(read(&key_path(&dir)), key_before, "the key file was rewritten");
+    assert_eq!(
+        read(&key_path(&dir)),
+        key_before,
+        "the key file was rewritten"
+    );
     assert_eq!(mode(&key_path(&dir)), 0o600);
     assert_eq!(
         pem_body_der(&String::from_utf8(read(&cert_path(&dir))).unwrap()),
@@ -316,7 +341,8 @@ fn with_more_than_thirty_days_left_nothing_is_reissued() {
     let (_tmp, dir) = fresh();
     let first = create(&dir);
     let before = contents(&dir);
-    let again = tls::load_or_create(&dir, &names(), first.not_after() - Duration::days(31)).unwrap();
+    let again =
+        tls::load_or_create(&dir, &names(), first.not_after() - Duration::days(31)).unwrap();
     assert!(!again.reissued);
     assert_eq!(again.identity.cert_der(), first.cert_der());
     assert_eq!(contents(&dir), before);
@@ -327,12 +353,22 @@ fn reissue_if_due_reissues_only_under_thirty_days_and_keeps_the_pin() {
     let (_tmp, dir) = fresh();
     let first = create(&dir);
     let key_before = read(&key_path(&dir));
-    let not_yet =
-        tls::reissue_if_due(&dir, &first, &names(), first.not_after() - Duration::days(31)).unwrap();
+    let not_yet = tls::reissue_if_due(
+        &dir,
+        &first,
+        &names(),
+        first.not_after() - Duration::days(31),
+    )
+    .unwrap();
     assert!(not_yet.is_none());
-    let due = tls::reissue_if_due(&dir, &first, &names(), first.not_after() - Duration::days(29))
-        .unwrap()
-        .expect("due");
+    let due = tls::reissue_if_due(
+        &dir,
+        &first,
+        &names(),
+        first.not_after() - Duration::days(29),
+    )
+    .unwrap()
+    .expect("due");
     assert_eq!(due.pin(), first.pin());
     assert_ne!(due.serial_hex(), first.serial_hex());
     assert!(due.not_after() > first.not_after());
@@ -356,7 +392,10 @@ async fn a_live_tls_connection_survives_a_swap_and_the_next_handshake_gets_the_n
     )
     .unwrap()
     .expect("due");
-    rig.hub.tls().expect("the listener's TLS state").swap(new.clone());
+    rig.hub
+        .tls()
+        .expect("the listener's TLS state")
+        .swap(new.clone());
 
     // The open connection is not dropped...
     live.sync().await;
@@ -440,7 +479,11 @@ fn tls_rotate_without_yes_changes_nothing_and_with_yes_prints_both_fingerprints(
 
     let dry = tls_rotate_text(&dir, &names(), false, t0()).unwrap();
     assert!(dry.contains("--yes"), "{dry}");
-    assert_eq!(contents(&dir), before, "rotate without --yes changed a file");
+    assert_eq!(
+        contents(&dir),
+        before,
+        "rotate without --yes changed a file"
+    );
     assert_eq!(tls::load(&dir).unwrap().unwrap().pin(), first.pin());
 
     let done = tls_rotate_text(&dir, &names(), true, t0()).unwrap();
@@ -468,8 +511,7 @@ fn neither_the_identity_nor_an_identity_error_prints_key_bytes() {
     assert_no_key_material(&format!("{id:?}"), &key_pem, "Identity's Debug");
 
     chmod(&key_path(&dir), 0o644);
-    let err: tls::IdentityError =
-        tls::load_or_create(&dir, &names(), t0()).expect_err("refused");
+    let err: tls::IdentityError = tls::load_or_create(&dir, &names(), t0()).expect_err("refused");
     assert_no_key_material(&err.to_string(), &key_pem, "IdentityError's Display");
     assert_no_key_material(&format!("{err:?}"), &key_pem, "IdentityError's Debug");
 }

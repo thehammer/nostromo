@@ -3076,7 +3076,9 @@ pub enum ClientMsg {
     /// A paired device or a satellite asks for a new token for itself (two
     /// phases: the old one keeps working until the new one is first used).
     /// Only on a TLS connection; refused `tls_required` otherwise.
-    DeviceRotateToken { request_id: String },
+    DeviceRotateToken {
+        request_id: String,
+    },
     /// Step 2 of the Act grant: the device proves it holds a key. `public_key`
     /// is the X9.63 point and `signature` the DER ECDSA over the grant bytes
     /// (see `ipc::act::proof`), both base64url. Handled for a `Paired` peer

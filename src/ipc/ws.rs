@@ -443,7 +443,10 @@ async fn serve(
             tokio::time::timeout_at(deadline, watch_http::route_buffered(&mut accepted))
                 .await
                 .map_err(|_| timed_out())??;
-        (ListenerIo::Tls(Box::new(Rewind::new(head, accepted))), route)
+        (
+            ListenerIo::Tls(Box::new(Rewind::new(head, accepted))),
+            route,
+        )
     } else {
         // `require_tls`: plaintext from the network is answered 426, before any
         // upgrade or routing, with or without a token (never looked at).
@@ -497,7 +500,7 @@ async fn serve(
         accept_hdr_async_with_config(io, callback, Some(ws_config())),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("the WebSocket handshake timed out"))??;
+    .map_err(|_| timed_out())??;
     let admitted = admission.lock().unwrap().take();
     match admitted {
         Some(Admission::Paired(id)) => {

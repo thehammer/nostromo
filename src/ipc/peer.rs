@@ -4220,8 +4220,9 @@ mod tests {
         // 132 with the two keep-awake verbs.
         // 135 with the device-approvals verbs.
         // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
-        assert_eq!(CLIENT_MSG_VARIANTS, 136);
-        assert_eq!(every_client_msg().len(), 136);
+        // 137 with `DeviceRotateToken` (TLS token rotation).
+        assert_eq!(CLIENT_MSG_VARIANTS, 137);
+        assert_eq!(every_client_msg().len(), 137);
     }
 
     #[test]
@@ -4296,6 +4297,7 @@ mod tests {
         "DeviceSetAdmin",
         "DeviceSetTier",
         "DeviceAcceptancesReport",
+        "DeviceRotateToken",
     ];
 
     /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a

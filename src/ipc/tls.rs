@@ -99,7 +99,10 @@ pub fn spki_for_point(point: &[u8]) -> Vec<u8> {
 /// `sha256/` + base64url (no padding) of SHA-256 over the DER SPKI: what a
 /// client pins.
 pub fn pin_of_spki(spki_der: &[u8]) -> String {
-    format!("sha256/{}", URL_SAFE_NO_PAD.encode(Sha256::digest(spki_der)))
+    format!(
+        "sha256/{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(spki_der))
+    )
 }
 
 /// What a human compares: the first 64 bits of the pin's digest
@@ -346,7 +349,8 @@ fn read_key(dir: &Path) -> Result<Option<LoadedKey>, IdentityError> {
         path: path.clone(),
         reason: e.kind().to_string(),
     })?;
-    let pem = std::str::from_utf8(&bytes).map_err(|_| IdentityError::Corrupt { path: path.clone() })?;
+    let pem =
+        std::str::from_utf8(&bytes).map_err(|_| IdentityError::Corrupt { path: path.clone() })?;
     let pair =
         rcgen::KeyPair::from_pem(pem).map_err(|_| IdentityError::Corrupt { path: path.clone() })?;
     key_from_pair(pair, &path).map(Some)
@@ -364,12 +368,13 @@ fn key_from_pair(pair: rcgen::KeyPair, path: &Path) -> Result<LoadedKey, Identit
         return Err(not_p256());
     }
     let der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pair.serialize_der()));
-    let signing = provider()
-        .key_provider
-        .load_private_key(der)
-        .map_err(|_| IdentityError::Corrupt {
-            path: path.to_path_buf(),
-        })?;
+    let signing =
+        provider()
+            .key_provider
+            .load_private_key(der)
+            .map_err(|_| IdentityError::Corrupt {
+                path: path.to_path_buf(),
+            })?;
     let spki = spki_for_point(point);
     Ok(LoadedKey {
         pair,
@@ -421,11 +426,18 @@ fn to_offset(t: DateTime<Utc>) -> time::OffsetDateTime {
 }
 
 /// Make a certificate for `key`, valid from `now` for [`VALIDITY_DAYS`].
-fn issue(key: &LoadedKey, names: &CertNames, now: DateTime<Utc>) -> Result<Identity, IdentityError> {
+fn issue(
+    key: &LoadedKey,
+    names: &CertNames,
+    now: DateTime<Utc>,
+) -> Result<Identity, IdentityError> {
     use rand::RngCore;
     let mut params = rcgen::CertificateParams::default();
     let mut dn = rcgen::DistinguishedName::new();
-    dn.push(rcgen::DnType::CommonName, format!("nostromo {}", names.host));
+    dn.push(
+        rcgen::DnType::CommonName,
+        format!("nostromo {}", names.host),
+    );
     params.distinguished_name = dn;
     params.subject_alt_names = names.san_types();
     let mut serial = [0u8; 16];
@@ -451,7 +463,10 @@ fn issue(key: &LoadedKey, names: &CertNames, now: DateTime<Utc>) -> Result<Ident
 /// The identity of `key` with the certificate `der`, when the certificate is
 /// readable and is for that key.
 fn identity_from_cert(key: &LoadedKey, der: Vec<u8>) -> Option<Identity> {
-    if !der.windows(key.spki.len()).any(|w| w == key.spki.as_slice()) {
+    if !der
+        .windows(key.spki.len())
+        .any(|w| w == key.spki.as_slice())
+    {
         return None;
     }
     let info = cert_info(&der)?;
@@ -600,19 +615,13 @@ pub fn reissue_if_due(
         return Ok(None);
     }
     let key = match read_key(dir) {
-        Ok(Some(key)) if key.spki == current.spki => key,
-        Ok(_) => {
-            let e = IdentityError::Corrupt {
-                path: key_path(dir),
-            };
-            record_reissue(dir, now, &format!("failed: {e}"));
-            return Err(e);
-        }
-        Err(e) => {
-            record_reissue(dir, now, &format!("failed: {e}"));
-            return Err(e);
-        }
-    };
+        Ok(Some(key)) if key.spki == current.spki => Ok(key),
+        Ok(_) => Err(IdentityError::Corrupt {
+            path: key_path(dir),
+        }),
+        Err(e) => Err(e),
+    }
+    .inspect_err(|e| record_reissue(dir, now, &format!("failed: {e}")))?;
     reissue_with(dir, &key, names, now).map(Some)
 }
 
@@ -998,11 +1007,17 @@ mod tests {
     #[test]
     fn a_two_digit_year_is_read_per_rfc_5280() {
         assert_eq!(
-            der_time(0x17, b"491231235959Z").unwrap().format("%Y").to_string(),
+            der_time(0x17, b"491231235959Z")
+                .unwrap()
+                .format("%Y")
+                .to_string(),
             "2049"
         );
         assert_eq!(
-            der_time(0x17, b"500101000000Z").unwrap().format("%Y").to_string(),
+            der_time(0x17, b"500101000000Z")
+                .unwrap()
+                .format("%Y")
+                .to_string(),
             "1950"
         );
         assert!(der_time(0x17, b"5001010000Z").is_none());

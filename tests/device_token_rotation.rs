@@ -102,16 +102,31 @@ fn the_old_token_works_until_the_new_one_is_first_used_then_it_is_unknown_not_re
     assert_ne!(new, old);
     assert!(new.len() >= 32);
 
-    assert_eq!(w.registry.validate_at(&old, t0() + Duration::minutes(1)), active(&id));
-    assert_eq!(w.registry.validate_at(&old, t0() + Duration::hours(2)), active(&id));
-    assert_eq!(w.registry.validate_at(&new, t0() + Duration::hours(3)), active(&id));
+    assert_eq!(
+        w.registry.validate_at(&old, t0() + Duration::minutes(1)),
+        active(&id)
+    );
+    assert_eq!(
+        w.registry.validate_at(&old, t0() + Duration::hours(2)),
+        active(&id)
+    );
+    assert_eq!(
+        w.registry.validate_at(&new, t0() + Duration::hours(3)),
+        active(&id)
+    );
     assert_eq!(
         w.registry.validate_at(&old, t0() + Duration::hours(4)),
         TokenCheck::Unknown
     );
-    assert_eq!(w.registry.validate_at(&new, t0() + Duration::hours(5)), active(&id));
+    assert_eq!(
+        w.registry.validate_at(&new, t0() + Duration::hours(5)),
+        active(&id)
+    );
     // Long after: the new token is simply the token (no pending clock on it).
-    assert_eq!(w.registry.validate_at(&new, t0() + Duration::days(40)), active(&id));
+    assert_eq!(
+        w.registry.validate_at(&new, t0() + Duration::days(40)),
+        active(&id)
+    );
 }
 
 #[test]
@@ -133,20 +148,35 @@ fn a_rotation_is_on_disk_as_a_hash_and_a_time_and_the_promotion_replaces_the_tok
         .unwrap();
     assert_eq!(issued, t0());
     let file = std::fs::read_to_string(w.path()).unwrap();
-    assert!(!file.contains(&new) && !file.contains(&old), "a plaintext token on disk");
+    assert!(
+        !file.contains(&new) && !file.contains(&old),
+        "a plaintext token on disk"
+    );
 
     // A restart keeps the pending token.
     let restarted = w.reload();
-    assert_eq!(restarted.validate_at(&old, t0() + Duration::hours(1)), active(&id));
-    assert_eq!(restarted.validate_at(&new, t0() + Duration::hours(2)), active(&id));
+    assert_eq!(
+        restarted.validate_at(&old, t0() + Duration::hours(1)),
+        active(&id)
+    );
+    assert_eq!(
+        restarted.validate_at(&new, t0() + Duration::hours(2)),
+        active(&id)
+    );
     let rec = w.record(&id);
     assert_eq!(rec["token_hash"], json!(token_hash(&new)), "{rec}");
     assert!(rec.get("pending_token_hash").is_none(), "{rec}");
     assert!(rec.get("pending_issued_at").is_none(), "{rec}");
     // And the promotion is on disk: a further restart knows only the new token.
     let again = w.reload();
-    assert_eq!(again.validate_at(&old, t0() + Duration::hours(3)), TokenCheck::Unknown);
-    assert_eq!(again.validate_at(&new, t0() + Duration::hours(3)), active(&id));
+    assert_eq!(
+        again.validate_at(&old, t0() + Duration::hours(3)),
+        TokenCheck::Unknown
+    );
+    assert_eq!(
+        again.validate_at(&new, t0() + Duration::hours(3)),
+        active(&id)
+    );
 }
 
 #[test]
@@ -365,8 +395,15 @@ fn a_file_with_a_pending_token_and_a_transport_loads_into_an_older_daemons_recor
 
     let written = std::fs::read_to_string(&path).unwrap();
     let raw: Value = serde_json::from_str(&written).unwrap();
-    assert_eq!(raw["devices"][0]["pending_token_hash"], json!(token_hash(&new)));
-    assert_eq!(raw["devices"][0]["last_transport"], json!("tls"), "kept on rewrite");
+    assert_eq!(
+        raw["devices"][0]["pending_token_hash"],
+        json!(token_hash(&new))
+    );
+    assert_eq!(
+        raw["devices"][0]["last_transport"],
+        json!("tls"),
+        "kept on rewrite"
+    );
     let old: OldFile = serde_json::from_str(&written).expect("an older daemon reads the file");
     // An older daemon still finds the device's current token where it looks.
     assert_eq!(old.devices[0].token_hash, token_hash("the-old-token"));

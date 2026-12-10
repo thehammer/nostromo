@@ -81,10 +81,7 @@ pub fn fingerprint(key: &PublicKey) -> String {
 /// formatter for every fingerprint a person compares (an Act key here, the
 /// daemon's TLS key in `ipc::tls`).
 pub fn fingerprint_of_digest(digest: &[u8; 32]) -> String {
-    let hex: String = digest[..8]
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02X}")).collect();
     hex.as_bytes()
         .chunks(4)
         .map(|g| std::str::from_utf8(g).unwrap_or_default())

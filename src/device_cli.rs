@@ -653,7 +653,8 @@ pub fn tls_show_text(dir: &std::path::Path, require_tls: bool, _now: DateTime<Ut
 }
 
 /// What `nostromo tls rotate` tells a person before anything changes.
-pub const TLS_ROTATE_EXPLAIN: &str = "This replaces the daemon's TLS key. Every device and satellite \
+pub const TLS_ROTATE_EXPLAIN: &str =
+    "This replaces the daemon's TLS key. Every device and satellite \
 pinned the old key and will refuse the new one until it is secured again (Settings ▸ Connection on \
 each device; `nostromo uplink secure --pin …` on each satellite). The old key is kept as \
 server-key.pem.retired-<time>. Run `nostromo tls rotate --yes` to do it.\n";
@@ -718,13 +719,9 @@ pub async fn pair(
             server_url,
             expires_at,
             server_fingerprint,
-        } if id == request_id => Some((
-            pairing_id,
-            code,
-            server_url,
-            expires_at,
-            server_fingerprint,
-        )),
+        } if id == request_id => {
+            Some((pairing_id, code, server_url, expires_at, server_fingerprint))
+        }
         _ => None,
     })
     .await?;

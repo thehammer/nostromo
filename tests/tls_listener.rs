@@ -194,10 +194,18 @@ async fn a_phone_pairs_over_tls_and_the_link_carries_the_pin_and_the_fingerprint
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    assert_eq!(keys, ["v", "host", "port", "code", "fp"], "{}", pairing.server_url);
+    assert_eq!(
+        keys,
+        ["v", "host", "port", "code", "fp"],
+        "{}",
+        pairing.server_url
+    );
     assert_eq!(link_param(&pairing.server_url, "v").as_deref(), Some("1"));
     assert_eq!(link_param(&pairing.server_url, "fp"), Some(fp_of(&id)));
-    assert_eq!(pairing.server_fingerprint.as_deref(), Some(id.fingerprint()));
+    assert_eq!(
+        pairing.server_fingerprint.as_deref(),
+        Some(id.fingerprint())
+    );
     assert_eq!(pairing.raw["server_fingerprint"], json!(id.fingerprint()));
 
     let mut sock = tls_ws(rig.ws_port, id.pin(), None).await;
@@ -311,7 +319,11 @@ async fn a_watchs_attach_and_act_are_answered_over_tls() {
     let act = tls_exchange(
         rig.ws_port,
         id.pin(),
-        &post(ACT, Some(&watch.token), &json!({"type": "ping"}).to_string()),
+        &post(
+            ACT,
+            Some(&watch.token),
+            &json!({"type": "ping"}).to_string(),
+        ),
     )
     .await;
     assert!(act.status < 500, "{}", act.text());
@@ -495,7 +507,9 @@ async fn a_client_that_starts_tls_and_stalls_holds_its_slot_until_the_deadline_c
     let id = secure(&rig);
     let watch = mint_watch(&rig, "Watch");
 
-    let mut stalled = TcpStream::connect(("127.0.0.1", rig.ws_port)).await.unwrap();
+    let mut stalled = TcpStream::connect(("127.0.0.1", rig.ws_port))
+        .await
+        .unwrap();
     stalled.write_all(&client_hello(id.pin())).await.unwrap();
     // The daemon answers the hello: it is in the TLS handshake now.
     let mut first = [0u8; 1];
@@ -507,7 +521,9 @@ async fn a_client_that_starts_tls_and_stalls_holds_its_slot_until_the_deadline_c
 
     // Meanwhile a second connection from the same address finds the one slot
     // taken: it is dropped without a byte of service.
-    let mut second = TcpStream::connect(("127.0.0.1", rig.ws_port)).await.unwrap();
+    let mut second = TcpStream::connect(("127.0.0.1", rig.ws_port))
+        .await
+        .unwrap();
     let _ = second
         .write_all(&post(SNAPSHOT, Some(&watch.token), "{}"))
         .await;
@@ -533,15 +549,24 @@ async fn a_lone_handshake_byte_or_garbage_after_it_is_closed_by_the_deadline_and
     let watch = mint_watch(&rig, "Watch");
     let garbage: Vec<u8> = [0x16u8]
         .into_iter()
-        .chain(b"POST /v1/watch/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}".iter().copied())
+        .chain(
+            b"POST /v1/watch/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}"
+                .iter()
+                .copied(),
+        )
         .collect();
     for (what, bytes) in [
         ("a lone 0x16", vec![0x16u8]),
-        ("a record header and nothing after it", vec![0x16, 0x03, 0x01, 0x02, 0x00]),
+        (
+            "a record header and nothing after it",
+            vec![0x16, 0x03, 0x01, 0x02, 0x00],
+        ),
         ("an HTTP request after 0x16", garbage),
     ] {
         let started = Instant::now();
-        let mut s = TcpStream::connect(("127.0.0.1", rig.ws_port)).await.unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", rig.ws_port))
+            .await
+            .unwrap();
         s.write_all(&bytes).await.unwrap();
         let (answer, closed) = read_to_close(&mut s, Duration::from_secs(4)).await;
         assert!(closed, "{what}: left open past the deadline");
@@ -572,10 +597,19 @@ async fn refusing_rig(with_identity: bool) -> (Rig, Option<Identity>) {
 /// Every kind of plaintext request the listener serves, labelled.
 fn every_plaintext_request(phone_token: &str, watch_token: &str) -> Vec<(&'static str, Vec<u8>)> {
     vec![
-        ("an upgrade with a token", upgrade_request(Some(phone_token))),
-        ("an upgrade without a token (pairing)", upgrade_request(None)),
+        (
+            "an upgrade with a token",
+            upgrade_request(Some(phone_token)),
+        ),
+        (
+            "an upgrade without a token (pairing)",
+            upgrade_request(None),
+        ),
         ("a watch snapshot", post(SNAPSHOT, Some(watch_token), "{}")),
-        ("a watch pairing", post(PAIR, None, &watch_pair_body("123456"))),
+        (
+            "a watch pairing",
+            post(PAIR, None, &watch_pair_body("123456")),
+        ),
     ]
 }
 
@@ -614,7 +648,12 @@ async fn with_require_tls_tls_is_still_served_to_a_phone_a_pairing_socket_and_a_
         .expect("a phone over TLS");
     let mut sock = tls_ws(rig.ws_port, id.pin(), None).await;
     assert!(has_tls_feature(&pairing_hello(&mut sock).await));
-    let snap = tls_exchange(rig.ws_port, id.pin(), &post(SNAPSHOT, Some(&watch.token), "{}")).await;
+    let snap = tls_exchange(
+        rig.ws_port,
+        id.pin(),
+        &post(SNAPSHOT, Some(&watch.token), "{}"),
+    )
+    .await;
     assert_eq!(snap.status, 200, "{}", snap.text());
 }
 
@@ -693,17 +732,19 @@ async fn a_rotate_over_plaintext_is_refused_tls_required_and_nothing_is_issued()
     let _id = secure(&rig);
     let phone = rig.mint_device("iPhone");
     let mut plain = rig.device(&phone.token, &[], vec![]).await;
-    assert_eq!(admin_error_reason(rotate_on(&mut plain).await), "tls_required");
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut plain).await),
+        "tls_required"
+    );
     plain.sync().await;
     assert!(
-        record(&rig, &phone.device_id).get("pending_token_hash").is_none(),
+        record(&rig, &phone.device_id)
+            .get("pending_token_hash")
+            .is_none(),
         "{}",
         record(&rig, &phone.device_id)
     );
-    assert!(!plain
-        .raw
-        .iter()
-        .any(|r| r.contains("device_token_rotated")));
+    assert!(!plain.raw.iter().any(|r| r.contains("device_token_rotated")));
 }
 
 #[tokio::test]
@@ -722,7 +763,10 @@ async fn a_rotate_over_tls_answers_that_connection_alone_and_the_old_token_works
     // To that connection only.
     sibling.sync().await;
     assert!(
-        !sibling.raw.iter().any(|r| r.contains(&new) || r.contains("device_token_rotated")),
+        !sibling
+            .raw
+            .iter()
+            .any(|r| r.contains(&new) || r.contains("device_token_rotated")),
         "another connection heard the new token"
     );
     // On disk: its hash as pending, never the token; the current hash unchanged.
@@ -735,7 +779,9 @@ async fn a_rotate_over_tls_answers_that_connection_alone_and_the_old_token_works
         .contains(&new));
 
     // The old token keeps working, over either transport, as often as asked.
-    plain_token_outcome(rig.ws_port, &old).await.expect("old, plain");
+    plain_token_outcome(rig.ws_port, &old)
+        .await
+        .expect("old, plain");
     tls_token_outcome(rig.ws_port, id.pin(), &old)
         .await
         .expect("old, TLS");
@@ -860,7 +906,9 @@ async fn a_phone_rotates_only_its_own_token() {
         record(&rig, &mine.device_id)["pending_token_hash"],
         json!(token_hash(&new))
     );
-    tls_token_outcome(rig.ws_port, id.pin(), &new).await.unwrap();
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .unwrap();
     assert_eq!(
         rig.registry.validate(&new),
         nostromo::ipc::devices::TokenCheck::Active {
@@ -890,7 +938,12 @@ async fn a_watch_cannot_rotate_its_token() {
     assert!(record(&rig, &watch.device_id)
         .get("pending_token_hash")
         .is_none());
-    let snap = tls_exchange(rig.ws_port, id.pin(), &post(SNAPSHOT, Some(&watch.token), "{}")).await;
+    let snap = tls_exchange(
+        rig.ws_port,
+        id.pin(),
+        &post(SNAPSHOT, Some(&watch.token), "{}"),
+    )
+    .await;
     assert_eq!(snap.status, 200, "its token still works: {}", snap.text());
 }
 
@@ -939,7 +992,9 @@ async fn a_tls_connection_is_recorded_as_tls_in_the_list_and_in_devices_json() {
     let mut admin = rig.unix(vec![], false).await;
     let (devices, _) = admin.device_list().await;
     assert_eq!(named(&devices, "iPhone").last_transport, None);
-    assert!(record(&rig, &phone.device_id).get("last_transport").is_none());
+    assert!(record(&rig, &phone.device_id)
+        .get("last_transport")
+        .is_none());
 
     let _conn = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
     let (devices, _) = admin.device_list().await;
@@ -947,7 +1002,12 @@ async fn a_tls_connection_is_recorded_as_tls_in_the_list_and_in_devices_json() {
         named(&devices, "iPhone").last_transport,
         Some(LastTransport::Tls)
     );
-    let raw = admin.raw.iter().rev().find(|r| r.contains("\"devices\"")).unwrap();
+    let raw = admin
+        .raw
+        .iter()
+        .rev()
+        .find(|r| r.contains("\"devices\""))
+        .unwrap();
     assert!(raw.contains(r#""last_transport":"tls""#), "{raw}");
     Rig::wait_until("devices.json to say tls", || {
         record(&rig, &phone.device_id)["last_transport"] == "tls"
@@ -987,9 +1047,17 @@ async fn a_watch_and_a_satellite_are_recorded_by_how_they_came_in() {
     let id = secure(&rig);
     let tls_watch = mint_watch(&rig, "Watch");
     let plain_watch = mint_watch(&rig, "Watch");
-    let snap = tls_exchange(rig.ws_port, id.pin(), &post(SNAPSHOT, Some(&tls_watch.token), "{}")).await;
+    let snap = tls_exchange(
+        rig.ws_port,
+        id.pin(),
+        &post(SNAPSHOT, Some(&tls_watch.token), "{}"),
+    )
+    .await;
     assert_eq!(snap.status, 200);
-    assert_eq!(http_snapshot(rig.ws_port, &plain_watch.token).await.status, 200);
+    assert_eq!(
+        http_snapshot(rig.ws_port, &plain_watch.token).await.status,
+        200
+    );
     let (sat_id, token) = enrol_satellite(&rig, "kobe", Egress::Work);
     let _sat = UplinkSat::connect(&rig, Some(id.pin()), "kobe", Egress::Work, &token).await;
 
@@ -1001,7 +1069,10 @@ async fn a_watch_and_a_satellite_are_recorded_by_how_they_came_in() {
             .last_transport
     };
     assert_eq!(of(&devices, &tls_watch.device_id), Some(LastTransport::Tls));
-    assert_eq!(of(&devices, &plain_watch.device_id), Some(LastTransport::Plain));
+    assert_eq!(
+        of(&devices, &plain_watch.device_id),
+        Some(LastTransport::Plain)
+    );
     assert_eq!(of(&hosts, &sat_id), Some(LastTransport::Tls));
 }
 
@@ -1047,7 +1118,10 @@ fn device_list_prints_a_connection_column_secure_not_secure_or_a_dash() {
     let header = out.lines().next().unwrap().trim_end();
     assert!(header.starts_with("NAME"), "{out}");
     assert!(header.ends_with("CONNECTION"), "the last column: {out}");
-    assert!(line("Tokyo").ends_with("Secure") && !line("Tokyo").ends_with("Not secure"), "{out}");
+    assert!(
+        line("Tokyo").ends_with("Secure") && !line("Tokyo").ends_with("Not secure"),
+        "{out}"
+    );
     assert!(line("Kitchen").ends_with("Not secure"), "{out}");
     assert!(line("Drawer").ends_with('—'), "{out}");
 }
@@ -1060,9 +1134,18 @@ async fn without_an_identity_there_is_no_fp_no_fingerprint_no_tls_v1_and_no_pin(
     let mut admin = rig.unix(vec![], false).await;
     assert!(!has_tls_feature(&admin.features()));
     let pairing = pair_start_keyed(&mut admin, None).await;
-    assert_eq!(link_param(&pairing.server_url, "fp"), None, "{}", pairing.server_url);
+    assert_eq!(
+        link_param(&pairing.server_url, "fp"),
+        None,
+        "{}",
+        pairing.server_url
+    );
     assert_eq!(pairing.server_fingerprint, None);
-    assert!(pairing.raw.get("server_fingerprint").is_none(), "{}", pairing.raw);
+    assert!(
+        pairing.raw.get("server_fingerprint").is_none(),
+        "{}",
+        pairing.raw
+    );
 
     let phone = rig.mint_device("iPhone");
     let plain = rig.device(&phone.token, &[], vec![]).await;
@@ -1110,7 +1193,11 @@ async fn with_the_identity_loaded_every_transport_says_tls_v1_and_no_welcome_car
         ("plaintext WebSocket", &plain),
         ("TLS WebSocket", &secure_conn),
     ] {
-        assert!(has_tls_feature(&conn.features()), "{what}: {:?}", conn.features());
+        assert!(
+            has_tls_feature(&conn.features()),
+            "{what}: {:?}",
+            conn.features()
+        );
     }
     let mut plain_pairing = rig.pairing_socket().await;
     assert!(has_tls_feature(&pairing_hello(&mut plain_pairing).await));
@@ -1118,7 +1205,14 @@ async fn with_the_identity_loaded_every_transport_says_tls_v1_and_no_welcome_car
     assert!(has_tls_feature(&pairing_hello(&mut tls_pairing).await));
 
     let fp = fp_of(&id);
-    for conn in [&unix, &tcp, &plain, &secure_conn, &plain_pairing, &tls_pairing] {
+    for conn in [
+        &unix,
+        &tcp,
+        &plain,
+        &secure_conn,
+        &plain_pairing,
+        &tls_pairing,
+    ] {
         for raw in conn.raw.iter().filter(|r| r.contains("\"welcome\"")) {
             assert!(
                 !raw.contains(&fp) && !raw.contains(id.fingerprint()),
@@ -1143,7 +1237,10 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
 
     // A refused and a granted rotation, and the first use of the new token.
     let mut plain = rig.device(&token, &[], vec![]).await;
-    assert_eq!(admin_error_reason(rotate_on(&mut plain).await), "tls_required");
+    assert_eq!(
+        admin_error_reason(rotate_on(&mut plain).await),
+        "tls_required"
+    );
     let mut conn = tls_device(&rig, id.pin(), &token, vec![]).await;
     let rotated = new_token(rotate_on(&mut conn).await);
     // The first use of the rotated token (a full handshake: Hello, Subscribe).
@@ -1169,12 +1266,20 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
     )
     .await;
     let watch_token = resp.json()["token"].as_str().unwrap().to_string();
-    let snap = tls_exchange(rig.ws_port, id.pin(), &post(SNAPSHOT, Some(&watch_token), "{}")).await;
+    let snap = tls_exchange(
+        rig.ws_port,
+        id.pin(),
+        &post(SNAPSHOT, Some(&watch_token), "{}"),
+    )
+    .await;
     assert_eq!(snap.status, 200);
 
     let logs = captured_logs();
     assert!(
-        logs.contains(&format!("TLS identity created; fingerprint {}", id.fingerprint())),
+        logs.contains(&format!(
+            "TLS identity created; fingerprint {}",
+            id.fingerprint()
+        )),
         "the identity's creation is logged with its fingerprint"
     );
     assert_no_key_material(&logs, &key_pem, "the log");
@@ -1186,8 +1291,14 @@ async fn no_key_token_code_or_frame_text_reaches_any_log_line() {
         assert!(!logs.contains(secret.as_str()), "{what} was logged");
     }
     for code in [&pairing.code, &watch_pairing.code] {
-        assert!(!contains_digit_run(&logs, code), "a pairing code was logged");
+        assert!(
+            !contains_digit_run(&logs, code),
+            "a pairing code was logged"
+        );
     }
     assert!(!logs.contains("FRAME-MARKER"), "frame text was logged");
-    assert!(!logs.contains("DECODE-MARKER"), "decode-error text was logged");
+    assert!(
+        !logs.contains("DECODE-MARKER"),
+        "decode-error text was logged"
+    );
 }
