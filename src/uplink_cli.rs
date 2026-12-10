@@ -268,6 +268,7 @@ pub fn rotate_refusal_line(reason: &str, host: &str) -> String {
 async fn satellite_hello(
     ws: &mut tls::UplinkWs,
     host: &str,
+    egress: Egress,
 ) -> Result<std::result::Result<(), String>> {
     let hello = UplinkFrame::Client {
         msg: ClientMsg::Hello {
@@ -275,10 +276,10 @@ async fn satellite_hello(
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
             capabilities: vec![],
-            // The record's egress is the primary's; the claim is not read for it.
+            // The primary admits the role only for the record's host and egress.
             role: Some(HelloRole::Satellite {
                 host: host.to_string(),
-                egress: Egress::Work,
+                egress,
             }),
         },
     };
@@ -466,6 +467,8 @@ pub struct SecureArgs<'a> {
     pub code: &'a str,
     /// This satellite's host name.
     pub host_name: &'a str,
+    /// `[uplink] egress`: the `Hello` must name the record's host and egress.
+    pub egress: Egress,
     /// The current `[uplink] url` (`ws://` or `wss://`; the same host and port
     /// are dialled over `wss://`).
     pub url: &'a str,
@@ -538,11 +541,26 @@ pub async fn secure(args: &SecureArgs<'_>, out: &mut impl Write) -> Result<i32> 
             return Ok(EXIT_FAILED);
         }
     };
-    if let Err(line) = satellite_hello(&mut ws, host).await? {
+    if let Err(line) = satellite_hello(&mut ws, host, args.egress).await? {
         let _ = ws.close(None).await;
         writeln!(out, "{line}")?;
         return Ok(EXIT_FAILED);
     }
+    // As the daemon's uplink does: the primary writes a satellite's answers
+    // once it has subscribed.
+    let subscribe = UplinkFrame::Client {
+        msg: ClientMsg::Subscribe {
+            topics: vec![crate::ipc::protocol::Topic::Devices],
+            renders_decisions: false,
+            renders_approvals: false,
+            capabilities: vec![],
+            operator_nonce: None,
+            resume: Default::default(),
+            seq_epoch: None,
+        },
+    };
+    ws.send(Message::Text(serde_json::to_string(&subscribe)?))
+        .await?;
     let request_id = uuid::Uuid::new_v4().to_string();
     let rotate = UplinkFrame::Client {
         msg: ClientMsg::DeviceRotateToken {

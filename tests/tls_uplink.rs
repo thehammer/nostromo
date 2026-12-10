@@ -992,6 +992,7 @@ async fn run_secure(
         pin,
         code,
         host_name: HOST,
+        egress: Egress::Personal,
         url,
         token_path: &files.token,
         config_path: &files.config,
@@ -1035,7 +1036,29 @@ async fn run_pair(files: &Files, url: &str, pin: Option<&str>, code: &str) -> (i
 /// A satellite enrolment code from the primary's own terminal (a secure
 /// issuer).
 async fn satellite_code(admin: &mut Conn) -> String {
-    pair_start_keyed(admin, Some(HOST)).await.code
+    // A personal satellite, as `setup` and `config_text` say this one is (the
+    // primary admits the uplink only for the record's host and egress).
+    let rid = request_id();
+    admin
+        .send(&ClientMsg::DevicePairStart {
+            request_id: rid.clone(),
+            name_hint: None,
+            satellite: Some(HOST.to_string()),
+            admin: None,
+            egress: Some(Egress::Personal),
+            origin: None,
+        })
+        .await;
+    match admin
+        .next_matching(
+            "the satellite code",
+            move |m| matches!(m, ServerMsg::DevicePairing { request_id, .. } if *request_id == rid),
+        )
+        .await
+    {
+        ServerMsg::DevicePairing { code, .. } => code,
+        _ => unreachable!(),
+    }
 }
 
 /// Is a pairing code still open on `rig` (it was never presented)?

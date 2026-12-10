@@ -264,6 +264,7 @@ async fn run_uplink(uplink: Uplink) -> anyhow::Result<i32> {
                 pin: &pin,
                 code: code.as_deref().unwrap_or(""),
                 host_name: &host,
+                egress: uplink.egress,
                 url: &uplink.url,
                 token_path: &uplink.token_path,
                 config_path: &config_path,
