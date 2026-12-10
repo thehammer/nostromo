@@ -236,10 +236,7 @@ impl UplinkConfig {
     /// any other scheme: the uplink then never connects (never unpinned).
     pub fn transport(&self) -> Result<UplinkTransport> {
         let url = self.url.trim();
-        let scheme = url
-            .split_once("://")
-            .map(|(s, _)| s.to_ascii_lowercase())
-            .unwrap_or_default();
+        let scheme = crate::ipc::tls::scheme_of(url);
         let pin = match &self.pin {
             Some(p) => Some(crate::ipc::tls::parse_pin(p).map_err(|e| {
                 anyhow::anyhow!("[uplink] pin is not usable ({e}); copy it from `nostromo tls show` on the primary")

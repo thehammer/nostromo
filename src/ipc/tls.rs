@@ -1184,7 +1184,7 @@ pub fn pinned_client_config(verifier: Arc<PinnedVerifier>) -> Arc<rustls::Client
 }
 
 /// The scheme of `url`, lower-cased (`""` when it has none).
-fn scheme_of(url: &str) -> String {
+pub(crate) fn scheme_of(url: &str) -> String {
     url.trim()
         .split_once("://")
         .map(|(s, _)| s.to_ascii_lowercase())

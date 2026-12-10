@@ -354,12 +354,7 @@ pub struct PairArgs<'a> {
 /// url` and `pin`; a `wss://` url without `--pin` is refused; a `ws://` url
 /// pairs as before, with a warning. Nothing is written on any failure.
 pub async fn pair_with(args: &PairArgs<'_>, out: &mut impl Write) -> Result<i32> {
-    let scheme = args
-        .url
-        .trim()
-        .split_once("://")
-        .map(|(s, _)| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let scheme = tls::scheme_of(args.url);
     let pin = match (scheme.as_str(), args.pin) {
         ("ws", None) => {
             writeln!(

@@ -2219,12 +2219,12 @@ fn spawn_with_clock(env: Env, clock: Clock) {
     if let Some(w) = crate::config::UplinkConfig::transport_warning(&transport) {
         warn!("{w}");
     }
-    let (pin, first_state) = match &transport {
-        UplinkTransport::Pinned(pin) => (Some(pin.clone()), UplinkSecurity::Pinned),
-        UplinkTransport::PublicRoots => (None, UplinkSecurity::PublicRoots),
-        UplinkTransport::Plaintext => (None, UplinkSecurity::Plaintext),
+    let pin = match &transport {
+        UplinkTransport::Pinned(pin) => Some(pin.clone()),
+        _ => None,
     };
-    env.relay.configure_link(&env.setup.host, pin, first_state);
+    env.relay
+        .configure_link(&env.setup.host, pin, security_of(&transport));
     let key_path = env.tag_key_path.clone();
     let host_key = match load_or_create_tag_key(&key_path) {
         Ok(k) => k,
@@ -2812,6 +2812,15 @@ async fn hello_welcome(env: &Env, ws: &mut Ws) -> Result<Vec<String>, WelcomeFai
 const CLOSE_UNAUTHORIZED: u16 = 4001;
 const CLOSE_TOKEN_REPLACED: u16 = 4002;
 
+/// The link state a transport shows while its handshakes succeed.
+fn security_of(transport: &UplinkTransport) -> UplinkSecurity {
+    match transport {
+        UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
+        UplinkTransport::PublicRoots => UplinkSecurity::PublicRoots,
+        UplinkTransport::Plaintext => UplinkSecurity::Plaintext,
+    }
+}
+
 /// Dial the primary with `token` under `transport`'s rules, and record what a
 /// failure says about the link (a changed key, a refusal of plaintext) for the
 /// local Mac. An ordinary failure (no route, a silent close) changes nothing:
@@ -2894,14 +2903,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     // The handshake succeeded (pinned: the key matched): a changed key or a
     // refused plaintext link is over. An unfinished rotation stays shown.
     if env.relay.link_state() != Some(UplinkSecurity::RotationIncomplete) {
-        env.relay.set_link_state(
-            match transport {
-                UplinkTransport::Pinned(_) => UplinkSecurity::Pinned,
-                UplinkTransport::PublicRoots => UplinkSecurity::PublicRoots,
-                UplinkTransport::Plaintext => UplinkSecurity::Plaintext,
-            },
-            None,
-        );
+        env.relay.set_link_state(security_of(&transport), None);
     }
     let mut fell_back = false;
     let features = match hello_welcome(env, &mut ws).await {
