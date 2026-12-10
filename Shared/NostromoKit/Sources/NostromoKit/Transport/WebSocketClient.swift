@@ -163,6 +163,8 @@ public final class WebSocketClient: ObservableObject {
     private var tryPreviousToken = false
     /// The previous token was already tried once since the last rotation.
     private var triedPreviousToken = false
+    /// The previous attempt ended with close 4002, so a second 4002 in a row is not retried at once.
+    private var lastEndedByTokenReplaced = false
     /// A connection with a rotation's new token has succeeded: the old one is never presented again,
     /// even if the Keychain still held it.
     private var retiredTokens: Set<String> = []
@@ -428,8 +430,6 @@ public final class WebSocketClient: ObservableObject {
         var usedPreviousToken = false
     }
 
-    private var lastEndedByTokenReplaced = false
-
     /// The token for this attempt: the credential's current one, or (once, right after the new one was
     /// refused) a rotation's previous one, never a retired one.
     private func tokenForAttempt(_ credential: DeviceCredential) -> (token: String, isPrevious: Bool) {
@@ -508,7 +508,7 @@ public final class WebSocketClient: ObservableObject {
             if !wasConnected {
                 wasConnected = true
                 deadline.cancel()
-                settleRotation(credential: credential, presented: token, wasPrevious: isPrevious)
+                settleRotation(credential: credential, wasPrevious: isPrevious)
                 serverFeatures = Set(ServerMsg.welcomeFeatures(from: data))
                 if !subscribeAtOnce {
                     // A daemon run other than the one the numbers came from (it restarted) numbers
@@ -542,10 +542,10 @@ public final class WebSocketClient: ObservableObject {
         return Outcome(failure: .other, wasConnected: wasConnected, afterTokenReplaced: afterTokenReplaced)
     }
 
-    /// A connection with `presented` succeeded. After a rotation (`previousToken` set) this is where
+    /// A connection succeeded. After a rotation (`previousToken` set) this is where
     /// it ends: the new token worked (secured, the old one forgotten for good), or the old one worked
     /// after the new one was refused (restored; "Securing didn't finish").
-    private func settleRotation(credential: DeviceCredential, presented: String, wasPrevious: Bool) {
+    private func settleRotation(credential: DeviceCredential, wasPrevious: Bool) {
         triedPreviousToken = false
         guard let previous = credential.previousToken else { return }
         guard let store = credentialStore else { return }

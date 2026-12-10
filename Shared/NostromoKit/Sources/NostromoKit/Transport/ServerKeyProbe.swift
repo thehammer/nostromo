@@ -44,15 +44,7 @@ public struct ServerKeyProbe: ServerKeyProbing {
 
     /// `https://host:port/v1/tls-probe`, or nil for an unusable host.
     static func url(host: String, port: UInt16) -> URL? {
-        let bare = host.trimmingCharacters(in: .whitespaces)
-        guard !bare.isEmpty else { return nil }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = bare.contains(":") && !bare.hasPrefix("[") ? "[\(bare)]" : bare
-        components.port = Int(port)
-        components.path = "/v1/tls-probe"
-        guard let url = components.url, url.scheme == "https", url.host != nil else { return nil }
-        return url
+        WebSocketChannel.url(scheme: "https", host: host, port: port, path: "/v1/tls-probe")
     }
 
     public func probe(host: String, port: UInt16) async -> Result<ServerPin, ProbeFailure> {

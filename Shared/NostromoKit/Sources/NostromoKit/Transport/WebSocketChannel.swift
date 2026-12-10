@@ -49,18 +49,21 @@ final class WebSocketChannel: DeviceChannel, @unchecked Sendable {
         }
     }
 
-    /// The `ws://host:port/` (or `wss://`) URL for `host`, or `nil` when `host` is not usable. An IPv6
-    /// literal keeps its brackets (`[::1]`); a bare one (`::1`) gets them.
+    /// The `ws://host:port/` (or `wss://`) URL for `host`, or `nil` when `host` is not usable.
     static func url(host: String, port: UInt16, secure: Bool = false) -> URL? {
+        url(scheme: secure ? "wss" : "ws", host: host, port: port, path: "/")
+    }
+
+    /// `scheme://host:port/path`, or `nil` when `host` is not usable. An IPv6 literal keeps its
+    /// brackets (`[::1]`); a bare one (`::1`) gets them. Shared with `ServerKeyProbe`'s `https://` URL.
+    static func url(scheme: String, host: String, port: UInt16, path: String) -> URL? {
         let bare = host.trimmingCharacters(in: .whitespaces)
         guard !bare.isEmpty else { return nil }
-        let bracketed = bare.contains(":") && !bare.hasPrefix("[") ? "[\(bare)]" : bare
-        let scheme = secure ? "wss" : "ws"
         var components = URLComponents()
         components.scheme = scheme
-        components.host = bracketed
+        components.host = bare.contains(":") && !bare.hasPrefix("[") ? "[\(bare)]" : bare
         components.port = Int(port)
-        components.path = "/"
+        components.path = path
         guard let url = components.url, url.scheme == scheme, url.host != nil else { return nil }
         return url
     }
