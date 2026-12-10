@@ -39,7 +39,7 @@ use nostromo::ipc::devices::{
     hash_token, DeviceKind, DeviceRegistry, DeviceSummary, LastTransport, PairOutcomeKind, Secret,
 };
 use nostromo::ipc::peer::PeerTrust;
-use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
+use nostromo::ipc::protocol::{ClientMsg, ServerMsg, UplinkSecurity};
 use nostromo::ipc::tls::{self, TlsState};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -722,5 +722,91 @@ fn the_426_refusal_is_the_committed_bytes() {
     assert!(
         !head.contains("WWW-Authenticate"),
         "never an auth challenge"
+    );
+}
+
+// ── a satellite's link, as its own Mac is told (T2) ───────────────────────────
+
+/// Every `UplinkSecurity` value and its wire name. The `match` is exhaustive:
+/// a new value does not compile until it is named here, and then
+/// `local-uplink-security.json` must carry a frame for it (and the Mac words,
+/// `UplinkSecurityCopyTests`).
+fn uplink_security_wire_name(v: UplinkSecurity) -> &'static str {
+    match v {
+        UplinkSecurity::Pinned => "pinned",
+        UplinkSecurity::PublicRoots => "public_roots",
+        UplinkSecurity::Plaintext => "plaintext",
+        UplinkSecurity::KeyChanged => "key_changed",
+        UplinkSecurity::SecureLinkNeeded => "secure_link_needed",
+        UplinkSecurity::RestartNeeded => "restart_needed",
+        UplinkSecurity::RotationIncomplete => "rotation_incomplete",
+    }
+}
+
+const EVERY_UPLINK_SECURITY: [UplinkSecurity; 7] = [
+    UplinkSecurity::Pinned,
+    UplinkSecurity::PublicRoots,
+    UplinkSecurity::Plaintext,
+    UplinkSecurity::KeyChanged,
+    UplinkSecurity::SecureLinkNeeded,
+    UplinkSecurity::RestartNeeded,
+    UplinkSecurity::RotationIncomplete,
+];
+
+#[test]
+fn the_local_uplink_security_fixture_has_a_frame_for_every_value_and_each_round_trips() {
+    let file = json_of("local-uplink-security.json");
+    let frames = file["frames"].as_array().expect("frames");
+    let mut seen = Vec::new();
+    for frame in frames {
+        let msg: ServerMsg = serde_json::from_value(frame.clone())
+            .unwrap_or_else(|e| panic!("{frame} decodes as a ServerMsg: {e}"));
+        match &msg {
+            ServerMsg::UplinkSecurityState {
+                host,
+                uplink_security,
+                server_fingerprint,
+                seen_fingerprint,
+            } => {
+                assert_eq!(host, "kobe", "{frame}");
+                assert_eq!(
+                    frame["uplink_security"],
+                    uplink_security_wire_name(*uplink_security),
+                    "{frame}"
+                );
+                // Fingerprints only where they mean something.
+                match uplink_security {
+                    UplinkSecurity::Pinned => assert!(server_fingerprint.is_some(), "{frame}"),
+                    UplinkSecurity::PublicRoots | UplinkSecurity::Plaintext => {
+                        assert!(server_fingerprint.is_none(), "{frame}")
+                    }
+                    _ => {}
+                }
+                assert_eq!(
+                    seen_fingerprint.is_some(),
+                    *uplink_security == UplinkSecurity::KeyChanged,
+                    "seen_fingerprint is for key_changed only: {frame}"
+                );
+                seen.push(*uplink_security);
+            }
+            other => panic!("not an uplink_security_state: {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&msg).unwrap(),
+            *frame,
+            "the frame round-trips through ServerMsg"
+        );
+    }
+    for v in EVERY_UPLINK_SECURITY {
+        assert!(
+            seen.contains(&v),
+            "local-uplink-security.json has no frame for {}",
+            uplink_security_wire_name(v)
+        );
+    }
+    assert_eq!(
+        frames.len(),
+        EVERY_UPLINK_SECURITY.len(),
+        "one frame per value"
     );
 }
