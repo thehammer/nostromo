@@ -301,6 +301,32 @@ public final class HostedChatActions: ObservableObject {
         return true
     }
 
+    /// The line the pictures in the tray add to the message (`SourceHostLine`), nil when none. Shown
+    /// under the tray before Send, and the very text `send` signs.
+    public var sourceHostLine: String? {
+        SourceHostLine.sourceLine(pictures: imageTray.images, destination: host, primaryName: primaryHostName)
+    }
+
+    /// The primary's real host name, when the phone knows it. Today nothing tells it: the primary's
+    /// Welcome carries no host name and the pairing record's `name` is this phone's own. Nil makes
+    /// the source line say `the primary host`; set it only to a name the primary itself reported.
+    public var primaryHostName: String?
+
+    /// The text that would go now: the draft with the tray's source line (see `outgoingText`).
+    public var outgoingText: String {
+        Self.outgoingText(typed: draft, hasPictures: !imageTray.isEmpty, sourceLine: sourceHostLine)
+    }
+
+    /// The message text: what he typed, then `sourceLine` on its own line after it. With nothing typed
+    /// and pictures: the line alone, or, with no line, the Mac's own "(image attached)". The ONE place
+    /// the text is assembled, for the preview, the limit and the signature alike.
+    public static func outgoingText(typed: String, hasPictures: Bool, sourceLine: String?) -> String {
+        guard hasPictures else { return typed }
+        if typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return sourceLine ?? ActCopy.imageOnlyText }
+        guard let sourceLine else { return typed }
+        return typed + "\n" + sourceLine
+    }
+
     /// The reason a text cannot be sent as it is, nil when it can: not blank, at most 8,000
     /// Unicode scalars, and not a slash command (those stay on the host).
     public static func problem(with text: String) -> NotSentReason? {
@@ -413,20 +439,15 @@ public final class HostedChatActions: ObservableObject {
         let availability = canSend
         guard availability == .ok else { return .unavailable(availability) }
         let pictures = imageTray.images
-        var outgoing = text
-        if pictures.isEmpty {
-            if let problem = Self.problem(with: text) { return .invalid(problem) }
-        } else {
+        let outgoing = Self.outgoingText(typed: text, hasPictures: !pictures.isEmpty,
+                                         sourceLine: SourceHostLine.sourceLine(pictures: pictures, destination: host,
+                                                                  primaryName: primaryHostName))
+        if !pictures.isEmpty {
             let attach = attachAvailability
             guard attach == .ok else { return .imagesUnavailable(attach) }
             guard imageTray.fitsLimits else { return .picturesOverLimits }
-            // Only pictures: the message's text is the Mac's own "(image attached)".
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                outgoing = ActCopy.imageOnlyText
-            } else if let problem = Self.problem(with: text) {
-                return .invalid(problem)
-            }
         }
+        if let problem = Self.problem(with: outgoing) { return .invalid(problem) }
         // One send at a time: a second tap while the first is unlocking, signing or going out would
         // mint a second action id (at-most-once does not cover two ids).
         guard !sendInFlight else { return .busy }

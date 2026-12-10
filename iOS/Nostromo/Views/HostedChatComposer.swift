@@ -29,7 +29,10 @@ struct HostedChatComposer: View {
                                                     hasImages: !actions.imageTray.isEmpty,
                                                     picturesSendable: actions.trayProblem == nil,
                                                     sendInFlight: actions.sendInFlight,
-                                                    unlocking: actions.isUnlocking)
+                                                    unlocking: actions.isUnlocking,
+                                                    sourceLine: actions.sourceHostLine)
+        // What would go (his text and the pictures' source line): the note and the counter speak of it.
+        let outgoing = actions.outgoingText
         VStack(alignment: .leading, spacing: 4) {
             ComposerImageTray(actions: actions)
             HStack(alignment: .bottom, spacing: 8) {
@@ -50,13 +53,13 @@ struct HostedChatComposer: View {
                 .disabled(!sendEnabled)
             }
             HStack {
-                if let note = ComposerRules.note(for: actions.draft, host: host) {
+                if let note = ComposerRules.note(for: outgoing, host: host) {
                     Text(note).foregroundStyle(.red)
                 } else if let attachNotice {
                     Text(attachNotice).foregroundStyle(.red)
                 }
                 Spacer(minLength: 0)
-                if let counter = ComposerRules.counterText(for: actions.draft) {
+                if let counter = ComposerRules.counterText(for: outgoing) {
                     Text(counter).foregroundStyle(.secondary)
                 }
             }
