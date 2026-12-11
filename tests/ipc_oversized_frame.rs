@@ -210,6 +210,8 @@ async fn a_client_connecting_while_an_oversized_frame_is_retained_still_gets_a_w
         .send(ServerMsg::FredState {
             mailbox: MailboxSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         })
         .unwrap();
 

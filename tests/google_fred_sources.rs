@@ -1871,7 +1871,8 @@ async fn a_day_with_no_events_is_empty_with_a_calm_sweater() {
 }
 
 #[tokio::test]
-async fn the_calendar_asks_for_todays_window_in_the_configured_zone_with_recurrences_expanded() {
+async fn the_calendar_asks_for_eight_days_from_local_midnight_in_the_configured_zone_with_recurrences_expanded(
+) {
     let e = env(true, &[]).await;
     set_events(&e, vec![]);
     let t0 = Utc::now();
@@ -1895,7 +1896,11 @@ async fn the_calendar_asks_for_todays_window_in_the_configured_zone_with_recurre
     let max = DateTime::parse_from_rfc3339(h.param("timeMax").expect("timeMax"))
         .unwrap()
         .with_timezone(&Utc);
-    assert_eq!(max - min, ChronoDuration::hours(24), "one calendar day");
+    assert_eq!(
+        max - min,
+        ChronoDuration::days(8),
+        "eight calendar days from local midnight: today plus the invite horizon"
+    );
     // The pinned zone is at 12:00 right now, so its midnight was 12 hours ago.
     let expected_min = t0 - ChronoDuration::hours(12);
     assert!(

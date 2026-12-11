@@ -719,6 +719,8 @@ fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
             ServerMsg::FredState {
                 mailbox: MailboxSnapshot::default(),
                 calendar: CalendarSnapshot::default(),
+                needs_you: None,
+                sources: Vec::new(),
             },
         ),
         (

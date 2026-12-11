@@ -68,6 +68,11 @@ pub struct CalendarEvent {
     /// All-day events are never "now" and never the next meeting.
     #[serde(default)]
     pub is_all_day: bool,
+    /// The operator organized this event (Graph `isOrganizer`; Google: the
+    /// organizer is the operator, or the event has no attendees). Such an event
+    /// is never a pending invite.
+    #[serde(default)]
+    pub is_organizer: bool,
     /// Configured account label (multi-account mode only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -85,7 +90,12 @@ pub struct NextEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CalendarSnapshot {
+    /// Today's events.
     pub events: Vec<CalendarEvent>,
+    /// Events in the next eight days (from local midnight today) the operator
+    /// has not answered and did not organize: the "Needs you" invites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_invites: Vec<CalendarEvent>,
     pub next: Option<NextEvent>,
     /// "sage" | "amber" | "red"
     pub sweater: String,

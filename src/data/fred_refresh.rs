@@ -5,14 +5,19 @@
 //! sends the existing `WorkRefresh { fred: true }` message; the IPC server calls
 //! [`request`], which drops those two files, at most once per source every
 //! [`REQUEST_DEBOUNCE`] (a burst of Retry clicks is one refresh). [`Debounce`]
-//! is the per-source rule; per-source Retry reuses it.
+//! is the per-source rule. A client may also name one source and a reason
+//! ([`request_source`]: Retry on one source, or Fred being opened), and a wake
+//! asks every source at once, past the debounce ([`request_all_now`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tracing::debug;
+
+use crate::data::fred_needs_you::FredSourceKind;
 
 /// Fewest seconds between two accepted refresh requests of one source.
 pub const REQUEST_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -37,6 +42,11 @@ impl Debounce {
         }
     }
 
+    /// Remember `key` as asked at `now`, accepted or not asked at all.
+    pub fn record(&mut self, key: &'static str, now: Instant) {
+        self.last.insert(key, now);
+    }
+
     /// True when the request for `key` is accepted (and records it).
     pub fn allow(&mut self, key: &'static str, now: Instant) -> bool {
         match self.last.get(key) {
@@ -56,10 +66,71 @@ pub fn install(state_dir: PathBuf) {
     *DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Why a client asks for a read. `Unknown` is a newer client's reason; it is
+/// treated like `Retry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FredRefreshReason {
+    Retry,
+    Opened,
+    #[serde(other)]
+    Unknown,
+}
+
+/// The dirty file one source wakes on, and its debounce key. `None` for a
+/// source this daemon does not read (Slack has none yet).
+fn signal_of(kind: FredSourceKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        FredSourceKind::Mail => Some(("mailbox", "mailbox.dirty")),
+        FredSourceKind::Calendar => Some(("calendar", "calendar.dirty")),
+        FredSourceKind::Slack | FredSourceKind::Unknown => None,
+    }
+}
+
 /// Ask Fred's mail and calendar sources to fetch now. Returns whether a signal
 /// file was written (false when Fred is not set up in this daemon, or both
 /// sources were asked within the last [`REQUEST_DEBOUNCE`]).
 pub fn request() -> bool {
+    let now = Instant::now();
+    [FredSourceKind::Mail, FredSourceKind::Calendar]
+        .into_iter()
+        .fold(false, |written, kind| {
+            signal(kind, now, Debounced::Yes) || written
+        })
+}
+
+/// Ask one source to fetch now: the dirty file of that source only. A request
+/// within [`REQUEST_DEBOUNCE`] of that source's last accepted one is dropped
+/// (false). `now` is the caller's clock, so tests need no sleep. False too for a
+/// source this daemon does not read.
+pub fn request_source(kind: FredSourceKind, reason: FredRefreshReason, now: Instant) -> bool {
+    let written = signal(kind, now, Debounced::Yes);
+    debug!(source = ?kind, ?reason, written, "fred refresh requested");
+    written
+}
+
+/// Ask every Fred source to fetch now, whatever was asked a moment ago: the
+/// machine woke and every source is behind.
+pub fn request_all_now() -> bool {
+    let now = Instant::now();
+    [FredSourceKind::Mail, FredSourceKind::Calendar]
+        .into_iter()
+        .fold(false, |written, kind| {
+            signal(kind, now, Debounced::No) || written
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Debounced {
+    Yes,
+    No,
+}
+
+/// Write one source's dirty file, unless the debounce drops the request.
+fn signal(kind: FredSourceKind, now: Instant, debounced: Debounced) -> bool {
+    let Some((source, name)) = signal_of(kind) else {
+        return false;
+    };
     let Some(dir) = STATE_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return false;
     };
@@ -67,24 +138,28 @@ pub fn request() -> bool {
         debug!(kind = ?e.kind(), "fred refresh: cannot create the state directory");
         return false;
     }
-    let now = Instant::now();
-    let mut written = false;
-    for (source, name) in [("mailbox", "mailbox.dirty"), ("calendar", "calendar.dirty")] {
-        let accepted = DEBOUNCE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| Debounce::new(REQUEST_DEBOUNCE))
-            .allow(source, now);
-        if !accepted {
-            debug!(source, "fred refresh: debounced");
-            continue;
+    let accepted = {
+        let mut guard = DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+        let debounce = guard.get_or_insert_with(|| Debounce::new(REQUEST_DEBOUNCE));
+        match debounced {
+            Debounced::Yes => debounce.allow(source, now),
+            Debounced::No => {
+                debounce.record(source, now);
+                true
+            }
         }
-        match std::fs::write(dir.join(name), b"") {
-            Ok(()) => written = true,
-            Err(e) => debug!(kind = ?e.kind(), "fred refresh: cannot write {name}"),
+    };
+    if !accepted {
+        debug!(source, "fred refresh: debounced");
+        return false;
+    }
+    match std::fs::write(dir.join(name), b"") {
+        Ok(()) => true,
+        Err(e) => {
+            debug!(kind = ?e.kind(), "fred refresh: cannot write {name}");
+            false
         }
     }
-    written
 }
 
 #[cfg(test)]

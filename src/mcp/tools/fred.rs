@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::data::{
     fred_calendar::CalendarSnapshot,
     fred_mailbox::{AccountStatus, MailboxSnapshot},
+    fred_needs_you::{needs_you, Freshness, SourceInputs, WakeFlags},
     graph_client::DeviceFlowPrompt,
     work::model::SourceState,
 };
@@ -221,7 +222,8 @@ pub fn list_calendar_events(state: &McpSharedState, input: &CalendarEventsInput)
 /// Handle `fred.get_state()`.
 ///
 /// Returns `{ state, updated_at, reason?, auth?, unread_count,
-/// today_event_count, mailbox, calendar, mailbox_state, calendar_state }`.
+/// today_event_count, mailbox, calendar, mailbox_state, calendar_state,
+/// needs_you, sources }`.
 /// `state` is the worse of the mailbox and calendar states.
 pub fn get_state(state: &McpSharedState) -> Value {
     let mailbox_borrow = state.fred_mailbox_rx.borrow();
@@ -249,6 +251,7 @@ pub fn get_state(state: &McpSharedState) -> Value {
     } else {
         mailbox
     };
+    let (needs_you, sources) = needs_you_view(state);
     let mut out = json!({
         "state": composite,
         "updated_at": worst.updated_at,
@@ -258,6 +261,8 @@ pub fn get_state(state: &McpSharedState) -> Value {
         "calendar": calendar_events,
         "mailbox_state": mailbox_state,
         "calendar_state": calendar_state,
+        "needs_you": needs_you,
+        "sources": sources,
     });
     insert_reason_auth(&mut out, &worst);
     // Both sources' per-account status, whichever one is "worst".
@@ -271,6 +276,30 @@ pub fn get_state(state: &McpSharedState) -> Value {
         }
     }
     out
+}
+
+/// The Needs-you list (rows, badge count, summary) and each source's state in
+/// the closed vocabulary, computed by the same rules as the frame the Mac gets.
+fn needs_you_view(state: &McpSharedState) -> (Value, Value) {
+    let mailbox = state.fred_mailbox_rx.borrow();
+    let calendar = state.fred_calendar_rx.borrow();
+    let (list, sources) = needs_you(
+        &SourceInputs {
+            mailbox: mailbox.as_ref(),
+            calendar: calendar.as_ref(),
+        },
+        Utc::now(),
+        &WakeFlags::default(),
+        &Freshness::default(),
+    );
+    (
+        json!({
+            "rows": ser(&list.rows),
+            "count": list.count,
+            "summary": list.summary,
+        }),
+        ser(&sources),
+    )
 }
 
 fn insert_reason_auth(out: &mut Value, view: &SourceView) {

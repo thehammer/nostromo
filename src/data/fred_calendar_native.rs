@@ -43,6 +43,7 @@ struct GraphEvent {
     location: Option<GraphLocation>,
     online_meeting: Option<GraphOnlineMeeting>,
     organizer: Option<GraphOrganizer>,
+    is_organizer: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +236,8 @@ impl FredCalendarNativeSource {
                 _ = tokio::time::sleep(wait) => {}
                 _ = dirty.recv() => {
                     debug!("calendar dirty signal received");
+                    // N queued signals are one read, not N.
+                    while dirty.try_recv().is_ok() {}
                 }
             }
         }
@@ -282,16 +285,13 @@ impl FredCalendarNativeSource {
             }
         }
 
-        let (window_start, window_end) = self.today_window_now();
-        let path = calendar_view_path(window_start, window_end);
+        let window = self.read_window_now();
+        let path = calendar_view_path(window.start, window.end);
         match graph.get_paged::<GraphEvent>(&path).await {
             Ok(events) => {
                 debug!(count = events.len(), "calendar fetch received");
                 backoff.succeeded();
-                (
-                    build_snapshot(events, Utc::now(), (window_start, window_end)),
-                    None,
-                )
+                (build_snapshot(events, Utc::now(), window), None)
             }
             Err(e) => {
                 warn!(
@@ -304,11 +304,11 @@ impl FredCalendarNativeSource {
         }
     }
 
-    fn today_window_now(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+    fn read_window_now(&self) -> ReadWindow {
         let now = Utc::now();
         match self.timing.day_offset {
-            Some(offset) => today_window(now, &offset),
-            None => today_window(now, &chrono::Local),
+            Some(offset) => read_window(now, &offset),
+            None => read_window(now, &chrono::Local),
         }
     }
 }
@@ -324,6 +324,78 @@ pub fn today_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> (DateTime<Utc>
         local_midnight(today, tz, now),
         local_midnight(tomorrow, tz, now + ChronoDuration::hours(24)),
     )
+}
+
+/// Days of invites one calendar read covers, from local midnight today.
+pub const INVITE_HORIZON_DAYS: i64 = 8;
+
+/// The one window a calendar read covers: today (what `events` shows) and the
+/// next days (what `pending_invites` looks at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadWindow {
+    /// Local midnight today.
+    pub start: DateTime<Utc>,
+    /// The next local midnight: today's events end here.
+    pub today_end: DateTime<Utc>,
+    /// Local midnight [`INVITE_HORIZON_DAYS`] days after today's.
+    pub end: DateTime<Utc>,
+    /// Today's local date.
+    pub today: NaiveDate,
+    /// The first local date after the window.
+    pub last: NaiveDate,
+}
+
+/// `[midnight today, +8 days)` in `tz`, with the end of today marked.
+pub fn read_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> ReadWindow {
+    let (start, today_end) = today_window(now, tz);
+    let today = now.with_timezone(tz).date_naive();
+    let last = today
+        .checked_add_signed(ChronoDuration::days(INVITE_HORIZON_DAYS))
+        .unwrap_or(today);
+    ReadWindow {
+        start,
+        today_end,
+        end: local_midnight(last, tz, now + ChronoDuration::days(INVITE_HORIZON_DAYS)),
+        today,
+        last,
+    }
+}
+
+impl ReadWindow {
+    /// Does the event belong to today's list? A timed event overlaps today's
+    /// local day; an all-day event (midnight-to-midnight dates, no zone) covers
+    /// today's date.
+    pub fn shows_today(&self, ev: &CalendarEvent) -> bool {
+        let Some(start) = ev.start else { return false };
+        if ev.is_all_day {
+            let first = start.date_naive();
+            let after = ev
+                .end
+                .map(|e| e.date_naive())
+                .filter(|e| *e > first)
+                .unwrap_or_else(|| first.succ_opt().unwrap_or(first));
+            return first <= self.today && self.today < after;
+        }
+        let end = ev.end.unwrap_or(start);
+        end > self.start && start < self.today_end
+    }
+
+    /// R2 for one event as a source sees it: it starts inside the window, the
+    /// operator did not organize it, it is not cancelled, and he has not
+    /// answered. Both calendar sources use this one rule for `pending_invites`.
+    pub fn is_pending_invite(&self, ev: &CalendarEvent) -> bool {
+        let Some(start) = ev.start else { return false };
+        let inside = if ev.is_all_day {
+            start.date_naive() >= self.today && start.date_naive() < self.last
+        } else {
+            start >= self.start && start < self.end
+        };
+        inside
+            && !ev.is_organizer
+            && !ev.is_cancelled
+            && ev.status != "cancelled"
+            && matches!(ev.response_status.as_str(), "notResponded" | "none")
+    }
 }
 
 /// Midnight starting `date` in `tz`. A zone where midnight does not exist (a
@@ -347,7 +419,7 @@ fn local_midnight<Tz: TimeZone>(
 fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     // Plain calendarView (not delta) returns expanded instances with correct dates.
     format!(
-        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay&$top=50",
+        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top=100",
         start.format("%Y-%m-%dT%H:%M:%SZ"),
         end.format("%Y-%m-%dT%H:%M:%SZ"),
     )
@@ -369,9 +441,9 @@ fn non_empty(s: Option<String>) -> Option<String> {
 fn build_snapshot(
     raw_events: Vec<GraphEvent>,
     now: DateTime<Utc>,
-    window: (DateTime<Utc>, DateTime<Utc>),
+    window: ReadWindow,
 ) -> CalendarSnapshot {
-    let mut events: Vec<CalendarEvent> = raw_events
+    let all: Vec<CalendarEvent> = raw_events
         .into_iter()
         .filter_map(|ev| {
             let start = ev
@@ -388,16 +460,6 @@ fn build_snapshot(
             // Skip events with no parseable start time.
             let start_at = start?;
             let is_all_day = ev.is_all_day == Some(true);
-
-            // Defensive: calendarView is already today-only, but drop anything
-            // that does not overlap today's window. (All-day events carry
-            // midnight-to-midnight times in the event's own zone: trust Graph.)
-            if !is_all_day {
-                let end_at = end.unwrap_or(start_at);
-                if end_at <= window.0 || start_at >= window.1 {
-                    return None;
-                }
-            }
 
             // calendarView returns expanded instances; subjects are always present.
             // Use "(no title)" as a safe fallback for the rare null case.
@@ -451,13 +513,25 @@ fn build_snapshot(
                 is_cancelled,
                 response_status: response,
                 is_all_day,
+                is_organizer: ev.is_organizer == Some(true),
                 account: None,
                 dedupe_key: None,
             })
         })
         .collect();
 
-    // Sort by start time ascending (then end, so the order is deterministic).
+    // One read covers eight days: today's list and the pending invites are
+    // both cut out of it, each sorted by start (then end, for a stable order).
+    let mut pending_invites: Vec<CalendarEvent> = all
+        .iter()
+        .filter(|ev| window.is_pending_invite(ev))
+        .cloned()
+        .collect();
+    pending_invites.sort_by_key(|ev| (ev.start, ev.end));
+    let mut events: Vec<CalendarEvent> = all
+        .into_iter()
+        .filter(|ev| window.shows_today(ev))
+        .collect();
     events.sort_by_key(|ev| (ev.start, ev.end));
 
     let (next_event, sweater) = next_and_sweater(&events, now);
@@ -469,6 +543,7 @@ fn build_snapshot(
     };
     CalendarSnapshot {
         events,
+        pending_invites,
         next: next_event,
         sweater,
         stale: false,
