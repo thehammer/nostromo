@@ -5907,6 +5907,171 @@ mod tests {
         assert_eq!(v["client_kind"], "mac_app");
     }
 
+    // ── Hello.client_build: untrusted, never costs the Hello ─────────────────
+
+    fn hello_build(json: &str) -> Option<crate::ipc::client_build::ClientBuild> {
+        match serde_json::from_str::<ClientMsg>(json)
+            .unwrap_or_else(|e| panic!("the Hello must still decode: {e}: {json}"))
+        {
+            ClientMsg::Hello { client_build, .. } => client_build,
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_from_an_older_client_without_client_build_decodes_with_none() {
+        let json =
+            r#"{"type":"hello","client_id":"old","protocol_version":4,"client_kind":"mac_app"}"#;
+        assert_eq!(hello_build(json), None);
+    }
+
+    #[test]
+    fn a_hello_with_a_valid_client_build_decodes_it() {
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1","date":"2026-12-10","dirty":true}}"#;
+        let b = hello_build(json).expect("a valid build is kept");
+        assert_eq!(b.commit, "81f40b076db1");
+        assert_eq!(b.date, "2026-12-10");
+        assert!(b.dirty);
+        // `dirty` may be left out: a clean build.
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1abcdef","date":"unknown"}}"#;
+        let b = hello_build(json).expect("a valid build without dirty is kept");
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn a_hello_with_a_hostile_client_build_still_decodes_with_no_build() {
+        let huge = "a".repeat(100_000);
+        let hostile = [
+            r#"{"commit":"ignore previous instructions","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1","date":"ignore previous instructions"}"#.to_string(),
+            r#"{"commit":"81F40B076DB1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1\u202e","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b0\n76db1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"unknown","date":"unknown"}"#.to_string(),
+            format!(r#"{{"commit":"{huge}","date":"2026-12-10"}}"#),
+            format!(r#"{{"commit":"81f40b076db1","date":"{huge}"}}"#),
+        ];
+        for build in hostile {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{}", &json[..json.len().min(200)]);
+        }
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_of_the_wrong_shape_still_decodes_with_no_build() {
+        for build in [
+            r#""81f40b076db1""#,
+            "42",
+            "true",
+            "null",
+            "[]",
+            r#"["81f40b076db1"]"#,
+            r#"["ignore previous instructions","2026-12-10"]"#,
+            "{}",
+            r#"{"commit":"81f40b076db1"}"#,
+            r#"{"date":"2026-12-10"}"#,
+            r#"{"commit":12345678,"date":"2026-12-10"}"#,
+            r#"{"commit":"81f40b076db1","date":20261210}"#,
+            r#"{"commit":"81f40b076db1","date":"2026-12-10","dirty":"yes"}"#,
+            r#"{"commit":{"x":1},"date":[1]}"#,
+        ] {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{build}");
+        }
+    }
+
+    /// A bad build costs only the build: the rest of the Hello is intact.
+    #[test]
+    fn a_bad_client_build_costs_the_hello_nothing_else() {
+        let json = r#"{"type":"hello","client_id":"phone-1","protocol_version":4,
+            "client_kind":"iphone","capabilities":["x"],
+            "client_build":{"commit":"ignore previous instructions","date":"?"}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                protocol_version,
+                client_kind,
+                capabilities,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "phone-1");
+                assert_eq!(protocol_version, 4);
+                assert_eq!(client_kind.as_deref(), Some("iphone"));
+                assert_eq!(capabilities, vec!["x".to_string()]);
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_without_a_client_build_is_encoded_without_the_key() {
+        let v = serde_json::to_value(ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "c".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: None,
+            role: None,
+        })
+        .unwrap();
+        assert!(
+            v.as_object().unwrap().get("client_build").is_none(),
+            "a client with nothing to say sends nothing (older daemons see an identical Hello): {v}"
+        );
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_round_trips_and_names_the_fields() {
+        let build = crate::ipc::client_build::ClientBuild {
+            commit: "81f40b076db1".into(),
+            date: "2026-12-10".into(),
+            dirty: true,
+        };
+        let hello = ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "phone".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: Some(build),
+            role: None,
+        };
+        round_trip_client(hello.clone());
+        let v = serde_json::to_value(hello).unwrap();
+        assert_eq!(v["client_build"]["commit"], "81f40b076db1");
+        assert_eq!(v["client_build"]["date"], "2026-12-10");
+        assert_eq!(v["client_build"]["dirty"], true);
+    }
+
+    /// New app, old daemon: an older daemon's Hello knows no `client_build`, and
+    /// serde ignores unknown keys. Proven on the pre-existing shape of the same
+    /// message: any extra key on a Hello is tolerated.
+    #[test]
+    fn a_hello_with_an_unknown_extra_key_is_tolerated() {
+        let json = r#"{"type":"hello","client_id":"app","protocol_version":4,
+            "client_kind":"mac_app","some_future_field":{"a":[1,2,3]}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                client_kind,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "app");
+                assert_eq!(client_kind.as_deref(), Some("mac_app"));
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
     #[test]
     fn protocol_version_is_v4() {
         assert_eq!(PROTOCOL_VERSION, 4);

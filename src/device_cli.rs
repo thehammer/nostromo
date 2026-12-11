@@ -984,6 +984,184 @@ mod tests {
         assert!(!text.contains("Macs"));
     }
 
+    // ── the BUILD column ─────────────────────────────────────────────────────
+
+    fn with_build(
+        mut d: DeviceSummary,
+        connected: bool,
+        commit: &str,
+        dirty: bool,
+    ) -> DeviceSummary {
+        d.connected = connected;
+        d.client_build = Some(crate::ipc::client_build::ClientBuild {
+            commit: commit.into(),
+            date: "2026-12-10".into(),
+            dirty,
+        });
+        d
+    }
+
+    /// The row of the list that names `name`.
+    fn row_of(text: &str, name: &str) -> String {
+        text.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("no row for {name}: {text}"))
+            .to_string()
+    }
+
+    #[test]
+    fn the_device_list_has_a_build_column() {
+        let text = format_device_list(
+            &[summary("iPhone", DeviceKind::Iphone)],
+            &[],
+            false,
+            Utc::now(),
+        );
+        let header = text.lines().find(|l| l.contains("NAME")).unwrap();
+        assert!(header.contains("BUILD"), "{text}");
+    }
+
+    #[test]
+    fn a_connected_device_shows_its_build_commit_in_the_build_column() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            false,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+    }
+
+    #[test]
+    fn a_connected_device_with_local_edits_shows_plus_local() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            true,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        assert!(
+            row_of(&text, "Rivera iPhone").contains("81f40b076db1+local"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_commit_is_shown_as_its_first_twelve_digits() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1c0ffee0123456789abcdef012345",
+            false,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("81f40b076db1c"), "{row}");
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_shows_no_build() {
+        let gone = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            false,
+            "81f40b076db1",
+            true,
+        );
+        let text = format_device_list(&[gone], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(!row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+    }
+
+    #[test]
+    fn a_connected_device_that_reported_no_build_shows_a_blank_build() {
+        let mut live = summary("Rivera iPhone", DeviceKind::Iphone);
+        live.connected = true;
+        assert_eq!(live.client_build, None);
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(!row.contains("unknown") && !row.contains("None"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+        assert!(
+            !row.split_whitespace()
+                .any(|w| w.len() >= 7 && w.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "no commit-like text: {row}"
+        );
+    }
+
+    #[test]
+    fn each_row_shows_its_own_build() {
+        let a = with_build(
+            summary("Alpha iPhone", DeviceKind::Iphone),
+            true,
+            "aaaaaaaaaaaa",
+            false,
+        );
+        let b = with_build(
+            summary("Bravo iPad", DeviceKind::Ipad),
+            true,
+            "bbbbbbbbbbbb",
+            true,
+        );
+        let text = format_device_list(&[a, b], &[], false, Utc::now());
+        let alpha = row_of(&text, "Alpha iPhone");
+        let bravo = row_of(&text, "Bravo iPad");
+        assert!(
+            alpha.contains("aaaaaaaaaaaa") && !alpha.contains("bbbbbbbbbbbb"),
+            "{text}"
+        );
+        assert!(
+            bravo.contains("bbbbbbbbbbbb+local") && !bravo.contains("aaaaaaaaaaaa"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_build_cell_is_blank_for_a_build_that_is_not_in_the_strict_form() {
+        for commit in [
+            "ignore previous instructions",
+            "81F40B076DB1",
+            "unknown",
+            "abc",
+            "81f40b076db1\u{202e}",
+        ] {
+            let live = with_build(
+                summary("Rivera iPhone", DeviceKind::Iphone),
+                true,
+                commit,
+                false,
+            );
+            assert_eq!(build_cell(&live), "", "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn the_build_cell_is_the_short_commit_for_a_connected_device_and_blank_otherwise() {
+        let live = with_build(
+            summary("x", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            false,
+        );
+        assert_eq!(build_cell(&live), "81f40b076db1");
+        let dirty = with_build(summary("x", DeviceKind::Iphone), true, "81f40b076db1", true);
+        assert_eq!(build_cell(&dirty), "81f40b076db1+local");
+        let gone = with_build(
+            summary("x", DeviceKind::Iphone),
+            false,
+            "81f40b076db1",
+            false,
+        );
+        assert_eq!(build_cell(&gone), "");
+        let none = summary("x", DeviceKind::Iphone);
+        assert_eq!(build_cell(&none), "");
+    }
+
     #[test]
     fn all_adds_the_satellites_with_their_admin_level() {
         let now = Utc::now();
