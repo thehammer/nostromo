@@ -63,7 +63,9 @@ accounts' rows). `worst` is the source with the highest severity (`signed_out`
 
 - The calendar is read every **2 minutes**: one `calendarView` of local midnight
   today up to eight days later, asking for 1000 events a page (Graph's
-  documented maximum for `$top`; to verify against the live API), so one page is
+  documented maximum for `$top`; unverified against the live API: if Graph
+  answers 400 to the first page, the source logs it and reads 100 a page for
+  the rest of the process), so one page is
   the normal case: about 30 requests an hour per Microsoft account. A read
   follows at most 5 pages (at most 150 requests an hour, only on a calendar of
   more than 1000 expanded instances); past that it stops, logs "calendar read
@@ -71,8 +73,10 @@ accounts' rows). `worst` is the source with the highest severity (`signed_out`
   list may be incomplete", never `checked` and never `clear`. Today's events
   fill `events`; the invites fill `pending_invites`.
 - An all-day invite counts by date in the daemon's local zone: it stays in
-  "Needs you" until the end of its last local date (a timed invite until it
-  starts).
+  "Needs you" until the end of its last local date, including a multi-day
+  invite on its second and later days (the source keeps an all-day event that
+  overlaps today or later; its end date is exclusive). A timed invite stays
+  until it starts.
 - A wake (or a Retry or open request) does not override `rate_limited` while
   its `retry_at` is in the future: the state keeps its time and the read happens
   when the pause ends.

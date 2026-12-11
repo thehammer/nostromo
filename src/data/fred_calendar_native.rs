@@ -88,6 +88,9 @@ const RETRY_WHILE_EMPTY: Duration = Duration::from_secs(5);
 
 pub struct FredCalendarNativeSource {
     timing: FredTiming,
+    /// Set once Graph has refused [`CALENDAR_PAGE_SIZE`] with a 400 and the
+    /// read succeeded at [`FALLBACK_PAGE_SIZE`]: later reads start there.
+    small_pages: std::sync::atomic::AtomicBool,
 }
 
 impl FredCalendarNativeSource {
@@ -115,6 +118,7 @@ impl FredCalendarNativeSource {
             };
             let source = FredCalendarNativeSource {
                 timing: FredTiming::default(),
+                small_pages: Default::default(),
             };
             source.start(graph, tx, dirty_rx);
         });
@@ -143,7 +147,11 @@ impl FredCalendarNativeSource {
         dirty_rx: mpsc::UnboundedReceiver<()>,
     ) -> watch::Receiver<Option<CalendarSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        FredCalendarNativeSource { timing }.start(graph, tx, dirty_rx);
+        FredCalendarNativeSource {
+            timing,
+            small_pages: Default::default(),
+        }
+        .start(graph, tx, dirty_rx);
         rx
     }
 
@@ -286,11 +294,35 @@ impl FredCalendarNativeSource {
         }
 
         let window = self.read_window_now();
-        let path = calendar_view_path(window.start, window.end);
-        match graph
+        let used_small = self.small_pages.load(std::sync::atomic::Ordering::Relaxed);
+        let size = if used_small {
+            FALLBACK_PAGE_SIZE
+        } else {
+            CALENDAR_PAGE_SIZE
+        };
+        let path = calendar_view_path(window.start, window.end, size);
+        let mut result = graph
             .get_paged_capped::<GraphEvent>(&path, MAX_CALENDAR_PAGES)
-            .await
-        {
+            .await;
+        // The documented maximum page size is unverified against the live
+        // API: if Graph refuses it with a 400, read at the old size, and keep
+        // it for the rest of the process once that works.
+        if !used_small && is_bad_request(&result) {
+            warn!(
+                fetcher = "calendar",
+                class = "http_4xx",
+                "calendar page size refused; retrying with the smaller page"
+            );
+            let retry_path = calendar_view_path(window.start, window.end, FALLBACK_PAGE_SIZE);
+            result = graph
+                .get_paged_capped::<GraphEvent>(&retry_path, MAX_CALENDAR_PAGES)
+                .await;
+            if result.is_ok() {
+                self.small_pages
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        match result {
             Ok((events, more)) => {
                 debug!(count = events.len(), "calendar fetch received");
                 backoff.succeeded();
@@ -340,6 +372,9 @@ pub fn today_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> (DateTime<Utc>
 /// `$top` is 1000 (to verify against the live API), so eight days of expanded
 /// instances are normally one request.
 pub const CALENDAR_PAGE_SIZE: usize = 1000;
+
+/// The page size used when Graph answers 400 to [`CALENDAR_PAGE_SIZE`].
+pub const FALLBACK_PAGE_SIZE: usize = 100;
 
 /// Pages one calendar read may follow before it stops and says the list may be
 /// incomplete.
@@ -418,13 +453,22 @@ impl ReadWindow {
         (events, pending_invites)
     }
 
-    /// R2 for one event as a source sees it: it starts inside the window, the
+    /// R2 for one event as a source sees it: it starts inside the window (an all-day one: overlaps today or later), the
     /// operator did not organize it, it is not cancelled, and he has not
     /// answered. Both calendar sources use this one rule for `pending_invites`.
     pub fn is_pending_invite(&self, ev: &CalendarEvent) -> bool {
         let Some(start) = ev.start else { return false };
         let inside = if ev.is_all_day {
-            start.date_naive() >= self.today && start.date_naive() < self.last
+            // Overlaps today or later within the window. The end date is
+            // exclusive (the next day's midnight) in both Graph and Google; a
+            // missing or non-later end counts as one day.
+            let first = start.date_naive();
+            let after = ev
+                .end
+                .map(|e| e.date_naive())
+                .filter(|e| *e > first)
+                .unwrap_or_else(|| first.succ_opt().unwrap_or(first));
+            first < self.last && after > self.today
         } else {
             start >= self.start && start < self.end
         };
@@ -454,10 +498,17 @@ fn local_midnight<Tz: TimeZone>(
     fallback
 }
 
-fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
+fn is_bad_request<T>(result: &Result<T, anyhow::Error>) -> bool {
+    result.as_ref().err().is_some_and(|e| {
+        e.downcast_ref::<crate::data::graph_client::GraphHttpError>()
+            .is_some_and(|h| h.status == reqwest::StatusCode::BAD_REQUEST)
+    })
+}
+
+fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>, page_size: usize) -> String {
     // Plain calendarView (not delta) returns expanded instances with correct dates.
     format!(
-        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top={CALENDAR_PAGE_SIZE}",
+        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top={page_size}",
         start.format("%Y-%m-%dT%H:%M:%SZ"),
         end.format("%Y-%m-%dT%H:%M:%SZ"),
     )
@@ -580,5 +631,49 @@ fn build_snapshot(
         auth_prompt: None,
         retry_at: None,
         accounts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    /// A three-day all-day invite, 12-10 to 12-12: Graph's end is the
+    /// exclusive next-day midnight.
+    fn trip() -> GraphEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "trip",
+            "subject": "Offsite",
+            "isAllDay": true,
+            "isOrganizer": false,
+            "responseStatus": {"response": "notResponded"},
+            "start": {"dateTime": "2026-12-10T00:00:00.0000000"},
+            "end": {"dateTime": "2026-12-13T00:00:00.0000000"},
+        }))
+        .unwrap()
+    }
+
+    fn kept(tz: FixedOffset, y: i32, m: u32, d: u32, h: u32) -> bool {
+        let now = tz
+            .with_ymd_and_hms(y, m, d, h, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        !build_snapshot(vec![trip()], now, read_window(now, &tz))
+            .pending_invites
+            .is_empty()
+    }
+
+    #[test]
+    fn a_multi_day_all_day_invite_stays_through_its_last_local_date() {
+        for tz in [
+            FixedOffset::west_opt(6 * 3600).unwrap(),
+            FixedOffset::east_opt(9 * 3600).unwrap(),
+        ] {
+            assert!(kept(tz, 2026, 12, 10, 12), "first day");
+            assert!(kept(tz, 2026, 12, 11, 12), "middle day");
+            assert!(kept(tz, 2026, 12, 12, 23), "last day, 23:00");
+            assert!(!kept(tz, 2026, 12, 13, 0), "gone once the 13th starts");
+        }
     }
 }

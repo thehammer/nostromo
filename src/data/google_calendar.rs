@@ -424,4 +424,35 @@ mod tests {
         );
         assert_eq!(response_status(&event("{}")), "organizer");
     }
+
+    #[test]
+    fn a_multi_day_all_day_invite_stays_through_its_last_local_date() {
+        use chrono::{FixedOffset, TimeZone};
+        // Google's all-day end date is exclusive: 12-10 to 12-12 ends on 12-13.
+        let trip = || {
+            event(
+                r#"{"id":"trip","summary":"Offsite","organizer":{"email":"o@x.com"},
+                "attendees":[{"email":"me@x.com","self":true,"responseStatus":"needsAction"}],
+                "start":{"date":"2026-12-10"},"end":{"date":"2026-12-13"}}"#,
+            )
+        };
+        let kept = |tz: FixedOffset, d: u32, h: u32| {
+            let now = tz
+                .with_ymd_and_hms(2026, 12, d, h, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc);
+            !build_snapshot(vec![trip()], now, read_window(now, &tz))
+                .pending_invites
+                .is_empty()
+        };
+        for tz in [
+            FixedOffset::west_opt(6 * 3600).unwrap(),
+            FixedOffset::east_opt(9 * 3600).unwrap(),
+        ] {
+            assert!(kept(tz, 10, 12), "first day");
+            assert!(kept(tz, 11, 12), "middle day");
+            assert!(kept(tz, 12, 23), "last day, 23:00");
+            assert!(!kept(tz, 13, 0), "gone once the 13th starts");
+        }
+    }
 }

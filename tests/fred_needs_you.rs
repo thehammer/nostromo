@@ -31,7 +31,8 @@ use nostromo::config::{Config, FredAccount, FredProvider};
 use nostromo::data::fred_accounts::{merge_calendars, merge_mailboxes};
 use nostromo::data::fred_calendar::{CalendarEvent, CalendarSnapshot};
 use nostromo::data::fred_calendar_native::{
-    FredCalendarNativeSource, CALENDAR_PAGE_SIZE, INCOMPLETE_REASON, MAX_CALENDAR_PAGES,
+    read_window, FredCalendarNativeSource, CALENDAR_PAGE_SIZE, INCOMPLETE_REASON,
+    MAX_CALENDAR_PAGES,
 };
 use nostromo::data::fred_mailbox::{MailboxItem, MailboxSnapshot};
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming, CALENDAR_POLL};
@@ -89,6 +90,8 @@ struct Fake {
     /// Number every answer ("read-N" for the N-th request) so a test can tell
     /// WHICH read a published snapshot came from, whatever the scheduling.
     stamp_reads: AtomicBool,
+    /// `calendarView` answers 400 to `$top=1000` (and 200 to a smaller page).
+    refuse_big_pages: AtomicBool,
 }
 
 /// A calendar that answers one event per page, linking each page to the next
@@ -254,6 +257,14 @@ async fn env(vip_senders: &[&str]) -> Env {
                 .push(request.url.to_string());
             if calendar_fake.fail_calendar.load(SeqCst) {
                 return server_error();
+            }
+            let asked_top = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key == "$top")
+                .map(|(_, value)| value.into_owned());
+            if calendar_fake.refuse_big_pages.load(SeqCst) && asked_top.as_deref() == Some("1000") {
+                return ResponseTemplate::new(400).set_body_string("bad request");
             }
             let paged = calendar_fake.paged_calendar.lock().unwrap().clone();
             if let Some(paged) = paged {
@@ -1983,18 +1994,65 @@ fn an_all_day_invite_for_today_is_listed_all_day_and_gone_once_the_local_date_ch
     assert!(!listed(&today, local(&ct(), 2026, 12, 12, 0, 30, 0), &ct()));
 }
 
+/// Is the invite shown at `seen_at`, having first passed the calendar
+/// sources' read window (`ReadWindow::split`, shared by Graph and Google)?
+fn listed_through_source(
+    invite: &CalendarEvent,
+    seen_at: DateTime<Utc>,
+    tz: &impl TimeZone,
+) -> bool {
+    let (_, kept) = read_window(seen_at, tz).split(vec![invite.clone()]);
+    !listed_invites(kept, seen_at, tz).is_empty()
+}
+
 #[test]
 fn a_three_day_all_day_invite_is_listed_through_its_last_local_date() {
     // 12-10, 12-11 and 12-12: Graph's end is midnight on 12-13.
     let trip = all_day_invite("trip", (2026, 12, 10), 3);
 
-    assert!(listed(&trip, local(&ct(), 2026, 12, 9, 12, 0, 0), &ct()));
-    assert!(listed(&trip, local(&ct(), 2026, 12, 11, 12, 0, 0), &ct()));
-    assert!(listed(&trip, local(&ct(), 2026, 12, 12, 23, 59, 59), &ct()));
-    assert!(
-        !listed(&trip, local(&ct(), 2026, 12, 13, 0, 30, 0), &ct()),
-        "gone after its last local date ends"
-    );
+    for tz in [ct(), jst()] {
+        assert!(listed_through_source(
+            &trip,
+            local(&tz, 2026, 12, 9, 12, 0, 0),
+            &tz
+        ));
+        assert!(listed_through_source(
+            &trip,
+            local(&tz, 2026, 12, 10, 12, 0, 0),
+            &tz
+        ));
+        assert!(listed_through_source(
+            &trip,
+            local(&tz, 2026, 12, 11, 12, 0, 0),
+            &tz
+        ));
+        assert!(listed_through_source(
+            &trip,
+            local(&tz, 2026, 12, 12, 23, 0, 0),
+            &tz
+        ));
+        assert!(
+            !listed_through_source(&trip, local(&tz, 2026, 12, 13, 0, 30, 0), &tz),
+            "gone after its last local date ends"
+        );
+    }
+}
+
+#[test]
+fn a_single_day_all_day_invite_through_the_source_is_gone_once_its_date_is_over() {
+    let today = all_day_invite("today", (2026, 12, 11), 1);
+    let tz = ct();
+
+    assert!(listed_through_source(
+        &today,
+        local(&tz, 2026, 12, 11, 23, 0, 0),
+        &tz
+    ));
+    assert!(!listed_through_source(
+        &today,
+        local(&tz, 2026, 12, 12, 0, 30, 0),
+        &tz
+    ));
 }
 
 #[test]
@@ -2488,4 +2546,36 @@ fn encoding_a_needs_you_snapshot_still_writes_rows_count_and_summary() {
         encoded,
         json!({ "rows": [], "count": 0, "summary": "unknown" })
     );
+}
+
+fn top_of(url: &str) -> Option<String> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "$top")
+        .map(|(_, value)| value.into_owned())
+}
+
+#[tokio::test]
+async fn a_calendar_refused_the_big_page_size_falls_back_to_100_once_and_stays_there() {
+    let e = env(&[]).await;
+    e.fake.refuse_big_pages.store(true, SeqCst);
+    let (mut cal_rx, _c) = spawn_calendar(&e, timing(Duration::from_millis(300)));
+    let first_read = first(&mut cal_rx, "the first read", |s| is_ok_state(s.state)).await;
+    assert!(
+        first_read.error.is_none(),
+        "the calendar is not in error after the fallback"
+    );
+
+    let tops: Vec<_> = e.fake.calendar_urls().iter().map(|u| top_of(u)).collect();
+    assert_eq!(
+        tops,
+        vec![Some("1000".to_owned()), Some("100".to_owned())],
+        "one refused try, then the smaller page"
+    );
+
+    // The next read goes straight to the smaller page.
+    until("a second read", || e.fake.calendar_reads() >= 3).await;
+    let tops: Vec<_> = e.fake.calendar_urls().iter().map(|u| top_of(u)).collect();
+    assert_eq!(tops[2], Some("100".to_owned()));
 }

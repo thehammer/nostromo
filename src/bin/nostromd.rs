@@ -32,7 +32,7 @@ use nostromo::{
         fred_calendar::CalendarSnapshot,
         fred_calendar_native::FredCalendarNativeSource,
         fred_mailbox::MailboxSnapshot,
-        fred_mailbox_native::{FredMailboxNativeSource, FredTiming},
+        fred_mailbox_native::FredMailboxNativeSource,
         fred_needs_you::{self, Freshness, SourceInputs, WakeFlags},
         fred_wake,
         perri_pr::PrSnapshots,
@@ -1755,7 +1755,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
             calendar_rx,
             self.republish_rx.clone(),
             fred_wake::subscribe(),
-            Freshness::for_mail_poll(FredTiming::default().mailbox_poll),
+            Freshness::daemon(),
             fred_needs_you::daemon_wake_flags(),
         ));
     }
@@ -2200,6 +2200,72 @@ mod tests {
         assert!(
             matches!(next_frame(&mut rx).await, ServerMsg::FredState { mailbox, .. } if mailbox.unread_count == 3),
             "a republish request must re-send FredState without waiting for the source"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mcp_state_reads_the_wake_flags_the_broadcaster_published() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let (_mailbox_tx, mailbox_rx) = watch::channel(None::<MailboxSnapshot>);
+        let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
+        let (_republish_tx, republish_rx) = watch::channel(0u64);
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        tokio::spawn(run_fred_broadcaster(
+            tx.clone(),
+            mailbox_rx,
+            calendar_rx,
+            republish_rx,
+            wake_rx,
+            Freshness::daemon(),
+            fred_needs_you::daemon_wake_flags(),
+        ));
+        // The MCP state is built the way the daemon builds it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = DaemonMcpBackend {
+            pane_registry: Arc::new(Mutex::new(
+                nostromo::ipc::pane_registry::PaneRegistry::with_store_path(
+                    dir.path().join("panes.json"),
+                ),
+            )),
+            session_mgr: Arc::new(Mutex::new(nostromo::ipc::SessionManager::with_store_path(
+                dir.path().join("sessions.json"),
+            ))),
+            broadcast_tx: tx,
+            perri: Default::default(),
+            decisions: Default::default(),
+            tickets: Default::default(),
+            tracker: Default::default(),
+            terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
+        };
+        let state = McpSharedState::for_daemon_with_sources(
+            backend,
+            nostromo::mcp::DaemonSources {
+                perri_queue_rx: watch::channel(None).1,
+                perri_pr_rx: watch::channel(nostromo::data::perri_pr::no_prs()).1,
+                mother: nostromo::mother::JobsFeed::new(),
+                fred_mailbox_rx: watch::channel(None).1,
+                fred_calendar_rx: watch::channel(None).1,
+                teri_todos_rx: watch::channel(None).1,
+                work_hub: None,
+                huey: None,
+                huey_rx: watch::channel(nostromo::huey::HueyView::default()).1,
+                enabled_agents: nostromo::agents::EnabledAgents::all(),
+            },
+        );
+
+        next_frame(&mut rx).await;
+        assert_eq!(
+            fred_needs_you::read_wake_flags(&state.fred_waking),
+            WakeFlags::default()
+        );
+
+        wake_tx.send_modify(|g| *g += 1);
+        next_frame(&mut rx).await;
+        assert_eq!(
+            fred_needs_you::read_wake_flags(&state.fred_waking),
+            WakeFlags::all(),
+            "after a wake the MCP state holds the flags the broadcaster used"
         );
     }
 

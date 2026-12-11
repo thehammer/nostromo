@@ -251,6 +251,12 @@ pub struct Freshness {
 }
 
 impl Freshness {
+    /// The windows the daemon uses for the frame and for `fred.get_state`: one
+    /// value, so the two cannot drift.
+    pub fn daemon() -> Self {
+        Self::for_mail_poll(crate::data::fred_mailbox_native::FredTiming::default().mailbox_poll)
+    }
+
     /// The mail window follows its poll: three polls, but at least two minutes.
     pub fn for_mail_poll(mail_poll: std::time::Duration) -> Self {
         let three = Duration::from_std(mail_poll * 3).unwrap_or(Duration::minutes(2));

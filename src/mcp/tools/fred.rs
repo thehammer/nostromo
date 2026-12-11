@@ -290,7 +290,7 @@ fn needs_you_view(state: &McpSharedState) -> (Value, Value) {
         },
         Utc::now(),
         &read_wake_flags(&state.fred_waking),
-        &Freshness::default(),
+        &Freshness::daemon(),
     );
     (
         json!({
