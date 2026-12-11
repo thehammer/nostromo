@@ -355,19 +355,7 @@ fn build_snapshot(
         })
         .collect();
 
-    // One read covers eight days: today's list and the pending invites are
-    // both cut out of it.
-    let mut pending_invites: Vec<CalendarEvent> = all
-        .iter()
-        .filter(|ev| window.is_pending_invite(ev))
-        .cloned()
-        .collect();
-    pending_invites.sort_by_key(|ev| (ev.start, ev.end));
-    let mut events: Vec<CalendarEvent> = all
-        .into_iter()
-        .filter(|ev| window.shows_today(ev))
-        .collect();
-    events.sort_by_key(|ev| (ev.start, ev.end));
+    let (events, pending_invites) = window.split(all);
     let (next, sweater) = next_and_sweater(&events, now);
 
     let state = if events.is_empty() {

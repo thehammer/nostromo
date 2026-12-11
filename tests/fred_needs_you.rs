@@ -631,6 +631,32 @@ async fn the_calendar_source_only_offers_invites_that_start_between_midnight_tod
     assert_eq!(ids(&snapshot.rows), vec!["invite:in-a-week"]);
 }
 
+#[tokio::test]
+async fn the_calendar_source_never_offers_an_event_the_operator_organized_as_an_invite() {
+    let e = env(&[]).await;
+    let base = whole_seconds_now() + ChronoDuration::days(2);
+    // Graph marks an event the operator organized with `isOrganizer`; some of
+    // them (made by a delegate) still carry an unanswered response.
+    e.fake.set_events(vec![
+        event_json("mine", "My own meeting", base, "none", true),
+        event_json("mine-too", "Mine as well", base, "notResponded", true),
+        event_json("theirs", "Someone else's", base, "notResponded", false),
+    ]);
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    let cal = first(&mut cal_rx, "the calendar", |s| is_ok_state(s.state)).await;
+
+    let offered: Vec<&str> = cal
+        .pending_invites
+        .iter()
+        .map(|ev| ev.id.as_str())
+        .collect();
+    assert_eq!(offered, vec!["theirs"]);
+    assert!(
+        cal.events.is_empty(),
+        "none of them is today, so today's list is empty"
+    );
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // 2. Things leave the list when they stop needing the operator
 // ═════════════════════════════════════════════════════════════════════════════

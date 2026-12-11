@@ -265,11 +265,7 @@ pub fn needs_you(
     // Each source: its status, and whether its rows are dimmed.
     let mut fresh_enough = Vec::new();
 
-    let mail = source_status(
-        FredSourceKind::Mail,
-        inputs.mailbox.map(MailView::from),
-        waking.mail,
-    );
+    let mail = source_status(FredSourceKind::Mail, inputs.mailbox, waking.mail);
     if let Some(snap) = inputs.mailbox {
         let dim = Dimming::of(&mail, &snap.accounts);
         remainder += mail_rows(snap, &dim, &mut ranked);
@@ -277,11 +273,7 @@ pub fn needs_you(
     fresh_enough.push(is_fresh(&mail, now, windows.mail));
     statuses.push(mail);
 
-    let calendar = source_status(
-        FredSourceKind::Calendar,
-        inputs.calendar.map(CalendarView::from),
-        waking.calendar,
-    );
+    let calendar = source_status(FredSourceKind::Calendar, inputs.calendar, waking.calendar);
     if let Some(snap) = inputs.calendar {
         let dim = Dimming::of(&calendar, &snap.accounts);
         calendar_rows(snap, now, &dim, &mut ranked);
@@ -605,48 +597,33 @@ trait SnapshotView {
     fn accounts(&self) -> &[AccountStatus];
 }
 
-struct MailView<'a>(&'a MailboxSnapshot);
-struct CalendarView<'a>(&'a CalendarSnapshot);
-
-impl<'a> From<&'a MailboxSnapshot> for MailView<'a> {
-    fn from(s: &'a MailboxSnapshot) -> Self {
-        Self(s)
-    }
-}
-
-impl<'a> From<&'a CalendarSnapshot> for CalendarView<'a> {
-    fn from(s: &'a CalendarSnapshot) -> Self {
-        Self(s)
-    }
-}
-
-impl SnapshotView for MailView<'_> {
+impl SnapshotView for &MailboxSnapshot {
     fn state(&self) -> SourceState {
-        self.0.state
+        self.state
     }
     fn updated_at(&self) -> Option<DateTime<Utc>> {
-        self.0.updated_at
+        self.updated_at
     }
     fn retry_at(&self) -> Option<DateTime<Utc>> {
-        self.0.retry_at
+        self.retry_at
     }
     fn accounts(&self) -> &[AccountStatus] {
-        &self.0.accounts
+        &self.accounts
     }
 }
 
-impl SnapshotView for CalendarView<'_> {
+impl SnapshotView for &CalendarSnapshot {
     fn state(&self) -> SourceState {
-        self.0.state
+        self.state
     }
     fn updated_at(&self) -> Option<DateTime<Utc>> {
-        self.0.updated_at
+        self.updated_at
     }
     fn retry_at(&self) -> Option<DateTime<Utc>> {
-        self.0.retry_at
+        self.retry_at
     }
     fn accounts(&self) -> &[AccountStatus] {
-        &self.0.accounts
+        &self.accounts
     }
 }
 

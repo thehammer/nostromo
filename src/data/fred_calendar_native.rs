@@ -380,6 +380,21 @@ impl ReadWindow {
         end > self.start && start < self.today_end
     }
 
+    /// Cut one eight-day read into today's list and the pending invites, each
+    /// sorted by start (then end, for a stable order).
+    pub fn split(&self, all: Vec<CalendarEvent>) -> (Vec<CalendarEvent>, Vec<CalendarEvent>) {
+        let mut pending_invites: Vec<CalendarEvent> = all
+            .iter()
+            .filter(|ev| self.is_pending_invite(ev))
+            .cloned()
+            .collect();
+        pending_invites.sort_by_key(|ev| (ev.start, ev.end));
+        let mut events: Vec<CalendarEvent> =
+            all.into_iter().filter(|ev| self.shows_today(ev)).collect();
+        events.sort_by_key(|ev| (ev.start, ev.end));
+        (events, pending_invites)
+    }
+
     /// R2 for one event as a source sees it: it starts inside the window, the
     /// operator did not organize it, it is not cancelled, and he has not
     /// answered. Both calendar sources use this one rule for `pending_invites`.
@@ -520,19 +535,7 @@ fn build_snapshot(
         })
         .collect();
 
-    // One read covers eight days: today's list and the pending invites are
-    // both cut out of it, each sorted by start (then end, for a stable order).
-    let mut pending_invites: Vec<CalendarEvent> = all
-        .iter()
-        .filter(|ev| window.is_pending_invite(ev))
-        .cloned()
-        .collect();
-    pending_invites.sort_by_key(|ev| (ev.start, ev.end));
-    let mut events: Vec<CalendarEvent> = all
-        .into_iter()
-        .filter(|ev| window.shows_today(ev))
-        .collect();
-    events.sort_by_key(|ev| (ev.start, ev.end));
+    let (events, pending_invites) = window.split(all);
 
     let (next_event, sweater) = next_and_sweater(&events, now);
 
