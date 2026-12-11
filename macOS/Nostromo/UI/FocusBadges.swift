@@ -119,7 +119,12 @@ enum BadgeProviders {
 
     // MARK: Fred
 
-    static func fred(mailbox: MailboxSnapshot?, calendar: CalendarSnapshot?, now: Date) -> FocusBadge? {
+    static func fred(mailbox: MailboxSnapshot?, calendar: CalendarSnapshot?, now: Date,
+                     needsYou: NeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
+                     zone: TimeZone = .current) -> FocusBadge? {
+        if let needsYou {
+            return fred(needsYou: needsYou, sources: sources, calendar: calendar, now: now, zone: zone)
+        }
         guard mailbox != nil || calendar != nil else { return nil }
 
         var pill: String?
@@ -143,6 +148,25 @@ enum BadgeProviders {
         return FocusBadge(pill: pill, detail: detail,
                           level: meeting?.attention == true ? .attention : .info,
                           accessibilityLabel: (["Fred"] + words).joined(separator: ", "))
+    }
+
+    /// The Needs you badge: the pill is the daemon's count, the detail is the worst source's words when a
+    /// source is not live or checked (else today's meeting line). An older daemon sends no `needs_you`
+    /// and never reaches this.
+    private static func fred(needsYou: NeedsYouSnapshot, sources: [FredSourceStatus],
+                             calendar: CalendarSnapshot?, now: Date, zone: TimeZone) -> FocusBadge? {
+        let worst = needsYou.worst ?? sources.first { !$0.state.isHealthy }
+        let worstWords = worst.flatMap { $0.state.isHealthy ? nil : FredStateWording.words($0, in: zone, includesRetry: false) }
+        let meeting = meetingLine(calendar, now: now)
+        let pill = needsYou.count > 0 ? "\(needsYou.count)" : nil
+        let detail = worstWords ?? meeting?.detail
+        guard pill != nil || detail != nil else { return nil }
+        var spoken = ["Fred"]
+        if needsYou.count > 0 { spoken.append("\(needsYou.count) need you") }
+        if let worstWords { spoken.append(worstWords) } else if let meeting { spoken.append(meeting.words) }
+        return FocusBadge(pill: pill, detail: detail,
+                          level: worstWords == nil && meeting?.attention == true ? .attention : .info,
+                          accessibilityLabel: spoken.joined(separator: ", "))
     }
 
     private static func meetingLine(_ calendar: CalendarSnapshot?, now: Date) -> (detail: String, words: String, attention: Bool)? {

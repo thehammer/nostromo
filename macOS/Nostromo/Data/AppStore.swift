@@ -199,6 +199,9 @@ class AppStore: ObservableObject {
     // Fred mailbox + calendar — updated from fred_state IPC broadcasts.
     @Published private(set) var fredMailbox:  MailboxSnapshot?  = nil
     @Published private(set) var fredCalendar: CalendarSnapshot? = nil
+    /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
+    @Published private(set) var fredNeedsYou: NeedsYouSnapshot? = nil
+    @Published private(set) var fredSources: [FredSourceStatus] = []
 
     // Active focus agent tag — set by MainLayout on every focus switch.
     @Published private(set) var activeFocusAgentTag: String?      = nil
@@ -1910,9 +1913,11 @@ class AppStore: ObservableObject {
                 perriDetailByTag.removeValue(forKey: tag)
             }
 
-        case .fredState(let mailbox, let calendar):
+        case .fredState(let mailbox, let calendar, let needsYou, let sources):
             fredMailbox  = mailbox
             fredCalendar = calendar
+            fredNeedsYou = needsYou
+            fredSources  = sources ?? []
 
         case .teriState(let snap):
             teriTodos = snap

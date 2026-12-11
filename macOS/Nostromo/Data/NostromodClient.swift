@@ -210,7 +210,8 @@ enum ServerMsg {
     /// the PR `tag`'s focus has under review, or `nil` when it has none.
     case perriState(tag: String, queue: [PRQueueItem], current: PRDetail?, jiraSite: String? = nil)
     /// Broadcast snapshot of Fred's mailbox + calendar state.
-    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot)
+    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
+                   needsYou: NeedsYouSnapshot?, sources: [FredSourceStatus]?)
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
@@ -2521,7 +2522,7 @@ class NostromodClient {
 
         case "fred_state":
             if let m = try? decoder.decode(FredStateResp.self, from: raw) {
-                return .fredState(mailbox: m.mailbox, calendar: m.calendar)
+                return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
 
         case "teri_state":
@@ -3221,7 +3222,10 @@ private struct PerriStateResp: Decodable {
     }
 }
 
-private struct FredStateResp: Decodable { let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot }
+private struct FredStateResp: Decodable {
+    let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
+    let needs_you: NeedsYouSnapshot?; let sources: [FredSourceStatus]?
+}
 private struct TeriStateResp: Decodable { let todos: TeriTodosSnapshot }
 
 extension NostromodClient: SessionListRequesting {}

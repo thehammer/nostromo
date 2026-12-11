@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import NostromoKit
 
 // MARK: - Model
 
@@ -11,11 +12,37 @@ struct FredSurfaceModel {
     /// False while the app is disconnected from nostromd: the panes keep their
     /// last data, dimmed, under a banner.
     var isConnected: Bool
+    /// The daemon's Needs you list and per-source states. An older daemon sends neither: the surface then
+    /// keeps its Inbox + Today layout.
+    var needsYou: NeedsYouSnapshot?
+    var sources: [FredSourceStatus]
 
-    init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true) {
+    init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
+         needsYou: NeedsYouSnapshot? = nil, sources: [FredSourceStatus] = []) {
         self.mailbox = mailbox
         self.calendar = calendar
         self.isConnected = isConnected
+        self.needsYou = needsYou
+        self.sources = sources
+    }
+
+    /// Whether the daemon speaks the Needs you wire (summary, selector and Today strip), or this is an older one.
+    var usesNeedsYouLayout: Bool { needsYou != nil || !sources.isEmpty }
+
+    func status(of kind: FredSourceKind) -> FredSourceStatus? { sources.first { $0.source == kind } }
+}
+
+/// The views Fred's selector offers.
+enum FredTab: Int, CaseIterable {
+    case needsYou, mail, slack, calendar
+
+    var title: String {
+        switch self {
+        case .needsYou: return "Needs you"
+        case .mail: return "Mail"
+        case .slack: return "Slack"
+        case .calendar: return "Calendar"
+        }
     }
 }
 
@@ -57,7 +84,10 @@ enum FredPresentation {
         }
     }
 
-    static func inboxHeader(_ mailbox: MailboxSnapshot?) -> String {
+    /// "Inbox · N unread", never with a count the mail source can't vouch for: when the daemon's mail state
+    /// (`mailStatus`) is not live or checked, the header is just "Inbox".
+    static func inboxHeader(_ mailbox: MailboxSnapshot?, mailStatus: FredSourceStatus? = nil) -> String {
+        if let mailStatus, !mailStatus.state.isHealthy { return "Inbox" }
         guard let mailbox, showsData(mailbox) else { return "Inbox" }
         return "Inbox · \(mailbox.unreadCount) unread"
     }
@@ -241,6 +271,18 @@ final class FredSurfaceView: NSView {
     /// calendar now. The app sends the existing `refresh(fred: true)` frame.
     private let onRetry: (() -> Void)?
 
+    /// Retry on one source's header (Needs you layout): wake that source only.
+    private let onRetrySource: ((FredSourceKind) -> Void)?
+
+    /// Fred came on screen: ask the daemon for a calendar refresh (at most once per `openedInterval`).
+    private let onOpened: (() -> Void)?
+    private var lastOpenedAt: Date?
+    private var retryCooldown = Set<FredSourceKind>()
+    private var cooldownJobs: [FredSourceKind: AnyCancellable] = [:]
+
+    /// The view the selector shows on the left (Needs you layout only).
+    private(set) var selectedTab: FredTab = .needsYou
+
     private let clock: () -> Date
     private let pasteboard: NSPasteboard
     private let timeZone: TimeZone
@@ -260,6 +302,15 @@ final class FredSurfaceView: NSView {
     var selectedInboxRow: Int? { inboxPane.table.selectedRow >= 0 ? inboxPane.table.selectedRow : nil }
     var selectedTodayRow: Int? { todayPane.table.selectedRow >= 0 ? todayPane.table.selectedRow : nil }
 
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let selector = NSSegmentedControl(labels: FredTab.allCases.map(\.title), trackingMode: .selectOne,
+                                              target: nil, action: nil)
+    private let needsYouPane: FredPane
+    private let calendarPane: FredPane
+    private let slackPane: FredPane
+    private let needsYouRows = FredNeedsYouRows()
+    private let calendarRows = FredCalendarRows()
+    private weak var selectedTable: FredTable?
     private let disconnectedBanner = SourceStateBanner()
     private let seedBanner = NSTextField(wrappingLabelWithString: "")
     private let inboxPane: FredPane
@@ -269,6 +320,10 @@ final class FredSurfaceView: NSView {
 
     private static let refreshInterval: TimeInterval = 30
     private static let bannerLifetime: TimeInterval = 8
+    /// A pressed Retry stays disabled this long (the daemon also debounces per source).
+    static let retryCooldownInterval: TimeInterval = 2
+    /// The "opened" calendar refresh goes out at most this often.
+    static let openedInterval: TimeInterval = 30
 
     init(model: FredSurfaceModel,
          clock: @escaping () -> Date = { Date() },
@@ -276,10 +331,14 @@ final class FredSurfaceView: NSView {
          timeZone: TimeZone = .current,
          scheduler: FredScheduler = .live,
          detail: FredDetailActions? = nil,
-         onRetry: (() -> Void)? = nil) {
+         onRetry: (() -> Void)? = nil,
+         onRetrySource: ((FredSourceKind) -> Void)? = nil,
+         onOpened: (() -> Void)? = nil) {
         self.model = model
         self.detailActions = detail
         self.onRetry = onRetry
+        self.onRetrySource = onRetrySource
+        self.onOpened = onOpened
         self.scheduler = scheduler
         self.clock = clock
         self.pasteboard = pasteboard
@@ -288,11 +347,20 @@ final class FredSurfaceView: NSView {
                                   emptyText: "No messages in your Inbox", showsCountdown: false)
         self.todayPane = FredPane(idPrefix: "fred.today", title: "Today", sourceName: "Calendar",
                                   emptyText: "No meetings today", showsCountdown: true)
+        self.needsYouPane = FredPane(idPrefix: "fred.needs", title: "Needs you", sourceName: "Fred",
+                                     emptyText: "", showsCountdown: false)
+        self.calendarPane = FredPane(idPrefix: "fred.calendar", title: "Calendar", sourceName: "Calendar",
+                                     emptyText: "No meetings today", showsCountdown: false)
+        self.slackPane = FredPane(idPrefix: "fred.slack", title: "Slack", sourceName: "Slack",
+                                  emptyText: "", showsCountdown: false)
         super.init(frame: NSRect(x: 0, y: 0, width: 900, height: 300))
         if onRetry != nil {
             for pane in [inboxPane, todayPane] {
                 pane.setRetry { [weak self] in self?.onRetry?() }
             }
+        }
+        for (pane, kind) in [(inboxPane, FredSourceKind.mail), (todayPane, .calendar), (calendarPane, .calendar)] {
+            pane.onStatusRetry = { [weak self] in self?.pressRetry(kind) }
         }
         buildHierarchy()
         render()
@@ -309,7 +377,49 @@ final class FredSurfaceView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         clockJob = nil
-        if window != nil { startClock() }
+        if window != nil {
+            startClock()
+            noteOpened()
+        }
+    }
+
+    /// Fred came back on screen (shown again after another focus).
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if window != nil { noteOpened() }
+    }
+
+    /// Send the "opened" calendar refresh, at most once per `openedInterval`.
+    func noteOpened() {
+        guard let onOpened else { return }
+        let now = clock()
+        if let last = lastOpenedAt, now.timeIntervalSince(last) < Self.openedInterval { return }
+        lastOpenedAt = now
+        onOpened()
+    }
+
+    /// Press Retry for `kind` as the user would: sends that source's refresh, then stays disabled for
+    /// `retryCooldownInterval`.
+    func pressRetry(_ kind: FredSourceKind) {
+        guard let onRetrySource, !retryCooldown.contains(kind) else { return }
+        onRetrySource(kind)
+        retryCooldown.insert(kind)
+        cooldownJobs[kind] = scheduler.after(Self.retryCooldownInterval) { [weak self] in
+            self?.retryCooldown.remove(kind)
+            self?.cooldownJobs[kind] = nil
+            self?.render()
+        }
+        render()
+    }
+
+    /// Whether `kind`'s Retry is currently disabled by a recent press.
+    func isRetryCoolingDown(_ kind: FredSourceKind) -> Bool { retryCooldown.contains(kind) }
+
+    /// Choose a selector view as the user would.
+    func selectTab(_ tab: FredTab) {
+        guard selectedTab != tab else { return }
+        selectedTab = tab
+        render()
     }
 
     /// Start the 30 s repeating refresh (replacing any running one).
@@ -333,15 +443,29 @@ final class FredSurfaceView: NSView {
             seedBanner.frame = NSRect(x: 0, y: top, width: bounds.width, height: h)
             top += h
         }
+        if model.usesNeedsYouLayout {
+            summaryLabel.frame = NSRect(x: 10, y: top + 6, width: max(0, bounds.width - 20), height: 20)
+            selector.frame = NSRect(x: 10, y: top + 32, width: min(max(0, bounds.width - 20), 360), height: 24)
+            top += 62
+        }
         let half = (bounds.width / 2).rounded(.down)
         let available = max(0, bounds.height - top)
         // With a selection the lists keep the top ~40% and the detail takes the rest.
         let listsHeight = detailView == nil ? available : max(Self.minListsHeight, (available * 0.4).rounded(.down))
-        inboxPane.frame = NSRect(x: 0, y: top, width: half, height: min(available, listsHeight))
-        todayPane.frame = NSRect(x: half + 1, y: top, width: max(0, bounds.width - half - 1),
-                                 height: min(available, listsHeight))
+        let height = min(available, listsHeight)
+        if model.usesNeedsYouLayout {
+            let strip = min(max(240, (bounds.width * 0.34).rounded(.down)), bounds.width)
+            let left = max(0, bounds.width - strip - 1)
+            for pane in [needsYouPane, inboxPane, calendarPane, slackPane] {
+                pane.frame = NSRect(x: 0, y: top, width: left, height: height)
+            }
+            todayPane.frame = NSRect(x: left + 1, y: top, width: strip, height: height)
+        } else {
+            inboxPane.frame = NSRect(x: 0, y: top, width: half, height: height)
+            todayPane.frame = NSRect(x: half + 1, y: top, width: max(0, bounds.width - half - 1), height: height)
+        }
         if let detailView {
-            let y = top + min(available, listsHeight) + 1
+            let y = top + height + 1
             detailView.frame = NSRect(x: 0, y: y, width: bounds.width, height: max(0, bounds.height - y))
         }
     }
@@ -360,6 +484,20 @@ final class FredSurfaceView: NSView {
         select(row: row, in: todayPane.table)
     }
 
+    /// Select Needs you row `row` as the user would (opens its detail, or Mail for "and N more in Mail").
+    func selectNeedsYouRow(_ row: Int) {
+        guard row >= 0, row < needsYouPane.table.numberOfRows else { return }
+        isReloading = true
+        needsYouPane.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        isReloading = false
+        showDetail(for: needsYouPane.table)
+    }
+
+    /// Select Calendar-tab row `row` as the user would (shows its detail).
+    func selectCalendarRow(_ row: Int) {
+        select(row: row, in: calendarPane.table)
+    }
+
     private func select(row: Int, in table: NSTableView) {
         guard row >= 0, row < table.numberOfRows else { return }
         isReloading = true   // the delegate callback would show the detail a second time
@@ -370,15 +508,26 @@ final class FredSurfaceView: NSView {
 
     private func showDetail(for table: NSTableView) {
         let row = table.selectedRow
-        let other = table === inboxPane.table ? todayPane.table : inboxPane.table
         let subject: FredDetailSubject?
         if table === inboxPane.table {
             subject = inboxRows.items.indices.contains(row) ? .mail(inboxRows.items[row]) : nil
+        } else if table === calendarPane.table {
+            subject = calendarRows.event(at: row).map { .event($0) }
+        } else if table === needsYouPane.table {
+            guard let item = needsYouRows.item(at: row) else { return }
+            if case .more = item {
+                selectTab(.mail)   // "and N more in Mail"
+                return
+            }
+            subject = needsYouSubject(item)
         } else {
             subject = todayRows.events.indices.contains(row) ? .event(todayRows.events[row]) : nil
         }
         guard let subject, let actions = detailActions else { return }
-        other.deselectAll(nil)
+        for other in [inboxPane, todayPane, calendarPane, needsYouPane].map(\.table) where other !== table {
+            other.deselectAll(nil)
+        }
+        selectedTable = table
         // Same item again (a click on the selected row, Return): keep the view,
         // its loaded detail and any prompt the user is editing.
         if detailView != nil, selectedItemId == subject.itemId { return }
@@ -388,6 +537,21 @@ final class FredSurfaceView: NSView {
         detailView = view
         selectedItemId = subject.itemId
         needsLayout = true
+    }
+
+    /// The message or event a Needs you row stands for, found in the snapshots the surface holds.
+    private func needsYouSubject(_ item: FredNeedsYouItem) -> FredDetailSubject? {
+        guard case .row(let row) = item else { return nil }
+        switch row.kind {
+        case .unreadMail, .vipMail:
+            return model.mailbox?.items.first { "mail:\($0.id)" == row.id }.map { .mail($0) }
+        case .meetingSoon:
+            return model.calendar?.events.first { "meeting:\($0.id)" == row.id }.map { .event($0) }
+        case .invite:
+            return model.calendar?.pendingInvites.first { "invite:\($0.id)" == row.id }.map { .event($0) }
+        case .slackDm, .slackMention, .slackThread, .unknown:
+            return nil
+        }
     }
 
     /// `actions` with every seed result also reported to the surface, which
@@ -431,7 +595,14 @@ final class FredSurfaceView: NSView {
         guard let id = selectedItemId else { return }
         isReloading = true
         defer { isReloading = false }
-        if let row = inboxRows.items.firstIndex(where: { "mail:\($0.id)" == id }) {
+        func restore(in table: FredTable, _ row: Int?) {
+            if let row { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+        }
+        if selectedTable === calendarPane.table {
+            restore(in: calendarPane.table, calendarRows.row(forItemId: id))
+        } else if selectedTable === needsYouPane.table {
+            restore(in: needsYouPane.table, needsYouRows.row(where: { needsYouSubject($0)?.itemId == id }))
+        } else if let row = inboxRows.items.firstIndex(where: { "mail:\($0.id)" == id }) {
             inboxPane.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else if let row = todayRows.events.firstIndex(where: { "event:\($0.id)" == id }) {
             todayPane.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -451,21 +622,49 @@ final class FredSurfaceView: NSView {
         seedBanner.isHidden = true
         seedBanner.setAccessibilityIdentifier("fred.seed.banner")
         addSubview(seedBanner)
+        summaryLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        summaryLabel.textColor = Theme.fg
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.setAccessibilityIdentifier("fred.summary")
+        addSubview(summaryLabel)
+        selector.segmentStyle = .rounded
+        selector.target = self
+        selector.action = #selector(selectorChanged)
+        selector.selectedSegment = selectedTab.rawValue
+        selector.setAccessibilityIdentifier("fred.selector")
+        selector.setAccessibilityLabel("Fred view")
+        addSubview(selector)
+        addSubview(needsYouPane)
         addSubview(inboxPane)
+        addSubview(calendarPane)
+        addSubview(slackPane)
         addSubview(todayPane)
+
+        needsYouPane.table.dataSource = needsYouRows
+        needsYouPane.table.delegate = needsYouRows
+        needsYouRows.onJoin = { [weak self] url in self?.detailActions?.open(url) }
+        calendarPane.table.dataSource = calendarRows
+        calendarPane.table.delegate = calendarRows
+        slackPane.table.setAccessibilityLabel("Slack list")
 
         inboxPane.table.dataSource = inboxRows
         inboxPane.table.delegate = inboxRows
         todayPane.table.dataSource = todayRows
         todayPane.table.delegate = todayRows
-        for pane in [inboxPane, todayPane] {
+        for pane in [inboxPane, todayPane, calendarPane, needsYouPane] {
             pane.table.onSelectionChange = { [weak self] table in
                 guard let self, !self.isReloading else { return }
                 self.showDetail(for: table)
             }
         }
-        inboxPane.onCopy = { [weak self] code in self?.copy(code) }
-        todayPane.onCopy = { [weak self] code in self?.copy(code) }
+        for pane in [inboxPane, todayPane, calendarPane] {
+            pane.onCopy = { [weak self] code in self?.copy(code) }
+        }
+    }
+
+    @objc private func selectorChanged() {
+        guard let tab = FredTab(rawValue: selector.selectedSegment) else { return }
+        selectTab(tab)
     }
 
     private func copy(_ code: String) {
@@ -483,6 +682,7 @@ final class FredSurfaceView: NSView {
         let now = clock()
         let mailbox = model.mailbox
         let calendar = model.calendar
+        let newLayout = model.usesNeedsYouLayout
 
         if model.isConnected {
             disconnectedBanner.clear()
@@ -490,15 +690,30 @@ final class FredSurfaceView: NSView {
             disconnectedBanner.showDisconnected()
         }
         let alpha: CGFloat = model.isConnected ? 1 : 0.5
-        inboxPane.alphaValue = alpha
-        todayPane.alphaValue = alpha
+        for pane in [needsYouPane, inboxPane, calendarPane, slackPane, todayPane] { pane.alphaValue = alpha }
+        summaryLabel.isHidden = !newLayout
+        selector.isHidden = !newLayout
+        selector.selectedSegment = selectedTab.rawValue
+        needsYouPane.isHidden = !(newLayout && selectedTab == .needsYou)
+        inboxPane.isHidden = newLayout && selectedTab != .mail
+        calendarPane.isHidden = !(newLayout && selectedTab == .calendar)
+        slackPane.isHidden = !(newLayout && selectedTab == .slack)
         needsLayout = true
 
+        if newLayout {
+            let summary = FredStateWording.summary(needsYou: model.needsYou, sources: model.sources, in: timeZone)
+            summaryLabel.stringValue = summary
+            summaryLabel.setAccessibilityLabel(summary)
+            renderNeedsYou(now: now)
+            renderSlack()
+        }
+
         // Inbox
+        let mailStatus = newLayout ? model.status(of: .mail) : nil
         let items = FredPresentation.inboxItems(mailbox)
         inboxRows.set(items, now: now)
         inboxPane.render(
-            header: FredPresentation.inboxHeader(mailbox),
+            header: FredPresentation.inboxHeader(mailbox, mailStatus: mailStatus),
             trailing: nil,
             state: mailbox?.state,
             updatedAt: mailbox?.updatedAt,
@@ -507,9 +722,11 @@ final class FredSurfaceView: NSView {
             prompt: mailbox?.state == .unauthenticated ? mailbox?.authPrompt : nil,
             hasRows: !items.isEmpty,
             showsEmptyMessage: mailbox.map { FredPresentation.showsData($0) && items.isEmpty } ?? false,
+            status: paneStatus(mailStatus),
             now: now, zone: timeZone)
 
         // Today
+        let calendarStatus = newLayout ? model.status(of: .calendar) : nil
         let events = FredPresentation.todayEvents(calendar)
         todayRows.set(events, now: now, zone: timeZone)
         let todayPrompt = calendar?.state == .unauthenticated ? (calendar?.authPrompt ?? mailbox?.authPrompt) : nil
@@ -523,8 +740,60 @@ final class FredSurfaceView: NSView {
             prompt: todayPrompt,
             hasRows: !events.isEmpty,
             showsEmptyMessage: calendar.map { FredPresentation.showsData($0) && events.isEmpty } ?? false,
+            status: paneStatus(calendarStatus),
             now: now, zone: timeZone)
+
+        // Calendar tab: today's events, then the invites waiting for an answer.
+        if newLayout {
+            let invites = calendar.map { FredPresentation.showsData($0) ? $0.pendingInvites : [] } ?? []
+            calendarRows.set(events: events, invites: invites, now: now, zone: timeZone)
+            calendarPane.render(
+                header: FredPresentation.todayHeader(calendar),
+                trailing: nil,
+                state: calendar?.state,
+                updatedAt: calendar?.updatedAt,
+                reason: calendar?.error,
+                retryAt: calendar?.retryAt,
+                prompt: todayPrompt,
+                hasRows: !events.isEmpty || !invites.isEmpty,
+                showsEmptyMessage: calendar.map { FredPresentation.showsData($0) && events.isEmpty && invites.isEmpty } ?? false,
+                status: paneStatus(calendarStatus),
+                now: now, zone: timeZone)
+        }
         restoreSelection()
+    }
+
+    private func renderNeedsYou(now: Date) {
+        let rows = model.needsYou?.rows ?? []
+        let more = max(0, (model.needsYou?.count ?? 0) - rows.count)
+        needsYouRows.set(rows, more: more, now: now, zone: timeZone)
+        let hasRows = !rows.isEmpty || more > 0
+        needsYouPane.setEmptyText(model.needsYou?.summary == .clear ? "Nothing needs you" : "Checking…")
+        needsYouPane.render(
+            header: "Needs you", trailing: nil, state: nil, updatedAt: nil, reason: nil, retryAt: nil,
+            prompt: nil, hasRows: hasRows, showsEmptyMessage: !hasRows, usesBanner: false,
+            status: nil, now: now, zone: timeZone)
+    }
+
+    /// Slack is a placeholder in F0: its words come from the one formatter ("Slack isn't set up on this Mac").
+    private func renderSlack() {
+        let status = model.status(of: .slack) ?? FredSourceStatus(source: .slack, state: .notSetUp)
+        slackPane.setEmptyText("Slack arrives in a later update.")
+        slackPane.render(
+            header: "Slack", trailing: nil, state: nil, updatedAt: nil, reason: nil, retryAt: nil,
+            prompt: nil, hasRows: false, showsEmptyMessage: true, usesBanner: false,
+            status: paneStatus(status), now: clock(), zone: timeZone)
+    }
+
+    /// The header line for a source's state: the one wording, plus a Retry (disabled for a moment after a press)
+    /// where the state offers one. `nil` (older daemon, or a source the daemon doesn't report): the pane keeps
+    /// its legacy banner.
+    private func paneStatus(_ status: FredSourceStatus?) -> FredPaneStatus? {
+        guard let status else { return nil }
+        return FredPaneStatus(
+            text: FredStateWording.words(status, in: timeZone, includesRetry: false),
+            showsRetry: FredStateWording.offersRetry(status.state) && onRetrySource != nil,
+            retryEnabled: !retryCooldown.contains(status.source))
     }
 }
 
@@ -545,10 +814,23 @@ final class FredTable: NSTableView {
 
 // MARK: - One pane (header, banner / sign-in, rows)
 
+/// The one-line source state under a pane's header: the words, and a Retry where the state offers one.
+struct FredPaneStatus: Equatable {
+    var text: String
+    var showsRetry: Bool
+    var retryEnabled: Bool
+}
+
 private final class FredPane: NSView {
 
     let table = FredTable()
     var onCopy: ((String) -> Void)?
+    /// Pressing the status line's Retry.
+    var onStatusRetry: (() -> Void)?
+
+    private let statusBar = NSView()
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusRetry = NSButton(title: "Retry", target: nil, action: nil)
 
     private let sourceName: String
     private let showsCountdown: Bool
@@ -621,8 +903,29 @@ private final class FredPane: NSView {
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
 
-        for v in [headerBar, banner, signIn, emptyLabel, scroll] { addSubview(v) }
+        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.textColor = Theme.fgMuted
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setAccessibilityIdentifier("\(idPrefix).status")
+        statusRetry.bezelStyle = .rounded
+        statusRetry.controlSize = .small
+        statusRetry.target = self
+        statusRetry.action = #selector(statusRetryPressed)
+        statusRetry.setAccessibilityIdentifier("\(idPrefix).status.retry")
+        statusRetry.setAccessibilityLabel("Retry \(sourceName)")
+        statusBar.addSubview(statusLabel)
+        statusBar.addSubview(statusRetry)
+        statusBar.isHidden = true
+
+        for v in [headerBar, statusBar, banner, signIn, emptyLabel, scroll] { addSubview(v) }
     }
+
+    @objc private func statusRetryPressed() {
+        guard statusRetry.isEnabled, !statusRetry.isHidden else { return }
+        onStatusRetry?()
+    }
+
+    func setEmptyText(_ text: String) { emptyLabel.stringValue = text }
 
     required init?(coder: NSCoder) { fatalError("FredPane is built in code") }
 
@@ -647,6 +950,10 @@ private final class FredPane: NSView {
         let trailingWidth: CGFloat = trailingLabel.isHidden ? 0 : min(w * 0.6, max(0, w - 120))
         headerLabel.frame = NSRect(x: 10, y: 4, width: max(0, w - 20 - trailingWidth - 8), height: 18)
         trailingLabel.frame = NSRect(x: w - 10 - trailingWidth, y: 4, width: trailingWidth, height: 18)
+        place(statusBar, height: FredSurfaceView.bannerHeight)
+        let retryWidth: CGFloat = statusRetry.isHidden ? 0 : 60
+        statusRetry.frame = NSRect(x: max(10, w - retryWidth - 10), y: 2, width: retryWidth, height: 22)
+        statusLabel.frame = NSRect(x: 10, y: 5, width: max(0, w - 20 - retryWidth - (retryWidth > 0 ? 6 : 0)), height: 16)
         place(banner, height: FredSurfaceView.bannerHeight)
         place(signIn, height: Self.signInHeight)
         // The empty message sits where the rows would.
@@ -657,17 +964,27 @@ private final class FredPane: NSView {
 
     // swiftlint:disable:next function_parameter_count
     func render(header: String, trailing: String?, state: SourceState?, updatedAt: Date?, reason: String?, retryAt: Date?,
-                prompt: DeviceFlowPrompt?, hasRows: Bool, showsEmptyMessage: Bool, now: Date, zone: TimeZone) {
+                prompt: DeviceFlowPrompt?, hasRows: Bool, showsEmptyMessage: Bool, usesBanner: Bool = true,
+                status: FredPaneStatus? = nil, now: Date, zone: TimeZone) {
         headerLabel.stringValue = header
         trailingLabel.stringValue = trailing ?? ""
         trailingLabel.isHidden = !showsCountdown
         trailingLabel.setAccessibilityLabel(trailing)
+
+        statusBar.isHidden = status == nil
+        statusLabel.stringValue = status?.text ?? ""
+        statusRetry.isHidden = !(status?.showsRetry ?? false)
+        statusRetry.isEnabled = status?.retryEnabled ?? false
 
         // An unknown kind gets the generic banner: no raw daemon URL is shown as a link.
         if let prompt, prompt.isBrowserSignIn || prompt.isDeviceCodeSignIn {
             banner.clear()
             signIn.show(prompt: prompt, now: now, zone: zone)
             signIn.isHidden = false
+        } else if status != nil || !usesBanner {
+            // The daemon's own words (the status line) replace the generic banner.
+            signIn.isHidden = true
+            banner.clear()
         } else {
             signIn.isHidden = true
             banner.show(state: state, updatedAt: updatedAt, reason: reason, retryAt: retryAt,
@@ -957,7 +1274,7 @@ private final class FredTodayRows: NSObject, NSTableViewDataSource, NSTableViewD
     }
 }
 
-private final class FredTodayCell: NSTableCellView {
+final class FredTodayCell: NSTableCellView {
     static let reuseID = NSUserInterfaceItemIdentifier("fred.today.cell")
 
     private let timeRange = NSTextField(labelWithString: "")

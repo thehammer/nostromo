@@ -150,6 +150,12 @@
 		A5C0DE000000000000000021 /* StandupCopyText.swift in TestSources */ = {isa = PBXBuildFile; fileRef = A5C0DE000000000000000001 /* StandupCopyText.swift */; };
 		WK0000000000000000000041 /* FredSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000040 /* FredSurfaceView.swift */; };
 		WK0000000000000000000042 /* FredSurfaceView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000040 /* FredSurfaceView.swift */; };
+		NY0000000000000000000002 /* FredStateWording.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000001 /* FredStateWording.swift */; };
+		NY0000000000000000000003 /* FredStateWording.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000001 /* FredStateWording.swift */; };
+		NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
+		NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
+		NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000007 /* FredStateWordingTests.swift */; };
+		NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */; };
 		WK0000000000000000000044 /* FredDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000045 /* FredDetailView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000046 /* SendToAgentSheet.swift */; };
@@ -1217,6 +1223,10 @@
 		WK0000000000000000000073 /* TeriPicksTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeriPicksTabTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000075 /* SendToAgentSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SendToAgentSheetTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000077 /* FredSurfaceViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSurfaceViewTests.swift; sourceTree = "<group>"; };
+		NY0000000000000000000001 /* FredStateWording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWording.swift; sourceTree = "<group>"; };
+		NY0000000000000000000004 /* FredNeedsYouView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouView.swift; sourceTree = "<group>"; };
+		NY0000000000000000000007 /* FredStateWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWordingTests.swift; sourceTree = "<group>"; };
+		NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouSurfaceTests.swift; sourceTree = "<group>"; };
 		WK00000000000000000000B1 /* FredDetailHardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredDetailHardeningTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000079 /* FocusBadgesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusBadgesTests.swift; sourceTree = "<group>"; };
 		TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsOfflineBadgeTests.swift; sourceTree = "<group>"; };
@@ -2201,6 +2211,8 @@
 				A5C0DE000000000000000001 /* StandupCopyText.swift */,
 				WK0000000000000000000040 /* FredSurfaceView.swift */,
 				WK0000000000000000000043 /* FredDetailView.swift */,
+				NY0000000000000000000001 /* FredStateWording.swift */,
+				NY0000000000000000000004 /* FredNeedsYouView.swift */,
 				WK0000000000000000000055 /* TeriBindings.swift */,
 				WK0000000000000000000057 /* FredBindings.swift */,
 				AA0000020000000000000020 /* MotherView.swift */,
@@ -2314,6 +2326,8 @@
 				WK0000000000000000000073 /* TeriPicksTabTests.swift */,
 				WK0000000000000000000075 /* SendToAgentSheetTests.swift */,
 				WK0000000000000000000077 /* FredSurfaceViewTests.swift */,
+				NY0000000000000000000007 /* FredStateWordingTests.swift */,
+				NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */,
 				WK00000000000000000000B1 /* FredDetailHardeningTests.swift */,
 				WK0000000000000000000079 /* FocusBadgesTests.swift */,
 				TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */,
@@ -2988,6 +3002,8 @@
 				A5C0DE000000000000000011 /* StandupCopyText.swift in Sources */,
 				WK0000000000000000000041 /* FredSurfaceView.swift in Sources */,
 				WK0000000000000000000044 /* FredDetailView.swift in Sources */,
+				NY0000000000000000000002 /* FredStateWording.swift in Sources */,
+				NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */,
 				WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */,
 				WK0000000000000000000050 /* FocusBadges.swift in Sources */,
 				TF000000000000000000A001 /* ToolsOfflineBadge.swift in Sources */,
@@ -3426,6 +3442,8 @@
 				A5C0DE000000000000000021 /* StandupCopyText.swift in TestSources */,
 				WK0000000000000000000042 /* FredSurfaceView.swift in TestSources */,
 				WK0000000000000000000045 /* FredDetailView.swift in TestSources */,
+				NY0000000000000000000003 /* FredStateWording.swift in TestSources */,
+				NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */,
 				WK0000000000000000000048 /* SendToAgentSheet.swift in TestSources */,
 				WK0000000000000000000051 /* FocusBadges.swift in TestSources */,
 				TF000000000000000000A002 /* ToolsOfflineBadge.swift in TestSources */,
@@ -3451,6 +3469,8 @@
 				WK0000000000000000000074 /* TeriPicksTabTests.swift in Sources */,
 				WK0000000000000000000076 /* SendToAgentSheetTests.swift in Sources */,
 				WK0000000000000000000078 /* FredSurfaceViewTests.swift in Sources */,
+				NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */,
+				NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */,
 				WK00000000000000000000B2 /* FredDetailHardeningTests.swift in Sources */,
 				WK0000000000000000000080 /* FocusBadgesTests.swift in Sources */,
 				TF000000000000000000A011 /* ToolsOfflineBadgeTests.swift in Sources */,

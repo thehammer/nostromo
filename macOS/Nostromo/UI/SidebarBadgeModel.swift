@@ -7,6 +7,8 @@ import NostromoKit
 struct BadgeInputs {
     var fredMailbox: MailboxSnapshot?
     var fredCalendar: CalendarSnapshot?
+    var fredNeedsYou: NeedsYouSnapshot? = nil
+    var fredSources: [FredSourceStatus] = []
     var teriTodos: TeriTodosSnapshot?
     var motherStatus: MotherStatus
     var perriQueueCount: Int
@@ -103,7 +105,8 @@ struct SidebarBadgeModel {
     mutating func update(_ inputs: BadgeInputs, now: Date, calendar: Calendar = BadgeProviders.chicago,
                          enabled: EnabledAgents = .all) {
         let published: [(tag: String, badge: FocusBadge?)] = [
-            ("fred", BadgeProviders.fred(mailbox: inputs.fredMailbox, calendar: inputs.fredCalendar, now: now)),
+            ("fred", BadgeProviders.fred(mailbox: inputs.fredMailbox, calendar: inputs.fredCalendar, now: now,
+                                                needsYou: inputs.fredNeedsYou, sources: inputs.fredSources)),
             ("mother", BadgeProviders.mother(inputs.motherStatus)),
             ("perri", BadgeProviders.perri(queueCount: inputs.perriQueueCount, stale: inputs.perriQueueStale,
                                            error: inputs.perriQueueError, loading: inputs.perriQueueLoading)),

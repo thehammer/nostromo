@@ -1,4 +1,5 @@
 import XCTest
+import NostromoKit
 
 // NostromodClient, ServerMsg and the work models are compiled into this test
 // target directly (see NotificationDecodeTests.swift) — no host app needed.
@@ -291,5 +292,36 @@ final class WorkWireDecodingTests: XCTestCase {
         let seed = try encode(.fredSeed(requestId: "r4", text: "hi"))
         XCTAssertEqual(seed["type"] as? String, "fred_seed")
         XCTAssertEqual(seed["text"] as? String, "hi")
+    }
+
+    // MARK: - Fred refresh: which source, and why
+
+    /// The daemon's golden frames (`tests/fixtures/fred/work-refresh-fred-source.json`). The fixture writes
+    /// an absent `source` as null; the app omits it: both mean "no work source".
+    private func goldenFredRefreshFrames() throws -> [[String: Any]] {
+        let root = URL(fileURLWithPath: #filePath)   // …/macOS/NostromoTests/WorkWireDecodingTests.swift
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/fred/work-refresh-fred-source.json"))
+        let frames = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        return frames.map { $0.filter { !($0.value is NSNull) } }
+    }
+
+    func testFredRefreshFramesNameTheSourceAndTheReasonLikeTheDaemonsGolden() throws {
+        let golden = try goldenFredRefreshFrames()
+        XCTAssertEqual(golden.count, 2)
+
+        let opened = try encode(.refresh(source: nil, fred: true, fredSource: .calendar, fredReason: .opened))
+        let retry = try encode(.refresh(source: nil, fred: true, fredSource: .mail, fredReason: .retry))
+
+        XCTAssertEqual(NSDictionary(dictionary: opened), NSDictionary(dictionary: golden[0]))
+        XCTAssertEqual(NSDictionary(dictionary: retry), NSDictionary(dictionary: golden[1]))
+    }
+
+    func testFredRefreshWithoutASourceOrReasonOmitsBothFromTheWire() throws {
+        let refresh = try encode(.refresh(source: nil, fred: true))
+        XCTAssertEqual(refresh["type"] as? String, "work_refresh")
+        XCTAssertEqual(refresh["fred"] as? Bool, true)
+        XCTAssertNil(refresh["fred_source"])
+        XCTAssertNil(refresh["fred_reason"])
     }
 }
