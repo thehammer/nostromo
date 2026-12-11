@@ -107,6 +107,10 @@ pub struct DeviceHub {
     pairing: Mutex<PairingTable>,
     /// Live connections per device id.
     conns: Mutex<HashMap<String, usize>>,
+    /// The build each connected device reported in its `Hello`, validated;
+    /// in memory only, forgotten when its last connection ends. Information
+    /// only (see `client_build`).
+    client_builds: Mutex<HashMap<String, super::client_build::ClientBuild>>,
     pair_host: String,
     ws_port: u16,
     broadcast: OnceLock<broadcast::Sender<ServerMsg>>,
@@ -263,6 +267,11 @@ impl Drop for ConnGuard {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     conns.remove(&self.device_id);
+                    self.hub
+                        .client_builds
+                        .lock()
+                        .unwrap()
+                        .remove(&self.device_id);
                 }
             }
         }
@@ -307,6 +316,7 @@ impl DeviceHub {
             registry,
             pairing: Mutex::new(PairingTable::new(pairing_ttl)),
             conns: Mutex::new(HashMap::new()),
+            client_builds: Mutex::new(HashMap::new()),
             pair_host,
             ws_port,
             broadcast: OnceLock::new(),
@@ -614,8 +624,33 @@ impl DeviceHub {
 
     fn devices_msg(&self) -> ServerMsg {
         let conns = self.conns.lock().unwrap();
-        let (devices, hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let (mut devices, mut hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let builds = self.client_builds.lock().unwrap();
+        for d in devices.iter_mut().chain(hosts.iter_mut()) {
+            d.client_build = d.connected.then(|| builds.get(&d.id).cloned()).flatten();
+        }
         ServerMsg::Devices { devices, hosts }
+    }
+
+    /// Remember the build `device_id` said it is in its `Hello` (already
+    /// validated by the decoder); `None` forgets an earlier one.
+    pub fn note_client_build(
+        &self,
+        device_id: &str,
+        build: Option<super::client_build::ClientBuild>,
+    ) {
+        let mut builds = self.client_builds.lock().unwrap();
+        match build {
+            Some(b) => builds.insert(device_id.to_string(), b),
+            None => builds.remove(device_id),
+        };
+        drop(builds);
+        self.broadcast_devices();
+    }
+
+    /// The build a connected device reported, if it did.
+    pub fn client_build_of(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_builds.lock().unwrap().get(device_id).cloned()
     }
 
     pub fn broadcast_devices(&self) {
@@ -1786,6 +1821,10 @@ impl super::act::primary::ActHub for DeviceHub {
 
     fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
         DeviceHub::wrist_passed(self, device_id, host, card_id, card_digest)
+    }
+
+    fn client_build(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_build_of(device_id)
     }
 }
 

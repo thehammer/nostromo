@@ -47,6 +47,16 @@ pub enum UplinkFrame {
         id: String,
         device_id: String,
         msg: ClientMsg,
+        /// The build `device_id` reported in its `Hello` to the primary, set by
+        /// the primary from its own record (never from the device's signed
+        /// payload). Information only; absent from an older primary, ignored
+        /// by an older satellite.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::client_build::lenient_client_build"
+        )]
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
     },
     /// Satellite to primary: where an action stands (`DeviceActResult`).
     ActReply { msg: ServerMsg },
@@ -129,6 +139,7 @@ mod tests {
             id: "x".into(),
             device_id: "dev".into(),
             msg: ClientMsg::Ping,
+            client_build: None,
         };
         assert!(!act.is_from_satellite());
         let json = serde_json::to_string(&act).unwrap();

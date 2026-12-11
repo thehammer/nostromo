@@ -999,6 +999,7 @@ impl RawSat {
                 client_id: format!("raw-{host}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: host.to_string(),
                     egress,
@@ -1463,6 +1464,7 @@ impl FakeWorld {
             id: "forwarded".into(),
             device_id: self.device_id.clone(),
             msg: msg.clone(),
+            client_build: None,
         });
         let id = action_id(msg);
         Rig::wait_until("the satellite's last word on the action", || {
@@ -2144,6 +2146,7 @@ async fn a_work_satellite_is_never_sent_an_action_in_any_layer() {
             id: "forwarded".into(),
             device_id: "dev_x".into(),
             msg,
+            client_build: None,
         });
     }
     Rig::wait_until("the work satellite to drop both", || exec.work_drops() == 2).await;
@@ -2383,12 +2386,14 @@ async fn a_flood_of_forged_frames_costs_a_satellites_activity_log_a_handful_of_l
             id: "forwarded".into(),
             device_id: format!("ghost-{i}"),
             msg: forged.clone(),
+            client_build: None,
         });
     }
     fw.fake.send(&UplinkFrame::Act {
         id: "forwarded".into(),
         device_id: "Q".repeat(3 * 1024 * 1024),
         msg: forged.clone(),
+        client_build: None,
     });
     // The satellite takes actions one at a time, in order: a real one after
     // them is not recorded until all of them were judged.
@@ -2401,6 +2406,7 @@ async fn a_flood_of_forged_frames_costs_a_satellites_activity_log_a_handful_of_l
         id: "forwarded".into(),
         device_id: fw.device_id.clone(),
         msg: marker.clone(),
+        client_build: None,
     });
     let path = sat_log(&fw.sat);
     Rig::wait_until("the marker to be recorded", || {

@@ -1264,13 +1264,14 @@ where
         ClientMsg::Hello { role, .. } => role.clone(),
         _ => None,
     };
-    let (claimed_id, conn_key, client_kind, merge_capable) = match hello {
+    let (claimed_id, conn_key, client_kind, merge_capable, client_build) = match hello {
         ClientMsg::Hello {
             ref client_id,
             protocol_version,
             ref client_kind,
             ref capabilities,
             role: _,
+            ref client_build,
         } => {
             if protocol_version < MIN_CLIENT_VERSION {
                 let err = ServerMsg::Error {
@@ -1288,6 +1289,7 @@ where
                 Uuid::new_v4().to_string(),
                 client_kind.clone(),
                 capabilities.iter().any(|c| c == FEATURE_MERGED_TURNS),
+                client_build.clone(),
             )
         }
         _ => {
@@ -1320,6 +1322,23 @@ where
             );
             return Ok(());
         }
+    };
+    // The build the client reported (already validated by the decoder; never
+    // logged): a paired device's goes in the hub, the operator app's in
+    // `OPERATOR_APP` until this connection ends. Information only.
+    if let PeerOrigin::Ws {
+        device_id,
+        satellite: None,
+        ..
+    } = &origin
+    {
+        if let Some(h) = hub.get() {
+            h.note_client_build(device_id, client_build.clone());
+        }
+    }
+    let _operator_build_guard = match (&client_build, trust == PeerTrust::OperatorApp) {
+        (Some(b), true) => Some(super::client_build::OPERATOR_APP.record(&conn_key, b.clone())),
+        _ => None,
     };
     // Issued only once the peer is verified as the operator app, and required
     // in every `DecisionAnswer`: bytes written before verification (say, by a

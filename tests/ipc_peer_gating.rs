@@ -261,6 +261,7 @@ async fn handshake_with_nonce<S: AsyncRead + AsyncWrite + Unpin>(
             protocol_version: PROTOCOL_VERSION,
             // Claimed over TCP too: the claim never lifts a network peer.
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )
@@ -8368,6 +8369,7 @@ mod background_tasks {
                 protocol_version: PROTOCOL_VERSION,
                 client_kind,
                 role: None,
+                client_build: None,
             })
             .await;
             tap.wait_until("the welcome", |f| count_type(f, "welcome") > 0)
@@ -14821,6 +14823,7 @@ async fn handshake_claiming_a_satellite_role<S: AsyncRead + AsyncWrite + Unpin>(
             client_id: "role-claim-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: Some(nostromo::ipc::protocol::HelloRole::Satellite {
                 host: "kobe".into(),
                 egress: nostromo::ipc::devices::Egress::Work,

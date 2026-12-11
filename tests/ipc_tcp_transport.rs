@@ -71,6 +71,7 @@ async fn do_handshake(mut stream: &mut TcpStream) {
         client_id: "test-ios-client".to_string(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap())
@@ -173,6 +174,7 @@ async fn tcp_and_unix_share_broadcast() {
         client_id: "broadcast-test".to_string(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap())
@@ -240,6 +242,7 @@ async fn tcp_rejects_old_protocol_version() {
         client_id: "old-client".to_string(),
         protocol_version: 0,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap())

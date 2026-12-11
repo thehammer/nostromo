@@ -67,6 +67,7 @@ use crate::approvals::broker::{
 use crate::approvals::device::ApprovalsGate;
 use crate::approvals::wire::QuestionAnswer;
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
+use crate::ipc::client_build::ClientBuild;
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, ServerMsg};
 use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
@@ -240,6 +241,9 @@ pub struct ActExecutor {
     outcomes: mpsc::UnboundedSender<OutcomeMsg>,
     /// `act` frames dropped because this satellite is a `work` one.
     work_drops: AtomicU64,
+    /// The build the primary named for the device whose frame is being run
+    /// (set and cleared inside `run_with_build`, under `run_lock`).
+    run_build: Mutex<Option<ClientBuild>>,
 }
 
 impl ActExecutor {
@@ -266,6 +270,7 @@ impl ActExecutor {
             reply: Mutex::new(None),
             outcomes,
             work_drops: AtomicU64::new(0),
+            run_build: Mutex::new(None),
         });
         exec.reload();
         (exec, rx)
@@ -413,8 +418,29 @@ impl ActExecutor {
 
     /// Run one `act` frame from the primary, for `device_id`.
     pub fn run(&self, device_id: &str, msg: &ClientMsg) {
+        self.run_with_build(device_id, msg, None)
+    }
+
+    /// [`Self::run`] with the build the primary says the device reported. It
+    /// is information for the agent's note only: re-validated here, and never
+    /// part of what is signed or checked.
+    pub fn run_with_build(&self, device_id: &str, msg: &ClientMsg, build: Option<ClientBuild>) {
         // A panic in an earlier run (a session write) poisons nothing that matters here.
         let _one_at_a_time = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *self.run_build.lock().unwrap_or_else(|e| e.into_inner()) =
+            build.and_then(ClientBuild::validated);
+        self.run_locked(device_id, msg);
+        *self.run_build.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn current_build(&self) -> Option<ClientBuild> {
+        self.run_build
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn run_locked(&self, device_id: &str, msg: &ClientMsg) {
         // 1. A work satellite is never sent one; if it is, it does nothing.
         if self.egress != Egress::Personal {
             self.work_drops.fetch_add(1, Ordering::Relaxed);
@@ -656,6 +682,7 @@ impl ActExecutor {
                     device_name: name.clone(),
                     device_kind: kind,
                     action_id: action_id.to_string(),
+                    client_build: self.current_build(),
                 };
                 let text = action.text.unwrap_or_default();
                 if let Err(e) = self.target.send(action.tag, text, &checked, sender, hook) {
@@ -859,6 +886,7 @@ impl ActExecutor {
             device_name: name.to_string(),
             device_kind: kind,
             action_id: action_id.to_string(),
+            client_build: self.current_build(),
         };
         match self.target.send(tag, label, &[], sender, hook) {
             Ok(()) => {

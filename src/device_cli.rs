@@ -179,6 +179,16 @@ fn table(rows: &[Vec<String>]) -> String {
     out
 }
 
+/// A connected device's build (`81f40b076db1`, `81f40b076db1+local`), blank
+/// when it is not connected or reported none.
+pub fn build_cell(d: &DeviceSummary) -> String {
+    d.client_build
+        .as_ref()
+        .filter(|_| d.connected)
+        .and_then(|b| b.short())
+        .unwrap_or_default()
+}
+
 /// The `device list` output. Revoked devices go in their own group; `all` adds
 /// the satellite Macs with their device-admin level.
 pub fn format_device_list(
@@ -199,6 +209,7 @@ pub fn format_device_list(
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
             "SECURITY".to_string(),
+            "BUILD".to_string(),
         ]];
         for d in active.iter().copied() {
             rows.push(vec![
@@ -208,6 +219,7 @@ pub fn format_device_list(
                 ago(d.paired_at, now),
                 last_seen(d, now),
                 security_cell(d).to_string(),
+                build_cell(d),
             ]);
         }
         out.push_str(&table(&rows));
@@ -867,6 +879,7 @@ mod tests {
             last_transport: None,
             token_secured: false,
             old_token_seen_at: None,
+            client_build: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,

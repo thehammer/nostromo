@@ -1993,6 +1993,16 @@ pub enum ClientMsg {
         /// same host and egress (a claim alone grants nothing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<HelloRole>,
+        /// The build the client says it is (commit, date, dirty). UNTRUSTED,
+        /// unsigned and information only: decoded leniently, so anything not
+        /// in the strict form is `None` and never costs the Hello
+        /// (see [`crate::ipc::client_build`]). Absent from older clients.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::client_build::lenient_client_build"
+        )]
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
     },
     Subscribe {
         #[serde(deserialize_with = "lenient_topics")]
@@ -5865,6 +5875,7 @@ mod tests {
             client_id: "c".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: None,
         })
         .unwrap();
@@ -5881,6 +5892,7 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         });
         let v = serde_json::to_value(ClientMsg::Hello {
@@ -5888,6 +5900,7 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         })
         .unwrap();

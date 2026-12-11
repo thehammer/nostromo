@@ -53,6 +53,7 @@ pub(super) fn source_line(kind: &EntryKind) -> Option<String> {
         device_name,
         device_kind,
         image_sources,
+        client_build,
         ..
     } = kind
     else {
@@ -65,8 +66,14 @@ pub(super) fn source_line(kind: &EntryKind) -> Option<String> {
         (Some(k), true) => format!("{k} (a paired device)"),
         (None, true) => "a paired device".to_owned(),
     };
+    // Only the validated forms (hex, a date, `+local`): see `client_build`.
+    let build = client_build
+        .as_ref()
+        .and_then(|b| b.note_clause())
+        .map(|c| format!(", {c}"))
+        .unwrap_or_default();
     let pictures = pictures_sentence(image_sources, *device_kind);
-    Some(format!("Sent from {who}. {REMINDER}{pictures}"))
+    Some(format!("Sent from {who}{build}. {REMINDER}{pictures}"))
 }
 
 /// The third sentence, only when the message carries pictures: what each is,
@@ -108,6 +115,7 @@ mod tests {
             device_name: name.into(),
             device_kind: kind,
             action_id: "action-1".into(),
+            client_build: None,
             image_sources: Vec::new(),
         }
     }
@@ -367,6 +375,7 @@ mod tests {
             device_name,
             device_kind,
             action_id,
+            client_build: None,
             image_sources: sources.to_vec(),
         })
         .expect("a device message has a line")

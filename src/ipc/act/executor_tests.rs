@@ -1351,6 +1351,7 @@ async fn once_an_action_has_its_last_word_later_outcomes_change_nothing() {
         device_name: DEVICE_NAME.into(),
         device_kind: DeviceKind::Iphone,
         action_id: first.id.clone(),
+        client_build: None,
     };
     r.target
         .with_manager(|m| m.send_device_message(TAG, "extra", sender, hook))

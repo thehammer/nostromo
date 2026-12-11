@@ -3349,6 +3349,7 @@ mod tests {
                 client_id: "c".into(),
                 protocol_version: 4,
                 client_kind: None,
+                client_build: None,
                 role: None,
             },
             ClientMsg::Subscribe {

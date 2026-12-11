@@ -63,6 +63,7 @@ async fn codec_client_msg_hello_round_trip() {
         client_id: "test-client".to_string(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     let bytes = serde_json::to_vec(&msg).unwrap();
