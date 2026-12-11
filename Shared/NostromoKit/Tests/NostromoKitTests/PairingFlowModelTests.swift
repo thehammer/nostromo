@@ -302,7 +302,7 @@ final class PairingFlowModelTests: XCTestCase {
         XCTAssertEqual(h.server.checkCalls, [.init(code: code, proof: nil)], "Exactly one check, and no proof")
         XCTAssertEqual(h.makeServerCalls.calls.count, 1)
         XCTAssertEqual(h.model.step, .confirming(PairingConfirmation(
-            address: address, port: port, code: code, offer: offer(), existing: .none, pin: serverPin)))
+            address: address, port: port, code: code, offer: offer(), existing: .none, pin: serverPin, entry: .typed)))
     }
 
     func testTheNameIsPrefilledFromTheOffersHintElseFromTheKind() async throws {
