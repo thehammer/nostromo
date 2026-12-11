@@ -29,7 +29,7 @@ use chrono::{
 };
 use nostromo::config::Config;
 use nostromo::data::fred_calendar::{CalendarEvent, CalendarSnapshot};
-use nostromo::data::fred_calendar_native::{today_window, FredCalendarNativeSource};
+use nostromo::data::fred_calendar_native::{read_window, today_window, FredCalendarNativeSource};
 use nostromo::data::fred_mailbox::{MailboxItem, MailboxSnapshot};
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming};
 use nostromo::data::graph_client::{DeviceFlowPrompt, GraphClient, GraphOptions};
@@ -1108,7 +1108,7 @@ async fn without_a_token_both_sources_show_one_shared_sign_in_prompt_then_recove
 // ═════════════════════════════════════════════════════════════════════════════
 
 #[tokio::test]
-async fn calendar_requests_exactly_todays_local_window_and_the_fields_it_needs() {
+async fn calendar_requests_local_midnight_today_through_eight_days_and_the_fields_it_needs() {
     let e = env(true, &[]).await;
     mount_calendar(&e.server, one_event_today()).await;
 
@@ -1119,7 +1119,9 @@ async fn calendar_requests_exactly_todays_local_window_and_the_fields_it_needs()
     })
     .await;
 
-    let (start, end) = today_window(Utc::now(), &offset);
+    // One read: local midnight today up to local midnight eight days later.
+    let window = read_window(Utc::now(), &offset);
+    let (start, end) = (window.start, window.end);
     let rs = reqs(&e.server).await;
     let req = rs
         .iter()
@@ -1148,12 +1150,15 @@ async fn calendar_requests_exactly_todays_local_window_and_the_fields_it_needs()
         "onlineMeeting",
         "organizer",
         "isAllDay",
+        "isOrganizer",
     ] {
         assert!(
             select.split(',').any(|f| f == field),
             "$select {select:?} lacks {field}"
         );
     }
+    // One page is the normal case: Graph's documented maximum page size.
+    assert_eq!(param("$top"), "1000");
 }
 
 #[tokio::test]
@@ -1606,6 +1611,8 @@ fn broadcast_of(mailbox: &MailboxSnapshot, calendar: &CalendarSnapshot) -> Value
     json_of(&ServerMsg::FredState {
         mailbox: mailbox.clone(),
         calendar: calendar.clone(),
+        needs_you: None,
+        sources: Vec::new(),
     })
 }
 

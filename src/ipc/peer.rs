@@ -2309,6 +2309,8 @@ mod tests {
             ServerMsg::FredState {
                 mailbox: Default::default(),
                 calendar: Default::default(),
+                needs_you: None,
+                sources: Vec::new(),
             },
             ServerMsg::WorkSourceStatus { status },
             ServerMsg::WorkSnapshot {
@@ -2375,6 +2377,8 @@ mod tests {
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: false,
+                fred_source: None,
+                fred_reason: None,
             },
             ClientMsg::PicksRefresh {
                 reason: "manual".into(),
@@ -3471,6 +3475,8 @@ mod tests {
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: false,
+                fred_source: None,
+                fred_reason: None,
             },
             ClientMsg::PicksRefresh {
                 reason: "manual".into(),

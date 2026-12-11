@@ -49,6 +49,8 @@ fn fred_state() -> ServerMsg {
             ..Default::default()
         },
         calendar: CalendarSnapshot::default(),
+        needs_you: None,
+        sources: Vec::new(),
     }
 }
 
