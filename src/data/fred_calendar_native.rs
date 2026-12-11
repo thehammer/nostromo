@@ -20,7 +20,7 @@ use crate::{
     data::{
         dirty_file,
         fred_calendar::{next_and_sweater, CalendarEvent, CalendarSnapshot},
-        fred_mailbox_native::{shared_graph_client, FredTiming},
+        fred_mailbox_native::{shared_graph_client_retrying, FredTiming},
         fred_supervisor::{self, Heartbeat, LogEvery},
         graph_client::{failure_class, failure_reason, io_kind, GraphClient, ThrottleBackoff},
         work::model::SourceState,
@@ -100,12 +100,15 @@ impl FredCalendarNativeSource {
         dirty_file::spawn_watcher(dirty_path, dirty_tx);
 
         tokio::spawn(async move {
-            let graph = match shared_graph_client(&config).await {
+            let graph = match shared_graph_client_retrying(&config, "calendar", |u| {
+                let _ = tx.send(Some(CalendarSnapshot::from(u)));
+            })
+            .await
+            {
                 Ok(g) => g,
                 Err(unavailable) => {
-                    let snapshot = CalendarSnapshot::from(unavailable);
-                    warn!("calendar graph client unavailable: {:?}", snapshot.error);
-                    let _ = tx.send(Some(snapshot));
+                    warn!(fetcher = "calendar", "graph is not configured");
+                    let _ = tx.send(Some(CalendarSnapshot::from(unavailable)));
                     return;
                 }
             };
@@ -156,11 +159,20 @@ impl FredCalendarNativeSource {
         let source = Arc::new(self);
         let tx = Arc::new(tx);
         let dirty_rx = Arc::new(Mutex::new(dirty_rx));
-        fred_supervisor::supervise("calendar", poll, supervision, move |heartbeat| {
-            let (source, graph) = (source.clone(), graph.clone());
-            let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
-            async move { source.run(graph, tx, dirty_rx, heartbeat).await }
-        });
+        // Its own progress counter: the other Fred source shares this client.
+        let graph = graph.with_own_progress();
+        let progress = graph.progress();
+        fred_supervisor::supervise_with_progress(
+            "calendar",
+            poll,
+            supervision,
+            progress,
+            move |heartbeat| {
+                let (source, graph) = (source.clone(), graph.clone());
+                let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
+                async move { source.run(graph, tx, dirty_rx, heartbeat).await }
+            },
+        );
     }
 
     async fn run(

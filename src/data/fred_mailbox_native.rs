@@ -152,12 +152,15 @@ impl FredMailboxNativeSource {
         dirty_file::spawn_watcher(dirty_path, dirty_tx);
 
         tokio::spawn(async move {
-            let graph = match shared_graph_client(&config).await {
+            let graph = match shared_graph_client_retrying(&config, "mailbox", |u| {
+                let _ = tx.send(Some(MailboxSnapshot::from(u)));
+            })
+            .await
+            {
                 Ok(g) => g,
                 Err(unavailable) => {
-                    let snapshot = MailboxSnapshot::from(unavailable);
-                    warn!("mailbox graph client unavailable: {:?}", snapshot.error);
-                    let _ = tx.send(Some(snapshot));
+                    warn!(fetcher = "mailbox", "graph is not configured");
+                    let _ = tx.send(Some(MailboxSnapshot::from(unavailable)));
                     return;
                 }
             };
@@ -212,11 +215,20 @@ impl FredMailboxNativeSource {
         let source = Arc::new(self);
         let tx = Arc::new(tx);
         let dirty_rx = Arc::new(Mutex::new(dirty_rx));
-        fred_supervisor::supervise("mailbox", poll, supervision, move |heartbeat| {
-            let (source, graph) = (source.clone(), graph.clone());
-            let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
-            async move { source.run(graph, tx, dirty_rx, heartbeat).await }
-        });
+        // Its own progress counter: the other Fred source shares this client.
+        let graph = graph.with_own_progress();
+        let progress = graph.progress();
+        fred_supervisor::supervise_with_progress(
+            "mailbox",
+            poll,
+            supervision,
+            progress,
+            move |heartbeat| {
+                let (source, graph) = (source.clone(), graph.clone());
+                let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
+                async move { source.run(graph, tx, dirty_rx, heartbeat).await }
+            },
+        );
     }
 
     async fn run(
@@ -230,7 +242,12 @@ impl FredMailboxNativeSource {
 
         // Always start with a fresh full sync — the in-memory store is empty on
         // every launch (and on every restart of this loop), so reusing a stale
-        // delta token would return 0 items.
+        // delta token would return 0 items. A half-done first sync cannot be
+        // resumed either: its page cursor (`@odata.nextLink`) lives only in
+        // `GraphClient::delta`, and the messages of the pages already read die
+        // with this task, so resuming would build a store missing them. The
+        // watchdog counts pages as progress, so a sync that is moving is never
+        // restarted in the first place.
         let _ = std::fs::remove_file(&delta_file);
 
         // In-memory message store: id -> item.
@@ -415,6 +432,27 @@ pub(crate) async fn shared_graph_client(config: &Config) -> Result<GraphClient, 
     GraphClient::shared(client_id, tenant, cache_path)
         .await
         .map_err(|e| UnavailableGraph::Failed(format!("{e:#}")))
+}
+
+/// [`shared_graph_client`], tried again every `fred_supervisor::RESTART_GAP`
+/// (the watchdog's restart spacing) while building it fails, so a failure at
+/// startup does not end the source for good. `on_failure` publishes each
+/// failure. Returns `Err` only for `NotConfigured`, which no retry can fix.
+pub(crate) async fn shared_graph_client_retrying(
+    config: &Config,
+    fetcher: &'static str,
+    mut on_failure: impl FnMut(UnavailableGraph),
+) -> Result<GraphClient, UnavailableGraph> {
+    loop {
+        match shared_graph_client(config).await {
+            Err(failed @ UnavailableGraph::Failed(_)) => {
+                warn!(fetcher, "graph client could not be built; retrying");
+                on_failure(failed);
+                tokio::time::sleep(fred_supervisor::RESTART_GAP).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Why no Graph client could be built.

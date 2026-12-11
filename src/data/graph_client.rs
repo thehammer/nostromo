@@ -17,7 +17,7 @@
 //! call (or if the file is missing) it uses the supplied `initial_path`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -248,13 +248,15 @@ pub struct GraphClient {
     cache_path: PathBuf,
     client_id: String,
     tenant: String,
-    /// True while a device-flow poll task is in flight. Prevents spawning
-    /// multiple concurrent poll tasks (each with its own device code) when
-    /// `ensure_authed` is called repeatedly while sign-in is pending.
-    device_flow_active: Arc<Mutex<bool>>,
-    /// Counts completed Graph pages and token acquisitions; the fetchers'
-    /// iteration deadline restarts whenever it moves (see
-    /// `fred_supervisor::within_deadline`).
+    /// True while a device flow is starting or its poll task is in flight.
+    /// Prevents spawning multiple concurrent poll tasks (each with its own
+    /// device code) when `ensure_authed` is called repeatedly while sign-in is
+    /// pending. Taken and released through [`DeviceFlowClaim`], so a caller
+    /// cancelled mid-start never leaves it set.
+    device_flow_active: Arc<AtomicBool>,
+    /// Counts completed Graph pages and token acquisitions of this handle; the
+    /// fetchers' iteration deadline and watchdog treat a move as liveness (see
+    /// `fred_supervisor`). Per handle: see [`GraphClient::with_own_progress`].
     progress: Arc<AtomicU64>,
     /// The prompt of the device flow in flight (cleared when it ends), so every
     /// caller sharing this client shows the same code instead of starting its own.
@@ -312,7 +314,7 @@ impl GraphClient {
             cache_path,
             client_id,
             tenant,
-            device_flow_active: Arc::new(Mutex::new(false)),
+            device_flow_active: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(AtomicU64::new(0)),
             pending_prompt: Arc::new(Mutex::new(None)),
             opts,
@@ -324,10 +326,21 @@ impl GraphClient {
         self.pending_prompt.lock().await.clone()
     }
 
-    /// How many Graph pages and tokens have arrived so far. The Fred loops'
-    /// iteration deadline restarts whenever this moves.
+    /// How many Graph pages and tokens have arrived so far through this handle.
+    /// The Fred loops' iteration deadline and watchdog count a move as liveness.
     pub fn progress(&self) -> Arc<AtomicU64> {
         self.progress.clone()
+    }
+
+    /// A handle sharing this client's token, sign-in state and HTTP client but
+    /// counting its own [`progress`](Self::progress). The mailbox and calendar
+    /// sources share one client; each takes its own handle so one source's
+    /// pages can neither extend the other's deadline nor hide its stall.
+    pub fn with_own_progress(&self) -> Self {
+        Self {
+            progress: Arc::new(AtomicU64::new(0)),
+            ..self.clone()
+        }
     }
 
     /// Ensure the client is authenticated.
@@ -382,32 +395,26 @@ impl GraphClient {
         }
 
         // Claim the device flow so two sources sharing this client cannot both
-        // begin one (two sign-in codes). The claim is released before the
-        // network request that starts it.
-        {
-            let mut active = self.device_flow_active.lock().await;
-            if *active {
-                drop(active);
-                // Sign-in still pending: keep showing its prompt. No prompt yet
-                // means the flow is starting (or has just completed: the token
-                // is stored before the prompt is cleared).
-                if let Some(prompt) = self.pending_prompt().await {
-                    return Ok(Some(prompt));
-                }
-                if self.has_valid_token().await {
-                    return Ok(None);
-                }
-                bail!("sign-in is starting");
+        // begin one (two sign-in codes). The claim is an atomic flag, not a
+        // lock held across the request; its guard clears it on failure AND on
+        // cancellation (the iteration deadline or a watchdog abort dropping
+        // this future mid-request), so a cut start never wedges sign-in.
+        let Some(claim) = DeviceFlowClaim::take(&self.device_flow_active) else {
+            // Sign-in still pending: keep showing its prompt. No prompt yet
+            // means the flow is starting (or has just completed: the token is
+            // stored before the prompt is cleared).
+            if let Some(prompt) = self.pending_prompt().await {
+                return Ok(Some(prompt));
             }
-            *active = true;
-        }
-        match self.start_device_flow().await {
-            Ok(prompt) => Ok(Some(prompt)),
-            Err(e) => {
-                *self.device_flow_active.lock().await = false;
-                Err(e)
+            if self.has_valid_token().await {
+                return Ok(None);
             }
-        }
+            bail!("sign-in is starting");
+        };
+        let prompt = self.start_device_flow().await?;
+        // The poll task now owns the flag and clears it when the flow ends.
+        claim.hand_to_poll_task();
+        Ok(Some(prompt))
     }
 
     async fn has_valid_token(&self) -> bool {
@@ -660,6 +667,8 @@ impl GraphClient {
 
         *self.pending_prompt.lock().await = Some(prompt.clone());
 
+        // No await from here to the return: once the prompt is published the
+        // poll task is always spawned, and the caller hands it the claim.
         // Spawn background poll task.
         let client = self.clone();
         let device_code = dc.device_code.clone();
@@ -747,7 +756,37 @@ impl GraphClient {
         }
         // The token (on success) is already stored: clear the prompt only now.
         *self.pending_prompt.lock().await = None;
-        *self.device_flow_active.lock().await = false;
+        self.device_flow_active.store(false, Ordering::Release);
+    }
+}
+
+/// The device-flow claim of one `ensure_authed` caller. Dropping it (an error,
+/// or the caller's future cancelled at any await) releases the claim; only a
+/// started flow, whose prompt is published and whose poll task is running,
+/// keeps it, via [`hand_to_poll_task`](Self::hand_to_poll_task).
+struct DeviceFlowClaim<'a> {
+    flag: &'a AtomicBool,
+    keep: bool,
+}
+
+impl<'a> DeviceFlowClaim<'a> {
+    /// The claim, or `None` when another caller holds it.
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag, keep: false })
+    }
+
+    fn hand_to_poll_task(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for DeviceFlowClaim<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.flag.store(false, Ordering::Release);
+        }
     }
 }
 

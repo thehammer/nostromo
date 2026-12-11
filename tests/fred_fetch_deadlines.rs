@@ -42,7 +42,10 @@ use nostromo::data::fred_calendar::CalendarSnapshot;
 use nostromo::data::fred_calendar_native::FredCalendarNativeSource;
 use nostromo::data::fred_mailbox::MailboxSnapshot;
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming};
-use nostromo::data::fred_supervisor::{supervise, within_deadline, DeadlineExceeded, Supervision};
+use nostromo::data::fred_refresh::{Debounce, REQUEST_DEBOUNCE};
+use nostromo::data::fred_supervisor::{
+    supervise, supervise_with_progress, within_deadline, DeadlineExceeded, Supervision,
+};
 use nostromo::data::graph_client::{failure_reason, GraphClient, GraphOptions};
 use nostromo::data::work::model::SourceState;
 use serde_json::{json, Value};
@@ -464,6 +467,8 @@ trait Snap: Clone + std::fmt::Debug + serde::Serialize {
     fn state(&self) -> SourceState;
     fn error(&self) -> Option<&str>;
     fn is_stale(&self) -> bool;
+    /// The user code of the sign-in prompt the snapshot shows, if any.
+    fn prompt_code(&self) -> Option<&str>;
 }
 
 macro_rules! impl_snap {
@@ -477,6 +482,9 @@ macro_rules! impl_snap {
             }
             fn is_stale(&self) -> bool {
                 self.stale
+            }
+            fn prompt_code(&self) -> Option<&str> {
+                self.auth_prompt.as_ref().map(|p| p.user_code.as_str())
             }
         }
     };
@@ -1123,6 +1131,36 @@ async fn a_hung_m365_shell_out_does_not_block_other_users_of_the_client() {
     .await;
 }
 
+/// What Microsoft answers once the network is back: a device code, and "still
+/// waiting for the user" on every token poll.
+fn device_flow_served() -> impl Fn(&str) -> Behavior + Send + Sync + 'static {
+    |p| match p {
+        DEVICE_ENDPOINT => Behavior::Json(
+            json!({
+                "device_code": "dev-code",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://microsoft.com/devicelogin",
+                "expires_in": 900,
+                "interval": 1
+            })
+            .to_string(),
+        ),
+        TOKEN_ENDPOINT => Behavior::Json(json!({ "error": "authorization_pending" }).to_string()),
+        _ => Behavior::Status(404, "{}".to_owned()),
+    }
+}
+
+/// The task was cancelled (not finished, not panicked).
+async fn assert_cancelled<T>(handle: tokio::task::JoinHandle<T>) {
+    match handle.await {
+        Err(e) => assert!(
+            e.is_cancelled(),
+            "the task did not end by being aborted: {e:?}"
+        ),
+        Ok(_) => panic!("the task finished instead of being aborted"),
+    }
+}
+
 #[tokio::test]
 async fn a_hung_device_code_request_does_not_make_the_next_sign_in_caller_wait() {
     let e = env(Token::Absent, |_| {}).await;
@@ -1137,13 +1175,84 @@ async fn a_hung_device_code_request_does_not_make_the_next_sign_in_caller_wait()
     })
     .await;
 
-    // The second caller is told without waiting for the first one's request.
-    let second = tokio::time::timeout(Duration::from_secs(3), e.graph.ensure_authed()).await;
-    assert!(
-        second.is_ok(),
-        "a second sign-in caller waited behind a hung device-code request"
+    // The second caller is told without waiting for the first one's request:
+    // either "sign-in is starting" or a prompt, never "signed in".
+    let second = tokio::time::timeout(Duration::from_secs(3), e.graph.ensure_authed())
+        .await
+        .expect("a second sign-in caller waited behind a hung device-code request");
+    match &second {
+        Err(err) => assert!(
+            format!("{err:#}").contains("sign-in is starting"),
+            "unexpected sign-in failure: {err:#}"
+        ),
+        Ok(prompt) => assert!(
+            prompt.is_some(),
+            "no token exists, so it cannot be signed in"
+        ),
+    }
+    assert_eq!(
+        e.server.count(DEVICE_ENDPOINT),
+        1,
+        "two callers must not start two device flows (two codes)"
     );
+
+    // The first caller goes away (deadline, watchdog abort): the network is
+    // back, and a later caller gets the sign-in prompt, not the stale error.
     first.abort();
+    assert_cancelled(first).await;
+    e.server.set(device_flow_served());
+    let third = tokio::time::timeout(REACT, e.graph.ensure_authed())
+        .await
+        .expect("the third caller returned")
+        .expect("the third caller is not told 'sign-in is starting' for ever")
+        .expect("a sign-in prompt");
+    assert_eq!(third.user_code, "ABCD-EFGH");
+}
+
+#[tokio::test]
+async fn sign_in_starts_normally_for_the_next_caller_after_the_first_caller_is_cancelled_mid_request(
+) {
+    let e = env(Token::Absent, |_| {}).await;
+    e.server.set(all(Behavior::Hold));
+    let first = tokio::spawn({
+        let g = e.graph.clone();
+        async move { g.ensure_authed().await }
+    });
+    until("the device-code request to arrive", REACT, || {
+        e.server.count(DEVICE_ENDPOINT) >= 1
+    })
+    .await;
+    first.abort();
+    assert_cancelled(first).await;
+
+    // Microsoft answers again.
+    e.server.set(device_flow_served());
+    let prompt = tokio::time::timeout(REACT, e.graph.ensure_authed())
+        .await
+        .expect("returned")
+        .expect("a cancelled sign-in attempt must not leave 'sign-in is starting' behind")
+        .expect("a sign-in prompt");
+    assert_eq!(prompt.user_code, "ABCD-EFGH");
+
+    // The flow now in flight is the one everybody shows.
+    let shown = e
+        .graph
+        .pending_prompt()
+        .await
+        .expect("the prompt is pending");
+    assert_eq!(shown.user_code, "ABCD-EFGH");
+    let again = e
+        .graph
+        .ensure_authed()
+        .await
+        .expect("ok")
+        .expect("still the same prompt");
+    assert_eq!(again.user_code, "ABCD-EFGH");
+    assert_eq!(
+        e.server.count(DEVICE_ENDPOINT),
+        2,
+        "one cancelled request, one served: no third device flow"
+    );
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1895,3 +2004,438 @@ both!(
     calendar_restarted_by_the_watchdog_still_honours_a_refresh_request,
     a_source_restarted_by_the_watchdog_still_honours_a_refresh_request
 );
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 11. Follow-ups: sign-in recovers after a cut-short attempt, the watchdog
+//     counts progress, each source has its own progress, connect timeout,
+//     Retry debounce
+// ═════════════════════════════════════════════════════════════════════════════
+
+// ── 11a. A sign-in attempt cut short by a deadline never blocks the next one ──
+
+async fn a_sign_in_cut_short_by_the_iteration_deadline_does_not_block_the_next_attempt<
+    X: Subject,
+>() {
+    let e = env(Token::Absent, |_| {}).await;
+    // Microsoft's device-code endpoint accepts the request and never answers.
+    e.server.set(all(Behavior::Hold));
+    let mut rx = X::spawn(&e, timing(fast(), sup(Duration::from_millis(300))));
+
+    let first = wait_for(&mut rx, "the first iteration to time out", REACT, |s| {
+        s.state() != SourceState::Loading
+    })
+    .await;
+    assert_eq!(first.state(), SourceState::Error, "{first:?}");
+    assert!(first.error().unwrap().contains(X::TIMED_OUT), "{first:?}");
+    assert!(
+        e.server.count(DEVICE_ENDPOINT) >= 1,
+        "harness check: the device-code request was the one that hung"
+    );
+
+    // The network is back.
+    e.server.set(device_flow_served());
+    let snap = wait_for(
+        &mut rx,
+        "the sign-in prompt (not stuck on 'sign-in is starting')",
+        WAIT,
+        |s| s.state() == SourceState::Unauthenticated,
+    )
+    .await;
+    assert_eq!(snap.prompt_code(), Some("ABCD-EFGH"), "{snap:?}");
+}
+both!(
+    mailbox_shows_the_sign_in_prompt_after_an_iteration_deadline_cut_the_first_attempt_short,
+    calendar_shows_the_sign_in_prompt_after_an_iteration_deadline_cut_the_first_attempt_short,
+    a_sign_in_cut_short_by_the_iteration_deadline_does_not_block_the_next_attempt
+);
+
+async fn a_sign_in_cut_short_by_a_watchdog_abort_does_not_block_the_next_attempt<X: Subject>() {
+    let log = LogBuf::default();
+    let _guard = log.capture();
+    let e = env(Token::Absent, |_| {}).await;
+    e.server.set(all(Behavior::Hold));
+    // No iteration deadline in the way (10 minutes): only the watchdog can end
+    // the hung device-code request.
+    let mut rx = X::spawn(&e, timing(fast(), quick_watchdog(false)));
+
+    until("a watchdog restart", WAIT, || {
+        !log.restarts_of(X::NAME).is_empty()
+    })
+    .await;
+    assert!(
+        e.server.count(DEVICE_ENDPOINT) >= 1,
+        "harness check: the device-code request was the one that hung"
+    );
+    assert!(
+        rx.borrow().is_none(),
+        "harness check: no iteration ever completed"
+    );
+
+    // The network is back.
+    e.server.set(device_flow_served());
+    let snap = wait_for(
+        &mut rx,
+        "the sign-in prompt (not stuck on 'sign-in is starting')",
+        WAIT,
+        |s| s.state() == SourceState::Unauthenticated,
+    )
+    .await;
+    assert_eq!(snap.prompt_code(), Some("ABCD-EFGH"), "{snap:?}");
+}
+both!(
+    mailbox_shows_the_sign_in_prompt_after_a_watchdog_abort_cut_the_first_attempt_short,
+    calendar_shows_the_sign_in_prompt_after_a_watchdog_abort_cut_the_first_attempt_short,
+    a_sign_in_cut_short_by_a_watchdog_abort_does_not_block_the_next_attempt
+);
+
+// ── 11b. The watchdog counts Graph progress as liveness (paused time) ─────────
+
+/// Like `watchdog`, but a stall needs a full minute of silence.
+fn progress_watchdog() -> Supervision {
+    Supervision {
+        iteration_timeout: secs(60),
+        stale_factor: 5,
+        stale_min: secs(60),
+        check_every: secs(5),
+        restart_gap: secs(10),
+        success_log_every: secs(600),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_that_never_beats_but_keeps_getting_graph_pages_is_never_restarted() {
+    let log = LogBuf::default();
+    let _guard = log.capture();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicU64::new(0));
+    let (s, p) = (starts.clone(), progress.clone());
+    // A long first sync: a page every 20 s, and no iteration completes.
+    let _h = supervise_with_progress(
+        "wd-pages",
+        WD_POLL,
+        progress_watchdog(),
+        progress.clone(),
+        move |_hb| {
+            s.fetch_add(1, SeqCst);
+            let p = p.clone();
+            async move {
+                loop {
+                    p.fetch_add(1, SeqCst);
+                    tokio::time::sleep(secs(20)).await;
+                }
+            }
+        },
+    );
+    tokio::time::sleep(secs(600)).await;
+    assert_eq!(starts.load(SeqCst), 1, "never restarted");
+    assert!(
+        log.lines_with("wd-pages").is_empty(),
+        "and nothing logged: {}",
+        log.text()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_with_no_beats_and_no_progress_is_restarted_exactly_once_after_the_stall_threshold()
+{
+    let log = LogBuf::default();
+    let _guard = log.capture();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicU64::new(0));
+    let s = starts.clone();
+    let _h = supervise_with_progress(
+        "wd-nothing",
+        WD_POLL,
+        progress_watchdog(),
+        progress.clone(),
+        move |_hb| {
+            s.fetch_add(1, SeqCst);
+            async { pending::<()>().await }
+        },
+    );
+
+    // Silent, but not for a whole minute yet.
+    tokio::time::sleep(secs(55)).await;
+    assert_eq!(starts.load(SeqCst), 1);
+    assert!(log.restarts_of("wd-nothing").is_empty());
+
+    // Past the threshold, and before the NEW loop can be judged stalled (t = 125 s).
+    tokio::time::sleep(secs(45)).await; // t = 100 s
+    assert_eq!(starts.load(SeqCst), 2, "restarted once");
+    let lines = log.restarts_of("wd-nothing");
+    assert_eq!(lines.len(), 1, "one warning per restart: {lines:?}");
+    let age = age_secs(&lines[0]);
+    assert!((60..=70).contains(&age), "age {age}: {}", lines[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_whose_graph_pages_stop_arriving_is_restarted_a_threshold_after_the_last_one() {
+    let log = LogBuf::default();
+    let _guard = log.capture();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicU64::new(0));
+    let (s, p) = (starts.clone(), progress.clone());
+    // First run: five pages, 20 s apart (the last at t = 80 s), then stuck.
+    // Later runs: stuck at once.
+    let _h = supervise_with_progress(
+        "wd-pages-stop",
+        WD_POLL,
+        progress_watchdog(),
+        progress.clone(),
+        move |_hb| {
+            let run = s.fetch_add(1, SeqCst);
+            let p = p.clone();
+            async move {
+                if run == 0 {
+                    for _ in 0..5 {
+                        p.fetch_add(1, SeqCst);
+                        tokio::time::sleep(secs(20)).await;
+                    }
+                }
+                pending::<()>().await
+            }
+        },
+    );
+
+    // 120 s: far past the 60 s threshold counted from the START, but the pages
+    // kept coming until t = 80 s.
+    tokio::time::sleep(secs(120)).await;
+    assert_eq!(starts.load(SeqCst), 1, "pages were arriving until t = 80 s");
+    assert!(log.restarts_of("wd-pages-stop").is_empty());
+
+    // 60 s after the last page (t = 140 s, found at the next check): restarted.
+    tokio::time::sleep(secs(50)).await; // t = 170 s
+    assert_eq!(starts.load(SeqCst), 2, "restarted after the pages stopped");
+    assert_eq!(log.restarts_of("wd-pages-stop").len(), 1);
+}
+
+// ── 11c. Each source's deadline and watchdog see only its own Graph pages ─────
+
+#[tokio::test]
+async fn own_progress_handles_count_only_their_own_graph_pages() {
+    let e = env(Token::Valid, |_| {}).await;
+    e.server.set(healthy(&e.server.base, &[]));
+    let a = e.graph.with_own_progress();
+    let b = e.graph.with_own_progress();
+    let (pa, pb, base) = (a.progress(), b.progress(), e.graph.progress());
+    let (a0, b0, base0) = (pa.load(SeqCst), pb.load(SeqCst), base.load(SeqCst));
+
+    let page: Value = a.get_json(PING).await.expect("a read through handle a");
+    assert_eq!(page["ok"], json!(true));
+    let a1 = pa.load(SeqCst);
+    assert!(a1 > a0, "a's own counter moved");
+    assert_eq!(pb.load(SeqCst), b0, "b's counter did not move");
+    assert_eq!(
+        base.load(SeqCst),
+        base0,
+        "the base client's counter did not move"
+    );
+
+    let _: Value = b.get_json(PING).await.expect("a read through handle b");
+    assert!(pb.load(SeqCst) > b0, "b's own counter moved");
+    assert_eq!(pa.load(SeqCst), a1, "a's counter did not move again");
+}
+
+#[tokio::test]
+async fn own_progress_handles_still_share_one_sign_in() {
+    let e = env(Token::Absent, |_| {}).await;
+    e.server.set(device_flow_served());
+    let mail = e.graph.with_own_progress();
+    let calendar = e.graph.with_own_progress();
+
+    let prompt = mail
+        .ensure_authed()
+        .await
+        .expect("ok")
+        .expect("a sign-in prompt");
+    assert_eq!(prompt.user_code, "ABCD-EFGH");
+
+    // The other source shows the same code instead of starting its own flow.
+    let shown = calendar
+        .ensure_authed()
+        .await
+        .expect("ok")
+        .expect("the same sign-in prompt");
+    assert_eq!(shown.user_code, "ABCD-EFGH");
+    assert_eq!(
+        e.graph.pending_prompt().await.map(|p| p.user_code),
+        Some("ABCD-EFGH".to_owned())
+    );
+    assert_eq!(
+        e.server.count(DEVICE_ENDPOINT),
+        1,
+        "two sources, one device flow (one code)"
+    );
+}
+
+#[tokio::test]
+async fn a_healthy_mailbox_does_not_extend_the_calendars_iteration_deadline_on_a_shared_client() {
+    let e = env(Token::Valid, |_| {}).await;
+    // Mail answers at once, over and over; the calendar's request is never answered.
+    e.server.set(healthy(&e.server.base, &[CALENDAR_VIEW]));
+    let t = timing(fast(), sup(Duration::from_millis(300)));
+    let mut mail_rx = Mailbox::spawn(&e, t.clone());
+    let mut cal_rx = Calendar::spawn(&e, t);
+
+    // The mail Graph pages keep arriving on the same client, yet the calendar
+    // still gives up at its own deadline.
+    let cal = wait_for(
+        &mut cal_rx,
+        "the calendar to time out (mail progress must not keep it alive)",
+        REACT,
+        |s| s.state() != SourceState::Loading,
+    )
+    .await;
+    assert_eq!(cal.state(), SourceState::Error, "{cal:?}");
+    let reason = cal.error().expect("a reason");
+    assert!(reason.contains(Calendar::TIMED_OUT), "{reason}");
+    assert_plain_reason(reason);
+
+    // Harness check: mail really was polling, and healthy, all along.
+    wait_for(&mut mail_rx, "a fresh mailbox", REACT, |s| {
+        s.state() == SourceState::Fresh
+    })
+    .await;
+    assert!(
+        e.server.count(DELTA) >= 2,
+        "harness check: mail polled while the calendar waited"
+    );
+}
+
+// ── 11d. The connect timeout ends a handshake that never completes ────────────
+
+#[cfg(target_os = "linux")]
+fn has_reqwest_connect_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(|r| r.is_timeout() || r.is_connect())
+    })
+}
+
+/// Linux only: a listener whose accept queue is full drops further SYNs, so a
+/// client's connect just hangs. macOS answers differently (and not always the
+/// same way), which would make this test flaky there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_that_never_completes_fails_at_the_connect_timeout_not_the_request_timeout() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Fill the accept queue with connections nobody accepts, until one more
+    // connect hangs.
+    let mut queued = Vec::new();
+    let mut full = false;
+    for _ in 0..16 {
+        match tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => queued.push(s),
+            Ok(Err(e)) => panic!("harness: the connect was refused: {e}"),
+            Err(_) => {
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "harness: could not fill the accept queue");
+
+    let base = format!("http://{addr}");
+    let e = env(Token::Valid, |o| {
+        o.graph_base = base;
+        o.connect_timeout = Duration::from_millis(200);
+        o.request_timeout = Duration::from_secs(30);
+    })
+    .await;
+
+    let started = Instant::now();
+    let err = tokio::time::timeout(REACT, e.graph.get_json::<Value>(PING))
+        .await
+        .expect("the connect attempt was not cut short by the 200 ms connect timeout")
+        .expect_err("a handshake that never completes is an error");
+    assert!(
+        started.elapsed() >= Duration::from_millis(190),
+        "failed before the 200 ms connect timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        has_reqwest_connect_failure(&err),
+        "not a connect timeout: {err:#}"
+    );
+    let reason = failure_reason("Mail fetch failed", &err);
+    assert!(
+        reason.contains("could not reach Microsoft Graph"),
+        "{reason}"
+    );
+    assert_plain_reason(&reason);
+    drop(queued);
+}
+
+// ── 11e. Retry debounce ───────────────────────────────────────────────────────
+
+#[test]
+fn the_retry_debounce_window_is_two_seconds() {
+    assert_eq!(REQUEST_DEBOUNCE, secs(2));
+}
+
+#[test]
+fn ten_retry_requests_spread_over_two_seconds_let_at_most_two_through() {
+    let mut d = Debounce::new(REQUEST_DEBOUNCE);
+    let t0 = Instant::now();
+    let mut accepted = Vec::new();
+    for i in 0..10u64 {
+        let at = t0 + Duration::from_millis(i * 2000 / 9);
+        if d.allow("calendar", at) {
+            accepted.push(i);
+        }
+    }
+    assert_eq!(accepted.first(), Some(&0), "the first request goes through");
+    assert!(
+        accepted.len() <= 2,
+        "a burst over two seconds is dropped, got {accepted:?}"
+    );
+}
+
+#[test]
+fn a_retry_request_is_dropped_inside_the_window_and_accepted_two_seconds_after_the_last_accepted_one(
+) {
+    let mut d = Debounce::new(REQUEST_DEBOUNCE);
+    let t0 = Instant::now();
+    assert!(d.allow("mailbox", t0));
+    assert!(!d.allow("mailbox", t0 + Duration::from_millis(1999)));
+    assert!(
+        d.allow("mailbox", t0 + secs(2)),
+        "two seconds after the last accepted request"
+    );
+}
+
+#[test]
+fn dropped_retry_requests_do_not_push_the_window_out() {
+    let mut d = Debounce::new(REQUEST_DEBOUNCE);
+    let t0 = Instant::now();
+    // A request every 500 ms for ten seconds: the window counts from the last
+    // ACCEPTED one, so one in every four (0, 2, 4, 6, 8 and 10 s) goes through.
+    let accepted: Vec<u64> = (0..=20u64)
+        .filter(|i| d.allow("calendar", t0 + Duration::from_millis(i * 500)))
+        .map(|i| i * 500)
+        .collect();
+    assert_eq!(accepted, vec![0, 2000, 4000, 6000, 8000, 10000]);
+}
+
+#[test]
+fn retry_requests_for_different_sources_are_debounced_independently() {
+    let mut d = Debounce::new(REQUEST_DEBOUNCE);
+    let t0 = Instant::now();
+    assert!(d.allow("calendar", t0));
+    assert!(
+        d.allow("mailbox", t0 + Duration::from_millis(10)),
+        "the mailbox is not held back by the calendar's request"
+    );
+    assert!(!d.allow("calendar", t0 + Duration::from_millis(500)));
+    assert!(!d.allow("mailbox", t0 + Duration::from_millis(510)));
+    assert!(d.allow("calendar", t0 + secs(2)));
+    assert!(
+        !d.allow("mailbox", t0 + Duration::from_millis(2005)),
+        "the mailbox's window runs from its own accepted request"
+    );
+    assert!(d.allow("mailbox", t0 + Duration::from_millis(2010)));
+}

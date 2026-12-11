@@ -6,9 +6,11 @@
 //!    (`graph_client`);
 //! 2. every fetch iteration runs under [`within_deadline`], so a stall in any
 //!    layer ends the iteration with a logged, closed-class failure;
-//! 3. [`supervise`] runs the loop as a task, records when it last completed an
-//!    iteration ([`Heartbeat`]), and aborts and restarts a loop that has not
-//!    completed one in far too long, or that panicked or ended.
+//! 3. [`supervise_with_progress`] runs the loop as a task, records when it
+//!    last completed an iteration ([`Heartbeat`]) or fetched a Graph page (its
+//!    progress counter moved), and aborts and restarts a loop that has done
+//!    neither in far too long, or that panicked or ended. A first mailbox sync
+//!    of many pages therefore runs to the end however long it takes.
 //!
 //! Logging rule for this module: the fetcher's name and numbers only, never
 //! response bodies, subjects, addresses or an error's text.
@@ -205,20 +207,39 @@ impl LogEvery {
 
 // ── Supervisor ────────────────────────────────────────────────────────────────
 
-/// Run the loop `make` builds as a supervised task. `make` is called once per
-/// (re)start with a fresh [`Heartbeat`] that the loop must `beat` after every
-/// completed iteration. The task is aborted and started again when
-///
-/// * the heartbeat is overdue (`cfg.stale_after(poll)` past the pause the loop
-///   announced): one `warn!` with the fetcher's name and the age;
-/// * it panics or returns: one `warn!`, no payload.
-///
-/// Starts are at least `cfg.restart_gap` apart. The returned handle belongs to
-/// the supervisor; aborting it stops the loop too.
+/// [`supervise_with_progress`] for a loop with no progress counter: only
+/// completed iterations count as liveness.
 pub fn supervise<F, Fut>(
     name: &'static str,
     poll: Duration,
     cfg: Supervision,
+    make: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(Heartbeat) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    supervise_with_progress(name, poll, cfg, Arc::new(AtomicU64::new(0)), make)
+}
+
+/// Run the loop `make` builds as a supervised task. `make` is called once per
+/// (re)start with a fresh [`Heartbeat`] that the loop must `beat` after every
+/// completed iteration; a move of `progress` (the loop's own Graph pages, see
+/// `GraphClient::with_own_progress`) between two checks counts as a beat too.
+/// The task is aborted and started again when
+///
+/// * the heartbeat is overdue (`cfg.stale_after(poll)` past the pause the loop
+///   announced, with no progress meanwhile): one `warn!` with the fetcher's
+///   name and the age;
+/// * it panics or returns: one `warn!`, no payload.
+///
+/// Starts are at least `cfg.restart_gap` apart. The returned handle belongs to
+/// the supervisor; aborting it stops the loop too.
+pub fn supervise_with_progress<F, Fut>(
+    name: &'static str,
+    poll: Duration,
+    cfg: Supervision,
+    progress: Arc<AtomicU64>,
     make: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -230,6 +251,7 @@ where
         loop {
             let started = Instant::now();
             let heartbeat = Heartbeat::new();
+            let mut seen = progress.load(Ordering::Relaxed);
             let mut task = tokio::spawn(make(heartbeat.clone()));
             let guard = AbortOnDrop(task.abort_handle());
 
@@ -245,6 +267,13 @@ where
                         break;
                     }
                     _ = tokio::time::sleep(cfg.check_every) => {
+                        let now = progress.load(Ordering::Relaxed);
+                        if now != seen {
+                            // A page arrived: the loop is mid-iteration and
+                            // working, however long the iteration has run.
+                            seen = now;
+                            heartbeat.beat(Duration::ZERO);
+                        }
                         if heartbeat.overdue(stale_after) {
                             warn!(
                                 fetcher = name,
