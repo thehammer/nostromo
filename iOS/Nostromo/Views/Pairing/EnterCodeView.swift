@@ -1,23 +1,23 @@
 // Nostromo iOS — EnterCodeView.swift
 //
-// The typed path: the server address (pre-filled with the last one used, PRD-AC5) and the six
-// digits. Digits only; it submits on the sixth digit or on Return. `@FocusState` moves from the
-// address to the code and back so the whole path works from a hardware keyboard with no touches
-// (PRD-AC4).
+// The typed path, in two screens (T3, decision T-D4): first the server address (pre-filled with the
+// last one used, PRD-AC5), which reads the server's key and nothing else; then, only after the person
+// said the key matches (`KeyCheckView`), the six digits. Digits only; the code submits on the sixth
+// digit or on Return. `@FocusState` puts the cursor in the field so the whole path works from a
+// hardware keyboard with no touches (PRD-AC4).
 
 import SwiftUI
 import NostromoKit
 
-struct EnterCodeView: View {
+/// The server address. Continue reads its key (`PairingFlowModel.checkKey`).
+struct EnterAddressView: View {
     @Binding var address: String
-    @Binding var code: String
-    /// After a failure the address and code stay put and one tap sends them again.
+    /// After a failure the address stays put and one tap tries again.
     var showsTryAgain = false
-    /// Host, port and six digits, once the address is usable and the code is complete.
-    let onSubmit: (String, UInt16, String) -> Void
+    /// Host and port, once the address is usable.
+    let onSubmit: (String, UInt16) -> Void
 
-    private enum Field { case address, code }
-    @FocusState private var focus: Field?
+    @FocusState private var focused: Bool
 
     var body: some View {
         Form {
@@ -26,18 +26,46 @@ struct EnterCodeView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .focused($focus, equals: .address)
-                    .submitLabel(.next)
-                    .onSubmit { focus = .code }
+                    .focused($focused)
+                    .submitLabel(.continue)
+                    .onSubmit(submit)
             } header: {
                 Text("Server address")
             } footer: {
                 Text(PairingCopy.addressHint)
             }
-            Section("Code") {
+            Section {
+                Button(showsTryAgain ? "Try Again" : "Continue", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(EnterCodeView.parse(address: address) == nil)
+            }
+        }
+        .navigationTitle("Enter Code")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { focused = true }
+    }
+
+    private func submit() {
+        guard let target = EnterCodeView.parse(address: address) else { return }
+        onSubmit(target.host, target.port)
+    }
+}
+
+/// The six digits, shown only after the server key was checked.
+struct EnterCodeView: View {
+    @Binding var code: String
+    /// What the field is for: pairing, or securing this device's existing pairing.
+    var title: String = "Code"
+    let onSubmit: (String) -> Void
+
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Form {
+            Section {
                 TextField("123456", text: $code)
                     .keyboardType(.numberPad)
-                    .focused($focus, equals: .code)
+                    .focused($focused)
                     .submitLabel(.go)
                     .onSubmit(submit)
                     .onChange(of: code) { _, new in
@@ -45,19 +73,25 @@ struct EnterCodeView: View {
                         if digits != new { code = digits }
                         if digits.count == 6 { submit() }
                     }
+            } header: {
+                Text(title)
+            } footer: {
+                Text(SecurityCopy.codeTriesHint)
             }
-            if showsTryAgain {
-                Section { Button("Try Again", action: submit).disabled(!PairLink.isValidCode(code)) }
+            Section {
+                Button("Continue", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!PairLink.isValidCode(code))
             }
         }
         .navigationTitle("Enter Code")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { focus = address.isEmpty ? .address : .code }
+        .onAppear { focused = true }
     }
 
     private func submit() {
-        guard PairLink.isValidCode(code), let target = Self.parse(address: address) else { return }
-        onSubmit(target.host, target.port, code)
+        guard PairLink.isValidCode(code) else { return }
+        onSubmit(code)
     }
 
     /// `10.0.0.5`, `10.0.0.5:47101`, `kobe.local`, `[fd00::1]:47101`.
@@ -77,5 +111,48 @@ struct EnterCodeView: View {
             return (String(parts[0]), port)
         }
         return parts.count == 1 && PairLink.isValidHost(text) ? (text, defaultPort) : nil
+    }
+}
+
+/// "Check the server key": the fingerprint, It matches / It doesn't match. Return is It matches;
+/// Escape is It doesn't match. VoiceOver reads the fingerprint group by group, character by character.
+struct KeyCheckView: View {
+    let check: KeyCheck
+    let kindName: String
+    let onMatches: () -> Void
+    let onDoesNotMatch: () -> Void
+
+    var body: some View {
+        Form {
+            Section {
+                Text(check.purpose == .pair ? SecurityCopy.keyCheckPrompt : SecurityCopy.compareKeyPrompt)
+                Text(check.fingerprint)
+                    .font(.system(.title2, design: .monospaced).weight(.semibold))
+                    .textSelection(.enabled)
+                    // Group by group ("4F2A, 91C3, ..."), each character spelled out.
+                    .accessibilityLabel(Text(check.fingerprint.split(separator: " ").joined(separator: ", "))
+                        .speechSpellsOutCharacters())
+                LabeledContent("Address", value: check.address)
+            }
+            if let oldKey = check.replacesKey {
+                Section {
+                    Label(SecurityCopy.replacesKey(kind: kindName, old: oldKey), systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(.red)
+                }
+            }
+            Section {
+                // A key that replaces the saved one is never the keyboard default.
+                if check.replacesKey == nil {
+                    Button(SecurityCopy.itMatches, action: onMatches)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button(SecurityCopy.itMatches, action: onMatches)
+                }
+                Button(SecurityCopy.itDoesNotMatch, role: .destructive, action: onDoesNotMatch)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .navigationTitle(SecurityCopy.checkKeyTitle)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

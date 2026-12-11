@@ -159,4 +159,107 @@ final class PairLinkTests: XCTestCase {
         XCTAssertFalse(PairLink.isValidCode(""))
         XCTAssertFalse(PairLink.isValidCode("\u{0661}\u{0662}\u{0663}\u{0664}\u{0665}\u{0666}"))
     }
+
+    // MARK: - fp: the server's pin (T1/T3)
+
+    private func withFp(_ fp: String?...) -> URL {
+        var items: [(String, String?)] = [("v", "1"), ("host", "192.168.1.20"), ("port", "47101"), ("code", "123456")]
+        for value in fp { items.append(("fp", value)) }
+        return link(items)
+    }
+
+    func testTheFixtureLinkParsesWithItsPin() throws {
+        let fixture = try TLSFixtures.wireJSON("pair-link-with-fp.json")
+        let url = try XCTUnwrap(URL(string: try TLSFixtures.string(fixture, "url")))
+        let parsed = try PairLink.parse(url).get()
+        XCTAssertEqual(parsed.host, try TLSFixtures.string(fixture, "host"))
+        XCTAssertEqual(parsed.port, 47101)
+        XCTAssertEqual(parsed.code, try TLSFixtures.string(fixture, "code"))
+        XCTAssertEqual(parsed.serverPin?.value, try TLSFixtures.string(fixture, "pin"))
+        XCTAssertEqual(parsed.serverPin?.fp, try TLSFixtures.string(fixture, "fp"))
+        XCTAssertEqual(parsed.serverPin?.fingerprint, try TLSFixtures.string(fixture, "fingerprint"))
+    }
+
+    func testALinkWithoutFpHasNoPin() throws {
+        let parsed = try PairLink.parse(valid()).get()
+        XCTAssertNil(parsed.serverPin)
+    }
+
+    func testABadFpIsABadPin() {
+        let fp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+        let bad = [
+            "",                                 // empty
+            String(fp.dropLast()),              // 42 characters
+            fp + "A",                           // 44 characters
+            fp + "=",                           // padding
+            String(fp.dropLast()) + "=",        // padding in place of the last character
+            "sha256/" + fp,                     // the pin, not the fp
+            String(fp.dropLast()) + "N",        // a non-canonical last character
+            fp.replacingOccurrences(of: "-", with: "+"),   // the standard alphabet
+            fp.replacingOccurrences(of: "-", with: "."),
+            fp.replacingOccurrences(of: "-", with: "!"),
+        ]
+        for value in bad {
+            assertFails(withFp(value), .badPin)
+        }
+    }
+
+    func testARepeatedFpIsAmbiguousAndRefused() {
+        let fp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+        assertFails(withFp(fp, fp), .notAPairLink)
+        assertFails(withFp(fp, "_FO9-tvHZze9UcF5b9sTQzBTNFOA6SewH84suzQQhgQ"), .notAPairLink)
+    }
+
+    // MARK: - Strictness: only the five names, spelled plainly, each once
+
+    private let goodFp = "rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM"
+    private let base = "v=1&host=192.168.1.5&port=47101&code=123456"
+
+    private func raw(_ string: String) -> URL { URL(string: string)! }
+
+    func testAGoodRawLinkWithFpParses() {
+        guard case .success(let parsed) = PairLink.parse(raw("nostromo://pair?\(base)&fp=\(goodFp)")) else {
+            return XCTFail("the control link must parse")
+        }
+        XCTAssertEqual(parsed.serverPin?.fp, goodFp)
+    }
+
+    func testALinkWithAPercentEncodedOrMisspelledOrUnknownParameterNameIsNotAPairLink() {
+        let tails = [
+            "f%70=\(goodFp)",          // fp spelled with an escape
+            "%66%70=\(goodFp)",
+            "FP=\(goodFp)",            // names are case-sensitive
+            "x=1",                      // unknown name
+            "fp%00=\(goodFp)",
+        ]
+        for tail in tails {
+            assertFails(raw("nostromo://pair?\(base)&\(tail)"), .notAPairLink)
+        }
+        assertFails(raw("nostromo://pair?v=1&host=192.168.1.5&port=47101&co%64e=123456"), .notAPairLink)
+        assertFails(raw("nostromo://pair?%76=1&host=192.168.1.5&port=47101&code=123456"), .notAPairLink)
+    }
+
+    func testALinkThatRepeatsAnyParameterIsNotAPairLink() {
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)&fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)&f%70=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&code=654321"), .notAPairLink)
+    }
+
+    func testALinkWithAFragmentOrUserInfoIsNotAPairLink() {
+        assertFails(raw("nostromo://pair?\(base)#fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://pair?\(base)&fp=\(goodFp)#x"), .notAPairLink)
+        assertFails(raw("nostromo://u:p@pair?\(base)&fp=\(goodFp)"), .notAPairLink)
+        assertFails(raw("nostromo://u@pair?\(base)"), .notAPairLink)
+    }
+
+    func testAMissingVersionIsStillAnUnsupportedVersion() {
+        assertFails(raw("nostromo://pair?host=192.168.1.5&port=47101&code=123456"), .unsupportedVersion)
+    }
+
+    func testPercentEncodedValuesAreDecodedOnce() {
+        // %2531 is "%31" after one decoding: not a digit, so the code is refused; never decoded twice.
+        assertFails(raw("nostromo://pair?v=1&host=192.168.1.5&port=47101&code=%2531%2532%2533456"), .badCode)
+        assertParses(raw("nostromo://pair?v=1&host=%31%39%32.168.1.5&port=47101&code=123456"),
+                     host: "192.168.1.5", port: 47101, code: "123456")
+    }
 }

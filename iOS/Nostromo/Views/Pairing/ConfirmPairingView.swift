@@ -1,12 +1,21 @@
 // Nostromo iOS — ConfirmPairingView.swift
 //
 // Shown only after a successful `PairCheck` (D4). The name is editable; the D6 line says what
-// pairing will do to this device's current pairing. Nothing here mentions mail, calendar or todos.
+// pairing will do to this device's current pairing. Nothing here mentions mail, calendar or todos. The
+// server key is the one the pairing socket is pinned to (T3).
 
 import SwiftUI
 import NostromoKit
 
 struct ConfirmPairingView: View {
+    private static func word(for entry: KeyEntry) -> String {
+        switch entry {
+        case .typed: return "typed"
+        case .link: return "opened"
+        default: return "scanned"
+        }
+    }
+
     @ObservedObject var model: PairingFlowModel
     let confirmation: PairingConfirmation
     let kindName: String
@@ -19,10 +28,30 @@ struct ConfirmPairingView: View {
                 EmptyView()
             case .sameServer:
                 Section { Text(PairingCopy.replacesPairing(kind: kindName)) }
-            case .differentServer(let oldAddress, _):
+            case .differentServer(let oldAddress, let oldPort):
                 Section {
-                    Label(PairingCopy.differentServer(kind: kindName, old: oldAddress, new: confirmation.address),
+                    Label(PairingCopy.differentServer(kind: kindName,
+                                                      old: PairingCopy.endpoint(address: oldAddress, port: oldPort),
+                                                      new: PairingCopy.endpoint(address: confirmation.address,
+                                                                                port: confirmation.port)),
                           systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+            case .differentServerNoAddress:
+                Section {
+                    Label(PairingCopy.differentServerNoAddress(kind: kindName,
+                                                               new: PairingCopy.endpoint(address: confirmation.address,
+                                                                                         port: confirmation.port)),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+            }
+            if let previousKey = confirmation.previousKey {
+                Section {
+                    Label(PairingCopy.differentServerKey(kind: kindName, old: previousKey,
+                                                         new: confirmation.pin.fingerprint,
+                                                         entry: Self.word(for: confirmation.entry)),
+                          systemImage: "key.slash")
                         .foregroundStyle(.red)
                 }
             }
@@ -32,6 +61,9 @@ struct ConfirmPairingView: View {
                 LabeledContent("Address", value: confirmation.address)
                 LabeledContent("Port", value: String(confirmation.port))
                 LabeledContent("Code", value: confirmation.code)
+                LabeledContent("Server key") {
+                    Text(confirmation.pin.fingerprint).font(.system(.body, design: .monospaced))
+                }
                 TextField("Name", text: $model.name)
                     .textInputAutocapitalization(.words)
                     .autocorrectionDisabled()
@@ -47,7 +79,8 @@ struct ConfirmPairingView: View {
                         if isPairing { ProgressView() }
                     }
                 }
-                .keyboardShortcut(.defaultAction)
+                // Another server key: Pair is chosen by hand, never by Return.
+                .keyboardShortcut(confirmation.previousKey == nil ? .defaultAction : nil)
                 .disabled(isPairing)
             }
         }

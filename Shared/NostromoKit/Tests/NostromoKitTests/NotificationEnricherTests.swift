@@ -52,9 +52,9 @@ final class NotificationEnricherTests: XCTestCase {
             let transport = self.transport
             return NotificationEnricher(
                 state: state,
-                token: { tokenValue },
-                transport: { address, token in
-                    self.recordConnection(address, token)
+                credential: { tokenValue.map { DeviceCredential(token: $0, deviceId: "dev-1", serverId: "srv-1", name: "iPhone") } },
+                transport: { address, credential in
+                    self.recordConnection(address, credential.token)
                     return transport
                 },
                 clock: clock)

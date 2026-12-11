@@ -5,6 +5,9 @@
 // covers IPv4 and IPv6 literals, `.local` names and single-label names. A full domain name
 // (`mac.tailnet.ts.net`) is outside it, and the list cannot be extended at run time: an
 // `NSExceptionDomains` entry would have to be written into the app for one operator's domain.
+// The same exception is what lets the pinned TLS connection (T3) accept the primary's self-signed
+// certificate: App Transport Security does not let an app trust it for a full domain name, so a
+// domain name can neither be reached nor secured; the address can.
 // This only decides which hint to show; it blocks nothing.
 
 import Foundation

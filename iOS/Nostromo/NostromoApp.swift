@@ -174,6 +174,15 @@ struct ContentView: View {
         .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+        // Settings lives on the Sessions tab.
+        .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
+        .alert(SecurityCopy.securingDidNotFinish, isPresented: Binding(
+            get: { session.securingNotice != nil },
+            set: { if !$0 { session.securingNotice = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        }
+        .appCover(session.securingNotice != nil)
         .modifier(ScreenshotOfferPresenter(center: offerCenter, offers: offerCenter.offers, windowBox: windowBox, selection: selection,
                                            promptUp: { screenshotPromptUp }, openChat: openSessionChat))
         .onChange(of: scenePhase) { _, phase in if phase == .background { offerCenter.appBackgrounded() } }
@@ -478,6 +487,10 @@ private struct SessionsTab: View {
                 }
         }
         .onChange(of: session.dismissSheetsTick) { _, _ in showSettings = false }
+        // A connection banner's Settings button (secure this device, or the server key changed).
+        .onChange(of: session.connectionSettingsRequested) { _, requested in
+            if requested { showSettings = true; session.connectionSettingsRequested = false }
+        }
         .sheet(isPresented: $showSettings) {
             DeviceSettingsView()
                 .environmentObject(session)
