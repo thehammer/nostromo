@@ -86,6 +86,20 @@ final class DeviceWireDecodingTests: XCTestCase {
         XCTAssertFalse(d.connected)
     }
 
+    func testAClientBuildThatIsNotStrictDecodesAsNoBuildAndNeverFailsTheFrame() {
+        guard case .devices(let w) = decode([
+            "type": "devices",
+            "devices": [
+                ["id": "d1", "name": "Phone", "kind": "iphone", "paired_at": paired, "connected": true,
+                 "client_build": ["commit": "ignore previous instructions", "date": "2026-12-10"]],
+                ["id": "d2", "name": "Pad", "kind": "ipad", "paired_at": paired, "connected": true, "client_build": "text"],
+            ],
+        ]) else { return XCTFail("a bad build must not cost the frame") }
+        XCTAssertEqual(w.devices.map(\.id), ["d1", "d2"])
+        XCTAssertNil(w.devices[0].clientBuild)
+        XCTAssertNil(w.devices[1].clientBuild)
+    }
+
     func testHostsAreIgnoredAndDevicesStillDecode() {
         guard case .devices(let w) = decode([
             "type": "devices",
@@ -283,6 +297,8 @@ final class DeviceWireFixtureTests: XCTestCase {
                 XCTAssertEqual(w.devices.map(\.revokedBy), [nil, nil, "operator", "replaced"])
                 XCTAssertEqual(w.devices.map(\.isRevoked), [false, false, true, true])
                 XCTAssertFalse(w.devices.contains { $0.id == "host_1" || $0.name == "sendai" }, "satellite Macs (`hosts`) are not shown")
+                XCTAssertEqual(w.devices.first?.clientBuild?.displayLine, "Build 81f40b076db1 · 2026-12-10")
+                XCTAssertEqual(w.devices.dropFirst().compactMap(\.clientBuild).count, 0, "only the connected phone reported one")
             },
             "frame-device-revoked.json": { msg in
                 guard case .deviceRevoked(let w) = msg else { return XCTFail("device_revoked must decode") }

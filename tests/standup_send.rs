@@ -949,6 +949,7 @@ async fn connect<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
             client_id: "standup-send-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )
@@ -1301,6 +1302,7 @@ async fn a_paired_device_s_preview_and_send_of_a_report_item_are_refused_and_rea
             client_id: "phone-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: None,
         })
         .unwrap(),
@@ -1379,6 +1381,7 @@ async fn a_satellite_uplink_s_preview_and_send_of_a_report_item_are_refused_and_
                 client_id: "raw-kobe".into(),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: "kobe".into(),
                     egress: Egress::Work,

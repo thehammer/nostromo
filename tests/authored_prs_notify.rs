@@ -393,6 +393,7 @@ fn hello(kind: Option<&str>) -> ClientMsg {
         client_id: "notify-it".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind.map(str::to_owned),
+        client_build: None,
         role: None,
     }
 }

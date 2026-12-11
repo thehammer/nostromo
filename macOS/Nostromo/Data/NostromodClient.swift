@@ -19,12 +19,16 @@ private struct ClientHello: Encodable {
     /// queued messages the daemon merged into one frame (`DaemonTurn.userParts`). Older daemons
     /// ignore the key.
     let capabilities     = [mergedTurnsFeature]
+    /// Which build this app is (`scripts/build-identity.sh`), only when it names a commit. The daemon shows
+    /// it to the agent on request (`nostromo.get_self`). Older daemons ignore the key.
+    let clientBuild      = BuildIdentity.reported.isKnown ? BuildIdentity.reported : nil
     enum CodingKeys: String, CodingKey {
         case type_           = "type"
         case clientId        = "client_id"
         case protocolVersion = "protocol_version"
         case clientKind      = "client_kind"
         case capabilities
+        case clientBuild     = "client_build"
     }
 }
 

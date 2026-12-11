@@ -6,6 +6,7 @@
 
 pub mod apply_layout;
 pub mod ask_decision;
+pub mod build_json;
 pub mod claim_pr;
 pub mod create_focus;
 pub mod create_pane;

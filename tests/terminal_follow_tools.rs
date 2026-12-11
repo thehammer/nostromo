@@ -523,6 +523,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Client<S> {
             client_id: "terminal-follow-tools-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: claim.map(str::to_string),
+            client_build: None,
             role: None,
         })
         .await;

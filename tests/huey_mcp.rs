@@ -4854,6 +4854,7 @@ mod wire {
             client_id: "pane-action-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: kind.map(str::to_string),
+            client_build: None,
             role: None,
         }
     }

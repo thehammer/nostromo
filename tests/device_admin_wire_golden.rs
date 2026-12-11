@@ -34,6 +34,7 @@ fn summary(id: &str, name: &str, kind: DeviceKind) -> DeviceSummary {
         last_transport: None,
         token_secured: false,
         old_token_seen_at: None,
+        client_build: None,
         id: id.into(),
         name: name.into(),
         kind,
@@ -107,6 +108,11 @@ fn server_fixtures() -> Vec<(&'static str, ServerMsg)> {
     let mut connected = summary("dev_1", "Ada's iPad", DeviceKind::Ipad);
     connected.last_seen_at = Some(at(25, 9, 30));
     connected.connected = true;
+    connected.client_build = Some(nostromo::ipc::client_build::ClientBuild {
+        commit: "81f40b076db1".into(),
+        date: "2026-12-10".into(),
+        dirty: false,
+    });
     let never = summary("dev_2", "Ada's iPhone", DeviceKind::Iphone);
     let mut revoked = summary("dev_3", "Old iPhone", DeviceKind::Iphone);
     revoked.last_seen_at = Some(at(21, 8, 0));

@@ -663,6 +663,7 @@ impl RawSat {
                 client_id: format!("raw-{host}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: host.to_string(),
                     egress,
@@ -3118,6 +3119,7 @@ fn stub_device(tier: ActTier) -> DeviceSummary {
         last_transport: None,
         token_secured: false,
         old_token_seen_at: None,
+        client_build: None,
         id: "dev_stub".into(),
         name: "Phone".into(),
         kind: DeviceKind::Iphone,

@@ -221,6 +221,14 @@ pub struct DeviceSummary {
     /// operator decides: nothing to do if the device still works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_token_seen_at: Option<DateTime<Utc>>,
+    /// Connected phones and iPads: the build the device reported in its
+    /// `Hello` (validated; absent when it reported none). Not persisted.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::ipc::client_build::lenient_client_build"
+    )]
+    pub client_build: Option<crate::ipc::client_build::ClientBuild>,
 }
 
 /// How a device's last connection reached the listener.
@@ -461,6 +469,7 @@ impl DeviceRecord {
             last_transport: self.last_transport,
             token_secured: self.token_secured,
             old_token_seen_at: self.old_token_seen_at,
+            client_build: None,
         }
     }
 
