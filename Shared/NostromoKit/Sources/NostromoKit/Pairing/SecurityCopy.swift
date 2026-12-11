@@ -56,11 +56,6 @@ public enum SecurityCopy {
     public static func keepsPairing(kind: String) -> String {
         "This \(kind) keeps its name and permissions; the Mac will say Secured."
     }
-    /// The scanned code names another address than the one this device uses.
-    public static func addressChanged(kind: String, old: String, new: String) -> String {
-        "This code is for Nostromo at \(new), but this \(kind) uses \(old). Secure it only if they are the same server."
-    }
-    public static func pairInstead(address: String) -> String { "Pair with \(address) Instead" }
     /// Re-securing with a different key than the one this device pinned.
     public static func replacesKey(kind: String, old: String) -> String {
         "This isn't the server key this \(kind) saved (\(old)). Continue only if your server's key was changed on purpose."

@@ -105,8 +105,7 @@ struct PairingFlowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .offeringSecure(let offer):
             SecureOfferView(offer: offer, kindName: model.kindName,
-                            onSecure: { Task { await model.confirmSecure() } },
-                            onPairInstead: { Task { await model.pairInsteadOfSecuring() } })
+                            onSecure: { Task { await model.confirmSecure() } })
         case .securing:
             ProgressView(SecurityCopy.securing).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .secured:
@@ -164,7 +163,6 @@ struct SecureOfferView: View {
     let offer: SecureOffer
     let kindName: String
     let onSecure: () -> Void
-    let onPairInstead: () -> Void
 
     var body: some View {
         Form {
@@ -181,17 +179,9 @@ struct SecureOfferView: View {
                         .foregroundStyle(.red)
                 }
             }
-            if let old = offer.previousAddress {
-                Section {
-                    Label(SecurityCopy.addressChanged(kind: kindName, old: old, new: offer.address),
-                          systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Button(SecurityCopy.pairInstead(address: offer.address), action: onPairInstead)
-                }
-            }
             Section {
-                // With an address change the operator must choose deliberately: no default action.
-                if offer.previousAddress == nil, offer.replacesKey == nil {
+                // Replacing a saved key must be a deliberate choice: no default action.
+                if offer.replacesKey == nil {
                     Button(SecurityCopy.secureOfferTitle(kind: kindName), action: onSecure)
                         .keyboardShortcut(.defaultAction)
                 } else {

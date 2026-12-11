@@ -77,9 +77,15 @@ public enum PairingCopy {
         "This \(kind) is paired with Nostromo at \(old). Pairing with \(new) disconnects it from \(old) "
             + "and removes its Nostromo content."
     }
-    /// D6, different server, when this device has a saved server key: both keys, in full.
-    public static func differentServerKey(kind: String, old: String, new: String) -> String {
-        "This \(kind) is paired with a server whose key is \(old). The code you scanned is for a server "
+    /// D6, a saved key but no saved address (a reinstall).
+    public static func differentServerNoAddress(kind: String, new: String) -> String {
+        "This \(kind) is paired with a Nostromo server whose address it no longer has. Pairing with \(new) "
+            + "disconnects it from that server and removes its Nostromo content."
+    }
+    /// D6, different server, when this device has a saved server key: both fingerprints (16 hex digits).
+    /// `entry` names how the code arrived: "scanned", "opened" or "typed".
+    public static func differentServerKey(kind: String, old: String, new: String, entry: String = "scanned") -> String {
+        "This \(kind) is paired with a server whose key is \(old). The code you \(entry) is for a server "
             + "with key \(new)."
     }
 

@@ -8,6 +8,14 @@ import SwiftUI
 import NostromoKit
 
 struct ConfirmPairingView: View {
+    private static func word(for entry: KeyEntry) -> String {
+        switch entry {
+        case .typed: return "typed"
+        case .link: return "opened"
+        default: return "scanned"
+        }
+    }
+
     @ObservedObject var model: PairingFlowModel
     let confirmation: PairingConfirmation
     let kindName: String
@@ -26,11 +34,18 @@ struct ConfirmPairingView: View {
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                 }
+            case .differentServerNoAddress:
+                Section {
+                    Label(PairingCopy.differentServerNoAddress(kind: kindName, new: confirmation.address),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
             }
             if let previousKey = confirmation.previousKey {
                 Section {
                     Label(PairingCopy.differentServerKey(kind: kindName, old: previousKey,
-                                                         new: confirmation.pin.fingerprint),
+                                                         new: confirmation.pin.fingerprint,
+                                                         entry: Self.word(for: confirmation.entry)),
                           systemImage: "key.slash")
                         .foregroundStyle(.red)
                 }

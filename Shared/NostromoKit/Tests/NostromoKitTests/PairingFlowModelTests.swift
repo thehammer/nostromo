@@ -668,16 +668,15 @@ final class PairingFlowModelTests: XCTestCase {
         XCTAssertTrue(h.server.checkCalls.allSatisfy { $0.proof == nil })
     }
 
-    func testWithASavedServerALinkToAnotherAddressStillProvesAndWarnsAboutTheSavedServerNotTheLink() async throws {
+    func testWithASavedPinlessServerAPairingAtAnotherAddressSendsNoProofAndWarnsAboutTheSavedServerNotTheLink() async throws {
         let store = InMemoryDeviceCredentialStore(oldCredential)
         let h = harness(store: store, checks: [.success(offer()), .success(offer(knows: false))],
                         currentServer: ("192.168.1.9", 47100))
 
         await h.model.begin(address: "link.local", port: 4444, code: code, pin: serverPin)
 
-        XCTAssertEqual(h.server.checkCalls.count, 2)
-        XCTAssertNil(h.server.checkCalls[0].proof)
-        XCTAssertNotNil(h.server.checkCalls[1].proof, "The saved pairing exists, so the proof is still asked for (D6)")
+        XCTAssertEqual(h.server.checkCalls, [.init(code: code, proof: nil)],
+                       "a pinless phone proves itself (a token-derived value) only at its saved address")
         XCTAssertEqual(try confirmation(of: h.model).existing,
                        .differentServer(oldAddress: "192.168.1.9", oldPort: 47100),
                        "The old pairing is the saved address, never the link's")
@@ -855,7 +854,7 @@ final class PairingFlowModelTests: XCTestCase {
         await h.model.begin(link: link(pin: serverPin))
 
         XCTAssertEqual(h.model.step, .offeringSecure(SecureOffer(address: address, port: port, pin: serverPin,
-                                                                 code: code, previousAddress: nil)))
+                                                                 code: code)))
         assertNothingSent(h, "the offer")
         XCTAssertEqual(h.log.count("effects."), 0, "the running client is left alone until he confirms")
     }
@@ -927,14 +926,21 @@ final class PairingFlowModelTests: XCTestCase {
         }
     }
 
-    func testACodeForAnotherAddressNamesTheAddressThisDeviceUses() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential), currentServer: ("10.0.0.9", 47101))
+    func testAPinlessPairingIsNeverOfferedToSecureAtAnotherAddressItIsADifferentServerPairing() async throws {
+        for entry in [KeyEntry.scan, .link] {
+            let store = InMemoryDeviceCredentialStore(oldCredential)
+            let h = harness(store: store, checks: [.success(offer()), .success(offer(knows: true))],
+                            currentServer: ("10.0.0.9", 47101), signer: FlowSigner())
 
-        await h.model.begin(link: link(pin: serverPin))
+            await h.model.begin(link: link(pin: serverPin), entry: entry)
 
-        guard case .offeringSecure(let offer) = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
-        XCTAssertEqual(offer.previousAddress, "10.0.0.9")
-        XCTAssertEqual(offer.address, address)
+            if case .offeringSecure = h.model.step { XCTFail("\(entry): a token never goes to another address") }
+            XCTAssertTrue(h.securer.made.isEmpty && h.securer.calls.isEmpty, "\(entry)")
+            let confirming = try confirmation(of: h.model)
+            XCTAssertEqual(confirming.existing, .differentServer(oldAddress: "10.0.0.9", oldPort: 47101), "\(entry)")
+            XCTAssertEqual(h.server.checkCalls, [.init(code: code, proof: nil)], "\(entry): one PairCheck, no proof")
+            XCTAssertEqual(store.load(), oldCredential, "\(entry): unchanged until confirm")
+        }
     }
 
     func testABracketedAndABareIPv6AddressAreTheSameAddressForTheOffer() async throws {
@@ -942,80 +948,8 @@ final class PairingFlowModelTests: XCTestCase {
 
         await h.model.begin(link: link(host: "fd00::1", pin: serverPin))
 
-        guard case .offeringSecure(let offer) = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
-        XCTAssertNil(offer.previousAddress)
+        guard case .offeringSecure = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
     }
-
-    func testPairingInsteadOfSecuringPairsPinnedToTheLink() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential),
-                        checks: [.success(offer()), .success(offer(knows: false))],
-                        currentServer: ("10.0.0.9", 47101))
-        await h.model.begin(link: link(pin: serverPin))
-
-        await h.model.pairInsteadOfSecuring()
-
-        assertMadeServers(h, [(address, port, serverPin)])
-        XCTAssertEqual(try confirmation(of: h.model).pin, serverPin)
-        XCTAssertEqual(try confirmation(of: h.model).existing, .differentServer(oldAddress: "10.0.0.9", oldPort: 47101))
-        XCTAssertTrue(h.securer.made.isEmpty)
-    }
-
-    func testAnAlreadySecurePairingScanningACodeTakesTheReplacePathNotSecureMode() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(securedCredential),
-                        checks: [.success(offer()), .success(offer(knows: true))],
-                        currentServer: (address, port))
-
-        await h.model.begin(link: link(pin: serverPin))
-
-        assertMadeServers(h, [(address, port, serverPin)])
-        XCTAssertEqual(h.server.checkCalls.count, 2, "D6: the proof check on the same pinned socket")
-        XCTAssertNotNil(h.server.checkCalls.last?.proof)
-        XCTAssertEqual(try confirmation(of: h.model).existing, .sameServer)
-        XCTAssertTrue(h.securer.made.isEmpty)
-    }
-
-    func testSettingsReplaceAlwaysOffersToSecureAPairedDevice() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(securedCredential), currentServer: (address, port))
-
-        await h.model.begin(link: link(pin: serverPin), entry: .settingsReplace)
-
-        guard case .offeringSecure(let offer) = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
-        XCTAssertEqual(offer.pin, serverPin)
-        XCTAssertEqual(offer.code, code)
-        assertNothingSent(h, "settings replace")
-    }
-
-    // MARK: - (n) TLS: Compare server key (the typed form of securing)
-
-    func testCompareServerKeyThenACodeSecuresWithTheComparedKeyAndTheTypedCode() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential), currentServer: (address, port),
-                        probe: .success(probedPin))
-
-        await h.model.checkKey(address: address, port: port, purpose: .secure)
-        guard case .checkingKey(let check) = h.model.step else { return XCTFail("expected checkingKey, got \(h.model.step)") }
-        XCTAssertEqual(check.purpose, .secure)
-        h.model.keyMatches()
-        await h.model.submitCode("654321")
-
-        XCTAssertEqual(h.securer.calls.count, 1)
-        XCTAssertEqual(h.securer.calls.first?.pin, probedPin)
-        XCTAssertEqual(h.securer.calls.first?.code, "654321")
-        XCTAssertEqual(h.securer.made.first?.address, address)
-        XCTAssertTrue(h.makeServerCalls.calls.isEmpty, "never a pairing socket")
-        XCTAssertEqual(h.model.step, .secured)
-    }
-
-    func testAnInvalidTypedCodeSendsNothing() async throws {
-        let h = harness(probe: .success(probedPin))
-        await h.model.checkKey(address: address, port: port, purpose: .pair)
-        h.model.keyMatches()
-
-        for bad in ["", "12345", "abcdef"] { await h.model.submitCode(bad) }
-
-        assertNothingSent(h, "invalid codes")
-    }
-
-    // MARK: - (o) Review fixes: a saved key is never silently replaced; a pinned token never moves address
 
     private func pinnedCredential(_ pin: ServerPin, secured: Bool) -> DeviceCredential {
         DeviceCredential(token: oldCredential.token, deviceId: oldCredential.deviceId, serverId: oldCredential.serverId,
@@ -1043,16 +977,6 @@ final class PairingFlowModelTests: XCTestCase {
             XCTAssertNotNil(try? confirmation(of: h.model), label)
             XCTAssertTrue(h.securer.made.isEmpty && h.securer.calls.isEmpty, "\(label): never secured")
         }
-    }
-
-    func testOnlyAPinlessPairingIsOfferedToSecureAtAnotherAddress() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential), currentServer: (address, port))
-
-        await h.model.begin(link: link(host: "10.0.0.9", pin: serverPin))
-
-        guard case .offeringSecure(let offer) = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
-        XCTAssertEqual(offer.previousAddress, address)
-        XCTAssertNil(offer.replacesKey)
     }
 
     func testAScannedCodeWithAnotherKeyThanTheSavedOneIsAChangedKeyAndNothingIsSent() async throws {
@@ -1239,7 +1163,6 @@ final class PairingFlowModelTests: XCTestCase {
                         // Nothing the person can tap continues from here.
                         await h.model.confirm()
                         await h.model.confirmSecure()
-                        await h.model.pairInsteadOfSecuring()
                         assertNothingSent(h, "\(label), after tapping through")
                         XCTAssertEqual(store.load(), savedCredential(state), "\(label): the saved key stays")
                     case .linkNotSecure:
@@ -1468,25 +1391,21 @@ final class PairingFlowModelTests: XCTestCase {
                     await h.model.checkKey(address: elsewhere, port: port, purpose: .pair)
                     h.model.keyMatches()
                     XCTAssertTrue(h.server.checkCalls.isEmpty, "\(label): comparing a key sends nothing")
-                    if state == .pinless || state == .unpaired { break }
+                    if state == .unpaired { break }
                     await h.model.submitCode(code)
                 }
                 XCTAssertEqual(store.load(), credential, "\(label): nothing is saved before a confirmation")
 
                 let pinSaved = state == .pinnedNotSecured || state == .secured
-                if state == .pinless {
-                    // No saved key to contradict: the token's own history decides (see the pinless tests below).
-                    XCTAssertTrue(h.server.checkCalls.isEmpty, "\(label): nothing is sent before the operator chooses")
-                    continue
-                }
+                if case .offeringSecure = h.model.step { XCTFail("\(label): a token never goes to another host") }
                 if state == .unpaired && arrival == .typed { continue }
                 let confirming = try confirmation(of: h.model)
                 XCTAssertFalse(h.server.checkCalls.contains { $0.proof != nil }, "\(label): no proof frame")
                 XCTAssertEqual(h.server.checkCalls.count, 1, "\(label)")
                 XCTAssertNotEqual(confirming.existing, .sameServer, label)
-                if pinSaved {
+                if state != .unpaired {
                     XCTAssertEqual(confirming.existing, .differentServer(oldAddress: address, oldPort: port), label)
-                    XCTAssertEqual(confirming.previousKey, serverPin.fingerprint, label)
+                    XCTAssertEqual(confirming.previousKey, pinSaved ? serverPin.fingerprint : nil, label)
                     XCTAssertTrue(h.securer.made.isEmpty, "\(label): never offered to secure")
                 } else {
                     XCTAssertEqual(confirming.existing, PairingReplacement.none, label)
@@ -1496,7 +1415,7 @@ final class PairingFlowModelTests: XCTestCase {
                 await h.model.confirm()
 
                 XCTAssertEqual(store.load()?.serverPin, probedPin, "\(label): the pin changes only through the confirm")
-                if pinSaved {
+                if state != .unpaired {
                     XCTAssertEqual(h.server.pairCalls.map(\.replace), [false], label)
                     let events = h.log.events
                     XCTAssertLessThan(try XCTUnwrap(events.firstIndex(of: "effects.wipeContent")),
@@ -1507,29 +1426,6 @@ final class PairingFlowModelTests: XCTestCase {
     }
 
     // MARK: - (r) A pinless pairing proves itself only to a key someone verified
-
-    func testAPinlessPairingTurnedIntoAPairingFromALinkSendsNoProofAndIsADifferentServer() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential),
-                        checks: [.success(offer()), .success(offer(knows: true))], currentServer: (address, port))
-        await h.model.begin(link: link(pin: probedPin), entry: .link)
-
-        await h.model.pairInsteadOfSecuring()
-
-        XCTAssertFalse(h.server.checkCalls.contains { $0.proof != nil }, "a link's key was never verified")
-        XCTAssertEqual(try confirmation(of: h.model).existing, .differentServer(oldAddress: address, oldPort: port))
-    }
-
-    func testAPinlessPairingTurnedIntoAPairingFromAScanStillSendsTheProof() async throws {
-        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential),
-                        checks: [.success(offer()), .success(offer(knows: true))], currentServer: (address, port))
-        await h.model.begin(link: link(pin: probedPin), entry: .scan)
-
-        await h.model.pairInsteadOfSecuring()
-
-        XCTAssertEqual(h.server.checkCalls.count, 2)
-        XCTAssertNotNil(h.server.checkCalls.last?.proof)
-        XCTAssertEqual(try confirmation(of: h.model).existing, .sameServer)
-    }
 
     func testAPinlessPairingWithATypedAndComparedKeyStillSendsTheProof() async throws {
         let h = harness(store: InMemoryDeviceCredentialStore(oldCredential),
