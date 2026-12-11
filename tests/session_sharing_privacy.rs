@@ -2707,7 +2707,7 @@ async fn a_watch_token_cannot_ask_a_satellites_session_list_and_its_snapshot_car
             host: Some("kobe".into()),
         })
         .unwrap();
-        let _ = ws.send(Message::Text(ask.into())).await;
+        let _ = ws.send(Message::Text(ask)).await;
         let end = Instant::now() + Duration::from_secs(2);
         while Instant::now() < end {
             match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
