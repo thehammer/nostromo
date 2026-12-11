@@ -237,6 +237,10 @@ final class FredSurfaceView: NSView {
     /// selected.
     private(set) var detailView: FredDetailView?
 
+    /// Retry on a stale or failed pane: ask the daemon to fetch Fred's mail and
+    /// calendar now. The app sends the existing `refresh(fred: true)` frame.
+    private let onRetry: (() -> Void)?
+
     private let clock: () -> Date
     private let pasteboard: NSPasteboard
     private let timeZone: TimeZone
@@ -271,9 +275,11 @@ final class FredSurfaceView: NSView {
          pasteboard: NSPasteboard = .general,
          timeZone: TimeZone = .current,
          scheduler: FredScheduler = .live,
-         detail: FredDetailActions? = nil) {
+         detail: FredDetailActions? = nil,
+         onRetry: (() -> Void)? = nil) {
         self.model = model
         self.detailActions = detail
+        self.onRetry = onRetry
         self.scheduler = scheduler
         self.clock = clock
         self.pasteboard = pasteboard
@@ -283,6 +289,11 @@ final class FredSurfaceView: NSView {
         self.todayPane = FredPane(idPrefix: "fred.today", title: "Today", sourceName: "Calendar",
                                   emptyText: "No meetings today", showsCountdown: true)
         super.init(frame: NSRect(x: 0, y: 0, width: 900, height: 300))
+        if onRetry != nil {
+            for pane in [inboxPane, todayPane] {
+                pane.setRetry { [weak self] in self?.onRetry?() }
+            }
+        }
         buildHierarchy()
         render()
     }
@@ -579,7 +590,7 @@ private final class FredPane: NSView {
         headerBar.addSubview(trailingLabel)
 
         banner.setAccessibilityIdentifier("\(idPrefix).banner")
-        banner.allowsRetry = false
+        banner.allowsRetry = false   // until `setRetry`: never a button that does nothing
 
         signIn.setIdentifierPrefix("\(idPrefix).signin")
         signIn.onCopy = { [weak self] code in self?.onCopy?(code) }
@@ -614,6 +625,12 @@ private final class FredPane: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("FredPane is built in code") }
+
+    /// Offer Retry on a stale or failed banner; pressing it calls `handler`.
+    func setRetry(_ handler: @escaping () -> Void) {
+        banner.allowsRetry = true
+        banner.onRetry = handler
+    }
 
     override var isFlipped: Bool { true }
 

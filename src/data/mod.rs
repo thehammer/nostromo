@@ -14,6 +14,8 @@ pub mod fred_calendar_native;
 pub mod fred_detail;
 pub mod fred_mailbox;
 pub mod fred_mailbox_native;
+pub mod fred_refresh;
+pub mod fred_supervisor;
 pub mod github_client;
 pub mod google_calendar;
 pub mod google_client;

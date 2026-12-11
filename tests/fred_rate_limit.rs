@@ -308,6 +308,7 @@ async fn env() -> Env {
             login_base: server.uri(),
             use_m365_cli: false,
             min_device_poll: Duration::from_millis(100),
+            ..GraphOptions::default()
         },
     )
     .await
@@ -343,6 +344,7 @@ fn timing_with_base(poll: Duration, unread_count_ttl: Duration, base: Duration) 
         unread_count_ttl,
         day_offset: Some(noon_offset()),
         backoff_base: base,
+        ..FredTiming::default()
     }
 }
 

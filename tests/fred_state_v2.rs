@@ -115,6 +115,7 @@ async fn env(signed_in: bool, vip_senders: &[&str]) -> Env {
             login_base: server.uri(),
             use_m365_cli: false,
             min_device_poll: Duration::from_millis(100),
+            ..GraphOptions::default()
         },
     )
     .await
