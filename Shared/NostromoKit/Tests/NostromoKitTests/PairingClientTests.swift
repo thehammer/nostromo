@@ -67,7 +67,7 @@ final class PairingClientTests: XCTestCase {
 
     private func makeClient(port: UInt16, probe: FakeLocalNetworkProbe = FakeLocalNetworkProbe(),
                             responseTimeout: TimeInterval = 3) -> PairingClient {
-        let client = PairingClient(host: "127.0.0.1", port: port, probe: probe, responseTimeout: responseTimeout)
+        let client = PairingClient(host: "127.0.0.1", port: port, transportPin: nil, probe: probe, responseTimeout: responseTimeout)
         clients.append(client)
         return client
     }

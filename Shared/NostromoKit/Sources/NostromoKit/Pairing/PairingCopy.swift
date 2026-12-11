@@ -36,12 +36,13 @@ public enum PairingCopy {
 
     // MARK: Address form (App Transport Security)
 
-    /// Shown under the address field. iOS lets this app open a plain `ws://` socket only to an IP
-    /// address (a VPN address included), a `.local` name or a single-word name: the exception is
-    /// `NSAllowsLocalNetworking`, and it cannot be widened to the operator's own domain at run time.
+    /// Shown under the address field. iOS lets this app reach the server (plain `ws://`, or the pinned
+    /// self-signed TLS key) only at an IP address (a VPN address included), a `.local` name or a
+    /// single-word name: the exception is `NSAllowsLocalNetworking`, and it cannot be widened to the
+    /// operator's own domain at run time. A full domain name cannot be secured either: use the address.
     public static let addressHint =
         "Use the server's IP address (for example 10.0.0.5 or its VPN address) or a .local name. "
-        + "A full domain name such as mac.example.com can't be used."
+        + "A full domain name such as mac.example.com can't be used or secured."
 
     /// Added under "can't reach" when `address` is a full domain name, which iOS blocks for this app
     /// whether or not the server is up. `nil` for an address that is not blocked on those grounds.
@@ -71,10 +72,27 @@ public enum PairingCopy {
     public static func replacesPairing(kind: String) -> String {
         "This replaces this \(kind)'s current pairing. The old one will be revoked."
     }
-    /// D6, different server.
+    /// An address with its port, as the Secure offer and the different-server screen show it:
+    /// `10.0.0.5:47101`, `[fd00::1]:47101`.
+    public static func endpoint(address: String, port: UInt16) -> String {
+        let host = address.contains(":") && !address.hasPrefix("[") ? "[\(address)]" : address
+        return "\(host):\(port)"
+    }
+    /// D6, different server. `old` and `new` are endpoints (address and port).
     public static func differentServer(kind: String, old: String, new: String) -> String {
         "This \(kind) is paired with Nostromo at \(old). Pairing with \(new) disconnects it from \(old) "
             + "and removes its Nostromo content."
+    }
+    /// D6, a saved key but no saved address (a reinstall).
+    public static func differentServerNoAddress(kind: String, new: String) -> String {
+        "This \(kind) is paired with a Nostromo server whose address it no longer has. Pairing with \(new) "
+            + "disconnects it from that server and removes its Nostromo content."
+    }
+    /// D6, different server, when this device has a saved server key: both fingerprints (16 hex digits).
+    /// `entry` names how the code arrived: "scanned", "opened" or "typed".
+    public static func differentServerKey(kind: String, old: String, new: String, entry: String = "scanned") -> String {
+        "This \(kind) is paired with a server whose key is \(old). The code you \(entry) is for a server "
+            + "with key \(new)."
     }
 
     // MARK: Settings

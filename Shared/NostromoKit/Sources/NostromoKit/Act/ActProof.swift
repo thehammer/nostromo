@@ -5,6 +5,7 @@
 // daemon's own fixtures from these.
 //
 //   grant:  "nostromo-act-grant/1\n{device_id}\n{grant_id}\n{challenge}\n{key_id}"
+//   rotate: "nostromo-rotate/1\n{device_id}\n{request_id}\n{server_pin}" (T3: securing the token)
 //   action: "nostromo-act/1\n{kind}\n{device_id}\n{host}\n{tag}\n{action_id}\n{created_at_ms}\n{base64url(sha256(body))}"
 //
 // Every field that goes into the bytes is refused when it holds a control character, so two
@@ -34,6 +35,13 @@ public enum ActProof {
     public static func grantBytes(deviceId: String, grantId: String, challenge: String,
                                   keyId: String) throws -> Data {
         let text = try "nostromo-act-grant/1\n\(clean(deviceId))\n\(clean(grantId))\n\(clean(challenge))\n\(clean(keyId))"
+        return Data(text.utf8)
+    }
+
+    /// What the Act key signs to secure this device's token: `server_pin` is the pin of the listener
+    /// actually connected to (`sha256/…`). Vector: `tests/fixtures/tls/rotate-proof-vector.json`.
+    public static func rotateBytes(deviceId: String, requestId: String, serverPin: ServerPin) throws -> Data {
+        let text = try "nostromo-rotate/1\n\(clean(deviceId))\n\(clean(requestId))\n\(clean(serverPin.value))"
         return Data(text.utf8)
     }
 

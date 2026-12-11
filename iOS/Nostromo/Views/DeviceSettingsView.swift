@@ -1,6 +1,7 @@
 // Nostromo iOS — DeviceSettingsView.swift
 //
-// Device Settings: the server address (editable without re-pairing), this device's name, the one
+// Device Settings: the server address (editable without re-pairing), Connection (secure with the
+// server key's fingerprint, or Not secure with Secure this iPhone), this device's name, the one
 // Q2 sentence where a sharing scope would be (no control: nothing can be turned on), Sending (the Act
 // tier, this device's key fingerprint, the hosts that accepted it), Un-pair, and
 // Advanced -> Local network (legacy), which is the only way to the old TCP transport.
@@ -15,6 +16,7 @@ struct DeviceSettingsView: View {
     @State private var address: String = ""
     @State private var confirmUnpair = false
     @State private var working = false
+    @State private var securing: PairingFlowView.SecureEntry?
     @AppStorage(ScreenshotOfferSetting.key) private var offerScreenshots = true
 
     var body: some View {
@@ -29,6 +31,7 @@ struct DeviceSettingsView: View {
                     Button("Save Address", action: saveAddress)
                         .disabled(EnterCodeView.parse(address: address) == nil || address == session.serverAddress)
                 }
+                ConnectionSection(securing: $securing)
                 Section("This \(session.kindName)") {
                     LabeledContent("Name", value: session.credential?.name ?? "")
                     Text(PairingCopy.notShared).foregroundStyle(.secondary)
@@ -63,6 +66,10 @@ struct DeviceSettingsView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
             .onAppear { address = session.serverAddress }
+            .fullScreenCover(item: $securing) { entry in
+                PairingFlowView(session: session, secureEntry: entry) { securing = nil }
+                    .environmentObject(session)
+            }
             .confirmationDialog("Un-pair this \(session.kindName)?", isPresented: $confirmUnpair, titleVisibility: .visible) {
                 Button("Un-pair", role: .destructive) {
                     working = true
@@ -82,6 +89,51 @@ struct DeviceSettingsView: View {
         guard let target = EnterCodeView.parse(address: address) else { return }
         session.changeAddress(to: target.host, port: target.port)
     }
+}
+
+/// Settings ▸ Connection: `Secure · 4F2A 91C3 7B10 E5D2` once the pairing is pinned AND its token
+/// was minted over TLS; otherwise `Not secure` with Secure this iPhone (scan a secured Mac's code, or
+/// compare the server key and type the code). `tls_v1` in the Welcome only adds a caption: it never
+/// pins anything.
+private struct ConnectionSection: View {
+    @EnvironmentObject var session: AppSession
+    @Binding var securing: PairingFlowView.SecureEntry?
+
+    var body: some View {
+        // Read again whenever the client wrote the credential.
+        let _ = session.credentialRevision
+        let credential = session.credential
+        Section {
+            if let credential, credential.isSecure, let pin = credential.serverPin {
+                Label(SecurityCopy.secureRow(fingerprint: pin.fingerprint), systemImage: "lock.fill")
+                    .accessibilityLabel(Text("Secure. Server key \(pin.fingerprint.split(separator: " ").joined(separator: ", "))")
+                        .speechSpellsOutCharacters())
+            } else {
+                Label(SecurityCopy.notSecureRow, systemImage: "lock.open")
+            }
+            // Not secure yet, or the server now shows another key: secure (again) from here.
+            if credential?.isSecure != true || session.serverKeyChanged {
+                DisclosureGroup(SecurityCopy.secureAction(kind: session.kindName)) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button(SecurityCopy.scanOption) { securing = .scan }
+                        Text(SecurityCopy.scanCaption(kind: session.kindName))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Button(SecurityCopy.compareOption) { securing = .compareKey }
+                }
+            }
+        } header: {
+            Text(SecurityCopy.connectionSection)
+        } footer: {
+            if session.serverOffersTLS, credential?.isSecure != true {
+                Text(SecurityCopy.serverOffersTLS)
+            }
+        }
+    }
+}
+
+extension PairingFlowView.SecureEntry: Identifiable {
+    var id: Self { self }
 }
 
 /// Advanced -> Local network (legacy): the old unauthenticated TCP transport and Bonjour discovery.

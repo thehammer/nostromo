@@ -102,4 +102,31 @@ final class ReconnectGraceTests: XCTestCase {
         XCTAssertEqual(grace.attemptFailed(state: .notPaired(reason: "x"), at: t0), .publish(.notPaired(reason: "x")))
         XCTAssertEqual(grace.attemptFailed(state: .localNetworkDenied, at: t0), .publish(.localNetworkDenied))
     }
+
+    // MARK: - TLS (T3): answers about the key and plaintext are never held back
+
+    func testAChangedServerKeyInsideTheWindowIsPublishedAtOnce() {
+        var grace = ReconnectGrace()
+        grace.deliberateDrop(at: t0)
+        XCTAssertEqual(grace.attemptFailed(state: .serverKeyChanged(seen: "FC53 BDFA DBC7 6737"), at: at(1)),
+                       .publish(.serverKeyChanged(seen: "FC53 BDFA DBC7 6737")))
+    }
+
+    func testSecureConnectionNeededInsideTheWindowIsPublishedAtOnce() {
+        var grace = ReconnectGrace()
+        grace.deliberateDrop(at: t0)
+        XCTAssertEqual(grace.attemptFailed(state: .secureConnectionNeeded, at: at(1)), .publish(.secureConnectionNeeded))
+    }
+
+    func testUnreachableIsStillHeldInsideTheWindow() {
+        var grace = ReconnectGrace()
+        grace.deliberateDrop(at: t0)
+        XCTAssertEqual(grace.attemptFailed(state: .unreachable, at: at(1)), .stayConnecting)
+    }
+
+    func testWithoutAWindowTheTLSStatesArePublishedAsClassified() {
+        var grace = ReconnectGrace()
+        XCTAssertEqual(grace.attemptFailed(state: .serverKeyChanged(seen: ""), at: t0), .publish(.serverKeyChanged(seen: "")))
+        XCTAssertEqual(grace.attemptFailed(state: .secureConnectionNeeded, at: t0), .publish(.secureConnectionNeeded))
+    }
 }

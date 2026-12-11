@@ -72,16 +72,16 @@ final class AddressHandlingTests: XCTestCase {
 
     func testAChannelForAnUnusableHostThrowsBadAddressInsteadOfOpeningAnotherAddress() {
         for host in unusableHosts {
-            XCTAssertThrowsError(try WebSocketChannel(host: host, port: port, bearer: "secret"), "\"\(host)\"") { error in
+            XCTAssertThrowsError(try WebSocketChannel(host: host, port: port, bearer: "secret", pin: nil), "\"\(host)\"") { error in
                 XCTAssertEqual(error as? WebSocketChannel.BadAddress, WebSocketChannel.BadAddress(), "\"\(host)\"")
             }
-            XCTAssertThrowsError(try WebSocketChannel(host: host, port: port, bearer: nil), "\"\(host)\" (pairing socket)")
+            XCTAssertThrowsError(try WebSocketChannel(host: host, port: port, bearer: nil, pin: nil), "\"\(host)\" (pairing socket)")
         }
     }
 
     func testAChannelForAUsableHostIsMade() throws {
         for host in ["10.0.0.5", "mac.local", "[::1]", "::1"] {
-            let channel = try WebSocketChannel(host: host, port: port, bearer: "secret")
+            let channel = try WebSocketChannel(host: host, port: port, bearer: "secret", pin: nil)
             channel.cancel()
         }
     }
@@ -131,7 +131,7 @@ final class AddressHandlingTests: XCTestCase {
 
     func testPairingCheckToAMalformedHostIsABadAddressNotUnreachable() async throws {
         let probe = FakeLocalNetworkProbe(denied: true)
-        let client = PairingClient(host: "bad host", port: port, probe: probe, responseTimeout: 1)
+        let client = PairingClient(host: "bad host", port: port, transportPin: nil, probe: probe, responseTimeout: 1)
         pairingClients.append(client)
 
         do {
@@ -147,7 +147,7 @@ final class AddressHandlingTests: XCTestCase {
     }
 
     func testPairingToAMalformedHostIsABadAddressToo() async throws {
-        let client = PairingClient(host: "a/b", port: port, probe: FakeLocalNetworkProbe(), responseTimeout: 1)
+        let client = PairingClient(host: "a/b", port: port, transportPin: nil, probe: FakeLocalNetworkProbe(), responseTimeout: 1)
         pairingClients.append(client)
 
         do {
@@ -178,7 +178,7 @@ final class AddressHandlingTests: XCTestCase {
         servers.append(server)
 
         for host in ["127.0.0.1", "[::1]"] {
-            let client = PairingClient(host: host, port: server.port, probe: FakeLocalNetworkProbe(),
+            let client = PairingClient(host: host, port: server.port, transportPin: nil, probe: FakeLocalNetworkProbe(),
                                        responseTimeout: 3)
             pairingClients.append(client)
 

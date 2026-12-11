@@ -12,6 +12,24 @@ public enum PairRefusal: String, Equatable {
     case invalid
 }
 
+/// Why a `device_rotate_token` (or another device verb) was refused: the closed set of
+/// `tests/fixtures/tls/rotate-refusal-reasons.json`. Anything else is `notPermitted`.
+public enum DeviceAdminRefusal: String, CaseIterable, Equatable, Sendable {
+    case tlsRequired = "tls_required"
+    case tokenNotCurrent = "token_not_current"
+    case rateLimited = "rate_limited"
+    case proofRequired = "proof_required"
+    case badProof = "bad_proof"
+    case codeInvalid = "code_invalid"
+    case codeExpired = "code_expired"
+    case issuerNotSecure = "issuer_not_secure"
+    case notPermitted = "not_permitted"
+
+    public init(wire: String?) {
+        self = wire.flatMap(DeviceAdminRefusal.init(rawValue:)) ?? .notPermitted
+    }
+}
+
 /// The device token, held only long enough to put it in the Keychain. It prints as redacted so a
 /// log line, a `dump` or a failed assertion never shows it (W11-5).
 public struct SecretToken: Equatable, CustomStringConvertible, CustomDebugStringConvertible,
@@ -152,6 +170,13 @@ extension ServerMsg {
             return .unauthorized(reason: json?["reason"] as? String ?? "")
         case "device_unpaired":
             return .deviceUnpaired
+        case "device_token_rotated":
+            guard let requestId = json?["request_id"] as? String, let token = json?["token"] as? String,
+                  !token.isEmpty else { return .unknown }
+            return .deviceTokenRotated(requestId: requestId, token: SecretToken(token))
+        case "device_admin_error":
+            return .deviceAdminError(requestId: json?["request_id"] as? String ?? "",
+                                     reason: DeviceAdminRefusal(wire: json?["reason"] as? String))
         case "approval_pending":
             guard let tag = json?["tag"] as? String, let count = json?["count"] as? Int else { return .unknown }
             return .approvalPending(tag: tag, count: count)

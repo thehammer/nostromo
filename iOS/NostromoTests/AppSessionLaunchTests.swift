@@ -55,21 +55,28 @@ final class AppSessionLaunchTests: XCTestCase {
 
         let credentials = InMemoryDeviceCredentialStore(credential)
         let session = AppSession(credentials: credentials, cache: ContentCache(url: cacheURL))
+
+        // A link without `fp` (T3): refused, and nothing at all goes to its server.
         session.handle(url: try XCTUnwrap(URL(string:
             "nostromo://pair?v=1&host=127.0.0.1&port=\(server.port)&code=123456")))
-        let link = try XCTUnwrap(session.pendingLink)
-
+        let plain = try XCTUnwrap(session.pendingLink)
         let model = session.makePairingModel()
-        await model.begin(address: link.host, port: link.port, code: link.code)
+        await model.begin(link: plain)
+        guard case .failed(.linkNotSecure, _, nil) = model.step else { return XCTFail("expected linkNotSecure, got \(model.step)") }
+        XCTAssertEqual(server.acceptedCount, 0, "a link that cannot be secured sends nothing")
 
-        guard case .confirming(let confirmation) = model.step else { return XCTFail("expected the confirmation, got \(model.step)") }
-        XCTAssertEqual(confirmation.existing, .none, "no old pairing exists: no replace line, no warning")
-        XCTAssertEqual(server.acceptedCount, 1)
-        XCTAssertFalse(server.receivedTexts.isEmpty)
+        // A link with `fp`: the pairing socket is pinned, so the (plaintext) hostile server gets no frame,
+        // and certainly no proof derived from the old token and no old token.
+        session.handle(url: try XCTUnwrap(URL(string:
+            "nostromo://pair?v=1&host=127.0.0.1&port=\(server.port)&code=123456&fp=rhiRHf52-8ly7bTSm8h2Ybx-R5K3wjN8fy8IVWSSWAM")))
+        let pinned = try XCTUnwrap(session.pendingLink)
+        await model.begin(link: pinned)
+        if case .confirming = model.step { XCTFail("a pinned pairing must not complete against a plaintext server") }
         for text in server.receivedTexts {
             XCTAssertFalse(text.contains("proof"), "no proof derived from the old token goes to a link's server")
             XCTAssertFalse(text.contains(credential.token))
         }
+        XCTAssertTrue(server.receivedTexts.isEmpty)
         model.reset()
     }
 

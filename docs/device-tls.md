@@ -88,8 +88,8 @@ address would hand the LAN layout to any unauthenticated peer.
 2. **Satellites first** (T2): on the primary `nostromo device pair --satellite <host>`; on the satellite the
    `Already enrolled:` line. Its uplink then uses `wss://` with the pin, and its token is replaced with the code.
 3. **Then each phone and iPad** (T3): Settings ▸ Connection ▸ Secure this iPhone, scanning a secured Mac's (or the
-   primary's) pairing QR. The device keeps its name, Act grant and acceptances; only its token changes. The sheet says
-   **Secured "<name>"**.
+   primary's) pairing QR, or Compare server key and type the code (see "The phone and iPad" below). The device
+   keeps its name, Act grant and acceptances; only its token changes. The sheet says **Secured "<name>"**.
 4. Check `nostromo device list` (the `SECURITY` column says `Secure`), the Mac's Devices list (`iPhone · Secure`), or
    `nostromo tls show` (`Every device and satellite is secure.` or `Not secure yet: iPad, kobe`).
 5. When every device is `Secure`, set `[devices] require_tls = true` in `config.toml` and restart nostromd.
@@ -189,6 +189,70 @@ The answer is `device_admin_error { request_id, reason }` to that connection onl
   Mac or `nostromo device pair` on the primary), and raise Act again if it had it. A satellite: `nostromo device
   revoke <host>`, then `nostromo device pair --satellite <host>` on the primary and `nostromo uplink pair --url wss://…
   --pin sha256/… <code>` on the satellite.
+
+## The phone and iPad (T3)
+
+Code: `Shared/NostromoKit/Sources/NostromoKit/Transport/` (`ServerPin`, `PinnedSessionDelegate`, `ServerKeyProbe`,
+`WebSocketChannel`, `WebSocketClient`, `DeviceSecurer`), `Pairing/PairingFlowModel.swift`, `Pairing/SecurityCopy.swift`;
+the app's `AppSession.swift`, `Views/Pairing/`, `Views/DeviceSettingsView.swift`, `Views/UnreachableBanner.swift`.
+Tests: `Shared/NostromoKit/Tests/NostromoKitTests/` (`ServerPinTests`, `PinnedSessionDelegateTests`,
+`RotationTests`, ...), `tests/ios_policy/test_ios_tls_policy.py`.
+
+* **The pin is the identity.** The device keeps the primary's pin in its Keychain credential (`serverPin`). A
+  credential with a pin is only ever used on `wss://` with that pin, by the app, the notification extension and the
+  unpairer; a credential without one (paired before TLS) keeps `ws://` until it is secured. `WebSocketChannel` decides
+  the scheme and the trust together: a pinned channel cannot be built on `ws://`.
+* **Trust is the key, nothing else.** `PinnedSessionDelegate` answers the server-trust challenge by comparing the
+  leaf's SPKI pin with the saved one (constant time) and never evaluates names or dates. Anything but EC P-256 is
+  refused. App Transport Security lets the app accept a self-signed certificate only where it is not enforced, i.e. the
+  `NSAllowsLocalNetworking` forms (IP literals, `.local`, single-label names): **pair and connect by address**. A full
+  DNS name can neither be reached nor secured. `Info.plist` keeps `NSAllowsLocalNetworking` only (a policy test).
+* **Path:** `URLSessionWebSocketTask` on a session whose delegate answers the server-trust challenge (both the
+  session-level and the task-level callbacks are handled; TLS 1.3 minimum). That iOS delivers the challenge for a
+  WebSocket task on a real device is the first by-hand check; if it does not, the fallback is an `NWConnection` with
+  `NWProtocolWebSocket` + `NWProtocolTLS` doing the same pin check in its verify block (iOS only).
+* **New pairings are TLS only.** A QR whose link has `fp` pairs on a socket pinned to it, and the new credential is
+  secure from the start. A link without `fp` is refused and nothing is sent. Typed pairing first reads the server's
+  key (`ServerKeyProbe`: a TLS handshake that is cancelled as soon as the key is seen; no token, code or request body
+  goes out, and the response is never read), shows its fingerprint (**Check the server key**: It matches / It doesn't
+  match) and only after "It matches" asks for the code; `PairCheck` then goes out pinned to that key. A primary with
+  no TLS identity: "This Nostromo server doesn't offer a secure connection yet."
+* **Securing an existing pairing** ("Secure this iPhone", Settings ▸ Connection, or scanning a secured Mac's code
+  while paired): the device stops its plaintext connection, opens a one-shot `wss://` socket pinned to the scanned or
+  compared key with its current token and sends `device_rotate_token` with the code (and, on an Act device, the Act
+  key's signature over this connection's pin: one Face ID prompt, before the socket opens). The code goes out only
+  there. The pin is **not** saved at the `Welcome`: it is written only with the rotated token, in one Keychain write
+  `{token: new, previousToken: old, serverPin, tokenSecured: false}`, so a refused, failed or cancelled securing leaves
+  the credential exactly as it was. The app reconnects with the new token and its first `Welcome` sets `tokenSecured`
+  and forgets the old token for good (a small "retired" Keychain marker is written first, so a failed credential
+  write cannot bring the old token back; the write is retried on the next connect). Without Act there is no proof:
+  an attacker on the path who relays a LIVE code to the real server is the accepted residual risk. If the new token is refused before it ever worked (the pending one was dropped), the app tries the old one
+  once, over `wss://`, restores it and says "Securing didn't finish. Scan a new code to try again." Refusals change
+  nothing on the phone. There is no automatic rotation.
+* **One key rule for every entry** (`ServerKeyRule`: the scanner, a `nostromo://` link from Camera or Safari, a typed
+  address, Settings). Decided on the key. When a pin is saved (secured or not) and a code meets another key at the
+  saved host, it fails as **server key changed** and nothing is sent (no `PairCheck`, no proof, no code). Only
+  Settings ▸ Secure this iPhone / Compare server key, by hand, may replace a saved key there (with the red
+  warning); a link can never start it. Another key at **another host** is a different server: one `PairCheck`, no
+  proof, and the confirmation shows both facts (the saved address and port, the code's address and port, both
+  keys); confirming
+  wipes the content, cancelling leaves the credential unchanged. A saved pin with no saved address (a reinstall)
+  is the same different-server screen, with the wipe and no proof.
+* **Where a pinless phone's token may go.** A phone paired before TLS (no saved pin) sends its token, or the proof
+  derived from it, only to its **saved host and port**: Secure this iPhone is offered only when the code's host is
+  the saved host (canonical same-host rule) AND its port is the saved port, and the proof goes only there, never
+  for a key only a link named. A code for any other host, or for another port on the saved host (another account
+  or process on the same machine could listen there), is a different-server pairing: nothing derived from the
+  token is sent. The Secure offer and the different-server screen show the port with the address.
+* **States.** A key that is not the pinned one is **server key changed** (retried at the longest backoff, Try now
+  works); HTTP 426 is **secure connection needed** (no retries until the device is secured). Neither is "can't reach"
+  and neither is unpaired: only `Unauthorized` / 4001 is. Close **4002** reconnects at once with the Keychain's
+  current token.
+* **The notification extension** reads the Keychain item for every push and uses its current token and pin only;
+  a mismatch, 426, 4001 or 4002 just leaves the notification's own text.
+* **Settings ▸ Connection** shows `Secure · 4F2A 91C3 7B10 E5D2` (pinned and `tokenSecured`), otherwise `Not secure`
+  with Scan the code on your Mac / Compare server key. `tls_v1` in the `Welcome` only adds the caption "Your server
+  offers a secure connection"; it never pins anything.
 
 ## Satellites
 

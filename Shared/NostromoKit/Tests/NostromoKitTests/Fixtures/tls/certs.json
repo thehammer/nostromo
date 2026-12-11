@@ -1,0 +1,21 @@
+{
+  "comment": "Throwaway self-signed test certificates (they protect nothing) for PinnedSessionDelegateTests and ServerPinTests. p256-expired-nostromo: CN=nostromo, SAN DNS:nostromo, valid only 2020-01-01..2021-01-01 (expired: dates must not matter; any IP host also mismatches its name). p256-other: another P-256 key. p384 and rsa2048: keys that are not P-256 (refused).",
+  "certs": {
+    "p256-expired-nostromo.der": {
+      "pin": "sha256/iFNFmTVNBAmv4j5G_bhuj61G7Bi3L5Rf2OqAZd_wwYo",
+      "fingerprint": "8853 4599 354D 0409",
+      "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d03010703420004af20b4c40681416e06ca8a1775c6b12bcbb48ba9f7d498fb248db87220edd177a743d9c6df1c18eb76c30358ff2c62e737a468b1158be09105029f12cbcf9c8a"
+    },
+    "p256-other.der": {
+      "pin": "sha256/_FO9-tvHZze9UcF5b9sTQzBTNFOA6SewH84suzQQhgQ",
+      "fingerprint": "FC53 BDFA DBC7 6737",
+      "spki_der_hex": "3059301306072a8648ce3d020106082a8648ce3d0301070342000420acba5c8a12ab81723b2266a95dc8eef9d6ec78dccba412acd1e8ed1509fa1aa6a2bad3e9a47affb263cb1ea73bf22af688db0ee23cc8d178e2362931ee39f0"
+    },
+    "p384.der": {
+      "pin": null
+    },
+    "rsa2048.der": {
+      "pin": null
+    }
+  }
+}
