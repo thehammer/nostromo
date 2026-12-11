@@ -44,7 +44,7 @@ final class FredStateWordingTests: XCTestCase {
     func testEveryStateOfEverySourceHasWordsWithExactWording() {
         for state in FredSourceState.allCases {
             for kind in kinds {
-                let words = FredStateWording.words(status(kind, state), in: zone)
+                let words = FredStateWording.words(status(kind, state), in: zone, now: checkedAt)
                 XCTAssertFalse(words.isEmpty, "\(state) for \(kind) has no words: a new state must be worded")
                 let expected: String
                 switch state {
