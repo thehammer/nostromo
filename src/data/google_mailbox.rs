@@ -238,6 +238,8 @@ impl GoogleMailboxSource {
                 _ = tokio::time::sleep(self.timing.mailbox_poll) => {}
                 _ = dirty_rx.recv() => {
                     debug!("google mailbox '{}' dirty signal received", self.label);
+                    // N queued signals are one read, not N.
+                    while dirty_rx.try_recv().is_ok() {}
                 }
             }
         }

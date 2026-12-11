@@ -226,6 +226,10 @@ pub struct McpSharedState {
     /// Live Fred calendar snapshot.
     pub fred_calendar_rx: watch::Receiver<Option<CalendarSnapshot>>,
 
+    /// The Fred wake flags the frame builder last used (see
+    /// [`crate::data::fred_needs_you::daemon_wake_flags`]).
+    pub fred_waking: crate::data::fred_needs_you::SharedWakeFlags,
+
     /// Live Teri todos snapshot.
     pub teri_todos_rx: watch::Receiver<Option<TeriTodosSnapshot>>,
 
@@ -327,6 +331,7 @@ impl McpSharedState {
             perri_pr_tx: None,
             fred_mailbox_rx,
             fred_calendar_rx,
+            fred_waking: Default::default(),
             teri_todos_rx,
             huey: None,
             huey_rx: watch::channel(crate::huey::HueyView::default()).1,
@@ -568,6 +573,7 @@ impl McpSharedState {
         state.mother_feed = Some(sources.mother);
         state.fred_mailbox_rx = sources.fred_mailbox_rx;
         state.fred_calendar_rx = sources.fred_calendar_rx;
+        state.fred_waking = crate::data::fred_needs_you::daemon_wake_flags();
         state.teri_todos_rx = sources.teri_todos_rx;
         state.work_hub = sources.work_hub;
         state.huey = sources.huey;

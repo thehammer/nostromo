@@ -2535,6 +2535,13 @@ pub enum ClientMsg {
         source: Option<crate::data::work::WorkSource>,
         #[serde(default)]
         fred: bool,
+        /// With `fred`: only this source (the Mac's per-source Retry, or Fred
+        /// being opened). Absent: every Fred source, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_source: Option<crate::data::fred_needs_you::FredSourceKind>,
+        /// With `fred_source`: why the read is asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_reason: Option<crate::data::fred_refresh::FredRefreshReason>,
     },
     /// Ask the daemon to (re)generate Teri's picks. `reason`: `"first_open"` | `"manual"`.
     PicksRefresh {
@@ -3894,6 +3901,13 @@ pub enum ServerMsg {
     FredState {
         mailbox: crate::data::fred_mailbox::MailboxSnapshot,
         calendar: crate::data::fred_calendar::CalendarSnapshot,
+        /// The "Needs you" list: computed by fixed rules, never a model. Absent
+        /// from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_you: Option<crate::data::fred_needs_you::NeedsYouSnapshot>,
+        /// One state per source this daemon runs, in the closed vocabulary.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
     },
     Pong,
     Error {
@@ -6807,6 +6821,8 @@ mod tests {
         round_trip_server(ServerMsg::FredState {
             mailbox: MailboxSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         });
 
         // (b) Populated: one VIP unread MailboxItem + one is_now CalendarEvent +
@@ -6854,7 +6870,12 @@ mod tests {
             generated_at: Some(chrono::Utc::now()),
             ..Default::default()
         };
-        round_trip_server(ServerMsg::FredState { mailbox, calendar });
+        round_trip_server(ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: None,
+            sources: Vec::new(),
+        });
     }
 
     #[test]
@@ -6862,6 +6883,8 @@ mod tests {
         let v = serde_json::to_value(ServerMsg::FredState {
             mailbox: crate::data::fred_mailbox::MailboxSnapshot::default(),
             calendar: crate::data::fred_calendar::CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         })
         .unwrap();
         assert_eq!(v["type"], "fred_state");
@@ -8611,10 +8634,14 @@ mod work_wire_tests {
         round_trip_client(ClientMsg::WorkRefresh {
             source: Some(WorkSource::Jira),
             fred: false,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::WorkRefresh {
             source: None,
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::PicksRefresh {
             reason: "manual".into(),
@@ -8646,7 +8673,9 @@ mod work_wire_tests {
             m,
             ClientMsg::WorkRefresh {
                 source: None,
-                fred: false
+                fred: false,
+                fred_source: None,
+                fred_reason: None,
             }
         ));
         let m: ClientMsg = serde_json::from_str(

@@ -1,0 +1,16 @@
+[
+  {
+    "type": "work_refresh",
+    "source": null,
+    "fred": true,
+    "fred_source": "calendar",
+    "fred_reason": "opened"
+  },
+  {
+    "type": "work_refresh",
+    "source": null,
+    "fred": true,
+    "fred_source": "mail",
+    "fred_reason": "retry"
+  }
+]

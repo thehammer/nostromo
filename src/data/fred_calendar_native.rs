@@ -43,6 +43,7 @@ struct GraphEvent {
     location: Option<GraphLocation>,
     online_meeting: Option<GraphOnlineMeeting>,
     organizer: Option<GraphOrganizer>,
+    is_organizer: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +88,9 @@ const RETRY_WHILE_EMPTY: Duration = Duration::from_secs(5);
 
 pub struct FredCalendarNativeSource {
     timing: FredTiming,
+    /// Set once Graph has refused [`CALENDAR_PAGE_SIZE`] with a 400 and the
+    /// read succeeded at [`FALLBACK_PAGE_SIZE`]: later reads start there.
+    small_pages: std::sync::atomic::AtomicBool,
 }
 
 impl FredCalendarNativeSource {
@@ -114,6 +118,7 @@ impl FredCalendarNativeSource {
             };
             let source = FredCalendarNativeSource {
                 timing: FredTiming::default(),
+                small_pages: Default::default(),
             };
             source.start(graph, tx, dirty_rx);
         });
@@ -142,7 +147,11 @@ impl FredCalendarNativeSource {
         dirty_rx: mpsc::UnboundedReceiver<()>,
     ) -> watch::Receiver<Option<CalendarSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        FredCalendarNativeSource { timing }.start(graph, tx, dirty_rx);
+        FredCalendarNativeSource {
+            timing,
+            small_pages: Default::default(),
+        }
+        .start(graph, tx, dirty_rx);
         rx
     }
 
@@ -235,6 +244,8 @@ impl FredCalendarNativeSource {
                 _ = tokio::time::sleep(wait) => {}
                 _ = dirty.recv() => {
                     debug!("calendar dirty signal received");
+                    // N queued signals are one read, not N.
+                    while dirty.try_recv().is_ok() {}
                 }
             }
         }
@@ -282,16 +293,47 @@ impl FredCalendarNativeSource {
             }
         }
 
-        let (window_start, window_end) = self.today_window_now();
-        let path = calendar_view_path(window_start, window_end);
-        match graph.get_paged::<GraphEvent>(&path).await {
-            Ok(events) => {
+        let window = self.read_window_now();
+        let used_small = self.small_pages.load(std::sync::atomic::Ordering::Relaxed);
+        let size = if used_small {
+            FALLBACK_PAGE_SIZE
+        } else {
+            CALENDAR_PAGE_SIZE
+        };
+        let path = calendar_view_path(window.start, window.end, size);
+        let mut result = graph
+            .get_paged_capped::<GraphEvent>(&path, MAX_CALENDAR_PAGES)
+            .await;
+        // The documented maximum page size is unverified against the live
+        // API: if Graph refuses it with a 400, read at the old size, and keep
+        // it for the rest of the process once that works.
+        if !used_small && is_bad_request(&result) {
+            warn!(
+                fetcher = "calendar",
+                class = "http_4xx",
+                "calendar page size refused; retrying with the smaller page"
+            );
+            let retry_path = calendar_view_path(window.start, window.end, FALLBACK_PAGE_SIZE);
+            result = graph
+                .get_paged_capped::<GraphEvent>(&retry_path, MAX_CALENDAR_PAGES)
+                .await;
+            if result.is_ok() {
+                self.small_pages
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        match result {
+            Ok((events, more)) => {
                 debug!(count = events.len(), "calendar fetch received");
                 backoff.succeeded();
-                (
-                    build_snapshot(events, Utc::now(), (window_start, window_end)),
-                    None,
-                )
+                let mut snapshot = build_snapshot(events, Utc::now(), window);
+                if more {
+                    warn!(fetcher = "calendar", "calendar read hit the page cap");
+                    snapshot.state = SourceState::Stale;
+                    snapshot.stale = true;
+                    snapshot.error = Some(INCOMPLETE_REASON.to_owned());
+                }
+                (snapshot, None)
             }
             Err(e) => {
                 warn!(
@@ -304,11 +346,11 @@ impl FredCalendarNativeSource {
         }
     }
 
-    fn today_window_now(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+    fn read_window_now(&self) -> ReadWindow {
         let now = Utc::now();
         match self.timing.day_offset {
-            Some(offset) => today_window(now, &offset),
-            None => today_window(now, &chrono::Local),
+            Some(offset) => read_window(now, &offset),
+            None => read_window(now, &chrono::Local),
         }
     }
 }
@@ -324,6 +366,118 @@ pub fn today_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> (DateTime<Utc>
         local_midnight(today, tz, now),
         local_midnight(tomorrow, tz, now + ChronoDuration::hours(24)),
     )
+}
+
+/// Events per `calendarView` page: Microsoft Graph's documented maximum for
+/// `$top` is 1000 (to verify against the live API), so eight days of expanded
+/// instances are normally one request.
+pub const CALENDAR_PAGE_SIZE: usize = 1000;
+
+/// The page size used when Graph answers 400 to [`CALENDAR_PAGE_SIZE`].
+pub const FALLBACK_PAGE_SIZE: usize = 100;
+
+/// Pages one calendar read may follow before it stops and says the list may be
+/// incomplete.
+pub const MAX_CALENDAR_PAGES: usize = 5;
+
+/// The reason shown when a read stopped at [`MAX_CALENDAR_PAGES`].
+pub const INCOMPLETE_REASON: &str =
+    "Calendar has more events than one read covers; the list may be incomplete";
+
+/// Days of invites one calendar read covers, from local midnight today.
+pub const INVITE_HORIZON_DAYS: i64 = 8;
+
+/// The one window a calendar read covers: today (what `events` shows) and the
+/// next days (what `pending_invites` looks at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadWindow {
+    /// Local midnight today.
+    pub start: DateTime<Utc>,
+    /// The next local midnight: today's events end here.
+    pub today_end: DateTime<Utc>,
+    /// Local midnight [`INVITE_HORIZON_DAYS`] days after today's.
+    pub end: DateTime<Utc>,
+    /// Today's local date.
+    pub today: NaiveDate,
+    /// The first local date after the window.
+    pub last: NaiveDate,
+}
+
+/// `[midnight today, +8 days)` in `tz`, with the end of today marked.
+pub fn read_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> ReadWindow {
+    let (start, today_end) = today_window(now, tz);
+    let today = now.with_timezone(tz).date_naive();
+    let last = today
+        .checked_add_signed(ChronoDuration::days(INVITE_HORIZON_DAYS))
+        .unwrap_or(today);
+    ReadWindow {
+        start,
+        today_end,
+        end: local_midnight(last, tz, now + ChronoDuration::days(INVITE_HORIZON_DAYS)),
+        today,
+        last,
+    }
+}
+
+impl ReadWindow {
+    /// Does the event belong to today's list? A timed event overlaps today's
+    /// local day; an all-day event (midnight-to-midnight dates, no zone) covers
+    /// today's date.
+    pub fn shows_today(&self, ev: &CalendarEvent) -> bool {
+        let Some(start) = ev.start else { return false };
+        if ev.is_all_day {
+            let first = start.date_naive();
+            let after = ev
+                .end
+                .map(|e| e.date_naive())
+                .filter(|e| *e > first)
+                .unwrap_or_else(|| first.succ_opt().unwrap_or(first));
+            return first <= self.today && self.today < after;
+        }
+        let end = ev.end.unwrap_or(start);
+        end > self.start && start < self.today_end
+    }
+
+    /// Cut one eight-day read into today's list and the pending invites, each
+    /// sorted by start (then end, for a stable order).
+    pub fn split(&self, all: Vec<CalendarEvent>) -> (Vec<CalendarEvent>, Vec<CalendarEvent>) {
+        let mut pending_invites: Vec<CalendarEvent> = all
+            .iter()
+            .filter(|ev| self.is_pending_invite(ev))
+            .cloned()
+            .collect();
+        pending_invites.sort_by_key(|ev| (ev.start, ev.end));
+        let mut events: Vec<CalendarEvent> =
+            all.into_iter().filter(|ev| self.shows_today(ev)).collect();
+        events.sort_by_key(|ev| (ev.start, ev.end));
+        (events, pending_invites)
+    }
+
+    /// R2 for one event as a source sees it: it starts inside the window (an all-day one: overlaps today or later), the
+    /// operator did not organize it, it is not cancelled, and he has not
+    /// answered. Both calendar sources use this one rule for `pending_invites`.
+    pub fn is_pending_invite(&self, ev: &CalendarEvent) -> bool {
+        let Some(start) = ev.start else { return false };
+        let inside = if ev.is_all_day {
+            // Overlaps today or later within the window. The end date is
+            // exclusive (the next day's midnight) in both Graph and Google; a
+            // missing or non-later end counts as one day.
+            let first = start.date_naive();
+            let after = ev
+                .end
+                .map(|e| e.date_naive())
+                .filter(|e| *e > first)
+                .unwrap_or_else(|| first.succ_opt().unwrap_or(first));
+            first < self.last && after > self.today
+        } else {
+            start >= self.start && start < self.end
+        };
+        inside
+            && !ev.is_organizer
+            && !ev.is_cancelled
+            && ev.status != "cancelled"
+            && matches!(ev.response_status.as_str(), "notResponded" | "none")
+    }
 }
 
 /// Midnight starting `date` in `tz`. A zone where midnight does not exist (a
@@ -344,10 +498,17 @@ fn local_midnight<Tz: TimeZone>(
     fallback
 }
 
-fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
+fn is_bad_request<T>(result: &Result<T, anyhow::Error>) -> bool {
+    result.as_ref().err().is_some_and(|e| {
+        e.downcast_ref::<crate::data::graph_client::GraphHttpError>()
+            .is_some_and(|h| h.status == reqwest::StatusCode::BAD_REQUEST)
+    })
+}
+
+fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>, page_size: usize) -> String {
     // Plain calendarView (not delta) returns expanded instances with correct dates.
     format!(
-        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay&$top=50",
+        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top={page_size}",
         start.format("%Y-%m-%dT%H:%M:%SZ"),
         end.format("%Y-%m-%dT%H:%M:%SZ"),
     )
@@ -369,9 +530,9 @@ fn non_empty(s: Option<String>) -> Option<String> {
 fn build_snapshot(
     raw_events: Vec<GraphEvent>,
     now: DateTime<Utc>,
-    window: (DateTime<Utc>, DateTime<Utc>),
+    window: ReadWindow,
 ) -> CalendarSnapshot {
-    let mut events: Vec<CalendarEvent> = raw_events
+    let all: Vec<CalendarEvent> = raw_events
         .into_iter()
         .filter_map(|ev| {
             let start = ev
@@ -388,16 +549,6 @@ fn build_snapshot(
             // Skip events with no parseable start time.
             let start_at = start?;
             let is_all_day = ev.is_all_day == Some(true);
-
-            // Defensive: calendarView is already today-only, but drop anything
-            // that does not overlap today's window. (All-day events carry
-            // midnight-to-midnight times in the event's own zone: trust Graph.)
-            if !is_all_day {
-                let end_at = end.unwrap_or(start_at);
-                if end_at <= window.0 || start_at >= window.1 {
-                    return None;
-                }
-            }
 
             // calendarView returns expanded instances; subjects are always present.
             // Use "(no title)" as a safe fallback for the rare null case.
@@ -451,14 +602,14 @@ fn build_snapshot(
                 is_cancelled,
                 response_status: response,
                 is_all_day,
+                is_organizer: ev.is_organizer == Some(true),
                 account: None,
                 dedupe_key: None,
             })
         })
         .collect();
 
-    // Sort by start time ascending (then end, so the order is deterministic).
-    events.sort_by_key(|ev| (ev.start, ev.end));
+    let (events, pending_invites) = window.split(all);
 
     let (next_event, sweater) = next_and_sweater(&events, now);
 
@@ -469,6 +620,7 @@ fn build_snapshot(
     };
     CalendarSnapshot {
         events,
+        pending_invites,
         next: next_event,
         sweater,
         stale: false,
@@ -479,5 +631,49 @@ fn build_snapshot(
         auth_prompt: None,
         retry_at: None,
         accounts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    /// A three-day all-day invite, 12-10 to 12-12: Graph's end is the
+    /// exclusive next-day midnight.
+    fn trip() -> GraphEvent {
+        serde_json::from_value(serde_json::json!({
+            "id": "trip",
+            "subject": "Offsite",
+            "isAllDay": true,
+            "isOrganizer": false,
+            "responseStatus": {"response": "notResponded"},
+            "start": {"dateTime": "2026-12-10T00:00:00.0000000"},
+            "end": {"dateTime": "2026-12-13T00:00:00.0000000"},
+        }))
+        .unwrap()
+    }
+
+    fn kept(tz: FixedOffset, y: i32, m: u32, d: u32, h: u32) -> bool {
+        let now = tz
+            .with_ymd_and_hms(y, m, d, h, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        !build_snapshot(vec![trip()], now, read_window(now, &tz))
+            .pending_invites
+            .is_empty()
+    }
+
+    #[test]
+    fn a_multi_day_all_day_invite_stays_through_its_last_local_date() {
+        for tz in [
+            FixedOffset::west_opt(6 * 3600).unwrap(),
+            FixedOffset::east_opt(9 * 3600).unwrap(),
+        ] {
+            assert!(kept(tz, 2026, 12, 10, 12), "first day");
+            assert!(kept(tz, 2026, 12, 11, 12), "middle day");
+            assert!(kept(tz, 2026, 12, 12, 23), "last day, 23:00");
+            assert!(!kept(tz, 2026, 12, 13, 0), "gone once the 13th starts");
+        }
     }
 }

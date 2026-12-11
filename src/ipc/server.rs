@@ -4485,7 +4485,22 @@ fn handle_client_msg(
             });
         }
 
-        ClientMsg::WorkRefresh { source, fred } => {
+        ClientMsg::WorkRefresh {
+            source,
+            fred,
+            fred_source,
+            fred_reason,
+        } => {
+            // A named Fred source (Retry on one source, or Fred being opened)
+            // asks that source alone, and nothing else is refreshed.
+            if let Some(kind) = fred_source {
+                crate::data::fred_refresh::request_source(
+                    kind,
+                    fred_reason.unwrap_or(crate::data::fred_refresh::FredRefreshReason::Retry),
+                    std::time::Instant::now(),
+                );
+                return;
+            }
             // `fred`: also wake Fred's mail and calendar sources now (the Mac's
             // Retry on a stale Fred pane).
             if fred {

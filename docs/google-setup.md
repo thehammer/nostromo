@@ -171,9 +171,12 @@ in again.
 - **The unread count is in threads.** For Gmail accounts, Fred counts unread
   *conversations* in the inbox, which is the number Gmail itself shows. It can
   be lower than the number of unread rows in the list.
-- **The calendar is re-read on every poll.** Fred reads today's events from
-  each account's primary calendar every 30 seconds, the same way it reads the
-  Microsoft calendar. Other calendars are not included.
+- **The calendar is re-read on every poll.** Fred reads the next eight days
+  (from local midnight today) from each account's primary calendar every 2
+  minutes, the same way it reads the Microsoft calendar, and again at once when
+  Fred is opened, on Retry and after the Mac wakes. Today's events fill the
+  Today list; invites you have not answered, in those eight days, feed "Needs
+  you". Other calendars are not included.
 - **A meeting you're invited to on both accounts appears once**, from the
   account listed first in `config.toml`.
 - **If one account fails, the other keeps working.** Fred keeps showing the

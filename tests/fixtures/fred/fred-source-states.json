@@ -1,0 +1,95 @@
+[
+  {
+    "source": "mail",
+    "state": "live",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "live",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "checked",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "checked",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "catching_up",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "catching_up",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "live_off",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "live_off",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "stale",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "failing_accounts": [
+      "work"
+    ],
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "stale",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "rate_limited",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "retry_at": "2026-12-10T15:02:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "rate_limited",
+    "retry_at": "2026-12-10T15:02:00Z",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "signed_out",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "signed_out",
+    "has_data": false
+  },
+  {
+    "source": "mail",
+    "state": "not_set_up",
+    "checked_at": "2026-12-10T14:57:00Z",
+    "has_data": true
+  },
+  {
+    "source": "calendar",
+    "state": "not_set_up",
+    "has_data": false
+  }
+]

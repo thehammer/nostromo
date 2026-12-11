@@ -29,10 +29,17 @@ use nostromo::{
     agent_bus::{tail_activity_jsonl, ActivityEvent},
     config::Config,
     data::{
-        fred_calendar::CalendarSnapshot, fred_calendar_native::FredCalendarNativeSource,
-        fred_mailbox::MailboxSnapshot, fred_mailbox_native::FredMailboxNativeSource,
-        perri_pr::PrSnapshots, perri_pr_native::PerriPrNativeSource, perri_queue::PrQueueSnapshot,
-        perri_queue_native::PerriQueueNativeSource, teri_todos::TeriTodosNativeSource,
+        fred_calendar::CalendarSnapshot,
+        fred_calendar_native::FredCalendarNativeSource,
+        fred_mailbox::MailboxSnapshot,
+        fred_mailbox_native::FredMailboxNativeSource,
+        fred_needs_you::{self, Freshness, SourceInputs, WakeFlags},
+        fred_wake,
+        perri_pr::PrSnapshots,
+        perri_pr_native::PerriPrNativeSource,
+        perri_queue::PrQueueSnapshot,
+        perri_queue_native::PerriQueueNativeSource,
+        teri_todos::TeriTodosNativeSource,
         tickets::TicketProvider,
     },
     ipc::{
@@ -1658,6 +1665,9 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         // The IPC `WorkRefresh { fred: true }` wakes the sources through the
         // same dirty files they already watch.
         nostromo::data::fred_refresh::install(self.config.fred_state_dir());
+        // A wake (the Mac slept) marks both sources "catching up" and reads
+        // them at once.
+        fred_wake::start();
         let (accounts, warnings) = self.config.resolve_fred_accounts();
         for w in &warnings {
             tracing::warn!("{w}");
@@ -1744,6 +1754,9 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
             mailbox_rx,
             calendar_rx,
             self.republish_rx.clone(),
+            fred_wake::subscribe(),
+            Freshness::daemon(),
+            fred_needs_you::daemon_wake_flags(),
         ));
     }
 
@@ -1828,40 +1841,89 @@ async fn run_perri_broadcaster(
 
 // ── Fred broadcaster ─────────────────────────────────────────────────────────
 
-/// Broadcast `FredState` on startup, whenever either Fred source changes, and
-/// whenever `republish_rx` changes (the retained-frame cache lagged and lost
-/// the last `FredState`, so it is sent again now rather than at the next poll).
+/// How often `FredState` is re-sent with nothing new from a source: rows age
+/// out (a meeting passes its 10-minute mark) and freshness windows lapse.
+const FRED_REBROADCAST: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Broadcast `FredState` on startup, whenever either Fred source changes, on a
+/// wake, every [`FRED_REBROADCAST`], and whenever `republish_rx` changes (the
+/// retained-frame cache lagged and lost the last `FredState`, so it is sent
+/// again now rather than at the next poll).
+///
+/// After a wake a source reports `catching_up` until it next publishes.
 async fn run_fred_broadcaster(
     tx: broadcast::Sender<ServerMsg>,
     mut mailbox_rx: tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     mut calendar_rx: tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
     mut republish_rx: tokio::sync::watch::Receiver<u64>,
+    mut wake_rx: tokio::sync::watch::Receiver<u64>,
+    windows: Freshness,
+    shared_waking: fred_needs_you::SharedWakeFlags,
 ) {
-    // Send an initial frame so a client that connects after the first fetch
-    // still gets state. Clone the watch contents while borrowed, drop the
-    // borrow before send.
-    let _ = tx.send(build_fred_state(&mailbox_rx, &calendar_rx));
+    let mut waking = WakeFlags::default();
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + FRED_REBROADCAST,
+        FRED_REBROADCAST,
+    );
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first frame is sent at once, so a client that connects after the
+    // first fetch still gets state.
     loop {
+        *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
+        let _ = tx.send(build_fred_state(
+            &mailbox_rx,
+            &calendar_rx,
+            &waking,
+            &windows,
+            chrono::Utc::now(),
+        ));
         tokio::select! {
-            r = mailbox_rx.changed() => { if r.is_err() { break; } }
-            r = calendar_rx.changed() => { if r.is_err() { break; } }
+            r = mailbox_rx.changed() => {
+                if r.is_err() { break; }
+                waking.mail = false;
+            }
+            r = calendar_rx.changed() => {
+                if r.is_err() { break; }
+                waking.calendar = false;
+            }
             // The server (the sender) going away means the daemon is shutting down.
             r = republish_rx.changed() => { if r.is_err() { break; } }
+            r = wake_rx.changed() => {
+                if r.is_err() { break; }
+                waking = WakeFlags::all();
+            }
+            _ = tick.tick() => {}
         }
-        // No-receiver send error is non-fatal (Nostromo may be closed).
-        let _ = tx.send(build_fred_state(&mailbox_rx, &calendar_rx));
     }
 }
 
 /// Build a `FredState` from the current watch contents, substituting
-/// `default()` snapshots when a source has not produced data yet.
+/// `default()` snapshots when a source has not produced data yet. The Needs-you
+/// list and the per-source states are computed from the same snapshots.
 fn build_fred_state(
     mailbox_rx: &tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     calendar_rx: &tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> ServerMsg {
-    let mailbox = mailbox_rx.borrow().clone().unwrap_or_default();
-    let calendar = calendar_rx.borrow().clone().unwrap_or_default();
-    ServerMsg::FredState { mailbox, calendar }
+    let mailbox = mailbox_rx.borrow().clone();
+    let calendar = calendar_rx.borrow().clone();
+    let (needs_you, sources) = fred_needs_you::needs_you(
+        &SourceInputs {
+            mailbox: mailbox.as_ref(),
+            calendar: calendar.as_ref(),
+        },
+        now,
+        waking,
+        windows,
+    );
+    ServerMsg::FredState {
+        mailbox: mailbox.unwrap_or_default(),
+        calendar: calendar.unwrap_or_default(),
+        needs_you: Some(needs_you),
+        sources,
+    }
 }
 
 // ── teri broadcaster ──────────────────────────────────────────────────────────
@@ -2118,11 +2180,15 @@ mod tests {
         }));
         let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
         let (republish_tx, republish_rx) = watch::channel(0u64);
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
         tokio::spawn(run_fred_broadcaster(
             tx,
             mailbox_rx,
             calendar_rx,
             republish_rx,
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
         ));
 
         assert!(
@@ -2135,6 +2201,315 @@ mod tests {
             matches!(next_frame(&mut rx).await, ServerMsg::FredState { mailbox, .. } if mailbox.unread_count == 3),
             "a republish request must re-send FredState without waiting for the source"
         );
+    }
+
+    #[tokio::test]
+    async fn the_mcp_state_reads_the_wake_flags_the_broadcaster_published() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let (_mailbox_tx, mailbox_rx) = watch::channel(None::<MailboxSnapshot>);
+        let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
+        let (_republish_tx, republish_rx) = watch::channel(0u64);
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        tokio::spawn(run_fred_broadcaster(
+            tx.clone(),
+            mailbox_rx,
+            calendar_rx,
+            republish_rx,
+            wake_rx,
+            Freshness::daemon(),
+            fred_needs_you::daemon_wake_flags(),
+        ));
+        // The MCP state is built the way the daemon builds it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = DaemonMcpBackend {
+            pane_registry: Arc::new(Mutex::new(
+                nostromo::ipc::pane_registry::PaneRegistry::with_store_path(
+                    dir.path().join("panes.json"),
+                ),
+            )),
+            session_mgr: Arc::new(Mutex::new(nostromo::ipc::SessionManager::with_store_path(
+                dir.path().join("sessions.json"),
+            ))),
+            broadcast_tx: tx,
+            perri: Default::default(),
+            decisions: Default::default(),
+            tickets: Default::default(),
+            tracker: Default::default(),
+            terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
+            pane_policy: Default::default(),
+        };
+        let state = McpSharedState::for_daemon_with_sources(
+            backend,
+            nostromo::mcp::DaemonSources {
+                perri_queue_rx: watch::channel(None).1,
+                perri_pr_rx: watch::channel(nostromo::data::perri_pr::no_prs()).1,
+                mother: nostromo::mother::JobsFeed::new(),
+                fred_mailbox_rx: watch::channel(None).1,
+                fred_calendar_rx: watch::channel(None).1,
+                teri_todos_rx: watch::channel(None).1,
+                work_hub: None,
+                huey: None,
+                huey_rx: watch::channel(nostromo::huey::HueyView::default()).1,
+                enabled_agents: nostromo::agents::EnabledAgents::all(),
+            },
+        );
+
+        next_frame(&mut rx).await;
+        assert_eq!(
+            fred_needs_you::read_wake_flags(&state.fred_waking),
+            WakeFlags::default()
+        );
+
+        wake_tx.send_modify(|g| *g += 1);
+        next_frame(&mut rx).await;
+        assert_eq!(
+            fred_needs_you::read_wake_flags(&state.fred_waking),
+            WakeFlags::all(),
+            "after a wake the MCP state holds the flags the broadcaster used"
+        );
+    }
+
+    // ── Fred broadcaster: Needs you, source states, wake, rebroadcast ──────────
+
+    fn healthy_mailbox() -> MailboxSnapshot {
+        let now = chrono::Utc::now();
+        MailboxSnapshot {
+            generated_at: Some(now),
+            state: nostromo::data::work::model::SourceState::Empty,
+            updated_at: Some(now),
+            ..Default::default()
+        }
+    }
+
+    fn healthy_calendar() -> CalendarSnapshot {
+        let now = chrono::Utc::now();
+        CalendarSnapshot {
+            generated_at: Some(now),
+            state: nostromo::data::work::model::SourceState::Empty,
+            updated_at: Some(now),
+            sweater: "sage".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    struct SourceStates(
+        Vec<(
+            fred_needs_you::FredSourceKind,
+            fred_needs_you::FredSourceState,
+        )>,
+    );
+
+    impl SourceStates {
+        fn get(
+            &self,
+            kind: &fred_needs_you::FredSourceKind,
+        ) -> Option<&fred_needs_you::FredSourceState> {
+            self.0.iter().find(|(k, _)| k == kind).map(|(_, s)| s)
+        }
+    }
+
+    /// The Needs-you part of a `FredState` frame: the snapshot and one state per source.
+    fn needs_you_of(frame: ServerMsg) -> (fred_needs_you::NeedsYouSnapshot, SourceStates) {
+        let ServerMsg::FredState {
+            needs_you, sources, ..
+        } = frame
+        else {
+            panic!("expected a FredState frame");
+        };
+        let by_kind = SourceStates(sources.iter().map(|s| (s.source, s.state)).collect());
+        (needs_you.expect("needs_you is always sent"), by_kind)
+    }
+
+    async fn let_the_broadcaster_run() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct FredRig {
+        rx: broadcast::Receiver<ServerMsg>,
+        mailbox_tx: watch::Sender<Option<MailboxSnapshot>>,
+        calendar_tx: watch::Sender<Option<CalendarSnapshot>>,
+        wake_tx: watch::Sender<u64>,
+        // Held so the broadcaster does not see its republish channel close.
+        _republish_tx: watch::Sender<u64>,
+    }
+
+    fn fred_rig(mailbox: Option<MailboxSnapshot>, calendar: Option<CalendarSnapshot>) -> FredRig {
+        let (tx, rx) = broadcast::channel(16);
+        let (mailbox_tx, mailbox_rx) = watch::channel(mailbox);
+        let (calendar_tx, calendar_rx) = watch::channel(calendar);
+        let (republish_tx, republish_rx) = watch::channel(0u64);
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        tokio::spawn(run_fred_broadcaster(
+            tx,
+            mailbox_rx,
+            calendar_rx,
+            republish_rx,
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
+        ));
+        FredRig {
+            rx,
+            mailbox_tx,
+            calendar_tx,
+            wake_tx,
+            _republish_tx: republish_tx,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_fred_frame_has_a_needs_you_list_that_is_unknown_when_no_source_has_read_yet()
+    {
+        let mut rig = fred_rig(None, None);
+        let (needs_you, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(needs_you.summary, fred_needs_you::NeedsYouSummary::Unknown);
+        assert!(needs_you.rows.is_empty());
+        assert_eq!(needs_you.count, 0);
+        assert_eq!(
+            states.get(&fred_needs_you::FredSourceKind::Mail),
+            Some(&fred_needs_you::FredSourceState::CatchingUp)
+        );
+        assert_eq!(
+            states.get(&fred_needs_you::FredSourceKind::Calendar),
+            Some(&fred_needs_you::FredSourceState::CatchingUp)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_empty_sources_make_the_first_fred_frame_clear_and_checked() {
+        use fred_needs_you::{FredSourceKind::*, FredSourceState::Checked, NeedsYouSummary};
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        let (needs_you, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(needs_you.summary, NeedsYouSummary::Clear);
+        assert_eq!(states.get(&Mail), Some(&Checked));
+        assert_eq!(states.get(&Calendar), Some(&Checked));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_wake_both_sources_are_catching_up_until_each_publishes_again() {
+        use fred_needs_you::{
+            FredSourceKind::*,
+            FredSourceState::{CatchingUp, Checked},
+            NeedsYouSummary,
+        };
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        let (needs_you, _) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(needs_you.summary, NeedsYouSummary::Clear);
+
+        // The machine woke.
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let (needs_you, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(states.get(&Mail), Some(&CatchingUp));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+        assert_eq!(
+            needs_you.summary,
+            NeedsYouSummary::Unknown,
+            "nothing is listed but nothing is proven either"
+        );
+
+        // The mail source reads again: only mail is back.
+        rig.mailbox_tx.send(Some(healthy_mailbox())).unwrap();
+        let (_, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(states.get(&Mail), Some(&Checked));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+
+        // And then the calendar: everything is checked and clear again.
+        rig.calendar_tx.send(Some(healthy_calendar())).unwrap();
+        let (needs_you, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(states.get(&Mail), Some(&Checked));
+        assert_eq!(states.get(&Calendar), Some(&Checked));
+        assert_eq!(needs_you.summary, NeedsYouSummary::Clear);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_woken_source_keeps_saying_catching_up_in_every_frame_until_it_publishes() {
+        use fred_needs_you::{FredSourceKind::*, FredSourceState::CatchingUp};
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        next_frame(&mut rig.rx).await;
+        rig.wake_tx.send_modify(|n| *n += 1);
+        next_frame(&mut rig.rx).await;
+
+        // Another frame comes for an unrelated reason (the 30 s tick).
+        tokio::time::advance(FRED_REBROADCAST).await;
+        let_the_broadcaster_run().await;
+        let (_, states) = needs_you_of(rig.rx.try_recv().expect("the periodic frame"));
+        assert_eq!(states.get(&Mail), Some(&CatchingUp));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_wake_while_a_source_is_still_behind_changes_nothing_it_is_still_catching_up()
+    {
+        use fred_needs_you::{FredSourceKind::*, FredSourceState::CatchingUp};
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        next_frame(&mut rig.rx).await;
+        rig.wake_tx.send_modify(|n| *n += 1);
+        next_frame(&mut rig.rx).await;
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let (_, states) = needs_you_of(next_frame(&mut rig.rx).await);
+        assert_eq!(states.get(&Mail), Some(&CatchingUp));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_fred_state_is_sent_again_after_thirty_seconds_with_nothing_changed() {
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        next_frame(&mut rig.rx).await;
+        nothing_for_a_moment(&mut rig.rx).await;
+
+        // 29 s in: still quiet.
+        tokio::time::advance(std::time::Duration::from_secs(28)).await;
+        let_the_broadcaster_run().await;
+        assert!(rig.rx.try_recv().is_err(), "no frame before the 30 s mark");
+
+        // Past 30 s: one frame, and it still carries the Needs-you list.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let_the_broadcaster_run().await;
+        let (needs_you, _) = needs_you_of(rig.rx.try_recv().expect("a frame after 30 s"));
+        assert_eq!(needs_you.summary, fred_needs_you::NeedsYouSummary::Clear);
+
+        // And again 30 s after that.
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        let_the_broadcaster_run().await;
+        assert!(rig.rx.try_recv().is_ok(), "the next periodic frame");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unread_mail_and_a_pending_invite_reach_the_frame_as_needs_you_rows() {
+        use nostromo::data::{fred_calendar::CalendarEvent, fred_mailbox::MailboxItem};
+        let now = chrono::Utc::now();
+        let mailbox = MailboxSnapshot {
+            unread_count: 1,
+            items: vec![MailboxItem {
+                id: "m1".to_owned(),
+                from: "Alice <alice@example.com>".to_owned(),
+                subject: "Numbers".to_owned(),
+                received_at: Some(now),
+                ..Default::default()
+            }],
+            state: nostromo::data::work::model::SourceState::Fresh,
+            updated_at: Some(now),
+            ..Default::default()
+        };
+        let calendar = CalendarSnapshot {
+            pending_invites: vec![CalendarEvent {
+                id: "i1".to_owned(),
+                title: "Offsite".to_owned(),
+                start: Some(now + chrono::Duration::days(2)),
+                status: "notResponded".to_owned(),
+                response_status: "notResponded".to_owned(),
+                ..Default::default()
+            }],
+            ..healthy_calendar()
+        };
+        let mut rig = fred_rig(Some(mailbox), Some(calendar));
+        let (needs_you, _) = needs_you_of(next_frame(&mut rig.rx).await);
+        let ids: Vec<&str> = needs_you.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["invite:i1", "mail:m1"]);
+        assert_eq!(needs_you.count, 2);
+        assert_eq!(needs_you.summary, fred_needs_you::NeedsYouSummary::HasItems);
     }
 
     #[tokio::test]
