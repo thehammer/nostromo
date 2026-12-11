@@ -293,6 +293,16 @@ final class FocusBadgesTests: XCTestCase {
         XCTAssertEqual(badge.accessibilityLabel, "Fred, next meeting Eng sync in 12 minutes")
     }
 
+    func testFredNeedsYouShowsNoBadgeAtAllWhenTheReadIsNotCurrent() throws {
+        for needs in [needsYou(count: 4), needsYou(count: 0, summary: .clear)] {
+            XCTAssertNil(BadgeProviders.fred(mailbox: try mailbox(unread: 9), calendar: nil, now: now, needsYou: needs,
+                                             sources: healthySources, zone: chicago, needsYouIsCurrent: false),
+                         "no count, no clear, and not the legacy mail count")
+        }
+        XCTAssertNotNil(BadgeProviders.fred(mailbox: nil, calendar: nil, now: now, needsYou: needsYou(count: 4),
+                                            sources: healthySources, zone: chicago, needsYouIsCurrent: true))
+    }
+
     func testFredNeedsYouWithNothingWaitingAndNoMeetingsShowsNothing() throws {
         XCTAssertNil(fredNeeds(needsYou(count: 0, summary: .clear), sources: healthySources))
     }

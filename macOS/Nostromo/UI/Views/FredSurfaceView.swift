@@ -16,14 +16,19 @@ struct FredSurfaceModel {
     /// keeps its Inbox + Today layout.
     var needsYou: FredNeedsYouSnapshot?
     var sources: [FredSourceStatus]
+    /// False from a disconnect until the next `fred_state` frame: `needsYou` is then the last read, not a
+    /// current one, and is never worded as "clear".
+    var needsYouIsCurrent: Bool
 
     init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
-         needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = []) {
+         needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
+         needsYouIsCurrent: Bool = true) {
         self.mailbox = mailbox
         self.calendar = calendar
         self.isConnected = isConnected
         self.needsYou = needsYou
         self.sources = sources
+        self.needsYouIsCurrent = needsYouIsCurrent
     }
 
     /// Whether the daemon speaks the Needs you wire (summary, selector and Today strip), or this is an older one.
@@ -484,7 +489,7 @@ final class FredSurfaceView: NSView {
         select(row: row, in: todayPane.table)
     }
 
-    /// Select Needs you row `row` as the user would (opens its detail, or Mail for "and N more in Mail").
+    /// Select Needs you row `row` as the user would (opens its detail, or Mail for "and N more").
     func selectNeedsYouRow(_ row: Int) {
         guard row >= 0, row < needsYouPane.table.numberOfRows else { return }
         isReloading = true
@@ -516,7 +521,7 @@ final class FredSurfaceView: NSView {
         } else if table === needsYouPane.table {
             guard let item = needsYouRows.item(at: row) else { return }
             if case .more = item {
-                selectTab(.mail)   // "and N more in Mail"
+                selectTab(.mail)   // "and N more"
                 return
             }
             subject = needsYouSubject(item)
@@ -690,7 +695,8 @@ final class FredSurfaceView: NSView {
             disconnectedBanner.showDisconnected()
         }
         let alpha: CGFloat = model.isConnected ? 1 : 0.5
-        for pane in [needsYouPane, inboxPane, calendarPane, slackPane, todayPane] { pane.alphaValue = alpha }
+        for pane in [inboxPane, calendarPane, slackPane, todayPane] { pane.alphaValue = alpha }
+        needsYouPane.alphaValue = model.isConnected && model.needsYouIsCurrent ? 1 : 0.5
         summaryLabel.isHidden = !newLayout
         selector.isHidden = !newLayout
         selector.selectedSegment = selectedTab.rawValue
@@ -701,7 +707,9 @@ final class FredSurfaceView: NSView {
         needsLayout = true
 
         if newLayout {
-            let summary = FredStateWording.summary(needsYou: model.needsYou, sources: model.sources, in: timeZone)
+            let summary = FredStateWording.summary(needsYou: model.needsYou, sources: model.sources, in: timeZone,
+                                                   isConnected: model.isConnected, isCurrent: model.needsYouIsCurrent,
+                                                   now: now)
             summaryLabel.stringValue = summary
             summaryLabel.setAccessibilityLabel(summary)
             renderNeedsYou(now: now)
@@ -768,7 +776,8 @@ final class FredSurfaceView: NSView {
         let more = max(0, (model.needsYou?.count ?? 0) - rows.count)
         needsYouRows.set(rows, more: more, now: now, zone: timeZone)
         let hasRows = !rows.isEmpty || more > 0
-        needsYouPane.setEmptyText(model.needsYou?.summary == .clear ? "Nothing needs you" : "Checking…")
+        let isClear = model.isConnected && model.needsYouIsCurrent && model.needsYou?.summary == .clear
+        needsYouPane.setEmptyText(isClear ? "Nothing needs you" : "Checking…")
         needsYouPane.render(
             header: "Needs you", trailing: nil, state: nil, updatedAt: nil, reason: nil, retryAt: nil,
             prompt: nil, hasRows: hasRows, showsEmptyMessage: !hasRows, usesBanner: false,
@@ -790,8 +799,10 @@ final class FredSurfaceView: NSView {
     /// its legacy banner.
     private func paneStatus(_ status: FredSourceStatus?) -> FredPaneStatus? {
         guard let status else { return nil }
+        // Between a Retry press and the end of its cooldown the source says it is checking.
+        let checking = retryCooldown.contains(status.source)
         return FredPaneStatus(
-            text: FredStateWording.words(status, in: timeZone, includesRetry: false),
+            text: checking ? "Checking…" : FredStateWording.words(status, in: timeZone, includesRetry: false, now: clock()),
             showsRetry: FredStateWording.offersRetry(status.state) && onRetrySource != nil,
             retryEnabled: !retryCooldown.contains(status.source))
     }

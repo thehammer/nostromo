@@ -150,6 +150,12 @@ public enum NeedsYouSummary: String, Codable, Equatable {
     }
 }
 
+/// Decodes one row or nothing, never throwing, so one bad row cannot fail the whole list.
+private struct LossyNeedsYouRow: Decodable {
+    let row: NeedsYouRow?
+    init(from decoder: Decoder) throws { row = try? NeedsYouRow(from: decoder) }
+}
+
 public struct FredNeedsYouSnapshot: Codable, Equatable {
     /// Already in the daemon's order; the apps never re-sort or filter.
     public let rows: [NeedsYouRow]
@@ -166,9 +172,14 @@ public struct FredNeedsYouSnapshot: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        rows    = try c.decodeIfPresent([NeedsYouRow].self, forKey: .rows) ?? []
+        // A row without an id, or of an unusable shape, is skipped and the rest kept. A skipped row means
+        // the list is not known to be empty, so `clear` is never carried through (count and summary are
+        // the daemon's own fields and still say what it said).
+        let lossy = try c.decodeIfPresent([LossyNeedsYouRow].self, forKey: .rows) ?? []
+        rows    = lossy.compactMap(\.row)
         count   = try c.decodeIfPresent(Int.self, forKey: .count) ?? rows.count
-        summary = try c.decodeIfPresent(NeedsYouSummary.self, forKey: .summary) ?? .unknown
+        let declared = try c.decodeIfPresent(NeedsYouSummary.self, forKey: .summary) ?? .unknown
+        summary = (rows.count < lossy.count && declared == .clear) ? .unknown : declared
         worst   = try c.decodeIfPresent(FredSourceStatus.self, forKey: .worst)
     }
 

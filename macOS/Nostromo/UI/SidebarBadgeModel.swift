@@ -9,6 +9,8 @@ struct BadgeInputs {
     var fredCalendar: CalendarSnapshot?
     var fredNeedsYou: FredNeedsYouSnapshot? = nil
     var fredSources: [FredSourceStatus] = []
+    /// False from a disconnect until a fresh `fred_state` frame: the Needs you badge shows nothing then.
+    var fredNeedsYouIsCurrent: Bool = true
     var teriTodos: TeriTodosSnapshot?
     var motherStatus: MotherStatus
     var perriQueueCount: Int
@@ -106,7 +108,8 @@ struct SidebarBadgeModel {
                          enabled: EnabledAgents = .all) {
         let published: [(tag: String, badge: FocusBadge?)] = [
             ("fred", BadgeProviders.fred(mailbox: inputs.fredMailbox, calendar: inputs.fredCalendar, now: now,
-                                                needsYou: inputs.fredNeedsYou, sources: inputs.fredSources)),
+                                                needsYou: inputs.fredNeedsYou,
+                                                sources: inputs.fredSources, needsYouIsCurrent: inputs.fredNeedsYouIsCurrent)),
             ("mother", BadgeProviders.mother(inputs.motherStatus)),
             ("perri", BadgeProviders.perri(queueCount: inputs.perriQueueCount, stale: inputs.perriQueueStale,
                                            error: inputs.perriQueueError, loading: inputs.perriQueueLoading)),

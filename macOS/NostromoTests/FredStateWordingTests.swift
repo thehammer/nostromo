@@ -161,4 +161,35 @@ final class FredStateWordingTests: XCTestCase {
         XCTAssertEqual(FredStateWording.summary(needsYou: needs, sources: sources, in: zone),
                        "Mail · Not updated since 2:30 pm · Retry")
     }
+
+    // MARK: - Disconnected and not-current
+
+    func testSummarySaysNotConnectedWhenDisconnectedEvenIfTheLastReadWasClear() {
+        let clear = FredNeedsYouSnapshot(rows: [], count: 0, summary: .clear)
+        let words = FredStateWording.summary(needsYou: clear, sources: healthy, in: zone, isConnected: false)
+        XCTAssertEqual(words, "Not connected")
+    }
+
+    func testSummarySaysCheckingWhenConnectedButTheListIsNotCurrentAndNeverClear() {
+        let clear = FredNeedsYouSnapshot(rows: [], count: 0, summary: .clear)
+        let words = FredStateWording.summary(needsYou: clear, sources: healthy, in: zone, isConnected: true, isCurrent: false)
+        XCTAssertEqual(words, "Checking…")
+        XCTAssertEqual(FredStateWording.summary(needsYou: clear, sources: healthy, in: zone, isConnected: true, isCurrent: true),
+                       "Nothing needs you", "a fresh current frame shows it again")
+    }
+
+    // MARK: - A retry time already behind us
+
+    func testRateLimitedWithARetryTimeInThePastShowsNoClockTimeAndSaysItWillCheckAgain() {
+        let s = status(.mail, .rateLimited)   // retry at 3:15 pm
+        let words = FredStateWording.words(s, in: zone, now: Self.at(15, 30))
+        XCTAssertTrue(words.contains("Checking again shortly"), words)
+        XCTAssertNil(words.range(of: #"\d:\d\d"#, options: .regularExpression), "no time to show: \(words)")
+        XCTAssertFalse(words.contains("until"))
+    }
+
+    func testRateLimitedWithARetryTimeInTheFutureKeepsUntilTheTime() {
+        let words = FredStateWording.words(status(.mail, .rateLimited), in: zone, now: Self.at(15, 0))
+        XCTAssertEqual(words, "Paused by Microsoft until 3:15 pm")
+    }
 }

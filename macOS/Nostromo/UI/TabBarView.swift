@@ -261,6 +261,7 @@ class TabBarView: NSView {
             store.$fredCalendar.map { _ in () }.eraseToAnyPublisher(),
             store.$fredNeedsYou.map { _ in () }.eraseToAnyPublisher(),
             store.$fredSources.map { _ in () }.eraseToAnyPublisher(),
+            store.$fredNeedsYouIsCurrent.map { _ in () }.eraseToAnyPublisher(),
             store.$teriTodos.map { _ in () }.eraseToAnyPublisher(),
             store.$perriQueue.map { _ in () }.eraseToAnyPublisher(),
             store.$perriQueueStale.map { _ in () }.eraseToAnyPublisher(),
@@ -602,7 +603,7 @@ class TabBarView: NSView {
         })
         badges.update(BadgeInputs(
             fredMailbox: store.fredMailbox, fredCalendar: store.fredCalendar,
-            fredNeedsYou: store.fredNeedsYou, fredSources: store.fredSources, teriTodos: store.teriTodos,
+            fredNeedsYou: store.fredNeedsYou, fredSources: store.fredSources, fredNeedsYouIsCurrent: store.fredNeedsYouIsCurrent, teriTodos: store.teriTodos,
             motherStatus: store.motherStatus, perriQueueCount: store.perriQueue.count,
             perriQueueStale: store.perriQueueStale, perriQueueError: store.perriQueueError,
             perriQueueLoading: store.perriQueueLoading), now: Date(),

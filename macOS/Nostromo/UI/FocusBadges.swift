@@ -122,7 +122,9 @@ enum BadgeProviders {
 
     static func fred(mailbox: MailboxSnapshot?, calendar: CalendarSnapshot?, now: Date,
                      needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
-                     zone: TimeZone = .current) -> FocusBadge? {
+                     zone: TimeZone = .current, needsYouIsCurrent: Bool = true) -> FocusBadge? {
+        // A stale Needs you read (the daemon dropped) shows no count and no "clear", not the legacy mail count.
+        if needsYou != nil, !needsYouIsCurrent { return nil }
         if let needsYou {
             return fred(needsYou: needsYou, sources: sources, calendar: calendar, now: now, zone: zone)
         }

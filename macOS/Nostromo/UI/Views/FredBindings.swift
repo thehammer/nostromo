@@ -30,11 +30,11 @@ enum FredBindings {
         // emitted values rather than re-reading the store.
         Publishers.CombineLatest(
             Publishers.CombineLatest3(store.$fredMailbox, store.$fredCalendar, store.client.connected),
-            Publishers.CombineLatest(store.$fredNeedsYou, store.$fredSources))
+            Publishers.CombineLatest3(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent))
             .receive(on: DispatchQueue.main)
             .sink { [weak surface] base, needs in
                 surface?.model = FredSurfaceModel(mailbox: base.0, calendar: base.1, isConnected: base.2,
-                                                  needsYou: needs.0, sources: needs.1)
+                                                  needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2)
             }
             .store(in: &surface.subscriptions)
         return surface

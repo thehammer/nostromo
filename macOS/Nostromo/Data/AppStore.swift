@@ -202,6 +202,9 @@ class AppStore: ObservableObject {
     /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
     @Published private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
     @Published private(set) var fredSources: [FredSourceStatus] = []
+    /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
+    /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
+    @Published private(set) var fredNeedsYouIsCurrent = false
 
     // Active focus agent tag — set by MainLayout on every focus switch.
     @Published private(set) var activeFocusAgentTag: String?      = nil
@@ -1744,6 +1747,7 @@ class AppStore: ObservableObject {
         if authoredPrsConnection != .reconnecting { authoredPrsConnection = .reconnecting }
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
+        if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
         if keepAwakeState != nil { keepAwakeState = nil }
         if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
         if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
@@ -1918,6 +1922,7 @@ class AppStore: ObservableObject {
             fredCalendar = calendar
             fredNeedsYou = needsYou
             fredSources  = sources ?? []
+            fredNeedsYouIsCurrent = true
 
         case .teriState(let snap):
             teriTodos = snap

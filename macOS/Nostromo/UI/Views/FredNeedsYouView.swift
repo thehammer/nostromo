@@ -30,6 +30,12 @@ enum FredNeedsYouPresentation {
         return FredPresentation.relativeTime(date, now: now)
     }
 
+    /// The one rule for Join: a meeting-soon row whose link the app will actually open (the same allow-list
+    /// the click goes through). Anything else shows no button and says nothing about joining.
+    static func joinURL(for row: NeedsYouRow) -> URL? {
+        row.kind == .meetingSoon ? FredWebLink.url(from: row.joinUrl) : nil
+    }
+
     /// "Mail, VIP, Contract for review, from Pat Lee, 4 min ago", plus "(not current)" for a dimmed row.
     static func spokenLabel(_ row: NeedsYouRow, now: Date, zone: TimeZone) -> String {
         var parts = [sourceWord(row.source)]
@@ -39,12 +45,13 @@ enum FredNeedsYouPresentation {
         if let from = row.from, !from.isEmpty { parts.append("from \(from)") }
         let when = timeText(row.at, now: now, zone: zone)
         if !when.isEmpty { parts.append(when) }
-        if row.kind == .meetingSoon, row.joinUrl != nil { parts.append("Join available") }
+        if joinURL(for: row) != nil { parts.append("Join available") }
         if row.dimmed { parts.append("(not current)") }
         return parts.joined(separator: ", ")
     }
 
-    static func moreText(_ count: Int) -> String { "and \(count) more in Mail" }
+    /// The wire carries only a count, so the hidden rows may not all be mail: no source is named.
+    static func moreText(_ count: Int) -> String { "and \(count) more" }
 }
 
 // MARK: - Rows
@@ -160,7 +167,7 @@ final class FredNeedsYouCell: NSTableCellView {
             title.font = .systemFont(ofSize: 12, weight: row.kind == .vipMail ? .semibold : .regular)
             detail.stringValue = row.from.map { FredPresentation.senderName($0) } ?? ""
             time.stringValue = FredNeedsYouPresentation.timeText(row.at, now: now, zone: zone)
-            joinURL = row.kind == .meetingSoon ? row.joinUrl.flatMap { URL(string: $0) } : nil
+            joinURL = FredNeedsYouPresentation.joinURL(for: row)
             join.isHidden = joinURL == nil
             alphaValue = row.dimmed ? 0.5 : 1
             setAccessibilityLabel(FredNeedsYouPresentation.spokenLabel(row, now: now, zone: zone))

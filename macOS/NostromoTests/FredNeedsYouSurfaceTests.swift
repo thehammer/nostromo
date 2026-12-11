@@ -341,7 +341,9 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
     }
 
     func testOnlyASoonMeetingWithAJoinLinkOffersJoin() throws {
-        makeView(try model())
+        makeView(try model { obj in
+            editRows(&obj) { rows in rows[0]["join_url"] = "https://outlook.office.com/meet/abc" }
+        })
 
         let joinShown = try (0..<4).map { i -> Bool in
             let join: NSButton = try requireView("fred.needs.row.join", in: try cell(needsTable, i))
@@ -373,7 +375,7 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
         })
 
         XCTAssertEqual(try rowCount(needsTable), 5)
-        XCTAssertEqual(try needsTitles().last, "and 2 more in Mail")
+        XCTAssertEqual(try needsTitles().last, "and 2 more")
 
         sut.selectNeedsYouRow(4)
         relayout()
@@ -586,6 +588,107 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
 
         XCTAssertTrue(try button("fred.inbox.status.retry").isHidden)
         XCTAssertTrue(try button("fred.today.status.retry").isHidden)
+    }
+
+    // MARK: - Join only for links the app will open
+
+    private func joinHidden(forURL url: String) throws -> (hidden: Bool, label: String) {
+        makeView(try model { obj in
+            editRows(&obj) { rows in rows[0]["join_url"] = url }
+        })
+        let c = try cell(needsTable, 0)
+        let join: NSButton = try requireView("fred.needs.row.join", in: c)
+        return (join.isHidden, c.accessibilityLabel() ?? "")
+    }
+
+    func testTeamsMeetAndZoomLinksOfferNoJoinAndTheSpokenLabelDoesNotPromiseOne() throws {
+        for url in ["https://teams.microsoft.com/l/meetup-join/abc", "https://meet.google.com/abc-defg-hij",
+                    "https://us02web.zoom.us/j/123456789"] {
+            let r = try joinHidden(forURL: url)
+            XCTAssertTrue(r.hidden, "\(url) must not show Join")
+            XCTAssertFalse(r.label.contains("Join available"), "\(url) label: \(r.label)")
+        }
+    }
+
+    func testAnAllowedHostOffersJoinAndSaysSo() throws {
+        let r = try joinHidden(forURL: "https://outlook.office.com/meet/abc")
+        XCTAssertFalse(r.hidden)
+        XCTAssertTrue(r.label.contains("Join available"))
+    }
+
+    func testAMalformedJoinLinkOffersNoJoin() throws {
+        for url in ["not a url", "https://", "javascript:alert(1)", ""] {
+            let r = try joinHidden(forURL: url)
+            XCTAssertTrue(r.hidden, "\(url) must not show Join")
+            XCTAssertFalse(r.label.contains("Join available"))
+        }
+    }
+
+    // MARK: - Disconnected and not-current states
+
+    func testWhileDisconnectedFredSaysNotConnectedAndNeverNothingNeedsYou() throws {
+        makeView(try model(isConnected: false) { nothingNeedsYou(&$0, summary: "clear") })
+
+        XCTAssertEqual(try text("fred.summary"), "Not connected")
+        XCTAssertEqual(try text("fred.needs.empty"), "Checking…")
+        XCTAssertFalse(allText().contains("Nothing needs you"))
+        let pane: NSView = try requireView("fred.needs.pane")
+        XCTAssertEqual(pane.alphaValue, 0.5)
+    }
+
+    func testAConnectedButNotCurrentListSaysCheckingAndIsDimmedUntilAFreshFrame() throws {
+        var m = try model { nothingNeedsYou(&$0, summary: "clear") }
+        m.needsYouIsCurrent = false
+        makeView(m)
+
+        XCTAssertEqual(try text("fred.summary"), "Checking…")
+        XCTAssertEqual(try text("fred.needs.empty"), "Checking…")
+        XCTAssertFalse(allText().contains("Nothing needs you"))
+        let pane: NSView = try requireView("fred.needs.pane")
+        XCTAssertEqual(pane.alphaValue, 0.5)
+
+        m.needsYouIsCurrent = true
+        sut.model = m
+        relayout()
+        XCTAssertEqual(try text("fred.summary"), "Nothing needs you")
+    }
+
+    // MARK: - The store: current only between a frame and the next disconnect
+
+    func testTheStoreSaysTheNeedsYouListIsCurrentOnlyAfterAFreshFrameAndNotAfterADisconnect() throws {
+        let store = AppStore.shared
+        defer { store.daemonDisconnectedForTesting() }
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let frame = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/fred/fred-state-needs-you.json"))
+
+        store.daemonDisconnectedForTesting()
+        XCTAssertFalse(store.fredNeedsYouIsCurrent)
+
+        store.applyForTesting(ServerMsg.decode(from: frame))
+        XCTAssertTrue(store.fredNeedsYouIsCurrent)
+        XCTAssertNotNil(store.fredNeedsYou)
+
+        store.daemonDisconnectedForTesting()
+        XCTAssertFalse(store.fredNeedsYouIsCurrent)
+        XCTAssertNotNil(store.fredNeedsYou, "the last list is kept (dimmed), just not current")
+    }
+
+    // MARK: - Retry cooldown reads "Checking…"
+
+    func testASourceSaysCheckingInItsPaneStatusWhileItsRetryCoolsDown() throws {
+        makeView(try model { obj in
+            obj["sources"] = [source("mail", "stale"), source("calendar", "checked")]
+        })
+        show(.mail)
+        XCTAssertNotEqual(try text("fred.inbox.status"), "Checking…")
+
+        sut.pressRetry(.mail)
+        XCTAssertEqual(try text("fred.inbox.status"), "Checking…")
+
+        fakeScheduler.fireAfter()
+        relayout()
+        XCTAssertNotEqual(try text("fred.inbox.status"), "Checking…")
     }
 
     // MARK: - F0B-5: the "opened" calendar refresh

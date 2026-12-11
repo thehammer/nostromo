@@ -70,4 +70,35 @@ final class FredNeedsYouWireTests: XCTestCase {
         XCTAssertEqual(needsYou?.summary, .unknown)
         XCTAssertEqual(sources?.first?.state, .unknown)
     }
+
+    // MARK: - One bad row does not lose the list
+
+    private func snapshot(_ json: String) throws -> FredNeedsYouSnapshot {
+        try JSONDecoder.nostromo.decode(FredNeedsYouSnapshot.self, from: Data(json.utf8))
+    }
+
+    func testARowWithoutAnIdAndANonObjectRowAreSkippedAndTheGoodRowsKept() throws {
+        let n = try snapshot(#"""
+        {"rows":[{"id":"mail:m1","source":"mail","kind":"vip_mail","title":"a","dimmed":false},
+                 {"source":"mail","kind":"unread_mail","title":"no id","dimmed":false},
+                 "garbage",
+                 {"id":"mail:m2","source":"mail","kind":"unread_mail","title":"b","dimmed":false}],
+         "count":5,"summary":"has_items"}
+        """#)
+        XCTAssertEqual(n.rows.map(\.id), ["mail:m1", "mail:m2"])
+        XCTAssertEqual(n.count, 5)
+        XCTAssertEqual(n.summary, .hasItems)
+    }
+
+    func testAClearSummaryWithASkippedRowIsUnknownNotClear() throws {
+        let n = try snapshot(#"""
+        {"rows":[{"source":"mail","kind":"unread_mail","title":"no id","dimmed":false}],"count":0,"summary":"clear"}
+        """#)
+        XCTAssertTrue(n.rows.isEmpty)
+        XCTAssertEqual(n.summary, .unknown)
+    }
+
+    func testAClearSummaryWithNoRowsStaysClear() throws {
+        XCTAssertEqual(try snapshot(#"{"rows":[],"count":0,"summary":"clear"}"#).summary, .clear)
+    }
 }
