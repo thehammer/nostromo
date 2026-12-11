@@ -162,6 +162,12 @@ pub trait ActHub {
     /// as Allow-able by this primary, through its own wrist rule, on an attach
     /// to `host` that is still open?
     fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool;
+    /// The build `device_id` reported in its `Hello` to this primary, if it is
+    /// connected and did. Information only: it rides on the forwarded frame,
+    /// never in the device's signed payload.
+    fn client_build(&self, _device_id: &str) -> Option<crate::ipc::client_build::ClientBuild> {
+        None
+    }
 }
 
 pub struct ActRouter {
@@ -416,7 +422,13 @@ impl ActRouter {
         msg: &ClientMsg,
     ) -> Result<(), ActRefusal> {
         hub.router()
-            .send_act(host, new_request_id(), device_id, msg.clone())
+            .send_act_with_build(
+                host,
+                new_request_id(),
+                device_id,
+                msg.clone(),
+                hub.client_build(device_id),
+            )
             .map_err(|why| match why {
                 HostUnavailableReason::EgressMetadata => ActRefusal::EgressMetadata,
                 _ => ActRefusal::HostUnreachable,

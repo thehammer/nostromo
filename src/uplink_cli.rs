@@ -115,6 +115,7 @@ async fn redeem(ws: &mut tls::UplinkWs, code: &str, host_name: &str) -> Result<R
         client_id: "nostromo-uplink-pair".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         capabilities: vec![],
         role: None,
     };
@@ -311,6 +312,7 @@ async fn satellite_hello(
             client_id: format!("nostromo-uplink-secure-{host}"),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             capabilities: vec![],
             // The primary admits the role only for the record's host and egress.
             role: Some(HelloRole::Satellite {

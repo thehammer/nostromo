@@ -188,6 +188,7 @@ impl Rig {
             client_id: "merged-wire".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             capabilities: if capable {
                 vec![FEATURE_MERGED_TURNS.to_owned()]
             } else {

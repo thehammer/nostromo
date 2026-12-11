@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import NostromoKit
 
 /// The daemon's keep-awake state (`keep_awake_state`): whether this Mac is being kept awake for paired
 /// devices and, when it is not, why. Closed vocabulary only. A reason or power kind this app does not know
@@ -174,7 +175,12 @@ final class DaemonSettingsViewController: NSViewController {
         let row = NSStackView(views: [keepAwakeSwitch, title])
         row.orientation = .horizontal
         row.spacing = 10
-        let column = NSStackView(views: [row, statusLabel, errorLabel])
+        // Which build this app is (`scripts/build-identity.sh`), as plain text.
+        let buildLabel = NSTextField(labelWithString: BuildIdentity.reported.displayLine)
+        buildLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        buildLabel.textColor = .secondaryLabelColor
+        buildLabel.isSelectable = true
+        let column = NSStackView(views: [row, statusLabel, errorLabel, buildLabel])
         column.orientation = .vertical
         column.alignment = .leading
         column.spacing = 8

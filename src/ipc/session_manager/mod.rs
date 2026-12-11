@@ -290,6 +290,9 @@ pub struct DeviceSender {
     pub device_name: String,
     pub device_kind: crate::ipc::devices::DeviceKind,
     pub action_id: String,
+    /// The build the primary says the device reported (validated; shown in
+    /// the note as information only, never trusted for anything).
+    pub client_build: Option<crate::ipc::client_build::ClientBuild>,
 }
 
 /// What to do when a queued message is actually delivered (see
@@ -1923,6 +1926,7 @@ impl SessionManager {
             device_name: sender.device_name,
             device_kind: sender.device_kind,
             action_id: sender.action_id,
+            client_build: sender.client_build.map(Box::new),
             image_sources,
         };
         message.on_outcome = Some(on_outcome);

@@ -968,6 +968,19 @@ impl Router {
         device_id: &str,
         msg: ClientMsg,
     ) -> Result<(), HostUnavailableReason> {
+        self.send_act_with_build(name, id, device_id, msg, None)
+    }
+
+    /// [`Self::send_act`] carrying the build `device_id` reported to this
+    /// primary (information only; see `UplinkFrame::Act`).
+    pub fn send_act_with_build(
+        &self,
+        name: &str,
+        id: String,
+        device_id: &str,
+        msg: ClientMsg,
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
+    ) -> Result<(), HostUnavailableReason> {
         let inner = self.inner.lock().unwrap();
         let up = inner
             .hosts
@@ -981,6 +994,7 @@ impl Router {
                 id,
                 device_id: device_id.to_string(),
                 msg,
+                client_build,
             })
             .map_err(|_| HostUnavailableReason::NotConnected)
     }

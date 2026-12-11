@@ -9,6 +9,8 @@ private let appLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "App
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMenuActions {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before any connection to the daemon: its `Hello` names this build (`scripts/build-identity.sh`).
+        BuildIdentity.report(BuildIdentity(infoDictionary: Bundle.main.infoDictionary))
         AppAppearance.apply(to: NSApplication.shared)
     }
 

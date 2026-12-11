@@ -958,6 +958,7 @@ async fn plain_uplink(port: u16, token: &str) -> WebSocketStream<MaybeTlsStream<
             client_id: "holder".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: Some(HelloRole::Satellite {
                 host: HOST.into(),
                 egress: Egress::Personal,
@@ -1695,6 +1696,7 @@ async fn harness_the_hand_built_tls_servers_behave_as_the_tests_assume() {
             client_id: "harness".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: Some(HelloRole::Satellite {
                 host: HOST.into(),
                 egress: Egress::Personal,

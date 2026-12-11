@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import NostromoKit
 
 /// The gesture check of the device windows' own controls. The event a control acts on must belong to the
 /// control's window: a SwiftUI `.alert`, `.sheet` or popover is a window of its own, and a click there is
@@ -144,6 +145,9 @@ struct DevicesView: View {
                             Text("\(DeviceKindCopy.kindAndConnection(device)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
+                            if device.connected, let build = device.clientBuild {
+                                Text(build.displayLine).font(.subheadline).foregroundColor(.secondary)
+                            }
                             if let seen = device.replacedCredentialSeenAt {
                                 Text(DeviceAdminCopy.oldTokenSeen(at: seen, secured: device.isSecured)).font(.subheadline)
                                     .foregroundColor(.orange)

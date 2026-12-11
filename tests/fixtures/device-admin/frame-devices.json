@@ -9,7 +9,11 @@
       "last_seen_at": "2026-11-25T09:30:00Z",
       "connected": true,
       "revoked_at": null,
-      "revoked_by": null
+      "revoked_by": null,
+      "client_build": {
+        "commit": "81f40b076db1",
+        "date": "2026-12-10"
+      }
     },
     {
       "id": "dev_2",

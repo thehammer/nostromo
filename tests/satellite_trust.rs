@@ -313,6 +313,7 @@ fn a_hello_without_a_role_serialises_exactly_as_it_did_before() {
         client_id: "c".into(),
         protocol_version: 4,
         client_kind: None,
+        client_build: None,
         capabilities: vec![],
         role: None,
     };
@@ -337,6 +338,7 @@ fn a_satellite_role_is_tagged_by_kind_and_round_trips() {
         client_id: "c".into(),
         protocol_version: 4,
         client_kind: None,
+        client_build: None,
         capabilities: vec![],
         role: Some(HelloRole::Satellite {
             host: "kobe".into(),
