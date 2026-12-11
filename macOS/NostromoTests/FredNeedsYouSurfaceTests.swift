@@ -658,14 +658,16 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
     func testTheStoreSaysTheNeedsYouListIsCurrentOnlyAfterAFreshFrameAndNotAfterADisconnect() throws {
         let store = AppStore.shared
         defer { store.daemonDisconnectedForTesting() }
-        let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let frame = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/fred/fred-state-needs-you.json"))
+        let obj = try fixtureObject()
+        let mailbox = try decode(MailboxSnapshot.self, obj["mailbox"] as Any)
+        let calendar = try decode(CalendarSnapshot.self, obj["calendar"] as Any)
+        let needs = try decode(FredNeedsYouSnapshot.self, obj["needs_you"] as Any)
+        let sources = try decode([FredSourceStatus].self, obj["sources"] ?? [])
 
         store.daemonDisconnectedForTesting()
         XCTAssertFalse(store.fredNeedsYouIsCurrent)
 
-        store.applyForTesting(ServerMsg.decode(from: frame))
+        store.applyForTesting(.fredState(mailbox: mailbox, calendar: calendar, needsYou: needs, sources: sources))
         XCTAssertTrue(store.fredNeedsYouIsCurrent)
         XCTAssertNotNil(store.fredNeedsYou)
 
