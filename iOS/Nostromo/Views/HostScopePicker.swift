@@ -2,8 +2,8 @@
 //
 // The one control that says whose content the Focuses, Perri and Queue tabs show: All, Work,
 // Personal, or one Mac by name (W11 slice 2). The selection lives in `DaemonStore` (persisted), so
-// every tab shows the same one. A compact menu: it fits an iPhone's width and an iPad's, in either
-// size class. Hidden while there is only one Mac, since there is nothing to choose between.
+// every tab shows the same one. A compact menu for a navigation-bar toolbar item (each tab places it there): it fits an
+// iPhone's width and an iPad's, in either size class. Hidden while there is only one Mac, since there is nothing to choose between.
 //
 // Read-only like the rest of the phone: choosing a scope changes what is drawn, nothing is sent.
 
@@ -23,10 +23,9 @@ struct HostScopePicker: View {
         let hosts = store.hostEntries(primaryName: HostNames.primary)
         if hosts.count > 1 {
             let options = HostScopeOptions.options(for: hosts)
-            HStack {
-                Label("Show", systemImage: "line.3.horizontal.decrease.circle")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            let current = store.effectiveScope(primaryName: HostNames.primary)
+            let narrowed = current != .all
+            Menu {
                 Picker("Show", selection: Binding(
                     get: { store.effectiveScope(primaryName: HostNames.primary) },
                     set: { store.selectScope($0) }
@@ -37,15 +36,25 @@ struct HostScopePicker: View {
                             .tag(scope)
                     }
                 }
-                .pickerStyle(.menu)
-                .accessibilityLabel("Which Macs to show")
-                Spacer(minLength: 0)
+            } label: {
+                // A narrowed list must never be mistaken for the whole one: the scope's name shows next
+                // to the icon (dropped, leaving the filled icon, when it does not fit).
+                if narrowed {
+                    ViewThatFits(in: .horizontal) {
+                        Label(HostScopeOptions.label(for: current), systemImage: Self.icon(narrowed: true))
+                        Image(systemName: Self.icon(narrowed: true))
+                    }
+                } else {
+                    Image(systemName: Self.icon(narrowed: false))
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.bar)
+            .accessibilityLabel("Which Macs to show")
+            .accessibilityValue(HostScopeOptions.accessibilityLabel(for: current))
         }
+    }
+
+    private static func icon(narrowed: Bool) -> String {
+        narrowed ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
     }
 }
 

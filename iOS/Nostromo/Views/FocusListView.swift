@@ -34,7 +34,7 @@ struct FocusListView: View {
         // By identity: the primary as the primary, never under its "This Mac" label.
         .reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }.map(\.host.name)),
                              includesPrimary: sections.contains { $0.host.isPrimary }))
-        .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
+        .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .sheet(item: $hostedSelection) { selection in
             HostedFocusSheet(selection: selection)
         }
