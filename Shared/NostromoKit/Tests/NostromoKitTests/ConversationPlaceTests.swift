@@ -18,9 +18,30 @@ final class ConversationPlaceTests: XCTestCase {
         CGRect(x: 0, y: visible.maxY + delta - height, width: 400, height: height)
     }
 
-    func testContentShorterThanTheViewportIsAtEnd() {
+    func testShortContentSettledInsideTheViewportIsAtEnd() {
+        // Resting at the top of the viewport.
+        XCTAssertEqual(ConversationScroll.place(content: content(height: 200, bottomBelow: -400), visible: visible), .atEnd)
+        // Bottom-anchored inside the viewport.
+        XCTAssertEqual(ConversationScroll.place(content: content(height: 200, bottomBelow: 0), visible: visible), .atEnd)
         XCTAssertEqual(ConversationScroll.place(content: content(height: 200, bottomBelow: -300), visible: visible), .atEnd)
-        XCTAssertEqual(ConversationScroll.place(content: content(height: 600, bottomBelow: -500), visible: visible), .atEnd)
+    }
+
+    // Deliberately changed: equal height with the bottom 500 pt up used to be `.atEnd`; its top is 500 pt above
+    // the viewport's top, so the screen is blank and the place is `.pastEnd`.
+    func testShortContentWithItsTopFarAboveTheViewportIsPastEnd() {
+        XCTAssertEqual(ConversationScroll.place(content: content(height: 600, bottomBelow: -500), visible: visible), .pastEnd)
+        XCTAssertEqual(ConversationScroll.place(content: content(height: 200, bottomBelow: -900), visible: visible), .pastEnd)
+    }
+
+    func testShortContentWithItsTopAboveTheViewportByTheSlackOrLess() {
+        let topAbove = { (d: CGFloat) in CGRect(x: 0, y: self.visible.minY - d, width: 400, height: 200) }
+        XCTAssertEqual(ConversationScroll.place(content: topAbove(slack), visible: visible), .atEnd)
+        XCTAssertEqual(ConversationScroll.place(content: topAbove(slack + 1), visible: visible), .pastEnd)
+        XCTAssertEqual(ConversationScroll.place(content: topAbove(1), visible: visible), .atEnd)
+    }
+
+    func testShortContentWithItsTopBelowTheViewportTopIsAtEnd() {
+        XCTAssertEqual(ConversationScroll.place(content: CGRect(x: 0, y: 300, width: 400, height: 100), visible: visible), .atEnd)
     }
 
     func testBottomWithinTheSlackIsAtEnd() {
@@ -51,6 +72,27 @@ final class ConversationPlaceTests: XCTestCase {
         XCTAssertEqual(ConversationScroll.place(content: .zero, visible: visible), .atEnd)
         XCTAssertEqual(ConversationScroll.place(content: .null, visible: visible), .atEnd)
         XCTAssertEqual(ConversationScroll.place(content: tall, visible: .null), .atEnd)
+    }
+
+    // MARK: - The pin on this phone's own send
+
+    func testAnAppendBelowTheCapPins() {
+        XCTAssertTrue(ConversationScroll.pinsOnSend(oldLastId: "a", newLastId: "b", oldCount: 3, newCount: 4))
+        XCTAssertTrue(ConversationScroll.pinsOnSend(oldLastId: nil, newLastId: "a", oldCount: 0, newCount: 1))
+    }
+
+    func testAnAppendAtTheCapPinsEvenThoughTheCountDoesNotGrow() {
+        XCTAssertTrue(ConversationScroll.pinsOnSend(oldLastId: "t20", newLastId: "t21", oldCount: 20, newCount: 20))
+    }
+
+    func testRemovingTheLastMessageNeverPins() {
+        XCTAssertFalse(ConversationScroll.pinsOnSend(oldLastId: "c", newLastId: "b", oldCount: 3, newCount: 2))
+        XCTAssertFalse(ConversationScroll.pinsOnSend(oldLastId: "a", newLastId: nil, oldCount: 1, newCount: 0))
+    }
+
+    func testTheSameLastIdNeverPins() {
+        XCTAssertFalse(ConversationScroll.pinsOnSend(oldLastId: "a", newLastId: "a", oldCount: 3, newCount: 3))
+        XCTAssertFalse(ConversationScroll.pinsOnSend(oldLastId: nil, newLastId: nil, oldCount: 0, newCount: 0))
     }
 
     func testFollowingIsEverywhereButAbove() {

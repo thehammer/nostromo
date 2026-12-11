@@ -273,6 +273,32 @@ def stall_card_use_violations(source):
     return out
 
 
+GESTURE_MODIFIER = re.compile(r"\.(?:simultaneousGesture|highPriorityGesture|gesture|onTapGesture|onLongPressGesture"
+                              r"|onEnded|onChanged|onHover|onDrag|onContinuousHover)\b")
+FINGER_DOWN_GESTURE = re.compile(r"\s*DragGesture\(\)\s*\.updating\(\s*\$dragging\s*\)\s*"
+                                 r"\{\s*_\s*,\s*state\s*,\s*_\s*in\s+state\s*=\s*true\s*\}\s*")
+
+
+def conversation_gesture_violations(source):
+    """The chat view's `conversation` is an ancestor of every approval card, so the only gesture the
+    chat view may carry anywhere is `DragGesture().updating($dragging) { _, state, _ in state = true }`
+    as a `.simultaneousGesture`: it runs no action, it only records that a finger is down. Any other
+    gesture kind, any `onEnded`/`onChanged`, and any other statement in the closure is a violation."""
+    code = code_of(source)
+    out = []
+    for m in GESTURE_MODIFIER.finditer(code):
+        name = m.group(0)
+        if name == ".simultaneousGesture":
+            end = balanced(code, m.end()) if code[m.end():m.end() + 1] == "(" else -1
+            args = code[m.end() + 1:end - 1] if end > 0 else ""
+            if FINGER_DOWN_GESTURE.fullmatch(args):
+                continue
+            out.append("the chat view's .simultaneousGesture is %r, not the finger-down DragGesture" % args.strip()[:80])
+        else:
+            out.append("the chat view has %r: the only gesture allowed is the finger-down DragGesture" % name)
+    return out
+
+
 def composer_gating_violations(source):
     """The message box is drawn only inside a branch that tests `... == .ok`."""
     code = code_of(source)
@@ -957,6 +983,7 @@ class RealTreeTests(unittest.TestCase):
     def test_the_stall_card_has_no_hidden_action_and_is_drawn_with_none(self):
         self.assertEqual(hidden_action_violations("ApprovalStallCard.swift", _read(STALL)), [])
         self.assertEqual(stall_card_use_violations(_read(CHAT_VIEW)), [])
+        self.assertEqual(conversation_gesture_violations(_read(CHAT_VIEW)), [])
 
     def test_the_composer_is_drawn_only_when_the_device_may_send(self):
         self.assertEqual(composer_gating_violations(_read(CHAT_VIEW)), [])
@@ -1334,6 +1361,41 @@ class StallCardBitesTests(unittest.TestCase):
 
     def test_bites_when_the_card_is_no_longer_drawn(self):
         self.assertTrue(stall_card_use_violations("let x = 1"))
+
+
+class ConversationGestureBitesTests(unittest.TestCase):
+    GESTURE = ".simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })"
+
+    def test_the_finger_down_gesture_passes(self):
+        self.assertIn(self.GESTURE, _read(CHAT_VIEW))
+        self.assertEqual(conversation_gesture_violations(_read(CHAT_VIEW)), [])
+
+    def test_bites_on_a_tap_gesture_on_the_conversation(self):
+        for bad in (".onTapGesture { }", ".gesture(TapGesture().onEnded { })", ".highPriorityGesture(g)",
+                    ".onLongPressGesture { }", ".simultaneousGesture(TapGesture())"):
+            mutated = mutate(CHAT_VIEW, self.GESTURE, self.GESTURE + "\n                    " + bad)
+            self.assertTrue(conversation_gesture_violations(mutated), bad)
+
+    def test_bites_when_the_drag_gesture_is_swapped_for_a_tap(self):
+        mutated = mutate(CHAT_VIEW, self.GESTURE, ".simultaneousGesture(TapGesture().updating($dragging) { _, state, _ in state = true })")
+        self.assertTrue(conversation_gesture_violations(mutated))
+
+    def test_bites_on_an_on_ended_or_on_changed(self):
+        for bad in (".simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true }.onEnded { _ in })",
+                    ".simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true }.onChanged { _ in })"):
+            mutated = mutate(CHAT_VIEW, self.GESTURE, bad)
+            self.assertTrue(conversation_gesture_violations(mutated), bad)
+        self.assertTrue(conversation_gesture_violations(
+            mutate(CHAT_VIEW, self.GESTURE, self.GESTURE + "\n                    .onEnded { _ in }")))
+
+    def test_bites_on_an_extra_statement_in_the_updating_closure(self):
+        for bad in ("{ _, state, _ in state = true; dismissKeyboard() }", "{ _, state, _ in state = true\n scrolled = true }",
+                    "{ _, state, _ in state = false }", "{ value, state, _ in state = true; _ = value }"):
+            mutated = mutate(CHAT_VIEW, "{ _, state, _ in state = true }", bad)
+            self.assertTrue(conversation_gesture_violations(mutated), bad)
+
+    def test_a_gesture_named_in_a_comment_is_not_one(self):
+        self.assertEqual(conversation_gesture_violations(_read(CHAT_VIEW) + "\n// .onTapGesture { }\n"), [])
 
 
 class ComposerGatingBitesTests(unittest.TestCase):
