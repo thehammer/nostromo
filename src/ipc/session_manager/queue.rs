@@ -73,6 +73,9 @@ pub(super) enum EntryKind {
         device_name: String,
         device_kind: crate::ipc::devices::DeviceKind,
         action_id: String,
+        /// The device's build, from the primary's record (validated).
+        /// Boxed: it keeps the queue's entries small.
+        client_build: Option<Box<crate::ipc::client_build::ClientBuild>>,
         /// What the device says each attached picture is, in the order of the
         /// message's `images` (a closed list: the note is built from it).
         image_sources: Vec<crate::ipc::act::images::ImageSource>,

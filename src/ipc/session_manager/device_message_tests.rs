@@ -54,6 +54,7 @@ fn sender(name: &str) -> DeviceSender {
         device_name: name.into(),
         device_kind: DeviceKind::Iphone,
         action_id: Uuid::new_v4().to_string(),
+        client_build: None,
     }
 }
 
@@ -180,6 +181,7 @@ fn device_entry(text: &str) -> PendingMessage {
         device_name: PHONE.into(),
         device_kind: DeviceKind::Iphone,
         action_id: "action-1".into(),
+        client_build: None,
         image_sources: Vec::new(),
     };
     m

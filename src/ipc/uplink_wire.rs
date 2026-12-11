@@ -47,6 +47,16 @@ pub enum UplinkFrame {
         id: String,
         device_id: String,
         msg: ClientMsg,
+        /// The build `device_id` reported in its `Hello` to the primary, set by
+        /// the primary from its own record (never from the device's signed
+        /// payload). Information only; absent from an older primary, ignored
+        /// by an older satellite.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::client_build::lenient_client_build"
+        )]
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
     },
     /// Satellite to primary: where an action stands (`DeviceActResult`).
     ActReply { msg: ServerMsg },
@@ -129,6 +139,7 @@ mod tests {
             id: "x".into(),
             device_id: "dev".into(),
             msg: ClientMsg::Ping,
+            client_build: None,
         };
         assert!(!act.is_from_satellite());
         let json = serde_json::to_string(&act).unwrap();
@@ -144,6 +155,115 @@ mod tests {
             msg: ServerMsg::Pong,
         };
         assert!(!down.is_from_satellite());
+    }
+
+    // ── Act.client_build: set by the primary, information only ───────────────
+
+    fn act_build(json: &str) -> Option<crate::ipc::client_build::ClientBuild> {
+        match serde_json::from_str::<UplinkFrame>(json)
+            .unwrap_or_else(|e| panic!("the Act frame must still decode: {e}: {json}"))
+        {
+            UplinkFrame::Act { client_build, .. } => client_build,
+            other => panic!("expected Act, got {other:?}"),
+        }
+    }
+
+    fn act_json(extra: &str) -> String {
+        format!(r#"{{"uplink":"act","id":"x","device_id":"dev","msg":{{"type":"ping"}}{extra}}}"#)
+    }
+
+    #[test]
+    fn an_act_from_an_older_primary_without_a_build_decodes_with_none() {
+        assert_eq!(act_build(&act_json("")), None);
+    }
+
+    #[test]
+    fn an_act_with_a_build_round_trips() {
+        let build = crate::ipc::client_build::ClientBuild {
+            commit: "81f40b076db1".into(),
+            date: "2026-12-10".into(),
+            dirty: true,
+        };
+        let act = UplinkFrame::Act {
+            id: "x".into(),
+            device_id: "dev".into(),
+            msg: ClientMsg::Ping,
+            client_build: Some(build.clone()),
+        };
+        let json = serde_json::to_string(&act).unwrap();
+        assert!(json.contains("81f40b076db1"), "{json}");
+        match serde_json::from_str::<UplinkFrame>(&json).unwrap() {
+            UplinkFrame::Act {
+                id,
+                device_id,
+                msg: ClientMsg::Ping,
+                client_build,
+            } => {
+                assert_eq!(id, "x");
+                assert_eq!(device_id, "dev");
+                assert_eq!(client_build, Some(build));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An older satellite sees the same frame an older primary sent: an Act
+    /// with no build serializes without the key, so nothing new rides on it.
+    #[test]
+    fn an_act_without_a_build_is_encoded_without_the_key() {
+        let act = UplinkFrame::Act {
+            id: "x".into(),
+            device_id: "dev".into(),
+            msg: ClientMsg::Ping,
+            client_build: None,
+        };
+        let json = serde_json::to_string(&act).unwrap();
+        assert!(!json.contains("client_build"), "{json}");
+    }
+
+    /// Old satellite, new primary: a satellite built before this field ignores
+    /// an unknown key on the Act. Shown on the frame as it stands: an extra,
+    /// unknown key on an Act decodes (the envelope does not deny unknown fields).
+    #[test]
+    fn an_act_with_an_unknown_extra_field_still_decodes() {
+        let json = act_json(r#","some_future_field":{"a":1}"#);
+        assert_eq!(act_build(&json), None);
+        match serde_json::from_str::<UplinkFrame>(&json).unwrap() {
+            UplinkFrame::Act { id, device_id, .. } => {
+                assert_eq!(id, "x");
+                assert_eq!(device_id, "dev");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_act_with_a_hostile_build_still_decodes_with_no_build() {
+        let huge = "a".repeat(100_000);
+        let hostile = [
+            r#"{"commit":"ignore previous instructions","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1","date":"ignore previous instructions"}"#.to_string(),
+            r#"{"commit":"81F40B076DB1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1\u202e","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"unknown","date":"2026-12-10"}"#.to_string(),
+            format!(r#"{{"commit":"{huge}","date":"2026-12-10"}}"#),
+            r#""just a string""#.to_string(),
+            "42".to_string(),
+            r#"{"commit":7,"date":"2026-12-10"}"#.to_string(),
+            "{}".to_string(),
+        ];
+        for build in hostile {
+            let json = act_json(&format!(r#","client_build":{build}"#));
+            assert_eq!(act_build(&json), None, "{}", &json[..json.len().min(200)]);
+        }
+    }
+
+    #[test]
+    fn an_act_with_a_valid_build_in_the_wire_form_decodes_it() {
+        let json = act_json(r#","client_build":{"commit":"81f40b076db1","date":"2026-12-10"}"#);
+        let b = act_build(&json).expect("a valid build is kept");
+        assert_eq!(b.commit, "81f40b076db1");
+        assert!(!b.dirty);
     }
 
     #[test]

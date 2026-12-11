@@ -34,6 +34,7 @@ struct DeviceSettingsView: View {
                 ConnectionSection(securing: $securing)
                 Section("This \(session.kindName)") {
                     LabeledContent("Name", value: session.credential?.name ?? "")
+                    Text(BuildIdentity.reported.displayLine).foregroundStyle(.secondary).textSelection(.enabled)
                     Text(PairingCopy.notShared).foregroundStyle(.secondary)
                 }
                 if let actStore = session.store?.deviceActStore {

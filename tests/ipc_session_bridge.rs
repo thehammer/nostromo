@@ -602,6 +602,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) {
             client_id: "session-bridge-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )

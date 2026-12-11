@@ -381,6 +381,7 @@ pub(super) fn device_message(
         device_name: name.into(),
         device_kind: kind,
         action_id: "action-1".into(),
+        client_build: None,
         image_sources: Vec::new(),
     };
     m

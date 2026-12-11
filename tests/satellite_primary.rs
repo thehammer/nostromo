@@ -670,6 +670,7 @@ fn pretender_hello() -> ClientMsg {
         client_id: "pretender".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: Some(HelloRole::Satellite {
             host: "kobe".into(),
             egress: Egress::Work,
@@ -731,6 +732,7 @@ async fn a_satellite_role_claimed_on_the_unix_socket_is_ignored() {
         client_id: "claimer".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: Some(HelloRole::Satellite {
             host: "kobe".into(),
             egress: Egress::Work,
@@ -780,6 +782,7 @@ async fn a_satellite_role_claimed_on_the_tcp_listener_is_ignored() {
         client_id: "claimer".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: Some(HelloRole::Satellite {
             host: "kobe".into(),
             egress: Egress::Work,

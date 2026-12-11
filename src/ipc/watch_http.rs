@@ -1546,6 +1546,7 @@ async fn snapshot(
         client_id: "watch-snapshot".to_string(),
         protocol_version: super::protocol::PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         capabilities: Vec::new(),
         role: None,
     };

@@ -687,6 +687,7 @@ impl UplinkSat {
                 client_id: format!("tls-sat-{name}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: name.to_string(),
                     egress,

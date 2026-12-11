@@ -1512,6 +1512,7 @@ impl Vouched {
             id: "forwarded".into(),
             device_id: self.device.clone(),
             msg,
+            client_build: None,
         });
         Rig::wait_until("the satellite's last word on the approve", || {
             self.primary.answers_to(&id).iter().any(|o| is_final(o.0))
@@ -1870,6 +1871,7 @@ impl Vouched {
             id: "forwarded".into(),
             device_id: self.device.clone(),
             msg: msg.clone(),
+            client_build: None,
         });
         Rig::wait_until("the satellite's last word on the approve", || {
             self.primary

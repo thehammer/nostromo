@@ -107,6 +107,10 @@ pub struct DeviceHub {
     pairing: Mutex<PairingTable>,
     /// Live connections per device id.
     conns: Mutex<HashMap<String, usize>>,
+    /// The build each connected device reported in its `Hello`, validated;
+    /// in memory only, forgotten when its last connection ends. Information
+    /// only (see `client_build`).
+    client_builds: Mutex<HashMap<String, super::client_build::ClientBuild>>,
     pair_host: String,
     ws_port: u16,
     broadcast: OnceLock<broadcast::Sender<ServerMsg>>,
@@ -263,6 +267,11 @@ impl Drop for ConnGuard {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     conns.remove(&self.device_id);
+                    self.hub
+                        .client_builds
+                        .lock()
+                        .unwrap()
+                        .remove(&self.device_id);
                 }
             }
         }
@@ -307,6 +316,7 @@ impl DeviceHub {
             registry,
             pairing: Mutex::new(PairingTable::new(pairing_ttl)),
             conns: Mutex::new(HashMap::new()),
+            client_builds: Mutex::new(HashMap::new()),
             pair_host,
             ws_port,
             broadcast: OnceLock::new(),
@@ -614,8 +624,37 @@ impl DeviceHub {
 
     fn devices_msg(&self) -> ServerMsg {
         let conns = self.conns.lock().unwrap();
-        let (devices, hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let (mut devices, mut hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let builds = self.client_builds.lock().unwrap();
+        for d in devices.iter_mut().chain(hosts.iter_mut()) {
+            d.client_build = d.connected.then(|| builds.get(&d.id).cloned()).flatten();
+        }
         ServerMsg::Devices { devices, hosts }
+    }
+
+    /// Remember the build `device_id` said it is in its `Hello` (already
+    /// validated by the decoder); `None` forgets an earlier one.
+    pub fn note_client_build(
+        &self,
+        device_id: &str,
+        build: Option<super::client_build::ClientBuild>,
+    ) {
+        let mut builds = self.client_builds.lock().unwrap();
+        let before = match &build {
+            Some(b) => builds.insert(device_id.to_string(), b.clone()),
+            None => builds.remove(device_id),
+        };
+        drop(builds);
+        // A Hello that changes nothing (most do: an older app reports none)
+        // sends no extra `devices` frame.
+        if before != build {
+            self.broadcast_devices();
+        }
+    }
+
+    /// The build a connected device reported, if it did.
+    pub fn client_build_of(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_builds.lock().unwrap().get(device_id).cloned()
     }
 
     pub fn broadcast_devices(&self) {
@@ -1787,6 +1826,10 @@ impl super::act::primary::ActHub for DeviceHub {
     fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
         DeviceHub::wrist_passed(self, device_id, host, card_id, card_digest)
     }
+
+    fn client_build(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_build_of(device_id)
+    }
 }
 
 fn revoke_reason(e: RevokeError) -> &'static str {
@@ -1894,6 +1937,179 @@ mod tests {
         hub.host_connected("tokyo-work");
         hub.send_rosters();
         assert!(work_rx.try_recv().is_err());
+    }
+
+    // ── the build a device reported in its Hello ─────────────────────────────
+
+    fn phone_build(commit: &str, dirty: bool) -> super::super::client_build::ClientBuild {
+        super::super::client_build::ClientBuild {
+            commit: commit.into(),
+            date: "2026-12-10".into(),
+            dirty,
+        }
+    }
+
+    /// A hub whose `Devices` broadcasts can be read, with a paired iPhone.
+    fn hub_with_phone() -> (
+        tempfile::TempDir,
+        Arc<DeviceHub>,
+        String,
+        broadcast::Receiver<ServerMsg>,
+    ) {
+        let (dir, hub) = hub();
+        let (tx, rx) = broadcast::channel(64);
+        hub.set_broadcast(tx);
+        let phone = hub
+            .registry()
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        (dir, hub, phone.device_id, rx)
+    }
+
+    /// The build the most recent `Devices` broadcast gives `device_id`.
+    fn broadcast_build(
+        rx: &mut broadcast::Receiver<ServerMsg>,
+        device_id: &str,
+    ) -> Option<super::super::client_build::ClientBuild> {
+        let mut last = None;
+        while let Ok(m) = rx.try_recv() {
+            if let ServerMsg::Devices { devices, .. } = m {
+                last = Some(devices);
+            }
+        }
+        let devices = last.expect("a Devices broadcast");
+        devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .unwrap_or_else(|| panic!("{device_id} is in the list"))
+            .client_build
+            .clone()
+    }
+
+    #[test]
+    fn a_connected_devices_reported_build_is_carried_in_the_devices_list() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", true)));
+
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            Some(phone_build("81f40b076db1", true))
+        );
+        assert_eq!(
+            hub.client_build_of(&id),
+            Some(phone_build("81f40b076db1", true))
+        );
+    }
+
+    #[test]
+    fn a_connected_device_that_reported_no_build_carries_none() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+
+        hub.note_client_build(&id, None);
+
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+        assert_eq!(hub.client_build_of(&id), None);
+    }
+
+    #[test]
+    fn a_later_hello_without_a_build_forgets_the_earlier_one() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        hub.note_client_build(&id, None);
+
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+        assert_eq!(hub.client_build_of(&id), None);
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_carries_no_build_in_the_list() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            None,
+            "a build is shown for a connected device only"
+        );
+    }
+
+    #[test]
+    fn a_build_is_forgotten_when_the_devices_last_connection_drops() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let first = hub.connected(&id);
+        let second = hub.connected(&id);
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        drop(first);
+        assert_eq!(
+            hub.client_build_of(&id),
+            Some(phone_build("81f40b076db1", false)),
+            "still connected on the other socket"
+        );
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            Some(phone_build("81f40b076db1", false))
+        );
+
+        drop(second);
+        assert_eq!(hub.client_build_of(&id), None, "no connection, no build");
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+
+        // Connecting again does not bring the old build back.
+        let _again = hub.connected(&id);
+        assert_eq!(hub.client_build_of(&id), None);
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+    }
+
+    #[test]
+    fn each_device_has_its_own_build() {
+        let (_d, hub, a, mut rx) = hub_with_phone();
+        let b = hub
+            .registry()
+            .redeem("iPad", DeviceKind::Ipad, None, None)
+            .unwrap()
+            .device_id;
+        let _ca = hub.connected(&a);
+        let _cb = hub.connected(&b);
+
+        hub.note_client_build(&a, Some(phone_build("aaaaaaaaaaaa", false)));
+        hub.note_client_build(&b, Some(phone_build("bbbbbbbbbbbb", true)));
+
+        assert_eq!(
+            hub.client_build_of(&a),
+            Some(phone_build("aaaaaaaaaaaa", false))
+        );
+        assert_eq!(
+            hub.client_build_of(&b),
+            Some(phone_build("bbbbbbbbbbbb", true))
+        );
+        assert_eq!(
+            broadcast_build(&mut rx, &a),
+            Some(phone_build("aaaaaaaaaaaa", false))
+        );
+    }
+
+    /// The primary's `ActHub` answer is the hub's own record, so it is what the
+    /// forwarded Act frame carries.
+    #[test]
+    fn the_act_hub_names_the_build_the_device_reported_to_this_primary() {
+        use crate::ipc::act::primary::ActHub;
+        let (_d, hub, id, _rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+        assert_eq!(ActHub::client_build(&*hub, &id), None);
+
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        assert_eq!(
+            ActHub::client_build(&*hub, &id),
+            Some(phone_build("81f40b076db1", false))
+        );
+        assert_eq!(ActHub::client_build(&*hub, "someone-else"), None);
     }
 
     #[test]
