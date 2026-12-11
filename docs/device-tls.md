@@ -234,6 +234,122 @@ Tests: `Shared/NostromoKit/Tests/NostromoKitTests/` (`ServerPinTests`, `PinnedSe
   with Scan the code on your Mac / Compare server key. `tls_v1` in the `Welcome` only adds the caption "Your server
   offers a secure connection"; it never pins anything.
 
+## Satellites
+
+A satellite (a Mac running `nostromd` in `mode = "satellite"`) dials the primary's device listener and keeps one
+WebSocket open: the uplink. It takes the primary's pin **only from the operator**, as a flag copied from the primary's
+own terminal, never from a frame. Code: `src/ipc/tls.rs` (`PinnedVerifier`, `connect_uplink`, `probe`),
+`src/ipc/uplink.rs` (`run_session`, the relay), `src/uplink_cli.rs`. Tests: `tests/tls_uplink.rs`.
+
+### `[uplink] url` and `pin`
+
+| `url` | `pin` | The uplink |
+|---|---|---|
+| `wss://` | `sha256/…` | TLS 1.3, the primary's key checked against the pin (the secured state) |
+| `wss://` | none | TLS checked against public certificate authorities (a startup warning; kept for a future public-CA option) |
+| `ws://` | `sha256/…` | **refused**: a pinned uplink must use `wss://`; the uplink never starts (the daemon keeps serving its Mac, which shows why) |
+| `ws://` | none | plaintext, as before, with a startup warning naming `nostromo uplink secure` |
+
+`NOSTROMD_UPLINK_URL` still overrides `url`; the same rules apply to the result. A pin that is not `sha256/` and 43
+base64url characters stops the uplink from starting. A refused url or pin stops **only the uplink**: `nostromd` keeps
+running and serving its own Mac, logs `uplink disabled: <reason>` once, and the Mac's Devices screen says "This Mac's
+[uplink] settings are refused …" (`config_refused`); `nostromo uplink status` names the reason. Once pinned, the
+uplink never falls back to `ws://`.
+
+The pinned client checks SHA-256 of the end-entity certificate's SubjectPublicKeyInfo against the pin (in constant
+time), ignores names and dates (the certificate is reissued with the same key), and checks the handshake signature
+with that key, so a peer replaying the certificate is refused. The `Authorization` header is built only once the
+scheme fits the transport.
+
+* **The key changed:** a pinned handshake that meets another key ends the attempt and the Mac shows **"The primary's
+  server key changed (now 7B10 …)"** until a pinned handshake succeeds again. The redial backoff is unchanged (a hostile
+  network now, home later). A primary with no TLS key closes a TLS hello silently: that is "unreachable", not a changed
+  key.
+* **`require_tls` on the primary:** a `ws://` satellite gets the 426; it keeps its token, backs off and shows
+  "The primary now needs a secure link …".
+* **Close 4002 (`token replaced`):** the satellite redials after 250 ms (never at once, so a peer that keeps sending
+  4002 cannot spin it) with the token now on disk. The token is never deleted.
+
+### Commands on the satellite
+
+`uplink pair` and `uplink secure` refuse to run as root or under `sudo` (effective uid 0, or `SUDO_UID` set), before
+reading the config, touching the network or writing a file: "Run this as the account that runs nostromd, not with
+sudo."
+
+* `nostromo uplink pair --url wss://<host>:<port> --pin sha256/<…> <code>` (the `New satellite:` line of `nostromo
+  device pair --satellite <host>`): enrols over pinned TLS, so the token never crosses plaintext and the primary
+  records it secured; writes the token, the marker `uplink-token.secured` and `[uplink] url` and `pin`. A `wss://` url
+  without `--pin` is refused ("add --pin from `nostromo tls show` on the primary"); a wrong pin writes nothing. A
+  `ws://` url enrols as before, with a warning.
+* `nostromo uplink secure --pin sha256/<…> <code>` (the `Already enrolled:` line): for a satellite enrolled before
+  TLS. It reads `[uplink] url` and the token, dials `wss://` on the same host and port with the existing token, says
+  `Hello` and sends `device_rotate_token { request_id, code }`. On `device_token_rotated`, in this order: the old token
+  to `uplink-token.previous` (0600), the empty marker `uplink-token.secured` (0600), the new token to `uplink-token`
+  (temp file and rename, 0600), then `[uplink] url` (`wss://…`) and `pin`. It prints `Secured: the primary's key 4F2A
+  91C3 7B10 E5D2 (…)`, `Token replaced; it becomes the only one when nostromd restarts` and the restart command
+  (`launchctl kickstart -k gui/<uid>/com.hammer.nostromd`). It opens no second connection: the running daemon still
+  holds the old token, and the new one is promoted when the restarted daemon first connects over `wss://`. A refusal
+  or a wrong pin changes nothing on disk and says why in words; a mistyped code counts as a wrong try against every
+  open code on the primary (5 lock them out); `rate_limited` means try again within the hour (if it keeps happening,
+  remove the satellite and enrol it again). Before it dials, it checks that `config.toml` can be rewritten (it
+  parses, `[uplink]` is a table and not an inline `uplink = { … }`, and the file, its folder and its lock file are
+  writable); if not it says `Nothing was changed: …` and stops, so the token is never replaced under a config that
+  would stay `ws://`. The rewrite changes only the `url` line (its trailing comment kept) and adds or replaces `pin`;
+  every other byte of the file is kept and the file stays 0600. A satellite whose record on the primary has another
+  name than its host name (e.g. `kobe 2`) cannot be secured with a code: remove the record on the primary (`nostromo
+  device revoke <name>`) and enrol it again with `uplink pair --url wss://… --pin sha256/… <code>`. Never prints the
+  token, the code or the config's content.
+* `nostromo uplink status`: `url`, `pinned: yes (4F2A 91C3 7B10 E5D2)` or `pinned: no`, and a TLS probe that sends
+  **no token** (a handshake only): `wss · key matches`, `key changed: now 7B10 …`, `unreachable` or `plaintext (ws://)`.
+  When the token is secured (the marker exists) but `[uplink] url` is still `ws://`, it says so first: "The token was
+  secured but [uplink] url is still ws://: a restart won't help. Run `nostromo uplink secure` again (…)".
+
+### The marker, the restart and the one fallback
+
+* The token file is read at every dial. While `uplink-token.secured` exists the token is **never** sent on `ws://`:
+  a daemon still running a `ws://` config does not dial, logs once `the uplink was secured; restart nostromd to use
+  wss://`, and its Mac shows "This Mac's link was secured. Restart nostromd to use it." If `config.toml` itself still
+  says `ws://` (a stop between the token and the config write, or a manual edit), a restart would not help: the log
+  and the Mac say to run `nostromo uplink secure` again instead (`resecure_needed`).
+* When `uplink-token.previous` cannot be deleted after the new token worked, the daemon logs
+  `uplink.previous_not_deleted` with the error kind only.
+* After the restart the first pinned session uses the new token; on its first `Welcome`, `uplink-token.previous` is
+  deleted, so the old token is never presented after the new one worked.
+* If the primary answers the new token `Unauthorized` before it ever worked (it dropped the pending token after 24 h),
+  the daemon tries `uplink-token.previous` **once, over `wss://`**. If that is admitted, it becomes `uplink-token`
+  again, the marker is deleted (that token was minted in the clear), the pin stays, and the Mac shows "Securing this
+  Mac's link didn't finish. Run `uplink secure` again with a new code from the primary."
+* There is no automatic rotation: a token is secured only by `uplink secure <code>` or by enrolling with `uplink pair
+  --pin`.
+
+### What the satellite relays to its Mac
+
+* **Pairing links are rebuilt, never filtered.** A code a local Mac asks for comes from the primary with `server_url`
+  and `server_fingerprint`. The satellite parses `server_url` strictly: exactly `nostromo://pair?` (no userinfo, no
+  other scheme or path, no fragment), every parameter name and value percent-decoded before it is compared, no name
+  twice, only `v`, `host`, `port`, `code` (`v` = `1`; a host of letters, digits and `-._:[]`; a port 1–65535; six
+  digits equal to the frame's `code`). It then writes a new link: `v`, `host`, `port`, `code` in that order, plus
+  `fp=` with **its own pin** when its uplink is pinned (a primary's `fp` is ignored there). On a plaintext or
+  public-roots uplink a name that decodes to `fp` (`fp`, `f%70`, `%66p`, …) drops the link, as does anything else
+  above: the Mac gets `pairing_link_refused` and shows "Couldn't make a pairing code", the pairing is cancelled on the
+  primary, and the daemon logs `uplink.pair_link_refused` (no link text). `server_fingerprint` is this satellite's own
+  pin's when pinned and absent otherwise. So a primary with TLS (its links always carry `fp`) gives a Mac whose link
+  is not secured no pairing codes at all: secure the satellite first. `device_pair_outcome` (`secured` included) is
+  relayed unchanged.
+* **The link's state:** `uplink_security_state { host, uplink_security, server_fingerprint?, seen_fingerprint? }` to
+  its local `devices` followers only (on subscribe and on change; never a network peer, never the uplink).
+  `uplink_security` is one of `pinned`, `public_roots`, `plaintext`, `key_changed`, `secure_link_needed`,
+  `restart_needed`, `resecure_needed`, `rotation_incomplete`, `config_refused`
+  (`tests/fixtures/tls/local-uplink-security.json`). `server_fingerprint` is
+  the satellite's own pin, present only when pinned; `seen_fingerprint` is the key met instead, with `key_changed`.
+  The Devices screen's header says `Server key 4F2A 91C3 7B10 E5D2` when pinned, "This Mac's link to the primary is
+  not secure. Run `nostromo uplink secure`." on plaintext, and the lines above otherwise. The Pair a Device… sheet
+  shows `Server key …` under the code when `server_fingerprint` is present.
+
+Secure every satellite **before** securing phones from a Mac's pairing sheet: a Mac whose link is not secured shows
+no pairing code from a primary with TLS (see above), and the primary refuses its codes for securing (`issuer_not_secure`). Do not turn on
+`require_tls` until `nostromo tls show` says every device and satellite is secure (watches count in that list).
+
 ## `require_tls`
 
 `[devices] require_tls` (default **off**), read at startup. `true` turns it on and `false` (or no key) leaves it off;

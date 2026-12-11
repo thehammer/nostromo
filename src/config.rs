@@ -204,6 +204,68 @@ pub struct UplinkConfig {
     /// Default true. False refuses every attach with `stays_on_host`.
     #[serde(default = "default_true")]
     pub share_transcripts: bool,
+    /// The primary's key pin (`sha256/<43 base64url>`), from `nostromo tls
+    /// show` on the primary via `nostromo uplink secure` or `uplink pair
+    /// --pin`. With a pin the uplink is `wss://` only (see
+    /// [`UplinkConfig::transport`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
+/// How the uplink reaches the primary, by the rules of
+/// [`UplinkConfig::transport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UplinkTransport {
+    /// `wss://`, the primary's key checked against this pin (`sha256/…`).
+    Pinned(String),
+    /// `wss://` without a pin: checked against public certificate authorities.
+    PublicRoots,
+    /// `ws://`: not encrypted.
+    Plaintext,
+}
+
+impl UplinkConfig {
+    /// The transport `url` and `pin` call for:
+    ///
+    /// * `wss://` + pin: pinned TLS;
+    /// * `wss://` without a pin: TLS checked against public roots;
+    /// * `ws://` + pin: refused (a pinned uplink must use `wss://`);
+    /// * `ws://` without a pin: plaintext.
+    ///
+    /// A pin that is not `sha256/` + 43 base64url characters is refused, as is
+    /// any other scheme: the uplink then never connects (never unpinned).
+    pub fn transport(&self) -> Result<UplinkTransport> {
+        let url = self.url.trim();
+        let scheme = crate::ipc::tls::scheme_of(url);
+        let pin = match &self.pin {
+            Some(p) => Some(crate::ipc::tls::parse_pin(p).map_err(|e| {
+                anyhow::anyhow!("[uplink] pin is not usable ({e}); copy it from `nostromo tls show` on the primary")
+            })?),
+            None => None,
+        };
+        match (scheme.as_str(), pin) {
+            ("wss", Some(pin)) => Ok(UplinkTransport::Pinned(pin)),
+            ("wss", None) => Ok(UplinkTransport::PublicRoots),
+            ("ws", Some(_)) => anyhow::bail!(
+                "a pinned uplink must use wss://: change [uplink] url to wss://… (the uplink will not connect over ws://)"
+            ),
+            ("ws", None) => Ok(UplinkTransport::Plaintext),
+            _ => anyhow::bail!("[uplink] url must start with ws:// or wss://"),
+        }
+    }
+
+    /// The startup warning `transport` deserves, if any.
+    pub fn transport_warning(transport: &UplinkTransport) -> Option<&'static str> {
+        match transport {
+            UplinkTransport::Pinned(_) => None,
+            UplinkTransport::PublicRoots => Some(
+                "uplink: no pin: the primary is checked against public certificate authorities",
+            ),
+            UplinkTransport::Plaintext => Some(
+                "uplink: the link to the primary is not encrypted (ws://); secure it with `nostromo uplink secure` (see `nostromo device pair --satellite <host>` on the primary)",
+            ),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -222,6 +284,7 @@ impl Default for UplinkConfig {
             // A local narrowing: `full` narrows nothing.
             device_admin: crate::ipc::devices::SatelliteAdmin::Full,
             share_transcripts: true,
+            pin: None,
         }
     }
 }
@@ -1120,6 +1183,16 @@ impl Config {
     /// `NOSTROMD_UPLINK_URL` applied). Errors say what to fix; a `work`
     /// satellite must name itself.
     pub fn satellite_setup(&self) -> Result<SatelliteSetup> {
+        let setup = self.satellite_setup_unchecked()?;
+        // The same rules for the url NOSTROMD_UPLINK_URL gave.
+        setup.uplink.transport()?;
+        Ok(setup)
+    }
+
+    /// [`Self::satellite_setup`] without the url/pin check: the daemon starts
+    /// with it so a refused `[uplink]` url or pin stops only the uplink (which
+    /// checks again and tells the Mac), not the daemon serving its Mac.
+    pub fn satellite_setup_unchecked(&self) -> Result<SatelliteSetup> {
         let mut uplink = self
             .uplink
             .clone()

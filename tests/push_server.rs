@@ -947,6 +947,7 @@ fn start_satellite(url: String, token: &str, name: &str, egress: Egress) -> Sat 
                 publish_topics: None,
                 device_admin: SatelliteAdmin::Full,
                 share_transcripts: true,
+                pin: None,
             },
             phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
         },

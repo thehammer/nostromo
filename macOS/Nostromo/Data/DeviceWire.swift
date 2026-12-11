@@ -132,9 +132,47 @@ struct DevicePairingWire: Decodable, Equatable {
     /// `nostromo://pair?v=1&host=<h>&port=<p>&code=<c>`: the primary's address, never this Mac's.
     let serverUrl: String
     let expiresAt: Date
+    /// The server key's fingerprint (`4F2A 91C3 7B10 E5D2`), when the daemon vouches for it: a satellite sends
+    /// its own pin's, and only when its link is pinned. Absent otherwise.
+    var serverFingerprint: String? = nil
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id", pairingId = "pairing_id", code
-        case serverUrl = "server_url", expiresAt = "expires_at"
+        case serverUrl = "server_url", expiresAt = "expires_at", serverFingerprint = "server_fingerprint"
+    }
+}
+
+/// How a satellite's link to its primary is secured (`uplink_security`). A value this build does not know
+/// decodes as `.unknown` and shows nothing.
+enum UplinkSecurity: String, Decodable, Equatable, CaseIterable {
+    case pinned
+    case publicRoots = "public_roots"
+    case plaintext
+    case keyChanged = "key_changed"
+    case secureLinkNeeded = "secure_link_needed"
+    case restartNeeded = "restart_needed"
+    case resecureNeeded = "resecure_needed"
+    case configRefused = "config_refused"
+    case rotationIncomplete = "rotation_incomplete"
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = UplinkSecurity(rawValue: raw) ?? .unknown
+    }
+}
+
+/// `uplink_security_state`: this Mac's (a satellite's) link to the primary. Only a satellite's daemon sends it.
+struct UplinkSecurityStateWire: Decodable, Equatable {
+    /// This Mac's host name as the daemon knows it (for `nostromo device pair --satellite <host>`).
+    let host: String
+    let uplinkSecurity: UplinkSecurity
+    /// This Mac's own pin as a fingerprint; present only when pinned.
+    var serverFingerprint: String? = nil
+    /// The key the primary presented instead (`key_changed` only).
+    var seenFingerprint: String? = nil
+    enum CodingKeys: String, CodingKey {
+        case host, uplinkSecurity = "uplink_security", serverFingerprint = "server_fingerprint"
+        case seenFingerprint = "seen_fingerprint"
     }
 }
 

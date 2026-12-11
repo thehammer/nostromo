@@ -347,6 +347,7 @@ enum ServerMsg {
     case deviceRevoked(DeviceRevokedWire)
     case deviceAdminError(DeviceAdminErrorWire)
     case deviceAdminLevel(DeviceAdminLevelWire)
+    case uplinkSecurityState(UplinkSecurityStateWire)
     // ── device actions (Act tier; this Mac's own daemon, operator app only) ──
     case deviceActAcceptances(DeviceActAcceptancesWire)
     case deviceActivity(DeviceActivityWire)
@@ -2870,6 +2871,10 @@ class NostromodClient {
         case "device_admin_level":
             if let m = try? decoder.decode(DeviceAdminLevelWire.self, from: raw) { return .deviceAdminLevel(m) }
             log.error("failed to decode device_admin_level")
+
+        case "uplink_security_state":
+            if let m = try? decoder.decode(UplinkSecurityStateWire.self, from: raw) { return .uplinkSecurityState(m) }
+            log.error("failed to decode uplink_security_state")
 
         case "device_act_acceptances":
             if let m = try? decoder.decode(DeviceActAcceptancesWire.self, from: raw) { return .deviceActAcceptances(m) }

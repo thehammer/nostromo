@@ -2108,7 +2108,7 @@ class AppStore: ObservableObject {
         // The author's open PRs: the Mother pane's Overview reads them from here.
         case .devicePairing, .devicePairOutcome, .devices, .deviceRevoked, .deviceAdminError, .deviceAdminLevel,
              .deviceActAcceptances, .deviceActivity, .focusDevicePresence, .focusDeviceGates,
-             .deviceApprovalsState:
+             .deviceApprovalsState, .uplinkSecurityState:
             deviceAdmin.handle(msg)
 
         case .deviceSharingState, .deviceSharingResult:

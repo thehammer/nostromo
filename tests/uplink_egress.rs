@@ -989,8 +989,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // LocalOnly, dropped too), then the approval card and the approvals
         // switch's state (never published), then `device_watch_pairing` (a
         // phone's own reply: never published), then `device_token_rotated`
-        // (a connection's own new token: never published)
-        142,
+        // (a connection's own new token: never published), then
+        // `uplink_security_state` (a satellite's own link, to its own Mac:
+        // never published)
+        143,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

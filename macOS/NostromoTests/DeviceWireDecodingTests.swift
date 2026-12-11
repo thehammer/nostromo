@@ -148,6 +148,47 @@ final class DeviceWireDecodingTests: XCTestCase {
         XCTAssertEqual(w.level, "full")
         XCTAssertEqual(w.pairFrom, [])
     }
+
+    // T2: a satellite's link to its primary, as its own daemon tells this Mac.
+    func testUplinkSecurityStateCarriesTheHostTheValueAndBothFingerprints() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "key_changed",
+            "server_fingerprint": "4F2A 91C3 7B10 E5D2", "seen_fingerprint": "7B10 E5D2 0C44 19AF",
+        ]) else { return XCTFail("uplink_security_state must decode") }
+        XCTAssertEqual(w.host, "kobe")
+        XCTAssertEqual(w.uplinkSecurity, .keyChanged)
+        XCTAssertEqual(w.serverFingerprint, "4F2A 91C3 7B10 E5D2")
+        XCTAssertEqual(w.seenFingerprint, "7B10 E5D2 0C44 19AF")
+    }
+
+    func testUplinkSecurityStateWithoutFingerprintsDecodesWithNone() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "plaintext",
+        ]) else { return XCTFail("uplink_security_state must decode") }
+        XCTAssertEqual(w.uplinkSecurity, .plaintext)
+        XCTAssertNil(w.serverFingerprint)
+        XCTAssertNil(w.seenFingerprint)
+    }
+
+    func testAnUplinkSecurityValueThisBuildDoesNotKnowStillDecodesTheFrameAsUnknown() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "quantum_entangled",
+        ]) else { return XCTFail("an unknown value must still decode the frame") }
+        XCTAssertEqual(w.uplinkSecurity, .unknown)
+    }
+
+    func testADevicePairingFrameCarriesTheServerFingerprintWhenTheDaemonSendsOne() {
+        let base: [String: Any] = [
+            "type": "device_pairing", "request_id": "r1", "pairing_id": "p1", "code": "123456",
+            "server_url": "nostromo://pair?v=1&host=h&port=7&code=123456", "expires_at": "2026-11-25T12:05:00Z",
+        ]
+        var with = base
+        with["server_fingerprint"] = "AE18 911D FE76 FBC9"
+        guard case .devicePairing(let a) = decode(with), case .devicePairing(let b) = decode(base)
+        else { return XCTFail("device_pairing must decode") }
+        XCTAssertEqual(a.serverFingerprint, "AE18 911D FE76 FBC9")
+        XCTAssertNil(b.serverFingerprint)
+    }
 }
 
 // MARK: - The golden frames

@@ -100,9 +100,143 @@ pub fn set_device_sharing_keys(config_path: &Path, share: bool, also: bool) -> R
     write_doc(config_path, &doc)
 }
 
+/// Why `[uplink] url` and `pin` cannot be rewritten. A closed class: never
+/// the file's text (it may hold secrets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UplinkEditProblem {
+    /// The file exists and cannot be read.
+    Unreadable,
+    /// The file does not parse as TOML.
+    Unparseable,
+    /// `uplink` is not an `[uplink]` table (e.g. an inline `uplink = { … }`).
+    NotATable,
+    /// The file, its folder or its lock file cannot be written by this account.
+    NotWritable,
+}
+
+/// Set `[uplink] url` and `pin` (a pinned `wss://` uplink), keeping every
+/// other key and comment (a trailing comment on the `url` or `pin` line
+/// too). `pin: None` removes the key.
+pub fn set_uplink_url_pin(config_path: &Path, url: &str, pin: Option<&str>) -> Result<()> {
+    edit_locked(config_path, |doc| {
+        apply_uplink_url_pin(doc, url, pin)
+            .map_err(|_| anyhow::anyhow!("uplink in config.toml is not an [uplink] table"))
+    })
+}
+
+/// A dry run of [`set_uplink_url_pin`]: the file parses, the edit applies, and
+/// the file, its folder and its lock file can be written. Writes nothing.
+pub fn check_uplink_url_pin(
+    config_path: &Path,
+    url: &str,
+    pin: Option<&str>,
+) -> std::result::Result<(), UplinkEditProblem> {
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(UplinkEditProblem::Unreadable),
+    };
+    let mut doc: DocumentMut = text.parse().map_err(|_| UplinkEditProblem::Unparseable)?;
+    apply_uplink_url_pin(&mut doc, url, pin)?;
+    let mut lock_name = config_path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let dir = config_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    for path in [config_path, Path::new(&lock_name), dir] {
+        if path.exists() && !writable(path) {
+            return Err(UplinkEditProblem::NotWritable);
+        }
+    }
+    Ok(())
+}
+
+/// Whether this process may write `path` (`access(2)`, `W_OK`).
+fn writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+fn apply_uplink_url_pin(
+    doc: &mut DocumentMut,
+    url: &str,
+    pin: Option<&str>,
+) -> std::result::Result<(), UplinkEditProblem> {
+    let item = doc
+        .as_table_mut()
+        .entry("uplink")
+        .or_insert_with(|| Item::Table(Table::new()));
+    let table = item.as_table_mut().ok_or(UplinkEditProblem::NotATable)?;
+    set_keeping_comment(table, "url", url);
+    match pin {
+        Some(pin) => set_keeping_comment(table, "pin", pin),
+        None => {
+            table.remove("pin");
+        }
+    }
+    Ok(())
+}
+
+/// `table[key] = v`, keeping the old value's spacing and trailing comment.
+fn set_keeping_comment(table: &mut Table, key: &str, v: &str) {
+    let mut new = toml_edit::Value::from(v);
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    table[key] = Item::Value(new);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_uplink_edit_keeps_every_other_byte_and_the_urls_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let before = "# top\nhost_name = \"kobe\"\n\n[uplink]\nurl = \"ws://10.0.0.1:47101\" # the primary\negress = \"personal\"\n\n[relay] # mine\ntoken = \"rly_TEST_x\"\n";
+        std::fs::write(&path, before).unwrap();
+        assert_eq!(
+            check_uplink_url_pin(&path, "wss://10.0.0.1:47101", Some("sha256/P")),
+            Ok(())
+        );
+        set_uplink_url_pin(&path, "wss://10.0.0.1:47101", Some("sha256/P")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# top\nhost_name = \"kobe\"\n\n[uplink]\nurl = \"wss://10.0.0.1:47101\" # the primary\negress = \"personal\"\npin = \"sha256/P\"\n\n[relay] # mine\ntoken = \"rly_TEST_x\"\n"
+        );
+    }
+
+    #[test]
+    fn the_uplink_dry_run_refuses_an_inline_table_bad_toml_and_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let check = |p: &Path| check_uplink_url_pin(p, "wss://h:1", Some("sha256/P"));
+        std::fs::write(&path, "uplink = { url = \"ws://h:1\" }\n").unwrap();
+        assert_eq!(check(&path), Err(UplinkEditProblem::NotATable));
+        std::fs::write(&path, "[uplink\n").unwrap();
+        assert_eq!(check(&path), Err(UplinkEditProblem::Unparseable));
+        std::fs::write(&path, "[uplink]\nurl = \"ws://h:1\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        // Root may write anything; the CLI refuses root before this runs.
+        if unsafe { libc::geteuid() } != 0 {
+            assert_eq!(check(&path), Err(UplinkEditProblem::NotWritable));
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check(&path), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[uplink]\nurl = \"ws://h:1\"\n",
+            "a dry run writes nothing"
+        );
+        assert!(!dir.path().join("config.toml.lock").exists());
+    }
 
     #[test]
     fn keeps_other_keys_and_comments() {
