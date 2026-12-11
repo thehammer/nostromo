@@ -247,7 +247,8 @@ mode = "satellite"
 host_name = "kobe"            # required for a work satellite: ^[a-z][a-z0-9-]{0,15}$
 
 [uplink]
-url = "ws://10.0.0.5:47101"   # the primary's WireGuard/LAN address
+url = "wss://10.0.0.5:47101"  # the primary's WireGuard/LAN address (ws:// = not encrypted)
+pin = "sha256/…"              # the primary's key, from `nostromo tls show` there (written by the commands below)
 egress = "work"               # work (default): metadata only; personal: what a paired phone may see
 device_admin = "full"         # only ever narrows what the primary grants
 # phi_repos = ["billing"]     # added to admin-portal and referral-monitor
@@ -257,10 +258,15 @@ device_admin = "full"         # only ever narrows what the primary grants
 
 Enrol it once. On the primary: `nostromo device pair --satellite kobe --egress work
 --admin revoke-only` (an unset `--admin` is `revoke-only`), then on the satellite
-`nostromo uplink pair --url ws://10.0.0.5:47101 <code>`, which saves the token
-at `~/.nostromo/uplink-token` (0600) and prints only `Enrolled kobe with ...`.
-If the primary stored another name (`kobe 2`, because "kobe" was taken) the
-command says so: revoke the old record and enrol again.
+the `New satellite:` line it prints, `nostromo uplink pair --url wss://10.0.0.5:47101
+--pin sha256/… <code>`, which pairs over TLS pinned to the primary's key, saves the
+token at `~/.nostromo/uplink-token` (0600), writes `url` and `pin` into `[uplink]`
+and prints only `Enrolled kobe with ...`. A satellite enrolled before TLS secures
+its link with the `Already enrolled:` line instead (`nostromo uplink secure --pin
+sha256/… <code>`, then restart nostromd); `nostromo uplink status` checks the key.
+See [device-tls.md](docs/device-tls.md#satellites). If the primary stored another
+name (`kobe 2`, because "kobe" was taken) the command says so: revoke the old
+record and enrol again.
 
 A `work` satellite publishes fixed-vocabulary metadata only (job states, short
 references, counts, the host name). A `personal` satellite publishes what a

@@ -405,3 +405,175 @@ final class DeviceWindowHygieneTests: XCTestCase {
         XCTAssertTrue(window.contains("Button(\"Accept\""), "the row still has its Accept button")
     }
 }
+
+// MARK: - T2: this Mac's link to its primary, in words
+
+/// What the Devices screen says about a satellite's link to its primary, one line per `uplink_security` value.
+/// The daemon's frames come from `tests/fixtures/tls/local-uplink-security.json` (one per value; the Rust test
+/// `tls_wire_golden` checks the file names every value its exhaustive enum has), decoded by the real client.
+/// "the primary" stands for the primary's name, which a satellite does not know. Fingerprints keep their groups
+/// of four together with non-breaking spaces (`DeviceAdminCopy.fingerprintText`).
+///
+/// Mutations, and the test that fails for each:
+///   a value with no words, or the words of another value          -> testEveryValueTheDaemonSendsHasItsWords
+///   a fingerprint with ordinary spaces (splits across lines)      -> testAFingerprintInTheLineNeverBreaksBetweenItsGroups
+///   an unknown value shown as something                           -> testAValueThisBuildDoesNotKnowShowsNothing
+///   the pairing sheet dropping the daemon's server fingerprint    -> testAPairingCodeCarriesTheServerFingerprintTheDaemonSent
+///   a fingerprint invented when the daemon sent none              -> testAPairingCodeWithoutAServerFingerprintCarriesNone
+final class UplinkSecurityCopyTests: XCTestCase {
+
+    private struct NotDecoded: Error {}
+
+    private let client = NostromodClient(socketPath: "/dev/null")
+    private let nbsp = "\u{00A0}"
+
+    private func repoRoot() -> URL {
+        URL(fileURLWithPath: #filePath)          // .../macOS/NostromoTests/DeviceActivityViewModelTests.swift
+            .deletingLastPathComponent()          // .../macOS/NostromoTests
+            .deletingLastPathComponent()          // .../macOS
+            .deletingLastPathComponent()          // repo root
+    }
+
+    private func decode(_ json: [String: Any]) -> ServerMsg {
+        let raw = try! JSONSerialization.data(withJSONObject: json)
+        return client.decode(type_: json["type"] as? String ?? "", json: json, raw: raw)
+    }
+
+    private func fixtureFrames() throws -> [[String: Any]] {
+        let url = repoRoot().appendingPathComponent("tests/fixtures/tls/local-uplink-security.json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try XCTUnwrap(json["frames"] as? [[String: Any]])
+    }
+
+    private func state(_ frame: [String: Any]) throws -> UplinkSecurityStateWire {
+        guard case .uplinkSecurityState(let w) = decode(frame) else {
+            XCTFail("\(frame) must decode as uplink_security_state")
+            throw NotDecoded()
+        }
+        return w
+    }
+
+    /// The fixture's host is `kobe`, its own key `4F2A 91C3 7B10 E5D2`, the key seen instead `7B10 E5D2 0C44 19AF`.
+    private var expected: [String: String] {
+        [
+            "pinned": "Server key 4F2A\(nbsp)91C3\(nbsp)7B10\(nbsp)E5D2",
+            "public_roots":
+                "This Mac's link to the primary is checked against public certificate authorities, not a pinned key.",
+            "plaintext": "This Mac's link to the primary is not secure. Run `nostromo uplink secure`.",
+            "key_changed":
+                "The primary's server key changed (now 7B10\(nbsp)E5D2\(nbsp)0C44\(nbsp)19AF). "
+                + "Don't pair or secure devices until you check `nostromo tls show` on the primary.",
+            "secure_link_needed":
+                "The primary now needs a secure link. Run `nostromo device pair --satellite kobe` on the primary "
+                + "and the `uplink secure` line it prints here.",
+            "restart_needed": "This Mac's link was secured. Restart nostromd to use it.",
+            "resecure_needed":
+                "This Mac's link was only half secured: its config still says ws://. Run `nostromo uplink secure` "
+                + "again with a new code from `nostromo device pair --satellite kobe` on the primary.",
+            "config_refused":
+                "This Mac's [uplink] settings are refused, so it doesn't connect to the primary: a pin needs a wss:// "
+                + "url, and the pin must be the sha256/… line from `nostromo tls show` on the primary. Fix config.toml "
+                + "and restart nostromd; `nostromo uplink status` says which.",
+            "rotation_incomplete":
+                "Securing this Mac's link didn't finish. Run `uplink secure` again with a new code from the primary.",
+        ]
+    }
+
+    func testTheFixtureHasOneFrameForEveryValueThisBuildKnowsSoTheChecksBelowAreNotVacuous() throws {
+        let values = try fixtureFrames().compactMap { $0["uplink_security"] as? String }
+        let known = UplinkSecurity.allCases.filter { $0 != .unknown }.map(\.rawValue)
+        XCTAssertEqual(Set(values), Set(known), "the daemon's values and this build's differ")
+        XCTAssertEqual(values.count, known.count, "one frame per value")
+        XCTAssertEqual(Set(expected.keys), Set(known), "every value has its expected words here")
+    }
+
+    func testEveryValueTheDaemonSendsHasItsWords() throws {
+        for frame in try fixtureFrames() {
+            let raw = try XCTUnwrap(frame["uplink_security"] as? String)
+            let w = try state(frame)
+            XCTAssertNotEqual(w.uplinkSecurity, .unknown, raw)
+            XCTAssertEqual(DeviceAdminCopy.uplinkSecurityLine(w), expected[raw], raw)
+        }
+    }
+
+    func testAFingerprintInTheLineNeverBreaksBetweenItsGroups() throws {
+        for frame in try fixtureFrames() {
+            let line = DeviceAdminCopy.uplinkSecurityLine(try state(frame)) ?? ""
+            XCTAssertFalse(line.contains("4F2A 91C3"), line)
+            XCTAssertFalse(line.contains("7B10 E5D2"), line)
+        }
+    }
+
+    func testTheServerKeyLineIsTheFingerprintWithNonBreakingSpaces() {
+        XCTAssertEqual(DeviceAdminCopy.serverKey("4F2A 91C3 7B10 E5D2"), "Server key 4F2A\(nbsp)91C3\(nbsp)7B10\(nbsp)E5D2")
+        XCTAssertEqual(DeviceAdminCopy.serverKey("AE18 911D FE76 FBC9"), "Server key AE18\(nbsp)911D\(nbsp)FE76\(nbsp)FBC9")
+    }
+
+    func testAValueThisBuildDoesNotKnowShowsNothing() throws {
+        let w = try state(["type": "uplink_security_state", "host": "kobe", "uplink_security": "quantum_entangled"])
+        XCTAssertEqual(w.uplinkSecurity, .unknown)
+        XCTAssertNil(DeviceAdminCopy.uplinkSecurityLine(w))
+    }
+
+    // MARK: The model
+
+    private final class Recorder: DeviceAdminTransport {
+        var pairStarts: [String] = []
+        func devicePairStart(requestId: String) { pairStarts.append(requestId) }
+        func devicePairCancel(requestId: String, pairingId: String) {}
+        func deviceList(requestId: String) {}
+        func deviceRevoke(requestId: String, device: String) {}
+    }
+
+    private func connectedModel() -> (DeviceAdminModel, Recorder) {
+        let transport = Recorder()
+        var n = 0
+        let model = DeviceAdminModel(transport: transport, makeId: {
+            n += 1
+            return "r\(n)"
+        })
+        model.connectionChanged(connected: true, devicesSupported: true)
+        return (model, transport)
+    }
+
+    func testTheModelKeepsTheLinkStateTheDaemonLastSent() throws {
+        let (model, _) = connectedModel()
+        XCTAssertNil(model.uplinkSecurity, "nothing until the daemon says (a primary never does)")
+        let frames = try fixtureFrames()
+        let first = try state(frames[0]), last = try state(frames[frames.count - 1])
+        model.handle(.uplinkSecurityState(first))
+        XCTAssertEqual(model.uplinkSecurity, first)
+        model.handle(.uplinkSecurityState(last))
+        XCTAssertEqual(model.uplinkSecurity, last)
+    }
+
+    /// The code shown for `frame` (a `device_pairing` the daemon sent for this model's own request).
+    private func shownPairing(_ frame: [String: Any]) throws -> DevicePairingInfo {
+        let (model, transport) = connectedModel()
+        model.beginPairing(gesture: .human(sourcePid: nil, sourceState: nil))
+        var frame = frame
+        frame["request_id"] = try XCTUnwrap(transport.pairStarts.last, "a pair start was sent")
+        model.handle(decode(frame))
+        guard case .showing(let info) = model.pair else {
+            XCTFail("the code is shown, got \(model.pair)")
+            throw NotDecoded()
+        }
+        return info
+    }
+
+    func testAPairingCodeCarriesTheServerFingerprintTheDaemonSent() throws {
+        let url = repoRoot().appendingPathComponent("tests/fixtures/tls/server-device-pairing-fingerprint.json")
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let info = try shownPairing(frame)
+        XCTAssertEqual(info.serverFingerprint, "AE18 911D FE76 FBC9")
+        XCTAssertEqual(info.code, "123456")
+    }
+
+    func testAPairingCodeWithoutAServerFingerprintCarriesNone() throws {
+        let info = try shownPairing([
+            "type": "device_pairing", "request_id": "", "pairing_id": "p1", "code": "123456",
+            "server_url": "nostromo://pair?v=1&host=h&port=7&code=123456", "expires_at": "2026-11-25T12:05:00Z",
+        ])
+        XCTAssertNil(info.serverFingerprint)
+    }
+}

@@ -89,6 +89,7 @@ fn setup_for(
             publish_topics: None,
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
+            pin: None,
         },
         phi_repos,
     }

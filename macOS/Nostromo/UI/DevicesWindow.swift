@@ -87,6 +87,13 @@ struct DevicesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let security = model.uplinkSecurity, let line = DeviceAdminCopy.uplinkSecurityLine(security) {
+                Text(line)
+                    .font(.callout)
+                    .foregroundColor(security.uplinkSecurity == .pinned ? .secondary : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             if let banner { Text(banner).foregroundColor(.secondary) }
             if model.adminAvailability == .serverUnreachable || model.adminAvailability == .daemonNotRunning,
                model.hasList {

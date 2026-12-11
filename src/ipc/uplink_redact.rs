@@ -782,7 +782,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::Gap { .. }
         | ServerMsg::DeviceAdminLevel { .. }
         // This Mac's own power state: never leaves the Mac.
-        | ServerMsg::KeepAwakeState { .. } => None,
+        | ServerMsg::KeepAwakeState { .. }
+        // A satellite's own link state: never leaves the Mac.
+        | ServerMsg::UplinkSecurityState { .. } => None,
     }
 }
 

@@ -142,6 +142,7 @@ fn setup_with(
             publish_topics: None,
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
+            pin: None,
         },
         phi_repos: phi.unwrap_or_else(|| vec!["admin-portal".into(), "referral-monitor".into()]),
     }
