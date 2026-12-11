@@ -75,7 +75,7 @@ final class FredWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .fredState(let mailbox, let calendar) = msg else {
+        guard case .fredState(let mailbox, let calendar, _, _) = msg else {
             XCTFail("Expected .fredState, got \(msg)")
             return
         }
@@ -144,7 +144,7 @@ final class FredWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .fredState(let mailbox, _) = msg else {
+        guard case .fredState(let mailbox, _, _, _) = msg else {
             XCTFail("Expected .fredState, got \(msg)")
             return
         }
@@ -175,7 +175,7 @@ final class FredWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .fredState(let mailbox, let calendar) = msg else {
+        guard case .fredState(let mailbox, let calendar, _, _) = msg else {
             XCTFail("Expected .fredState, got \(msg)")
             return
         }
@@ -216,7 +216,7 @@ final class FredWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .fredState(let mailbox, _) = msg else {
+        guard case .fredState(let mailbox, _, _, _) = msg else {
             XCTFail("Expected .fredState, got \(msg)")
             return
         }
@@ -312,7 +312,7 @@ final class FredWireTests: XCTestCase {
         """.data(using: .utf8)!
         // NostromoKit's CalendarSnapshot does not decode `auth_prompt` (iOS shows the mailbox's);
         // the calendar's prompt must still not break the frame.
-        guard case .fredState(let mailbox, _) = ServerMsg.decode(from: json) else {
+        guard case .fredState(let mailbox, _, _, _) = ServerMsg.decode(from: json) else {
             return XCTFail("expected .fredState")
         }
         XCTAssertEqual(mailbox.authPrompt?.account, "personal")

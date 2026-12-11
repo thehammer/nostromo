@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import NostromoKit
 
 // Behavioural spec for sidebar focus badges (slice B1): what Fred, Mother, Perri and
 // Teri rows show beyond their label (count pill, second line, attention) and how a real
@@ -231,6 +232,98 @@ final class FocusBadgesTests: XCTestCase {
         XCTAssertFalse((badge.detail ?? "").contains("Eng sync"))
         XCTAssertFalse(badge.accessibilityLabel.contains("Eng sync"))
         XCTAssertEqual(badge.level, .info)
+    }
+
+    // MARK: - Fred: Needs you (daemon's count and one set of source words)
+
+    private let chicago = TimeZone(identifier: "America/Chicago")!
+
+    private func needsYou(count: Int, summary: NeedsYouSummary = .hasItems, worst: FredSourceStatus? = nil) -> FredNeedsYouSnapshot {
+        let rows = (0..<min(count, 3)).map {
+            NeedsYouRow(id: "mail:m\($0)", source: .mail, kind: .unreadMail, title: "Message \($0)")
+        }
+        return FredNeedsYouSnapshot(rows: rows, count: count, summary: summary, worst: worst)
+    }
+
+    private var healthySources: [FredSourceStatus] {
+        [FredSourceStatus(source: .mail, state: .checked, checkedAt: now),
+         FredSourceStatus(source: .calendar, state: .live)]
+    }
+
+    /// Stale mail, last checked 30 minutes before `now`: 9:30 am in Chicago.
+    private var staleMail: FredSourceStatus {
+        FredSourceStatus(source: .mail, state: .stale, checkedAt: now.addingTimeInterval(-30 * 60))
+    }
+
+    private func fredNeeds(_ needs: FredNeedsYouSnapshot?, sources: [FredSourceStatus], mailbox: MailboxSnapshot? = nil,
+                           calendar: CalendarSnapshot? = nil) -> FocusBadge? {
+        BadgeProviders.fred(mailbox: mailbox, calendar: calendar, now: now, needsYou: needs,
+                            sources: sources, zone: chicago)
+    }
+
+    func testFredNeedsYouCountIsThePillNotTheMailboxUnreadCount() throws {
+        let cal = try calendar([Ev(title: "Eng sync", startOffset: 12 * 60)])
+        let badge = try XCTUnwrap(fredNeeds(needsYou(count: 4), sources: healthySources,
+                                            mailbox: try mailbox(unread: 12), calendar: cal))
+        XCTAssertEqual(badge.pill, "4")
+        XCTAssertEqual(badge.detail, "Next: Eng sync in 12 min")
+        XCTAssertEqual(badge.accessibilityLabel, "Fred, 4 need you, next meeting Eng sync in 12 minutes")
+    }
+
+    func testFredNeedsYouDetailIsTheTroubledSourcesWordsWhenASourceIsNotLiveOrChecked() throws {
+        let cal = try calendar([Ev(title: "Eng sync", startOffset: 12 * 60)])
+        let badge = try XCTUnwrap(fredNeeds(needsYou(count: 4), sources: [staleMail, healthySources[1]], calendar: cal))
+        XCTAssertEqual(badge.pill, "4")
+        XCTAssertEqual(badge.detail, "Not updated since 9:30 am")
+        XCTAssertEqual(badge.accessibilityLabel, "Fred, 4 need you, Not updated since 9:30 am")
+    }
+
+    func testFredNeedsYouUsesTheDaemonsWorstSourceOverTheSourcesListOrder() throws {
+        let signedOut = FredSourceStatus(source: .calendar, state: .signedOut)
+        let badge = try XCTUnwrap(fredNeeds(needsYou(count: 2, worst: signedOut), sources: [staleMail, signedOut]))
+        XCTAssertEqual(badge.detail, "Sign in to Calendar")
+        XCTAssertEqual(badge.accessibilityLabel, "Fred, 2 need you, Sign in to Calendar")
+    }
+
+    func testFredNeedsYouWithNothingWaitingAndHealthySourcesFallsBackToTheMeetingLine() throws {
+        let cal = try calendar([Ev(title: "Eng sync", startOffset: 12 * 60)])
+        let badge = try XCTUnwrap(fredNeeds(needsYou(count: 0, summary: .clear), sources: healthySources, calendar: cal))
+        XCTAssertNil(badge.pill)
+        XCTAssertEqual(badge.detail, "Next: Eng sync in 12 min")
+        XCTAssertEqual(badge.accessibilityLabel, "Fred, next meeting Eng sync in 12 minutes")
+    }
+
+    func testFredNeedsYouShowsNoBadgeAtAllWhenTheReadIsNotCurrent() throws {
+        for needs in [needsYou(count: 4), needsYou(count: 0, summary: .clear)] {
+            XCTAssertNil(BadgeProviders.fred(mailbox: try mailbox(unread: 9), calendar: nil, now: now, needsYou: needs,
+                                             sources: healthySources, zone: chicago, needsYouIsCurrent: false),
+                         "no count, no clear, and not the legacy mail count")
+        }
+        XCTAssertNotNil(BadgeProviders.fred(mailbox: nil, calendar: nil, now: now, needsYou: needsYou(count: 4),
+                                            sources: healthySources, zone: chicago, needsYouIsCurrent: true))
+    }
+
+    func testFredNeedsYouWithNothingWaitingAndNoMeetingsShowsNothing() throws {
+        XCTAssertNil(fredNeeds(needsYou(count: 0, summary: .clear), sources: healthySources))
+    }
+
+    func testFredNeedsYouWithNothingWaitingButATroubledSourceShowsItsWordsAndNoCount() throws {
+        let badge = try XCTUnwrap(fredNeeds(needsYou(count: 0, summary: .clear), sources: [staleMail, healthySources[1]]))
+        XCTAssertNil(badge.pill)
+        XCTAssertEqual(badge.detail, "Not updated since 9:30 am")
+    }
+
+    func testFredFromAnOlderDaemonWithNoNeedsYouKeepsTheUnreadCountAndMeetingLine() throws {
+        let cal = try calendar([Ev(title: "Eng sync", startOffset: 12 * 60)])
+        let badge = try XCTUnwrap(BadgeProviders.fred(mailbox: try mailbox(unread: 12), calendar: cal, now: now))
+        XCTAssertEqual(badge.pill, "12")
+        XCTAssertEqual(badge.detail, "Next: Eng sync in 12 min")
+        XCTAssertEqual(badge.accessibilityLabel, "Fred, 12 unread, next meeting Eng sync in 12 minutes")
+
+        // Source states alone (no Needs you list) do not switch an older daemon's badge to the new wording.
+        let withSources = try XCTUnwrap(BadgeProviders.fred(mailbox: try mailbox(unread: 12), calendar: cal, now: now,
+                                                            needsYou: nil, sources: [staleMail], zone: chicago))
+        XCTAssertEqual(withSources, badge)
     }
 
     // MARK: - Mother

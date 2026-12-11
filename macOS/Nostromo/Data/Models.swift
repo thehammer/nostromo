@@ -1387,9 +1387,12 @@ struct CalendarEvent: Decodable, Identifiable {
     let isAllDay:         Bool
     /// The configured account label the event came from, in multi-account mode.
     let account:          String?
+    /// Whether the signed-in user organises the event. Absent from older daemons: false.
+    let isOrganizer:      Bool
 
     enum CodingKeys: String, CodingKey {
         case id
+        case isOrganizer      = "is_organizer"
         case start
         case end
         case title
@@ -1420,6 +1423,7 @@ struct CalendarEvent: Decodable, Identifiable {
         responseStatus   = try c.decodeIfPresent(String.self, forKey: .responseStatus)   ?? ""
         isAllDay         = try c.decodeIfPresent(Bool.self,   forKey: .isAllDay)         ?? false
         account          = try c.decodeIfPresent(String.self, forKey: .account)
+        isOrganizer      = try c.decodeIfPresent(Bool.self,   forKey: .isOrganizer)      ?? false
         let wireId       = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
         id = wireId.isEmpty ? "\(title)|\(start?.timeIntervalSince1970 ?? 0)" : wireId
     }
@@ -1439,6 +1443,8 @@ struct NextEvent: Decodable {
 /// Mirrors `CalendarSnapshot` in `src/data/fred_calendar.rs`.
 struct CalendarSnapshot: Decodable {
     let events:  [CalendarEvent]
+    /// Invites waiting for the user's answer. Absent from older daemons: empty.
+    let pendingInvites: [CalendarEvent]
     let next:    NextEvent?
     let sweater: String
     let stale:   Bool
@@ -1455,6 +1461,7 @@ struct CalendarSnapshot: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case events
+        case pendingInvites = "pending_invites"
         case next
         case sweater
         case stale
@@ -1468,6 +1475,7 @@ struct CalendarSnapshot: Decodable {
     init(from decoder: Decoder) throws {
         let c   = try decoder.container(keyedBy: CodingKeys.self)
         events  = try c.decodeIfPresent([CalendarEvent].self, forKey: .events) ?? []
+        pendingInvites = try c.decodeIfPresent([CalendarEvent].self, forKey: .pendingInvites) ?? []
         next    = try c.decodeIfPresent(NextEvent.self,       forKey: .next)
         sweater = try c.decodeIfPresent(String.self,          forKey: .sweater) ?? ""
         stale   = try c.decodeIfPresent(Bool.self,            forKey: .stale)   ?? false
