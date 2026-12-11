@@ -757,8 +757,8 @@ async fn a_pairing_socket_is_closed_after_its_one_pair_whatever_the_answer() {
 }
 
 #[tokio::test]
-async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_device_is_not_counted()
-{
+async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_device_is_not_counted_but_is_answered_429_while_its_address_is_over(
+) {
     // The slot caps are not under test here: leave room for twenty sockets.
     let limits = nostromo::ipc::ws::WsLimits {
         max_unauthenticated_per_ip: 64,
@@ -782,9 +782,18 @@ async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_devi
         Err(other) => panic!("expected HTTP 429, got {other:?}"),
         Ok(_) => panic!("the twenty-first upgrade was admitted"),
     }
-    // A valid token is never throttled by strangers' attempts.
-    let mut device = rig.device(&dev.token, &[], vec![]).await;
-    device.sync().await;
+    // A device's own connections are not counted against the limit, but an
+    // address that is over it is answered 429 before any token is looked at
+    // (as the watch's HTTP path is): so a valid token is throttled too while
+    // strangers at its address hold it over the limit.
+    match Conn::try_ws(rig.ws_port, Some(&dev.token), "/").await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status().as_u16(), 429);
+        }
+        Err(other) => panic!("expected HTTP 429, got {other:?}"),
+        Ok(_) => panic!("a device was admitted from an address over the limit"),
+    }
+    drop(open);
 }
 
 // ── the legacy TCP transport and the device verbs ─────────────────────────────

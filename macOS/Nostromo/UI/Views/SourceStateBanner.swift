@@ -17,7 +17,9 @@ final class SourceStateBanner: NSView {
 
     /// Panes whose source has no manual refresh (Fred's: the daemon retries on
     /// its own) turn the Retry button off rather than show one that does nothing.
-    var allowsRetry = true
+    var allowsRetry = true {
+        didSet { apply(currentContent) }
+    }
 
     private let label = NSTextField(labelWithString: "")
     private let retryButton = NSButton(title: "Retry", target: nil, action: nil)
@@ -64,6 +66,15 @@ final class SourceStateBanner: NSView {
     }
 
     var content: Content? { currentContent }
+
+    /// Whether the Retry button is on screen (for tests).
+    var isRetryVisible: Bool { !retryButton.isHidden }
+
+    /// Press Retry as the user would (for tests); does nothing while it is hidden.
+    func pressRetry() {
+        guard !retryButton.isHidden else { return }
+        retryPressed()
+    }
     private var currentContent: Content?
 
     // MARK: - Content (pure)

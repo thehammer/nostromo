@@ -4486,6 +4486,11 @@ fn handle_client_msg(
         }
 
         ClientMsg::WorkRefresh { source, fred } => {
+            // `fred`: also wake Fred's mail and calendar sources now (the Mac's
+            // Retry on a stale Fred pane).
+            if fred {
+                crate::data::fred_refresh::request();
+            }
             tokio::spawn(async move {
                 if let Err(e) = work_service().refresh(source, fred).await {
                     debug!(code = %e.code, "WorkRefresh not performed");

@@ -730,6 +730,231 @@ fn a_key_that_is_not_the_one_the_marker_names_is_refused_naming_both_and_nothing
     );
 }
 
+// A marker that exists but cannot be understood is still a published key: the
+// key is never replaced (or the marker rewritten) behind the operator, and
+// nothing about the marker's contents is printed.
+
+/// What a damaged marker holds in the tests below; it must never be printed.
+const GARBAGE: &str = "GARBAGE-MARKER-CONTENTS-31415";
+
+/// The ways a marker can exist and still be of no use. Each puts its state in
+/// the marker's place and says whether it can be set up here (mode 000 cannot
+/// be unreadable to a process running as root).
+#[derive(Clone, Copy, Debug)]
+enum Damaged {
+    Garbage,
+    Empty,
+    Unreadable,
+    Directory,
+}
+
+const EVERY_DAMAGE: [Damaged; 4] = [
+    Damaged::Garbage,
+    Damaged::Empty,
+    Damaged::Unreadable,
+    Damaged::Directory,
+];
+
+/// Replace whatever is at the marker with `how`; `false` when that cannot be
+/// done in this environment (the caller skips).
+fn damage_marker(tmp: &TempDir, how: Damaged) -> bool {
+    let path = marker_path(tmp);
+    let _ = std::fs::remove_file(&path);
+    match how {
+        Damaged::Garbage => std::fs::write(&path, format!("{GARBAGE}\n")).unwrap(),
+        Damaged::Empty => std::fs::write(&path, "").unwrap(),
+        Damaged::Directory => std::fs::create_dir(&path).unwrap(),
+        Damaged::Unreadable => {
+            std::fs::write(&path, format!("{GARBAGE}\n")).unwrap();
+            chmod(&path, 0o000);
+            if std::fs::read(&path).is_ok() {
+                // Running as root: mode 000 does not stop a read.
+                chmod(&path, 0o644);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The marker as it is now: a file's bytes, or "a directory" with its entries.
+fn marker_state(tmp: &TempDir) -> String {
+    let path = marker_path(tmp);
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    if meta.is_dir() {
+        let mut names: Vec<String> = std::fs::read_dir(&path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        return format!("directory {names:?}");
+    }
+    // Mode 000 cannot be read: then its mode and size are what there is to compare.
+    format!(
+        "file mode {:o} size {} bytes {:?}",
+        mode(&path),
+        meta.len(),
+        std::fs::read(&path).ok()
+    )
+}
+
+fn assert_says_nothing_of_the_marker(err: &tls::IdentityError, how: Damaged) {
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            !text.contains(GARBAGE),
+            "{how:?}: the error prints the marker's contents: {text}"
+        );
+    }
+}
+
+#[test]
+fn an_unusable_marker_with_no_key_refuses_to_make_one_and_changes_nothing() {
+    for how in EVERY_DAMAGE {
+        let (tmp, dir) = fresh();
+        create(&dir);
+        std::fs::remove_file(key_path(&dir)).unwrap();
+        if !damage_marker(&tmp, how) {
+            continue;
+        }
+        let dir_before = contents(&dir);
+        let marker_before = marker_state(&tmp);
+
+        let err = tls::load_or_create(&dir, t0() + Duration::days(1))
+            .err()
+            .unwrap_or_else(|| panic!("{how:?}: a key was made although a marker exists"));
+        assert!(
+            matches!(err, tls::IdentityError::KeyMissing { .. }),
+            "{how:?}: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("nostromo tls rotate --yes"),
+            "{how:?}: the way out is named: {err}"
+        );
+        assert_says_nothing_of_the_marker(&err, how);
+        assert!(!key_path(&dir).exists(), "{how:?}: a key was generated");
+        assert_eq!(contents(&dir), dir_before, "{how:?}: a file changed");
+        assert_eq!(marker_state(&tmp), marker_before, "{how:?}: marker touched");
+        // Read-only paths agree and make nothing either.
+        assert!(tls::load(&dir).unwrap().is_none(), "{how:?}");
+        assert!(!key_path(&dir).exists(), "{how:?}");
+    }
+}
+
+#[test]
+fn an_unusable_marker_with_a_key_present_refuses_it_and_changes_nothing() {
+    for how in EVERY_DAMAGE {
+        let (tmp, dir) = fresh();
+        create(&dir);
+        if !damage_marker(&tmp, how) {
+            continue;
+        }
+        let dir_before = contents(&dir);
+        let marker_before = marker_state(&tmp);
+
+        let err = tls::load_or_create(&dir, t0() + Duration::days(1))
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{how:?}: the key was used under a marker that says nothing")
+            });
+        assert!(
+            matches!(err, tls::IdentityError::KeyMismatch { .. }),
+            "{how:?}: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("nostromo tls rotate --yes"),
+            "{how:?}: the way out is named: {err}"
+        );
+        assert_says_nothing_of_the_marker(&err, how);
+        assert_eq!(contents(&dir), dir_before, "{how:?}: a file changed");
+        assert_eq!(
+            marker_state(&tmp),
+            marker_before,
+            "{how:?}: marker rewritten"
+        );
+    }
+}
+
+#[test]
+fn an_unusable_marker_is_not_repaired_by_a_second_start_either() {
+    for how in EVERY_DAMAGE {
+        let (tmp, dir) = fresh();
+        create(&dir);
+        if !damage_marker(&tmp, how) {
+            continue;
+        }
+        for day in 1..=2 {
+            assert!(
+                tls::load_or_create(&dir, t0() + Duration::days(day)).is_err(),
+                "{how:?}: start {day} was served"
+            );
+        }
+    }
+}
+
+#[test]
+fn rotate_replaces_an_unusable_marker_and_the_next_start_is_served() {
+    for how in EVERY_DAMAGE {
+        for key_present in [true, false] {
+            let (tmp, dir) = fresh();
+            create(&dir);
+            if !key_present {
+                std::fs::remove_file(key_path(&dir)).unwrap();
+            }
+            if !damage_marker(&tmp, how) {
+                continue;
+            }
+            let at = t0() + Duration::days(3);
+            let rotated = tls::rotate(&dir, at)
+                .unwrap_or_else(|e| panic!("{how:?} (key present {key_present}): {e}"));
+            assert_eq!(
+                std::fs::read(marker_path(&tmp)).unwrap(),
+                format!("{}\n", rotated.identity.pin()).into_bytes(),
+                "{how:?} (key present {key_present}): the marker names the new key"
+            );
+            assert_eq!(mode(&marker_path(&tmp)), 0o644);
+            let loaded = tls::load_or_create(&dir, at + Duration::days(1))
+                .unwrap_or_else(|e| panic!("{how:?} after rotate: {e}"));
+            assert_eq!(loaded.identity.pin(), rotated.identity.pin());
+            assert!(!loaded.created);
+        }
+    }
+}
+
+#[test]
+fn tls_rotate_yes_recovers_from_an_unusable_marker_for_the_operator() {
+    for how in EVERY_DAMAGE {
+        let (tmp, dir) = fresh();
+        create(&dir);
+        if !damage_marker(&tmp, how) {
+            continue;
+        }
+        let text = tls_rotate_text(&dir, true, t0() + Duration::days(3))
+            .unwrap_or_else(|e| panic!("{how:?}: {e}"));
+        assert!(text.contains("New pin: sha256/"), "{how:?}: {text}");
+        assert!(tls::load_or_create(&dir, t0() + Duration::days(4)).is_ok());
+    }
+}
+
+#[test]
+fn tls_show_with_an_unusable_marker_says_so_makes_no_key_and_prints_no_marker_contents() {
+    for how in EVERY_DAMAGE {
+        let (tmp, dir) = fresh();
+        create(&dir);
+        std::fs::remove_file(key_path(&dir)).unwrap();
+        if !damage_marker(&tmp, how) {
+            continue;
+        }
+        let shown = tls_show_text(&dir, false.into(), None, t0());
+        assert!(!shown.contains(GARBAGE), "{how:?}: {shown}");
+        assert!(
+            shown.contains("Published key:"),
+            "{how:?}: a published key is still said to exist: {shown}"
+        );
+        assert!(!key_path(&dir).exists(), "{how:?}: show made a key");
+    }
+}
+
 #[test]
 fn rotating_publishes_the_new_pin() {
     let (tmp, dir) = fresh();

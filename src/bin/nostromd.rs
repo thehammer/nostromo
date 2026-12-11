@@ -1655,6 +1655,9 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
     }
 
     fn start_fred(&mut self) -> (nostromo::agents::MailboxRx, nostromo::agents::CalendarRx) {
+        // The IPC `WorkRefresh { fred: true }` wakes the sources through the
+        // same dirty files they already watch.
+        nostromo::data::fred_refresh::install(self.config.fred_state_dir());
         let (accounts, warnings) = self.config.resolve_fred_accounts();
         for w in &warnings {
             tracing::warn!("{w}");

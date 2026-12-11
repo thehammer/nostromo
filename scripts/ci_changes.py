@@ -252,6 +252,7 @@ _RUST_PLATFORM_FILES = frozenset(
         "src/ipc/peer_verify.rs",
         "src/ipc/task_output.rs",
         "src/terminal/session.rs",
+        "tests/graph_connect_timeout.rs",
         "tests/linux_startup.rs",
         "tests/peer_code_identity_macos.rs",
         "tests/ws_heartbeat.rs",

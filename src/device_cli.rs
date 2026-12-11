@@ -142,8 +142,15 @@ pub fn old_token_line(d: &DeviceSummary) -> Option<String> {
     let at = d.old_token_seen_at?;
     let local = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
     let name = &d.name;
+    // Two cases, worded apart: a secured device's replaced token, or a pending
+    // token replaced on a device that was never secured.
+    let when = if d.token_secured {
+        format!("{local}, after it was secured")
+    } else {
+        format!("{local}. It was replaced before {name} was secured")
+    };
     Some(format!(
-        "! {name}: an old token was used {local}, after it was secured. If {name} still works, \
+        "! {name}: an old token was used {when}. If {name} still works, \
          nothing to do; if it stopped working, remove it and pair it again."
     ))
 }
@@ -666,11 +673,15 @@ pub fn tls_show_text(
         }
         Err(e) => out.push_str(&format!("TLS is off: {e}\n")),
     }
-    if let Some(published) = crate::ipc::tls::published_pin(dir) {
-        let fp = crate::ipc::tls::fingerprint_of_pin(&published).unwrap_or(published.clone());
-        let matches = match &loaded {
-            Ok(Some(id)) => id.pin() == published,
-            _ => false,
+    use crate::ipc::tls::Published;
+    let published = crate::ipc::tls::published_pin(dir);
+    if published != Published::Never {
+        let (fp, matches) = match &published {
+            Published::Pin(pin) => (
+                crate::ipc::tls::fingerprint_of_pin(pin).unwrap_or_else(|| pin.clone()),
+                matches!(&loaded, Ok(Some(id)) if id.pin() == pin),
+            ),
+            _ => ("unreadable".to_string(), false),
         };
         let verdict = if matches {
             "the key file matches it"

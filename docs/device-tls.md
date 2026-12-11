@@ -59,6 +59,9 @@ address would hand the LAN layout to any unauthenticated peer.
 * **No key file, but `tls-pin` exists** (the key was lost): TLS is **off**, one error: `server-key.pem is missing,
   but this server published key <fingerprint>. Restore the file, or run `nostromo tls rotate --yes` (every device
   and satellite must then be secured again).` A key is generated only if this server never published one.
+* **`tls-pin` exists but cannot be read or understood** (garbage, empty, unreadable, a directory): counts as a key
+  published. With no key file, or with one, TLS is **off** with the same kind of error, and nothing is written, until
+  the key is restored or `nostromo tls rotate --yes` is run.
 * **A key file but no `tls-pin`** (an earlier build): the key is loaded and its marker written.
 * **A key file for another pin than `tls-pin`:** TLS is off with the same kind of error, naming both fingerprints.
 * **A key that cannot be used** (unreadable, not PKCS#8, not P-256, or open to other users): TLS is **off**, one
@@ -174,7 +177,13 @@ The answer is `device_admin_error { request_id, reason }` to that connection onl
   <name>" while the real device fails and later shows unpaired. That holder could equally pair a new rogue device
   with the same code today, so a code was and remains a full-trust secret; (c) Act devices are not exposed to (b)
   (the Face ID key); (d) satellites are secured only with codes printed on the primary's own terminal; (e) a local
-  forwarder on the primary (ssh -L, socat, tailscale serve) is loopback and exempt from `require_tls`.
+  forwarder on the primary (ssh -L, socat, tailscale serve) is loopback and exempt from `require_tls`; (f) someone
+  holding a device's **old** token can stop that device securing itself: they can use up its 5 rotations an hour
+  with wrong codes, and lock the open code with 5 wrong tries. The remedy is to remove the device and pair it again
+  over TLS; (g) an old token is answered a little slower than an unknown one (it costs a write of `devices.json`,
+  at most once a minute per device), which tells only someone who held the token that it was replaced; (h) the
+  rotation proof is not single-use: it needs the current token and a live code, inside pinned TLS, and is not
+  changed here.
 * **If a token was captured, or a row shows "old token used" and the device stopped working:** remove the device
   (Mac Devices ▸ Remove, or `nostromo device revoke <name>` on the primary), pair it again over TLS (QR from a secured
   Mac or `nostromo device pair` on the primary), and raise Act again if it had it. A satellite: `nostromo device
@@ -393,7 +402,8 @@ Startup lines: `require_tls on: plaintext from the network is refused (426)`, or
   matches it, last reissue, `require_tls`, the key file's mode, and `Not secure yet: iPad, kobe` or `Every device and
   satellite is secure.` (read from `devices.json`, read only). Works with the daemon down. Never the key.
 * `nostromo device list`: the `SECURITY` column (`Secure` / `Not secure` / `—` never connected), and a line under
-  the table for each device whose replaced token was used after it was secured.
+  the table for each device whose replaced token was used (worded apart for a device that was secured and one that
+  never was).
 * `nostromo tls rotate --yes`: retires the key (`server-key.pem.retired-<UTC>`, 0600), makes a new one, prints both
   fingerprints. Every device and satellite must then be secured again; restart nostromd. Without `--yes` it explains
   and changes nothing.

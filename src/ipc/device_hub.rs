@@ -98,6 +98,10 @@ impl HubCell {
     }
 }
 
+/// See [`DeviceHub::set_admission_gate`].
+pub type AdmissionGate =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct DeviceHub {
     registry: Arc<DeviceRegistry>,
     pairing: Mutex<PairingTable>,
@@ -140,6 +144,9 @@ pub struct DeviceHub {
     wrist_passes: Mutex<HashMap<String, WristPasses>>,
     /// The listener's TLS, once the identity is loaded (`ipc::tls`).
     tls: OnceLock<Arc<super::tls::TlsState>>,
+    /// Test only: awaited by `run_paired` between the upgrade's token check and
+    /// its subscription to registry changes (see [`Self::set_admission_gate`]).
+    admission_gate: OnceLock<AdmissionGate>,
     /// `[devices] require_tls`: refuse plaintext from the network (426).
     require_tls: std::sync::atomic::AtomicBool,
     /// Tests only: judge a loopback peer as if it came from the network.
@@ -315,6 +322,7 @@ impl DeviceHub {
             pair_watch: Mutex::new(PairWatchState::default()),
             wrist_passes: Mutex::new(HashMap::new()),
             tls: OnceLock::new(),
+            admission_gate: OnceLock::new(),
             require_tls: std::sync::atomic::AtomicBool::new(false),
             loopback_is_network: std::sync::atomic::AtomicBool::new(false),
             rotate_hits: Mutex::new(HashMap::new()),
@@ -322,6 +330,22 @@ impl DeviceHub {
     }
 
     /// Serve TLS on the listener with this identity (the first call wins).
+    /// Test only: make every paired connection wait on `gate` after the
+    /// upgrade admitted its token and before it subscribes to registry changes,
+    /// so a test can change the registry in exactly that window. The first call
+    /// wins.
+    #[doc(hidden)]
+    pub fn set_admission_gate(&self, gate: AdmissionGate) {
+        let _ = self.admission_gate.set(gate);
+    }
+
+    /// Wait for the test gate, if one is set.
+    pub(super) async fn admission_gate(&self) {
+        if let Some(gate) = self.admission_gate.get() {
+            gate().await;
+        }
+    }
+
     pub fn set_tls(&self, state: Arc<super::tls::TlsState>) {
         let _ = self.tls.set(state);
     }
