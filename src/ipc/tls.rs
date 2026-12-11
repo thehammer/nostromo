@@ -130,11 +130,46 @@ pub fn pin_marker_path(dir: &Path) -> PathBuf {
         .join(PIN_MARKER_FILE)
 }
 
-/// The pin this server published (the marker), when there is one.
-pub fn published_pin(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(pin_marker_path(dir)).ok()?;
-    let pin = text.trim();
-    pin.starts_with("sha256/").then(|| pin.to_string())
+/// What the marker says about the key this server published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Published {
+    /// No marker: this server never published a key.
+    Never,
+    /// The marker's `sha256/…` pin.
+    Pin(String),
+    /// A marker exists but cannot be read or understood (garbage, empty,
+    /// unreadable, a directory). A key was published all the same.
+    Unusable,
+}
+
+/// What this server published (the marker). Only a marker that is not there at
+/// all means "never": anything else that cannot be read is a published key we
+/// can no longer name, so a missing key is not silently replaced.
+pub fn published_pin(dir: &Path) -> Published {
+    let path = pin_marker_path(dir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let pin = text.trim();
+            if fingerprint_of_pin(pin).is_some() {
+                Published::Pin(pin.to_string())
+            } else {
+                Published::Unusable
+            }
+        }
+        // `symlink_metadata`, so a dangling link is "there" too.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(&path).is_err() => {
+            Published::Never
+        }
+        Err(_) => Published::Unusable,
+    }
+}
+
+/// How an unusable marker is named in an error (never its contents).
+fn unusable_marker_note(dir: &Path) -> String {
+    format!(
+        "(its record {} cannot be read or understood)",
+        pin_marker_path(dir).display()
+    )
 }
 
 /// The fingerprint form of a `sha256/…` pin (`4F2A 91C3 7B10 E5D2`).
@@ -145,6 +180,9 @@ pub fn fingerprint_of_pin(pin: &str) -> Option<String> {
 }
 
 fn write_marker(dir: &Path, pin: &str) -> Result<(), IdentityError> {
+    // A directory in the marker's place (only reached by a rotation) is cleared
+    // when empty; a non-empty one fails the write below.
+    let _ = std::fs::remove_dir(pin_marker_path(dir));
     write_file(&pin_marker_path(dir), format!("{pin}\n").as_bytes(), 0o644)
 }
 
@@ -563,11 +601,15 @@ fn create(dir: &Path, now: DateTime<Utc>) -> Result<Identity, IdentityError> {
 /// marker (an earlier build) gets its marker.
 pub fn load_or_create(dir: &Path, now: DateTime<Utc>) -> Result<Loaded, IdentityError> {
     let published = published_pin(dir);
+    let named = |published: &Published| match published {
+        Published::Pin(pin) => fingerprint_of_pin(pin).unwrap_or_else(|| pin.clone()),
+        _ => unusable_marker_note(dir),
+    };
     let Some(key) = read_key(dir)? else {
-        if let Some(pin) = published {
+        if published != Published::Never {
             return Err(IdentityError::KeyMissing {
                 path: key_path(dir),
-                published: fingerprint_of_pin(&pin).unwrap_or(pin),
+                published: named(&published),
             });
         }
         return Ok(Loaded {
@@ -577,16 +619,17 @@ pub fn load_or_create(dir: &Path, now: DateTime<Utc>) -> Result<Loaded, Identity
         });
     };
     let pin = pin_of_spki(&key.spki);
-    match published {
-        Some(published) if published != pin => {
+    match &published {
+        Published::Pin(published) if *published == pin => {}
+        Published::Never => write_marker(dir, &pin)?,
+        // Another key, or a marker that cannot be read: nothing is written.
+        _ => {
             return Err(IdentityError::KeyMismatch {
                 path: key_path(dir),
-                published: fingerprint_of_pin(&published).unwrap_or(published),
+                published: named(&published),
                 found: fingerprint_of_spki(&key.spki),
             });
         }
-        Some(_) => {}
-        None => write_marker(dir, &pin)?,
     }
     match read_cert(dir, &key) {
         Some(identity) if !identity.reissue_due(now) => Ok(Loaded {

@@ -211,13 +211,23 @@ final class DeviceAdminModelTests: XCTestCase {
     // Under a Devices row whose replaced token was used after the device was secured. The date is the reader's
     // to format; the words around it are the daemon's contract with the person (nothing to do if it still works).
     func testTheOldTokenLineSaysWhenAndWhatToDoAndNamesNoToken() {
-        let line = DeviceAdminCopy.oldTokenSeen(at: Date(timeIntervalSince1970: 1_700_000_000))
+        let line = DeviceAdminCopy.oldTokenSeen(at: Date(timeIntervalSince1970: 1_700_000_000), secured: true)
         let head = "An old token for this device was used "
         let tail = ", after it was secured. If it still works, nothing to do; if it stopped working, remove it and pair it again."
         XCTAssertTrue(line.hasPrefix(head), line)
         XCTAssertTrue(line.hasSuffix(tail), line)
         let when = String(line.dropFirst(head.count).dropLast(tail.count))
         XCTAssertFalse(when.trimmingCharacters(in: .whitespaces).isEmpty, "the line says when")
+    }
+
+    // A pending token replaced on a device that was never secured is not "after it was secured".
+    func testTheOldTokenLineForADeviceThatWasNeverSecuredSaysSo() {
+        let line = DeviceAdminCopy.oldTokenSeen(at: Date(timeIntervalSince1970: 1_700_000_000), secured: false)
+        XCTAssertFalse(line.contains("after it was secured"), line)
+        XCTAssertTrue(line.contains(". It was replaced before this device was secured. If it still works"), line)
+        XCTAssertTrue(line.hasSuffix("nothing to do; if it stopped working, remove it and pair it again."), line)
+        XCTAssertNotEqual(
+            line, DeviceAdminCopy.oldTokenSeen(at: Date(timeIntervalSince1970: 1_700_000_000), secured: true))
     }
 
     func testAnOutcomeForAnotherPairingIsIgnored() {

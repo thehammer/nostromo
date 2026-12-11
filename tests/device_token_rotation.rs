@@ -32,7 +32,7 @@ use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use nostromo::ipc::devices::{
     DeviceKind, DeviceRegistry, DeviceStanding, DeviceSummary, Egress, LastTransport, RevokedBy,
-    SatelliteAdmin, TokenCheck, PENDING_TOKEN_TTL,
+    SatelliteAdmin, TokenCheck, OLD_TOKEN_FLAG_EVERY, PENDING_TOKEN_TTL,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -561,6 +561,149 @@ fn a_superseded_token_is_unknown_like_one_never_issued_and_the_record_is_flagged
             "{secure}"
         );
     }
+}
+
+/// Overwrite `devices.json` with a marker the daemon cannot have written, so
+/// a later look at the file says whether the daemon wrote it again.
+const UNTOUCHED: &str = "not written by the daemon";
+
+fn plant_marker(w: &World) {
+    std::fs::write(w.path(), UNTOUCHED).unwrap();
+}
+
+fn file_untouched(w: &World) -> bool {
+    std::fs::read_to_string(w.path()).unwrap() == UNTOUCHED
+}
+
+#[test]
+fn the_contract_flags_a_replaced_token_at_most_once_a_minute() {
+    assert_eq!(OLD_TOKEN_FLAG_EVERY, Duration::minutes(1));
+}
+
+#[test]
+fn a_hundred_sightings_of_a_replaced_token_in_a_minute_flag_and_write_once() {
+    for secure in [true, false] {
+        let w = World::new();
+        let (id, old) = w.phone("iPhone");
+        let _new = w.rotate_and_promote(&id, t0());
+        let first = t0() + Duration::hours(2);
+
+        let seen = w.registry.present(&old, first, secure, None);
+        assert_eq!(seen.check, TokenCheck::Unknown);
+        assert!(seen.changed, "the first sighting is announced ({secure})");
+        assert_eq!(w.summary(&id).old_token_seen_at, Some(first));
+        // From here on, any write of devices.json shows.
+        plant_marker(&w);
+
+        for n in 1..100 {
+            let at = first + Duration::milliseconds(n * 500); // up to 49.5 s
+            let again = w.registry.present(&old, at, secure, None);
+            assert_eq!(
+                again.check,
+                TokenCheck::Unknown,
+                "still answered like an unknown token (sighting {n})"
+            );
+            assert!(
+                !again.changed,
+                "sighting {n} was announced again ({secure})"
+            );
+        }
+        assert!(
+            file_untouched(&w),
+            "devices.json was written for a sighting within the minute ({secure})"
+        );
+        assert_eq!(
+            w.summary(&id).old_token_seen_at,
+            Some(first),
+            "the time of the first sighting stays ({secure})"
+        );
+        assert_eq!(w.registry.standing(&id), Some(DeviceStanding::Active));
+    }
+}
+
+#[test]
+fn a_replaced_token_seen_again_after_a_minute_is_flagged_again_with_the_new_time() {
+    let w = World::new();
+    let (id, old) = w.phone("iPhone");
+    let _new = w.rotate_and_promote(&id, t0());
+    let first = t0() + Duration::hours(2);
+    assert!(w.registry.present(&old, first, true, None).changed);
+
+    plant_marker(&w);
+    let just_inside = first + Duration::seconds(59);
+    assert!(!w.registry.present(&old, just_inside, true, None).changed);
+    assert!(file_untouched(&w));
+
+    let later = first + Duration::seconds(61);
+    let seen = w.registry.present(&old, later, true, None);
+    assert_eq!(seen.check, TokenCheck::Unknown);
+    assert!(seen.changed, "a sighting after the minute is announced");
+    assert!(!file_untouched(&w), "and written");
+    assert_eq!(w.summary(&id).old_token_seen_at, Some(later));
+    let rec = w.record(&id);
+    assert_eq!(
+        rec["old_token_seen_at"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap(),
+        later,
+        "{rec}"
+    );
+    // The minute starts over from the new time.
+    plant_marker(&w);
+    assert!(
+        !w.registry
+            .present(&old, later + Duration::seconds(30), true, None)
+            .changed
+    );
+    assert!(file_untouched(&w));
+    assert_eq!(w.summary(&id).old_token_seen_at, Some(later));
+}
+
+#[test]
+fn the_minute_is_kept_per_device() {
+    let w = World::new();
+    let (a, a_old) = w.phone("Ada's iPhone");
+    let (b, b_old) = w.phone("Bo's iPhone");
+    w.rotate_and_promote(&a, t0());
+    w.rotate_and_promote(&b, t0());
+    let at = t0() + Duration::hours(2);
+
+    assert!(w.registry.present(&a_old, at, true, None).changed);
+    // Another device's old token, a second later, is its own first sighting.
+    let other = w
+        .registry
+        .present(&b_old, at + Duration::seconds(1), true, None);
+    assert!(other.changed, "Bo's device was held to Ada's minute");
+    assert_eq!(
+        w.summary(&b).old_token_seen_at,
+        Some(at + Duration::seconds(1))
+    );
+    assert_eq!(w.summary(&a).old_token_seen_at, Some(at));
+}
+
+#[test]
+fn a_rotation_clears_the_flag_and_the_next_sighting_is_announced_at_once() {
+    let w = World::new();
+    let (id, old) = w.phone("iPhone");
+    let _new = w.rotate_and_promote(&id, t0());
+    let at = t0() + Duration::hours(2);
+    assert!(w.registry.present(&old, at, true, None).changed);
+    assert!(
+        !w.registry
+            .present(&old, at + Duration::seconds(5), true, None)
+            .changed
+    );
+
+    // A new rotation clears the flag; the old token, seen seconds later,
+    // is flagged again without waiting out the minute.
+    let rotated_at = at + Duration::seconds(10);
+    let _newer = w.registry.rotate_token_at(&id, rotated_at).unwrap();
+    assert_eq!(w.summary(&id).old_token_seen_at, None);
+    let seen_at = at + Duration::seconds(20);
+    assert!(w.registry.present(&old, seen_at, true, None).changed);
+    assert_eq!(w.summary(&id).old_token_seen_at, Some(seen_at));
 }
 
 #[test]

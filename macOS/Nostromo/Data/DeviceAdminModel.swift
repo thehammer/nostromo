@@ -77,10 +77,12 @@ enum DeviceAdminCopy {
     static func secured(name: String) -> String {
         "Secured \u{201C}\(name)\u{201D}. Its token was replaced over the encrypted connection."
     }
-    /// Under a device row whose replaced token was used after it was secured.
-    static func oldTokenSeen(at date: Date) -> String {
+    /// Under a device row whose replaced token was used: after the device was secured, or (a device that was never
+    /// secured) a pending token that was replaced.
+    static func oldTokenSeen(at date: Date, secured: Bool) -> String {
         let when = date.formatted(date: .abbreviated, time: .shortened)
-        return "An old token for this device was used \(when), after it was secured. If it still works, nothing "
+        let which = secured ? "\(when), after it was secured" : "\(when). It was replaced before this device was secured"
+        return "An old token for this device was used \(which). If it still works, nothing "
             + "to do; if it stopped working, remove it and pair it again."
     }
 

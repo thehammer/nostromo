@@ -145,7 +145,7 @@ struct DevicesView: View {
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
                             if let seen = device.replacedCredentialSeenAt {
-                                Text(DeviceAdminCopy.oldTokenSeen(at: seen)).font(.subheadline)
+                                Text(DeviceAdminCopy.oldTokenSeen(at: seen, secured: device.isSecured)).font(.subheadline)
                                     .foregroundColor(.orange)
                             }
                             if let status = model.revokeStatus[device.id] {

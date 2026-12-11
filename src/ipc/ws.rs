@@ -518,6 +518,13 @@ async fn serve(
             return Err(forbidden());
         }
         let token = bearer(req);
+        // The per-address limit comes first: an address over it is answered 429
+        // before the token is looked at, so a blocked address presenting a
+        // replaced token writes and broadcasts nothing. Only a connection that
+        // is not authenticated counts against it (below).
+        if upgrade_limiter.over_limit(ip, Instant::now()) {
+            return Err(too_many_requests());
+        }
         let decided = match token.map(|t| presenter.present_token(t, secure, Some(ip))) {
             // A watch's token is for the HTTP path only: no live session.
             Some(TokenCheck::Active { id }) if registry.kind_of(&id) == Some(DeviceKind::Watch) => {
@@ -530,7 +537,6 @@ async fn serve(
             Some(TokenCheck::Unknown) => Admission::Rejected("unknown"),
             None => Admission::PairingOnly,
         };
-        // Only a connection that is not authenticated counts against the limit.
         if !matches!(decided, Admission::Paired(..)) && !upgrade_limiter.allow(ip, Instant::now()) {
             return Err(too_many_requests());
         }
@@ -1003,8 +1009,23 @@ async fn run_paired(
     };
     info!(device = %device_id, "device connected");
     let registry = Arc::clone(hub.registry());
+    hub.admission_gate().await;
     let mut epoch = registry.subscribe_epoch();
     epoch.borrow_and_update();
+    // A promotion between the upgrade's token check and the subscription above
+    // is not seen by the loop below (it only wakes on a later change): the same
+    // close as the promotion's own, with no `Unauthorized`. Standing is checked
+    // next, so a revoke still gets its own answer.
+    if registry.standing(&device_id) == Some(DeviceStanding::Active)
+        && !registry.is_current_token(&device_id, &token_hash)
+    {
+        let mut ws = ws;
+        let _ = ws
+            .send(close_msg(CLOSE_TOKEN_REPLACED, "token replaced"))
+            .await;
+        let _ = ws.flush().await;
+        return Ok(());
+    }
     // Revoked between the upgrade and now. Standing and kind are read in one
     // look (after the subscription above, so a level change after it is not
     // missed): a revoke between two reads must not admit a satellite as a phone.
