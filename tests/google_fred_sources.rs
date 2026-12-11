@@ -2423,3 +2423,163 @@ async fn a_throttle_is_still_reported_as_rate_limited_and_not_as_a_persistent_fa
 
     assert!(snap.retry_at.is_some());
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Calendar: pending invites (parity with the Microsoft source)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// A timed event the operator was invited to, with his own response
+/// (`needsAction`, `accepted`, `declined`, `tentative`).
+fn invitation(id: &str, start: DateTime<Utc>, response: &str) -> Value {
+    let mut ev = timed_event(
+        id,
+        &format!("Invitation {id}"),
+        start,
+        start + ChronoDuration::hours(1),
+    );
+    ev["organizer"] = json!({ "email": "boss@example.com", "displayName": "Boss" });
+    ev["attendees"] = json!([
+        { "email": "boss@example.com", "displayName": "Boss" },
+        { "email": EMAIL, "self": true, "responseStatus": response },
+    ]);
+    ev
+}
+
+#[test]
+fn by_default_the_google_calendar_is_read_every_two_minutes_like_the_microsoft_one() {
+    assert_eq!(
+        FredTiming::default().calendar_poll,
+        Duration::from_secs(120)
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_invitation_for_tomorrow_is_a_pending_invite_and_the_operators_own_events_are_not(
+) {
+    let e = env(true, &[]).await;
+    let base = secs(Utc::now());
+    let hours = ChronoDuration::hours;
+    let days = ChronoDuration::days;
+    let mut cancelled = invitation("cancelled", base + hours(29), "needsAction");
+    cancelled["status"] = json!("cancelled");
+    set_events(
+        &e,
+        vec![
+            // The one that needs the operator.
+            invitation("invite", base + hours(24), "needsAction"),
+            // Answered in every way.
+            invitation("accepted", base + hours(27), "accepted"),
+            invitation("declined", base + hours(28), "declined"),
+            invitation("tentative", base + hours(30), "tentative"),
+            // Called off.
+            cancelled,
+            // The operator's own: no attendees at all, or he is the organizer.
+            timed_event("solo", "Focus time", base + hours(25), base + hours(26)),
+            {
+                let mut ev = invitation("organized", base + hours(31), "needsAction");
+                ev["organizer"] = json!({ "email": EMAIL, "self": true });
+                ev
+            },
+            // Beyond the eight-day horizon (the fake ignores the window it was asked for).
+            invitation("far-away", base + days(9), "needsAction"),
+            // Something today so the day is not empty.
+            invitation("today", base + ChronoDuration::minutes(90), "accepted"),
+        ],
+    );
+    let (mut rx, _dirty) = spawn_calendar(&e, manual());
+
+    let snap = first_calendar(&mut rx, SourceState::Fresh).await;
+
+    let pending: Vec<&str> = snap
+        .pending_invites
+        .iter()
+        .map(|ev| ev.id.as_str())
+        .collect();
+    assert_eq!(pending, vec!["invite"]);
+    let invite = &snap.pending_invites[0];
+    assert_eq!(invite.response_status, "notResponded");
+    assert!(!invite.is_organizer);
+    assert_eq!(invite.title, "Invitation invite");
+    assert_eq!(invite.start, Some(base + hours(24)));
+    assert!(
+        snap.events.iter().all(|ev| ev.id != "invite"),
+        "tomorrow's invitation is not on today's list"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_meeting_starting_today_is_on_both_todays_list_and_the_pending_invites() {
+    let e = env(true, &[]).await;
+    let start = secs(Utc::now()) + ChronoDuration::minutes(40);
+    set_events(&e, vec![invitation("soon", start, "needsAction")]);
+    let (mut rx, _dirty) = spawn_calendar(&e, manual());
+
+    let snap = first_calendar(&mut rx, SourceState::Fresh).await;
+
+    assert_eq!(
+        snap.events
+            .iter()
+            .map(|ev| ev.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["soon"]
+    );
+    assert_eq!(
+        snap.pending_invites
+            .iter()
+            .map(|ev| ev.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["soon"]
+    );
+}
+
+#[tokio::test]
+async fn the_needs_you_rules_list_the_google_invite_and_the_meeting_from_the_google_snapshot() {
+    use nostromo::data::fred_needs_you::{
+        needs_you, Freshness, NeedsYouKind, SourceInputs, WakeFlags,
+    };
+    let e = env(true, &[]).await;
+    let base = secs(Utc::now());
+    set_events(
+        &e,
+        vec![
+            invitation("invite", base + ChronoDuration::hours(24), "needsAction"),
+            with(
+                timed_event(
+                    "meeting",
+                    "Standup",
+                    base + ChronoDuration::minutes(4),
+                    base + ChronoDuration::minutes(34),
+                ),
+                "hangoutLink",
+                json!("https://meet.google.com/abc-defg-hij"),
+            ),
+            invitation("answered", base + ChronoDuration::hours(25), "accepted"),
+        ],
+    );
+    let (mut rx, _dirty) = spawn_calendar(&e, manual());
+    let snap = first_calendar(&mut rx, SourceState::Fresh).await;
+
+    let (list, _) = needs_you(
+        &SourceInputs {
+            mailbox: None,
+            calendar: Some(&snap),
+        },
+        Utc::now(),
+        &WakeFlags::default(),
+        &Freshness::default(),
+    );
+
+    let rows: Vec<(&str, NeedsYouKind)> =
+        list.rows.iter().map(|r| (r.id.as_str(), r.kind)).collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("meeting:meeting", NeedsYouKind::MeetingSoon),
+            ("invite:invite", NeedsYouKind::Invite),
+        ]
+    );
+    assert_eq!(
+        list.rows[0].join_url.as_deref(),
+        Some("https://meet.google.com/abc-defg-hij")
+    );
+}
