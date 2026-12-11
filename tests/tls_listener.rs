@@ -33,11 +33,13 @@
 //! registry's side of rotation (promotion, the clock, `devices.json`) is
 //! `tests/device_token_rotation.rs`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nostromo::device_cli::{format_device_list, outcome_report, pairing_key_lines};
-use nostromo::ipc::device_hub::{RotateRequest, ROTATE_LIMIT, ROTATE_WINDOW};
+use nostromo::ipc::device_hub::{AdmissionGate, RotateRequest, ROTATE_LIMIT, ROTATE_WINDOW};
 use nostromo::ipc::devices::{
     DeviceKind, DeviceStanding, DeviceSummary, Egress, LastTransport, PairOutcomeKind,
     PairRefusedReason, SatelliteAdmin,
@@ -49,6 +51,7 @@ use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Error as WsError;
 
 #[path = "support/ws_rig.rs"]
@@ -1684,6 +1687,134 @@ async fn a_live_session_on_the_old_token_is_closed_4002_with_no_unauthorized_whe
     );
 }
 
+/// Hold the FIRST paired connection of this rig at the admission gate (after
+/// the upgrade accepted its token, before it watches the registry) until the
+/// test releases it; every later connection passes straight through. Returns
+/// `(reached, release)`: `reached` is notified when the first connection is
+/// held, and `release.notify_one()` lets it go. No sleeps, no clock.
+fn hold_the_first_connection_at_the_gate(rig: &Rig) -> (Arc<Notify>, Arc<Notify>) {
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let gate: AdmissionGate = {
+        let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+        Arc::new(move || {
+            let first = arrivals.fetch_add(1, Ordering::SeqCst) == 0;
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            Box::pin(async move {
+                if first {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+            })
+        })
+    };
+    rig.hub.set_admission_gate(gate);
+    (reached, release)
+}
+
+async fn wait_for(what: &str, n: &Notify) {
+    tokio::time::timeout(READ_TIMEOUT, n.notified())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn a_connection_whose_token_is_promoted_after_its_upgrade_but_before_it_is_admitted_is_closed_4002_with_no_unauthorized(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let (reached, release) = hold_the_first_connection_at_the_gate(&rig);
+
+    // The old token is accepted at the upgrade; the connection is held just
+    // before it starts watching for changes to the device's token.
+    let mut old = tls_ws(rig.ws_port, id.pin(), Some(&phone.token)).await;
+    wait_for("the old connection to reach the gate", &reached).await;
+
+    // In that window the device's pending token is used over TLS: promoted.
+    let pending = rig
+        .registry
+        .rotate_token_at(&phone.device_id, Utc::now())
+        .expect("a rotation");
+    let mut promoted = tls_device(&rig, id.pin(), &pending, vec![]).await;
+    assert!(
+        rig.registry
+            .is_current_token(&phone.device_id, &token_hash(&pending)),
+        "the pending token was not promoted"
+    );
+
+    release.notify_one();
+    assert_eq!(
+        old.expect_close_within(READ_TIMEOUT).await,
+        Some(CLOSE_TOKEN_REPLACED),
+        "a connection on a token replaced before it was admitted must be closed like the rest"
+    );
+    assert!(
+        !old.raw.iter().any(|r| r.contains("unauthorized")),
+        "told Unauthorized, which a device reads as unpaired: {:?}",
+        old.raw
+    );
+    // The session on the new token is untouched.
+    promoted.sync().await;
+    assert_eq!(promoted.closed, None);
+}
+
+#[tokio::test]
+async fn a_connection_held_at_the_gate_is_admitted_when_its_token_is_still_current() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let (reached, release) = hold_the_first_connection_at_the_gate(&rig);
+
+    let mut conn = tls_ws(rig.ws_port, id.pin(), Some(&phone.token)).await;
+    wait_for("the connection to reach the gate", &reached).await;
+    // A rotation that has been asked for but not used does not touch the
+    // token in force.
+    rig.registry
+        .rotate_token_at(&phone.device_id, Utc::now())
+        .expect("a rotation");
+    release.notify_one();
+
+    conn.handshake(&[], vec![], false).await;
+    conn.sync().await;
+    assert_eq!(conn.closed, None);
+    assert!(
+        !conn.raw.iter().any(|r| r.contains("unauthorized")),
+        "{:?}",
+        conn.raw
+    );
+}
+
+#[tokio::test]
+async fn a_device_revoked_while_held_at_the_gate_is_told_it_is_revoked_not_that_its_token_was_replaced(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let (reached, release) = hold_the_first_connection_at_the_gate(&rig);
+
+    let mut conn = tls_ws(rig.ws_port, id.pin(), Some(&phone.token)).await;
+    wait_for("the connection to reach the gate", &reached).await;
+    rig.registry
+        .revoke(
+            &phone.device_id,
+            nostromo::ipc::devices::RevokedBy::Operator,
+        )
+        .expect("revoked");
+    release.notify_one();
+
+    assert_eq!(
+        conn.expect_close_within(READ_TIMEOUT).await,
+        Some(CLOSE_UNAUTHORIZED)
+    );
+    assert!(
+        conn.raw.iter().any(|r| r.contains(r#""reason":"revoked""#)),
+        "{:?}",
+        conn.raw
+    );
+}
+
 #[tokio::test]
 async fn a_pending_token_presented_over_plaintext_is_answered_unknown_dropped_and_never_promoted() {
     let rig = Rig::new().await;
@@ -1794,6 +1925,181 @@ async fn a_replaced_token_is_answered_exactly_like_an_unknown_one_and_flags_the_
     ] {
         assert!(!logs.contains(&secret), "a token or its hash was logged");
     }
+}
+
+/// How many `Devices` frames carrying a replaced-token flag `conn` holds unread.
+fn flagged_devices_frames(conn: &Conn) -> usize {
+    conn.inbox
+        .iter()
+        .filter(|m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.old_token_seen_at.is_some()))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_replaced_token_presented_over_and_over_flags_and_announces_the_device_once() {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![Topic::Devices], false).await;
+    let mut real = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = secure_with_a_local_code(&mut admin, &mut real).await;
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the new token is promoted");
+
+    // The first sighting is announced.
+    let never = "this-token-was-never-issued-0123456789abcdefg";
+    let (first_frames, _) = denial(rig.ws_port, None, &phone.token).await;
+    admin
+        .next_matching("a devices frame carrying the flag", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.old_token_seen_at.is_some()))
+        })
+        .await;
+    let flagged_at = record(&rig, &phone.device_id)["old_token_seen_at"].clone();
+    assert!(flagged_at.is_string(), "{flagged_at}");
+    admin.take_all();
+
+    // The next five, in the same minute, from the thief or the real device,
+    // over either transport, are answered the same and announce nothing.
+    for pin in [None, Some(id.pin()), None, Some(id.pin()), None] {
+        let (frames, closed) = denial(rig.ws_port, pin, &phone.token).await;
+        assert_eq!(closed, Some(CLOSE_UNAUTHORIZED));
+        assert_eq!(frames.len(), first_frames.len(), "{frames:?}");
+        let (never_frames, _) = denial(rig.ws_port, pin, never).await;
+        assert_eq!(frames, never_frames);
+    }
+    admin.sync().await;
+    assert_eq!(
+        flagged_devices_frames(&admin),
+        0,
+        "a replaced token seen again within the minute was broadcast again"
+    );
+    assert_eq!(
+        record(&rig, &phone.device_id)["old_token_seen_at"],
+        flagged_at,
+        "the sighting time moved within the minute"
+    );
+}
+
+/// Use up the unauthenticated upgrade allowance of this machine's address with
+/// tokens nobody was ever issued (they change nothing in the registry), until
+/// the listener answers 429.
+async fn exhaust_the_upgrade_allowance(port: u16) {
+    for _ in 0..60 {
+        match Conn::try_ws(
+            port,
+            Some("this-token-was-never-issued-0123456789abcdefg"),
+            "/",
+        )
+        .await
+        {
+            Ok(mut conn) => {
+                let _ = conn
+                    .try_send_text(serde_json::to_string(&Conn::hello(&[], false)).unwrap())
+                    .await;
+                conn.expect_close().await;
+            }
+            Err(WsError::Http(resp)) => {
+                assert_eq!(resp.status().as_u16(), 429);
+                return;
+            }
+            Err(other) => panic!("unexpected failure of an upgrade: {other:?}"),
+        }
+    }
+    panic!("sixty unauthenticated upgrades from one address were never limited");
+}
+
+#[tokio::test]
+async fn an_address_over_the_unauthenticated_limit_is_answered_429_before_a_replaced_token_is_looked_at(
+) {
+    let rig = Rig::new().await;
+    let id = secure(&rig);
+    let phone = rig.mint_device("iPhone");
+    let mut admin = rig.unix(vec![Topic::Devices], false).await;
+    let mut real = tls_device(&rig, id.pin(), &phone.token, vec![]).await;
+    let new = secure_with_a_local_code(&mut admin, &mut real).await;
+    tls_token_outcome(rig.ws_port, id.pin(), &new)
+        .await
+        .expect("the new token is promoted");
+    admin
+        .next_matching("the promotion's devices frame", |m| {
+            matches!(m, ServerMsg::Devices { devices, .. }
+                if devices.iter().any(|d| d.name == "iPhone" && d.token_secured))
+        })
+        .await;
+    assert!(record(&rig, &phone.device_id)
+        .get("old_token_seen_at")
+        .is_none());
+
+    exhaust_the_upgrade_allowance(rig.ws_port).await;
+    admin.take_all();
+    let file_before = std::fs::read(&rig.registry_path).unwrap();
+
+    // The replaced token, and one nobody was issued, from the blocked address:
+    // the same 429, byte for byte.
+    let never = "this-token-was-never-issued-0123456789abcdefg";
+    let old_raw = plain_exchange_raw(rig.ws_port, &upgrade_request(Some(&phone.token))).await;
+    let never_raw = plain_exchange_raw(rig.ws_port, &upgrade_request(Some(never))).await;
+    assert!(
+        String::from_utf8_lossy(&old_raw).starts_with("HTTP/1.1 429"),
+        "{}",
+        String::from_utf8_lossy(&old_raw)
+    );
+    assert_eq!(old_raw, never_raw);
+    let over = Conn::try_ws(rig.ws_port, Some(&phone.token), "/")
+        .await
+        .err()
+        .expect("served although the address is over the limit");
+    assert!(
+        matches!(&over, WsError::Http(r) if r.status().as_u16() == 429),
+        "{over:?}"
+    );
+
+    // The token was never looked at: nothing written, nothing flagged, nothing
+    // broadcast, no warning.
+    assert_eq!(
+        std::fs::read(&rig.registry_path).unwrap(),
+        file_before,
+        "devices.json was written for a request that was answered 429"
+    );
+    assert!(record(&rig, &phone.device_id)
+        .get("old_token_seen_at")
+        .is_none());
+    assert!(rig
+        .registry
+        .summaries(|_| false)
+        .0
+        .iter()
+        .all(|d| d.old_token_seen_at.is_none()));
+    admin.sync().await;
+    assert_eq!(
+        flagged_devices_frames(&admin),
+        0,
+        "a Devices frame was broadcast for a request that was answered 429"
+    );
+    assert!(
+        !warned_about(&phone.device_id),
+        "the replaced token was noticed although the address was over the limit"
+    );
+}
+
+#[tokio::test]
+async fn an_authenticated_connection_from_an_address_over_the_limit_is_answered_429_like_a_watch() {
+    let rig = Rig::new().await;
+    let phone = rig.mint_device("iPhone");
+    exhaust_the_upgrade_allowance(rig.ws_port).await;
+    let over = Conn::try_ws(rig.ws_port, Some(&phone.token), "/")
+        .await
+        .err()
+        .expect("served although the address is over the limit");
+    assert!(
+        matches!(&over, WsError::Http(r) if r.status().as_u16() == 429),
+        "{over:?}"
+    );
 }
 
 #[tokio::test]
@@ -2345,6 +2651,37 @@ fn device_list_flags_an_old_token_that_turned_up_after_the_device_was_secured() 
         .unwrap();
     assert!(!when.trim().is_empty(), "the line says when: {flag}");
     assert!(!out.contains("Bo's iPhone: an old token"), "{out}");
+    assert!(
+        !flag.contains("replaced before"),
+        "a secured device is not told its token was replaced before it was secured: {flag}"
+    );
+}
+
+#[test]
+fn device_list_words_an_old_token_on_a_device_that_was_never_secured_as_replaced_before_it_was_secured(
+) {
+    let devices = vec![summary(
+        "Cy's iPad",
+        true,
+        false,
+        Some("2026-11-26T08:00:00Z"),
+    )];
+    let now: chrono::DateTime<Utc> = "2026-11-26T10:00:00Z".parse().unwrap();
+    let out = format_device_list(&devices, &[], false, now);
+    let flags: Vec<&str> = out.lines().filter(|l| l.starts_with("! ")).collect();
+    assert_eq!(flags.len(), 1, "{out}");
+    let flag = flags[0];
+    let tail = ". It was replaced before Cy's iPad was secured. If Cy's iPad still works, \
+                nothing to do; if it stopped working, remove it and pair it again.";
+    let when = flag
+        .strip_prefix("! Cy's iPad: an old token was used ")
+        .and_then(|r| r.strip_suffix(tail))
+        .unwrap_or_else(|| panic!("unexpected wording: {flag}"));
+    assert!(!when.trim().is_empty(), "the line says when: {flag}");
+    assert!(
+        !flag.contains("after it was secured"),
+        "an unsecured device's token was not replaced after it was secured: {flag}"
+    );
 }
 
 // ── 11. with no identity, nothing claims TLS ──────────────────────────────────

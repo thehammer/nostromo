@@ -248,6 +248,10 @@ impl LastTransport {
 /// old token stays valid).
 pub const PENDING_TOKEN_TTL: chrono::Duration = chrono::Duration::hours(24);
 
+/// A replaced token's sighting is written (and broadcast) at most this often
+/// per device.
+pub const OLD_TOKEN_FLAG_EVERY: chrono::Duration = chrono::Duration::minutes(1);
+
 /// Why a pairing code was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -872,15 +876,24 @@ impl DeviceRegistry {
             }
         } else if let Some(i) = superseded.filter(|i| state.devices[*i].active()) {
             let rec = &mut state.devices[i];
-            rec.old_token_seen_at = Some(now);
-            dirty = true;
-            tracing::warn!(
-                device = %rec.id,
-                transport,
-                peer = %peer,
-                "a token this device replaced was presented and refused; if the device stopped working, remove it and pair it again"
-            );
-            (TokenCheck::Unknown, true, false)
+            // At most once a minute per device: whoever holds the old token
+            // cannot make the daemon write and broadcast on every attempt.
+            let recent = rec.old_token_seen_at.is_some_and(|at| {
+                (chrono::Duration::zero()..OLD_TOKEN_FLAG_EVERY).contains(&(now - at))
+            });
+            if recent {
+                (TokenCheck::Unknown, false, false)
+            } else {
+                rec.old_token_seen_at = Some(now);
+                dirty = true;
+                tracing::warn!(
+                    device = %rec.id,
+                    transport,
+                    peer = %peer,
+                    "a token this device replaced was presented and refused; if the device stopped working, remove it and pair it again"
+                );
+                (TokenCheck::Unknown, true, false)
+            }
         } else {
             (TokenCheck::Unknown, false, false)
         };
