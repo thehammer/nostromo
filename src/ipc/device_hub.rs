@@ -640,12 +640,16 @@ impl DeviceHub {
         build: Option<super::client_build::ClientBuild>,
     ) {
         let mut builds = self.client_builds.lock().unwrap();
-        match build {
-            Some(b) => builds.insert(device_id.to_string(), b),
+        let before = match &build {
+            Some(b) => builds.insert(device_id.to_string(), b.clone()),
             None => builds.remove(device_id),
         };
         drop(builds);
-        self.broadcast_devices();
+        // A Hello that changes nothing (most do: an older app reports none)
+        // sends no extra `devices` frame.
+        if before != build {
+            self.broadcast_devices();
+        }
     }
 
     /// The build a connected device reported, if it did.
