@@ -77,22 +77,36 @@ public enum ConversationScroll {
     public static let endSlack: CGFloat = 24
 
     public enum Place: Equatable {
-        /// The content's bottom is at the visible bottom (within `endSlack`), or the content is shorter than the viewport.
+        /// The content's bottom is at the visible bottom (within `endSlack`), or the content is shorter than the viewport and its top is not above the viewport.
         case atEnd
         /// Content continues below the visible rect: a person scrolled up.
         case above
-        /// The content is taller than the viewport and its bottom sits above the visible bottom: the blank screen.
+        /// The blank screen: taller content whose bottom sits above the visible bottom, or content that fits the
+        /// viewport but whose top sits above the viewport's top (by more than `endSlack`).
         case pastEnd
     }
 
     /// Both rects in the same coordinate space. Empty or null input is `.atEnd`: no data never triggers a correction.
     public static func place(content: CGRect, visible: CGRect) -> Place {
         guard !content.isNull, !visible.isNull, !content.isEmpty, !visible.isEmpty else { return .atEnd }
-        guard content.height > visible.height else { return .atEnd }
+        // Content that fits the viewport has its top at the viewport's top when settled; a top above it
+        // (a short session swapped in while the offset was large) leaves a blank screen.
+        guard content.height > visible.height else {
+            return content.minY < visible.minY - endSlack ? .pastEnd : .atEnd
+        }
         let below = content.maxY - visible.maxY
         if below > endSlack { return .above }
         if below < -endSlack { return .pastEnd }
         return .atEnd
+    }
+
+    /// Whether a change to the message list is this phone's own send, which pins the chat to the end: the
+    /// newest message has a new id and the list did not shrink. Keyed on the id, not the count: at the
+    /// message cap an append is trimmed in the same call, so the count stays equal. A removal (count
+    /// down, the last id nil or an older one) and an in-place change (same last id) never pin.
+    public static func pinsOnSend(oldLastId: String?, newLastId: String?, oldCount: Int, newCount: Int) -> Bool {
+        guard let newLastId, newLastId != oldLastId else { return false }
+        return newCount >= oldCount
     }
 
     /// Whether the chat follows the newest content (automatic scrolls, no Latest button): everywhere but above.

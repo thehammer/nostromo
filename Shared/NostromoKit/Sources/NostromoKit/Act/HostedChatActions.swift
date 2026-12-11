@@ -950,8 +950,8 @@ public final class HostedChatActions: ObservableObject {
         pairedSlots = pairedSlots.filter { windowIds.contains($0.turnId) }
         let device = actStore.deviceName
         var finished = Set<String>()
-        for message in messages where message.state == .delivered {
-            if let slot = firstFreeSlot(for: message.text, device: device) {
+        for message in messages where OutgoingPairing.mayPair(message) {
+            if let slot = firstFreeSlot(for: message, device: device) {
                 pairedSlots.insert(slot)
                 finished.insert(message.id)
             } else if let seen = message.windowAtDelivery {
@@ -966,10 +966,9 @@ public final class HostedChatActions: ObservableObject {
         }
     }
 
-    private func firstFreeSlot(for text: String, device: String) -> Slot? {
+    private func firstFreeSlot(for message: OutgoingMessage, device: String) -> Slot? {
         for turn in windowTurns where turn.sentFrom?.deviceName == device {
-            let parts = turn.userParts.count >= 2 ? turn.userParts : [turn.userInput]
-            for (i, part) in parts.enumerated() where part == text {
+            for i in OutgoingPairing.parts(of: turn).indices where OutgoingPairing.matches(message, part: i, of: turn) {
                 let slot = Slot(turnId: turn.id, part: i)
                 if !pairedSlots.contains(slot) { return slot }
             }

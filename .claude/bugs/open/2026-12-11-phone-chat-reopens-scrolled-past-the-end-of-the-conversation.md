@@ -34,3 +34,14 @@ Branch `fix/ios-chat-scroll-past-end`. The cause below is a hypothesis read from
 - `pastEnd` with no drag in progress scrolls to the bottom, at most `maxCorrections` (3) times in a row.
 - Every automatic scroll goes through `scrollToLatest` (now, and once more on the next main-queue turn). This phone's own send pins the chat to the end; returning to the chat scrolls if following.
 - Policy scan and kit tests cover the above. Stays open until checked on the phone.
+
+Follow-up (branch `fix/ios-chat-scroll-followup`; not yet checked on a device):
+
+- Content shorter than the viewport is `pastEnd` too when its top sits above the viewport's top by more than the slack (a re-attach that swaps in a short session while the offset is large); otherwise `atEnd`.
+- The pin on this phone's own send keys on the newest message's id (`ConversationScroll.pinsOnSend`), not the message count: at the cap an append is trimmed in the same call and the count does not grow.
+- The finger-down `DragGesture` sits on `conversation`, which is an ancestor of every approval card. It runs no action; the policy scan allows only that one gesture, by name.
+- Known limit: if the bounded corrections (3) fail, the screen can stay blank WITHOUT a Latest button, because the chat believes it follows. A manual scroll still recovers it.
+- Device checks still owed for the gesture:
+  1. A normal scroll with a fling into the bottom still bounces.
+  2. Dragging the keyboard down interactively still works.
+  3. Selecting text in a reply still works.

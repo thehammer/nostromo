@@ -622,7 +622,7 @@ final class ActViewModelsTests: XCTestCase {
 
     func testAMessageThatIsNotDeliveredIsNeverHiddenByAMatchingTurn() throws {
         let rig = ActRig()
-        let states: [SendState] = [.sending, .queued, .takenBack, .notSent(.rateLimited), .notSent(.mayHaveReached)]
+        let states: [SendState] = [.sending, .queued, .takenBack, .notSent(.rateLimited)]
         for state in states {
             let message = try makeMessage("run the tests", state: state, rig: rig)
 
@@ -630,6 +630,14 @@ final class ActViewModelsTests: XCTestCase {
 
             XCTAssertEqual(rows, [message], "\(state)")
         }
+    }
+
+    func testAMayHaveReachedMessageIsHiddenOnceItsTurnShows() throws {
+        let rig = ActRig()
+        let message = try makeMessage("run the tests", state: .notSent(.mayHaveReached), rig: rig)
+
+        XCTAssertEqual(OutgoingRow.visible([message], turns: [], deviceName: "Ada's iPhone"), [message])
+        XCTAssertEqual(OutgoingRow.visible([message], turns: [turn("run the tests")], deviceName: "Ada's iPhone"), [])
     }
 
     func testVisibleKeepsTheOrderAndDropsOnlyTheDeliveredMessageThatIsShown() throws {
