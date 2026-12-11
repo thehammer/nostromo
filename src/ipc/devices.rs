@@ -878,9 +878,9 @@ impl DeviceRegistry {
             let rec = &mut state.devices[i];
             // At most once a minute per device: whoever holds the old token
             // cannot make the daemon write and broadcast on every attempt.
-            let recent = rec
-                .old_token_seen_at
-                .is_some_and(|at| (chrono::Duration::zero()..OLD_TOKEN_FLAG_EVERY).contains(&(now - at)));
+            let recent = rec.old_token_seen_at.is_some_and(|at| {
+                (chrono::Duration::zero()..OLD_TOKEN_FLAG_EVERY).contains(&(now - at))
+            });
             if recent {
                 (TokenCheck::Unknown, false, false)
             } else {

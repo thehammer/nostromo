@@ -157,7 +157,9 @@ pub fn published_pin(dir: &Path) -> Published {
             }
         }
         // `symlink_metadata`, so a dangling link is "there" too.
-        Err(e) if e.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(&path).is_err() => {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound && std::fs::symlink_metadata(&path).is_err() =>
+        {
             Published::Never
         }
         Err(_) => Published::Unusable,

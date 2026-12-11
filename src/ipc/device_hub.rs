@@ -99,9 +99,8 @@ impl HubCell {
 }
 
 /// See [`DeviceHub::set_admission_gate`].
-pub type AdmissionGate = Arc<
-    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
->;
+pub type AdmissionGate =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 pub struct DeviceHub {
     registry: Arc<DeviceRegistry>,
