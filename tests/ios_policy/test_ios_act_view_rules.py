@@ -1770,7 +1770,8 @@ class AppCoverBitesTests(unittest.TestCase):
 
     def test_the_in_flow_banners_and_the_focus_lists_top_inset_are_not_covers(self):
         self.assertEqual(app_cover_violations(self.files()), [])
-        self.assertIn(".safeAreaInset(edge: .top", _read(FOCUS_LIST), "the exemption is stale")
+        # The scope filter left the focus list's top inset for the navigation bar: nothing is pinned there now.
+        self.assertNotIn(".safeAreaInset(edge: .top", _read(FOCUS_LIST), "the focus list pins a top inset again")
 
     def test_REQUIRED_MUTATION_bites_when_the_chat_does_not_or_in_the_app_fact(self):
         mutated = mutate_re(CHAT_VIEW, r"coverUp:\s*ChatCovers\.coverUp\([^)]*\)", "coverUp: covers.anyUp")

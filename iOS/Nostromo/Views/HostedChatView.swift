@@ -72,7 +72,15 @@ private struct HostedChatContent: View {
     let hostEgress: HostEgress?
     let hasPendingDecision: Bool
 
+    /// Whether the chat follows the newest content: true at the end and past it, false only when a person
+    /// scrolled up (`ConversationScroll.follows`). Drives the automatic scrolls, the Latest button and the
+    /// approval cards' visible area.
     @State private var atBottom = true
+    /// The measured content frame and the place derived from it. Not view state: it changes on every scrolled
+    /// frame and must not re-render the transcript.
+    @State private var tracker = ScrollTracker()
+    /// A finger is on the transcript. Resets itself if the gesture is cancelled.
+    @GestureState private var dragging = false
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
@@ -90,6 +98,13 @@ private struct HostedChatContent: View {
     @State private var marker = ConversationScroll.LatestMarker()
     private static let bottomID = "hosted-chat-bottom"
 
+    /// Plain storage for the scroll bookkeeping (see `tracker`).
+    private final class ScrollTracker {
+        var content = CGRect.null
+        var place = ConversationScroll.Place.atEnd
+        var corrections = 0
+    }
+
     var body: some View {
         Group {
             if case .staysOnHost(let kept) = chat.phase {
@@ -97,7 +112,11 @@ private struct HostedChatContent: View {
             } else if chat.phase == .loading && chat.turns.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                // Applied here, outside the transcript's own block, so no gesture sits on or around a card:
+                // it only notes that a finger is on the transcript (`dragging`). iOS 17 has no scroll-phase
+                // callback; a drag that starts on a button still counts, which errs toward "leave it alone".
                 conversation
+                    .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
             }
         }
         .navigationTitle(label)
@@ -307,6 +326,30 @@ private struct HostedChatContent: View {
         return false
     }
 
+    /// The one automatic scroll to the newest content: now, and once more on the next main-queue turn, after
+    /// layout. The second pass is skipped while a finger is on the transcript.
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        DispatchQueue.main.async {
+            if !dragging { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        }
+    }
+
+    /// The content or the viewport moved: work out where the chat stands, follow or stop following, and
+    /// recover from the blank state (scrolled past the end) unless a finger is down.
+    private func refreshPlace(_ proxy: ScrollViewProxy) {
+        let place = ConversationScroll.place(content: tracker.content, visible: visibleArea)
+        let previous = tracker.place
+        tracker.place = place
+        let follows = ConversationScroll.follows(place)
+        if atBottom != follows { atBottom = follows }
+        if place == .atEnd, previous != .atEnd { marker.reachedBottom() }
+        if place == .pastEnd, dragging { return }
+        let step = ConversationScroll.correction(for: place, done: tracker.corrections)
+        tracker.corrections = step.done
+        if step.scroll { scrollToLatest(proxy) }
+    }
+
     private func latestButton(_ proxy: ScrollViewProxy) -> some View {
         Button {
             if reduceMotion {
@@ -333,7 +376,7 @@ private struct HostedChatContent: View {
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {
                     Text(HostedChatCopy.earlierOnHost(host))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -363,16 +406,24 @@ private struct HostedChatContent: View {
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)
-                        .onAppear { atBottom = true; marker.reachedBottom() }
-                        .onDisappear { atBottom = false }
                 }
                 .padding()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    tracker.content = frame
+                    refreshPlace(proxy)
+                }
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area in
+                visibleArea = area
+                refreshPlace(proxy)
+            }
+            .onChange(of: dragging) { _, isDragging in
+                if !isDragging { refreshPlace(proxy) }
+            }
             .environment(\.approvalVisibleArea,
                          ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
                                                         coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)))
@@ -404,13 +455,25 @@ private struct HostedChatContent: View {
             }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
-                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if atBottom { scrollToLatest(proxy) }
+            }
+            // This phone's own message was added: the chat follows, whatever the place was.
+            .onChange(of: actions.messages.count) { old, new in
+                guard new > old else { return }
+                atBottom = true
+                marker.reachedBottom()
+                scrollToLatest(proxy)
+            }
+            // On return to the chat.
+            .onAppear { if atBottom { scrollToLatest(proxy) } }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, atBottom { scrollToLatest(proxy) }
             }
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
                     marker.contentArrived(atBottom: false)
                 }
-                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if atBottom { scrollToLatest(proxy) }
             }
         }
     }
