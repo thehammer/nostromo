@@ -208,8 +208,8 @@ pub fn format_device_list(
             "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
-            "SECURITY".to_string(),
             "BUILD".to_string(),
+            "SECURITY".to_string(),
         ]];
         for d in active.iter().copied() {
             rows.push(vec![
@@ -218,8 +218,8 @@ pub fn format_device_list(
                 tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
-                security_cell(d).to_string(),
                 build_cell(d),
+                security_cell(d).to_string(),
             ]);
         }
         out.push_str(&table(&rows));

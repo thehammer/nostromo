@@ -470,7 +470,7 @@ mod tests {
             device_name: "Hammer's iPhone".into(),
             device_kind: DeviceKind::Iphone,
             action_id: "action-1".into(),
-            client_build: build,
+            client_build: build.map(Box::new),
             image_sources: Vec::new(),
         })
         .expect("a device message has a line")
@@ -664,7 +664,7 @@ mod tests {
             device_name: "Hammer's iPhone".into(),
             device_kind: DeviceKind::Iphone,
             action_id: "action-1".into(),
-            client_build: Some(build("81f40b076db1", "2026-12-10", false)),
+            client_build: Some(Box::new(build("81f40b076db1", "2026-12-10", false))),
             image_sources: vec![ImageSource::Photo],
         })
         .unwrap();

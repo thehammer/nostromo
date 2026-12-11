@@ -1926,7 +1926,7 @@ impl SessionManager {
             device_name: sender.device_name,
             device_kind: sender.device_kind,
             action_id: sender.action_id,
-            client_build: sender.client_build,
+            client_build: sender.client_build.map(Box::new),
             image_sources,
         };
         message.on_outcome = Some(on_outcome);
