@@ -235,7 +235,9 @@ public enum ReplyMarkdown {
                         push(" (" + FoldTextSanitizer.sanitize(url) + ")", style.union(.linkTarget), &out)
                     }
                 case .image(let alt):
-                    push(alt.isEmpty ? "[image]" : "[image: \(alt)]", style.union(.image), &out)
+                    // Foundation gives an image with no alt text one U+FFFC (object replacement character).
+                    let shown = alt.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespaces)
+                    push(shown.isEmpty ? "[image]" : "[image: \(shown)]", style.union(.image), &out)
                 }
             }
         }

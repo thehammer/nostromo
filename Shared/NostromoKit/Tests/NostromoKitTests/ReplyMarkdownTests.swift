@@ -326,12 +326,15 @@ final class ReplyMarkdownTests: XCTestCase {
         XCTAssertEqual(rows.map { $0.cells.map { runText($0.runs) } }, [["apple", "3"], ["pear", "5"]])
     }
 
-    func testARowWithMoreCellsThanTheHeaderGivesTheExtraCellsAnEmptyHeader() {
+    /// Foundation's parser (cmark-gfm) drops a cell past the header's column count before `ReplyMarkdown`
+    /// sees it (PR check run 48783873525), so the spec'd "extra cells get an empty header" cannot happen:
+    /// what remains is still header-labelled and nothing crashes.
+    func testACellPastTheHeaderIsDroppedByTheParserAndTheRestStaysLabelled() {
         let blocks = rich("| a | b |\n|---|---|\n| 1 | 2 | 3 |")
 
         guard case .tableRow(let cells, _, _)? = blocks.first?.kind else { return XCTFail("not a table row: \(blocks)") }
-        XCTAssertEqual(cells.map { runText($0.runs) }, ["1", "2", "3"])
-        XCTAssertEqual(cells.map(\.header), ["a", "b", ""])
+        XCTAssertEqual(cells.map { runText($0.runs) }, ["1", "2"])
+        XCTAssertEqual(cells.map(\.header), ["a", "b"])
     }
 
     func testBoldInATableCellIsKept() {
