@@ -120,7 +120,7 @@ enum BadgeProviders {
     // MARK: Fred
 
     static func fred(mailbox: MailboxSnapshot?, calendar: CalendarSnapshot?, now: Date,
-                     needsYou: NeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
+                     needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
                      zone: TimeZone = .current) -> FocusBadge? {
         if let needsYou {
             return fred(needsYou: needsYou, sources: sources, calendar: calendar, now: now, zone: zone)
@@ -153,7 +153,7 @@ enum BadgeProviders {
     /// The Needs you badge: the pill is the daemon's count, the detail is the worst source's words when a
     /// source is not live or checked (else today's meeting line). An older daemon sends no `needs_you`
     /// and never reaches this.
-    private static func fred(needsYou: NeedsYouSnapshot, sources: [FredSourceStatus],
+    private static func fred(needsYou: FredNeedsYouSnapshot, sources: [FredSourceStatus],
                              calendar: CalendarSnapshot?, now: Date, zone: TimeZone) -> FocusBadge? {
         let worst = needsYou.worst ?? sources.first { !$0.state.isHealthy }
         let worstWords = worst.flatMap { $0.state.isHealthy ? nil : FredStateWording.words($0, in: zone, includesRetry: false) }

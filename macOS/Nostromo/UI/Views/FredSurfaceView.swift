@@ -14,11 +14,11 @@ struct FredSurfaceModel {
     var isConnected: Bool
     /// The daemon's Needs you list and per-source states. An older daemon sends neither: the surface then
     /// keeps its Inbox + Today layout.
-    var needsYou: NeedsYouSnapshot?
+    var needsYou: FredNeedsYouSnapshot?
     var sources: [FredSourceStatus]
 
     init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
-         needsYou: NeedsYouSnapshot? = nil, sources: [FredSourceStatus] = []) {
+         needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = []) {
         self.mailbox = mailbox
         self.calendar = calendar
         self.isConnected = isConnected

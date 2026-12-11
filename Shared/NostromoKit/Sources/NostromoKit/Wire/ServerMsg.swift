@@ -67,7 +67,7 @@ public enum ServerMsg {
 
     /// Broadcast snapshot of Fred's mailbox + calendar state.
     case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
-                   needsYou: NeedsYouSnapshot?, sources: [FredSourceStatus]?)
+                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
 
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
@@ -1154,7 +1154,7 @@ extension ServerMsg {
     private struct PerriStateWrapper:        Decodable { let tag: String; let queue: [PrQueueItem]; let current: PrSnapshot? }
     private struct FredStateWrapper:         Decodable {
         let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
-        let needs_you: NeedsYouSnapshot?; let sources: [FredSourceStatus]?
+        let needs_you: FredNeedsYouSnapshot?; let sources: [FredSourceStatus]?
     }
     private struct TeriStateWrapper:         Decodable { let todos: TeriTodosSnapshot }
     private struct FocusLayoutWrapper:       Decodable { let tag: String; let tree: PaneTree; let focused_pane: String? }

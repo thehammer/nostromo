@@ -117,31 +117,31 @@ final class FredStateWordingTests: XCTestCase {
     }
 
     func testSummaryShowsTheCountWhenEverySourceIsLiveOrChecked() {
-        let needs = NeedsYouSnapshot(rows: (1...4).map { row("m\($0)") }, count: 4, summary: .hasItems)
+        let needs = FredNeedsYouSnapshot(rows: (1...4).map { row("m\($0)") }, count: 4, summary: .hasItems)
         XCTAssertEqual(FredStateWording.summary(needsYou: needs, sources: healthy, in: zone), "Needs you · 4")
     }
 
     func testSummarySaysNothingNeedsYouOnlyWhenTheDaemonSaysClear() {
-        let clear = NeedsYouSnapshot(rows: [], count: 0, summary: .clear)
+        let clear = FredNeedsYouSnapshot(rows: [], count: 0, summary: .clear)
         XCTAssertEqual(FredStateWording.summary(needsYou: clear, sources: healthy, in: zone), "Nothing needs you")
     }
 
     func testSummaryNeverSaysNothingNeedsYouWhenTheDaemonDoesNotKnow() {
-        let unknown = NeedsYouSnapshot(rows: [], count: 0, summary: .unknown)
+        let unknown = FredNeedsYouSnapshot(rows: [], count: 0, summary: .unknown)
         XCTAssertEqual(FredStateWording.summary(needsYou: unknown, sources: healthy, in: zone), "Checking…")
         XCTAssertEqual(FredStateWording.summary(needsYou: nil, sources: healthy, in: zone), "Checking…")
         XCTAssertEqual(FredStateWording.summary(needsYou: nil, sources: [], in: zone), "Checking…")
     }
 
     func testSummaryNamesTheTroubledSourceInsteadOfACount() {
-        let needs = NeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems)
+        let needs = FredNeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems)
         let sources = [status(.mail, .live), status(.calendar, .stale)]
         XCTAssertEqual(FredStateWording.summary(needsYou: needs, sources: sources, in: zone),
                        "Calendar · Not updated since 2:30 pm · Retry")
     }
 
     func testSummaryNeverClaimsNothingNeedsYouWhileASourceIsTroubled() {
-        let clear = NeedsYouSnapshot(rows: [], count: 0, summary: .clear)
+        let clear = FredNeedsYouSnapshot(rows: [], count: 0, summary: .clear)
         let sources = [status(.mail, .signedOut), status(.calendar, .live)]
         XCTAssertEqual(FredStateWording.summary(needsYou: clear, sources: sources, in: zone),
                        "Mail · Sign in to Mail")
@@ -149,14 +149,14 @@ final class FredStateWordingTests: XCTestCase {
 
     func testSummaryUsesTheDaemonsWorstSourceOverTheOrderOfTheSourcesList() {
         let worst = status(.calendar, .signedOut)
-        let needs = NeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems, worst: worst)
+        let needs = FredNeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems, worst: worst)
         let sources = [status(.mail, .stale), worst]
         XCTAssertEqual(FredStateWording.summary(needsYou: needs, sources: sources, in: zone),
                        "Calendar · Sign in to Calendar")
     }
 
     func testSummaryFallsBackToTheFirstTroubledSourceWhenTheDaemonNamesNoWorst() {
-        let needs = NeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems, worst: nil)
+        let needs = FredNeedsYouSnapshot(rows: [row("m1")], count: 1, summary: .hasItems, worst: nil)
         let sources = [status(.mail, .stale), status(.calendar, .signedOut)]
         XCTAssertEqual(FredStateWording.summary(needsYou: needs, sources: sources, in: zone),
                        "Mail · Not updated since 2:30 pm · Retry")

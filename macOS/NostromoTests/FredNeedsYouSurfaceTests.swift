@@ -153,7 +153,7 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
                        edit: (inout [String: Any]) -> Void = { _ in }) throws -> FredSurfaceModel {
         var obj = try fixtureObject()
         edit(&obj)
-        let needs: NeedsYouSnapshot? = legacy ? nil : try decode(NeedsYouSnapshot.self, obj["needs_you"] as Any)
+        let needs: FredNeedsYouSnapshot? = legacy ? nil : try decode(FredNeedsYouSnapshot.self, obj["needs_you"] as Any)
         let sources: [FredSourceStatus] = legacy ? [] : try decode([FredSourceStatus].self, obj["sources"] ?? [])
         return FredSurfaceModel(
             mailbox: try decode(MailboxSnapshot.self, obj["mailbox"] as Any),

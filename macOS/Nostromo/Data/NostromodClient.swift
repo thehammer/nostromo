@@ -211,7 +211,7 @@ enum ServerMsg {
     case perriState(tag: String, queue: [PRQueueItem], current: PRDetail?, jiraSite: String? = nil)
     /// Broadcast snapshot of Fred's mailbox + calendar state.
     case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
-                   needsYou: NeedsYouSnapshot?, sources: [FredSourceStatus]?)
+                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
@@ -3224,7 +3224,7 @@ private struct PerriStateResp: Decodable {
 
 private struct FredStateResp: Decodable {
     let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
-    let needs_you: NeedsYouSnapshot?; let sources: [FredSourceStatus]?
+    let needs_you: FredNeedsYouSnapshot?; let sources: [FredSourceStatus]?
 }
 private struct TeriStateResp: Decodable { let todos: TeriTodosSnapshot }
 

@@ -200,7 +200,7 @@ class AppStore: ObservableObject {
     @Published private(set) var fredMailbox:  MailboxSnapshot?  = nil
     @Published private(set) var fredCalendar: CalendarSnapshot? = nil
     /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
-    @Published private(set) var fredNeedsYou: NeedsYouSnapshot? = nil
+    @Published private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
     @Published private(set) var fredSources: [FredSourceStatus] = []
 
     // Active focus agent tag — set by MainLayout on every focus switch.

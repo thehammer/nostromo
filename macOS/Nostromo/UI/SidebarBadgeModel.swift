@@ -7,7 +7,7 @@ import NostromoKit
 struct BadgeInputs {
     var fredMailbox: MailboxSnapshot?
     var fredCalendar: CalendarSnapshot?
-    var fredNeedsYou: NeedsYouSnapshot? = nil
+    var fredNeedsYou: FredNeedsYouSnapshot? = nil
     var fredSources: [FredSourceStatus] = []
     var teriTodos: TeriTodosSnapshot?
     var motherStatus: MotherStatus

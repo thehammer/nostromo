@@ -71,7 +71,7 @@ enum FredStateWording {
     /// The one-line summary at the top of Fred. All sources live or checked: the count (or "Nothing needs
     /// you"); otherwise the worst source's words prefixed by its name. "Nothing needs you" only when the
     /// daemon says `clear`; an unknown summary with no rows says "Checking…".
-    static func summary(needsYou: NeedsYouSnapshot?, sources: [FredSourceStatus], in zone: TimeZone) -> String {
+    static func summary(needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus], in zone: TimeZone) -> String {
         let unhealthy = sources.filter { !$0.state.isHealthy }
         if let worst = needsYou?.worst ?? unhealthy.first, !worst.state.isHealthy {
             return "\(sourceName(worst.source)) · \(words(worst, in: zone))"

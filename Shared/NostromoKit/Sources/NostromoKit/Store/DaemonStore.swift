@@ -58,7 +58,7 @@ public final class DaemonStore: ObservableObject {
     /// Fred calendar snapshot. Updated by `fred_state` broadcasts; nil until first broadcast.
     @Published public private(set) var fredCalendar: CalendarSnapshot? = nil
     /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
-    @Published public private(set) var fredNeedsYou: NeedsYouSnapshot? = nil
+    @Published public private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
     @Published public private(set) var fredSources: [FredSourceStatus] = []
 
     /// Latest Teri todos snapshot. Updated by `teri_state` broadcasts.

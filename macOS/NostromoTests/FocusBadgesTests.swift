@@ -238,11 +238,11 @@ final class FocusBadgesTests: XCTestCase {
 
     private let chicago = TimeZone(identifier: "America/Chicago")!
 
-    private func needsYou(count: Int, summary: NeedsYouSummary = .hasItems, worst: FredSourceStatus? = nil) -> NeedsYouSnapshot {
+    private func needsYou(count: Int, summary: NeedsYouSummary = .hasItems, worst: FredSourceStatus? = nil) -> FredNeedsYouSnapshot {
         let rows = (0..<min(count, 3)).map {
             NeedsYouRow(id: "mail:m\($0)", source: .mail, kind: .unreadMail, title: "Message \($0)")
         }
-        return NeedsYouSnapshot(rows: rows, count: count, summary: summary, worst: worst)
+        return FredNeedsYouSnapshot(rows: rows, count: count, summary: summary, worst: worst)
     }
 
     private var healthySources: [FredSourceStatus] {
@@ -255,7 +255,7 @@ final class FocusBadgesTests: XCTestCase {
         FredSourceStatus(source: .mail, state: .stale, checkedAt: now.addingTimeInterval(-30 * 60))
     }
 
-    private func fredNeeds(_ needs: NeedsYouSnapshot?, sources: [FredSourceStatus], mailbox: MailboxSnapshot? = nil,
+    private func fredNeeds(_ needs: FredNeedsYouSnapshot?, sources: [FredSourceStatus], mailbox: MailboxSnapshot? = nil,
                            calendar: CalendarSnapshot? = nil) -> FocusBadge? {
         BadgeProviders.fred(mailbox: mailbox, calendar: calendar, now: now, needsYou: needs,
                             sources: sources, zone: chicago)

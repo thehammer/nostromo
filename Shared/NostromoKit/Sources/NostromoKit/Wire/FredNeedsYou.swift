@@ -150,7 +150,7 @@ public enum NeedsYouSummary: String, Codable, Equatable {
     }
 }
 
-public struct NeedsYouSnapshot: Codable, Equatable {
+public struct FredNeedsYouSnapshot: Codable, Equatable {
     /// Already in the daemon's order; the apps never re-sort or filter.
     public let rows: [NeedsYouRow]
     public let count: Int
