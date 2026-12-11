@@ -3230,6 +3230,9 @@ mod tests {
             agent_problems: None,
             activity_epoch: None,
             last_problem: None,
+            progress_epoch: Some(format!("{:016x}", tag.len() as u64 * 0x1111)),
+            reply_seq: Some(2),
+            activity_seq: Some(9),
         };
         let tags = tags_with("cody-core-1");
         let ServerMsg::SessionListResp { sessions, .. } = redact_for_network(
@@ -3250,6 +3253,16 @@ mod tests {
             sessions.iter().map(|s| s.tag.as_str()).collect::<Vec<_>>(),
             vec!["cody-ok"]
         );
+        // The kept row's counters ride along; a withheld session's never do.
+        assert_eq!(sessions[0].reply_seq, Some(2));
+        assert_eq!(sessions[0].activity_seq, Some(9));
+        let json = serde_json::to_string(&sessions).unwrap();
+        for withheld in ["fred", "cody-core-1", "renamed"] {
+            let epoch = format!("{:016x}", withheld.len() as u64 * 0x1111);
+            if epoch != sessions[0].progress_epoch.clone().unwrap() {
+                assert!(!json.contains(&epoch), "{withheld}'s epoch leaked: {json}");
+            }
+        }
     }
 
     #[test]
@@ -7037,6 +7050,9 @@ mod huey_surface_tests {
             agent_problems: None,
             activity_epoch: None,
             last_problem: None,
+            progress_epoch: None,
+            reply_seq: None,
+            activity_seq: None,
         };
         let tags = SensitiveTags::in_memory();
         let ServerMsg::SessionListResp { sessions, .. } = redact_for_network(

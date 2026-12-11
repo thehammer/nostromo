@@ -641,6 +641,9 @@ impl ManagedSession {
             agent_problems: Some(activity.agent_problems),
             activity_epoch: Some(activity.epoch),
             last_problem: activity.last_problem,
+            progress_epoch: Some(activity.progress.epoch),
+            reply_seq: Some(activity.progress.reply_seq),
+            activity_seq: Some(activity.progress.activity_seq),
         }
     }
 }
@@ -4123,6 +4126,10 @@ fn route_control_request(
     request: &serde_json::Value,
 ) {
     let id = serde_json::Value::String(request_id.to_owned());
+    if subtype == "can_use_tool" {
+        // An approval being asked is transcript-visible activity.
+        shared.activity.note_activity();
+    }
     if subtype != "can_use_tool" {
         warn!(
             tag,

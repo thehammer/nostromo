@@ -58,6 +58,9 @@ fn session_info(bridge: Option<bool>) -> SessionInfo {
         agent_problems: None,
         activity_epoch: None,
         last_problem: None,
+        progress_epoch: None,
+        reply_seq: None,
+        activity_seq: None,
     }
 }
 

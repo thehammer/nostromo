@@ -1697,6 +1697,9 @@ async fn a_resumed_sensitive_conversation_is_sensitive_to_a_network_peer_from_it
         agent_problems: None,
         activity_epoch: None,
         last_problem: None,
+        progress_epoch: None,
+        reply_seq: None,
+        activity_seq: None,
     };
     let ServerMsg::SessionListResp { sessions, .. } = redact_for_network(
         ServerMsg::SessionListResp {

@@ -1534,6 +1534,42 @@ fn work_egress_a_sensitive_agent_is_dropped_from_the_focus_and_session_lists() {
 }
 
 #[test]
+fn work_egress_session_rows_keep_progress_counters_only_for_ordinary_sessions() {
+    // The work profile publishes session rows as metadata (state, alive, a
+    // pseudonymous tag), so sequence numbers and an opaque epoch ride along;
+    // a withheld (sensitive) session sends no row and therefore no counters.
+    let tags = sensitive_tags();
+    let row = |tag: &str, epoch: &str| {
+        json!({"tag": tag, "agent_name": "cody", "view_name": "v", "alive": true,
+               "remote_control": false, "state": "idle", "progress_epoch": epoch,
+               "reply_seq": 3, "activity_seq": 11})
+    };
+    let msg = frame(
+        json!({"type": "session_list_resp", "host": HOST, "sessions": [
+            row("work-secret-1", "00000000deadbeef"),
+            row("cody-ABCD1234", "3fa91c07d25be864"),
+            row("cody-EFGH5678", "NOT-HEX-SECRET-TEXT"),
+        ]}),
+    );
+    let out = serde_json::to_value(redact_with_tags(msg, &KEY, &tags).unwrap()).unwrap();
+    let text = out.to_string();
+    assert!(
+        !text.contains("deadbeef"),
+        "the withheld session's epoch leaked: {text}"
+    );
+    assert!(!text.contains("SECRET"), "{text}");
+    let rows = out["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!(rows[0]["progress_epoch"], "3fa91c07d25be864");
+    assert_eq!(rows[0]["reply_seq"], 3);
+    assert_eq!(rows[0]["activity_seq"], 11);
+    // A malformed epoch is not forwarded, and its counters go with it.
+    for k in ["progress_epoch", "reply_seq", "activity_seq"] {
+        assert!(rows[1].get(k).is_none(), "{k}: {text}");
+    }
+}
+
+#[test]
 fn work_egress_a_sensitive_job_is_dropped_from_the_job_list() {
     let tags = sensitive_tags();
     let mut sensitive = marker_job();

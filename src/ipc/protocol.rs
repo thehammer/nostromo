@@ -507,6 +507,21 @@ pub struct SessionInfo {
     /// until the first one.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_problem: Option<ProblemKind>,
+    /// `session_progress_v1`: opaque, 16 lowercase hex, random; chosen when the
+    /// daemon starts tracking this session's progress counters. A different
+    /// value means the counters restarted: never compare numbers across epochs.
+    /// Absent when unknown and from older daemons.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub progress_epoch: Option<String>,
+    /// Completed assistant replies since `progress_epoch` began (a turn that
+    /// ended, not stopped, with main-thread assistant text). Sequence number
+    /// only; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reply_seq: Option<u64>,
+    /// Coarse transcript-visible activity since `progress_epoch` began, moving
+    /// at most once per second. `activity_seq >= reply_seq` is not guaranteed.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub activity_seq: Option<u64>,
 }
 
 /// Daemon-serveable projection of a Mac-side `Focus`. No absolute filesystem
@@ -1232,6 +1247,12 @@ pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
 pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
+
+/// The optional capability advertised in `Welcome.features`: this daemon fills
+/// `SessionInfo`'s `progress_epoch`, `reply_seq` and `activity_seq` for the
+/// sessions it hosts. A reader draws markers only when this is announced AND the
+/// row carries the fields (a satellite on an older daemon sends none).
+pub const FEATURE_SESSION_PROGRESS: &str = "session_progress_v1";
 
 /// The optional capability advertised in `Welcome.features`: for a paired
 /// device, every conversation frame this daemon sends for a session it hosts
@@ -5651,6 +5672,9 @@ mod tests {
                 agent_problems: None,
                 activity_epoch: None,
                 last_problem: None,
+                progress_epoch: None,
+                reply_seq: None,
+                activity_seq: None,
             }],
             host: None,
         });
@@ -6591,6 +6615,9 @@ mod tests {
                 agent_problems: None,
                 activity_epoch: None,
                 last_problem: None,
+                progress_epoch: None,
+                reply_seq: None,
+                activity_seq: None,
             }],
             host: None,
         });
@@ -6611,6 +6638,9 @@ mod tests {
                 agent_problems: None,
                 activity_epoch: None,
                 last_problem: None,
+                progress_epoch: None,
+                reply_seq: None,
+                activity_seq: None,
             }],
             host: None,
         });

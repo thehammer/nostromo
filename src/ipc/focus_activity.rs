@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +91,24 @@ pub struct ActivitySnapshot {
     pub agent_messages: u64,
     pub agent_problems: u64,
     pub last_problem: Option<ProblemKind>,
+    pub progress: ProgressSnapshot,
+}
+
+/// The `session_progress_v1` counters (see [`FocusActivity`]): metadata only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    /// 16 lowercase hex, random; a different value means "do not compare".
+    pub epoch: String,
+    pub reply_seq: u64,
+    pub activity_seq: u64,
+}
+
+/// `activity_seq` moves at most once per this long per session.
+pub const ACTIVITY_COALESCE: Duration = Duration::from_secs(1);
+
+/// A random 16-hex progress epoch.
+fn new_progress_epoch() -> String {
+    Uuid::new_v4().simple().to_string()[..16].to_owned()
 }
 
 struct Counters {
@@ -100,6 +119,11 @@ struct Counters {
     messages: u64,
     problems: u64,
     last_problem: Option<ProblemKind>,
+    progress_epoch: String,
+    reply_seq: u64,
+    activity_seq: u64,
+    /// When `activity_seq` last moved (the coalescing window's start).
+    last_activity: Option<Instant>,
 }
 
 impl Counters {
@@ -111,6 +135,10 @@ impl Counters {
             messages: 0,
             problems: 0,
             last_problem: None,
+            progress_epoch: new_progress_epoch(),
+            reply_seq: 0,
+            activity_seq: 0,
+            last_activity: None,
         }
     }
 }
@@ -124,14 +152,31 @@ impl Counters {
 /// it is made again, with the counters back at zero, when the focus's Claude
 /// session id changes ([`FocusActivity::bind_session`]: a fresh conversation, a
 /// stale id replaced). Within an epoch the counters never decrease.
+///
+/// **Progress counters** (`session_progress_v1`): `reply_seq` counts completed
+/// assistant replies, `activity_seq` counts coarse transcript-visible activity
+/// (coalesced to one step per [`ACTIVITY_COALESCE`], measured on the injected
+/// clock: events inside the window are dropped, not deferred). They are NOT
+/// persisted: a daemon restart, clean or a crash, makes a new tracker and so a
+/// new `progress_epoch` with both at 0, and the reader does not compare across
+/// epochs. Nothing is written to disk, so a crash and a clean exit behave the
+/// same by construction. Sequence numbers only: no wall-clock time is kept
+/// beyond the in-memory `Instant` used for coalescing.
 pub struct FocusActivity {
     inner: Mutex<Counters>,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
 }
 
 impl FocusActivity {
     pub fn new(session_id: &str) -> Self {
+        Self::with_clock(session_id, Box::new(Instant::now))
+    }
+
+    /// As [`Self::new`], with the clock the activity coalescing reads.
+    pub fn with_clock(session_id: &str, clock: Box<dyn Fn() -> Instant + Send + Sync>) -> Self {
         Self {
             inner: Mutex::new(Counters::fresh(session_id)),
+            clock,
         }
     }
 
@@ -153,6 +198,35 @@ impl FocusActivity {
             agent_messages: c.messages,
             agent_problems: c.problems,
             last_problem: c.last_problem,
+            progress: ProgressSnapshot {
+                epoch: c.progress_epoch.clone(),
+                reply_seq: c.reply_seq,
+                activity_seq: c.activity_seq,
+            },
+        }
+    }
+
+    /// A completed assistant reply: `reply_seq` always moves (never coalesced).
+    pub(crate) fn note_reply(&self) {
+        {
+            let mut c = self.lock();
+            c.reply_seq = c.reply_seq.saturating_add(1);
+        }
+        self.note_activity();
+    }
+
+    /// Transcript-visible activity (a turn starting, a tool step, a reply, an
+    /// approval being asked). Moves `activity_seq` unless it already moved
+    /// within [`ACTIVITY_COALESCE`].
+    pub(crate) fn note_activity(&self) {
+        let now = (self.clock)();
+        let mut c = self.lock();
+        let due = c
+            .last_activity
+            .is_none_or(|t| now.saturating_duration_since(t) >= ACTIVITY_COALESCE);
+        if due {
+            c.activity_seq = c.activity_seq.saturating_add(1);
+            c.last_activity = Some(now);
         }
     }
 
@@ -249,6 +323,21 @@ impl ActivityTally {
     /// One stdout line and what `parse_line` made of it, before the transcript
     /// takes it in. `raw` is only inspected for markers, never kept.
     pub fn on_line(&mut self, raw: &str, parsed: &ParsedLine) {
+        // A main-thread tool step is activity (a subagent's is not).
+        if let ParsedLine::Blocks {
+            blocks,
+            parent_tool_use_id: None,
+            ..
+        } = parsed
+        {
+            if self.open
+                && blocks
+                    .iter()
+                    .any(|b| matches!(b, TurnBlock::ToolCall { .. }))
+            {
+                self.sink.note_activity();
+            }
+        }
         match parsed {
             // The main agent's blocks. A user line's blocks (tool results) have
             // no text, and a subagent's carry a parent id.
@@ -288,6 +377,7 @@ impl ActivityTally {
                 self.open = false;
             }
             TurnDelta::TurnStarted { .. } => {
+                self.sink.note_activity();
                 self.open = true;
                 self.messages = 0;
                 self.hint = None;
@@ -303,6 +393,12 @@ impl ActivityTally {
                     return;
                 }
                 self.sink.note_turn();
+                // A reply: the turn ran to its end (not stopped) with at least
+                // one main-thread assistant text message. A notice turn with
+                // no reply, a silent tool-only turn and a stopped turn are not.
+                if self.messages > 0 {
+                    self.sink.note_reply();
+                }
                 let problem = if auth_failed.is_some() {
                     Some(ProblemKind::LoginHold)
                 } else if let Some(hint) = self.hint {

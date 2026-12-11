@@ -61,6 +61,77 @@ fn session(with_activity: bool) -> SessionInfo {
         agent_problems: with_activity.then_some(3),
         activity_epoch: with_activity.then(|| "0b6c1c1e-3f0a-4d7e-8f21-6a1b2c3d4e5f".to_owned()),
         last_problem: with_activity.then_some(ProblemKind::NoText),
+        progress_epoch: None,
+        reply_seq: None,
+        activity_seq: None,
+    }
+}
+
+fn progress_session() -> SessionInfo {
+    SessionInfo {
+        progress_epoch: Some("3fa91c07d25be864".into()),
+        reply_seq: Some(4),
+        activity_seq: Some(19),
+        ..session(false)
+    }
+}
+
+const PROGRESS_KEYS: [&str; 3] = ["progress_epoch", "reply_seq", "activity_seq"];
+
+#[test]
+fn a_session_list_with_progress_matches_its_golden_file() {
+    let text = check_golden(
+        "session-list-with-progress.json",
+        &list(vec![progress_session()]),
+    );
+    let s = first_session(&text);
+    assert_eq!(s["progress_epoch"], "3fa91c07d25be864");
+    assert_eq!(s["reply_seq"], 4);
+    assert_eq!(s["activity_seq"], 19);
+}
+
+#[test]
+fn the_progress_frame_decodes_back_and_an_older_shape_decodes_with_none() {
+    let path = fixture_path("session-list-with-progress.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let ServerMsg::SessionListResp { sessions, .. } = serde_json::from_str(&text).unwrap() else {
+        panic!("a session_list_resp");
+    };
+    assert_eq!(
+        sessions[0].progress_epoch.as_deref(),
+        Some("3fa91c07d25be864")
+    );
+    assert_eq!(
+        (sessions[0].reply_seq, sessions[0].activity_seq),
+        (Some(4), Some(19))
+    );
+    // An older daemon's frame (no progress keys) still decodes, all unknown.
+    let old =
+        std::fs::read_to_string(fixture_path("frame-session-list-with-activity.json")).unwrap();
+    let ServerMsg::SessionListResp { sessions, .. } = serde_json::from_str(&old).unwrap() else {
+        panic!("a session_list_resp");
+    };
+    assert_eq!(
+        (
+            &sessions[0].progress_epoch,
+            sessions[0].reply_seq,
+            sessions[0].activity_seq
+        ),
+        (&None, None, None)
+    );
+    // And an older app ignores the keys.
+    let old_app: OldList = serde_json::from_str(&text).expect("an older build decodes the frame");
+    assert_eq!(old_app.sessions[0].tag, "cody-fixture");
+    for key in PROGRESS_KEYS {
+        assert!(first_session(&text).get(key).is_some());
+    }
+}
+
+#[test]
+fn a_session_without_progress_serialises_none_of_the_progress_keys() {
+    let v = serde_json::to_value(session(false)).unwrap();
+    for key in PROGRESS_KEYS {
+        assert!(v.get(key).is_none(), "{key} must be absent when unknown");
     }
 }
 
@@ -318,6 +389,10 @@ fn the_welcome_a_local_peer_receives_advertises_focus_activity_and_the_protocol_
         assert_eq!(protocol_version, PROTOCOL_VERSION);
         assert!(
             features.iter().any(|f| f == "focus_activity_v1"),
+            "{features:?}"
+        );
+        assert!(
+            features.iter().any(|f| f == "session_progress_v1"),
             "{features:?}"
         );
         mgr.lock().unwrap().kill_all_on_shutdown();

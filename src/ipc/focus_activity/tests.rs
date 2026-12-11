@@ -11,7 +11,12 @@
 //!   while a turn is open; never tool-only, thinking-only, subagent, synthetic
 //!   or user-role lines; partial `stream_event` lines are ignored;
 //! * problem: at most one per turn, by kind, the newest as `last_problem`;
-//! * a replayed transcript counts nothing; a changed session id is a new epoch.
+//! * a replayed transcript counts nothing; a changed session id is a new epoch;
+//! * progress counters (`session_progress_v1`): `reply_seq` moves once per
+//!   uninterrupted turn that had a main-thread text reply, `activity_seq` moves
+//!   on a turn start, a main-thread tool step and a reply, at most once per
+//!   `ACTIVITY_COALESCE` on an injected clock, and the progress epoch is fresh
+//!   for every tracker and every new session id.
 //!
 //! All text here is fake.
 
@@ -32,9 +37,36 @@ struct Rig {
     auth: TurnAuthTracker,
 }
 
+/// A clock the test advances by hand: no wall clock, no sleeping.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<Instant>>);
+
+impl TestClock {
+    fn new() -> Self {
+        TestClock(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap() += by;
+    }
+
+    fn reader(&self) -> Box<dyn Fn() -> Instant + Send + Sync> {
+        let shared = Arc::clone(&self.0);
+        Box::new(move || *shared.lock().unwrap())
+    }
+}
+
 impl Rig {
     fn new() -> Self {
-        let activity = Arc::new(FocusActivity::new("sid-1"));
+        Self::around(Arc::new(FocusActivity::new("sid-1")))
+    }
+
+    /// A rig whose activity coalescing reads `clock`.
+    fn with_clock(clock: &TestClock) -> Self {
+        Self::around(Arc::new(FocusActivity::with_clock("sid-1", clock.reader())))
+    }
+
+    fn around(activity: Arc<FocusActivity>) -> Self {
         let mut transcript = SessionTranscript::new();
         transcript.set_live(true);
         Rig {
@@ -79,6 +111,12 @@ impl Rig {
 
     fn snap(&self) -> ActivitySnapshot {
         self.activity.snapshot()
+    }
+
+    /// `(reply_seq, activity_seq)` now.
+    fn progress(&self) -> (u64, u64) {
+        let p = self.snap().progress;
+        (p.reply_seq, p.activity_seq)
     }
 }
 
@@ -840,4 +878,501 @@ fn problem_kinds_are_snake_case_on_the_wire_and_round_trip() {
 fn a_kind_a_newer_daemon_added_decodes_as_unknown() {
     let kind: ProblemKind = serde_json::from_str("\"from_the_future\"").unwrap();
     assert_eq!(kind, Unknown);
+}
+
+// ── session progress: reply_seq ───────────────────────────────────────────────
+
+fn replies(lines: &[String]) -> u64 {
+    run(lines).progress.reply_seq
+}
+
+/// A subagent's tool call, tagged the way the CLI tags it.
+fn subagent_tool() -> String {
+    json!({"type": "assistant", "parent_tool_use_id": "toolu_sub", "isSidechain": true,
+           "message": {"role": "assistant", "model": "claude-haiku-4-5",
+                       "content": [tool_use("toolu_s1")]}})
+    .to_string()
+}
+
+/// A local slash command's live record (`/model`): the CLI answers itself.
+fn local_command_record() -> Vec<String> {
+    vec![
+        json!({"type": "assistant", "parent_tool_use_id": null,
+               "local_command_source": "<local-command-stdout>Set model to fake</local-command-stdout>",
+               "local_command_run": {"command": "model", "args": "fake"},
+               "message": {"model": "<synthetic>", "role": "assistant",
+                           "content": [text("Set model to fake")]}})
+        .to_string(),
+        json!({"type": "result", "subtype": "success", "is_error": false, "duration_ms": 0,
+               "num_turns": 0, "total_cost_usd": 0})
+        .to_string(),
+    ]
+}
+
+#[test]
+fn one_turn_that_ends_with_a_text_reply_is_one_reply() {
+    assert_eq!(
+        replies(&[typed("hi"), assistant_text("hello"), ok_result()]),
+        1
+    );
+}
+
+#[test]
+fn two_turns_each_with_a_reply_are_two_replies() {
+    assert_eq!(
+        replies(&[
+            typed("one"),
+            assistant_text("first answer"),
+            ok_result(),
+            typed("two"),
+            assistant_text("second answer"),
+            ok_result(),
+        ]),
+        2
+    );
+}
+
+#[test]
+fn a_reply_is_not_counted_until_its_turn_has_ended() {
+    let mut rig = Rig::new();
+    rig.feed_all(&[typed("hi"), assistant_text("hello")]);
+    assert_eq!(rig.snap().progress.reply_seq, 0, "the turn is still open");
+    rig.feed(&ok_result());
+    assert_eq!(rig.snap().progress.reply_seq, 1);
+}
+
+#[test]
+fn a_turn_with_several_assistant_messages_is_still_one_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            assistant_text("first"),
+            assistant_tool(),
+            tool_result_line(),
+            assistant_text("second"),
+            assistant(vec![text("third a"), text("third b")]),
+            ok_result(),
+        ]),
+        1
+    );
+}
+
+#[test]
+fn a_merged_frame_turn_with_a_reply_is_one_reply() {
+    let boundary = "0123456789abcdef0123456789abcdef";
+    let envelope = crate::ipc::session_manager::merge::build_envelope(
+        boundary,
+        &["oh and backfill", "use the new column"],
+    );
+    assert_eq!(
+        replies(&[typed(&envelope), assistant_text("did both"), ok_result()]),
+        1,
+        "two typed messages answered by one turn are one reply"
+    );
+}
+
+#[test]
+fn a_turn_stopped_with_no_output_is_not_a_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            INTERRUPT.to_owned(),
+            error_result("interrupted by operator")
+        ]),
+        0
+    );
+}
+
+#[test]
+fn a_turn_stopped_after_it_had_already_replied_is_not_counted_as_a_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            assistant_text("here is a partial answer"),
+            INTERRUPT.to_owned(),
+            error_result("interrupted by operator"),
+        ]),
+        0
+    );
+}
+
+#[test]
+fn a_reply_after_an_earlier_stopped_turn_still_counts() {
+    assert_eq!(
+        replies(&[
+            typed("first"),
+            assistant_text("partial"),
+            INTERRUPT.to_owned(),
+            error_result("interrupted by operator"),
+            typed("second"),
+            assistant_text("done"),
+            ok_result(),
+        ]),
+        1
+    );
+}
+
+#[test]
+fn an_injected_notice_turn_the_agent_does_not_answer_is_not_a_reply() {
+    let notices = [
+        ("mother job notice", notice_mother()),
+        ("task wake", notice_wake()),
+        ("peer message", notice_peer()),
+        ("terminal follow notice", notice_terminal()),
+    ];
+    for (what, notice) in notices {
+        assert_eq!(
+            replies(&[notice, ok_result()]),
+            0,
+            "{what}: the notice's own text is not a reply"
+        );
+    }
+}
+
+#[test]
+fn an_injected_notice_turn_the_agent_answers_in_text_is_a_reply() {
+    assert_eq!(
+        replies(&[notice_wake(), assistant_text("noted"), ok_result()]),
+        1
+    );
+}
+
+#[test]
+fn a_tool_only_turn_is_not_a_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            assistant_tool(),
+            tool_result_line(),
+            ok_result()
+        ]),
+        0
+    );
+}
+
+#[test]
+fn a_thinking_only_turn_is_not_a_reply() {
+    assert_eq!(
+        replies(&[typed("hi"), assistant(vec![thinking()]), ok_result()]),
+        0
+    );
+}
+
+#[test]
+fn a_turn_where_only_a_subagent_wrote_text_is_not_a_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            assistant_tool(),
+            subagent_text("sub says hi"),
+            sidechain_text("sidechain says hi"),
+            tool_result_line(),
+            ok_result(),
+        ]),
+        0
+    );
+}
+
+#[test]
+fn a_local_slash_command_record_is_not_a_reply() {
+    assert_eq!(replies(&local_command_record()), 0);
+}
+
+#[test]
+fn a_turn_that_only_got_the_clis_synthetic_api_error_text_is_not_a_reply() {
+    assert_eq!(
+        replies(&[
+            typed("hi"),
+            synthetic("unknown", "Something went wrong upstream"),
+            error_result("failed"),
+        ]),
+        0
+    );
+}
+
+#[test]
+fn a_result_with_no_turn_open_is_not_a_reply() {
+    assert_eq!(replies(&[assistant_text("stray"), ok_result()]), 0);
+}
+
+#[test]
+fn a_resumed_session_counts_only_the_live_reply_after_its_replay() {
+    let mut rig = Rig::new();
+    rig.transcript = transcript_from_jsonl(SCROLLBACK, 1000);
+    rig.transcript.set_live(true);
+    assert_eq!(rig.progress(), (0, 0), "a rebuilt history moves nothing");
+    rig.feed_all(&[typed("hi"), assistant_text("hello"), ok_result()]);
+    assert_eq!(
+        rig.progress(),
+        (1, 1),
+        "one live turn: one reply, one burst of activity"
+    );
+}
+
+// ── session progress: activity_seq ────────────────────────────────────────────
+
+#[test]
+fn a_turn_starting_moves_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    assert_eq!(rig.progress(), (0, 0));
+    rig.feed(&typed("hi"));
+    assert_eq!(rig.progress(), (0, 1));
+}
+
+#[test]
+fn a_main_thread_tool_step_moves_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed(&typed("hi"));
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 2));
+}
+
+#[test]
+fn a_reply_moves_activity_when_its_turn_ends() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed_all(&[typed("hi"), assistant_text("hello")]);
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed(&ok_result());
+    assert_eq!(rig.progress(), (1, 2));
+}
+
+#[test]
+fn a_subagents_steps_do_not_move_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed_all(&[typed("hi"), assistant_tool()]);
+    assert_eq!(rig.progress(), (0, 1));
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed_all(&[
+        subagent_tool(),
+        subagent_text("sub says hi"),
+        sidechain_text("sidechain says hi"),
+    ]);
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed(&subagent_tool());
+    assert_eq!(rig.progress(), (0, 1));
+}
+
+#[test]
+fn a_tool_result_coming_back_does_not_move_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed_all(&[typed("hi"), assistant_tool()]);
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed(&tool_result_line());
+    assert_eq!(rig.progress(), (0, 1));
+}
+
+#[test]
+fn a_turn_that_ends_with_no_reply_does_not_move_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed_all(&[typed("hi"), assistant_tool(), tool_result_line()]);
+    assert_eq!(rig.progress(), (0, 1));
+    clock.advance(ACTIVITY_COALESCE * 5);
+    rig.feed(&ok_result());
+    assert_eq!(rig.progress(), (0, 1));
+}
+
+#[test]
+fn a_tool_step_outside_any_turn_does_not_move_activity() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 0));
+}
+
+#[test]
+fn a_burst_of_events_in_one_instant_moves_activity_once_but_counts_every_reply() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    // Two whole turns, with tool steps, all at the same instant.
+    rig.feed_all(&[
+        typed("one"),
+        assistant_tool(),
+        tool_result_line(),
+        assistant_tool(),
+        tool_result_line(),
+        assistant_text("first answer"),
+        ok_result(),
+        typed("two"),
+        assistant_tool(),
+        tool_result_line(),
+        assistant_text("second answer"),
+        ok_result(),
+    ]);
+    assert_eq!(
+        rig.progress(),
+        (2, 1),
+        "replies are never coalesced; activity is one step for the burst"
+    );
+}
+
+#[test]
+fn activity_moves_again_for_the_first_event_after_the_window() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed_all(&[typed("hi"), assistant_tool(), assistant_tool()]);
+    assert_eq!(rig.progress(), (0, 1));
+    clock.advance(ACTIVITY_COALESCE);
+    rig.feed_all(&[assistant_tool(), assistant_tool()]);
+    assert_eq!(rig.progress(), (0, 2), "one step for the second burst");
+    clock.advance(ACTIVITY_COALESCE * 3);
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 3));
+}
+
+#[test]
+fn activity_does_not_move_for_an_event_just_inside_the_window() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed(&typed("hi"));
+    clock.advance(ACTIVITY_COALESCE - Duration::from_millis(1));
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 1));
+}
+
+#[test]
+fn an_event_inside_the_window_is_dropped_not_deferred_and_does_not_restart_the_window() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    rig.feed(&typed("hi"));
+    clock.advance(Duration::from_millis(600));
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 1), "dropped");
+    clock.advance(Duration::from_millis(600));
+    // 1.2 s after the step that moved it, though only 0.6 s after the dropped one.
+    rig.feed(&assistant_tool());
+    assert_eq!(rig.progress(), (0, 2));
+}
+
+#[test]
+fn an_approval_being_asked_moves_activity_on_the_same_coalescing_rule() {
+    let clock = TestClock::new();
+    let a = FocusActivity::with_clock("sid-1", clock.reader());
+    a.note_activity();
+    assert_eq!(a.snapshot().progress.activity_seq, 1);
+    a.note_activity();
+    a.note_activity();
+    assert_eq!(
+        a.snapshot().progress.activity_seq,
+        1,
+        "a burst in one instant"
+    );
+    clock.advance(ACTIVITY_COALESCE - Duration::from_millis(1));
+    a.note_activity();
+    assert_eq!(
+        a.snapshot().progress.activity_seq,
+        1,
+        "just under the window"
+    );
+    clock.advance(Duration::from_millis(1));
+    a.note_activity();
+    assert_eq!(
+        a.snapshot().progress.activity_seq,
+        2,
+        "the window has passed"
+    );
+    assert_eq!(
+        a.snapshot().progress.reply_seq,
+        0,
+        "activity is not a reply"
+    );
+}
+
+#[test]
+fn the_counters_never_decrease_through_a_mixed_session() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    let mut last = rig.progress();
+    for _ in 0..3 {
+        for line in mixed_session() {
+            rig.feed(&line);
+            clock.advance(Duration::from_millis(400));
+            let now = rig.progress();
+            assert!(now.0 >= last.0 && now.1 >= last.1, "{last:?} -> {now:?}");
+            last = now;
+        }
+    }
+    assert!(last.0 > 0 && last.1 > 0);
+}
+
+// ── session progress: epoch ───────────────────────────────────────────────────
+
+fn is_progress_epoch(epoch: &str) -> bool {
+    epoch.len() == 16
+        && epoch
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+#[test]
+fn a_new_tracker_starts_progress_at_zero_with_a_16_lowercase_hex_epoch() {
+    let p = FocusActivity::new("sid-1").snapshot().progress;
+    assert!(is_progress_epoch(&p.epoch), "epoch: {:?}", p.epoch);
+    assert_eq!((p.reply_seq, p.activity_seq), (0, 0));
+}
+
+#[test]
+fn the_progress_epoch_is_stable_while_the_counters_move() {
+    let clock = TestClock::new();
+    let mut rig = Rig::with_clock(&clock);
+    let epoch = rig.snap().progress.epoch;
+    assert_eq!(rig.snap().progress.epoch, epoch);
+    for _ in 0..3 {
+        rig.feed_all(&[typed("hi"), assistant_text("hello"), ok_result()]);
+        clock.advance(ACTIVITY_COALESCE * 2);
+        assert_eq!(rig.snap().progress.epoch, epoch);
+    }
+    assert_eq!(rig.progress().0, 3);
+}
+
+#[test]
+fn a_restarted_daemons_tracker_has_a_different_epoch_and_counts_from_zero() {
+    let clock = TestClock::new();
+    let mut before = Rig::with_clock(&clock);
+    before.feed_all(&[typed("hi"), assistant_text("hello"), ok_result()]);
+    let old = before.snap().progress;
+    assert_eq!(old.reply_seq, 1);
+    // Nothing is persisted, so a restart (clean or a crash) is a new tracker.
+    let after = FocusActivity::with_clock("sid-1", clock.reader())
+        .snapshot()
+        .progress;
+    assert_ne!(after.epoch, old.epoch);
+    assert!(is_progress_epoch(&after.epoch));
+    assert_eq!((after.reply_seq, after.activity_seq), (0, 0));
+}
+
+#[test]
+fn binding_the_same_session_id_keeps_the_progress_epoch_and_counters() {
+    let clock = TestClock::new();
+    let a = FocusActivity::with_clock("sid-1", clock.reader());
+    a.note_reply();
+    let before = a.snapshot().progress;
+    assert_eq!((before.reply_seq, before.activity_seq), (1, 1));
+    a.bind_session("sid-1");
+    assert_eq!(a.snapshot().progress, before);
+}
+
+#[test]
+fn binding_another_session_id_starts_a_new_progress_epoch_at_zero() {
+    let clock = TestClock::new();
+    let a = FocusActivity::with_clock("sid-1", clock.reader());
+    a.note_reply();
+    let old = a.snapshot().progress;
+    a.bind_session("sid-2");
+    let fresh = a.snapshot().progress;
+    assert_ne!(fresh.epoch, old.epoch);
+    assert!(is_progress_epoch(&fresh.epoch));
+    assert_eq!((fresh.reply_seq, fresh.activity_seq), (0, 0));
+    // The new epoch starts a new coalescing window too: the first event moves it.
+    a.note_activity();
+    assert_eq!(a.snapshot().progress.activity_seq, 1);
+    // Binding the new id again changes nothing.
+    a.bind_session("sid-2");
+    assert_eq!(a.snapshot().progress.activity_seq, 1);
 }

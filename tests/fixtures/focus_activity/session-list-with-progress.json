@@ -1,0 +1,17 @@
+{
+  "type": "session_list_resp",
+  "sessions": [
+    {
+      "tag": "cody-fixture",
+      "agent_name": "cody",
+      "view_name": "Cody",
+      "session_id": "5f0a8f7e-2d4c-4a4e-9a55-0f1f3a9d7c11",
+      "alive": true,
+      "remote_control": false,
+      "state": "idle",
+      "progress_epoch": "3fa91c07d25be864",
+      "reply_seq": 4,
+      "activity_seq": 19
+    }
+  ]
+}

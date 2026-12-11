@@ -402,7 +402,14 @@ fn focus_shape_ok(m: &FocusMeta) -> bool {
         && m.no_codebase.is_none()
 }
 
+/// A progress epoch as the daemon makes it: 16 lowercase hex. Anything else is
+/// not forwarded (with its counters): a satellite cannot smuggle text in it.
+fn epoch_ok(e: &str) -> bool {
+    e.len() == 16 && e.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn metadata_session(s: &SessionInfo, key: &[u8; 32]) -> SessionInfo {
+    let progress = s.progress_epoch.as_deref().is_some_and(epoch_ok);
     SessionInfo {
         tag: pseudonymous_tag(key, &s.tag),
         agent_name: agent(&s.agent_name),
@@ -418,6 +425,11 @@ fn metadata_session(s: &SessionInfo, key: &[u8; 32]) -> SessionInfo {
         agent_problems: None,
         activity_epoch: None,
         last_problem: None,
+        // Counters and an opaque epoch: metadata-only, like `state`; the row
+        // itself is already withheld for a sensitive session.
+        progress_epoch: s.progress_epoch.clone().filter(|_| progress),
+        reply_seq: s.reply_seq.filter(|_| progress),
+        activity_seq: s.activity_seq.filter(|_| progress),
     }
 }
 
@@ -432,6 +444,7 @@ fn session_shape_ok(s: &SessionInfo) -> bool {
         && s.agent_problems.is_none()
         && s.activity_epoch.is_none()
         && s.last_problem.is_none()
+        && s.progress_epoch.as_deref().is_none_or(epoch_ok)
 }
 
 /// The shape of `msg` as a `work` satellite may publish it, or `None` when

@@ -509,3 +509,66 @@ async fn a_message_to_a_session_whose_process_is_gone_is_refused_and_counted() {
         .is_err());
     settle(&mgr, "sr", (0, 0, 2)).await;
 }
+
+// ── session_progress_v1 ───────────────────────────────────────────────────────
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[tokio::test]
+async fn a_listed_session_carries_progress_counters_and_a_counter_change_sends_no_frame() {
+    let mut mgr = Mgr::new();
+    let (tx, mut crx) = mpsc::unbounded_channel::<ServerMsg>();
+    mgr.client_senders.lock().unwrap().insert("c1".into(), tx);
+    spawn_stub(
+        &mut mgr,
+        "pg",
+        &format!("{}\ncat > /dev/null", say(&[ECHO, TOOL, TEXT, RESULT])),
+    );
+    let first = info(&mgr, "pg");
+    assert!(is_hex16(first.progress_epoch.as_deref().expect("an epoch")));
+
+    settle(&mgr, "pg", (1, 1, 0)).await;
+    let listed = info(&mgr, "pg");
+    assert_eq!(listed.progress_epoch, first.progress_epoch);
+    assert_eq!(listed.reply_seq, Some(1), "one completed reply");
+    assert!(listed.activity_seq.unwrap() >= 1);
+
+    // Frames per minute added by counters: none. The list is only ever sent
+    // when asked for, so a counter change broadcasts nothing to any client.
+    while let Ok(m) = crx.try_recv() {
+        assert!(!matches!(m, ServerMsg::SessionListResp { .. }), "{m:?}");
+    }
+    mgr.stop("pg");
+}
+
+#[tokio::test]
+async fn a_restart_of_the_daemon_clean_or_crashed_starts_a_new_epoch_at_zero() {
+    let script = format!("{}\nsleep 2", say(&[ECHO, TEXT, RESULT]));
+    let store = tmp_store();
+
+    // Clean shutdown.
+    let mut a = Mgr(SessionManager::with_store_path(store.clone()));
+    spawn_stub(&mut a, "rs", &script);
+    settle(&a, "rs", (1, 1, 0)).await;
+    let before = info(&a, "rs");
+    assert_eq!(before.reply_seq, Some(1));
+    a.kill_all_on_shutdown();
+
+    let mut b = Mgr(SessionManager::with_store_path(store.clone()));
+    spawn_stub(&mut b, "rs", &script);
+    let after_clean = info(&b, "rs");
+    assert_ne!(after_clean.progress_epoch, before.progress_epoch);
+    assert!(is_hex16(after_clean.progress_epoch.as_deref().unwrap()));
+    settle(&b, "rs", (1, 1, 0)).await;
+
+    // Crash: the manager is dropped with no shutdown path run at all.
+    let crashed_epoch = info(&b, "rs").progress_epoch;
+    std::mem::forget(b);
+    let mut c = Mgr(SessionManager::with_store_path(store));
+    spawn_stub(&mut c, "rs", &script);
+    let after_crash = info(&c, "rs");
+    assert_ne!(after_crash.progress_epoch, crashed_epoch);
+    assert_eq!(after_crash.reply_seq, Some(0), "counters start over");
+}
