@@ -1157,7 +1157,8 @@ async fn calendar_requests_local_midnight_today_through_eight_days_and_the_field
             "$select {select:?} lacks {field}"
         );
     }
-    assert_eq!(param("$top"), "100");
+    // One page is the normal case: Graph's documented maximum page size.
+    assert_eq!(param("$top"), "1000");
 }
 
 #[tokio::test]
