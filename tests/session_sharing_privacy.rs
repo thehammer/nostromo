@@ -2474,22 +2474,28 @@ async fn a_work_satellites_session_list_is_refused_to_a_device_and_nothing_of_it
     }
     // What a work host does publish about sessions is metadata only: the
     // activity fields, view name and session id are absent.
-    let info: nostromo::ipc::protocol::SessionInfo = work
-        .session_mgr
-        .lock()
-        .unwrap()
-        .list()
-        .into_iter()
-        .next()
-        .expect("a session");
+    let info: nostromo::ipc::protocol::SessionInfo = serde_json::from_value(json!({
+        "tag": format!("w-{marker}"), "agent_name": "cody", "view_name": format!("view {marker}"),
+        "session_id": "sess-1", "alive": true, "remote_control": false, "state": "idle",
+        "agent_turns": 3, "agent_messages": 2, "agent_problems": 1, "activity_epoch": "epoch-1",
+    }))
+    .unwrap();
     work.server.broadcast(ServerMsg::SessionListResp {
         sessions: vec![info],
         host: None,
     });
     tokio::time::sleep(Duration::from_millis(400)).await;
     phone.sync().await;
-    for v in raw_json(&phone.raw) {
-        if v["type"] == "session_list_resp" {
+    let lists: Vec<Value> = raw_json(&phone.raw)
+        .into_iter()
+        .filter(|v| v["type"] == "session_list_resp")
+        .collect();
+    assert!(
+        !lists.is_empty(),
+        "control: the metadata rows were published"
+    );
+    for v in lists {
+        {
             for row in v["sessions"].as_array().into_iter().flatten() {
                 for field in [
                     "agent_turns",
@@ -2541,6 +2547,62 @@ async fn within_answer(phone: &mut Conn, host: &str) -> ServerMsg {
     tokio::time::timeout(Duration::from_secs(5), RoutedWorld::list(phone, host))
         .await
         .expect("an answer, not a hang")
+}
+
+/// A satellite that does not filter (a modified one): its routed answer names a
+/// built-in focus. The primary's own checks (the ingest check on a reply and the
+/// device's outbound filter) keep it from the device, whatever the satellite did.
+#[tokio::test]
+async fn a_crafted_satellites_routed_list_that_names_a_built_in_never_reaches_a_device() {
+    let primary = Rig::with_sessions().await;
+    let mut craft = Craft::admit(&primary, "kobe", Egress::Personal).await;
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    phone.take_all();
+    phone
+        .send(&ClientMsg::SessionList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    let start = Instant::now();
+    let id = loop {
+        craft.listen(Duration::from_millis(50)).await;
+        if let Some(f) = craft.frames.iter().find(|f| f["uplink"] == "request") {
+            break f["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            start.elapsed() < READ_TIMEOUT,
+            "no request: {:?}",
+            craft.frames
+        );
+    };
+    let marker = canary("BUILTINROW");
+    let row = |tag: &str, agent: &str, view: &str| {
+        serde_json::from_value::<nostromo::ipc::protocol::SessionInfo>(json!({
+            "tag": tag, "agent_name": agent, "view_name": view, "alive": true,
+            "remote_control": false, "state": "idle",
+        }))
+        .unwrap()
+    };
+    let reply = nostromo::ipc::uplink_wire::UplinkFrame::Reply {
+        id,
+        msg: ServerMsg::SessionListResp {
+            sessions: vec![row("cody-1", "cody", "fine"), row("fred", "fred", &marker)],
+            host: Some("kobe".into()),
+        },
+    };
+    craft
+        .ws
+        .send(Message::Text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    phone.sync().await;
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+    for v in raw_json(&phone.raw) {
+        assert!(!names_tag(&v, "fred"), "{v}");
+    }
 }
 
 #[test]
