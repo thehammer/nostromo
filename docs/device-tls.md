@@ -404,7 +404,7 @@ Startup lines: `require_tls on: plaintext from the network is refused (426)`, or
 * `nostromo tls show`: pin, fingerprint, certificate expiry, the published key (`tls-pin`) and whether the key file
   matches it, last reissue, `require_tls`, the key file's mode, and `Not secure yet: iPad, kobe` or `Every device and
   satellite is secure.` (read from `devices.json`, read only). Works with the daemon down. Never the key.
-* `nostromo device list`: the `SECURITY` column (`Secure` / `Not secure` / `—` never connected), and a line under
+* `nostromo device list`: a `BUILD` column for connected phones and iPads (the build each reported in its `Hello`; blank when unknown: see [message-queue.md](message-queue.md), "Which build sent it"), the `SECURITY` column (`Secure` / `Not secure` / `—` never connected), and a line under
   the table for each device whose replaced token was used (worded apart for a device that was secured and one that
   never was).
 * `nostromo tls rotate --yes`: retires the key (`server-key.pem.retired-<UTC>`, 0600), makes a new one, prints both
