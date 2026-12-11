@@ -25,7 +25,11 @@
 //!   gone, are told nothing of it;
 //! * (f) the built-in focuses are never in a device's focus or session list;
 //! * (g) an older satellite's focus list (built-ins included) is still taken in;
-//! * (h) the sharing audit and the daemon's TRACE log hold no canary.
+//! * (h) the sharing audit and the daemon's TRACE log hold no canary;
+//! * (i) a paired device that asks a satellite's session list through the
+//!   primary (`SessionList { host }`) is sent the ordinary session's row and
+//!   no withheld one, at View and at Act; a work satellite refuses it, an
+//!   unknown host is closed, a flood is bounded and a watch cannot ask.
 //!
 //! What it does not cover: an MCP tool call on the satellite. The tools gate on
 //! the raw registry, which (b) shows still answers "sensitive" for a shared
@@ -70,6 +74,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 #[path = "support/ws_rig.rs"]
 mod rig;
 use rig::*;
+#[path = "support/watch_rig.rs"]
+mod watch;
 
 const FAKE_CLI: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -2162,4 +2168,555 @@ async fn nothing_of_the_session_is_in_the_daemons_log_even_at_trace() {
             .join("\n")
     );
     let _ = a.w;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// (i) a paired device asks a satellite's session list through the primary
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// What limits a routed `SessionList` (router.rs): `MAX_OUTSTANDING_PER_REQUESTER`
+// open requests per device connection, `MAX_OUTSTANDING_PER_HOST` per satellite,
+// a 10 s expiry on each. There is no per-second rate for this verb (only
+// attaches have one). Over a cap the answer is `HostUnavailable { busy }`.
+
+/// One session of the satellite and the text that must stay with it.
+struct Hidden {
+    tag: String,
+    marker: String,
+}
+
+struct RoutedWorld {
+    phone: Conn,
+    driver: Conn,
+    _sessions: Vec<SatelliteSessions>,
+    kobe: Sat,
+    hidden: Vec<Hidden>,
+    primary: Rig,
+}
+
+fn session_meta(tag: &str, marker: &str, project: &str) -> FocusMeta {
+    serde_json::from_value(json!({
+        "tag": tag, "display_name": format!("Name {marker}"), "agent_name": "cody",
+        "is_built_in": false, "project_path": project,
+        "label": format!("Label {marker}"), "session_summary": format!("Summary {marker}"),
+    }))
+    .unwrap()
+}
+
+/// Put a fake `claude` on `sat` and start `tag` under it.
+fn start_session(sat: &Sat, tag: &str, view: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake_dir = sat.tmp.path().join("fake");
+    std::fs::create_dir_all(&fake_dir).unwrap();
+    let wrapper = fake_dir.join("claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nFAKE_CLAUDE_LOG_DIR='{}' exec python3 -I '{FAKE_CLI}' \"$@\"\n",
+            fake_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var(CLAUDE_BIN_ENV, &wrapper);
+    let work = sat.tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    sat.session_mgr
+        .lock()
+        .unwrap()
+        .spawn_session(
+            tag.into(),
+            "cody".into(),
+            view.into(),
+            Some(work),
+            None,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{tag} starts: {e}"));
+}
+
+const ORDINARY: &str = "ok-1";
+const ORDINARY_VIEW: &str = "ordinary view";
+
+/// A personal satellite "kobe" with: an ordinary session (one turn done, so its
+/// activity counters exist), five that the sharing rules withhold (a work-item
+/// mark, a remote shell, an unreasoned mark, one kept on the Mac, one in a
+/// protected repo) and four built-in focuses; and a paired phone.
+async fn routed_world(act: bool) -> RoutedWorld {
+    let primary = Rig::with_sessions().await;
+    let kobe = join(&primary, "kobe", Egress::Personal).await;
+    let sessions = vec![SatelliteSessions(Arc::clone(&kobe.session_mgr))];
+    start_session(&kobe, ORDINARY, ORDINARY_VIEW);
+    let mut metas = vec![session_meta(ORDINARY, "ordinary", "/code/blog")];
+    let mut hidden = Vec::new();
+    let reasons: [(&str, Option<MarkReason>); 5] = [
+        ("held", Some(work_item_now())),
+        ("shell", Some(remote_shell_now())),
+        (
+            "unreasoned",
+            Some(MarkReason::new(MarkCode::NoReasonRecorded, Utc::now())),
+        ),
+        ("kept", None),
+        ("phi", None),
+    ];
+    kobe.configure_sharing(SharingSetting::default());
+    for (kind, reason) in reasons {
+        let marker = canary(&kind.to_uppercase());
+        let tag = format!("{kind}-{marker}");
+        let project = if kind == "phi" {
+            "/code/admin-portal"
+        } else {
+            "/code/other"
+        };
+        start_session(&kobe, &tag, &format!("view {marker}"));
+        metas.push(session_meta(&tag, &marker, project));
+        if let Some(r) = reason {
+            kobe.tags().mark_tag_for(&tag, r);
+        }
+        if kind == "kept" {
+            kobe.tags().keep_session(&tag).expect("kept");
+        }
+        hidden.push(Hidden { tag, marker });
+    }
+    {
+        let mut mgr = kobe.session_mgr.lock().unwrap();
+        for (tag, _) in BUILT_INS.iter().take(4) {
+            mgr.spawn_program_for_test(tag, "/bin/sleep".into(), vec!["30".into()])
+                .unwrap_or_else(|e| panic!("stand-in for {tag}: {e}"));
+            metas.push(builtin(tag, tag));
+        }
+        mgr.set_focus_registry(metas.clone());
+    }
+    let mut driver = Rig::unix_at(&kobe.socket, vec![]).await;
+    driver
+        .send(&ClientMsg::SessionAttach {
+            tag: ORDINARY.into(),
+            host: None,
+            approval_cards: false,
+        })
+        .await;
+    driver.sync().await;
+    let path = kobe.tmp.path().join("turn.jsonl");
+    std::fs::write(&path, format!("{}\n", text_line("a turn"))).unwrap();
+    driver
+        .send(&ClientMsg::SessionSend {
+            tag: ORDINARY.into(),
+            text: format!("TRANSCRIPT:{} ", path.display()),
+            images: Vec::new(),
+            client_ref: None,
+        })
+        .await;
+    driver
+        .next_matching("the turn to end", is_turn_completed)
+        .await;
+    driver
+        .send(&ClientMsg::FocusRegistryPush { focuses: metas })
+        .await;
+    driver.sync().await;
+
+    let token = if act {
+        watch::act_phone(&primary, "Phone").minted.token
+    } else {
+        primary.mint_device("Phone").token
+    };
+    let mut phone = primary.device(&token, &[], vec![]).await;
+    phone.take_all();
+    RoutedWorld {
+        phone,
+        driver,
+        _sessions: sessions,
+        kobe,
+        hidden,
+        primary,
+    }
+}
+
+impl RoutedWorld {
+    async fn list(phone: &mut Conn, host: &str) -> ServerMsg {
+        phone
+            .send(&ClientMsg::SessionList {
+                host: Some(host.into()),
+            })
+            .await;
+        phone
+            .next_matching("the answer", |m| {
+                matches!(
+                    m,
+                    ServerMsg::SessionListResp { .. } | ServerMsg::HostUnavailable { .. }
+                )
+            })
+            .await
+    }
+
+    /// Everything withheld, in every frame the phone was sent so far.
+    fn assert_phone_clean(&self) {
+        for h in &self.hidden {
+            assert_clean("the paired device", &self.phone.raw, &[&h.marker, &h.tag]);
+        }
+        let seen = raw_json(&self.phone.raw);
+        for v in &seen {
+            for (built_in, _) in BUILT_INS.iter().take(4) {
+                if matches!(
+                    v["type"].as_str(),
+                    Some("session_list_resp" | "focus_list_resp" | "focus_registry_updated")
+                ) {
+                    assert!(!names_tag(v, built_in), "{built_in} in {v}");
+                }
+            }
+        }
+    }
+}
+
+async fn ordinary_row_only(act: bool) {
+    let mut w = routed_world(act).await;
+    let m = RoutedWorld::list(&mut w.phone, "kobe").await;
+    let ServerMsg::SessionListResp { sessions, host } = m else {
+        panic!("not a list: {m:?}");
+    };
+    assert_eq!(host.as_deref(), Some("kobe"), "stamped with the host");
+    let tags: Vec<&str> = sessions.iter().map(|s| s.tag.as_str()).collect();
+    assert_eq!(tags, [ORDINARY], "exactly the ordinary session");
+    let row = &sessions[0];
+    assert_eq!(row.view_name, ORDINARY_VIEW);
+    assert!(
+        row.agent_turns.is_some()
+            && row.agent_messages.is_some()
+            && row.agent_problems.is_some()
+            && row.activity_epoch.is_some(),
+        "the activity fields are present: {row:?}"
+    );
+    // Ask again after the world has settled and let everything else arrive.
+    w.phone
+        .send(&ClientMsg::FocusList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    w.phone
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    w.driver.sync().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    w.phone.sync().await;
+    w.assert_phone_clean();
+    // The control: the phone could see the ordinary session (so the absence of
+    // the others is the rule's doing).
+    assert!(
+        w.phone.raw.iter().any(|f| f.contains(ORDINARY)),
+        "control: the ordinary session was shown"
+    );
+}
+
+#[tokio::test]
+async fn a_view_device_asking_a_satellites_session_list_gets_the_ordinary_row_only() {
+    ordinary_row_only(false).await;
+}
+
+#[tokio::test]
+async fn an_act_device_asking_a_satellites_session_list_gets_the_ordinary_row_only() {
+    ordinary_row_only(true).await;
+}
+
+#[tokio::test]
+async fn a_satellite_that_shares_nothing_answers_with_an_empty_list() {
+    let primary = Rig::with_sessions().await;
+    let osaka = join(&primary, "osaka", Egress::Personal).await;
+    let _sessions = SatelliteSessions(Arc::clone(&osaka.session_mgr));
+    let marker = canary("ONLYKEPT");
+    start_session(&osaka, &format!("kept-{marker}"), &format!("view {marker}"));
+    osaka.configure_sharing(SharingSetting::default());
+    osaka
+        .tags()
+        .keep_session(&format!("kept-{marker}"))
+        .unwrap();
+    osaka
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![session_meta(
+            &format!("kept-{marker}"),
+            &marker,
+            "/code/x",
+        )]);
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    match RoutedWorld::list(&mut phone, "osaka").await {
+        ServerMsg::SessionListResp { sessions, .. } => {
+            assert!(
+                sessions.is_empty(),
+                "an empty list, never rows: {sessions:?}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    phone.sync().await;
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+}
+
+#[tokio::test]
+async fn a_work_satellites_session_list_is_refused_to_a_device_and_nothing_of_it_arrives() {
+    let primary = Rig::with_sessions().await;
+    let work = join(&primary, "kobe", Egress::Work).await;
+    let _sessions = SatelliteSessions(Arc::clone(&work.session_mgr));
+    let marker = canary("WORKROW");
+    start_session(&work, &format!("w-{marker}"), &format!("view {marker}"));
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    match RoutedWorld::list(&mut phone, "kobe").await {
+        ServerMsg::HostUnavailable { host, reason } => {
+            assert_eq!(host, "kobe");
+            assert_eq!(reason, HostUnavailableReason::EgressMetadata);
+        }
+        other => panic!("a closed refusal expected, not {other:?}"),
+    }
+    // What a work host does publish about sessions is metadata only: the
+    // activity fields, view name and session id are absent.
+    let info: nostromo::ipc::protocol::SessionInfo = serde_json::from_value(json!({
+        "tag": format!("w-{marker}"), "agent_name": "cody", "view_name": format!("view {marker}"),
+        "session_id": "sess-1", "alive": true, "remote_control": false, "state": "idle",
+        "agent_turns": 3, "agent_messages": 2, "agent_problems": 1, "activity_epoch": "epoch-1",
+    }))
+    .unwrap();
+    work.server.broadcast(ServerMsg::SessionListResp {
+        sessions: vec![info],
+        host: None,
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.sync().await;
+    let lists: Vec<Value> = raw_json(&phone.raw)
+        .into_iter()
+        .filter(|v| v["type"] == "session_list_resp")
+        .collect();
+    assert!(
+        !lists.is_empty(),
+        "control: the metadata rows were published"
+    );
+    for v in lists {
+        {
+            for row in v["sessions"].as_array().into_iter().flatten() {
+                for field in [
+                    "agent_turns",
+                    "agent_messages",
+                    "agent_problems",
+                    "activity_epoch",
+                    "session_id",
+                ] {
+                    assert!(row.get(field).is_none_or(Value::is_null), "{field}: {row}");
+                }
+                assert_eq!(row["view_name"], "", "{row}");
+            }
+        }
+    }
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+}
+
+#[tokio::test]
+async fn an_unknown_or_gone_host_is_a_closed_answer_not_a_hang() {
+    let primary = Rig::with_sessions().await;
+    let _gone = join(&primary, "gone", Egress::Personal).await;
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    primary
+        .registry
+        .revoke("gone", RevokedBy::Operator)
+        .expect("the satellite is revoked");
+    Rig::wait_until("the uplink to drop", || {
+        !primary.hub.router().is_connected("gone")
+    })
+    .await;
+    for host in ["nope", "gone"] {
+        let m = within_answer(&mut phone, host).await;
+        assert!(
+            matches!(
+                m,
+                ServerMsg::HostUnavailable {
+                    reason: HostUnavailableReason::NotConnected,
+                    ..
+                }
+            ),
+            "{host}: {m:?}"
+        );
+    }
+}
+
+async fn within_answer(phone: &mut Conn, host: &str) -> ServerMsg {
+    tokio::time::timeout(Duration::from_secs(5), RoutedWorld::list(phone, host))
+        .await
+        .expect("an answer, not a hang")
+}
+
+/// A satellite that does not filter (a modified one): its routed answer names a
+/// built-in focus. The primary's own checks (the ingest check on a reply and the
+/// device's outbound filter) keep it from the device, whatever the satellite did.
+#[tokio::test]
+async fn a_crafted_satellites_routed_list_that_names_a_built_in_never_reaches_a_device() {
+    let primary = Rig::with_sessions().await;
+    let mut craft = Craft::admit(&primary, "kobe", Egress::Personal).await;
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    phone.take_all();
+    phone
+        .send(&ClientMsg::SessionList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    let start = Instant::now();
+    let id = loop {
+        craft.listen(Duration::from_millis(50)).await;
+        if let Some(f) = craft.frames.iter().find(|f| f["uplink"] == "request") {
+            break f["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            start.elapsed() < READ_TIMEOUT,
+            "no request: {:?}",
+            craft.frames
+        );
+    };
+    let marker = canary("BUILTINROW");
+    let row = |tag: &str, agent: &str, view: &str| {
+        serde_json::from_value::<nostromo::ipc::protocol::SessionInfo>(json!({
+            "tag": tag, "agent_name": agent, "view_name": view, "alive": true,
+            "remote_control": false, "state": "idle",
+        }))
+        .unwrap()
+    };
+    let reply = nostromo::ipc::uplink_wire::UplinkFrame::Reply {
+        id,
+        msg: ServerMsg::SessionListResp {
+            sessions: vec![row("cody-1", "cody", "fine"), row("fred", "fred", &marker)],
+            host: Some("kobe".into()),
+        },
+    };
+    craft
+        .ws
+        .send(Message::Text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    phone.sync().await;
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+    for v in raw_json(&phone.raw) {
+        assert!(!names_tag(&v, "fred"), "{v}");
+    }
+}
+
+#[test]
+fn a_devices_flood_of_session_lists_is_bounded_per_connection_closed_and_starves_nothing() {
+    use nostromo::ipc::router::{Routed, Router, MAX_OUTSTANDING_PER_REQUESTER};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let router = Router::new();
+    let mut hosts = Vec::new();
+    for h in ["kobe", "osaka", "sendai"] {
+        let (tx, rx) = unbounded_channel();
+        router.register(h, Egress::Personal, tx);
+        hosts.push(rx); // a satellite that never answers
+    }
+    let (phone_tx, _phone_rx) = unbounded_channel::<ServerMsg>();
+    let (other_tx, _other_rx) = unbounded_channel::<ServerMsg>();
+    let ask = |host: &str, conn: &str, tx: &_, now| {
+        router.route_for_device(
+            host,
+            ClientMsg::SessionList {
+                host: Some(host.into()),
+            },
+            tx,
+            conn,
+            now,
+            Some("dev"),
+        )
+    };
+    let t0 = std::time::Instant::now();
+    let (mut sent, mut busy) = (0, 0);
+    // Three satellites at once, every second for ten seconds (injected clock).
+    for second in 0..10u64 {
+        let now = t0 + Duration::from_secs(second);
+        for h in ["kobe", "osaka", "sendai"] {
+            match ask(h, "phone", &phone_tx, now) {
+                Routed::Sent => sent += 1,
+                Routed::Unavailable(HostUnavailableReason::Busy) => busy += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        // Whatever the flood, an Act send of the same device does not use the
+        // request slots at all.
+        assert!(router
+            .send_act(
+                "kobe",
+                format!("act-{second}"),
+                "dev",
+                ClientMsg::SessionList { host: None }
+            )
+            .is_ok());
+    }
+    // Another device's list, in the middle of the window, is not starved: the
+    // cap is per connection, so the flood took none of its slots.
+    assert_eq!(
+        ask("kobe", "other", &other_tx, t0 + Duration::from_secs(5)),
+        Routed::Sent,
+        "another device is not starved"
+    );
+    // The cap is per connection, held for the 10 s expiry, then it frees.
+    assert_eq!(sent, MAX_OUTSTANDING_PER_REQUESTER, "{sent} {busy}");
+    assert_eq!(sent + busy, 30);
+    let later = t0 + Duration::from_secs(25);
+    assert_eq!(ask("kobe", "phone", &phone_tx, later), Routed::Sent);
+}
+
+#[tokio::test]
+async fn a_watch_token_cannot_ask_a_satellites_session_list_and_its_snapshot_carries_no_withheld_row(
+) {
+    let w = routed_world(false).await;
+    let watch_tok = watch::mint_watch(&w.primary, "Watch");
+    // The snapshot is the only place satellite rows reach a watch.
+    let snapshot = watch::snapshot_frames(w.primary.ws_port, &watch_tok.token).await;
+    let text = serde_json::to_string(&snapshot).unwrap();
+    for h in &w.hidden {
+        assert!(
+            !text.contains(&h.marker) && !text.contains(&h.tag),
+            "{text}"
+        );
+    }
+    // No watch endpoint takes a session-list request.
+    for path in ["/v1/watch/session_list", "/v1/watch/sessions"] {
+        let r = watch::exchange(
+            w.primary.ws_port,
+            &watch::post(path, Some(&watch_tok.token), r#"{"host":"kobe"}"#),
+        )
+        .await;
+        assert!(r.status >= 400, "{path}: {} {}", r.status, r.text());
+        for h in &w.hidden {
+            assert!(!r.text().contains(&h.marker));
+        }
+    }
+    // And a watch token gets no session list on a WebSocket either.
+    let mut req = format!("ws://127.0.0.1:{}/", w.primary.ws_port)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", watch_tok.token)).unwrap(),
+    );
+    if let Ok((mut ws, _)) = tokio_tungstenite::connect_async(req).await {
+        let ask = serde_json::to_string(&ClientMsg::SessionList {
+            host: Some("kobe".into()),
+        })
+        .unwrap();
+        let _ = ws.send(Message::Text(ask)).await;
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    assert!(!t.contains("session_list_resp"), "{t}")
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+    }
 }
