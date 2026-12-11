@@ -41,7 +41,9 @@ struct HostScopePicker: View {
                 // to the icon (dropped, leaving the filled icon, when it does not fit).
                 if narrowed {
                     ViewThatFits(in: .horizontal) {
+                        // A navigation-bar item draws a Label as its icon alone unless told otherwise.
                         Label(HostScopeOptions.label(for: current), systemImage: Self.icon(narrowed: true))
+                            .labelStyle(.titleAndIcon)
                         Image(systemName: Self.icon(narrowed: true))
                     }
                 } else {
