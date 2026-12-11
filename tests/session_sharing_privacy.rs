@@ -274,7 +274,7 @@ fn install_fake_claude() {
     use std::os::unix::fs::PermissionsExt;
     static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let wrapper = WRAPPER.get_or_init(|| {
-        let dir = TempDir::new().unwrap().into_path();
+        let dir = TempDir::new().unwrap().keep();
         let wrapper = dir.join("claude");
         std::fs::write(
             &wrapper,
