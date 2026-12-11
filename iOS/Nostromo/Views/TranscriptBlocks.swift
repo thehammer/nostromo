@@ -127,7 +127,7 @@ struct TurnCard: View {
             case .block(let index, let block):
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
                           hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
-                          ownDeviceName: ownDeviceName)
+                          ownDeviceName: ownDeviceName, richReply: true)
             }
         }
     }
@@ -312,14 +312,20 @@ struct BlockView: View {
     var turnId: String = ""
     var blockIndex: Int = 0
     var ownDeviceName: String? = nil
+    /// Hosted chat only: an assistant reply is drawn as markdown. Everywhere else it stays literal.
+    var richReply: Bool = false
 
     var body: some View {
         switch block {
         case .text(let s, _):
-            Text(s)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            if richReply {
+                ReplyMarkdownView(text: s)
+            } else {
+                Text(s)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
 
         case .toolCall(let toolName, let inputSummary, _, _):
             HStack(spacing: 6) {

@@ -62,6 +62,7 @@
 		B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A1 /* ComposerImageTray.swift */; };
 		B1000000000000000000E0B2 /* ChatCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0B1 /* ChatCover.swift */; };
 		B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D012 /* OutgoingMessageRow.swift */; };
+		B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000004D01 /* ReplyMarkdownView.swift */; };
 		B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D014 /* ApprovalStallCard.swift */; };
 		B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F904 /* ApprovalReaderView.swift */; };
 		B1000000000000000000F901 /* ApprovalCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F902 /* ApprovalCardView.swift */; };
@@ -179,6 +180,7 @@
 		B1000000000000000000E0A1 /* ComposerImageTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerImageTray.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0B1 /* ChatCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatCover.swift; sourceTree = "<group>"; };
 		B1000000000000000000D012 /* OutgoingMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingMessageRow.swift; sourceTree = "<group>"; };
+		B10000000000000000004D01 /* ReplyMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplyMarkdownView.swift; sourceTree = "<group>"; };
 		B1000000000000000000D014 /* ApprovalStallCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalStallCard.swift; sourceTree = "<group>"; };
 		B1000000000000000000F904 /* ApprovalReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalReaderView.swift; sourceTree = "<group>"; };
 		B1000000000000000000F902 /* ApprovalCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalCardView.swift; sourceTree = "<group>"; };
@@ -290,6 +292,7 @@
 				B1000000000000000000E0A1 /* ComposerImageTray.swift */,
 				B1000000000000000000E0B1 /* ChatCover.swift */,
 				B1000000000000000000D012 /* OutgoingMessageRow.swift */,
+				B10000000000000000004D01 /* ReplyMarkdownView.swift */,
 				B1000000000000000000D014 /* ApprovalStallCard.swift */,
 				B1000000000000000000F904 /* ApprovalReaderView.swift */,
 				B1000000000000000000F902 /* ApprovalCardView.swift */,
@@ -539,6 +542,7 @@
 				B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */,
 				B1000000000000000000E0B2 /* ChatCover.swift in Sources */,
 				B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */,
+				B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */,
 				B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */,
 				B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */,
 				B1000000000000000000F901 /* ApprovalCardView.swift in Sources */,
