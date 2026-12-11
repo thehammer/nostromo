@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::data::{
     fred_calendar::CalendarSnapshot,
     fred_mailbox::{AccountStatus, MailboxSnapshot},
-    fred_needs_you::{needs_you, Freshness, SourceInputs, WakeFlags},
+    fred_needs_you::{needs_you, read_wake_flags, Freshness, SourceInputs},
     graph_client::DeviceFlowPrompt,
     work::model::SourceState,
 };
@@ -289,7 +289,7 @@ fn needs_you_view(state: &McpSharedState) -> (Value, Value) {
             calendar: calendar.as_ref(),
         },
         Utc::now(),
-        &WakeFlags::default(),
+        &read_wake_flags(&state.fred_waking),
         &Freshness::default(),
     );
     (

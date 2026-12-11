@@ -36,7 +36,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::data::{
@@ -189,9 +189,12 @@ pub enum NeedsYouSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NeedsYouSnapshot {
     /// At most [`MAX_ROWS`].
+    #[serde(default)]
     pub rows: Vec<NeedsYouRow>,
     /// The badge number: every row, plus mail beyond the item window.
+    #[serde(default)]
     pub count: usize,
+    #[serde(default)]
     pub summary: NeedsYouSummary,
     /// The worst source, when any is not `live` / `checked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +216,21 @@ pub struct SourceInputs<'a> {
 pub struct WakeFlags {
     pub mail: bool,
     pub calendar: bool,
+}
+
+/// The wake flags the daemon's frame builder publishes, so any other reader
+/// (the MCP `fred.get_state` tool) builds its view from the same inputs.
+pub type SharedWakeFlags = std::sync::Arc<std::sync::Mutex<WakeFlags>>;
+
+/// The daemon's one shared set of wake flags.
+pub fn daemon_wake_flags() -> SharedWakeFlags {
+    static FLAGS: std::sync::OnceLock<SharedWakeFlags> = std::sync::OnceLock::new();
+    FLAGS.get_or_init(SharedWakeFlags::default).clone()
+}
+
+/// Read the flags (a poisoned lock still holds a usable value).
+pub fn read_wake_flags(shared: &SharedWakeFlags) -> WakeFlags {
+    *shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl WakeFlags {
@@ -259,13 +277,25 @@ pub fn needs_you(
     waking: &WakeFlags,
     windows: &Freshness,
 ) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
+    needs_you_in(inputs, now, waking, windows, &chrono::Local)
+}
+
+/// [`needs_you`] with the zone that decides which local date an all-day invite
+/// belongs to (the same zone the calendar read's day window uses).
+pub fn needs_you_in<Tz: TimeZone>(
+    inputs: &SourceInputs<'_>,
+    now: DateTime<Utc>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+    tz: &Tz,
+) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
     let mut ranked: Vec<(Rank, NeedsYouRow)> = Vec::new();
     let mut remainder = 0usize;
     let mut statuses = Vec::new();
     // Each source: its status, and whether its rows are dimmed.
     let mut fresh_enough = Vec::new();
 
-    let mail = source_status(FredSourceKind::Mail, inputs.mailbox, waking.mail);
+    let mail = source_status(FredSourceKind::Mail, inputs.mailbox, waking.mail, now);
     if let Some(snap) = inputs.mailbox {
         let dim = Dimming::of(&mail, &snap.accounts);
         remainder += mail_rows(snap, &dim, &mut ranked);
@@ -273,10 +303,15 @@ pub fn needs_you(
     fresh_enough.push(is_fresh(&mail, now, windows.mail));
     statuses.push(mail);
 
-    let calendar = source_status(FredSourceKind::Calendar, inputs.calendar, waking.calendar);
+    let calendar = source_status(
+        FredSourceKind::Calendar,
+        inputs.calendar,
+        waking.calendar,
+        now,
+    );
     if let Some(snap) = inputs.calendar {
         let dim = Dimming::of(&calendar, &snap.accounts);
-        calendar_rows(snap, now, &dim, &mut ranked);
+        calendar_rows(snap, now, tz, &dim, &mut ranked);
     }
     fresh_enough.push(is_fresh(&calendar, now, windows.calendar));
     statuses.push(calendar);
@@ -318,6 +353,7 @@ fn source_status(
     source: FredSourceKind,
     view: Option<impl SnapshotView>,
     waking: bool,
+    now: DateTime<Utc>,
 ) -> FredSourceStatus {
     let Some(view) = view else {
         return FredSourceStatus {
@@ -329,7 +365,10 @@ fn source_status(
             has_data: false,
         };
     };
-    let state = if waking {
+    // A wake does not end a rate-limit pause: the loop is waiting, and says so.
+    let paused =
+        view.state() == SourceState::RateLimited && view.retry_at().is_some_and(|at| at > now);
+    let state = if waking && !paused {
         FredSourceState::CatchingUp
     } else {
         map_state(view.state())
@@ -490,9 +529,10 @@ fn sender_name(item: &MailboxItem) -> Option<String> {
 }
 
 /// R1 and R2.
-fn calendar_rows(
+fn calendar_rows<Tz: TimeZone>(
     snap: &CalendarSnapshot,
     now: DateTime<Utc>,
+    tz: &Tz,
     dim: &Dimming,
     out: &mut Vec<(Rank, NeedsYouRow)>,
 ) {
@@ -520,7 +560,7 @@ fn calendar_rows(
     let mut invited: HashSet<&str> = HashSet::new();
     for ev in &snap.pending_invites {
         let Some(start) = ev.start else { continue };
-        if !is_pending_invite(ev, start, now) {
+        if !is_pending_invite(ev, start, now, tz) {
             continue;
         }
         if !ev.id.is_empty() && !invited.insert(ev.id.as_str()) {
@@ -580,11 +620,29 @@ fn is_meeting_soon(ev: &CalendarEvent, start: DateTime<Utc>, now: DateTime<Utc>)
 }
 
 /// R2: not the operator's own, not cancelled, not answered, not yet started.
-fn is_pending_invite(ev: &CalendarEvent, start: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+/// An all-day event has no instant: its start is midnight UTC on its date, so
+/// it counts by local date and needs the operator until its last local date ends.
+fn is_pending_invite<Tz: TimeZone>(
+    ev: &CalendarEvent,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> bool {
+    let upcoming = if ev.is_all_day {
+        let first = start.date_naive();
+        let after = ev
+            .end
+            .map(|e| e.date_naive())
+            .filter(|e| *e > first)
+            .unwrap_or_else(|| first.succ_opt().unwrap_or(first));
+        now.with_timezone(tz).date_naive() < after
+    } else {
+        start > now
+    };
     !ev.is_organizer
         && !is_cancelled(ev)
         && matches!(ev.response_status.as_str(), "notResponded" | "none")
-        && start > now
+        && upcoming
 }
 
 // ── Reading a snapshot ────────────────────────────────────────────────────────

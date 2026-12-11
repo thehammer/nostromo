@@ -1756,6 +1756,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
             self.republish_rx.clone(),
             fred_wake::subscribe(),
             Freshness::for_mail_poll(FredTiming::default().mailbox_poll),
+            fred_needs_you::daemon_wake_flags(),
         ));
     }
 
@@ -1857,6 +1858,7 @@ async fn run_fred_broadcaster(
     mut republish_rx: tokio::sync::watch::Receiver<u64>,
     mut wake_rx: tokio::sync::watch::Receiver<u64>,
     windows: Freshness,
+    shared_waking: fred_needs_you::SharedWakeFlags,
 ) {
     let mut waking = WakeFlags::default();
     let mut tick = tokio::time::interval_at(
@@ -1867,6 +1869,7 @@ async fn run_fred_broadcaster(
     // The first frame is sent at once, so a client that connects after the
     // first fetch still gets state.
     loop {
+        *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
         let _ = tx.send(build_fred_state(
             &mailbox_rx,
             &calendar_rx,
@@ -2185,6 +2188,7 @@ mod tests {
             republish_rx,
             wake_rx,
             Freshness::default(),
+            Default::default(),
         ));
 
         assert!(
@@ -2278,6 +2282,7 @@ mod tests {
             republish_rx,
             wake_rx,
             Freshness::default(),
+            Default::default(),
         ));
         FredRig {
             rx,

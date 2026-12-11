@@ -62,9 +62,20 @@ accounts' rows). `worst` is the source with the highest severity (`signed_out`
 ## Reading often: polls and refreshes
 
 - The calendar is read every **2 minutes**: one `calendarView` of local midnight
-  today up to eight days later (normally one page, about 30 requests an hour per
-  Microsoft account). Today's events fill `events`; the invites fill
-  `pending_invites`.
+  today up to eight days later, asking for 1000 events a page (Graph's
+  documented maximum for `$top`; to verify against the live API), so one page is
+  the normal case: about 30 requests an hour per Microsoft account. A read
+  follows at most 5 pages (at most 150 requests an hour, only on a calendar of
+  more than 1000 expanded instances); past that it stops, logs "calendar read
+  hit the page cap", and publishes what it read as `stale` with the reason "the
+  list may be incomplete", never `checked` and never `clear`. Today's events
+  fill `events`; the invites fill `pending_invites`.
+- An all-day invite counts by date in the daemon's local zone: it stays in
+  "Needs you" until the end of its last local date (a timed invite until it
+  starts).
+- A wake (or a Retry or open request) does not override `rate_limited` while
+  its `retry_at` is in the future: the state keeps its time and the read happens
+  when the pause ends.
 - A read happens at once when Fred is opened, on Retry and on wake.
   `WorkRefresh { fred: true, fred_source, fred_reason }` asks one source
   (`retry` or `opened`); without `fred_source` it asks every source.

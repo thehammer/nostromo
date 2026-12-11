@@ -23,16 +23,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Duration as ChronoDuration, FixedOffset, NaiveDate, TimeZone, Timelike, Utc,
+};
+use chrono_tz::America::Chicago;
 use nostromo::config::{Config, FredAccount, FredProvider};
 use nostromo::data::fred_accounts::{merge_calendars, merge_mailboxes};
 use nostromo::data::fred_calendar::{CalendarEvent, CalendarSnapshot};
-use nostromo::data::fred_calendar_native::FredCalendarNativeSource;
+use nostromo::data::fred_calendar_native::{
+    FredCalendarNativeSource, CALENDAR_PAGE_SIZE, INCOMPLETE_REASON, MAX_CALENDAR_PAGES,
+};
 use nostromo::data::fred_mailbox::{MailboxItem, MailboxSnapshot};
 use nostromo::data::fred_mailbox_native::{FredMailboxNativeSource, FredTiming, CALENDAR_POLL};
 use nostromo::data::fred_needs_you::{
-    needs_you, FredSourceKind, FredSourceState, FredSourceStatus, Freshness, NeedsYouKind,
-    NeedsYouRow, NeedsYouSnapshot, NeedsYouSummary, SourceInputs, WakeFlags,
+    needs_you, needs_you_in, FredSourceKind, FredSourceState, FredSourceStatus, Freshness,
+    NeedsYouKind, NeedsYouRow, NeedsYouSnapshot, NeedsYouSummary, SourceInputs, WakeFlags,
 };
 use nostromo::data::fred_refresh::{self, FredRefreshReason};
 use nostromo::data::fred_wake;
@@ -77,6 +82,23 @@ struct Fake {
     /// Every mail / calendar request fails with a 500.
     fail_mail: AtomicBool,
     fail_calendar: AtomicBool,
+    /// When set, `calendarView` answers in pages (see [`PagedCalendar`]).
+    paged_calendar: Mutex<Option<PagedCalendar>>,
+    /// Every `calendarView` request URL, in arrival order.
+    calendar_urls: Mutex<Vec<String>>,
+    /// Number every answer ("read-N" for the N-th request) so a test can tell
+    /// WHICH read a published snapshot came from, whatever the scheduling.
+    stamp_reads: AtomicBool,
+}
+
+/// A calendar that answers one event per page, linking each page to the next
+/// until `pages` (never, for `usize::MAX`).
+#[derive(Clone)]
+struct PagedCalendar {
+    pages: usize,
+    /// The operator's response on every event ("notResponded" is an invite).
+    response: &'static str,
+    start: DateTime<Utc>,
 }
 
 impl Fake {
@@ -101,6 +123,22 @@ impl Fake {
 
     fn mail_reads(&self) -> usize {
         self.delta_hits.load(SeqCst)
+    }
+
+    fn calendar_urls(&self) -> Vec<String> {
+        self.calendar_urls.lock().unwrap().clone()
+    }
+
+    /// The calendar answers `pages` pages of one event each (`usize::MAX`: a
+    /// next page forever). Returns when the events start.
+    fn page_calendar(&self, pages: usize, response: &'static str) -> DateTime<Utc> {
+        let start = whole_seconds_now() + ChronoDuration::days(2);
+        *self.paged_calendar.lock().unwrap() = Some(PagedCalendar {
+            pages,
+            response,
+            start,
+        });
+        start
     }
 }
 
@@ -161,6 +199,7 @@ async fn env(vip_senders: &[&str]) -> Env {
     let fake = Arc::new(Fake::default());
     fake.set_inbox(vec![], 0);
     let base = server.uri();
+    let calendar_base = base.clone();
     let delta_fake = fake.clone();
     Mock::given(method("GET"))
         .and(path(DELTA))
@@ -172,6 +211,18 @@ async fn env(vip_senders: &[&str]) -> Env {
             let initial = delta_fake.initial_mail.lock().unwrap().take();
             let value = initial
                 .unwrap_or_else(|| std::mem::take(&mut *delta_fake.mail_changes.lock().unwrap()));
+            let value = if delta_fake.stamp_reads.load(SeqCst) {
+                vec![mail_json(
+                    &format!("read-{hits}"),
+                    "Stamped",
+                    false,
+                    "2026-10-12T14:00:00Z",
+                    "Alice Smith",
+                    "alice@x.com",
+                )]
+            } else {
+                value
+            };
             ResponseTemplate::new(200).set_body_json(json!({
                 "value": value,
                 "@odata.deltaLink": format!("{base}{DELTA}?$deltatoken=d{hits}"),
@@ -194,12 +245,48 @@ async fn env(vip_senders: &[&str]) -> Env {
     let calendar_fake = fake.clone();
     Mock::given(method("GET"))
         .and(path(CALENDAR_VIEW))
-        .respond_with(move |_: &Request| {
-            calendar_fake.calendar_hits.fetch_add(1, SeqCst);
+        .respond_with(move |request: &Request| {
+            let hit = calendar_fake.calendar_hits.fetch_add(1, SeqCst) + 1;
+            calendar_fake
+                .calendar_urls
+                .lock()
+                .unwrap()
+                .push(request.url.to_string());
             if calendar_fake.fail_calendar.load(SeqCst) {
                 return server_error();
             }
-            let events = calendar_fake.events.lock().unwrap().clone();
+            let paged = calendar_fake.paged_calendar.lock().unwrap().clone();
+            if let Some(paged) = paged {
+                let page: usize = request
+                    .url
+                    .query_pairs()
+                    .find(|(key, _)| key == "page")
+                    .and_then(|(_, value)| value.parse().ok())
+                    .unwrap_or(1);
+                let mut body = json!({ "value": [event_json(
+                    &format!("page-{page}"),
+                    &format!("Event on page {page}"),
+                    paged.start,
+                    paged.response,
+                    false,
+                )] });
+                if page < paged.pages {
+                    body["@odata.nextLink"] =
+                        json!(format!("{calendar_base}{CALENDAR_VIEW}?page={}", page + 1));
+                }
+                return ResponseTemplate::new(200).set_body_json(body);
+            }
+            let events = if calendar_fake.stamp_reads.load(SeqCst) {
+                vec![event_json(
+                    &format!("read-{hit}"),
+                    "Stamped",
+                    whole_seconds_now() + ChronoDuration::days(2),
+                    "notResponded",
+                    false,
+                )]
+            } else {
+                calendar_fake.events.lock().unwrap().clone()
+            };
             ResponseTemplate::new(200).set_body_json(json!({ "value": events }))
         })
         .mount(&server)
@@ -1247,50 +1334,92 @@ async fn ten_retry_requests_inside_two_seconds_reach_the_calendar_at_most_twice(
     assert!(extra <= 2, "{extra} reads for ten clicks");
 }
 
+/// Which read of the calendar a snapshot is the result of (see `Fake::stamp_reads`).
+fn calendar_read_number(snapshot: &CalendarSnapshot) -> usize {
+    snapshot
+        .pending_invites
+        .iter()
+        .filter_map(|ev| ev.id.strip_prefix("read-")?.parse().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Which read of the mailbox a snapshot is the result of (the highest stamped
+/// message the store holds).
+fn mailbox_read_number(snapshot: &MailboxSnapshot) -> usize {
+    snapshot
+        .items
+        .iter()
+        .filter_map(|item| item.id.strip_prefix("read-")?.parse().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// How many more one-signal round trips to make after a burst, to see that the
+/// burst left nothing behind.
+const SENTINELS: usize = 3;
+
 #[tokio::test]
 async fn ten_queued_signals_make_the_calendar_read_once_not_ten_times() {
     let e = env(&[]).await;
+    e.fake.stamp_reads.store(true, SeqCst);
     let (mut rx, trigger) = spawn_calendar(&e, manual());
     // All ten arrive before the source has had a chance to run.
     for _ in 0..10 {
         trigger.send(()).unwrap();
     }
 
-    first(&mut rx, "the first read", |s| is_ok_state(s.state)).await;
-    until("the read the signals asked for", || {
-        e.fake.calendar_reads() >= 2
+    // The first read, then ONE read for the ten signals: the snapshot after it
+    // is read number two (a wrongly kept signal makes the next snapshots 3, 4...
+    // back to back, so a later one could never be this one).
+    let burst = first(&mut rx, "the read the ten signals asked for", |s| {
+        calendar_read_number(s) >= 2
     })
     .await;
-    // A pause long enough for a wrongly kept signal to cause another read.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(calendar_read_number(&burst), 2);
 
-    assert_eq!(
-        e.fake.calendar_reads(),
-        2,
-        "the first read, then ONE for the ten signals"
-    );
+    // Nothing was kept: each further signal is exactly one further read. A
+    // source that kept signals would already be reading on its own, and would
+    // be ahead of these round trips.
+    for expected in 3..3 + SENTINELS {
+        let snapshot = read_again(&mut rx, &trigger).await;
+        assert_eq!(
+            calendar_read_number(&snapshot),
+            expected,
+            "one signal, one read"
+        );
+        assert_eq!(
+            e.fake.calendar_reads(),
+            expected,
+            "no read nobody asked for"
+        );
+    }
 }
 
 #[tokio::test]
 async fn ten_queued_signals_make_the_mailbox_read_once_not_ten_times() {
     let e = env(&[]).await;
+    e.fake.stamp_reads.store(true, SeqCst);
     let (mut rx, trigger) = spawn_mail(&e, manual());
     for _ in 0..10 {
         trigger.send(()).unwrap();
     }
 
-    first(&mut rx, "the first read", |s| is_ok_state(s.state)).await;
-    until("the read the signals asked for", || {
-        e.fake.mail_reads() >= 2
+    let burst = first(&mut rx, "the read the ten signals asked for", |s| {
+        mailbox_read_number(s) >= 2
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(mailbox_read_number(&burst), 2);
 
-    assert_eq!(
-        e.fake.mail_reads(),
-        2,
-        "the first read, then ONE for the ten signals"
-    );
+    for expected in 3..3 + SENTINELS {
+        let snapshot = read_again(&mut rx, &trigger).await;
+        assert_eq!(
+            mailbox_read_number(&snapshot),
+            expected,
+            "one signal, one read"
+        );
+        assert_eq!(e.fake.mail_reads(), expected, "no read nobody asked for");
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1721,4 +1850,642 @@ async fn after_a_wake_the_real_sources_read_again_at_once() {
         e.fake.mail_reads() > mail_reads
     })
     .await;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 11. All-day invites: counted by local date, not by an instant
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// Graph gives an all-day event no zone: its start is midnight (UTC) on its
+// date and its end is midnight on the date after its last day. The operator
+// still has to answer it until his own calendar date has passed. Times here are
+// fixed offsets or a named zone, never the machine's.
+
+fn ct() -> FixedOffset {
+    FixedOffset::west_opt(6 * 3600).unwrap()
+}
+
+fn jst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).unwrap()
+}
+
+/// The instant at which a wall clock in `tz` reads this date and time.
+fn local<Tz: TimeZone>(tz: &Tz, y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
+    tz.with_ymd_and_hms(y, m, d, h, min, s)
+        .single()
+        .expect("an unambiguous local time")
+        .with_timezone(&Utc)
+}
+
+fn midnight_utc(y: i32, m: u32, d: u32) -> DateTime<Utc> {
+    Utc.from_utc_datetime(
+        &NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap(),
+    )
+}
+
+/// An unanswered all-day invite for `days` whole days starting on `first`.
+fn all_day_invite(id: &str, first: (i32, u32, u32), days: i64) -> CalendarEvent {
+    let start = midnight_utc(first.0, first.1, first.2);
+    CalendarEvent {
+        end: Some(start + ChronoDuration::days(days)),
+        ..all_day_without_end(id, first)
+    }
+}
+
+fn all_day_without_end(id: &str, first: (i32, u32, u32)) -> CalendarEvent {
+    CalendarEvent {
+        id: id.to_owned(),
+        start: Some(midnight_utc(first.0, first.1, first.2)),
+        end: None,
+        title: format!("title of {id}"),
+        status: "notResponded".to_owned(),
+        response_status: "notResponded".to_owned(),
+        is_all_day: true,
+        ..Default::default()
+    }
+}
+
+/// The ids of the rows the operator sees at `seen_at` for these pending
+/// invites, with a calendar and a mailbox that were both read at that moment.
+fn listed_invites<Tz: TimeZone>(
+    invites: Vec<CalendarEvent>,
+    seen_at: DateTime<Utc>,
+    tz: &Tz,
+) -> Vec<String> {
+    let mail = MailboxSnapshot {
+        generated_at: Some(seen_at),
+        state: SourceState::Fresh,
+        updated_at: Some(seen_at),
+        ..Default::default()
+    };
+    let calendar = CalendarSnapshot {
+        pending_invites: invites,
+        generated_at: Some(seen_at),
+        state: SourceState::Fresh,
+        updated_at: Some(seen_at),
+        sweater: "sage".to_owned(),
+        ..Default::default()
+    };
+    let (snapshot, _) = needs_you_in(
+        &SourceInputs {
+            mailbox: Some(&mail),
+            calendar: Some(&calendar),
+        },
+        seen_at,
+        &WakeFlags::default(),
+        &Freshness::default(),
+        tz,
+    );
+    snapshot
+        .rows
+        .iter()
+        .filter(|r| r.kind == NeedsYouKind::Invite)
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+fn listed(invite: &CalendarEvent, seen_at: DateTime<Utc>, tz: &impl TimeZone) -> bool {
+    !listed_invites(vec![invite.clone()], seen_at, tz).is_empty()
+}
+
+#[test]
+fn an_all_day_invite_for_tomorrow_is_listed_in_the_evening_before_even_though_its_utc_midnight_has_passed(
+) {
+    let tomorrow = all_day_invite("tomorrow", (2026, 12, 12), 1);
+    // 7 pm CT on 12-11 is 01:00 UTC on 12-12: after the event's UTC "start".
+    let seen = local(&ct(), 2026, 12, 11, 19, 0, 0);
+    assert_eq!(seen, Utc.with_ymd_and_hms(2026, 12, 12, 1, 0, 0).unwrap());
+
+    assert_eq!(
+        listed_invites(vec![tomorrow], seen, &ct()),
+        vec!["invite:tomorrow"],
+        "an invite row, by the usual id"
+    );
+}
+
+#[test]
+fn an_all_day_invite_for_today_is_listed_all_day_and_gone_once_the_local_date_changes() {
+    let today = all_day_invite("today", (2026, 12, 11), 1);
+
+    assert!(listed(&today, local(&ct(), 2026, 12, 11, 12, 0, 0), &ct()));
+    assert!(listed(
+        &today,
+        local(&ct(), 2026, 12, 11, 23, 59, 59),
+        &ct()
+    ));
+    assert!(
+        !listed(&today, local(&ct(), 2026, 12, 12, 0, 0, 0), &ct()),
+        "at local midnight the date is over"
+    );
+    assert!(!listed(&today, local(&ct(), 2026, 12, 12, 0, 30, 0), &ct()));
+}
+
+#[test]
+fn a_three_day_all_day_invite_is_listed_through_its_last_local_date() {
+    // 12-10, 12-11 and 12-12: Graph's end is midnight on 12-13.
+    let trip = all_day_invite("trip", (2026, 12, 10), 3);
+
+    assert!(listed(&trip, local(&ct(), 2026, 12, 9, 12, 0, 0), &ct()));
+    assert!(listed(&trip, local(&ct(), 2026, 12, 11, 12, 0, 0), &ct()));
+    assert!(listed(&trip, local(&ct(), 2026, 12, 12, 23, 59, 59), &ct()));
+    assert!(
+        !listed(&trip, local(&ct(), 2026, 12, 13, 0, 30, 0), &ct()),
+        "gone after its last local date ends"
+    );
+}
+
+#[test]
+fn an_all_day_invite_with_no_usable_end_counts_as_one_day() {
+    let missing = all_day_without_end("no-end", (2026, 12, 11));
+    let same_as_start = CalendarEvent {
+        end: missing.start,
+        ..all_day_without_end("end-is-start", (2026, 12, 11))
+    };
+
+    for invite in [&missing, &same_as_start] {
+        assert!(listed(invite, local(&ct(), 2026, 12, 11, 20, 0, 0), &ct()));
+        assert!(!listed(invite, local(&ct(), 2026, 12, 12, 0, 30, 0), &ct()));
+    }
+}
+
+#[test]
+fn in_a_zone_ahead_of_utc_an_all_day_invite_is_listed_through_its_local_day_and_gone_after() {
+    let invite = all_day_invite("tokyo", (2026, 12, 12), 1);
+
+    // 7 am on the 11th, a day ahead.
+    assert!(listed(
+        &invite,
+        local(&jst(), 2026, 12, 11, 7, 0, 0),
+        &jst()
+    ));
+    // 08:00 on the 12th is 23:00 UTC on the 11th.
+    let early = local(&jst(), 2026, 12, 12, 8, 0, 0);
+    assert_eq!(early, Utc.with_ymd_and_hms(2026, 12, 11, 23, 0, 0).unwrap());
+    assert!(listed(&invite, early, &jst()));
+    assert!(listed(
+        &invite,
+        local(&jst(), 2026, 12, 12, 23, 59, 0),
+        &jst()
+    ));
+    // 05:00 on the 13th is still the 12th in UTC (20:00), yet the local date is over.
+    let over = local(&jst(), 2026, 12, 13, 5, 0, 0);
+    assert_eq!(over, Utc.with_ymd_and_hms(2026, 12, 12, 20, 0, 0).unwrap());
+    assert!(!listed(&invite, over, &jst()));
+    assert!(!listed(
+        &invite,
+        local(&jst(), 2026, 12, 13, 0, 30, 0),
+        &jst()
+    ));
+}
+
+#[test]
+fn the_same_all_day_invite_is_judged_by_the_zone_it_is_asked_in() {
+    // 23:30 UTC on 12-11 is still the 11th in Chicago and already the 12th in
+    // Tokyo.
+    let invite = all_day_invite("zoned", (2026, 12, 11), 1);
+    let seen = Utc.with_ymd_and_hms(2026, 12, 11, 23, 30, 0).unwrap();
+
+    assert!(listed(&invite, seen, &ct()));
+    assert!(!listed(&invite, seen, &jst()));
+}
+
+#[test]
+fn across_the_fall_back_day_an_all_day_invite_ends_at_the_real_local_midnight() {
+    // 2026-11-01: Chicago repeats 1 am, so the day has 25 hours and its local
+    // midnight is 06:00 UTC (a fixed UTC-5 or UTC-6 offset gets it wrong).
+    let invite = all_day_invite("fall-back", (2026, 11, 1), 1);
+
+    assert!(listed(
+        &invite,
+        local(&Chicago, 2026, 11, 1, 23, 30, 0),
+        &Chicago
+    ));
+    let last_second = Utc.with_ymd_and_hms(2026, 11, 2, 5, 59, 59).unwrap();
+    assert!(listed(&invite, last_second, &Chicago));
+    let midnight = Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0).unwrap();
+    assert!(!listed(&invite, midnight, &Chicago));
+    assert!(!listed(
+        &invite,
+        local(&Chicago, 2026, 11, 2, 0, 30, 0),
+        &Chicago
+    ));
+}
+
+#[test]
+fn across_the_spring_forward_day_an_all_day_invite_ends_at_the_real_local_midnight() {
+    // 2026-03-08: Chicago skips 2 am, so the day has 23 hours and ends at
+    // 05:00 UTC.
+    let invite = all_day_invite("spring-forward", (2026, 3, 8), 1);
+
+    assert!(listed(
+        &invite,
+        local(&Chicago, 2026, 3, 8, 23, 30, 0),
+        &Chicago
+    ));
+    let last_second = Utc.with_ymd_and_hms(2026, 3, 9, 4, 59, 59).unwrap();
+    assert!(listed(&invite, last_second, &Chicago));
+    let midnight = Utc.with_ymd_and_hms(2026, 3, 9, 5, 0, 0).unwrap();
+    assert!(!listed(&invite, midnight, &Chicago));
+    assert!(!listed(
+        &invite,
+        local(&Chicago, 2026, 3, 9, 0, 30, 0),
+        &Chicago
+    ));
+}
+
+#[test]
+fn a_timed_invite_is_listed_only_until_it_starts_in_any_zone() {
+    let start = Utc.with_ymd_and_hms(2026, 12, 11, 15, 0, 0).unwrap();
+    let timed = CalendarEvent {
+        id: "timed".to_owned(),
+        start: Some(start),
+        end: Some(start + ChronoDuration::hours(1)),
+        title: "Offsite planning".to_owned(),
+        status: "notResponded".to_owned(),
+        response_status: "notResponded".to_owned(),
+        ..Default::default()
+    };
+    let just_before = start - ChronoDuration::seconds(1);
+
+    assert!(listed(&timed, just_before, &ct()));
+    assert!(!listed(&timed, start, &ct()));
+    assert!(listed(&timed, just_before, &jst()));
+    assert!(!listed(&timed, start, &jst()));
+    assert!(listed(&timed, just_before, &Chicago));
+    assert!(!listed(&timed, start, &Chicago));
+}
+
+#[test]
+fn an_all_day_invite_the_operator_answered_or_organized_is_never_listed() {
+    let seen = local(&ct(), 2026, 12, 11, 12, 0, 0);
+    let answered = CalendarEvent {
+        response_status: "accepted".to_owned(),
+        ..all_day_invite("answered", (2026, 12, 11), 1)
+    };
+    let mine = CalendarEvent {
+        is_organizer: true,
+        ..all_day_invite("mine", (2026, 12, 11), 1)
+    };
+    let cancelled = CalendarEvent {
+        is_cancelled: true,
+        ..all_day_invite("cancelled", (2026, 12, 11), 1)
+    };
+
+    assert!(listed_invites(vec![answered, mine, cancelled], seen, &ct()).is_empty());
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 12. A rate-limit pause is not undone by a wake
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn limited_mail_until(retry_at: DateTime<Utc>) -> MailboxSnapshot {
+    MailboxSnapshot::rate_limited(Some(&fresh_mailbox(vec![])), "slow down".into(), retry_at)
+}
+
+fn limited_calendar_until(retry_at: DateTime<Utc>) -> CalendarSnapshot {
+    CalendarSnapshot::rate_limited(
+        Some(&fresh_calendar(vec![], vec![])),
+        "slow down".into(),
+        retry_at,
+    )
+}
+
+fn statuses_when_woken(
+    mail: &MailboxSnapshot,
+    cal: &CalendarSnapshot,
+    waking: WakeFlags,
+    at_minutes: i64,
+) -> Vec<FredSourceStatus> {
+    needs_you(
+        &SourceInputs {
+            mailbox: Some(mail),
+            calendar: Some(cal),
+        },
+        at(at_minutes),
+        &waking,
+        &Freshness::default(),
+    )
+    .1
+}
+
+#[test]
+fn a_woken_source_that_is_rate_limited_until_later_still_says_rate_limited_with_its_retry_time() {
+    let (mail, cal) = (limited_mail_until(at(10)), limited_calendar_until(at(10)));
+
+    let statuses = statuses_when_woken(&mail, &cal, WakeFlags::all(), 0);
+
+    for kind in [FredSourceKind::Mail, FredSourceKind::Calendar] {
+        let s = status(&statuses, kind);
+        assert_eq!(s.state, FredSourceState::RateLimited, "{kind:?}");
+        assert_eq!(s.retry_at, Some(at(10)), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_woken_rate_limited_source_is_catching_up_once_its_retry_time_has_come() {
+    let (mail, cal) = (limited_mail_until(at(10)), limited_calendar_until(at(10)));
+
+    for minutes in [10, 11, 60] {
+        let statuses = statuses_when_woken(&mail, &cal, WakeFlags::all(), minutes);
+        for kind in [FredSourceKind::Mail, FredSourceKind::Calendar] {
+            assert_eq!(
+                status(&statuses, kind).state,
+                FredSourceState::CatchingUp,
+                "{kind:?} {minutes} minutes in"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_woken_rate_limited_source_with_no_retry_time_is_catching_up() {
+    let no_time_mail = MailboxSnapshot {
+        retry_at: None,
+        ..limited_mail_until(at(10))
+    };
+    let no_time_cal = CalendarSnapshot {
+        retry_at: None,
+        ..limited_calendar_until(at(10))
+    };
+
+    let statuses = statuses_when_woken(&no_time_mail, &no_time_cal, WakeFlags::all(), 0);
+
+    for kind in [FredSourceKind::Mail, FredSourceKind::Calendar] {
+        assert_eq!(
+            status(&statuses, kind).state,
+            FredSourceState::CatchingUp,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_wake_still_makes_every_other_state_catch_up() {
+    let good_mail = fresh_mailbox(vec![]);
+    let good_cal = fresh_calendar(vec![], vec![]);
+    let stale_mail = MailboxSnapshot::failed(Some(&good_mail), "down".into());
+    let stale_cal = CalendarSnapshot::failed(Some(&good_cal), "down".into());
+    let errored_mail = MailboxSnapshot::failed(None, "down".into());
+    let errored_cal = CalendarSnapshot::failed(None, "down".into());
+
+    for (mail, cal) in [
+        (&good_mail, &good_cal),
+        (&stale_mail, &stale_cal),
+        (&errored_mail, &errored_cal),
+    ] {
+        let statuses = statuses_when_woken(mail, cal, WakeFlags::all(), 0);
+        for kind in [FredSourceKind::Mail, FredSourceKind::Calendar] {
+            assert_eq!(
+                status(&statuses, kind).state,
+                FredSourceState::CatchingUp,
+                "{kind:?} in state {:?}",
+                mail.state
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_woken_source_catches_up_while_the_other_keeps_its_rate_limit() {
+    let mail = limited_mail_until(at(10));
+    let cal = fresh_calendar(vec![], vec![]);
+    let (snapshot, statuses) = needs_you(
+        &SourceInputs {
+            mailbox: Some(&mail),
+            calendar: Some(&cal),
+        },
+        at(0),
+        &WakeFlags {
+            mail: true,
+            calendar: true,
+        },
+        &Freshness::default(),
+    );
+
+    assert_eq!(
+        status(&statuses, FredSourceKind::Mail).state,
+        FredSourceState::RateLimited
+    );
+    assert_eq!(
+        status(&statuses, FredSourceKind::Calendar).state,
+        FredSourceState::CatchingUp
+    );
+    assert_ne!(
+        snapshot.summary,
+        NeedsYouSummary::Clear,
+        "a paused source never lets the list say clear"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 13. A calendar with more events than one read covers says so
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn invite_ids(snapshot: &CalendarSnapshot) -> Vec<String> {
+    let mut ids: Vec<String> = snapshot
+        .pending_invites
+        .iter()
+        .map(|ev| ev.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn page_ids(pages: usize) -> Vec<String> {
+    let mut ids: Vec<String> = (1..=pages).map(|n| format!("page-{n}")).collect();
+    ids.sort();
+    ids
+}
+
+fn page_param(url: &str) -> Option<usize> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "page")
+        .and_then(|(_, value)| value.parse().ok())
+}
+
+#[tokio::test]
+async fn a_calendar_that_never_stops_paging_is_read_in_the_capped_number_of_requests_and_published_as_possibly_incomplete(
+) {
+    let e = env(&[]).await;
+    e.fake.page_calendar(usize::MAX, "notResponded");
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    let (mut mail_rx, _m) = spawn_mail(&e, manual());
+
+    let cal = first(&mut cal_rx, "the capped read", |s| {
+        s.state == SourceState::Stale
+    })
+    .await;
+    let mail = first(&mut mail_rx, "the mailbox", |s| is_ok_state(s.state)).await;
+
+    assert_eq!(
+        e.fake.calendar_reads(),
+        MAX_CALENDAR_PAGES,
+        "one read follows the pages, then stops"
+    );
+    let urls = e.fake.calendar_urls();
+    assert_eq!(
+        urls.iter().map(|u| page_param(u)).collect::<Vec<_>>(),
+        std::iter::once(None)
+            .chain((2..=MAX_CALENDAR_PAGES).map(Some))
+            .collect::<Vec<_>>(),
+        "the first page, then each next link in turn"
+    );
+    assert!(cal.stale);
+    assert!(
+        cal.error
+            .as_deref()
+            .is_some_and(|msg| msg.contains(INCOMPLETE_REASON)),
+        "{:?}",
+        cal.error
+    );
+    assert_eq!(cal.retry_at, None, "not a rate limit");
+    assert_eq!(
+        invite_ids(&cal),
+        page_ids(MAX_CALENDAR_PAGES),
+        "the events of the pages that were read are kept"
+    );
+
+    // The operator is told, and still sees what was read.
+    let (snapshot, statuses) = needs(&mail, &cal, Utc::now());
+    assert_eq!(
+        status(&statuses, FredSourceKind::Calendar).state,
+        FredSourceState::Stale
+    );
+    assert_eq!(snapshot.worst.unwrap().source, FredSourceKind::Calendar);
+    assert_eq!(snapshot.count, MAX_CALENDAR_PAGES);
+    assert_eq!(snapshot.summary, NeedsYouSummary::HasItems);
+}
+
+#[tokio::test]
+async fn the_first_calendar_request_asks_for_a_page_of_the_documented_maximum_size() {
+    let e = env(&[]).await;
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    first(&mut cal_rx, "the first read", |s| is_ok_state(s.state)).await;
+
+    let urls = e.fake.calendar_urls();
+    assert_eq!(urls.len(), 1);
+    let top = url::Url::parse(&urls[0])
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "$top")
+        .map(|(_, value)| value.into_owned());
+    assert_eq!(top, Some(CALENDAR_PAGE_SIZE.to_string()));
+    assert_eq!(CALENDAR_PAGE_SIZE, 1000);
+}
+
+#[tokio::test]
+async fn a_capped_calendar_read_with_nothing_for_the_operator_never_lets_the_list_say_clear() {
+    let e = env(&[]).await;
+    // Every event on every page is one the operator already accepted.
+    e.fake.page_calendar(usize::MAX, "accepted");
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    let (mut mail_rx, _m) = spawn_mail(&e, manual());
+    let cal = first(&mut cal_rx, "the capped read", |s| {
+        s.state == SourceState::Stale
+    })
+    .await;
+    let mail = first(&mut mail_rx, "the mailbox", |s| is_ok_state(s.state)).await;
+
+    let (snapshot, statuses) = needs(&mail, &cal, Utc::now());
+
+    assert!(snapshot.rows.is_empty());
+    assert_eq!(
+        snapshot.summary,
+        NeedsYouSummary::Unknown,
+        "an incomplete read proves nothing"
+    );
+    assert_eq!(
+        status(&statuses, FredSourceKind::Calendar).state,
+        FredSourceState::Stale
+    );
+}
+
+#[tokio::test]
+async fn a_calendar_read_that_ends_on_page_three_is_complete_and_fresh() {
+    let e = env(&[]).await;
+    e.fake.page_calendar(3, "notResponded");
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    let cal = first(&mut cal_rx, "the first read", |s| is_ok_state(s.state)).await;
+
+    assert_eq!(e.fake.calendar_reads(), 3);
+    assert!(!cal.stale);
+    assert_eq!(cal.error, None);
+    assert_eq!(invite_ids(&cal), page_ids(3));
+}
+
+#[tokio::test]
+async fn a_calendar_whose_last_page_is_exactly_the_cap_is_complete_and_fresh() {
+    let e = env(&[]).await;
+    e.fake.page_calendar(MAX_CALENDAR_PAGES, "notResponded");
+    let (mut cal_rx, _c) = spawn_calendar(&e, manual());
+    let cal = first(&mut cal_rx, "the first read", |s| is_ok_state(s.state)).await;
+
+    assert_eq!(e.fake.calendar_reads(), MAX_CALENDAR_PAGES);
+    assert!(!cal.stale);
+    assert_eq!(cal.error, None);
+    assert_eq!(invite_ids(&cal), page_ids(MAX_CALENDAR_PAGES));
+}
+
+#[tokio::test]
+async fn once_the_calendar_fits_in_the_cap_again_the_next_read_is_fresh() {
+    let e = env(&[]).await;
+    e.fake.page_calendar(usize::MAX, "notResponded");
+    let (mut cal_rx, trigger) = spawn_calendar(&e, manual());
+    first(&mut cal_rx, "the capped read", |s| {
+        s.state == SourceState::Stale
+    })
+    .await;
+
+    e.fake.page_calendar(2, "notResponded");
+    let cal = read_again(&mut cal_rx, &trigger).await;
+
+    assert!(is_ok_state(cal.state), "{:?}", cal.state);
+    assert!(!cal.stale);
+    assert_eq!(cal.error, None, "the warning goes with the problem");
+    assert_eq!(invite_ids(&cal), page_ids(2));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 14. Decoding a Needs-you snapshot from an older or partial sender
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn a_needs_you_snapshot_missing_rows_count_or_summary_still_decodes() {
+    let empty: NeedsYouSnapshot = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty, NeedsYouSnapshot::default());
+
+    let counted: NeedsYouSnapshot = serde_json::from_str(r#"{"count":2}"#).unwrap();
+    assert_eq!(counted.count, 2);
+    assert!(counted.rows.is_empty());
+    assert_eq!(counted.summary, NeedsYouSummary::Unknown);
+
+    let summarised: NeedsYouSnapshot = serde_json::from_str(r#"{"summary":"has_items"}"#).unwrap();
+    assert_eq!(summarised.summary, NeedsYouSummary::HasItems);
+    assert_eq!((summarised.count, summarised.rows.len()), (0, 0));
+
+    let rows_only: NeedsYouSnapshot = serde_json::from_str(
+        r#"{"rows":[{"id":"mail:1","source":"mail","kind":"unread_mail","title":"Hello"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ids(&rows_only.rows), vec!["mail:1"]);
+    assert_eq!(rows_only.count, 0);
+
+    let from_a_newer_sender: NeedsYouSnapshot =
+        serde_json::from_str(r#"{"summary":"a_word_from_the_future","count":1}"#).unwrap();
+    assert_eq!(from_a_newer_sender.summary, NeedsYouSummary::Unknown);
+}
+
+#[test]
+fn encoding_a_needs_you_snapshot_still_writes_rows_count_and_summary() {
+    let encoded = serde_json::to_value(NeedsYouSnapshot::default()).unwrap();
+
+    assert_eq!(
+        encoded,
+        json!({ "rows": [], "count": 0, "summary": "unknown" })
+    );
 }

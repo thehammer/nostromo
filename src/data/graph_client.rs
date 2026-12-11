@@ -535,10 +535,26 @@ impl GraphClient {
     /// Use this for endpoints where you want the full current state on every
     /// call rather than incremental changes (e.g. `calendarView`).
     pub async fn get_paged<T: DeserializeOwned>(&self, initial_path: &str) -> Result<Vec<T>> {
+        Ok(self.get_paged_capped(initial_path, usize::MAX).await?.0)
+    }
+
+    /// [`get_paged`](Self::get_paged) that reads at most `max_pages` pages. The
+    /// flag is true when Graph still offered a next page: the items are then a
+    /// prefix of the collection, not all of it.
+    pub async fn get_paged_capped<T: DeserializeOwned>(
+        &self,
+        initial_path: &str,
+        max_pages: usize,
+    ) -> Result<(Vec<T>, bool)> {
         let mut items: Vec<T> = Vec::new();
         let mut next_url: Option<String> = Some(self.absolute_url(initial_path));
+        let mut pages = 0usize;
 
         while let Some(url) = next_url.take() {
+            if pages >= max_pages {
+                return Ok((items, true));
+            }
+            pages += 1;
             let page: serde_json::Value = self
                 .get_json(&url)
                 .await
@@ -559,7 +575,7 @@ impl GraphClient {
                 .map(|s| s.to_owned());
         }
 
-        Ok(items)
+        Ok((items, false))
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────

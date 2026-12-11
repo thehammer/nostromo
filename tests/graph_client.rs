@@ -559,6 +559,75 @@ async fn a_genuinely_empty_collection_is_still_an_empty_success() {
     assert!(items.is_empty());
 }
 
+// ── get_paged_capped: a cap on pages, and whether the cap cut the list ───────
+
+/// `THINGS` answers `total` pages of one item each (at most 50 are mounted),
+/// each linking to the next through `?page=N`; the last has no link.
+async fn mount_pages(server: &MockServer, total: usize) {
+    for page in 1..=total {
+        let mut body = json!({ "value": [{ "id": format!("item-{page}") }] });
+        if page < total {
+            body["@odata.nextLink"] = json!(format!("{}{THINGS}?page={}", server.uri(), page + 1));
+        }
+        let mock = Mock::given(method("GET")).and(path(THINGS));
+        let mock = if page == 1 {
+            mock.and(wiremock::matchers::query_param_is_missing("page"))
+        } else {
+            mock.and(query_param("page", page.to_string().as_str()))
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+}
+
+fn item_ids(items: &[Value]) -> Vec<&str> {
+    items.iter().map(|v| v["id"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn get_paged_capped_stops_at_the_cap_and_says_the_list_was_cut() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    mount_pages(&server, 50).await;
+    let client = client_for(&server, &dir).await;
+
+    let (items, more) = client.get_paged_capped::<Value>(THINGS, 3).await.unwrap();
+
+    assert!(more, "Graph still offered a next page");
+    assert_eq!(item_ids(&items), vec!["item-1", "item-2", "item-3"]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3, "no fourth request");
+}
+
+#[tokio::test]
+async fn get_paged_capped_reports_no_cut_when_the_last_page_is_the_cap_or_earlier() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    mount_pages(&server, 3).await;
+    let client = client_for(&server, &dir).await;
+
+    let (exact, more) = client.get_paged_capped::<Value>(THINGS, 3).await.unwrap();
+    assert!(!more);
+    assert_eq!(item_ids(&exact), vec!["item-1", "item-2", "item-3"]);
+
+    let (roomy, more) = client.get_paged_capped::<Value>(THINGS, 10).await.unwrap();
+    assert!(!more);
+    assert_eq!(roomy.len(), 3);
+}
+
+#[tokio::test]
+async fn get_paged_still_follows_every_page() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    mount_pages(&server, 12).await;
+    let client = client_for(&server, &dir).await;
+
+    let items = client.get_paged::<Value>(THINGS).await.unwrap();
+
+    assert_eq!(items.len(), 12);
+}
+
 // ── Retry-After parsing (RFC 7231: seconds or HTTP-date) ──────────────────────
 
 fn at(s: &str) -> DateTime<Utc> {

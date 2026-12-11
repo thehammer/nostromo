@@ -287,11 +287,21 @@ impl FredCalendarNativeSource {
 
         let window = self.read_window_now();
         let path = calendar_view_path(window.start, window.end);
-        match graph.get_paged::<GraphEvent>(&path).await {
-            Ok(events) => {
+        match graph
+            .get_paged_capped::<GraphEvent>(&path, MAX_CALENDAR_PAGES)
+            .await
+        {
+            Ok((events, more)) => {
                 debug!(count = events.len(), "calendar fetch received");
                 backoff.succeeded();
-                (build_snapshot(events, Utc::now(), window), None)
+                let mut snapshot = build_snapshot(events, Utc::now(), window);
+                if more {
+                    warn!(fetcher = "calendar", "calendar read hit the page cap");
+                    snapshot.state = SourceState::Stale;
+                    snapshot.stale = true;
+                    snapshot.error = Some(INCOMPLETE_REASON.to_owned());
+                }
+                (snapshot, None)
             }
             Err(e) => {
                 warn!(
@@ -325,6 +335,19 @@ pub fn today_window<Tz: TimeZone>(now: DateTime<Utc>, tz: &Tz) -> (DateTime<Utc>
         local_midnight(tomorrow, tz, now + ChronoDuration::hours(24)),
     )
 }
+
+/// Events per `calendarView` page: Microsoft Graph's documented maximum for
+/// `$top` is 1000 (to verify against the live API), so eight days of expanded
+/// instances are normally one request.
+pub const CALENDAR_PAGE_SIZE: usize = 1000;
+
+/// Pages one calendar read may follow before it stops and says the list may be
+/// incomplete.
+pub const MAX_CALENDAR_PAGES: usize = 5;
+
+/// The reason shown when a read stopped at [`MAX_CALENDAR_PAGES`].
+pub const INCOMPLETE_REASON: &str =
+    "Calendar has more events than one read covers; the list may be incomplete";
 
 /// Days of invites one calendar read covers, from local midnight today.
 pub const INVITE_HORIZON_DAYS: i64 = 8;
@@ -434,7 +457,7 @@ fn local_midnight<Tz: TimeZone>(
 fn calendar_view_path(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
     // Plain calendarView (not delta) returns expanded instances with correct dates.
     format!(
-        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top=100",
+        "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,responseStatus,isCancelled,webLink,location,onlineMeeting,organizer,isAllDay,isOrganizer&$top={CALENDAR_PAGE_SIZE}",
         start.format("%Y-%m-%dT%H:%M:%SZ"),
         end.format("%Y-%m-%dT%H:%M:%SZ"),
     )

@@ -10,6 +10,7 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use nostromo::data::fred_calendar::CalendarSnapshot;
 use nostromo::data::fred_mailbox::{AccountStatus, MailboxSnapshot};
+use nostromo::data::fred_needs_you::{needs_you, Freshness, SourceInputs, WakeFlags};
 use nostromo::data::graph_client::DeviceFlowPrompt;
 use nostromo::data::work::model::SourceState;
 use nostromo::mcp::state::McpSharedState;
@@ -370,4 +371,146 @@ fn account_status_carries_no_sign_in_url_or_token() {
         assert!(!accounts.contains(secret), "{secret:?} in {accounts}");
     }
     assert!(!accounts.contains("token"), "{accounts}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// `fred.get_state` agrees with the frame about each source's state
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// The daemon publishes the wake flags its frame was built with; the tool reads
+// the same ones, so an agent is never told `checked` while the Mac says
+// `catching_up`.
+
+/// Both sources read a moment ago (the tool judges "recently" by the real clock).
+fn just_read() -> (MailboxSnapshot, CalendarSnapshot) {
+    let at = Utc::now();
+    (
+        MailboxSnapshot {
+            generated_at: Some(at),
+            state: SourceState::Empty,
+            updated_at: Some(at),
+            ..Default::default()
+        },
+        CalendarSnapshot {
+            generated_at: Some(at),
+            state: SourceState::Empty,
+            sweater: "sage".into(),
+            updated_at: Some(at),
+            ..Default::default()
+        },
+    )
+}
+
+fn source_state(sources: &Value, name: &str) -> String {
+    sources
+        .as_array()
+        .and_then(|all| all.iter().find(|s| s["source"] == name))
+        .and_then(|s| s["state"].as_str())
+        .unwrap_or_else(|| panic!("no {name} in {sources}"))
+        .to_owned()
+}
+
+/// What the frame's rules say for the same inputs and flags.
+fn the_frames_sources(
+    mailbox: &MailboxSnapshot,
+    calendar: &CalendarSnapshot,
+    waking: WakeFlags,
+) -> Value {
+    let (_, statuses) = needs_you(
+        &SourceInputs {
+            mailbox: Some(mailbox),
+            calendar: Some(calendar),
+        },
+        Utc::now(),
+        &waking,
+        &Freshness::default(),
+    );
+    serde_json::to_value(statuses).unwrap()
+}
+
+#[test]
+fn after_a_wake_the_tool_says_catching_up_exactly_where_the_frame_does() {
+    let (mailbox, calendar) = just_read();
+    let expected = the_frames_sources(&mailbox, &calendar, WakeFlags::all());
+    let state = state_with(mailbox, calendar);
+    *state.fred_waking.lock().unwrap() = WakeFlags::all();
+
+    let out = fred_tools::get_state(&state);
+
+    assert_eq!(source_state(&out["sources"], "mail"), "catching_up");
+    assert_eq!(source_state(&out["sources"], "calendar"), "catching_up");
+    assert_eq!(out["sources"], expected, "the same statuses as the frame");
+    assert_ne!(
+        out["needs_you"]["summary"], "clear",
+        "nothing is clear while both sources are catching up"
+    );
+}
+
+#[test]
+fn with_no_wake_the_tool_says_checked_for_sources_that_were_just_read() {
+    let (mailbox, calendar) = just_read();
+    let expected = the_frames_sources(&mailbox, &calendar, WakeFlags::default());
+    let state = state_with(mailbox, calendar);
+
+    let out = fred_tools::get_state(&state);
+
+    assert_eq!(source_state(&out["sources"], "mail"), "checked");
+    assert_eq!(source_state(&out["sources"], "calendar"), "checked");
+    assert_eq!(out["sources"], expected);
+    assert_eq!(out["needs_you"]["summary"], "clear");
+}
+
+#[test]
+fn a_wake_of_one_source_is_reported_for_that_source_only() {
+    let (mailbox, calendar) = just_read();
+    let flags = WakeFlags {
+        mail: false,
+        calendar: true,
+    };
+    let expected = the_frames_sources(&mailbox, &calendar, flags);
+    let state = state_with(mailbox, calendar);
+    *state.fred_waking.lock().unwrap() = flags;
+
+    let out = fred_tools::get_state(&state);
+
+    assert_eq!(source_state(&out["sources"], "mail"), "checked");
+    assert_eq!(source_state(&out["sources"], "calendar"), "catching_up");
+    assert_eq!(out["sources"], expected);
+}
+
+#[test]
+fn a_wake_that_clears_is_seen_by_the_next_call_of_the_tool() {
+    let (mailbox, calendar) = just_read();
+    let state = state_with(mailbox, calendar);
+    *state.fred_waking.lock().unwrap() = WakeFlags::all();
+    assert_eq!(
+        source_state(&fred_tools::get_state(&state)["sources"], "mail"),
+        "catching_up"
+    );
+
+    *state.fred_waking.lock().unwrap() = WakeFlags::default();
+
+    assert_eq!(
+        source_state(&fred_tools::get_state(&state)["sources"], "mail"),
+        "checked"
+    );
+}
+
+#[test]
+fn a_source_paused_by_a_rate_limit_stays_rate_limited_in_the_tool_after_a_wake() {
+    let (mailbox, calendar) = just_read();
+    let calendar = CalendarSnapshot::rate_limited(
+        Some(&calendar),
+        "slow down".into(),
+        Utc::now() + Duration::minutes(10),
+    );
+    let expected = the_frames_sources(&mailbox, &calendar, WakeFlags::all());
+    let state = state_with(mailbox, calendar);
+    *state.fred_waking.lock().unwrap() = WakeFlags::all();
+
+    let out = fred_tools::get_state(&state);
+
+    assert_eq!(source_state(&out["sources"], "calendar"), "rate_limited");
+    assert_eq!(source_state(&out["sources"], "mail"), "catching_up");
+    assert_eq!(out["sources"], expected);
 }
