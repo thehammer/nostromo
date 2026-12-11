@@ -203,6 +203,185 @@ private final class WireRecorder: @unchecked Sendable {
     }
 }
 
+// MARK: - Real requests under the connections
+
+/// A request as it would leave the phone: its URL and every header field.
+private struct RecordedRequest {
+    let url: String
+    let headers: [String: String]
+    /// `request.value(forHTTPHeaderField: "Authorization")`.
+    let authorization: String?
+
+    init(_ request: URLRequest) {
+        url = request.url?.absoluteString ?? ""
+        headers = request.allHTTPHeaderFields ?? [:]
+        authorization = request.value(forHTTPHeaderField: "Authorization")
+    }
+
+    /// Whether any header field is an Authorization header, however it is spelled.
+    var hasAuthorization: Bool {
+        authorization != nil || headers.keys.contains { $0.lowercased() == "authorization" }
+    }
+
+    /// Everywhere a secret could ride except the Authorization header's value: the URL, every header name
+    /// and every other header's value.
+    var textsExceptAuthorizationValue: [String] {
+        [url] + headers.filter { $0.key.lowercased() != "authorization" }.flatMap { [$0.key, $0.value] }
+    }
+
+    /// Everywhere a secret could ride.
+    var allTexts: [String] { [url] + headers.flatMap { [$0.key, $0.value] } }
+}
+
+/// The securer's connection: a REAL `WebSocketChannel` is built (never resumed, so nothing touches the
+/// network) and its upgrade request recorded; the frames are answered like a primary would: Hello with
+/// a Welcome, `device_rotate_token` with `device_token_rotated`.
+private final class RealRequestChannel: DeviceChannel, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: [Data] = []
+    private var _sent: [String] = []
+    private let real: WebSocketChannel
+    let host: String
+    let port: UInt16
+    let bearer: String?
+    let pin: ServerPin?
+    /// The upgrade request the real channel would send.
+    let request: RecordedRequest?
+
+    init(host: String, port: UInt16, bearer: String?, pin: ServerPin?) throws {
+        let real = try WebSocketChannel(host: host, port: port, bearer: bearer, pin: pin)
+        self.real = real
+        self.host = host
+        self.port = port
+        self.bearer = bearer
+        self.pin = pin
+        self.request = real.request.map { RecordedRequest($0) }
+    }
+
+    var sent: [String] { lock.withLock { _sent } }
+
+    func resume() {}
+
+    func send(_ data: Data) async throws {
+        let text = String(decoding: data, as: UTF8.self)
+        var replies: [String] = []
+        switch wireType(text) {
+        case "hello":
+            replies = [tlsWelcomeFrame]
+        case "device_rotate_token":
+            let requestId = parseWireJSON(text)["request_id"] as? String ?? ""
+            replies = [#"{"type":"device_token_rotated","request_id":"\#(requestId)","token":"TOKEN-PLACEHOLDER-0123456789abcdefghijklmno"}"#]
+        default:
+            break
+        }
+        lock.withLock {
+            _sent.append(text)
+            queue.append(contentsOf: replies.map { Data($0.utf8) })
+        }
+    }
+
+    func receive() async throws -> Data {
+        try lock.withLock { () -> Data in
+            guard !queue.isEmpty else { throw URLError(.timedOut) }
+            return queue.removeFirst()
+        }
+    }
+
+    func sendPing() async throws {}
+    func cancel() { real.cancel() }
+    func failure(for error: Error) -> ConnectionFailure { .transport(.timedOut) }
+}
+
+private final class SecurerWire: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _channels: [RealRequestChannel] = []
+    var channels: [RealRequestChannel] { lock.withLock { _channels } }
+    var frames: [String] { channels.flatMap(\.sent) }
+    func make(_ host: String, _ port: UInt16, _ bearer: String?, _ pin: ServerPin?) throws -> DeviceChannel {
+        let channel = try RealRequestChannel(host: host, port: port, bearer: bearer, pin: pin)
+        lock.withLock { _channels.append(channel) }
+        return channel
+    }
+}
+
+/// What the key probe's real session sent (the requests its URLProtocol saw) and what its
+/// configuration carried (`httpAdditionalHeaders`).
+private final class ProbeRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _requests: [RecordedRequest] = []
+    private var _configurationHeaders: [[String: String]] = []
+
+    var requests: [RecordedRequest] { lock.withLock { _requests } }
+    var configurationHeaders: [[String: String]] { lock.withLock { _configurationHeaders } }
+
+    func record(_ request: URLRequest) { lock.withLock { _requests.append(RecordedRequest(request)) } }
+
+    func record(configurationHeaders headers: [AnyHashable: Any]?) {
+        var flat: [String: String] = [:]
+        for (key, value) in headers ?? [:] { flat["\(key)"] = "\(value)" }
+        lock.withLock { _configurationHeaders.append(flat) }
+    }
+
+    func reset() {
+        lock.withLock {
+            _requests = []
+            _configurationHeaders = []
+        }
+    }
+}
+
+/// Answers every request the probe's session makes by failing it, so nothing reaches a socket.
+private final class RecordingProbeProtocol: URLProtocol {
+    static let store = ProbeRequests()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        RecordingProbeProtocol.store.record(request)
+        client?.urlProtocol(self, didFailWithError: URLError(.secureConnectionFailed))
+    }
+    override func stopLoading() {}
+}
+
+/// Runs the REAL `ServerKeyProbe` (its request goes to `RecordingProbeProtocol`, not the network), then
+/// answers with the scripted key so the typed flow can go on.
+private struct RealProbeThenScriptedKey: ServerKeyProbing {
+    let real: ServerKeyProbe
+    let answer: ServerPin
+
+    func probe(host: String, port: UInt16) async -> Result<ServerPin, ProbeFailure> {
+        _ = await real.probe(host: host, port: port)
+        return .success(answer)
+    }
+}
+
+private func recordingProbe(answering pin: ServerPin) -> ServerKeyProbing {
+    var real = ServerKeyProbe(timeout: 2, localNetwork: FakeLocalNetworkProbe())
+    let store = RecordingProbeProtocol.store
+    real.configure = { configuration in
+        configuration.protocolClasses = [RecordingProbeProtocol.self]
+        store.record(configurationHeaders: configuration.httpAdditionalHeaders)
+    }
+    return RealProbeThenScriptedKey(real: real, answer: pin)
+}
+
+/// The token, then its SHA-256 as hex, base64 and base64url.
+private func tokenForms(_ token: String) -> [String] {
+    let digest = SHA256.hash(data: Data(token.utf8))
+    let hex = digest.map { String(format: "%02x", $0) }.joined()
+    let base64 = Data(digest).base64EncodedString()
+    let base64URL = base64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+    return [token, hex, base64, base64URL]
+}
+
+private func isSettled(_ step: PairingStep) -> Bool {
+    switch step {
+    case .secured, .succeeded, .failed: return true
+    default: return false
+    }
+}
+
 // MARK: - Tests
 
 @MainActor
@@ -951,6 +1130,84 @@ final class PairingFlowModelTests: XCTestCase {
         guard case .offeringSecure = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
     }
 
+    func testAnAlreadySecurePairingScanningACodeTakesTheReplacePathNotSecureMode() async throws {
+        let h = harness(store: InMemoryDeviceCredentialStore(securedCredential),
+                        checks: [.success(offer()), .success(offer(knows: true))],
+                        currentServer: (address, port))
+
+        await h.model.begin(link: link(pin: serverPin))
+
+        assertMadeServers(h, [(address, port, serverPin)])
+        XCTAssertEqual(h.server.checkCalls.count, 2, "D6: the proof check on the same pinned socket")
+        XCTAssertNotNil(h.server.checkCalls.last?.proof)
+        XCTAssertEqual(try confirmation(of: h.model).existing, .sameServer)
+        XCTAssertTrue(h.securer.made.isEmpty)
+    }
+
+    func testSettingsReplaceAlwaysOffersToSecureAPairedDevice() async throws {
+        let h = harness(store: InMemoryDeviceCredentialStore(securedCredential), currentServer: (address, port))
+
+        await h.model.begin(link: link(pin: serverPin), entry: .settingsReplace)
+
+        guard case .offeringSecure(let offer) = h.model.step else { return XCTFail("expected offeringSecure, got \(h.model.step)") }
+        XCTAssertEqual(offer.pin, serverPin)
+        XCTAssertEqual(offer.code, code)
+        assertNothingSent(h, "settings replace")
+    }
+
+    // MARK: - (n) TLS: Compare server key (the typed form of securing)
+
+    func testCompareServerKeyThenACodeSecuresWithTheComparedKeyAndTheTypedCode() async throws {
+        let h = harness(store: InMemoryDeviceCredentialStore(oldCredential), currentServer: (address, port),
+                        probe: .success(probedPin))
+
+        await h.model.checkKey(address: address, port: port, purpose: .secure)
+        guard case .checkingKey(let check) = h.model.step else { return XCTFail("expected checkingKey, got \(h.model.step)") }
+        XCTAssertEqual(check.purpose, .secure)
+        h.model.keyMatches()
+        await h.model.submitCode("654321")
+
+        XCTAssertEqual(h.securer.calls.count, 1)
+        XCTAssertEqual(h.securer.calls.first?.pin, probedPin)
+        XCTAssertEqual(h.securer.calls.first?.code, "654321")
+        XCTAssertEqual(h.securer.made.first?.address, address)
+        XCTAssertTrue(h.makeServerCalls.calls.isEmpty, "never a pairing socket")
+        XCTAssertEqual(h.model.step, .secured)
+    }
+
+    /// An invalid code (not six ASCII digits) goes nowhere, whichever way the key was compared: not to a
+    /// pairing socket (`.pair`), and not to the securer (`.secure`).
+    func testAnInvalidTypedCodeSendsNothing() async throws {
+        let invalid = ["", "12345", "abcdef", "1234567", "12 456", "١٢٣٤٥٦"]
+
+        let pairing = harness(probe: .success(probedPin))
+        await pairing.model.checkKey(address: address, port: port, purpose: .pair)
+        pairing.model.keyMatches()
+        for bad in invalid { await pairing.model.submitCode(bad) }
+        assertNothingSent(pairing, "invalid codes, typed pairing")
+        if case .enteringCode = pairing.model.step {} else {
+            XCTFail("typed pairing: still asking for the code, got \(pairing.model.step)")
+        }
+
+        let securing = harness(store: InMemoryDeviceCredentialStore(oldCredential), currentServer: (address, port),
+                               probe: .success(probedPin))
+        await securing.model.checkKey(address: address, port: port, purpose: .secure)
+        securing.model.keyMatches()
+        for bad in invalid { await securing.model.submitCode(bad) }
+        assertNothingSent(securing, "invalid codes, Compare server key")
+        XCTAssertEqual(securing.log.count("effects."), 0, "the running client is left alone")
+        if case .enteringCode = securing.model.step {} else {
+            XCTFail("Compare server key: still asking for the code, got \(securing.model.step)")
+        }
+
+        // The control: a valid code does go through, so the checks above can bite.
+        await securing.model.submitCode(code)
+        XCTAssertEqual(securing.securer.calls.count, 1)
+        XCTAssertEqual(securing.securer.calls.first?.code, code)
+    }
+
+    // MARK: - (o) Review fixes: a saved key is never silently replaced; a pinned token never moves address
+
     private func pinnedCredential(_ pin: ServerPin, secured: Bool) -> DeviceCredential {
         DeviceCredential(token: oldCredential.token, deviceId: oldCredential.deviceId, serverId: oldCredential.serverId,
                          name: oldCredential.name, serverPin: pin, tokenSecured: secured)
@@ -1425,6 +1682,99 @@ final class PairingFlowModelTests: XCTestCase {
         }
     }
 
+    // MARK: - (q2) A reinstall: a saved key, no saved address, another key arrives
+
+    /// The Keychain outlived the app (a pin is saved) and UserDefaults did not (no saved address). A code
+    /// with another key arrives by scan, by link, or typed after a key compare.
+    private func reinstalled(secured: Bool, arrival: Arrival)
+        async -> (h: Harness, store: InMemoryDeviceCredentialStore, credential: DeviceCredential) {
+        let credential = pinnedCredential(serverPin, secured: secured)
+        let store = InMemoryDeviceCredentialStore(credential)
+        // A hostile server that would claim to know the device, if it were ever asked.
+        let h = harness(store: store, checks: [.success(offer(knows: true)), .success(offer(knows: true))],
+                        currentServer: nil, probe: .success(probedPin))
+        switch arrival {
+        case .scan:
+            await h.model.begin(link: link(pin: probedPin), entry: .scan)
+        case .link:
+            await h.model.begin(link: link(pin: probedPin), entry: .link)
+        default:
+            await h.model.checkKey(address: address, port: port, purpose: .pair)
+            h.model.keyMatches()
+            await h.model.submitCode(code)
+        }
+        return (h, store, credential)
+    }
+
+    func testAReinstalledPhoneMeetingAnotherKeyIsADifferentServerPairingNamingTheOldKeyAndSendingNoProof() async throws {
+        for secured in [false, true] {
+            for arrival in [Arrival.scan, .link, .typed] {
+                let label = "secured \(secured), \(arrival)"
+                let (h, store, credential) = await reinstalled(secured: secured, arrival: arrival)
+
+                let confirming = try confirmation(of: h.model)
+                XCTAssertEqual(confirming.existing, .differentServerNoAddress, label)
+                XCTAssertEqual(confirming.previousKey, serverPin.fingerprint, "\(label): the key this phone had pinned")
+                XCTAssertEqual(confirming.pin, probedPin, label)
+                XCTAssertEqual(confirming.address, address, label)
+                XCTAssertEqual(confirming.port, port, label)
+                XCTAssertEqual(h.server.checkCalls, [.init(code: code, proof: nil)], "\(label): one PairCheck, no proof")
+                assertMadeServers(h, [(address, port, probedPin)])
+                XCTAssertTrue(h.securer.made.isEmpty && h.securer.calls.isEmpty, "\(label): never secured")
+                XCTAssertEqual(h.log.count("effects."), 0, "\(label): nothing stopped, wiped or restarted yet")
+                XCTAssertEqual(store.load(), credential, "\(label): unchanged until confirm")
+            }
+        }
+    }
+
+    func testConfirmingAReinstalledPhonesDifferentServerPairingWipesBeforePairAndReplacesTheOldPairingLocally() async throws {
+        for secured in [false, true] {
+            for arrival in [Arrival.scan, .link, .typed] {
+                let label = "secured \(secured), \(arrival)"
+                let (h, store, credential) = await reinstalled(secured: secured, arrival: arrival)
+                _ = try confirmation(of: h.model)
+                let beforeConfirm = h.log.events.count
+
+                await h.model.confirm()
+
+                XCTAssertEqual(Array(h.log.events.dropFirst(beforeConfirm)), [
+                    "effects.wipeContent",
+                    "effects.stopCurrentClient",
+                    "server.pair(replace: false)",
+                    "effects.didPair",
+                ], "\(label): the other server's content goes before Pair; there is no old server to tell")
+                XCTAssertEqual(h.server.pairCalls.map(\.replace), [false], label)
+                XCTAssertEqual(h.log.count("effects.unpairFromOldServer"), 0, label)
+                XCTAssertTrue(h.effects.unpaired.isEmpty, "\(label): no address to tell, and the new address is never it")
+                let saved = try XCTUnwrap(store.load(), label)
+                XCTAssertEqual(saved.serverPin, probedPin, "\(label): the old pairing is gone locally")
+                XCTAssertNotEqual(saved, credential, label)
+                XCTAssertEqual(saved.deviceId, "dev-new", label)
+                XCTAssertEqual(h.model.step, .succeeded(name: "Paired Name"), label)
+            }
+        }
+    }
+
+    func testCancellingAReinstalledPhonesDifferentServerPairingChangesNothing() async throws {
+        for secured in [false, true] {
+            for arrival in [Arrival.scan, .link, .typed] {
+                let label = "secured \(secured), \(arrival)"
+                let (h, store, credential) = await reinstalled(secured: secured, arrival: arrival)
+                _ = try confirmation(of: h.model)
+
+                h.model.reset()
+                await h.model.confirm()
+
+                XCTAssertEqual(h.model.step, .idle, label)
+                XCTAssertEqual(store.load(), credential, "\(label): the saved pairing is byte for byte as it was")
+                XCTAssertEqual(h.log.count("effects.wipeContent"), 0, "\(label): nothing is wiped")
+                XCTAssertEqual(h.log.count("effects."), 0, "\(label): nothing stopped or restarted")
+                XCTAssertTrue(h.server.pairCalls.isEmpty, "\(label): the code is not used up")
+                XCTAssertTrue(h.effects.didPairCalls.isEmpty, label)
+            }
+        }
+    }
+
     // MARK: - (r) A pinless pairing proves itself only to a key someone verified
 
     func testAPinlessPairingWithATypedAndComparedKeyStillSendsTheProof() async throws {
@@ -1449,6 +1799,95 @@ final class PairingFlowModelTests: XCTestCase {
             XCTAssertEqual(h.server.checkCalls.contains { $0.proof != nil }, proves, "\(entry)")
             XCTAssertEqual(try confirmation(of: h.model).existing,
                            proves ? .sameServer : .differentServer(oldAddress: address, oldPort: port), "\(entry)")
+        }
+    }
+
+    // MARK: - (r2) A pinless pairing's token and proof go only to its saved host AND port
+
+    /// A code meeting a pinless pairing: by scan, by link, or typed after a key compare, at `host:port`.
+    /// `pin` is the key the code carries (scan, link) or the key the probe read (typed).
+    private func meetPinless(_ arrival: Arrival, host: String, port meetingPort: UInt16, pin: ServerPin,
+                             store: DeviceCredentialStore) async -> Harness {
+        let h = harness(store: store, checks: [.success(offer()), .success(offer(knows: true))],
+                        currentServer: (address, port), probe: .success(pin))
+        switch arrival {
+        case .scan:
+            await h.model.begin(link: link(host: host, port: meetingPort, pin: pin), entry: .scan)
+        case .link:
+            await h.model.begin(link: link(host: host, port: meetingPort, pin: pin), entry: .link)
+        default:
+            await h.model.checkKey(address: host, port: meetingPort, purpose: .pair)
+            h.model.keyMatches()
+            await h.model.submitCode(code)
+        }
+        return h
+    }
+
+    func testAPinlessPairingMeetingACodeAtItsSavedHostAndPortIsOfferedSecureOrProvesItselfForATypedKey() async throws {
+        for arrival in [Arrival.scan, .link, .typed] {
+            let label = "\(arrival), saved host, saved port"
+            let store = InMemoryDeviceCredentialStore(oldCredential)
+            let pin = arrival == .typed ? probedPin : serverPin
+            let h = await meetPinless(arrival, host: address, port: port, pin: pin, store: store)
+
+            if arrival == .typed {
+                let confirming = try confirmation(of: h.model)
+                XCTAssertEqual(confirming.existing, .sameServer, "\(label): the compared key at the saved server")
+                XCTAssertEqual(h.server.checkCalls.count, 2, "\(label): the proof check on the same socket")
+                XCTAssertEqual(h.server.checkCalls.last?.proof,
+                               PairingClient.proof(token: oldCredential.token, challenge: "chal-1", code: code), label)
+                XCTAssertTrue(h.securer.made.isEmpty, label)
+                continue
+            }
+
+            guard case .offeringSecure(let offered) = h.model.step else {
+                XCTFail("\(label): expected offeringSecure, got \(h.model.step)"); continue
+            }
+            XCTAssertEqual(offered.address, address, label)
+            XCTAssertEqual(offered.port, port, label)
+            XCTAssertEqual(offered.pin, pin, label)
+            assertNothingSent(h, label)
+
+            await h.model.confirmSecure()
+
+            XCTAssertEqual(h.securer.made.count, 1, label)
+            XCTAssertEqual(h.securer.made.first?.address, address, label)
+            XCTAssertEqual(h.securer.made.first?.port, port, label)
+            XCTAssertEqual(h.securer.calls.first?.pin, pin, label)
+            XCTAssertEqual(h.model.step, .secured, label)
+        }
+    }
+
+    func testAPinlessPairingMeetingACodeAtAnotherPortOfItsSavedHostIsADifferentServerWithNoSecureAndNoProof() async throws {
+        let otherPort = port + 1
+        for arrival in [Arrival.scan, .link, .typed] {
+            let label = "\(arrival), saved host, port \(otherPort)"
+            let store = InMemoryDeviceCredentialStore(oldCredential)
+            let pin = arrival == .typed ? probedPin : serverPin
+            let h = await meetPinless(arrival, host: address, port: otherPort, pin: pin, store: store)
+
+            if case .offeringSecure = h.model.step { XCTFail("\(label): a token never goes to another port") }
+            let confirming = try confirmation(of: h.model)
+            XCTAssertEqual(confirming.existing, .differentServer(oldAddress: address, oldPort: port), label)
+            XCTAssertEqual(confirming.port, otherPort, label)
+            XCTAssertEqual(h.server.checkCalls, [.init(code: code, proof: nil)], "\(label): one PairCheck, no proof")
+            assertMadeServers(h, [(address, otherPort, pin)])
+            XCTAssertTrue(h.securer.made.isEmpty && h.securer.calls.isEmpty, "\(label): never secured")
+            XCTAssertEqual(store.load(), oldCredential, "\(label): unchanged until confirm")
+
+            // Nothing the person can tap secures it either.
+            await h.model.confirmSecure()
+            XCTAssertNotNil(try? confirmation(of: h.model), "\(label): still waiting on the pairing confirmation")
+            XCTAssertTrue(h.securer.made.isEmpty && h.securer.calls.isEmpty, "\(label): confirmSecure secured nothing")
+            XCTAssertEqual(store.load(), oldCredential, "\(label): still unchanged")
+
+            // Confirming is a pairing at the other port: the content goes first, and no proof was ever made.
+            await h.model.confirm()
+            XCTAssertEqual(h.server.pairCalls.map(\.replace), [false], label)
+            let events = h.log.events
+            XCTAssertLessThan(try XCTUnwrap(events.firstIndex(of: "effects.wipeContent"), label),
+                              try XCTUnwrap(events.firstIndex(of: "server.pair(replace: false)"), label), label)
+            XCTAssertTrue(h.server.checkCalls.allSatisfy { $0.proof == nil }, "\(label): no proof, even after Pair")
         }
     }
 
@@ -1514,5 +1953,222 @@ final class PairingFlowModelTests: XCTestCase {
         await model.begin(link: link(pin: serverPin), entry: .link)
 
         XCTAssertTrue(wire.frames.contains { $0.contains("\"proof\"") }, "frames: \(wire.frames)")
+    }
+
+    // MARK: - (t) On every real connection (securer, key probe, pairing), secrets go only where they may
+
+    /// Where a code is met, relative to the saved server (the phone talks to `address:port`).
+    private enum Meeting: CaseIterable {
+        case savedHostAndPort, savedHostAnotherPort, anotherHost
+    }
+
+    private func place(_ meeting: Meeting) -> (host: String, port: UInt16) {
+        switch meeting {
+        case .savedHostAndPort: return (address, port)
+        case .savedHostAnotherPort: return (address, port + 1)
+        case .anotherHost: return ("10.0.0.9", port)
+        }
+    }
+
+    private struct WireRow {
+        let label: String
+        let arrival: Arrival
+        /// The token (and the D6 proof) may reach this row's key: the saved pin is the key, or a pinless
+        /// pairing meets it at its saved host AND port.
+        let allowed: Bool
+        let key: ServerPin
+        let token: String
+        let step: PairingStep
+        let pairing: WireRecorder
+        let securer: SecurerWire
+        let probe: [RecordedRequest]
+        let probeConfigurationHeaders: [[String: String]]
+
+        /// The D6 proof the hostile pairing server's challenge would get.
+        func proof(code: String) -> String {
+            PairingClient.proof(token: token, challenge: "chal-evil", code: code)
+        }
+    }
+
+    /// Drives one row to its end over three REAL connection types, each with a recorder under it: the
+    /// pairing client (`WireRecorder`, a server that claims to know every device), `DeviceSecurer` (a real
+    /// `WebSocketChannel`'s upgrade request, never resumed) and `ServerKeyProbe` (a URLProtocol that
+    /// records and fails the request). The phone is paired at `address:port`.
+    private func runWireRow(_ state: SavedState, _ key: OfferedKey, _ arrival: Arrival, _ meeting: Meeting)
+        async throws -> WireRow {
+        let label = "\(state), \(key), \(arrival), \(meeting)"
+        let credential = try XCTUnwrap(savedCredential(state), label)
+        let pin = try XCTUnwrap(offeredPin(key), label)
+        let target = place(meeting)
+        let store = InMemoryDeviceCredentialStore(credential)
+        RecordingProbeProtocol.store.reset()
+
+        let pairing = WireRecorder()
+        let securerWire = SecurerWire()
+        let effects = FakePairingEffects(log: EventLog(), currentServer: (address, port))
+        let model = PairingFlowModel(kind: .iphone, credentials: store, effects: effects,
+                                     probe: recordingProbe(answering: pin),
+                                     makeSecurer: { host, securerPort in
+                                         let securer = DeviceSecurer(host: host, port: securerPort, credentials: store,
+                                                                     timeout: 2)
+                                         securer.makeChannel = securerWire.make
+                                         return securer
+                                     }) { host, serverPort, pinned in
+            PairingClient(host: host, port: serverPort, transportPin: pinned, probe: FakeLocalNetworkProbe(),
+                          responseTimeout: 3, makeChannel: pairing.make)
+        }
+
+        switch arrival {
+        case .scan:
+            await model.begin(link: link(host: target.host, port: target.port, pin: pin), entry: .scan)
+        case .link:
+            await model.begin(link: link(host: target.host, port: target.port, pin: pin), entry: .link)
+        default:
+            await model.checkKey(address: target.host, port: target.port, purpose: .pair)
+            model.keyMatches()
+            await model.submitCode(code)
+        }
+        switch model.step {
+        case .offeringSecure: await model.confirmSecure()
+        case .confirming: await model.confirm()
+        default: break
+        }
+
+        let allowed: Bool
+        if let saved = credential.serverPin { allowed = saved.matches(pin) } else { allowed = meeting == .savedHostAndPort }
+        return WireRow(label: label, arrival: arrival, allowed: allowed, key: pin, token: credential.token,
+                       step: model.step, pairing: pairing, securer: securerWire,
+                       probe: RecordingProbeProtocol.store.requests,
+                       probeConfigurationHeaders: RecordingProbeProtocol.store.configurationHeaders)
+    }
+
+    /// Every saved state with a pairing x both keys x scan, link and typed x every place a code can be met.
+    private func forEachWireRow(_ body: (WireRow) throws -> Void) async throws {
+        for state in [SavedState.pinless, .pinnedNotSecured, .secured] {
+            for key in [OfferedKey.same, .different] {
+                for arrival in [Arrival.scan, .link, .typed] {
+                    for meeting in Meeting.allCases {
+                        try body(try await runWireRow(state, key, arrival, meeting))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The key probe reads a key and nothing else: no Authorization header, nothing derived from the
+    /// token, on any request it makes and in its session configuration, whatever is saved.
+    func testTheKeyProbeConnectionNeverCarriesAnAuthorizationHeaderOrAnySecret() async throws {
+        var typedRows = 0
+        try await forEachWireRow { row in
+            let secrets = tokenForms(row.token) + [row.proof(code: code)]
+            if row.arrival == .typed {
+                typedRows += 1
+                XCTAssertEqual(row.probe.count, 1, "\(row.label): exactly one probe request, and the recorder saw it")
+                XCTAssertEqual(row.probeConfigurationHeaders.count, 1, "\(row.label): the session configuration was seen")
+                if let request = row.probe.first {
+                    XCTAssertTrue(request.url.hasSuffix("/v1/tls-probe"), "\(row.label): \(request.url)")
+                    XCTAssertTrue(request.url.hasPrefix("https://"), "\(row.label): \(request.url)")
+                }
+            } else {
+                XCTAssertTrue(row.probe.isEmpty, "\(row.label): only a typed address is probed")
+                XCTAssertTrue(row.probeConfigurationHeaders.isEmpty, "\(row.label): no probe session was made")
+            }
+            for request in row.probe {
+                XCTAssertNil(request.authorization, "\(row.label): the probe carries no Authorization: \(request.headers)")
+                XCTAssertFalse(request.hasAuthorization, "\(row.label): \(request.headers)")
+                for text in request.allTexts {
+                    for secret in secrets {
+                        XCTAssertFalse(text.contains(secret), "\(row.label): the probe request carries a secret: \(text)")
+                    }
+                }
+            }
+            for headers in row.probeConfigurationHeaders {
+                XCTAssertFalse(headers.keys.contains { $0.lowercased() == "authorization" },
+                               "\(row.label): the probe session sets default headers \(headers)")
+                for text in headers.flatMap({ [$0.key, $0.value] }) {
+                    for secret in secrets {
+                        XCTAssertFalse(text.contains(secret), "\(row.label): a probe session header carries a secret")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(typedRows, 18, "3 saved states x 2 keys x 3 places")
+    }
+
+    /// The token (securer's Authorization header) and the D6 proof (pairing socket) go only to a key this
+    /// phone has verified: the saved pin that matches, or, for a pinless pairing, its saved host AND port.
+    func testTheTokenAndTheProofReachOnlyTheSavedKeyOrAPinlessPairingsSavedHostAndPort() async throws {
+        try await forEachWireRow { row in
+            let forms = tokenForms(row.token)
+            let proof = row.proof(code: code)
+            XCTAssertTrue(isSettled(row.step), "\(row.label): driven to its end, got \(row.step)")
+
+            // The securer's connection: a real upgrade request.
+            if !row.allowed {
+                XCTAssertTrue(row.securer.channels.isEmpty, "\(row.label): nothing was opened to secure this key")
+            }
+            for channel in row.securer.channels {
+                guard let request = channel.request else { XCTFail("\(row.label): no upgrade request recorded"); continue }
+                if row.allowed {
+                    XCTAssertTrue(request.authorization == nil || request.authorization == "Bearer \(row.token)",
+                                  "\(row.label): \(String(describing: request.authorization))")
+                } else {
+                    XCTAssertNil(request.authorization, "\(row.label): the token went to a key nobody verified")
+                    XCTAssertFalse(request.hasAuthorization, "\(row.label): \(request.headers)")
+                }
+                for text in request.textsExceptAuthorizationValue {
+                    for secret in forms + [proof] {
+                        XCTAssertFalse(text.contains(secret), "\(row.label): the upgrade request carries a secret: \(text)")
+                    }
+                }
+                let frameSecrets: [String] = row.allowed ? forms : forms + [proof]
+                for frame in channel.sent {
+                    for secret in frameSecrets {
+                        XCTAssertFalse(frame.contains(secret), "\(row.label): a securing frame carries a secret: \(frame)")
+                    }
+                    if !row.allowed { XCTAssertFalse(frame.contains("\"proof\""), "\(row.label): \(frame)") }
+                }
+            }
+
+            // The pairing connection: never an Authorization, the token never even hashed, the proof only
+            // where allowed.
+            for channel in row.pairing.channels {
+                XCTAssertEqual(channel.pin, row.key, "\(row.label): the socket is pinned to the offered key")
+                XCTAssertNil(channel.bearer, "\(row.label): no Authorization on a pairing socket")
+            }
+            for frame in row.pairing.frames {
+                for secret in forms {
+                    XCTAssertFalse(frame.contains(secret), "\(row.label): a pairing frame carries \(secret): \(frame)")
+                }
+                if !row.allowed {
+                    XCTAssertFalse(frame.contains(proof), "\(row.label): the proof went to a key nobody verified: \(frame)")
+                    XCTAssertFalse(frame.contains("\"proof\""), "\(row.label): a proof field was sent: \(frame)")
+                }
+            }
+        }
+    }
+
+    /// The control: the same recorders do see `Bearer <token>` for a pinless pairing at its saved host and
+    /// port, so the scans above can bite.
+    func testTheSecurersConnectionCarriesTheBearerTokenForAPinlessPairingAtItsSavedHostAndPort() async throws {
+        let row = try await runWireRow(.pinless, .same, .link, .savedHostAndPort)
+
+        XCTAssertTrue(row.allowed)
+        XCTAssertEqual(row.step, .secured)
+        XCTAssertEqual(row.securer.channels.count, 1)
+        let channel = try XCTUnwrap(row.securer.channels.first)
+        let request = try XCTUnwrap(channel.request, "the real channel's upgrade request")
+        XCTAssertEqual(request.authorization, "Bearer \(row.token)")
+        XCTAssertEqual(channel.host, address)
+        XCTAssertEqual(channel.port, port)
+        XCTAssertEqual(channel.pin, serverPin, "the securing socket is pinned to the code's key")
+        XCTAssertEqual(channel.bearer, row.token)
+        XCTAssertTrue(request.url.contains("\(address):\(port)"), request.url)
+        XCTAssertFalse(request.url.contains(row.token), "the token is in the header, never the URL")
+        XCTAssertTrue(channel.sent.contains { wireType($0) == "device_rotate_token" && $0.contains(code) },
+                      "the code goes in device_rotate_token: \(channel.sent)")
+        XCTAssertFalse(channel.sent.contains { $0.contains(row.token) }, "the token is never in a frame")
+        XCTAssertTrue(row.pairing.channels.isEmpty, "the code never goes on a pairing socket")
+        XCTAssertTrue(row.probe.isEmpty)
     }
 }

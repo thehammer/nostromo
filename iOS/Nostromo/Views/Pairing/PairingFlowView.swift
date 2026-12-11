@@ -172,6 +172,7 @@ struct SecureOfferView: View {
                     Text(offer.pin.fingerprint).font(.system(.body, design: .monospaced))
                 }
                 LabeledContent("Address", value: offer.address)
+                LabeledContent("Port", value: String(offer.port))
             }
             if let oldKey = offer.replacesKey {
                 Section {

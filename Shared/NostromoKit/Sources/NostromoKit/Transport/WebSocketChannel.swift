@@ -102,6 +102,8 @@ final class WebSocketChannel: DeviceChannel, @unchecked Sendable {
 
     /// The URL this channel opens (tests: a pinned channel is `wss://`).
     var url: URL? { task.originalRequest?.url }
+    /// The upgrade request this channel sends (tests: its headers).
+    var request: URLRequest? { task.originalRequest }
     /// Whether the session pins a key.
     var isPinned: Bool { pinning != nil }
 

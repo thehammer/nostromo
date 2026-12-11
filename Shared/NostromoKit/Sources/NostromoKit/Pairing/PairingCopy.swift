@@ -72,7 +72,13 @@ public enum PairingCopy {
     public static func replacesPairing(kind: String) -> String {
         "This replaces this \(kind)'s current pairing. The old one will be revoked."
     }
-    /// D6, different server.
+    /// An address with its port, as the Secure offer and the different-server screen show it:
+    /// `10.0.0.5:47101`, `[fd00::1]:47101`.
+    public static func endpoint(address: String, port: UInt16) -> String {
+        let host = address.contains(":") && !address.hasPrefix("[") ? "[\(address)]" : address
+        return "\(host):\(port)"
+    }
+    /// D6, different server. `old` and `new` are endpoints (address and port).
     public static func differentServer(kind: String, old: String, new: String) -> String {
         "This \(kind) is paired with Nostromo at \(old). Pairing with \(new) disconnects it from \(old) "
             + "and removes its Nostromo content."

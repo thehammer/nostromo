@@ -32,8 +32,10 @@
 //         "same server", the different-server confirmation names both keys). Only Settings ▸ Secure
 //         this iPhone / Compare server key, by hand, replaces a saved key at the saved host.
 //   The D6 proof goes only to a key this device has verified: its saved pin; or, for a pinless
-//         pairing, a key from the in-app scanner, Settings or a typed fingerprint compare, never a
-//         key that only a `nostromo://` link named.
+//         pairing, a key from the in-app scanner, Settings or a typed fingerprint compare at the saved
+//         host AND port, never a key that only a `nostromo://` link named. A pinless pairing's token
+//         (Secure this iPhone) likewise goes only to the saved host and port; another port on the
+//         saved host is a different server.
 
 import Foundation
 
@@ -248,12 +250,12 @@ public final class PairingFlowModel: ObservableObject {
         case .proceed, .noKey, .differentServer:
             break
         }
-        // The token goes to a key this phone has not verified only at the address it already talks to
-        // (an on-path attacker could answer there, and the token already crosses that path in clear).
-        // Anywhere else the code is a pairing: the different-server confirmation, no proof, no token.
+        // The token goes to a key this phone has not verified only at the host AND port it already talks
+        // to (an on-path attacker could answer there, and the token already crosses that path in clear;
+        // another port on the same host could be another account's process). Anywhere else the code is
+        // a pairing: the different-server confirmation, no proof, no token.
         if let current, let credential, entry == .settingsReplace || !credential.isSecure,
-           ServerKeyRule.sameHost(current.address, link.host),
-           current.port == link.port || credential.serverPin == nil {
+           ServerKeyRule.sameHost(current.address, link.host), current.port == link.port {
             step = .offeringSecure(SecureOffer(address: link.host, port: link.port, pin: pin, code: link.code,
                                                replacesKey: replaced?.fingerprint))
             return
@@ -387,7 +389,7 @@ public final class PairingFlowModel: ObservableObject {
                 // Prove we know this server, on this socket, without sending the token (D6), and only
                 // to a key this device has verified. Otherwise its `knowsDevice` is never asked.
                 if Self.mayProve(to: pin, credential: old, entry: entry,
-                                 atSavedHost: ServerKeyRule.sameHost(current.address, address)) {
+                                 atSavedServer: ServerKeyRule.sameHost(current.address, address) && current.port == port) {
                     let proof = PairingClient.proof(token: old.token, challenge: offer.challenge, code: code)
                     offer = try await server.check(code: code, proof: proof)
                     if offer.knowsDevice == true { existing = .sameServer }
@@ -460,12 +462,12 @@ public final class PairingFlowModel: ObservableObject {
     }
 
     /// The saved pin, when there is one; for a pinless pairing, a key the person verified (the in-app
-    /// scanner, Settings, or a typed fingerprint compare) at the saved address only, never one only a
-    /// link named and never another address.
+    /// scanner, Settings, or a typed fingerprint compare) at the saved host and port only, never one
+    /// only a link named and never another address or port.
     private static func mayProve(to pin: ServerPin, credential: DeviceCredential, entry: KeyEntry,
-                                 atSavedHost: Bool) -> Bool {
+                                 atSavedServer: Bool) -> Bool {
         if let saved = credential.serverPin { return saved.matches(pin) }
-        return entry != .link && atSavedHost
+        return entry != .link && atSavedServer
     }
 
     private static func failure(_ error: Error) -> PairingFailure {

@@ -36,6 +36,8 @@ public protocol ServerKeyProbing: Sendable {
 public struct ServerKeyProbe: ServerKeyProbing {
     private let timeout: TimeInterval
     private let localNetwork: LocalNetworkProbing
+    /// Tests: runs last on the probe's session configuration (a request recorder under the connection).
+    var configure: @Sendable (URLSessionConfiguration) -> Void = { _ in }
 
     public init(timeout: TimeInterval = 10, localNetwork: LocalNetworkProbing = NWLocalNetworkProbe()) {
         self.timeout = timeout
@@ -56,6 +58,7 @@ public struct ServerKeyProbe: ServerKeyProbing {
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
+        configure(configuration)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)

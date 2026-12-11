@@ -107,7 +107,9 @@ final class SecurityCopyTests: XCTestCase {
         XCTAssertEqual(SecurityCopy.scanOption, "Scan the code on your Mac")
         XCTAssertEqual(SecurityCopy.scanCaption(kind: "iPhone"),
                        "On a Mac whose Devices screen shows a server key, choose Pair a Device… and point at the code. "
-                       + "This iPhone keeps its name and permissions; the Mac will say Secured.")
+                       + "If the code is from the server this iPhone is paired with, it keeps its name and permissions "
+                       + "and the Mac will say Secured. A code from another server pairs it there instead and removes its "
+                       + "Nostromo content.")
         XCTAssertEqual(SecurityCopy.compareOption, "Compare server key")
         XCTAssertEqual(SecurityCopy.compareKey(fingerprint: fp),
                        "Check that your Mac's Devices screen, or `nostromo tls show` on your server, shows: 4F2A 91C3 7B10 E5D2")

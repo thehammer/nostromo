@@ -28,15 +28,20 @@ struct ConfirmPairingView: View {
                 EmptyView()
             case .sameServer:
                 Section { Text(PairingCopy.replacesPairing(kind: kindName)) }
-            case .differentServer(let oldAddress, _):
+            case .differentServer(let oldAddress, let oldPort):
                 Section {
-                    Label(PairingCopy.differentServer(kind: kindName, old: oldAddress, new: confirmation.address),
+                    Label(PairingCopy.differentServer(kind: kindName,
+                                                      old: PairingCopy.endpoint(address: oldAddress, port: oldPort),
+                                                      new: PairingCopy.endpoint(address: confirmation.address,
+                                                                                port: confirmation.port)),
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                 }
             case .differentServerNoAddress:
                 Section {
-                    Label(PairingCopy.differentServerNoAddress(kind: kindName, new: confirmation.address),
+                    Label(PairingCopy.differentServerNoAddress(kind: kindName,
+                                                               new: PairingCopy.endpoint(address: confirmation.address,
+                                                                                         port: confirmation.port)),
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                 }

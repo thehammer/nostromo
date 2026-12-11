@@ -234,13 +234,16 @@ Tests: `Shared/NostromoKit/Tests/NostromoKitTests/` (`ServerPinTests`, `PinnedSe
   saved host, it fails as **server key changed** and nothing is sent (no `PairCheck`, no proof, no code). Only
   Settings ▸ Secure this iPhone / Compare server key, by hand, may replace a saved key there (with the red
   warning); a link can never start it. Another key at **another host** is a different server: one `PairCheck`, no
-  proof, and the confirmation shows both facts (the saved address and the code's address, both keys); confirming
+  proof, and the confirmation shows both facts (the saved address and port, the code's address and port, both
+  keys); confirming
   wipes the content, cancelling leaves the credential unchanged. A saved pin with no saved address (a reinstall)
   is the same different-server screen, with the wipe and no proof.
 * **Where a pinless phone's token may go.** A phone paired before TLS (no saved pin) sends its token, or the proof
-  derived from it, only to its **saved address**: Secure this iPhone is offered only when the code's host is the
-  saved host (canonical same-host rule), and the proof goes only there, never for a key only a link named. A code
-  for any other address is a different-server pairing: nothing derived from the token is sent.
+  derived from it, only to its **saved host and port**: Secure this iPhone is offered only when the code's host is
+  the saved host (canonical same-host rule) AND its port is the saved port, and the proof goes only there, never
+  for a key only a link named. A code for any other host, or for another port on the saved host (another account
+  or process on the same machine could listen there), is a different-server pairing: nothing derived from the
+  token is sent. The Secure offer and the different-server screen show the port with the address.
 * **States.** A key that is not the pinned one is **server key changed** (retried at the longest backoff, Try now
   works); HTTP 426 is **secure connection needed** (no retries until the device is secured). Neither is "can't reach"
   and neither is unpaired: only `Unauthorized` / 4001 is. Close **4002** reconnects at once with the Keychain's

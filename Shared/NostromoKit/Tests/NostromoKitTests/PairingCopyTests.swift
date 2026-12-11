@@ -169,4 +169,14 @@ final class PairingCopyTests: XCTestCase {
             XCTAssertTrue(text.contains(".local"), text)
         }
     }
+
+    // MARK: - Endpoints
+
+    func testAnEndpointIsTheAddressAndThePortWithABareIPv6AddressBracketed() {
+        XCTAssertEqual(PairingCopy.endpoint(address: "10.0.0.5", port: 47101), "10.0.0.5:47101")
+        XCTAssertEqual(PairingCopy.endpoint(address: "studio.local", port: 9000), "studio.local:9000")
+        XCTAssertEqual(PairingCopy.endpoint(address: "fd00::1", port: 47101), "[fd00::1]:47101")
+        XCTAssertEqual(PairingCopy.endpoint(address: "[fd00::1]", port: 47101), "[fd00::1]:47101",
+                       "an address that is already bracketed is left alone")
+    }
 }

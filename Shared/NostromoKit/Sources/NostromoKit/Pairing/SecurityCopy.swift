@@ -103,7 +103,9 @@ public enum SecurityCopy {
     public static let scanOption = "Scan the code on your Mac"
     public static func scanCaption(kind: String) -> String {
         "On a Mac whose Devices screen shows a server key, choose Pair a Device… and point at the code. "
-            + "This \(kind) keeps its name and permissions; the Mac will say Secured."
+            + "If the code is from the server this \(kind) is paired with, it keeps its name and permissions "
+            + "and the Mac will say Secured. A code from another server pairs it there instead and removes its "
+            + "Nostromo content."
     }
     public static let compareOption = "Compare server key"
     /// Only a hint from `Welcome.features` (`tls_v1`): it never pins anything.
