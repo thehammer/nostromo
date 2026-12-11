@@ -310,7 +310,7 @@ final class FredSurfaceView: NSView {
     private let slackPane: FredPane
     private let needsYouRows = FredNeedsYouRows()
     private let calendarRows = FredCalendarRows()
-    private weak var selectedTable: FredTable?
+    private weak var selectedTable: NSTableView?
     private let disconnectedBanner = SourceStateBanner()
     private let seedBanner = NSTextField(wrappingLabelWithString: "")
     private let inboxPane: FredPane

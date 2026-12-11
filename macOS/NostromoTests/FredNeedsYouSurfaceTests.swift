@@ -484,7 +484,8 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
         })
         show(.mail)
 
-        XCTAssertTrue(try text("fred.inbox.status").contains("work not updated"), try text("fred.inbox.status"))
+        let mailStatus = try text("fred.inbox.status")
+        XCTAssertTrue(mailStatus.contains("work not updated"), mailStatus)
         XCTAssertEqual(try text("fred.today.status"), "Checked 8:59 am")
         show(.calendar)
         XCTAssertEqual(try text("fred.calendar.status"), "Checked 8:59 am")
