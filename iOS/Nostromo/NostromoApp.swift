@@ -401,6 +401,7 @@ private struct ScreenshotOfferPresenter: ViewModifier {
             .background(ScreenshotOfferSheetHost(offers: offers, openChat: openChat))
             .background(ScreenshotHandoffWatcher(offers: offers))
             .onAppear {
+                offers.refreshLists = { [store] in store.refreshSessionListsNow() }
                 center.window = { windowBox.window }
                 bindRules()
             }
@@ -415,7 +416,8 @@ private struct ScreenshotOfferPresenter: ViewModifier {
                 hostEgress: store.screenshotHostEgress(primaryName: HostNames.primary),
                 actAvailable: store.screenshotActAvailable(primaryName: HostNames.primary),
                 // The Fred and Teri tabs are never offered, whatever their views reported.
-                promptUp: promptUp() || tab == .fred || tab == .teri)
+                promptUp: promptUp() || tab == .fred || tab == .teri,
+                openChat: store.openChatTarget)
         }
     }
 }
@@ -434,11 +436,8 @@ private struct ScreenshotOfferSheetHost: View {
                 set: { if !$0, offers.offer.isChoosing { offers.dismiss() } }
             )) {
                 if let picture = offers.offer.picture {
-                    let list = store.sendDestinations(primaryName: HostNames.primary)
                     SendScreenSheet(
-                        picture: picture, destinations: list,
-                        preselected: SendDestinations.defaultDestination(
-                            in: list, lastSent: store.lastSentTarget, openChat: store.openChatTarget),
+                        picture: picture, shownChat: offers.shownChat,
                         onContinue: { destination in
                             offers.continueInChat(destination.target)
                             openChat(destination.host, destination.tag, destination.label)

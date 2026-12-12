@@ -10,23 +10,34 @@ import NostromoKit
 
 struct SendScreenSheet: View {
     let picture: PreparedImage
-    let destinations: [SendDestination]
-    let preselected: SendDestination?
+    let shownChat: SendTarget?
     let onContinue: (SendDestination) -> Void
     let onCancel: () -> Void
 
+    @EnvironmentObject private var store: DaemonStore
     @State private var selection: SendDestination.ID?
+    /// True from opening until `SendChooser.loadingBound` passes: an empty list is "still coming".
+    @State private var refreshing = true
+    @State private var preselectionDone = false
     /// The prepared picture itself, decoded once (no second encode: what he reads is what is signed).
     @State private var shown: UIImage?
 
-    init(picture: PreparedImage, destinations: [SendDestination], preselected: SendDestination?,
+    init(picture: PreparedImage, shownChat: SendTarget?,
          onContinue: @escaping (SendDestination) -> Void, onCancel: @escaping () -> Void) {
         self.picture = picture
-        self.destinations = destinations
-        self.preselected = preselected
+        self.shownChat = shownChat
         self.onContinue = onContinue
         self.onCancel = onCancel
         _shown = State(initialValue: UIImage(data: picture.data))
+    }
+
+    private var chooser: SendChooserState {
+        store.sendChooserState(primaryName: HostNames.primary, shown: shownChat, refreshing: refreshing)
+    }
+
+    private var destinations: [SendDestination] {
+        if case .destinations(let all, _) = chooser { return all }
+        return []
     }
 
     var body: some View {
@@ -40,12 +51,18 @@ struct SendScreenSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator))
                     .accessibilityLabel(ScreenshotOfferCopy.pictureLabel)
                     .padding(.horizontal)
-                if destinations.isEmpty {
-                    Text(ScreenshotOfferCopy.noSessions)
+                switch chooser {
+                case .loading:
+                    Text(ScreenshotOfferCopy.lookingForSessions)
                         .foregroundStyle(.secondary)
                         .frame(maxHeight: .infinity)
                         .padding()
-                } else {
+                case .empty(let reason):
+                    Text(reason.words)
+                        .foregroundStyle(.secondary)
+                        .frame(maxHeight: .infinity)
+                        .padding()
+                case .destinations:
                     List(destinations, selection: $selection) { destination in
                         row(destination)
                     }
@@ -67,9 +84,21 @@ struct SendScreenSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(ScreenshotOfferCopy.cancel, action: onCancel) }
             }
-            .onAppear { selection = preselected?.id }
+            .onAppear { applyPreselection() }
+            .onChange(of: chooser) { _, _ in applyPreselection() }
+            .task {
+                try? await Task.sleep(for: .seconds(SendChooser.loadingBound))
+                refreshing = false
+            }
         }
         .interactiveDismissDisabled()
+    }
+
+    /// The first time rows exist, select the chooser's default; after that the choice is his.
+    private func applyPreselection() {
+        guard !preselectionDone, case .destinations(_, let preselected) = chooser else { return }
+        preselectionDone = true
+        selection = preselected?.id
     }
 
     /// The prepared picture scaled down to fit (the 168 px thumbnail only if it cannot be decoded).

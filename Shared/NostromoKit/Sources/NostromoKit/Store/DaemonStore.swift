@@ -261,6 +261,24 @@ public final class DaemonStore: ObservableObject {
                                      lastSent: lastSentTarget)
     }
 
+    /// What the chooser shows now: `shown` is the chat that was on screen at the screenshot.
+    public func sendChooserState(primaryName: String, shown: SendTarget?, refreshing: Bool) -> SendChooserState {
+        let hosts = hostEntries(primaryName: primaryName)
+        let listed = sendDestinations(primaryName: primaryName)
+        var onScreen: SendDestination?
+        if let shown, let open = hostedChat, open.store.host == shown.host, open.store.tag == shown.tag {
+            let meta = hostedFocuses[shown.host]?.first { $0.tag == shown.tag }
+            onScreen = SendChooser.onScreenChat(
+                shown: shown, label: meta?.displayName, isBuiltIn: meta?.isBuiltIn ?? false, host: hosts.first { $0.name == shown.host },
+                canAct: deviceActStore.canAct, primaryServesImages: deviceActClient.primaryServesImages,
+                attach: open.actions.attachAvailability)
+        }
+        return SendChooser.state(
+            listed: listed, onScreen: onScreen, lastSent: lastSentTarget, openChat: openChatTarget, refreshing: refreshing,
+            reason: SendChooser.emptyReason(canAct: deviceActStore.canAct,
+                                            primaryServesImages: deviceActClient.primaryServesImages, hosts: hosts))
+    }
+
     /// The chat on screen (or last opened), as a destination target.
     public var openChatTarget: SendTarget? {
         hostedChat.map { SendTarget(host: $0.store.host, tag: $0.store.tag) }
