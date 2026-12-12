@@ -1,0 +1,221 @@
+[
+  {
+    "type": "session_autostart_state",
+    "max": 30,
+    "stagger_secs": 3,
+    "waiting": {
+      "count": 3,
+      "reason": "low_memory"
+    },
+    "entries": [
+      {
+        "tag": "sample-started",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:00:00Z",
+        "last_started_at": "2026-12-10T14:00:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "started",
+        "failures": 0,
+        "next_attempt_after": "2026-12-10T14:05:00Z"
+      },
+      {
+        "tag": "sample-already-running",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:01:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "already_running",
+        "failures": 0
+      },
+      {
+        "tag": "sample-deferred-not-ready",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:02:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "deferred_not_ready",
+        "failures": 0
+      },
+      {
+        "tag": "sample-deferred-low-memory",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:03:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "deferred_low_memory",
+        "failures": 0
+      },
+      {
+        "tag": "sample-floor",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:04:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "floor",
+        "failures": 0
+      },
+      {
+        "tag": "sample-limit",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:05:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "limit",
+        "failures": 0
+      },
+      {
+        "tag": "sample-crash-loop",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:06:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "crash_loop",
+        "failures": 0
+      },
+      {
+        "tag": "sample-failed",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:03:00Z",
+        "last_started_at": "2026-12-10T14:02:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "failed",
+        "failures": 1,
+        "next_attempt_after": "2026-12-10T14:07:00Z"
+      },
+      {
+        "tag": "sample-not-eligible",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:07:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "not_eligible",
+        "failures": 0
+      },
+      {
+        "tag": "sample-opted-out",
+        "eligible": false,
+        "last_attempt_at": "2026-12-10T14:08:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "opted_out",
+        "failures": 0
+      },
+      {
+        "tag": "sample-stopped-by-user",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:09:00Z",
+        "last_trigger": "notice",
+        "last_outcome": "stopped_by_user",
+        "failures": 0
+      },
+      {
+        "tag": "sample-held",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:07:00Z",
+        "last_started_at": "2026-12-10T14:04:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "crash_loop",
+        "held": "crash_loop",
+        "failures": 3,
+        "next_attempt_after": "2026-12-10T14:24:00Z"
+      },
+      {
+        "tag": "sample-never-attempted",
+        "eligible": true,
+        "failures": 0
+      }
+    ]
+  },
+  {
+    "type": "session_autostart_state",
+    "max": 30,
+    "stagger_secs": 3,
+    "waiting": {
+      "count": 2,
+      "reason": "limit"
+    },
+    "entries": [
+      {
+        "tag": "sample-started",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:00:00Z",
+        "last_started_at": "2026-12-10T14:00:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "started",
+        "failures": 0,
+        "next_attempt_after": "2026-12-10T14:05:00Z"
+      },
+      {
+        "tag": "sample-never-attempted",
+        "eligible": true,
+        "failures": 0
+      }
+    ]
+  },
+  {
+    "type": "session_autostart_state",
+    "max": 30,
+    "stagger_secs": 3,
+    "waiting": {
+      "count": 5,
+      "reason": "staggering"
+    },
+    "entries": [
+      {
+        "tag": "sample-started",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:00:00Z",
+        "last_started_at": "2026-12-10T14:00:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "started",
+        "failures": 0,
+        "next_attempt_after": "2026-12-10T14:05:00Z"
+      },
+      {
+        "tag": "sample-never-attempted",
+        "eligible": true,
+        "failures": 0
+      }
+    ]
+  },
+  {
+    "type": "session_autostart_state",
+    "max": 30,
+    "stagger_secs": 3,
+    "waiting": {
+      "count": 1,
+      "reason": "not_ready"
+    },
+    "entries": [
+      {
+        "tag": "sample-started",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:00:00Z",
+        "last_started_at": "2026-12-10T14:00:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "started",
+        "failures": 0,
+        "next_attempt_after": "2026-12-10T14:05:00Z"
+      },
+      {
+        "tag": "sample-never-attempted",
+        "eligible": true,
+        "failures": 0
+      }
+    ]
+  },
+  {
+    "type": "session_autostart_state",
+    "max": 30,
+    "stagger_secs": 3,
+    "entries": [
+      {
+        "tag": "sample-started",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:00:00Z",
+        "last_started_at": "2026-12-10T14:00:00Z",
+        "last_trigger": "boot",
+        "last_outcome": "started",
+        "failures": 0,
+        "next_attempt_after": "2026-12-10T14:05:00Z"
+      },
+      {
+        "tag": "sample-never-attempted",
+        "eligible": true,
+        "failures": 0
+      }
+    ]
+  }
+]

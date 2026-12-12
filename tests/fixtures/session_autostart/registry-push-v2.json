@@ -1,0 +1,31 @@
+{
+  "type": "focus_registry_push",
+  "focuses": [
+    {
+      "tag": "sample-1",
+      "display_name": "Sample App",
+      "agent_name": "cody",
+      "project_name": "Sample App",
+      "is_built_in": false,
+      "project_path": "/Users/example/Code/sample-app",
+      "cwd": "/Users/example/Code/sample-app"
+    },
+    {
+      "tag": "sample-2",
+      "display_name": "Scratch Notes",
+      "agent_name": "cody",
+      "is_built_in": false,
+      "no_codebase": true,
+      "cwd": "/Users/example/.nostromo/focus-folders/sample-2"
+    },
+    {
+      "tag": "sample-3",
+      "display_name": "Docs Site",
+      "agent_name": "cody",
+      "is_built_in": false,
+      "cwd": "/Users/example/Code/docs-site",
+      "keep_running": false
+    }
+  ],
+  "schema": 2
+}

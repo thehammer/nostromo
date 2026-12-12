@@ -579,9 +579,13 @@ counts only.
   They are never combined with terminal-follow output or any other injected text (plan index Q1:
   coalesce keys `mother-notice:<tag>#<generation>` combine only with each other), and never with the
   user's own message.
-- No session running: nothing is started. The notice is held (`session_not_running`) and delivered
-  behind the session's next turn, whoever starts it, for up to 24 h; older held notices are dropped and
-  audited (`expired`).
+- No session running: the notice is held (`session_not_running`) and delivered for up to 24 h; older held
+  notices are dropped and audited (`expired`). A session **start** releases the hold (the daemon tells the
+  engine when a session's process can take a message; no turn is needed), exactly once. A focus that is
+  `Quiet` still waits for a turn: a start never wakes it, and a notice that would not wake a session
+  starts nothing. A focus that keeps a session running (see [session-autostart.md](session-autostart.md))
+  whose session is down is **started** by a held notice that would wake it; an opted-out, closed,
+  user-stopped or crash-held focus is not, and its notice stays held as before.
 - Who wrote a turn's message comes from the session manager's queue (`TurnHook`, `TurnAuthor`), never
   from the prompt text: a user who types `<nostromo-mother-job` is still the user.
 - A background wake (a `<task-notification>` the CLI answers; see [background-wake.md](background-wake.md))

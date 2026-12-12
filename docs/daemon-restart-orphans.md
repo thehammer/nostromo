@@ -109,3 +109,6 @@ gets SIGTERM, then SIGKILL after at most about 3 s. Conversations resume the way
 subagent processes; agents that need them must start them again. Shutdown takes up to about 4.5 s
 instead of being instant. If the daemon is killed hard instead, the next start finds the ledger and
 stops the leftover CLIs it can verify.
+
+After the restart the daemon starts a session again for every open focus that keeps one running,
+staggered and held back while memory is tight: see [session-autostart.md](session-autostart.md).

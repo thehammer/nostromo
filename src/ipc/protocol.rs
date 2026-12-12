@@ -13070,3 +13070,7 @@ mod act_unknown_state_wire_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "protocol_autostart_tests.rs"]
+mod autostart_wire_tests;

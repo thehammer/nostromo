@@ -664,3 +664,7 @@ fn word<T: serde::Serialize>(v: &T) -> String {
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "session_autostart_runner_tests.rs"]
+mod tests;

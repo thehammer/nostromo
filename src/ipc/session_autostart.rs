@@ -258,8 +258,9 @@ impl Book {
                 Err(r) => note_skipped(r),
             }
         }
+        book.state
+            .retain(|tag, _| kept.iter().any(|e| e.tag == *tag));
         book.registry = kept;
-        book.state.retain(|tag, _| seen.contains(tag));
         book
     }
 

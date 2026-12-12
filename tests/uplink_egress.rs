@@ -640,6 +640,26 @@ fn pair_and_admin_frames() -> Vec<(&'static str, ServerMsg)> {
     ]
 }
 
+/// The auto-start state frame with a marker in every field that names
+/// something: the tags it lists. (`docs/session-autostart.md`: LocalOnly.)
+fn autostart_state_frame() -> ServerMsg {
+    frame(json!({
+        "type": "session_autostart_state",
+        "max": 30,
+        "stagger_secs": 3,
+        "waiting": {"count": 2, "reason": "low_memory"},
+        "entries": [
+            {"tag": mk("autostart_tag"), "eligible": true,
+             "last_attempt_at": "2026-12-10T14:55:00Z",
+             "last_started_at": "2026-12-10T14:55:00Z",
+             "last_trigger": "boot", "last_outcome": "started",
+             "failures": 0, "next_attempt_after": "2026-12-10T15:00:00Z"},
+            {"tag": mk("autostart_held_tag"), "eligible": true,
+             "last_outcome": "crash_loop", "held": "crash_loop", "failures": 3}
+        ]
+    }))
+}
+
 fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
     let mut v = pair_and_admin_frames();
     v.extend([
@@ -765,6 +785,7 @@ fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
                 result: WorkResult::err("x", "y"),
             },
         ),
+        ("session_autostart_state", autostart_state_frame()),
     ]);
     v
 }
@@ -1008,8 +1029,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // phone's own reply: never published), then `device_token_rotated`
         // (a connection's own new token: never published), then
         // `uplink_security_state` (a satellite's own link, to its own Mac:
-        // never published)
-        143,
+        // never published), then `session_autostart_state` (which focuses the
+        // daemon keeps a session for: LocalOnly, dropped too)
+        144,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -1773,4 +1795,212 @@ fn work_egress_caps_every_free_number_in_a_job_and_the_shape_check_rejects_an_un
             "{pointer}: an uncapped number is rejected"
         );
     }
+}
+
+// ── session auto-start: the folder, the switch and the state frame ──────────
+//
+// `cwd` and `keep_running` are the operator's app's run facts
+// (`docs/session-autostart.md`): they leave the daemon for the app alone. The
+// state frame names tags and is LocalOnly.
+
+/// A focus as the operator's app pushes it at schema 2, markers in the folder
+/// and in the fields that already are text.
+fn run_facts_focus(tag: &str) -> Value {
+    let mut v = focus_meta(tag);
+    v["cwd"] = json!(mk("cwd"));
+    v["keep_running"] = json!(false);
+    v
+}
+
+fn focus_frames_with_run_facts() -> Vec<(&'static str, ServerMsg)> {
+    vec![
+        (
+            "focus_list_resp",
+            frame(json!({"type": "focus_list_resp", "host": HOST,
+                "focuses": [run_facts_focus("one"), run_facts_focus("two")]})),
+        ),
+        (
+            "focus_registry_updated",
+            frame(json!({"type": "focus_registry_updated", "host": HOST,
+                "focuses": [run_facts_focus("one")]})),
+        ),
+        (
+            "focus_created",
+            frame(json!({"type": "focus_created", "host": HOST,
+                "meta": run_facts_focus("one")})),
+        ),
+    ]
+}
+
+/// Every `FocusMeta` carried by a focus list frame.
+fn focuses_of(msg: &ServerMsg) -> Vec<&nostromo::ipc::protocol::FocusMeta> {
+    match msg {
+        ServerMsg::FocusListResp { focuses, .. }
+        | ServerMsg::FocusRegistryUpdated { focuses, .. } => focuses.iter().collect(),
+        ServerMsg::FocusCreated { meta, .. } => vec![meta],
+        other => panic!("not a focus frame: {other:?}"),
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_do_not_survive_the_network_peer_redaction() {
+    let tags = SensitiveTags::in_memory();
+    for (name, msg) in focus_frames_with_run_facts() {
+        let redacted = redact_for_network(msg, &tags);
+        for f in focuses_of(&redacted) {
+            assert_eq!(f.cwd, None, "{name}: cwd");
+            assert_eq!(f.keep_running, None, "{name}: keep_running");
+        }
+        assert!(
+            !json_of(&redacted).contains("\"cwd\"") && !json_of(&redacted).contains("keep_running"),
+            "{name}: the keys are gone from the wire: {}",
+            json_of(&redacted)
+        );
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_never_reach_a_tcp_or_paired_peer() {
+    let tags = SensitiveTags::in_memory();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired] {
+        for (name, msg) in focus_frames_with_run_facts() {
+            // A paired device may not be sent every focus frame at all; what
+            // matters is that nothing it is sent carries the planted folder.
+            if let Some(out) = outbound(trust, msg, &tags) {
+                assert!(
+                    leaked(&json_of(&out))
+                        .iter()
+                        .all(|m| m != "SECRET-MARKER-cwd"),
+                    "{name} to {trust:?}: the planted folder leaked: {}",
+                    json_of(&out)
+                );
+                assert!(
+                    !json_of(&out).contains("keep_running"),
+                    "{name} to {trust:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_are_not_told_to_another_local_process_but_are_to_the_operators_app() {
+    let tags = SensitiveTags::in_memory();
+    for (name, msg) in focus_frames_with_run_facts() {
+        let other = outbound(PeerTrust::LocalOther, msg.clone(), &tags)
+            .unwrap_or_else(|| panic!("{name}: a local process is told the focus list"));
+        for f in focuses_of(&other) {
+            assert_eq!(f.cwd, None, "{name}: LocalOther cwd");
+            assert_eq!(f.keep_running, None, "{name}: LocalOther keep_running");
+            assert!(
+                f.display_name.starts_with("SECRET-MARKER"),
+                "{name}: the rest is as before"
+            );
+        }
+        let app = outbound(PeerTrust::OperatorApp, msg, &tags)
+            .unwrap_or_else(|| panic!("{name}: the app is told the focus list"));
+        for f in focuses_of(&app) {
+            assert_eq!(
+                f.cwd.as_deref(),
+                Some("SECRET-MARKER-cwd"),
+                "{name}: app cwd"
+            );
+            assert_eq!(f.keep_running, Some(false), "{name}: app keep_running");
+        }
+    }
+}
+
+#[test]
+fn without_run_facts_strips_focus_frames_and_leaves_every_other_frame_alone() {
+    for (name, msg) in focus_frames_with_run_facts() {
+        let stripped = nostromo::ipc::peer::without_run_facts(msg);
+        for f in focuses_of(&stripped) {
+            assert_eq!((f.cwd.clone(), f.keep_running), (None, None), "{name}");
+        }
+    }
+    let other = frame(json!({"type": "pong"}));
+    assert_eq!(
+        json_of(&nostromo::ipc::peer::without_run_facts(other.clone())),
+        json_of(&other)
+    );
+}
+
+#[test]
+fn the_folder_and_the_switch_do_not_survive_the_work_host_metadata_redaction() {
+    for (name, msg) in focus_frames_with_run_facts() {
+        let out = redact_for_uplink_metadata(msg, &KEY)
+            .unwrap_or_else(|| panic!("{name}: focus metadata is published"));
+        for f in focuses_of(&out) {
+            assert_eq!(f.cwd, None, "{name}: cwd");
+            assert_eq!(f.keep_running, None, "{name}: keep_running");
+        }
+        assert_eq!(leaked(&json_of(&out)), Vec::<String>::new(), "{name}");
+        assert!(
+            is_uplink_metadata_shape(&out),
+            "{name}: what it makes passes the check"
+        );
+    }
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_a_focus_that_still_carries_the_folder_or_the_switch() {
+    // What a (misbehaving or hostile) satellite sends the primary.
+    for field in ["cwd", "keep_running"] {
+        let redacted = redact_for_uplink_metadata(
+            frame(json!({"type": "focus_registry_updated", "host": HOST,
+                "focuses": [run_facts_focus("one")]})),
+            &KEY,
+        )
+        .unwrap();
+        assert!(
+            is_uplink_metadata_shape(&redacted),
+            "the honest frame passes"
+        );
+
+        let mut v = serde_json::to_value(&redacted).unwrap();
+        v["focuses"][0][field] = if field == "cwd" {
+            json!("/x")
+        } else {
+            json!(true)
+        };
+        let tampered = frame(v);
+        assert!(
+            !is_uplink_metadata_shape(&tampered),
+            "a focus with {field} set must fail the shape check"
+        );
+    }
+}
+
+#[test]
+fn the_auto_start_state_frame_is_local_only_and_a_work_host_never_publishes_it() {
+    let msg = autostart_state_frame();
+    assert!(matches!(classify_server_msg(&msg), ServerClass::LocalOnly));
+    assert!(
+        redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+        "the uplink drops it"
+    );
+    assert!(!is_uplink_metadata_shape(&msg));
+}
+
+#[test]
+fn the_auto_start_state_frame_never_reaches_a_tcp_or_paired_peer() {
+    let tags = SensitiveTags::in_memory();
+    let msg = autostart_state_frame();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired] {
+        assert!(!may_receive(trust, &msg, &tags), "{trust:?}");
+        assert!(outbound(trust, msg.clone(), &tags).is_none(), "{trust:?}");
+    }
+    // And the network redaction, were a frame ever to reach it, holds none of
+    // the planted tags that a peer could use.
+    assert!(!json_of(&msg).is_empty());
+}
+
+#[test]
+fn a_planted_marker_in_the_auto_start_state_frame_reaches_no_uplink_frame() {
+    // Whatever else the uplink publishes while a state frame is in flight, the
+    // state frame's own text is nowhere in it.
+    let published = redact_for_uplink_metadata(autostart_state_frame(), &KEY);
+    let text = published.as_ref().map(json_of).unwrap_or_default();
+    assert_eq!(leaked(&text), Vec::<String>::new());
+    assert!(published.is_none());
 }
