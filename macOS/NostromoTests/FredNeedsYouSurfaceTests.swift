@@ -77,7 +77,8 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
                     done(.failure(WorkError(code: "not_found", message: "no detail for \(id)")))
                 },
                 seedFred: { _, done in done(nil) },
-                open: { self.opened.append($0) })
+                open: { self.opened.append($0) },
+                join: { self.opened.append($0) })
         }
     }
 
@@ -601,9 +602,18 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
         return (join.isHidden, c.accessibilityLabel() ?? "")
     }
 
-    func testTeamsMeetAndZoomLinksOfferNoJoinAndTheSpokenLabelDoesNotPromiseOne() throws {
+    func testTeamsMeetAndZoomLinksOfferJoinAndTheSpokenLabelSaysSo() throws {
         for url in ["https://teams.microsoft.com/l/meetup-join/abc", "https://meet.google.com/abc-defg-hij",
                     "https://us02web.zoom.us/j/123456789"] {
+            let r = try joinHidden(forURL: url)
+            XCTAssertFalse(r.hidden, "\(url) must show Join")
+            XCTAssertTrue(r.label.contains("Join available"), "\(url) label: \(r.label)")
+        }
+    }
+
+    func testAHostileMeetingLinkOffersNoJoinAndTheLabelDoesNotPromiseOne() throws {
+        for url in ["http://zoom.us/j/1", "zoommtg://zoom.us/join?confno=1", "https://zoom.us.evil.com/j/1",
+                    "https://zoom.us@evil.com/"] {
             let r = try joinHidden(forURL: url)
             XCTAssertTrue(r.hidden, "\(url) must not show Join")
             XCTAssertFalse(r.label.contains("Join available"), "\(url) label: \(r.label)")

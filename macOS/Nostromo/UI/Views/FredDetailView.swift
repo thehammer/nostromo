@@ -11,6 +11,8 @@ struct FredDetailActions {
     /// Send `text` into Fred's own session. `nil` = accepted.
     var seedFred: (_ text: String, _ completion: @escaping (WorkError?) -> Void) -> Void
     var open: (URL) -> Void
+    /// Open a meeting-join link. The bridge re-checks `FredWebLink.isJoinable` at click time; the default does nothing.
+    var join: (URL) -> Void = { _ in }
 }
 
 /// The message or event the pane shows.
@@ -65,6 +67,33 @@ enum FredWebLink {
               !hasEmptyAuthority(link),
               let url = URL(string: link), isOpenable(url) else { return nil }
         return url
+    }
+
+    /// Hosts a MEETING JOIN link may point to (https only), in addition to everything `isOpenable` allows.
+    /// To add a provider, add its registrable host here (subdomains match on a dot boundary) and a row in
+    /// `FredDetailHardeningTests`. Used only by the Join button; the Open buttons never see these hosts.
+    static let joinHosts = ["teams.microsoft.com", "teams.live.com", "meet.google.com", "zoom.us"]
+    /// Join links longer than this are refused (real Teams/Zoom links are well under 1 KB).
+    static let maxJoinLength = 2048
+
+    /// `link` as a URL the Join button may open, or nil.
+    static func joinURL(from link: String?) -> URL? {
+        guard let link, !link.isEmpty, link.count <= maxJoinLength,
+              link.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !hasEmptyAuthority(link),
+              let url = URL(string: link), isJoinable(url) else { return nil }
+        return url
+    }
+
+    /// `isOpenable`, or an `https` link (no userinfo, default port) to a Teams, Meet or Zoom host.
+    static func isJoinable(_ url: URL) -> Bool {
+        if isOpenable(url) { return true }
+        guard url.absoluteString.count <= maxJoinLength,
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return joinHosts.contains { matches(host, $0) }
     }
 
     static func isOpenable(_ url: URL) -> Bool {
@@ -147,6 +176,9 @@ enum FredDetailBridge {
             },
             open: { url in
                 if FredWebLink.isOpenable(url) { open(url) }
+            },
+            join: { url in
+                if FredWebLink.isJoinable(url) { open(url) }
             })
     }
 }

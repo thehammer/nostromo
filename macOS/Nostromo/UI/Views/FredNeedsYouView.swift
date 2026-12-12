@@ -30,10 +30,10 @@ enum FredNeedsYouPresentation {
         return FredPresentation.relativeTime(date, now: now)
     }
 
-    /// The one rule for Join: a meeting-soon row whose link the app will actually open (the same allow-list
-    /// the click goes through). Anything else shows no button and says nothing about joining.
+    /// The one rule for Join: a meeting-soon row whose link the app will actually open (the same rule
+    /// (`FredWebLink.isJoinable`) the click re-checks). Anything else shows no button and says nothing about joining.
     static func joinURL(for row: NeedsYouRow) -> URL? {
-        row.kind == .meetingSoon ? FredWebLink.url(from: row.joinUrl) : nil
+        row.kind == .meetingSoon ? FredWebLink.joinURL(from: row.joinUrl) : nil
     }
 
     /// "Mail, VIP, Contract for review, from Pat Lee, 4 min ago", plus "(not current)" for a dimmed row.
