@@ -176,7 +176,9 @@ pub struct Validator {
 
 impl Validator {
     /// The daemon's: a plain-word agent definition under `~/.claude/agents`
-    /// (the bare name, after a plugin's `:`).
+    /// (the bare name, after a plugin's `:`). Only the bare name is checked: the
+    /// full name is used only to spawn, which fails for an unknown plugin (a
+    /// counted failure); no path or command is built from the prefix.
     pub fn system() -> Self {
         Self {
             agent_exists: Arc::new(|name| {
@@ -437,6 +439,11 @@ impl Book {
 
     // ── projection ───────────────────────────────────────────────────────────
 
+    /// When `tag`'s floor ends, if one stands (a failed start, not a clean one).
+    pub fn floor_ends_at(&self, tag: &str) -> Option<DateTime<Utc>> {
+        self.state.get(tag).and_then(floor_ends)
+    }
+
     /// The wire facts for every entry, in book order.
     pub fn entry_states(&self) -> Vec<AutostartEntryState> {
         self.registry
@@ -465,14 +472,19 @@ fn set_aside(path: &Path) {
     let _ = std::fs::rename(path, bad);
 }
 
-/// The wait after a start before the next one, by consecutive failures:
-/// 5 min, then doubling (5, 5, 10, 20, 40), 60 at most.
+/// The wait after a failed start before the next one, by consecutive
+/// failures: 5 min, then doubling (5, 5, 10, 20, 40), 60 at most. It applies
+/// only when `consecutive_failures > 0` (see [`floor_ends`]): the floor
+/// protects against a crash loop and never delays a restart after a clean start.
 pub fn floor_for(consecutive_failures: u32) -> Duration {
     let doublings = consecutive_failures.saturating_sub(1).min(6);
     Duration::minutes((FLOOR_BASE_MINS << doublings).min(FLOOR_MAX_MINS))
 }
 
 fn floor_ends(s: &TagState) -> Option<DateTime<Utc>> {
+    if s.consecutive_failures == 0 {
+        return None;
+    }
     s.last_started_at
         .map(|t| t + floor_for(s.consecutive_failures))
 }

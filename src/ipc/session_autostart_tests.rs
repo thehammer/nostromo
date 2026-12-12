@@ -166,10 +166,27 @@ fn a_focus_the_operator_stopped_this_run_is_not_started() {
 }
 
 #[test]
-fn a_focus_is_not_started_again_within_five_minutes_of_its_last_start() {
+fn a_focus_whose_last_start_was_clean_is_started_at_once_on_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = book_of(&["a"], dir.path());
     book.record_started("a", AutostartTrigger::Boot, at(0));
+    let w = World {
+        now: at(1),
+        ..world()
+    };
+    assert_eq!(
+        decide(&book, "a", &w),
+        Decision::Start,
+        "no failure, no floor"
+    );
+}
+
+#[test]
+fn a_focus_is_not_started_again_within_five_minutes_of_a_failed_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut book = book_of(&["a"], dir.path());
+    book.record_started("a", AutostartTrigger::Boot, at(0));
+    book.record_failure("a", None, at(0) + Duration::seconds(10));
     let before = World {
         now: at(5) - Duration::seconds(1),
         ..world()
@@ -344,6 +361,7 @@ fn the_floor_wins_over_the_cap_and_memory_and_the_cap_wins_over_memory() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = book_of(&["a"], dir.path());
     book.record_started("a", AutostartTrigger::Boot, at(0));
+    book.record_failure("a", None, at(0) + Duration::seconds(10));
     let floor = World {
         now: at(1),
         alive_autostarted: 99,
@@ -518,8 +536,9 @@ fn a_started_focus_shows_when_the_floor_lets_it_be_tried_again() {
     book.record_started("a", AutostartTrigger::Boot, at(0));
     let s = &book.entry_states()[0];
     assert_eq!(s.last_outcome, Some(AutostartOutcome::Started));
-    assert_eq!(s.next_attempt_after, Some(at(5)));
+    assert_eq!(s.next_attempt_after, None, "a clean start sets no floor");
     book.record_failure("a", None, at(0) + Duration::seconds(10));
+    assert_eq!(book.entry_states()[0].next_attempt_after, Some(at(5)));
     book.record_failure("a", None, at(1));
     let s = &book.entry_states()[0];
     assert_eq!(s.failures, 2);

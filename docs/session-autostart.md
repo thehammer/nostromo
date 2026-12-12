@@ -43,6 +43,9 @@ closed-class log line (`autostart entry skipped reason=<bad_tag|built_in|unknown
 The file is capped at 256 KB and 200 entries; an unparsable or oversize file is renamed `.bad` and treated as
 empty. Writes are atomic (a unique temp file, `fsync`, rename).
 
+A schema-2 push of built-in focuses only replaces the in-run registry set; every book entry is then
+`not_eligible` until the next good push. Nothing is deleted from the file.
+
 Honest limit: the file is as trustworthy as the user account. Another process running as the same user can
 edit it; the validation above keeps a hand-edited entry from naming a missing or relative folder or an unknown
 agent, but it cannot tell the operator's edit from another process's. The daemon never reads the app's own
@@ -58,16 +61,20 @@ One decision per attempt; the first rule that applies wins.
 4. It already has a live session: `already_running`.
 5. Held as a crash loop: `crash_loop`.
 6. The operator stopped it this daemon run: `stopped_by_user` (boot and notice alike).
-7. Within the **floor**: `floor`. The floor is 5 minutes after the focus's previous auto-start, doubling per
-   consecutive failure: 5, 5, 10, 20, 40, 60 minutes at most.
-8. The auto-started sessions alive are at `max` (default 30): `limit`.
+7. Within the **floor**: `floor`. The floor applies only after a **failed** start (consecutive failures > 0):
+   it ends 5 minutes after that start, doubling per consecutive failure: 5, 5, 10, 20, 40, 60 minutes at most.
+   A clean previous start sets no floor, so a restart of the daemon (a relaunch, an update) starts every
+   focus at once. A focus decided `floor` stays queued and starts when the floor ends.
+8. The auto-started sessions alive are at `max` (default 30): `limit`. The focus stays queued (the app is
+   shown the wait reason `limit`) and starts, in order, as sessions end.
 9. The machine reports memory pressure: `deferred_low_memory` (the start waits; see below).
 10. Otherwise: `started`.
 
 A **failure** is a spawn error, an exit within 60 seconds of an auto-start, or the crash-loop guard tripping.
 Three failures in a row hold the focus as `crash_loop` (kept across a daemon restart). A session alive after
 60 seconds resets the run. The operator opening the focus (the app's `SessionSpawn`) clears the hold, the
-failure count and the floor.
+failure count and the floor. The app reconnecting re-opens its sessions the same way (`SessionSpawn`,
+`StartOrigin::Client`), so a reconnect also clears a crash-loop hold and the failure count of those focuses.
 
 ## Pacing
 

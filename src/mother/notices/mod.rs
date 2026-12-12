@@ -952,13 +952,21 @@ impl NoticeEngine {
                     // A session that started while this delivery was failing
                     // found nothing held (the item was in flight), and the
                     // outcome just recorded parked it until a turn: give it
-                    // the start it missed.
-                    let missed = failed
-                        && recheck
-                        && !terminal
-                        && self.port().is_some_and(|p| p.is_live(&tag));
+                    // the start it missed. The liveness check takes the session
+                    // manager's lock, so the engine lock is released for it
+                    // (lock order: the engine lock is a leaf). A start in
+                    // between is still caught by the re-lock below; the
+                    // told-once rule removes any duplicate.
+                    let missed = if failed && recheck && !terminal {
+                        drop(st);
+                        let live = self.port().is_some_and(|p| p.is_live(&tag));
+                        st = self.lock();
+                        live
+                    } else {
+                        false
+                    };
                     let effects = if missed {
-                        st.session_started(&tag, now)
+                        st.session_started(&tag, self.now())
                     } else {
                         Vec::new()
                     };

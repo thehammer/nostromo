@@ -342,3 +342,85 @@ fn a_store_write_that_lost_the_race_to_a_newer_one_does_not_overwrite_it() {
         "the older snapshot overwrote the newer one"
     );
 }
+
+/// A port whose delivery fails and whose `is_live` takes the "manager" lock,
+/// like `ManagerPort::is_live`. It says it has entered `is_live` first, so the
+/// test can arrange the other thread's `on_registry` while it is blocked.
+struct LivenessTakesManagerLock {
+    manager: Arc<Mutex<()>>,
+    entered: mpsc::Sender<()>,
+}
+
+impl SessionPort for LivenessTakesManagerLock {
+    fn deliver(&self, _: &str, _: &str, _: &str, _: &str) -> anyhow::Result<NoticeDelivery> {
+        Err(anyhow::anyhow!("no live session"))
+    }
+
+    fn is_live(&self, _tag: &str) -> bool {
+        let _ = self.entered.send(());
+        let _manager = self.manager.lock().unwrap_or_else(|e| e.into_inner());
+        false
+    }
+
+    fn withdraw(&self, _tag: &str) {}
+}
+
+#[test]
+fn checking_for_a_live_session_after_a_failed_delivery_never_holds_the_engine_lock() {
+    // Thread B plays the session manager: it holds the manager's lock and,
+    // as `set_focus_registry` does, calls `on_registry` (the engine lock).
+    // Thread A's delivery fails and asks `is_live` (the manager's lock). If A
+    // held the engine lock for that, the two would wait on each other for ever.
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(T0);
+    let engine = NoticeEngine::new(NoticeConfig {
+        store_path: None,
+        audit: MotherAudit::open(&dir.path().join("audit").join("mother.jsonl")).unwrap(),
+        clock: Arc::new(clock.clone()),
+        pr_routing: false,
+        review_wake: false,
+        calendar_lead_minutes: None,
+        subscriptions: false,
+        peer_messages: false,
+    });
+    let manager = Arc::new(Mutex::new(()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    engine.set_port(Arc::new(LivenessTakesManagerLock {
+        manager: Arc::clone(&manager),
+        entered: entered_tx,
+    }));
+    engine.on_jobs(&[job(F, "a", "succeeded")]);
+    clock.advance(30 * SEC);
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let held = manager.lock().unwrap();
+    let ticker = {
+        let engine = Arc::clone(&engine);
+        let done = done_tx.clone();
+        thread::spawn(move || {
+            engine.tick();
+            let _ = done.send("tick");
+        })
+    };
+    entered_rx
+        .recv_timeout(DEADLINE)
+        .expect("the delivery failed and asked is_live");
+    let registry = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || {
+            engine.on_registry(&[F.to_owned()], &[]);
+            let _ = done_tx.send("on_registry");
+        })
+    };
+    // `on_registry` must get the engine lock while `is_live` waits on the
+    // manager's lock, which this thread still holds.
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(10)),
+        Ok("on_registry"),
+        "on_registry blocked: the engine lock was held across is_live"
+    );
+    drop(held);
+    assert_eq!(done_rx.recv_timeout(DEADLINE), Ok("tick"));
+    ticker.join().unwrap();
+    registry.join().unwrap();
+}

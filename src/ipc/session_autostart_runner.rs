@@ -247,6 +247,7 @@ pub fn spawn_runner(
         queue: VecDeque::new(),
         next_start: Instant::now(),
         low_memory: false,
+        limit_until: None,
         normal_since: None,
         memory_check_at: Instant::now(),
         watched: HashMap::new(),
@@ -271,6 +272,9 @@ struct Runner {
     queue: VecDeque<Queued>,
     next_start: Instant,
     low_memory: bool,
+    /// Set while the concurrent-session limit is reached: nothing starts until
+    /// a session ends or this time passes (then the limit is looked at again).
+    limit_until: Option<Instant>,
     normal_since: Option<Instant>,
     memory_check_at: Instant,
     watched: HashMap<String, Watched>,
@@ -360,10 +364,13 @@ impl Runner {
             }
             SessionLifecycle::Started { .. } => {}
             SessionLifecycle::UserStopped { tag } => {
+                self.limit_until = None;
                 self.watched.remove(&tag);
                 self.user_stopped.insert(tag);
             }
             SessionLifecycle::Exited { tag } | SessionLifecycle::GuardTripped { tag } => {
+                // A slot may have freed.
+                self.limit_until = None;
                 if let Some(w) = self.watched.remove(&tag) {
                     let mut book = lock(&self.inner.book);
                     if (now - w.since).num_seconds() < SETTLE_SECS {
@@ -398,7 +405,8 @@ impl Runner {
             if self.low_memory {
                 at.push(self.memory_check_at);
             } else if let Some(due) = self.queue.iter().map(|q| q.not_before).min() {
-                at.push(due.max(self.next_start));
+                let at_due = due.max(self.next_start);
+                at.push(self.limit_until.map_or(at_due, |l| at_due.max(l)));
             }
         }
         at.into_iter().min()
@@ -407,7 +415,8 @@ impl Runner {
     /// Everything that is due at `now`: settle checks, one start, the publish.
     fn work(&mut self, now: Instant) {
         self.settle();
-        if self.queue.iter().any(|q| q.not_before <= now) && now >= self.next_start {
+        let limited = self.limit_until.is_some_and(|until| now < until);
+        if !limited && self.queue.iter().any(|q| q.not_before <= now) && now >= self.next_start {
             if self.memory_allows(now) {
                 self.start_next(now);
             } else {
@@ -467,6 +476,8 @@ impl Runner {
             count: self.queue.len() as u32,
             reason: if self.low_memory {
                 AutostartWaitReason::LowMemory
+            } else if self.limit_until.is_some_and(|until| Instant::now() < until) {
+                AutostartWaitReason::Limit
             } else if self.queue.iter().any(|q| q.not_before > Instant::now()) {
                 AutostartWaitReason::NotReady
             } else {
@@ -496,6 +507,49 @@ impl Runner {
                 self.normal_since = None;
                 self.memory_check_at = now + MEMORY_RECHECK;
                 self.queue.push_front(queued);
+            }
+            Attempt::Decided(Decision::Limit) => {
+                // Every slot is taken: keep the place, start nothing more
+                // until a session ends (or the limit is looked at again).
+                let first = self.limit_until.is_none();
+                self.limit_until = Some(now + MEMORY_RECHECK);
+                self.queue.push_front(queued);
+                if first {
+                    // Once per run of waiting, so the book is not rewritten at
+                    // every look: each queued focus shows why it has not started.
+                    let waiting: Vec<(String, AutostartTrigger)> = self
+                        .queue
+                        .iter()
+                        .map(|q| (q.tag.clone(), q.trigger))
+                        .collect();
+                    for (tag, trigger) in waiting {
+                        self.record(
+                            &tag,
+                            trigger,
+                            AutostartOutcome::Limit,
+                            Recorded::Nothing,
+                            wall,
+                        );
+                    }
+                }
+            }
+            Attempt::Decided(Decision::Floor) => {
+                // A failed start's floor: try again when it ends, not never.
+                let wait = lock(&self.inner.book)
+                    .floor_ends_at(&queued.tag)
+                    .and_then(|ends| (ends - wall).to_std().ok())
+                    .unwrap_or_default();
+                self.record(
+                    &queued.tag,
+                    queued.trigger,
+                    AutostartOutcome::Floor,
+                    Recorded::Nothing,
+                    wall,
+                );
+                self.queue.push_back(Queued {
+                    not_before: now + wait,
+                    ..queued
+                });
             }
             Attempt::NotReady => {
                 // The daemon is still starting: try again shortly, and count

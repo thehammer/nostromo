@@ -830,6 +830,54 @@ async fn thirty_five_eligible_with_a_cap_of_thirty_start_thirty_and_five_hit_the
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_five_refused_for_the_limit_wait_as_limit_and_start_in_order_as_sessions_end() {
+    let tags: Vec<String> = (1..=35).map(|i| format!("f{i:02}")).collect();
+    let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let rig = Rig::build(Spec {
+        tags: &refs,
+        max: 30,
+        stagger_secs: 1,
+        ..Spec::default()
+    });
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(40)).await;
+    rig.advance(secs(70)).await; // all thirty past the settle minute
+
+    assert_eq!(rig.live_tags().len(), 30);
+    assert_eq!(
+        rig.waiting(),
+        Some(AutostartWaiting {
+            count: 5,
+            reason: AutostartWaitReason::Limit
+        }),
+        "queued, and the app is shown why"
+    );
+
+    // A session ends: the first of the five takes the slot, the rest wait.
+    rig.make_children_exit("f01");
+    rig.eventually("f01 to exit", || !rig.live("f01")).await;
+    rig.mgr.lock().unwrap().reap_and_recover();
+    rig.settle().await;
+    rig.advance(secs(5)).await;
+    assert!(rig.live("f31"), "the first waiting focus started");
+    assert!(!rig.live("f32"));
+    assert_eq!(
+        rig.waiting().map(|w| (w.count, w.reason)),
+        Some((4, AutostartWaitReason::Limit))
+    );
+
+    // The next to end frees the next in line.
+    rig.make_children_exit("f02");
+    rig.eventually("f02 to exit", || !rig.live("f02")).await;
+    rig.mgr.lock().unwrap().reap_and_recover();
+    rig.settle().await;
+    rig.advance(secs(5)).await;
+    assert!(rig.live("f32"), "in order");
+    assert!(!rig.live("f33"));
+}
+
 // ── 5. the floor, the backoff and the crash hold ────────────────────────────
 
 #[tokio::test(start_paused = true)]
@@ -865,6 +913,48 @@ async fn a_focus_that_exits_soon_after_its_start_is_not_restarted_before_five_mi
     assert_eq!(rig.outcome("flaky"), Some(AutostartOutcome::Started));
     rig.wait_for_start("flaky", 2).await;
     assert_eq!(rig.starts("flaky"), 2, "five minutes after the start");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_one_minute_after_a_clean_start_starts_the_focus() {
+    let rig = Rig::new(&["steady"]);
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(90)).await; // settled: a clean start
+    assert_eq!(rig.entry("steady").failures, 0);
+    assert_eq!(rig.entry("steady").next_attempt_after, None);
+
+    // The daemon restarts: a new boot, the focus has no session.
+    rig.make_children_exit("steady");
+    rig.eventually("steady to exit", || !rig.live("steady"))
+        .await;
+    rig.mgr.lock().unwrap().reap_and_recover();
+    rig.let_children_live("steady");
+    rig.settle().await;
+    rig.handle.boot();
+    rig.settle().await;
+    rig.wait_for_start("steady", 2).await;
+    assert!(rig.live("steady"), "no floor after a clean start");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_that_hit_the_floor_is_queued_and_starts_when_the_floor_ends() {
+    let rig = Rig::new(&["flaky"]);
+    rig.make_children_exit("flaky");
+    rig.handle.boot();
+    rig.settle().await;
+    rig.crash("flaky").await;
+    rig.let_children_live("flaky");
+
+    // Asked inside the floor: no start now, and no further ask is needed.
+    rig.notice("flaky").await;
+    assert_eq!(rig.outcome("flaky"), Some(AutostartOutcome::Floor));
+    assert_eq!(rig.starts("flaky"), 1);
+    assert_eq!(rig.waiting().map(|w| w.count), Some(1), "kept, not dropped");
+
+    rig.advance(mins(5)).await;
+    rig.wait_for_start("flaky", 2).await;
+    assert_eq!(rig.starts("flaky"), 2, "started when the floor ended");
 }
 
 #[tokio::test(start_paused = true)]
