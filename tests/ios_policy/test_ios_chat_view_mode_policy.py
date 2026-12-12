@@ -7,7 +7,8 @@ draw it. These scans pin what the view files must NOT do with that choice, which
   2. the read-gate input (`approvalVisibleArea`) is the text it was before the mode existed;
   3. the mode is read in exactly four places in `HostedChatView.swift`;
   4. a switch scrolls only through `scrollToLatest`;
-  5. no new presentation (the control is a toolbar `Menu` with a `Picker`);
+  5. no new presentation: the control is a toolbar button with ONE popover, registered as a cover
+     (`.chatCover(showingModeMenu)`), and no system `Menu` (it cannot report being open);
   6. `TurnCard` keeps the user slot and the primary's path out of the mode;
   7. off-limits files never mention the mode;
   8. `HostedFoldRow` is inert;
@@ -42,8 +43,8 @@ STALL_WORDS = re.compile(r"chatViewMode|readingRows|ChatReading|TranscriptViewMo
 READ_GATE_BASE = ("ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom, "
                   "coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp))")
 
-# Presentations in HostedChatView.swift on the merged base (bfa99edd): none.
-BASE_PRESENTATIONS = {".sheet(": 0, ".popover(": 0, ".fullScreenCover(": 0,
+# Presentations in HostedChatView.swift: only the mode popover.
+BASE_PRESENTATIONS = {".sheet(": 0, ".popover(": 1, ".fullScreenCover(": 0,
                       ".confirmationDialog(": 0, ".alert(": 0, ".appCover(": 0}
 
 
@@ -221,8 +222,17 @@ def presentation_violations(source):
         if code.count(token) != want:
             out.append(f"{token} appears {code.count(token)} times, want {want}")
     toolbar = body_after(code, r"\.toolbar\s*\{")
-    if toolbar is None or "Menu {" not in toolbar or "Picker(" not in toolbar:
-        out.append("the toolbar does not hold a Menu with a Picker")
+    if toolbar is None:
+        return out + ["no toolbar"]
+    if re.search(r"\bMenu\s*[({]", code):
+        out.append("a system Menu is in the chat view: it cannot report being open, so it cannot be a cover")
+    if "isPresented: $showingModeMenu" not in toolbar:
+        out.append("the toolbar's popover is not driven by $showingModeMenu")
+    if not re.search(r"\.chatCover\(\s*showingModeMenu\s*\)", toolbar):
+        out.append("the mode popover is not registered with .chatCover(showingModeMenu)")
+    for word in ("ChatReadingCopy.focus", "ChatReadingCopy.allActivity", "store.selectChatViewMode(", ".isSelected"):
+        if word not in toolbar:
+            out.append("the mode popover lacks " + word)
     return out
 
 
@@ -394,8 +404,26 @@ class PresentationTests(unittest.TestCase):
                       ".navigationBarTitleDisplayMode(.inline)\n        .sheet(isPresented: $x) { }")
         self.assertTrue(presentation_violations(bad))
 
-    def test_bites_when_the_toolbar_has_no_picker(self):
-        bad = _mutate(CHAT, "Picker(ChatReadingCopy.menuLabel", "Pickr(ChatReadingCopy.menuLabel")
+    def test_bites_when_a_system_menu_returns(self):
+        bad = _mutate(CHAT, "Button {\n                    showingModeMenu = true",
+                      "Menu {\n                    showingModeMenu = true")
+        self.assertTrue(presentation_violations(bad))
+
+    def test_bites_when_the_mode_popover_is_not_registered(self):
+        bad = _mutate(CHAT, ".chatCover(showingModeMenu)", "")
+        self.assertTrue(presentation_violations(bad))
+
+    def test_bites_when_a_second_popover_is_added(self):
+        bad = _mutate(CHAT, ".navigationBarTitleDisplayMode(.inline)",
+                      ".navigationBarTitleDisplayMode(.inline)\n        .popover(isPresented: $x) { }")
+        self.assertTrue(presentation_violations(bad))
+
+    def test_bites_when_the_selected_mode_is_not_marked(self):
+        bad = _mutate(CHAT, ".accessibilityAddTraits(mode == store.chatViewMode ? .isSelected : [])", "")
+        self.assertTrue(presentation_violations(bad))
+
+    def test_bites_when_a_choice_stops_persisting_through_the_store(self):
+        bad = _mutate(CHAT, "store.selectChatViewMode(mode)", "")
         self.assertTrue(presentation_violations(bad))
 
 

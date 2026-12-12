@@ -635,6 +635,20 @@ VIEW_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final)
 # The one presentation in the tree that is not a cover to register: the approval card's own paged
 # reader IS the reading surface (its last page feeds the gate directly: `onLastPage`).
 COVER_ALLOWLIST = {("ApprovalCardView.swift", "showsReader")}
+# The one system presentation over a chat that is NOT registered as a cover: the system text-selection
+# edit menu on selected reply text. It is system UI that appears only on the person's own long-press on
+# a reply and cannot report being shown. It can never apply to an approval card's own text: the card
+# files must not enable selection (`card_text_selection_violations` in test_ios_conversation_rules.py,
+# and the guard below).
+UNREGISTERED_SYSTEM_MENU = "system text-selection edit menu on selected reply text"
+CARD_FILES_WITHOUT_SELECTION = ("ApprovalCardView.swift", "ApprovalReaderView.swift")
+
+
+def card_selection_violations(files):
+    """`files`: {file name: source}. A card file that enables text selection would make the exception
+    above apply to a card's own text."""
+    return ["%s enables text selection" % n for n in CARD_FILES_WITHOUT_SELECTION
+            if n in files and ".textSelection(" in code_of(files[n])]
 
 
 def view_types(files):
@@ -1751,6 +1765,25 @@ class CoverBitesTests(unittest.TestCase):
             mutated = real.replace(old, new)
             self.assertNotEqual(mutated, real, old)
             self.assertTrue(chat_cover_wiring_violations(mutated), old)
+
+    def test_the_selection_menu_exception_cannot_reach_a_card(self):
+        files = self.files()
+        for n in CARD_FILES_WITHOUT_SELECTION:
+            self.assertIn(n, files)
+        self.assertEqual(card_selection_violations(files), [])
+        self.assertTrue(UNREGISTERED_SYSTEM_MENU)
+        for n in CARD_FILES_WITHOUT_SELECTION:
+            bad = files[n] + "\nlet v = Text(\"x\").textSelection(.enabled)\n"
+            self.assertTrue(card_selection_violations(dict(files, **{n: bad})), n)
+        commented = files["ApprovalCardView.swift"] + "\n// .textSelection(.enabled) is not used\n"
+        self.assertEqual(card_selection_violations(dict(files, **{"ApprovalCardView.swift": commented})), [])
+
+    def test_bites_when_the_mode_popover_is_not_registered_as_a_cover(self):
+        real = _read(CHAT_VIEW)
+        self.assertEqual(cover_violations(self.files()), [])
+        mutated = real.replace(".chatCover(showingModeMenu)", "")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(cover_violations(self.files(**{"HostedChatView.swift": mutated})))
 
     def test_the_cover_modifier_has_a_home_that_reports_to_the_chat(self):
         text = _read(CHAT_COVER_HOME)
