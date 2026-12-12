@@ -15,7 +15,7 @@ PRD 30 targets. The hermetic test asserts the same targets against
 
 Environment:
   ANTHROPIC_API_KEY     required
-  TRACKER_BENCH_MODEL   model whose tokenizer to use (default claude-sonnet-4-5)
+  TRACKER_BENCH_MODEL   model whose tokenizer to use (default claude-sonnet-5-5)
 """
 import json
 import os
@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 
 URL = "https://api.anthropic.com/v1/messages/count_tokens"
-MODEL = os.environ.get("TRACKER_BENCH_MODEL", "claude-sonnet-4-5")
+MODEL = os.environ.get("TRACKER_BENCH_MODEL", "claude-sonnet-5-5")
 
 
 def count(text: str, key: str) -> int:
