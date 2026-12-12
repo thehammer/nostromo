@@ -79,6 +79,9 @@ public struct HostedChatLayout {
         public let plainItems: [PlainItem]
         /// The blocks that are the main agent's (not a subagent's), for the Latest button.
         public let ownBlockCount: Int
+        /// The Focus reading of `items` (the Mac's Focus rule): which items are drawn as themselves and
+        /// which sit behind a fold. `[]` when the turn draws no item.
+        public let readingRows: [ChatReading.Row]
     }
 
     public let turns: [Turn]
@@ -176,9 +179,9 @@ public struct HostedChatLayout {
                               context: Context) -> Turn {
         let blocks = fed.map(\.block)
         let fold = FoldBlock.blocks(from: blocks)
-        let planned = ToolFoldPlanner.plan(blocks: fold, outcome: FoldOutcome.of(turn.withBlocks(blocks)),
-                                           turnKey: turn.id)
         let rowTurn = turn.withBlocks(blocks)
+        let outcome = FoldOutcome.of(rowTurn)
+        let planned = ToolFoldPlanner.plan(blocks: fold, outcome: outcome, turnKey: turn.id)
         let rows = HostedChatToolRow.rows(in: rowTurn, host: host)
         // Call rows by the position of their call among the fed blocks.
         var rowAt: [Int: HostedChatToolRow] = [:]
@@ -190,12 +193,16 @@ public struct HostedChatLayout {
         let results = agentResults(blocks)
 
         var items: [Item] = []
+        var positions: [Int] = []
         var agentRows: [Int: HostedSubagentRow] = [:]
         for item in planned {
             switch item {
             case .block(let i):
                 if fold[i].parentId != nil { continue }   // a subagent block with nowhere to go
-                if let origin = fed[i].index { items.append(.block(index: origin, blocks[i])) }
+                if let origin = fed[i].index {
+                    items.append(.block(index: origin, blocks[i]))
+                    positions.append(i)
+                }
             case .group(let group):
                 for (slot, callIndex) in group.callIndices.enumerated() {
                     let call = group.calls[slot]
@@ -217,8 +224,10 @@ public struct HostedChatLayout {
                                                       turnIsRunning: !turn.isComplete)
                         agentRows[callIndex] = agent
                         items.append(.agent(agent))
+                        positions.append(callIndex)
                     } else {
                         items.append(.tool(key: call.toolUseId ?? "call-\(callIndex)", row))
+                        positions.append(callIndex)
                     }
                 }
             }
@@ -239,7 +248,9 @@ public struct HostedChatLayout {
         }
 
         let own = turn.blocks.filter { $0.subagentParent == nil && !$0.answers(agents: context.agentIds) }.count
-        return Turn(turn: turn, items: items, plainItems: plain, ownBlockCount: own)
+        let reading = ChatReading.rows(itemIds: items.map(\.id), positions: positions,
+                                       plan: FocusPlanner.plan(blocks: fold, outcome: outcome, turnKey: turn.id))
+        return Turn(turn: turn, items: items, plainItems: plain, ownBlockCount: own, readingRows: reading)
     }
 
     /// The contents of the results (acknowledgement, answer) each tool call id got, in order.

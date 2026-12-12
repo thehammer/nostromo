@@ -28,9 +28,15 @@ struct TurnCard: View {
     /// main agent's blocks draw as `BlockView` always has (summary, Result chip, nothing expandable);
     /// a subagent is a row with a title and a state, nothing of its input or output.
     var foldedItems: [HostedChatLayout.PlainItem]? = nil
+    /// Hosted chat only: the Focus reading of `hostedItems` (the Mac's Focus rule, from the Kit). Nil
+    /// draws every item as today (All activity).
+    var readingRows: [ChatReading.Row]? = nil
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
+    /// The operator's explicit open/close of a fold in Focus (view-local; keyed by fold key). A fold
+    /// without a choice starts as the Kit says.
+    @State private var foldChoices: [String: Bool] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -102,7 +108,11 @@ struct TurnCard: View {
 
             // Assistant blocks
             if let host = expandableTools {
-                hostedBlocks(host: host)
+                if let rows = readingRows {
+                    readingBlocks(host: host, rows: rows)
+                } else {
+                    hostedBlocks(host: host)
+                }
             } else if let items = foldedItems {
                 // The primary's transcript: a subagent is one plain row, where its Agent call is.
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -133,8 +143,8 @@ struct TurnCard: View {
     /// What `HostedChatLayout` made of the turn: one row per tool call, one collapsed row per subagent,
     /// everything else as usual.
     @ViewBuilder
-    private func hostedBlocks(host: String) -> some View {
-        ForEach(hostedItems, id: \.id) { item in
+    private func hostedBlocks(host: String, only shown: [String]? = nil) -> some View {
+        ForEach(hostedItems.filter { shown?.contains($0.id) ?? true }, id: \.id) { item in
             switch item {
             case .tool(let key, let row):
                 HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
@@ -148,11 +158,70 @@ struct TurnCard: View {
         }
     }
 
+    /// Focus: the turn's rows, each either items drawn as themselves or a fold (activity, or a tool
+    /// group) that starts as the Kit says and opens to the items it holds.
+    @ViewBuilder
+    private func readingBlocks(host: String, rows: [ChatReading.Row]) -> some View {
+        ForEach(rows) { row in
+            switch row.kind {
+            case .items(let ids):
+                hostedBlocks(host: host, only: ids)
+            case .fold(let fold):
+                HostedFoldRow(fold: fold, isExpanded: foldBinding(fold))
+                if foldChoices[fold.key] ?? fold.startsOpen {
+                    hostedBlocks(host: host, only: fold.memberIds).padding(.leading, 12)
+                }
+            }
+        }
+    }
+
+    private func foldBinding(_ fold: ChatReading.Fold) -> Binding<Bool> {
+        Binding(
+            get: { foldChoices[fold.key] ?? fold.startsOpen },
+            set: { foldChoices[fold.key] = $0 }
+        )
+    }
+
     private func expandedBinding(_ key: String) -> Binding<Bool> {
         Binding(
             get: { expanded.contains(key) },
             set: { if $0 { expanded.insert(key) } else { expanded.remove(key) } }
         )
+    }
+}
+
+// MARK: - HostedFoldRow
+
+/// One Focus fold: the Kit's summary of the activity (or tool group) behind it, with a spinner while
+/// it is live and a tap to open or close. Inert apart from that one button.
+struct HostedFoldRow: View {
+    let fold: ChatReading.Fold
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        Button { isExpanded.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: fold.source == .activity ? "list.bullet.indent" : "wrench").imageScale(.small)
+                Text(verbatim: fold.title)
+                    .font(.caption)
+                    .lineLimit(2)
+                if fold.isLive {
+                    ProgressView().controlSize(.mini)
+                }
+                Spacer(minLength: 0)
+                Text(verbatim: isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(fold.accessibilityLabel)
+        .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 
