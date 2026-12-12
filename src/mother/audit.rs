@@ -104,6 +104,17 @@ pub enum MotherAuditEvent {
     /// focus (probably a typo in the config); its messages are still held for
     /// the focus. Audited once per subscription per run.
     SubscriptionFocusUnseen { focus: String },
+    /// A subscribed series has gone quiet: no instance that would be announced
+    /// in the next 35 days, from a fresh, complete read of every id. Once per
+    /// subscription per daemon run, re-armed when it is no longer quiet. Counts
+    /// only.
+    SubscriptionQuiet {
+        focus: String,
+        index: usize,
+        case: &'static str,
+        series: usize,
+        past: usize,
+    },
     /// The daemon applied the configured subscriptions: how many are in force
     /// and how many were rejected.
     SubscriptionsLoaded { count: usize, rejected: usize },

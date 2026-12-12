@@ -1,7 +1,7 @@
 // Nostromo iOS — SentNotificationsView.swift
 //
 // Every notification attempted for this device in the last seven days (W13): time, kind, host, the
-// exact title and body as sent, and how it came out. Kept on the operator's machines, not in the relay.
+// exact title and body as sent, and how it came out. Kept on the operator's primary.
 
 import SwiftUI
 import NostromoKit

@@ -221,7 +221,7 @@ public struct ClientPushWaiting: Encodable, Equatable {
 public enum PushOutcomeWire: String, Equatable, Sendable {
     case deliveredToApple = "delivered_to_apple"
     case rejectedByApple = "rejected_by_apple"
-    case relayUnreachable = "relay_unreachable"
+    case relayUnreachable = "relay_unreachable"  // the primary sends this when Apple's push service could not be reached
     case heldQuietHours = "held_quiet_hours"
     case coalesced
     case withdrawn
@@ -234,7 +234,7 @@ public enum PushOutcomeWire: String, Equatable, Sendable {
         switch self {
         case .deliveredToApple: return "Delivered to Apple"
         case .rejectedByApple: return "Rejected by Apple"
-        case .relayUnreachable: return "Relay unreachable"
+        case .relayUnreachable: return "Apple unreachable"
         case .heldQuietHours: return "Held for quiet hours"
         case .coalesced: return "Coalesced into a summary"
         case .withdrawn: return "Withdrawn"

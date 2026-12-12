@@ -82,6 +82,7 @@ mod source;
 mod state;
 pub mod store;
 pub mod subscription;
+mod subscription_quiet;
 mod subscription_reload;
 pub mod terminal_lane;
 mod wiring;
@@ -550,6 +551,15 @@ impl NoticeEngine {
         self.finish(st, effects);
         self.show(shown);
         outcome
+    }
+
+    /// What the calendar monitor's series read of one pass showed. May warn
+    /// (log and audit) that a subscribed series has gone quiet; sends nothing
+    /// to any session. A no-op while subscriptions are off.
+    pub fn series_activity(&self, read: calendar_source::SeriesActivityRead) {
+        let mut st = self.lock();
+        st.series_activity(&read);
+        self.finish(st, Vec::new());
     }
 
     /// One event from the github-relay: observers are shown it, and a PR's

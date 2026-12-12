@@ -12,9 +12,10 @@
 //! **A file read while it is being written must not wipe the subscriptions.**
 //! At most [`MAX_CONFIG_BYTES`] are read (a larger file keeps the last good
 //! set, one warning per change); a zero-length read is ignored (and looked at
-//! again next poll); a set that only **adds** subscriptions (every one in force
-//! is still there, unchanged) applies at once; a set that **removes or changes**
-//! one applies only when two consecutive polls read the same bytes (a SHA-256
+//! again next poll); a set that only **adds** subscriptions or series ids (every
+//! one in force is still there, unchanged or widened to name more ids of the
+//! same series form) applies at once; a set that **removes or changes**
+//! one (an id removed, or anything else edited) applies only when two consecutive polls read the same bytes (a SHA-256
 //! of the content; the second poll re-reads even if the modification time did
 //! not move), because a release takes back what waits for the subscription and
 //! that must not follow a half-written file.
@@ -158,9 +159,11 @@ impl Reloader {
         let adds_only = {
             let current = self.tx.borrow();
             current.subscriptions().iter().all(|held| {
-                set.subscriptions()
-                    .iter()
-                    .any(|n| n.name == held.name && n.definition == held.definition)
+                // Kept as it was, or widened (only ids added: an add takes
+                // nothing back, and a half-written file cannot invent an id).
+                set.subscriptions().iter().any(|n| {
+                    n.name == held.name && (n.definition == held.definition || n.widens(held))
+                })
             })
         };
         if !adds_only && self.pending != Some(hash) {
@@ -424,6 +427,57 @@ action = "/standup-report-v2 --instance {instance_id}"
         rig.write_and_poll(TWO);
         assert_eq!(rig.held(), ["retro", "standup"]);
         assert_eq!(rig.loads().last().unwrap()["count"], 2);
+    }
+
+    /// `ONE` naming `ids` as a list.
+    fn listing(ids: &[&str], action: &str) -> String {
+        let list: Vec<String> = ids.iter().map(|i| format!("\"{i}\"")).collect();
+        format!(
+            "[[subscriptions]]\nname = \"standup\"\nfocus = \"teri\"\ncalendar = {{ account = \"work\", series_ids = [{}] }}\naction = \"{action}\"\n",
+            list.join(", ")
+        )
+    }
+
+    const ACTION: &str = "/standup-report --instance {instance_id}";
+
+    fn series_held(rig: &Rig) -> usize {
+        rig.rx.borrow().calendar_series().len()
+    }
+
+    #[test]
+    fn adding_an_id_applies_on_the_first_poll() {
+        let mut rig = Rig::new();
+        rig.write_and_poll(ONE);
+        assert_eq!(series_held(&rig), 1);
+        let loads = rig.loads().len();
+        rig.write_and_poll(listing(&["AAMkSeries=", "AAMkNew="], ACTION));
+        assert_eq!(series_held(&rig), 2);
+        assert_eq!(rig.loads().len(), loads + 1);
+    }
+
+    #[test]
+    fn removing_an_id_waits_for_two_identical_reads() {
+        let mut rig = Rig::new();
+        rig.write_and_poll(listing(&["AAMkSeries=", "AAMkNew="], ACTION));
+        let loads = rig.loads().len();
+        rig.write_and_poll(listing(&["AAMkNew="], ACTION));
+        assert_eq!(series_held(&rig), 2, "the old subscription stays in force");
+        assert_eq!(rig.loads().len(), loads, "nothing published yet");
+        rig.poll();
+        assert_eq!(series_held(&rig), 1);
+        assert_eq!(rig.loads().len(), loads + 1);
+    }
+
+    #[test]
+    fn an_id_change_that_also_edits_the_action_waits() {
+        let mut rig = Rig::new();
+        rig.write_and_poll(ONE);
+        let loads = rig.loads().len();
+        rig.write_and_poll(listing(&["AAMkSeries=", "AAMkNew="], "/other-action"));
+        assert_eq!(series_held(&rig), 1);
+        assert_eq!(rig.loads().len(), loads);
+        rig.poll();
+        assert_eq!(series_held(&rig), 2);
     }
 
     #[test]
