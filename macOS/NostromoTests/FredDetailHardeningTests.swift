@@ -545,7 +545,9 @@ final class FredDetailHardeningTests: XCTestCase {
         ]
         for link in hostile {
             XCTAssertNil(FredWebLink.joinURL(from: link), "should reject \(link)")
-            if let url = URL(string: link) {
+            // Foundation percent-encodes whitespace in `URL(string:)`; the string-level rule above is what rejects those.
+            let hasWhitespace = link.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) != nil
+            if !hasWhitespace, let url = URL(string: link) {
                 XCTAssertFalse(FredWebLink.isJoinable(url), "isJoinable should reject \(link)")
             }
         }
