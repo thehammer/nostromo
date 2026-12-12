@@ -96,6 +96,11 @@ private struct HostedChatContent: View {
     /// re-attach) is not new, so it earns no tick. Only ids; no request text.
     @State private var seenCardIds: Set<String> = []
     @State private var marker = ConversationScroll.LatestMarker()
+    @EnvironmentObject private var store: DaemonStore
+    /// Tells the store when this session's end is on screen (the new-content marker clears then).
+    @State private var seen = SessionSeenReporter()
+    /// Whether anything covers the chat (the same fact the approval cards are handed).
+    private var seenCoverUp: Bool { ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp) }
     private static let bottomID = "hosted-chat-bottom"
 
     /// Plain storage for the scroll bookkeeping (see `tracker`).
@@ -131,6 +136,13 @@ private struct HostedChatContent: View {
         // may be photographed for the screenshot offer.
         .reportsScreen(.chat(host: host))
         .reportsPrompt(covers.anyUp)
+        .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
+                                                  coverUp: seenCoverUp,
+                                                  contentLive: chat.phase == .live), initial: true) { _, inputs in
+            seen.follow(store.sessionActivity, key: SessionKey(host: host, tag: tag))
+            seen.inputs = inputs
+        }
+        .onDisappear { seen.stop() }
     }
 
     // MARK: - Footer
@@ -352,6 +364,7 @@ private struct HostedChatContent: View {
         let place = ConversationScroll.place(content: tracker.content, visible: visibleArea)
         let previous = tracker.place
         tracker.place = place
+        seen.endOnScreen = SessionSeenRule.endOnScreen(place: place, content: tracker.content, visible: visibleArea)
         let follows = ConversationScroll.follows(place)
         if atBottom != follows { atBottom = follows }
         if place == .atEnd, previous != .atEnd { marker.reachedBottom() }

@@ -84,7 +84,8 @@ public enum MergedQueue {
                             answerHereFocuses: Set<String> = [],
                             scope: HostScope? = nil,
                             hosts: [HostEntry] = [],
-                            now: Date = Date()) -> [MergedQueueRow] {
+                            now: Date = Date(),
+                            includeSessions: Bool = true) -> [MergedQueueRow] {
         var rows: [MergedQueueRow] = []
         func entry(_ host: String?) -> HostEntry? { hosts.first { $0.name == (host ?? primaryName) } }
         func add(host: String?, jobs: [MotherJob], sessions: [SessionInfo], decisions: [HostedDecision],
@@ -93,7 +94,7 @@ public enum MergedQueue {
             if let scope, !scope.matches(host: host ?? primaryName, egress: hostEgress) { return }
             let metadataOnly = host != nil && hostEgress == .work
             var added = jobs.map { jobRow($0, host: host, metadataOnly: metadataOnly) }
-            added += sessions.map { sessionRow($0, host: host, metadataOnly: metadataOnly) }
+            if includeSessions { added += sessions.map { sessionRow($0, host: host, metadataOnly: metadataOnly) } }
             if let host { added += decisions.map { decisionRow($0, host: host, metadataOnly: metadataOnly) } }
             let labels = focusLabels[host ?? ""] ?? [:]
             added += approvals.filter { $0.value > 0 }.sorted { $0.key < $1.key }

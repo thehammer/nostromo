@@ -19,7 +19,7 @@ struct MergedQueueList: View {
 
     var body: some View {
         // Sessions of every Mac are the Sessions tab's; this list is jobs, approvals and decisions.
-        let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary))
+        let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
         content(rows)
             .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
             // A row with no host is the primary's own.
