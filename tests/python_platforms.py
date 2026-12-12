@@ -25,6 +25,7 @@ MACOS_ONLY = {
 # tests/ci_policy/test_python_platforms.py. Filled from the first run of its scan.
 NAMES_A_MACOS_TOOL_BUT_PORTABLE = {
     "scripts/qa/tests::test_scripts_lint.TestShellcheck": "skipUnless(which('shellcheck')); the tool is installed on both runners (pinned release on Linux, brew on macOS) and a skip fails the PR checks via scripts/ci_python_skips.py",
+    "tests/ci_policy::test_testflight_script.TestflightScriptTests": "puts fake archive, export and codesign tools (Python scripts) on PATH; Apple's tools never run",
     "tests/doctor_preflight::test_doctor_preflight.DoctorPreflightTests": "puts fake xcodebuild and xcrun scripts on PATH; Apple's tools never run",
     "tests/fake_mother::test_fake_mother_broker.ContractTest": "skipTest when there is no Mother checkout or no jq; the runner has no Mother checkout, so the skip is by design and is on the scripts/ci_python_skips.py allowlist",
     "tests/gates::test_crew_config.CrewConfigTests": "setUpClass raises (never skips) on Darwin or when CI is set and .mother/crew.yml cannot be parsed; no Apple tool runs",
