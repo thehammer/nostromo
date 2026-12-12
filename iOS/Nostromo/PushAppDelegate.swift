@@ -51,7 +51,7 @@ final class PushCoordinator {
         return .signed(provisioning: profile, simulator: simulator)
     }
 
-    /// The category ids the relay puts on every alert (`nostromo.<kind>`). Registered with NO actions:
+    /// The category ids the primary puts on every alert (`nostromo.<kind>`). Registered with NO actions:
     /// nothing on a notification can answer anything (an approval is answered only on its card).
     static let categoryIdentifiers = ["nostromo.mother", "nostromo.decision", "nostromo.review",
                                       "nostromo.summary", "nostromo.approval"]

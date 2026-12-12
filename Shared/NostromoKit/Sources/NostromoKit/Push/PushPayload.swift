@@ -1,7 +1,7 @@
 // NostromoKit — PushPayload.swift
 //
 // What a delivered push carries for routing a tap (W13), parsed from the notification's `userInfo`.
-// Every value is from the closed vocabulary the relay is allowed to send: the item's opaque
+// Every value is from the closed vocabulary the primary is allowed to send: the item's opaque
 // reference, its kind, the host label, a short reference (`Job 3f9a1c2e`, `PR #4821`) and whether
 // this is the replacement that withdraws the item. Shared with W16's notification service extension.
 //
@@ -15,7 +15,7 @@ public struct PushPayload: Equatable, Sendable {
         case mother, decision, review, summary, approval
     }
 
-    /// The item's opaque `item_ref` (the relay's collapse id).
+    /// The item's opaque `item_ref` (the primary's collapse id).
     public let item: String
     public let kind: Kind
     /// The host label as the operator knows it (`kobe`, `tokyo`).
