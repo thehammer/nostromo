@@ -190,6 +190,23 @@ final class TurnUserSlotTests: XCTestCase {
 
     // MARK: Hostile text
 
+    /// An injected context's TEXT is multiline by design (it is the tooltip and the copy text), so a line
+    /// break may stay; every hidden, bidirectional and escape character must still be gone from it.
+    func testHostileCharactersInAnInjectedContextsTextAreRemovedButLineBreaksStay() throws {
+        let hostile = "a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e\u{1B}[31mf\ng"
+        let banned: [Character] = ["\u{202E}", "\u{2066}", "\u{200B}", "\u{FEFF}", "\u{1B}"]
+        for kind in ["skill", "summary", "pr_notice", "subscription", "something_else"] {
+            let origin = TurnOriginWire.injectedContext(kind: kind, title: hostile, text: hostile, truncated: false)
+            let (m, _) = try marker(turn(origin: origin))
+            XCTAssertFalse(m.content.tooltipLines.isEmpty, "\(kind): the text is the tooltip")
+            for s in [m.label, m.content.line, m.content.accessibilityLabel, m.content.copyText ?? ""] + m.content.tooltipLines {
+                for c in banned { XCTAssertFalse(s.contains(c), "\(kind): \(s.debugDescription)") }
+            }
+            XCTAssertFalse(m.content.line.contains("\n"), "\(kind): the one-line marker has no line break")
+            XCTAssertFalse(m.content.accessibilityLabel.contains("\n"), kind)
+        }
+    }
+
     func testHostileCharactersNeverReachWhatIsDrawn() throws {
         let hostile = "a\u{202E}b\u{2066}c\u{200B}d\u{FEFF}e\u{1B}[31mf\ng"
         let origins: [TurnOriginWire] = [
