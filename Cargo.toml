@@ -117,7 +117,7 @@ qrcode = { version = "0.14", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # HTTP + OAuth2 (Phase 4 native clients)
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
 oauth2 = "4"
 tokio-util = { version = "0.7", features = ["io"] }
 
@@ -157,6 +157,12 @@ wiremock = "0.6"
 # (pane_source_liveness / pane_sources staleness tests). Unified with the main
 # `tokio` dependency's feature set at build time (single-crate, not a workspace).
 tokio = { version = "1", features = ["test-util"] }
+# The fake APNs server (tests/support/fake_apns.rs): an h2 server over TLS.
+# Features of packages already in the lock graph.
+hyper = { version = "1", features = ["server", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 [profile.release]
 opt-level = 3

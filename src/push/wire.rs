@@ -89,6 +89,20 @@ impl PushEnvironment {
     }
 }
 
+/// What came of one direct send to Apple. Local to the primary: it is never
+/// sent to a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushResultClass {
+    Delivered,
+    Rejected,
+    DeadToken,
+    Unreachable,
+    CoolingDown,
+    CredentialsRefused,
+    RateFused,
+}
+
 /// What this build of the phone app can do. Every flag defaults to `false`,
 /// so a `RegisterPush` without the field (or a flag a daemon predates) reads
 /// as "cannot".
