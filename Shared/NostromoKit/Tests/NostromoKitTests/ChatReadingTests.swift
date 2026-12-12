@@ -445,7 +445,9 @@ final class ChatReadingTests: XCTestCase {
 
         XCTAssertFalse(ChatReading.isUnfolded(rows))
         XCTAssertEqual(topLevel(rows).last, b.items.last?.id)
-        XCTAssertEqual(folded(rows), ["b0", "tc1", "tc2"])
+        // No reply follows the tools, so the opening message is the latest message and stays top level.
+        XCTAssertEqual(topLevel(rows), ["b0", "b6"])
+        XCTAssertEqual(folded(rows), ["tc1", "tc2"])
     }
 
     func testATurnWithAnAskFoldsEachRunAndKeepsTheAskTopLevel() {
