@@ -985,7 +985,10 @@ fn engine_answer_violations(file: &str, src: &str) -> Vec<String> {
     out
 }
 
-const PUSH_SOURCES: [(&str, &str); 11] = [
+const PUSH_SOURCES: [(&str, &str); 14] = [
+    ("apns.rs", include_str!("../src/push/apns.rs")),
+    ("apns_jwt.rs", include_str!("../src/push/apns_jwt.rs")),
+    ("apns_key.rs", include_str!("../src/push/apns_key.rs")),
     ("cli.rs", include_str!("../src/push/cli.rs")),
     ("detail.rs", include_str!("../src/push/detail.rs")),
     ("devices.rs", include_str!("../src/push/devices.rs")),

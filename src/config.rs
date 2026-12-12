@@ -336,6 +336,81 @@ pub struct PushConfig {
     pub grace_secs: Option<u64>,
     /// Where the device records and the sent log live (default `~/.nostromo/push`).
     pub state_dir: Option<PathBuf>,
+    /// The direct APNs sender's credentials (`[push.apns]`). Absent: no direct sender.
+    pub apns: Option<ApnsConfig>,
+}
+
+/// `[push.apns]`: the operator's APNs auth key (`.p8`) and the app it signs for.
+/// Fields are validated by [`ApnsConfig::resolve`], never at load, so a typo
+/// here turns push off and nothing else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApnsConfig {
+    /// The key's 10-character id (the `AuthKey_<id>.p8` in Apple's portal).
+    pub key_id: String,
+    /// The Apple developer team id: 10 characters.
+    pub team_id: String,
+    /// The app's bundle id, sent as `apns-topic`.
+    pub topic: String,
+    /// Where the key lives (absolute after `~`); default `<state_dir>/AuthKey_<key_id>.p8`.
+    pub key_path: Option<PathBuf>,
+}
+
+/// An [`ApnsConfig`] that passed validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedApns {
+    pub key_id: String,
+    pub team_id: String,
+    pub topic: String,
+    pub key_path: PathBuf,
+}
+
+fn apple_id10(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn bundle_id(s: &str) -> bool {
+    let mut parts = 0;
+    for part in s.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2 && s.len() <= 155
+}
+
+impl ApnsConfig {
+    /// Validate against `home` (for `~`) and the push state dir (the key's default
+    /// home). Anything invalid is [`KeyProblem::ConfigIncomplete`].
+    pub fn resolve_in(
+        &self,
+        state_dir: Option<&Path>,
+        home: &Path,
+    ) -> Result<ResolvedApns, crate::push::apns_key::KeyProblem> {
+        use crate::push::apns_key::KeyProblem;
+        if !apple_id10(&self.key_id) || !apple_id10(&self.team_id) || !bundle_id(&self.topic) {
+            return Err(KeyProblem::ConfigIncomplete);
+        }
+        let key_path = match &self.key_path {
+            Some(p) => expand_tilde(&p.to_string_lossy(), home),
+            None => state_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".nostromo").join("push"))
+                .join(format!("AuthKey_{}.p8", self.key_id)),
+        };
+        if !key_path.is_absolute() {
+            return Err(KeyProblem::ConfigIncomplete);
+        }
+        Ok(ResolvedApns {
+            key_id: self.key_id.clone(),
+            team_id: self.team_id.clone(),
+            topic: self.topic.clone(),
+            key_path,
+        })
+    }
 }
 
 impl Default for PushConfig {
@@ -352,7 +427,17 @@ impl Default for PushConfig {
             approval_grace_secs: None,
             grace_secs: None,
             state_dir: None,
+            apns: None,
         }
+    }
+}
+
+impl PushConfig {
+    /// The `[push.apns]` table, validated against the real home directory.
+    /// `None` when the table is absent.
+    pub fn resolved_apns(&self) -> Option<Result<ResolvedApns, crate::push::apns_key::KeyProblem>> {
+        let apns = self.apns.as_ref()?;
+        Some(apns.resolve_in(self.state_dir.as_deref(), &home_dir()))
     }
 }
 
