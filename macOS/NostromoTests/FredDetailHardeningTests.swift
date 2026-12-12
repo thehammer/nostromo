@@ -504,6 +504,75 @@ final class FredDetailHardeningTests: XCTestCase {
         }
     }
 
+    // MARK: - B2. Meeting join links (Teams, Meet, Zoom)
+
+    func testRealLookingJoinLinksOfEveryFamilyAreJoinableButNotOpenable() throws {
+        for link in ["https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0?context=%7b%7d",
+                     "https://teams.live.com/meet/9300000000000?p=abc",
+                     "https://meet.google.com/abc-defg-hij",
+                     "https://us02web.zoom.us/j/81234567890?pwd=abc",
+                     "https://company.zoom.us/j/81234567890",
+                     "https://zoom.us/j/81234567890",
+                     "HTTPS://Meet.Google.COM/abc-defg-hij",
+                     "https://zoom.us:443/j/1",
+                     "https://outlook.office.com/meet/abc"] {
+            let url = try XCTUnwrap(FredWebLink.joinURL(from: link), "should accept \(link)")
+            XCTAssertTrue(FredWebLink.isJoinable(url), link)
+        }
+        // The other Open buttons are unchanged: Teams, Meet and Zoom are still not openable.
+        for link in ["https://teams.microsoft.com/l/meetup-join/abc", "https://meet.google.com/abc-defg-hij",
+                     "https://us02web.zoom.us/j/1"] {
+            let url = try XCTUnwrap(URL(string: link))
+            XCTAssertFalse(FredWebLink.isOpenable(url), "isOpenable must not widen: \(link)")
+            XCTAssertNil(FredWebLink.url(from: link), link)
+        }
+    }
+
+    func testHostileJoinLinksAreNotJoinable() {
+        let tooLong = "https://zoom.us/j/1?x=" + String(repeating: "a", count: FredWebLink.maxJoinLength)
+        let hostile: [String] = [
+            "http://zoom.us/j/1", "zoommtg://zoom.us/join?confno=1", "msteams://teams.microsoft.com/x",
+            "javascript:alert(1)", "file:///etc/passwd",
+            "https://zoom.us@evil.com/", "https://user:pw@zoom.us/j/1", "https://zoom.us:8443/j/1",
+            "https://evilzoom.us/", "https://zoom.us.evil.com/", "https://teams.microsoft.com.evil.com/",
+            "https://meet.google.com.evil.com/", "https://notmeet.google.com/", "https://zoom.us./j/1",
+            "https://zoom.us\n/j/1", "https://zoom.us/j/1 2", "https://zoom.us/j/1\t", " https://zoom.us/j/1",
+            "https:///zoom.us/j/1", "https:\\\\zoom.us/j/1", "https://",
+            "https://zoom%2eus.evil.com/", "https://zoom.us%2eevil.com/", "https://%7a%6f%6f%6d.us.evil.com/",
+            "https://zoom.us%40evil.com/",
+            "https://zoom.u\u{0455}/j/1", "https://z\u{043E}om.us/j/1", "https://m\u{0435}et.google.com/x",
+            "https://xn--zoom-9d0a.us/", tooLong,
+        ]
+        for link in hostile {
+            XCTAssertNil(FredWebLink.joinURL(from: link), "should reject \(link)")
+            // Foundation percent-encodes whitespace in `URL(string:)`; the string-level rule above is what rejects those.
+            let hasWhitespace = link.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) != nil
+            if !hasWhitespace, let url = URL(string: link) {
+                XCTAssertFalse(FredWebLink.isJoinable(url), "isJoinable should reject \(link)")
+            }
+        }
+        XCTAssertNil(FredWebLink.joinURL(from: nil))
+        XCTAssertNil(FredWebLink.joinURL(from: ""))
+    }
+
+    func testTheJoinActionRechecksAndOpensOnlyJoinableLinks() throws {
+        let wire = Wire()
+        for link in ["https://zoom.us/j/1", "https://teams.microsoft.com/l/meetup-join/abc",
+                     "https://meet.google.com/abc-defg-hij"] {
+            wire.actions.join(try XCTUnwrap(URL(string: link)))
+        }
+        XCTAssertEqual(wire.opened.count, 3)
+        wire.opened.removeAll()
+        for link in ["http://zoom.us/j/1", "zoommtg://zoom.us/join", "https://zoom.us.evil.com/", "file:///etc/passwd",
+                     "https://zoom.us:8443/j/1", "https://zoom.us@evil.com/"] {
+            wire.actions.join(try XCTUnwrap(URL(string: link)))
+        }
+        XCTAssertEqual(wire.opened, [], "a non-joinable URL handed to the action must not be opened")
+        // The ordinary Open action still refuses a meeting link.
+        wire.actions.open(try XCTUnwrap(URL(string: "https://zoom.us/j/1")))
+        XCTAssertEqual(wire.opened, [])
+    }
+
     // MARK: - D. The bridge over the real WorkStore
 
     /// A real store, a fake wire and a fake opener. Request ids come from a queue so frames are predictable.

@@ -647,7 +647,7 @@ final class FredSurfaceView: NSView {
 
         needsYouPane.table.dataSource = needsYouRows
         needsYouPane.table.delegate = needsYouRows
-        needsYouRows.onJoin = { [weak self] url in self?.detailActions?.open(url) }
+        needsYouRows.onJoin = { [weak self] url in self?.detailActions?.join(url) }
         calendarPane.table.dataSource = calendarRows
         calendarPane.table.delegate = calendarRows
         slackPane.table.setAccessibilityLabel("Slack list")
