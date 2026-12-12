@@ -825,6 +825,24 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/ios-derived" \
             CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/ios-build.log" | grep -E "error:|warning:|\*\* BUILD"
 
+      # TestFlight readiness (docs/testflight.md): a Release archive with no signing and no upload
+      # (nothing here calls Apple). Asserts what the archive must carry for an upload to be accepted:
+      # both privacy manifests, matching app and extension versions, the encryption declaration, and
+      # the committed entitlements file. Rides on this job because macOS runners are scarce.
+      - name: Archive for TestFlight (unsigned) and check it
+        if: needs.changes.outputs.ios == 'true'
+        run: |
+          set -o pipefail
+          cd iOS
+          xcodebuild archive -project Nostromo.xcodeproj -scheme Nostromo -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Nostromo.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/ios-archive-derived" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/ios-archive.log" | grep -E "error:|warning:|\*\* ARCHIVE"
+          cd ..
+          python3 -I scripts/ios_archive_check.py archive "$RUNNER_TEMP/Nostromo.xcarchive"
+          python3 -I scripts/ios_archive_check.py entitlements-file iOS/Nostromo/Nostromo.entitlements
+
       # L5 (docs/ios-verification.md): the hosted NostromoTests bundle, run inside the app on an
       # iOS Simulator. The same command a developer runs locally; the job keeps its name so the
       # required check does not change. Only backplane runtime behaviour belongs in it.
@@ -839,6 +857,7 @@ jobs:
           name: ios-simulator-build-log
           path: |
             ${{ runner.temp }}/ios-build.log
+            ${{ runner.temp }}/ios-archive.log
             iOS/build/ios-test-full.log
           if-no-files-found: warn
           retention-days: 14
