@@ -1,0 +1,153 @@
+{
+  "type": "fred_state",
+  "mailbox": {
+    "generated_at": "2026-12-10T14:59:50Z",
+    "unread_count": 2,
+    "items": [
+      {
+        "id": "m1",
+        "from": "Pat Lee <pat@example.test>",
+        "subject": "Contract for review",
+        "received_at": "2026-12-10T14:56:00Z",
+        "vip": true,
+        "is_invite": false,
+        "is_read": false,
+        "web_link": "https://mail.example.test/item/m1"
+      },
+      {
+        "id": "m2",
+        "from": "build@example.test",
+        "subject": "Weekly digest",
+        "received_at": "2026-12-10T14:30:00Z",
+        "vip": false,
+        "is_invite": false,
+        "is_read": false,
+        "web_link": "https://mail.example.test/item/m2"
+      },
+      {
+        "id": "m3",
+        "from": "Casey <casey@example.test>",
+        "subject": "Already handled",
+        "received_at": "2026-12-10T13:30:00Z",
+        "vip": false,
+        "is_invite": false,
+        "is_read": true,
+        "web_link": "https://mail.example.test/item/m3"
+      }
+    ],
+    "stale": false,
+    "error": null,
+    "auth_prompt": null,
+    "state": "fresh",
+    "updated_at": "2026-12-10T14:59:50Z",
+    "retry_at": null
+  },
+  "calendar": {
+    "events": [
+      {
+        "id": "e1",
+        "start": "2026-12-10T15:05:00Z",
+        "end": "2026-12-10T15:35:00Z",
+        "title": "Team standup",
+        "status": "accepted",
+        "is_now": false,
+        "web_link": "https://calendar.example.test/event/e1",
+        "location": null,
+        "online_meeting_url": "https://meet.example.test/join/abc",
+        "organizer": "Sam Organizer",
+        "is_cancelled": false,
+        "response_status": "accepted",
+        "is_all_day": false,
+        "is_organizer": false
+      }
+    ],
+    "pending_invites": [
+      {
+        "id": "e2",
+        "start": "2026-12-11T16:00:00Z",
+        "end": "2026-12-11T16:30:00Z",
+        "title": "Planning review",
+        "status": "notResponded",
+        "is_now": false,
+        "web_link": "https://calendar.example.test/event/e2",
+        "location": null,
+        "online_meeting_url": null,
+        "organizer": "Sam Organizer",
+        "is_cancelled": false,
+        "response_status": "notResponded",
+        "is_all_day": false,
+        "is_organizer": false
+      }
+    ],
+    "next": null,
+    "sweater": "amber",
+    "stale": false,
+    "error": null,
+    "generated_at": "2026-12-10T14:59:50Z",
+    "state": "fresh",
+    "updated_at": "2026-12-10T14:59:50Z",
+    "auth_prompt": null,
+    "retry_at": null
+  },
+  "needs_you": {
+    "rows": [
+      {
+        "id": "meeting:e1",
+        "source": "calendar",
+        "kind": "meeting_soon",
+        "title": "Team standup",
+        "from": "Sam Organizer",
+        "at": "2026-12-10T15:05:00Z",
+        "web_link": "https://calendar.example.test/event/e1",
+        "join_url": "https://meet.example.test/join/abc",
+        "dimmed": false
+      },
+      {
+        "id": "mail:m1",
+        "source": "mail",
+        "kind": "vip_mail",
+        "title": "Contract for review",
+        "from": "Pat Lee",
+        "at": "2026-12-10T14:56:00Z",
+        "web_link": "https://mail.example.test/item/m1",
+        "dimmed": false
+      },
+      {
+        "id": "invite:e2",
+        "source": "calendar",
+        "kind": "invite",
+        "title": "Planning review",
+        "from": "Sam Organizer",
+        "at": "2026-12-11T16:00:00Z",
+        "web_link": "https://calendar.example.test/event/e2",
+        "dimmed": false
+      },
+      {
+        "id": "mail:m2",
+        "source": "mail",
+        "kind": "unread_mail",
+        "title": "Weekly digest",
+        "from": "build@example.test",
+        "at": "2026-12-10T14:30:00Z",
+        "web_link": "https://mail.example.test/item/m2",
+        "dimmed": false
+      }
+    ],
+    "count": 4,
+    "summary": "has_items"
+  },
+  "sources": [
+    {
+      "source": "mail",
+      "state": "checked",
+      "checked_at": "2026-12-10T14:59:50Z",
+      "has_data": true
+    },
+    {
+      "source": "calendar",
+      "state": "checked",
+      "checked_at": "2026-12-10T14:59:50Z",
+      "has_data": true
+    }
+  ]
+}

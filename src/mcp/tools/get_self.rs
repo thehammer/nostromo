@@ -90,6 +90,8 @@ pub async fn handle(state: &McpSharedState, pty_id: Option<&str>) -> Value {
             "mcp_bridge_connections": state.bridges.live(tag),
             "mcp_bridge_reconnects": state.bridges.reconnects(tag),
             "nostromo_version": env!("CARGO_PKG_VERSION"),
+            "daemon_build": crate::mcp::tools::build_json::daemon_build(),
+            "app_build": crate::mcp::tools::build_json::app_build(),
         });
     }
 

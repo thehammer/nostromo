@@ -66,7 +66,8 @@ public enum ServerMsg {
     case perriState(tag: String, queue: [PrQueueItem], current: PrSnapshot?)
 
     /// Broadcast snapshot of Fred's mailbox + calendar state.
-    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot)
+    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
+                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
 
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
@@ -1151,7 +1152,10 @@ extension ServerMsg {
     private struct FocusListWrapper:         Decodable { let focuses: [FocusMeta] }
     private struct MotherJobsWrapper:        Decodable { let jobs: [MotherJob] }
     private struct PerriStateWrapper:        Decodable { let tag: String; let queue: [PrQueueItem]; let current: PrSnapshot? }
-    private struct FredStateWrapper:         Decodable { let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot }
+    private struct FredStateWrapper:         Decodable {
+        let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
+        let needs_you: FredNeedsYouSnapshot?; let sources: [FredSourceStatus]?
+    }
     private struct TeriStateWrapper:         Decodable { let todos: TeriTodosSnapshot }
     private struct FocusLayoutWrapper:       Decodable { let tag: String; let tree: PaneTree; let focused_pane: String? }
     private struct PaneContentWrapper:       Decodable { let tag: String; let pane_id: String; let content: PaneContentWire; let freshness: PaneFreshness?; let address: PaneAddress? }
@@ -1300,7 +1304,7 @@ extension ServerMsg {
 
         case "fred_state":
             if let m = try? dec.decode(FredStateWrapper.self, from: data) {
-                return .fredState(mailbox: m.mailbox, calendar: m.calendar)
+                return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
 
         case "withheld":

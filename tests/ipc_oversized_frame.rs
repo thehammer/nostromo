@@ -104,6 +104,7 @@ async fn connect(d: &Daemon, topics: Vec<Topic>) -> (UnixStream, Vec<ServerMsg>)
             client_id: "oversized-frame-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: None,
         },
     )
@@ -210,6 +211,8 @@ async fn a_client_connecting_while_an_oversized_frame_is_retained_still_gets_a_w
         .send(ServerMsg::FredState {
             mailbox: MailboxSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         })
         .unwrap();
 

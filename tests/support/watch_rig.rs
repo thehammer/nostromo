@@ -480,6 +480,7 @@ impl RawSat {
                 client_id: format!("raw-{name}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: name.to_string(),
                     egress,

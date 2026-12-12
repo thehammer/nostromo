@@ -208,15 +208,42 @@ public enum HostedQuestionDisplay: Equatable {
 
 // MARK: - Outgoing messages
 
+/// Which turn of the host's transcript a sent message became. Text only, compared the way the host
+/// stores it (a message with pictures reaches the transcript trimmed), and a message with pictures
+/// also needs the turn's picture count: two messages with the same text and different pictures
+/// pair with their own turns.
+enum OutgoingPairing {
+    /// Delivered, or "may have reached" (it did, once its turn shows).
+    static func mayPair(_ message: OutgoingMessage) -> Bool {
+        message.state == .delivered || message.state == .notSent(.mayHaveReached)
+    }
+
+    /// The messages a turn answers: its typed parts when merged, else its one text.
+    static func parts(of turn: DaemonTurn) -> [String] {
+        turn.userParts.count >= 2 ? turn.userParts : [turn.userInput]
+    }
+
+    static func matches(_ message: OutgoingMessage, part: Int, of turn: DaemonTurn) -> Bool {
+        let parts = parts(of: turn)
+        guard parts.indices.contains(part), normalised(parts[part]) == normalised(message.text) else { return false }
+        // A merged turn's count is the sum over its parts, which cannot be split.
+        return parts.count >= 2 ? turn.imageCount >= message.images.count : turn.imageCount == message.images.count
+    }
+
+    private static func normalised(_ text: String) -> String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 public enum OutgoingRow {
     /// The messages to draw: a delivered one is dropped once the host's transcript shows the turn it
     /// became (same text, sent from a device of this name), so a message is never on screen twice.
     public static func visible(_ messages: [OutgoingMessage], turns: [DaemonTurn], deviceName: String) -> [OutgoingMessage] {
         messages.filter { message in
-            guard message.state == .delivered else { return true }
+            guard OutgoingPairing.mayPair(message) else { return true }
             return !turns.contains { turn in
                 turn.sentFrom?.deviceName == deviceName
-                    && (turn.userInput == message.text || turn.userParts.contains(message.text))
+                    && OutgoingPairing.parts(of: turn).indices.contains { OutgoingPairing.matches(message, part: $0, of: turn) }
             }
         }
     }

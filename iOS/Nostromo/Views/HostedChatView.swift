@@ -117,9 +117,10 @@ private struct HostedChatContent: View {
             } else if chat.phase == .loading && chat.turns.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                // Applied here, outside the transcript's own block, so no gesture sits on or around a card:
-                // it only notes that a finger is on the transcript (`dragging`). iOS 17 has no scroll-phase
-                // callback; a drag that starts on a button still counts, which errs toward "leave it alone".
+                // This gesture is an ancestor of every approval card in the view tree (it wraps the whole
+                // conversation). It runs no action: it only records that a finger is down (`dragging`). The
+                // policy scan allows exactly this and nothing else there. iOS 17 has no scroll-phase callback;
+                // a drag that starts on a button still counts, which errs toward "leave it alone".
                 conversation
                     .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
             }
@@ -326,6 +327,16 @@ private struct HostedChatContent: View {
         return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
     }
 
+    /// The newest message's id and the message count: enough to tell this phone's own send from a removal.
+    private struct MessageEnd: Equatable {
+        var lastId: String?
+        var count: Int
+    }
+
+    private var messageEnd: MessageEnd {
+        MessageEnd(lastId: actions.messages.last?.id, count: actions.messages.count)
+    }
+
     private var transcriptTail: ConversationScroll.Tail {
         // Only the main agent's blocks count: a background agent's progress is not new content.
         ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
@@ -471,8 +482,11 @@ private struct HostedChatContent: View {
                 if atBottom { scrollToLatest(proxy) }
             }
             // This phone's own message was added: the chat follows, whatever the place was.
-            .onChange(of: actions.messages.count) { old, new in
-                guard new > old else { return }
+            .onChange(of: messageEnd) { old, new in
+                // Keyed on the newest id: at the message cap an append is trimmed in the same call, so the count
+                // does not grow. A removal or an in-place change (a retry) does not pin.
+                guard ConversationScroll.pinsOnSend(oldLastId: old.lastId, newLastId: new.lastId,
+                                                    oldCount: old.count, newCount: new.count) else { return }
                 atBottom = true
                 marker.reachedBottom()
                 scrollToLatest(proxy)

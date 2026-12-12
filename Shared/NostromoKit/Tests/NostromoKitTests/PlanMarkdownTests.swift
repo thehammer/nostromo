@@ -209,6 +209,25 @@ final class PlanMarkdownTests: XCTestCase {
         XCTAssertEqual(paragraphTexts(PlanMarkdown.parse("one\ntwo\n")), ["one two"])
     }
 
+    func testASoftLineBreakCanBeKeptAsALineBreakWhenAskedFor() {
+        XCTAssertEqual(paragraphTexts(PlanMarkdown.parse("one\ntwo\n", softBreaks: .lineBreak)), ["one\ntwo"])
+        XCTAssertEqual(paragraphTexts(PlanMarkdown.parse("one\ntwo\n", softBreaks: .space)), ["one two"])
+    }
+
+    func testASoftLineBreakInAListItemCanBeKeptAsALineBreak() {
+        let text = "- one\n  two\n"
+
+        XCTAssertEqual(listItems(PlanMarkdown.parse(text, softBreaks: .lineBreak)).compactMap(itemText), ["one\ntwo"])
+        XCTAssertEqual(listItems(PlanMarkdown.parse(text)).compactMap(itemText), ["one two"])
+    }
+
+    func testASoftLineBreakInAQuoteCanBeKeptAsALineBreak() {
+        let text = "> one\n> two\n"
+
+        XCTAssertEqual(paragraphTexts(PlanMarkdown.parse(text, softBreaks: .lineBreak)), ["one\ntwo"])
+        XCTAssertEqual(paragraphTexts(PlanMarkdown.parse(text)), ["one two"])
+    }
+
     func testInlineHTMLIsShownAsLiteralText() {
         let text = paragraphTexts(PlanMarkdown.parse("a <b>bold</b> c\n")).joined()
 

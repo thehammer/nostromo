@@ -2814,7 +2814,7 @@ struct Admitted<'a> {
     routed: RoutedReads,
     /// The queue to this connection's act worker. Dropped with the session,
     /// after the reply sink is cleared, so the worker ends with the connection.
-    act_tx: Option<mpsc::Sender<(String, ClientMsg)>>,
+    act_tx: Option<mpsc::Sender<ActWork>>,
 }
 
 impl Drop for Admitted<'_> {
@@ -2847,6 +2847,7 @@ async fn hello_welcome(env: &Env, ws: &mut Ws) -> Result<Vec<String>, WelcomeFai
             client_id: format!("satellite-{}", env.setup.host),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             // Declares nothing: this daemon attaches to nothing on the primary.
             capabilities: vec![],
             role: Some(HelloRole::Satellite {
@@ -3187,9 +3188,9 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                                 handle_request_from(env, shared, &mut session.routed, &out_tx, personal, id, msg, device_id, replay_end);
                             }
                             Ok(UplinkFrame::Look { id }) => session.routed.look(&id),
-                            Ok(UplinkFrame::Act { device_id, msg, .. }) => match &session.act_tx {
+                            Ok(UplinkFrame::Act { device_id, msg, client_build, .. }) => match &session.act_tx {
                                 Some(tx) => {
-                                    if tx.try_send((device_id, msg)).is_err() {
+                                    if tx.try_send((device_id, msg, client_build)).is_err() {
                                         note_dropped("a device action (the action queue is full)");
                                     }
                                 }
@@ -3227,17 +3228,27 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     }
 }
 
+/// One device action for the executor: the device, its frame, and the build
+/// the primary says the device reported (information only).
+type ActWork = (
+    String,
+    ClientMsg,
+    Option<crate::ipc::client_build::ClientBuild>,
+);
+
 /// How many device actions may wait for the executor.
 const ACT_QUEUE: usize = 256;
 
 /// The executor's worker for one uplink connection: actions run one at a
 /// time, in the order they arrived, each on a blocking thread.
-fn spawn_act_worker(exec: Arc<ActExecutor>) -> mpsc::Sender<(String, ClientMsg)> {
-    let (tx, mut rx) = mpsc::channel::<(String, ClientMsg)>(ACT_QUEUE);
+fn spawn_act_worker(exec: Arc<ActExecutor>) -> mpsc::Sender<ActWork> {
+    let (tx, mut rx) = mpsc::channel::<ActWork>(ACT_QUEUE);
     tokio::spawn(async move {
-        while let Some((device_id, msg)) = rx.recv().await {
+        while let Some((device_id, msg, build)) = rx.recv().await {
             let exec = Arc::clone(&exec);
-            let ran = tokio::task::spawn_blocking(move || exec.run(&device_id, &msg)).await;
+            let ran =
+                tokio::task::spawn_blocking(move || exec.run_with_build(&device_id, &msg, build))
+                    .await;
             if ran.is_err() {
                 error!("a device action panicked; its received record stands (lost)");
             }

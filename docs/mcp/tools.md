@@ -275,10 +275,14 @@ Source: `src/mcp/tools/fred.rs`
 ### `fred.get_state`
 
 Returns Fred's composite state:
-`{ state, updated_at, reason?, auth?, unread_count, today_event_count, mailbox, calendar, mailbox_state, calendar_state }`.
+`{ state, updated_at, reason?, auth?, unread_count, today_event_count, mailbox, calendar, mailbox_state, calendar_state, needs_you, sources }`.
 `state` is the worse of `mailbox_state` and `calendar_state`
 (`unauthenticated` > `error` > `stale` > `loading` > `fresh`/`empty`);
 `updated_at`/`reason`/`auth` come from that worse source.
+`needs_you` is `{ rows, count, summary }` (the rows of Fred's "Needs you" list,
+the badge number, and `clear` / `has_items` / `unknown`) and `sources` is one
+status per source in the closed state vocabulary; both are computed by the
+fixed rules in [Fred](../fred.md).
 
 **Input**: *(none)*
 

@@ -17,6 +17,11 @@ struct NostromoApp: App {
     @StateObject private var session = AppSession()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // Before any connection to the daemon: its `Hello` names this build (`scripts/build-identity.sh`).
+        BuildIdentity.report(BuildIdentity(infoDictionary: Bundle.main.infoDictionary))
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

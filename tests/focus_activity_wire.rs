@@ -292,6 +292,7 @@ fn the_welcome_a_local_peer_receives_advertises_focus_activity_and_the_protocol_
             client_id: "focus-activity-wire-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         };
         write_frame(&mut w, &serde_json::to_vec(&hello).unwrap())

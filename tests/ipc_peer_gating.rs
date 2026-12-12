@@ -261,6 +261,7 @@ async fn handshake_with_nonce<S: AsyncRead + AsyncWrite + Unpin>(
             protocol_version: PROTOCOL_VERSION,
             // Claimed over TCP too: the claim never lifts a network peer.
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )
@@ -302,6 +303,8 @@ fn fred_state(unread: usize) -> ServerMsg {
             ..Default::default()
         },
         calendar: CalendarSnapshot::default(),
+        needs_you: None,
+        sources: Vec::new(),
     }
 }
 
@@ -841,6 +844,8 @@ async fn a_tcp_client_s_work_and_fred_requests_are_refused_with_requires_secure_
         &ClientMsg::WorkRefresh {
             source: None,
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         },
     )
     .await;
@@ -920,6 +925,8 @@ async fn a_unix_client_s_work_requests_reach_the_work_service_and_get_its_answer
         &ClientMsg::WorkRefresh {
             source: Some(WorkSource::Jira),
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         },
     )
     .await;
@@ -8368,6 +8375,7 @@ mod background_tasks {
                 protocol_version: PROTOCOL_VERSION,
                 client_kind,
                 role: None,
+                client_build: None,
             })
             .await;
             tap.wait_until("the welcome", |f| count_type(f, "welcome") > 0)
@@ -14219,6 +14227,8 @@ async fn a_paired_device_s_work_and_fred_requests_are_refused_and_reach_no_servi
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: true,
+                fred_source: None,
+                fred_reason: None,
             },
         ),
     ];
@@ -14821,6 +14831,7 @@ async fn handshake_claiming_a_satellite_role<S: AsyncRead + AsyncWrite + Unpin>(
             client_id: "role-claim-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: Some(nostromo::ipc::protocol::HelloRole::Satellite {
                 host: "kobe".into(),
                 egress: nostromo::ipc::devices::Egress::Work,

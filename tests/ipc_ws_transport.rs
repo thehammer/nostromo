@@ -49,6 +49,8 @@ fn fred_state() -> ServerMsg {
             ..Default::default()
         },
         calendar: CalendarSnapshot::default(),
+        needs_you: None,
+        sources: Vec::new(),
     }
 }
 
@@ -268,6 +270,7 @@ async fn an_old_protocol_version_is_told_so_and_closed_on_a_paired_and_a_pairing
         client_id: "old-client".into(),
         protocol_version: 0,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     for (what, mut ws) in [

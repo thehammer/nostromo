@@ -48,7 +48,7 @@ use crate::{
 pub struct FredTiming {
     /// Mailbox delta poll (also woken early by the dirty file).
     pub mailbox_poll: Duration,
-    /// Calendar poll (also woken early by the dirty file).
+    /// Calendar poll (also woken early by the dirty file; [`CALENDAR_POLL`]).
     pub calendar_poll: Duration,
     /// How long a fetched Inbox `unreadItemCount` is trusted. A delta that
     /// changed read state forces an immediate re-fetch regardless.
@@ -67,7 +67,7 @@ impl Default for FredTiming {
     fn default() -> Self {
         Self {
             mailbox_poll: Duration::from_secs(5),
-            calendar_poll: Duration::from_secs(30),
+            calendar_poll: CALENDAR_POLL,
             unread_count_ttl: Duration::from_secs(30),
             day_offset: None,
             backoff_base: BACKOFF_BASE,
@@ -76,9 +76,14 @@ impl Default for FredTiming {
     }
 }
 
+/// How often the calendar is read: one `calendarView` per two minutes (about
+/// 30 requests an hour per Microsoft account), plus immediate reads when Fred
+/// is opened, on Retry and on wake.
+pub const CALENDAR_POLL: Duration = Duration::from_secs(120);
+
 /// Most items a snapshot carries (unread first, then newest). The count in
 /// `unread_count` is the folder's, not this window's.
-const MAX_SNAPSHOT_ITEMS: usize = 100;
+pub const MAX_SNAPSHOT_ITEMS: usize = 100;
 
 // ── Graph message shape ───────────────────────────────────────────────────────
 
@@ -303,6 +308,8 @@ impl FredMailboxNativeSource {
                 _ = tokio::time::sleep(self.timing.mailbox_poll) => {}
                 _ = dirty.recv() => {
                     debug!("mailbox dirty signal received");
+                    // N queued signals are one read, not N.
+                    while dirty.try_recv().is_ok() {}
                 }
             }
         }

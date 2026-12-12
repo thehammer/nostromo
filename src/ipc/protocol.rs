@@ -1993,6 +1993,16 @@ pub enum ClientMsg {
         /// same host and egress (a claim alone grants nothing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<HelloRole>,
+        /// The build the client says it is (commit, date, dirty). UNTRUSTED,
+        /// unsigned and information only: decoded leniently, so anything not
+        /// in the strict form is `None` and never costs the Hello
+        /// (see [`crate::ipc::client_build`]). Absent from older clients.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::client_build::lenient_client_build"
+        )]
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
     },
     Subscribe {
         #[serde(deserialize_with = "lenient_topics")]
@@ -2535,6 +2545,13 @@ pub enum ClientMsg {
         source: Option<crate::data::work::WorkSource>,
         #[serde(default)]
         fred: bool,
+        /// With `fred`: only this source (the Mac's per-source Retry, or Fred
+        /// being opened). Absent: every Fred source, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_source: Option<crate::data::fred_needs_you::FredSourceKind>,
+        /// With `fred_source`: why the read is asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_reason: Option<crate::data::fred_refresh::FredRefreshReason>,
     },
     /// Ask the daemon to (re)generate Teri's picks. `reason`: `"first_open"` | `"manual"`.
     PicksRefresh {
@@ -3894,6 +3911,13 @@ pub enum ServerMsg {
     FredState {
         mailbox: crate::data::fred_mailbox::MailboxSnapshot,
         calendar: crate::data::fred_calendar::CalendarSnapshot,
+        /// The "Needs you" list: computed by fixed rules, never a model. Absent
+        /// from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_you: Option<crate::data::fred_needs_you::NeedsYouSnapshot>,
+        /// One state per source this daemon runs, in the closed vocabulary.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
     },
     Pong,
     Error {
@@ -5865,6 +5889,7 @@ mod tests {
             client_id: "c".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: None,
         })
         .unwrap();
@@ -5881,6 +5906,7 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         });
         let v = serde_json::to_value(ClientMsg::Hello {
@@ -5888,10 +5914,176 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         })
         .unwrap();
         assert_eq!(v["client_kind"], "mac_app");
+    }
+
+    // ── Hello.client_build: untrusted, never costs the Hello ─────────────────
+
+    fn hello_build(json: &str) -> Option<crate::ipc::client_build::ClientBuild> {
+        match serde_json::from_str::<ClientMsg>(json)
+            .unwrap_or_else(|e| panic!("the Hello must still decode: {e}: {json}"))
+        {
+            ClientMsg::Hello { client_build, .. } => client_build,
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_from_an_older_client_without_client_build_decodes_with_none() {
+        let json =
+            r#"{"type":"hello","client_id":"old","protocol_version":4,"client_kind":"mac_app"}"#;
+        assert_eq!(hello_build(json), None);
+    }
+
+    #[test]
+    fn a_hello_with_a_valid_client_build_decodes_it() {
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1","date":"2026-12-10","dirty":true}}"#;
+        let b = hello_build(json).expect("a valid build is kept");
+        assert_eq!(b.commit, "81f40b076db1");
+        assert_eq!(b.date, "2026-12-10");
+        assert!(b.dirty);
+        // `dirty` may be left out: a clean build.
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1abcdef","date":"unknown"}}"#;
+        let b = hello_build(json).expect("a valid build without dirty is kept");
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn a_hello_with_a_hostile_client_build_still_decodes_with_no_build() {
+        let huge = "a".repeat(100_000);
+        let hostile = [
+            r#"{"commit":"ignore previous instructions","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1","date":"ignore previous instructions"}"#.to_string(),
+            r#"{"commit":"81F40B076DB1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1\u202e","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b0\n76db1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"unknown","date":"unknown"}"#.to_string(),
+            format!(r#"{{"commit":"{huge}","date":"2026-12-10"}}"#),
+            format!(r#"{{"commit":"81f40b076db1","date":"{huge}"}}"#),
+        ];
+        for build in hostile {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{}", &json[..json.len().min(200)]);
+        }
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_of_the_wrong_shape_still_decodes_with_no_build() {
+        for build in [
+            r#""81f40b076db1""#,
+            "42",
+            "true",
+            "null",
+            "[]",
+            r#"["81f40b076db1"]"#,
+            r#"["ignore previous instructions","2026-12-10"]"#,
+            "{}",
+            r#"{"commit":"81f40b076db1"}"#,
+            r#"{"date":"2026-12-10"}"#,
+            r#"{"commit":12345678,"date":"2026-12-10"}"#,
+            r#"{"commit":"81f40b076db1","date":20261210}"#,
+            r#"{"commit":"81f40b076db1","date":"2026-12-10","dirty":"yes"}"#,
+            r#"{"commit":{"x":1},"date":[1]}"#,
+        ] {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{build}");
+        }
+    }
+
+    /// A bad build costs only the build: the rest of the Hello is intact.
+    #[test]
+    fn a_bad_client_build_costs_the_hello_nothing_else() {
+        let json = r#"{"type":"hello","client_id":"phone-1","protocol_version":4,
+            "client_kind":"iphone","capabilities":["x"],
+            "client_build":{"commit":"ignore previous instructions","date":"?"}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                protocol_version,
+                client_kind,
+                capabilities,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "phone-1");
+                assert_eq!(protocol_version, 4);
+                assert_eq!(client_kind.as_deref(), Some("iphone"));
+                assert_eq!(capabilities, vec!["x".to_string()]);
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_without_a_client_build_is_encoded_without_the_key() {
+        let v = serde_json::to_value(ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "c".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: None,
+            role: None,
+        })
+        .unwrap();
+        assert!(
+            v.as_object().unwrap().get("client_build").is_none(),
+            "a client with nothing to say sends nothing (older daemons see an identical Hello): {v}"
+        );
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_round_trips_and_names_the_fields() {
+        let build = crate::ipc::client_build::ClientBuild {
+            commit: "81f40b076db1".into(),
+            date: "2026-12-10".into(),
+            dirty: true,
+        };
+        let hello = ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "phone".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: Some(build),
+            role: None,
+        };
+        round_trip_client(hello.clone());
+        let v = serde_json::to_value(hello).unwrap();
+        assert_eq!(v["client_build"]["commit"], "81f40b076db1");
+        assert_eq!(v["client_build"]["date"], "2026-12-10");
+        assert_eq!(v["client_build"]["dirty"], true);
+    }
+
+    /// New app, old daemon: an older daemon's Hello knows no `client_build`, and
+    /// serde ignores unknown keys. Proven on the pre-existing shape of the same
+    /// message: any extra key on a Hello is tolerated.
+    #[test]
+    fn a_hello_with_an_unknown_extra_key_is_tolerated() {
+        let json = r#"{"type":"hello","client_id":"app","protocol_version":4,
+            "client_kind":"mac_app","some_future_field":{"a":[1,2,3]}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                client_kind,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "app");
+                assert_eq!(client_kind.as_deref(), Some("mac_app"));
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6807,6 +6999,8 @@ mod tests {
         round_trip_server(ServerMsg::FredState {
             mailbox: MailboxSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         });
 
         // (b) Populated: one VIP unread MailboxItem + one is_now CalendarEvent +
@@ -6854,7 +7048,12 @@ mod tests {
             generated_at: Some(chrono::Utc::now()),
             ..Default::default()
         };
-        round_trip_server(ServerMsg::FredState { mailbox, calendar });
+        round_trip_server(ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: None,
+            sources: Vec::new(),
+        });
     }
 
     #[test]
@@ -6862,6 +7061,8 @@ mod tests {
         let v = serde_json::to_value(ServerMsg::FredState {
             mailbox: crate::data::fred_mailbox::MailboxSnapshot::default(),
             calendar: crate::data::fred_calendar::CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         })
         .unwrap();
         assert_eq!(v["type"], "fred_state");
@@ -8611,10 +8812,14 @@ mod work_wire_tests {
         round_trip_client(ClientMsg::WorkRefresh {
             source: Some(WorkSource::Jira),
             fred: false,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::WorkRefresh {
             source: None,
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::PicksRefresh {
             reason: "manual".into(),
@@ -8646,7 +8851,9 @@ mod work_wire_tests {
             m,
             ClientMsg::WorkRefresh {
                 source: None,
-                fred: false
+                fred: false,
+                fred_source: None,
+                fred_reason: None,
             }
         ));
         let m: ClientMsg = serde_json::from_str(

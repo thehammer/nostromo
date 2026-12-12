@@ -60,6 +60,7 @@ READER = os.path.join(VIEWS, "ApprovalReaderView.swift")
 STALL = os.path.join(VIEWS, "ApprovalStallCard.swift")
 ROW = os.path.join(VIEWS, "OutgoingMessageRow.swift")
 COMPOSER = os.path.join(VIEWS, "HostedChatComposer.swift")
+REPLY_VIEW = os.path.join(VIEWS, "ReplyMarkdownView.swift")
 FOCUS_LIST = os.path.join(VIEWS, "FocusListView.swift")
 CONVERSATION_SCROLL = os.path.join(KIT_UI, "ConversationScroll.swift")
 
@@ -205,8 +206,10 @@ def struct_body(code, name):
 # Rules
 # --------------------------------------------------------------------------
 
-def reply_selection_violations(source):
-    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`."""
+def reply_selection_violations(source, reply_view_source=None):
+    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`. When the branch
+    draws a `ReplyMarkdownView`, that view's file (`reply_view_source`) must carry `.textSelection(.enabled)`
+    too and never `.textSelection(.disabled)`."""
     code = code_of(source)
     body = struct_body(code, "BlockView")
     if body is None:
@@ -223,6 +226,14 @@ def reply_selection_violations(source):
     chain = expression_at(branch, texts[0])
     if not re.search(r"\.textSelection\(\s*\.enabled\s*\)", chain):
         return ["an assistant reply's Text is not selectable: no .textSelection(.enabled) on it"]
+    if "ReplyMarkdownView" in branch:
+        if reply_view_source is None:
+            return ["the reply branch draws ReplyMarkdownView but its source was not given"]
+        view = code_of(reply_view_source)
+        if not re.search(r"\.textSelection\(\s*\.enabled\s*\)", view):
+            return ["ReplyMarkdownView does not carry .textSelection(.enabled)"]
+        if re.search(r"\.textSelection\(\s*\.disabled\s*\)", view):
+            return ["ReplyMarkdownView carries .textSelection(.disabled)"]
     return []
 
 
@@ -380,7 +391,7 @@ def _haptic_files():
 
 class RealTreeTests(unittest.TestCase):
     def test_an_assistant_reply_can_be_selected(self):
-        self.assertEqual(reply_selection_violations(_read(BLOCKS)), [])
+        self.assertEqual(reply_selection_violations(_read(BLOCKS), _read(REPLY_VIEW)), [])
 
     def test_no_approval_card_text_can_be_selected(self):
         for path in CARD_FILES:
@@ -535,6 +546,35 @@ class ReplySelectionBitesTests(unittest.TestCase):
 
     def test_bites_when_the_text_branch_is_gone(self):
         self.assertTrue(reply_selection_violations(_mutate(BLOCKS_OK, "case .text(let s, _):", "case .prose(let s, _):")))
+
+
+REPLY_VIEW_OK = r'''
+struct ReplyMarkdownView: View {
+    let text: String
+    var body: some View { Text(verbatim: text).textSelection(.enabled) }
+}
+'''
+
+BLOCKS_RICH_OK = BLOCKS_OK.replace(
+    "            Text(s)\n                .font(.body)\n                .textSelection(.enabled)\n                .fixedSize(horizontal: false, vertical: true)\n",
+    "            if richReply {\n                ReplyMarkdownView(text: s)\n            } else {\n                Text(s)\n                    .font(.body)\n                    .textSelection(.enabled)\n            }\n")
+
+
+class ReplyViewSelectionBitesTests(unittest.TestCase):
+    def test_the_conforming_snippets_pass(self):
+        self.assertIn("ReplyMarkdownView", BLOCKS_RICH_OK)
+        self.assertEqual(reply_selection_violations(BLOCKS_RICH_OK, REPLY_VIEW_OK), [])
+
+    def test_bites_when_the_reply_view_is_not_selectable(self):
+        view = _mutate(REPLY_VIEW_OK, ".textSelection(.enabled)", "")
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
+
+    def test_bites_when_the_reply_view_disables_selection(self):
+        view = _mutate(REPLY_VIEW_OK, ".textSelection(.enabled)", ".textSelection(.disabled)")
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
+
+    def test_bites_when_the_reply_view_source_is_missing(self):
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK))
 
 
 class CardTextSelectionBitesTests(unittest.TestCase):

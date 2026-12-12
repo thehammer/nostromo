@@ -57,6 +57,9 @@ public final class DaemonStore: ObservableObject {
 
     /// Fred calendar snapshot. Updated by `fred_state` broadcasts; nil until first broadcast.
     @Published public private(set) var fredCalendar: CalendarSnapshot? = nil
+    /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
+    @Published public private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
+    @Published public private(set) var fredSources: [FredSourceStatus] = []
 
     /// Latest Teri todos snapshot. Updated by `teri_state` broadcasts.
     @Published public private(set) var teriTodos: TeriTodosSnapshot? = nil
@@ -669,6 +672,8 @@ public final class DaemonStore: ObservableObject {
                     self?.motherPeeks    = [:]
                     self?.fredMailbox    = nil
                     self?.fredCalendar   = nil
+                    self?.fredNeedsYou   = nil
+                    self?.fredSources    = []
                     self?.teriTodos      = nil
                     self?.withheldTopics = []
                     self?.withheldReasons = [:]
@@ -800,6 +805,8 @@ public final class DaemonStore: ObservableObject {
         motherPeeks = [:]
         fredMailbox = nil
         fredCalendar = nil
+        fredNeedsYou = nil
+        fredSources = []
         teriTodos = nil
         withheldTopics = []
         withheldReasons = [:]
@@ -1042,9 +1049,11 @@ public final class DaemonStore: ObservableObject {
             // over the backplane transport, whatever arrives.
             break
 
-        case .fredState(let mailbox, let calendar):
+        case .fredState(let mailbox, let calendar, let needsYou, let sources):
             fredMailbox  = mailbox
             fredCalendar = calendar
+            fredNeedsYou = needsYou
+            fredSources  = sources ?? []
             // Real data arriving means the daemon is no longer withholding it.
             withheldTopics.remove("fred")
 

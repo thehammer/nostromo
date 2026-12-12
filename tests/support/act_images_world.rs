@@ -1030,6 +1030,7 @@ impl RawSat {
                 client_id: format!("raw-{host}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: host.to_string(),
                     egress,
@@ -1528,8 +1529,7 @@ impl FakeWorld {
         self.fake.send(&UplinkFrame::Act {
             id: "forwarded".into(),
             device_id: self.device_id.clone(),
-            msg: msg.clone(),
-        });
+            msg: msg.clone(), client_build: None, });
         let id = action_id(msg);
         self.last_word(&id).await
     }
@@ -1559,8 +1559,7 @@ fn act_frame_json(device_id: &str, msg: &Value) -> String {
     let mut frame = serde_json::to_value(UplinkFrame::Act {
         id: "forwarded".into(),
         device_id: device_id.to_string(),
-        msg: ClientMsg::Ping,
-    })
+        msg: ClientMsg::Ping, client_build: None, })
     .unwrap();
     frame["msg"] = msg.clone();
     frame.to_string()

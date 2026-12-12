@@ -1,4 +1,5 @@
 import Foundation
+import NostromoKit
 
 // Wire shapes for device administration (daemon <-> the Mac app, over the local Unix socket).
 // A device is never described by a credential: `DeviceSummary` has no token field, and an extra
@@ -28,6 +29,9 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
     let isSecured: Bool
     /// When a token this device replaced was last used (and refused). Absent or unreadable reads as nil.
     let replacedCredentialSeenAt: Date?
+    /// The build a connected phone or iPad reported (`81f40b076db1 · 2026-12-10`), nil when it reported none.
+    /// Anything not in the strict form reads as nil.
+    let clientBuild: BuildIdentity?
 
     var isRevoked: Bool { revokedAt != nil }
 
@@ -38,18 +42,20 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
         case tier, actKeyFingerprint = "act_key_fingerprint"
         case lastTransport = "last_transport"
         case isSecured = "token_secured", replacedCredentialSeenAt = "old_token_seen_at"
+        case clientBuild = "client_build"
     }
 
     init(id: String, name: String, kind: String, pairedAt: Date, lastSeenAt: Date? = nil,
          connected: Bool = false, revokedAt: Date? = nil, revokedBy: String? = nil,
          tier: String? = nil, actKeyFingerprint: String? = nil, lastTransport: DeviceTransport? = nil,
-         isSecured: Bool = false, replacedCredentialSeenAt: Date? = nil) {
+         isSecured: Bool = false, replacedCredentialSeenAt: Date? = nil, clientBuild: BuildIdentity? = nil) {
         self.id = id; self.name = name; self.kind = kind; self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt; self.connected = connected
         self.revokedAt = revokedAt; self.revokedBy = revokedBy
         self.tier = tier; self.actKeyFingerprint = actKeyFingerprint
         self.lastTransport = lastTransport
         self.isSecured = isSecured; self.replacedCredentialSeenAt = replacedCredentialSeenAt
+        self.clientBuild = clientBuild
     }
 
     init(from decoder: Decoder) throws {
@@ -68,6 +74,8 @@ struct DeviceSummary: Decodable, Equatable, Identifiable {
             .flatMap(DeviceTransport.init(rawValue:))
         isSecured = (try? c.decodeIfPresent(Bool.self, forKey: .isSecured)).flatMap { $0 } ?? false
         replacedCredentialSeenAt = (try? c.decodeIfPresent(Date.self, forKey: .replacedCredentialSeenAt)).flatMap { $0 }
+        clientBuild = (try? c.decodeIfPresent(BuildIdentity.self, forKey: .clientBuild)).flatMap { $0 }
+            .flatMap { $0.isKnown ? $0 : nil }
     }
 
     /// What the device may do, as this build reads it.
