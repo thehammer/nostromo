@@ -5,7 +5,9 @@
 //   * the visible area handed to approval cards while the button shows: the strip under the button
 //     is not on screen for reading purposes, so a card's last line under it never counts;
 //   * the "something arrived below" dot: it shows once content arrived while the chat was not at the
-//     bottom, and clears at the bottom.
+//     bottom, and clears at the bottom;
+//   * where the visible rect sits against the content (at the end, above it, or past it: the blank
+//     screen) and how many corrective scrolls may run for the blank state before it stops.
 
 import CoreGraphics
 
@@ -66,5 +68,58 @@ public enum ConversationScroll {
         public mutating func reachedBottom() { arrivedBelow = false }
 
         public var showsDot: Bool { arrivedBelow }
+    }
+
+    // MARK: - Where the chat stands
+
+    /// How far (pt) the content's bottom may sit from the visible rect's bottom and still count as the end.
+    /// The transcript's own bottom padding (16) fits inside it.
+    public static let endSlack: CGFloat = 24
+
+    public enum Place: Equatable {
+        /// The content's bottom is at the visible bottom (within `endSlack`), or the content is shorter than the viewport and its top is not above the viewport.
+        case atEnd
+        /// Content continues below the visible rect: a person scrolled up.
+        case above
+        /// The blank screen: taller content whose bottom sits above the visible bottom, or content that fits the
+        /// viewport but whose top sits above the viewport's top (by more than `endSlack`).
+        case pastEnd
+    }
+
+    /// Both rects in the same coordinate space. Empty or null input is `.atEnd`: no data never triggers a correction.
+    public static func place(content: CGRect, visible: CGRect) -> Place {
+        guard !content.isNull, !visible.isNull, !content.isEmpty, !visible.isEmpty else { return .atEnd }
+        // Content that fits the viewport has its top at the viewport's top when settled; a top above it
+        // (a short session swapped in while the offset was large) leaves a blank screen.
+        guard content.height > visible.height else {
+            return content.minY < visible.minY - endSlack ? .pastEnd : .atEnd
+        }
+        let below = content.maxY - visible.maxY
+        if below > endSlack { return .above }
+        if below < -endSlack { return .pastEnd }
+        return .atEnd
+    }
+
+    /// Whether a change to the message list is this phone's own send, which pins the chat to the end: the
+    /// newest message has a new id and the list did not shrink. Keyed on the id, not the count: at the
+    /// message cap an append is trimmed in the same call, so the count stays equal. A removal (count
+    /// down, the last id nil or an older one) and an in-place change (same last id) never pin.
+    public static func pinsOnSend(oldLastId: String?, newLastId: String?, oldCount: Int, newCount: Int) -> Bool {
+        guard let newLastId, newLastId != oldLastId else { return false }
+        return newCount >= oldCount
+    }
+
+    /// Whether the chat follows the newest content (automatic scrolls, no Latest button): everywhere but above.
+    public static func follows(_ place: Place) -> Bool { place != .above }
+
+    /// How many corrective scrolls may run in a row for `.pastEnd` without the place returning to `.atEnd`.
+    public static let maxCorrections = 3
+
+    /// The next step for the blank-screen state: whether to scroll now and the new count of corrections in a row.
+    /// `.atEnd` and `.above` reset the count; `.pastEnd` scrolls until the bound, then waits for the place to change.
+    public static func correction(for place: Place, done: Int) -> (scroll: Bool, done: Int) {
+        guard place == .pastEnd else { return (false, 0) }
+        guard done < maxCorrections else { return (false, done) }
+        return (true, done + 1)
     }
 }

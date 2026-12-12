@@ -386,6 +386,7 @@ fn turn_with(origin: Option<TurnOrigin>) -> Turn {
         user_parts: Vec::new(),
         sent_from: None,
         origin,
+        image_count: 0,
     }
 }
 

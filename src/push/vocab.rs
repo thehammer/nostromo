@@ -42,6 +42,9 @@ pub const AGENT_FALLBACK: &str = "A session";
 pub const KIND_MOTHER: &str = "Mother";
 pub const KIND_DECISION: &str = "Decision";
 pub const KIND_REVIEW: &str = "Review";
+pub const KIND_APPROVAL: &str = "Approval";
+/// An approval item's body: `<Agent> is waiting for your approval`.
+pub const WAITING_FOR_APPROVAL: &str = "is waiting for your approval";
 pub const SUMMARY_TITLE: &str = "Waiting for you";
 pub const NO_LONGER_NEEDS_YOU: &str = "no longer needs you";
 /// The host label used when a name does not match the allowed shape (C6).
@@ -150,11 +153,16 @@ pub fn shown_repo<'a>(
         return None;
     }
     let repo = repo?;
-    let ok = (1..=40).contains(&repo.len())
+    valid_repo_name(repo).then_some(repo)
+}
+
+/// Does `repo` have the shape a notification may show (1 to 40 letters,
+/// digits, `.`, `_` or `-`)?
+pub fn valid_repo_name(repo: &str) -> bool {
+    (1..=40).contains(&repo.len())
         && repo
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
-    ok.then_some(repo)
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
 fn kind_label(kind: PushKind) -> &'static str {
@@ -162,14 +170,15 @@ fn kind_label(kind: PushKind) -> &'static str {
         PushKind::Mother => KIND_MOTHER,
         PushKind::Decision => KIND_DECISION,
         PushKind::Review => KIND_REVIEW,
+        PushKind::Approval => KIND_APPROVAL,
     }
 }
 
 fn repo_of(w: &Waiting) -> (Option<&str>, Option<&str>) {
     match &w.detail {
-        Detail::Mother { repo, owner, .. } | Detail::Decision { repo, owner, .. } => {
-            (repo.as_deref(), owner.as_deref())
-        }
+        Detail::Mother { repo, owner, .. }
+        | Detail::Decision { repo, owner, .. }
+        | Detail::Approval { repo, owner, .. } => (repo.as_deref(), owner.as_deref()),
         Detail::Review { repo, owner, .. } => (Some(repo.as_str()), owner.as_deref()),
         Detail::Attention => (None, None),
     }
@@ -256,6 +265,14 @@ pub fn render_alert(w: &Waiting, ctx: &RenderContext<'_>) -> Option<Rendered> {
             parts.push(format!("{waiting} waiting"));
             parts.join(SEP)
         }
+        // The count when it is sent; never a tool, its kind, or what it does.
+        Detail::Approval { agent, count, .. } => {
+            let mut body = format!("{} {WAITING_FOR_APPROVAL}", agent_name(*agent));
+            if *count >= 2 {
+                body.push_str(&format!("{SEP}{count} requests"));
+            }
+            body
+        }
     };
     Some(Rendered {
         title: title_of(w, ctx),
@@ -264,7 +281,7 @@ pub fn render_alert(w: &Waiting, ctx: &RenderContext<'_>) -> Option<Rendered> {
 }
 
 /// The short reference a withdrawal names: `Job 3f9a1c2e`, `PR #4821`, or the
-/// decision's agent from the fixed set.
+/// decision's or approval's agent from the fixed set.
 pub fn item_ref_text(w: &Waiting) -> Option<String> {
     match &w.detail {
         Detail::Attention => None,
@@ -272,7 +289,9 @@ pub fn item_ref_text(w: &Waiting) -> Option<String> {
             Some(r) => format!("Job {r}"),
             None => "A job".to_string(),
         }),
-        Detail::Decision { agent, .. } => Some(agent_name(*agent).to_string()),
+        Detail::Decision { agent, .. } | Detail::Approval { agent, .. } => {
+            Some(agent_name(*agent).to_string())
+        }
         Detail::Review { number, .. } => Some(format!("PR #{number}")),
     }
 }
@@ -377,7 +396,7 @@ pub fn conforms(text: &str, ctx: &VocabContext) -> Result<(), Offending> {
     } else {
         format!("(?: · (?:{repo}))?")
     };
-    let kinds = alternatives([KIND_MOTHER, KIND_DECISION, KIND_REVIEW]);
+    let kinds = alternatives([KIND_MOTHER, KIND_DECISION, KIND_REVIEW, KIND_APPROVAL]);
     let job = "(?:Job [0-9a-f]{8}|A job)";
     let patterns = [
         // Titles.
@@ -395,6 +414,11 @@ pub fn conforms(text: &str, ctx: &VocabContext) -> Result<(), Offending> {
         ),
         // Reviews.
         "^PR #[0-9]+(?: · (?:small|medium|large) change)? · [0-9]+ waiting$".to_string(),
+        // Approvals: the agent and, from two up, how many requests.
+        format!(
+            "^(?:{agents}) {}(?: · (?:[2-9]|[1-9][0-9]+) requests)?$",
+            regex::escape(WAITING_FOR_APPROVAL)
+        ),
         // Withdrawals.
         format!(
             "^(?:{job}|PR #[0-9]+|{agents}) {}$",

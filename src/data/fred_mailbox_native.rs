@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use tokio::sync::{mpsc, watch};
-use tracing::{debug, warn};
+use tokio::sync::{mpsc, watch, Mutex};
+use tracing::{debug, info, warn};
 
 use crate::{
     config::Config,
@@ -32,7 +32,8 @@ use crate::{
         fred_calendar::CalendarSnapshot,
         fred_detail::GraphFredDetail,
         fred_mailbox::{MailboxItem, MailboxSnapshot},
-        graph_client::{failure_reason, GraphClient, ThrottleBackoff},
+        fred_supervisor::{self, Heartbeat, LogEvery, Supervision},
+        graph_client::{failure_class, failure_reason, io_kind, GraphClient, ThrottleBackoff},
         http_backoff::BACKOFF_BASE,
         work::model::SourceState,
         work::service::install_fred_detail_service,
@@ -47,7 +48,7 @@ use crate::{
 pub struct FredTiming {
     /// Mailbox delta poll (also woken early by the dirty file).
     pub mailbox_poll: Duration,
-    /// Calendar poll (also woken early by the dirty file).
+    /// Calendar poll (also woken early by the dirty file; [`CALENDAR_POLL`]).
     pub calendar_poll: Duration,
     /// How long a fetched Inbox `unreadItemCount` is trusted. A delta that
     /// changed read state forces an immediate re-fetch regardless.
@@ -58,23 +59,31 @@ pub struct FredTiming {
     /// The first step of the exponential wait after a throttle without
     /// `Retry-After` (2 s in production, then 4 s, 8 s ...). Tests shorten it.
     pub backoff_base: Duration,
+    /// Deadlines, watchdog and success-log timing of the poll loops.
+    pub supervision: Supervision,
 }
 
 impl Default for FredTiming {
     fn default() -> Self {
         Self {
             mailbox_poll: Duration::from_secs(5),
-            calendar_poll: Duration::from_secs(30),
+            calendar_poll: CALENDAR_POLL,
             unread_count_ttl: Duration::from_secs(30),
             day_offset: None,
             backoff_base: BACKOFF_BASE,
+            supervision: Supervision::default(),
         }
     }
 }
 
+/// How often the calendar is read: one `calendarView` per two minutes (about
+/// 30 requests an hour per Microsoft account), plus immediate reads when Fred
+/// is opened, on Retry and on wake.
+pub const CALENDAR_POLL: Duration = Duration::from_secs(120);
+
 /// Most items a snapshot carries (unread first, then newest). The count in
 /// `unread_count` is the folder's, not this window's.
-const MAX_SNAPSHOT_ITEMS: usize = 100;
+pub const MAX_SNAPSHOT_ITEMS: usize = 100;
 
 // ── Graph message shape ───────────────────────────────────────────────────────
 
@@ -142,18 +151,21 @@ impl FredMailboxNativeSource {
     /// client from `config`, then polls.
     pub fn spawn(config: Config) -> watch::Receiver<Option<MailboxSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<()>();
+        let (dirty_tx, dirty_rx) = mpsc::unbounded_channel::<()>();
 
         let dirty_path = config.fred_state_dir().join("mailbox.dirty");
         dirty_file::spawn_watcher(dirty_path, dirty_tx);
 
         tokio::spawn(async move {
-            let graph = match shared_graph_client(&config).await {
+            let graph = match shared_graph_client_retrying(&config, "mailbox", |u| {
+                let _ = tx.send(Some(MailboxSnapshot::from(u)));
+            })
+            .await
+            {
                 Ok(g) => g,
                 Err(unavailable) => {
-                    let snapshot = MailboxSnapshot::from(unavailable);
-                    warn!("mailbox graph client unavailable: {:?}", snapshot.error);
-                    let _ = tx.send(Some(snapshot));
+                    warn!(fetcher = "mailbox", "graph is not configured");
+                    let _ = tx.send(Some(MailboxSnapshot::from(unavailable)));
                     return;
                 }
             };
@@ -163,7 +175,7 @@ impl FredMailboxNativeSource {
                 config,
                 timing: FredTiming::default(),
             };
-            source.run(graph, tx, &mut dirty_rx).await;
+            source.start(graph, tx, dirty_rx);
         });
 
         rx
@@ -188,60 +200,116 @@ impl FredMailboxNativeSource {
         graph: GraphClient,
         config: Config,
         timing: FredTiming,
-        mut dirty_rx: mpsc::UnboundedReceiver<()>,
+        dirty_rx: mpsc::UnboundedReceiver<()>,
     ) -> watch::Receiver<Option<MailboxSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        tokio::spawn(async move {
-            let source = FredMailboxNativeSource { config, timing };
-            source.run(graph, tx, &mut dirty_rx).await;
-        });
+        FredMailboxNativeSource { config, timing }.start(graph, tx, dirty_rx);
         rx
+    }
+
+    /// Run the poll loop under the watchdog (see `fred_supervisor`). The dirty
+    /// receiver and the publisher outlive a restart of the loop.
+    fn start(
+        self,
+        graph: GraphClient,
+        tx: watch::Sender<Option<MailboxSnapshot>>,
+        dirty_rx: mpsc::UnboundedReceiver<()>,
+    ) {
+        let poll = self.timing.mailbox_poll;
+        let supervision = self.timing.supervision.clone();
+        let source = Arc::new(self);
+        let tx = Arc::new(tx);
+        let dirty_rx = Arc::new(Mutex::new(dirty_rx));
+        // Its own progress counter: the other Fred source shares this client.
+        let graph = graph.with_own_progress();
+        let progress = graph.progress();
+        fred_supervisor::supervise_with_progress(
+            "mailbox",
+            poll,
+            supervision,
+            progress,
+            move |heartbeat| {
+                let (source, graph) = (source.clone(), graph.clone());
+                let (tx, dirty_rx) = (tx.clone(), dirty_rx.clone());
+                async move { source.run(graph, tx, dirty_rx, heartbeat).await }
+            },
+        );
     }
 
     async fn run(
         &self,
         graph: GraphClient,
-        tx: watch::Sender<Option<MailboxSnapshot>>,
-        dirty_rx: &mut mpsc::UnboundedReceiver<()>,
+        tx: Arc<watch::Sender<Option<MailboxSnapshot>>>,
+        dirty_rx: Arc<Mutex<mpsc::UnboundedReceiver<()>>>,
+        heartbeat: Heartbeat,
     ) {
         let delta_file = self.delta_cache_dir().join("mailbox.delta");
 
         // Always start with a fresh full sync — the in-memory store is empty on
-        // every launch, so reusing a stale delta token would return 0 items.
+        // every launch (and on every restart of this loop), so reusing a stale
+        // delta token would return 0 items. A half-done first sync cannot be
+        // resumed either: its page cursor (`@odata.nextLink`) lives only in
+        // `GraphClient::delta`, and the messages of the pages already read die
+        // with this task, so resuming would build a store missing them. The
+        // watchdog counts pages as progress, so a sync that is moving is never
+        // restarted in the first place.
         let _ = std::fs::remove_file(&delta_file);
 
         // In-memory message store: id -> item.
         let mut store: HashMap<String, GraphMessage> = HashMap::new();
         let mut unread = UnreadCount::default();
         let mut backoff = ThrottleBackoff::with_base(self.timing.backoff_base);
+        let mut success_log = LogEvery::new(self.timing.supervision.success_log_every);
+        let progress = graph.progress();
 
         loop {
             let previous = tx.borrow().clone();
-            let (next, throttled_for) = self
-                .refresh(
+            let outcome = fred_supervisor::within_deadline(
+                self.timing.supervision.iteration_timeout,
+                &progress,
+                self.refresh(
                     &graph,
                     &delta_file,
                     &mut store,
                     &mut unread,
                     &mut backoff,
                     previous.as_ref(),
+                ),
+            )
+            .await;
+            let (next, throttled_for) = outcome.unwrap_or_else(|_| {
+                warn!(fetcher = "mailbox", "fetch iteration exceeded its deadline");
+                (
+                    MailboxSnapshot::failed(
+                        previous.as_ref(),
+                        "Mail fetch timed out: could not reach Microsoft Graph".to_owned(),
+                    ),
+                    None,
                 )
-                .await;
+            });
+            if matches!(next.state, SourceState::Fresh | SourceState::Empty) && success_log.due() {
+                info!(fetcher = "mailbox", "fred mailbox fetch ok");
+            }
             let _ = tx.send(Some(next));
 
             if let Some(quiet) = throttled_for {
                 // Graph is throttling us: stay silent for the whole wait, dirty
                 // signals included, and forget the ones that piled up meanwhile.
+                heartbeat.beat(quiet);
                 tokio::time::sleep(quiet).await;
-                while dirty_rx.try_recv().is_ok() {}
+                while dirty_rx.lock().await.try_recv().is_ok() {}
                 continue;
             }
 
             // Poll every few seconds, or immediately on dirty signal.
+            heartbeat.beat(self.timing.mailbox_poll);
+            let mut dirty = dirty_rx.lock().await;
             tokio::select! {
                 _ = tokio::time::sleep(self.timing.mailbox_poll) => {}
-                _ = dirty_rx.recv() => {
+                _ = dirty.recv() => {
                     debug!("mailbox dirty signal received");
+                    // N queued signals are one read, not N.
+                    while dirty.try_recv().is_ok() {}
                 }
             }
         }
@@ -281,7 +349,12 @@ impl FredMailboxNativeSource {
             Ok(Some(prompt)) => return (MailboxSnapshot::unauthenticated(prompt), None),
             Ok(None) => {}
             Err(e) => {
-                warn!("graph ensure_authed error: {e:#}");
+                warn!(
+                    fetcher = "mailbox",
+                    class = failure_class(&e),
+                    io_kind = ?io_kind(&e),
+                    "graph ensure_authed error"
+                );
                 return failure(backoff, "Mail sign-in failed", &e);
             }
         }
@@ -297,7 +370,11 @@ impl FredMailboxNativeSource {
                 }
             }
             Err(e) => {
-                warn!("mailbox delta failed: {e:#}");
+                warn!(
+                    fetcher = "mailbox",
+                    class = failure_class(&e),
+                    "mailbox delta failed"
+                );
                 return failure(backoff, "Mail fetch failed", &e);
             }
         }
@@ -318,7 +395,11 @@ impl FredMailboxNativeSource {
                     unread.dirty = false;
                 }
                 Err(e) => {
-                    warn!("inbox unread count failed: {e:#}");
+                    warn!(
+                        fetcher = "mailbox",
+                        class = failure_class(&e),
+                        "inbox unread count failed"
+                    );
                     return failure(backoff, "Mail unread count failed", &e);
                 }
             }
@@ -358,6 +439,27 @@ pub(crate) async fn shared_graph_client(config: &Config) -> Result<GraphClient, 
     GraphClient::shared(client_id, tenant, cache_path)
         .await
         .map_err(|e| UnavailableGraph::Failed(format!("{e:#}")))
+}
+
+/// [`shared_graph_client`], tried again every `fred_supervisor::RESTART_GAP`
+/// (the watchdog's restart spacing) while building it fails, so a failure at
+/// startup does not end the source for good. `on_failure` publishes each
+/// failure. Returns `Err` only for `NotConfigured`, which no retry can fix.
+pub(crate) async fn shared_graph_client_retrying(
+    config: &Config,
+    fetcher: &'static str,
+    mut on_failure: impl FnMut(UnavailableGraph),
+) -> Result<GraphClient, UnavailableGraph> {
+    loop {
+        match shared_graph_client(config).await {
+            Err(failed @ UnavailableGraph::Failed(_)) => {
+                warn!(fetcher, "graph client could not be built; retrying");
+                on_failure(failed);
+                tokio::time::sleep(fred_supervisor::RESTART_GAP).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Why no Graph client could be built.

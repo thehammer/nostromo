@@ -118,6 +118,14 @@ Any paired device can ask for the text of any item it can list: item references 
 paired device is yours, and `PushWaiting` already lists them. There is no rate limit on the request (it costs the
 same bounded scan as `PushWaiting`). A revoked device is refused like any other verb.
 
+## Approvals are never enriched
+
+An approval notification (device approvals slice 2, [device-approvals.md](device-approvals.md#push)) is never
+enriched, on any host: it is sent without `mutable-content`, so the extension does not run for it, and
+`push_detail` never returns text for one (`detail::text_for` is `None` for an approval and no text is ever kept for
+it). What `push_detail` returns for an approval is only whether it still waits and, to a device that may answer it,
+the session's tag, which the app uses to open that chat.
+
 ## The socket
 
 The extension opens a one-shot WebSocket with the device token in the `Authorization` header, sends `hello`,

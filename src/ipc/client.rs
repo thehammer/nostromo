@@ -198,6 +198,7 @@ async fn do_connect(path: &Path) -> Result<(SplitReader, SplitWriter, u32)> {
         client_id: client_id.clone(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     write_frame(&mut writer, &serde_json::to_vec(&hello)?).await?;
@@ -205,7 +206,7 @@ async fn do_connect(path: &Path) -> Result<(SplitReader, SplitWriter, u32)> {
     // ── Welcome ───────────────────────────────────────────────────────────────
 
     let welcome_bytes = read_frame(&mut reader).await?;
-    let welcome: ServerMsg = serde_json::from_slice(&welcome_bytes)?;
+    let welcome: ServerMsg = super::codec::decode_frame(&welcome_bytes)?;
     let daemon_pid = match welcome {
         ServerMsg::Welcome {
             protocol_version,
@@ -361,7 +362,7 @@ async fn run_generation(
             frame = read_frame(&mut reader) => {
                 match frame {
                     Ok(bytes) => {
-                        match serde_json::from_slice::<ServerMsg>(&bytes) {
+                        match super::codec::decode_frame::<ServerMsg>(&bytes) {
                             Ok(msg) => {
                                 // Ignore send errors — no subscribers is fine.
                                 let _ = all_msgs_tx.send(msg);

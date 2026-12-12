@@ -57,6 +57,9 @@ public final class DaemonStore: ObservableObject {
 
     /// Fred calendar snapshot. Updated by `fred_state` broadcasts; nil until first broadcast.
     @Published public private(set) var fredCalendar: CalendarSnapshot? = nil
+    /// Fred's Needs you list and per-source states; nil / empty from an older daemon.
+    @Published public private(set) var fredNeedsYou: FredNeedsYouSnapshot? = nil
+    @Published public private(set) var fredSources: [FredSourceStatus] = []
 
     /// Latest Teri todos snapshot. Updated by `teri_state` broadcasts.
     @Published public private(set) var teriTodos: TeriTodosSnapshot? = nil
@@ -151,6 +154,10 @@ public final class DaemonStore: ObservableObject {
     /// host that is gone.
     @Published public private(set) var scopeSelection: HostScope = .all
 
+    /// The last session this device sent a message to (reached Queued or Delivered): host and tag only,
+    /// never text. Kept in `scopeDefaults`; the screenshot offer preselects it.
+    @Published public private(set) var lastSentTarget: SendTarget?
+
     /// Topics the daemon said (`gap`) may have missed updates for this client, by topic name
     /// (`"mother_jobs"`, `"perri"`, ...). A list shows `MissedUpdatesNotice.text` while its topic is
     /// here; `refreshMissedUpdates()` is the pull-to-refresh that clears them.
@@ -223,6 +230,38 @@ public final class DaemonStore: ObservableObject {
         return hosts.count > 1 ? scopeSelection.resolved(against: hosts) : .host(primaryName)
     }
 
+    // MARK: - Screenshot offer (phone-send-screen part 3)
+
+    /// What each host may do with content, the primary included (its own, personal): the table the
+    /// screenshot rule reads. A host never heard from is absent, which the rule reads as work.
+    public func screenshotHostEgress(primaryName: String) -> [String: HostEgress] {
+        hostEgress.merging([primaryName: .personal]) { satellite, _ in satellite }
+    }
+
+    /// This device holds Act, the primary serves pictures, and a personal host is known.
+    public func screenshotActAvailable(primaryName: String) -> Bool {
+        ScreenCaptureEligibility.actAvailable(
+            canAct: deviceActStore.canAct, primaryServesImages: deviceActClient.primaryServesImages,
+            personalHostKnown: hostEntries(primaryName: primaryName).contains { $0.egress == .personal })
+    }
+
+    /// The sessions a screenshot may be sent to (every Mac, whatever the scope on screen), the last one
+    /// sent to first.
+    public func sendDestinations(primaryName: String) -> [SendDestination] {
+        let sections = HostedFocuses.sections(
+            primaryFocuses: [], primarySessions: [:], primaryPR: { _ in (nil, nil) },
+            hostedFocuses: hostedFocuses, hostedSessions: hostedSessions, hostedPerri: hostedPerri,
+            hosts: hostEntries(primaryName: primaryName), scope: .personal)
+        return SendDestinations.list(sections: sections, canAct: deviceActStore.canAct,
+                                     primaryServesImages: deviceActClient.primaryServesImages,
+                                     lastSent: lastSentTarget)
+    }
+
+    /// The chat on screen (or last opened), as a destination target.
+    public var openChatTarget: SendTarget? {
+        hostedChat.map { SendTarget(host: $0.store.host, tag: $0.store.tag) }
+    }
+
     /// What the scope picker offers right now.
     public func scopeOptions(primaryName: String) -> [HostScope] {
         HostScopeOptions.options(for: hostEntries(primaryName: primaryName))
@@ -276,6 +315,21 @@ public final class DaemonStore: ObservableObject {
     /// transport: the phone is a read-only window (B10, Q4), and `WebSocketClient` refuses those
     /// verbs besides. True only for the legacy TCP transport.
     public var canMutate: Bool { client.canMutate }
+
+    /// `Welcome.features` entry (`device_read_safe_v1`) of a primary whose reads for a paired device are
+    /// redacted and capped (`chat_safe`). Routed (satellite) behaviour must not key on it.
+    public static let deviceReadSafeFeature = "device_read_safe_v1"
+
+    /// True when the paired machine's daemon guarantees that every conversation frame it sends this
+    /// device for a session it hosts has been redacted and capped. False from an older daemon (or
+    /// before the first Welcome, and whenever the phone is not connected to that daemon: the transport keeps
+    /// the last Welcome's features after a drop, so the capability follows `connected` (like Send and
+    /// Allow do), including through the quiet-reconnect window. Observable: driven by the published
+    /// `connected` (the transport sets its features before it reports connected, so every change of
+    /// the answer is preceded by a `connected` change). Not used by any screen yet.
+    public var pairedMachineReadsAreSafe: Bool {
+        connected && client.connected && client.features.contains(Self.deviceReadSafeFeature)
+    }
 
     /// Whether anything last-known is on screen. While it is, the tabs keep showing it under a banner
     /// instead of replacing it with "Disconnected".
@@ -417,6 +471,7 @@ public final class DaemonStore: ObservableObject {
                                              clock: clock, credential: actCredential)
         self.scopeDefaults = scopeDefaults
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
+        self.lastSentTarget = LastSendStore.load(from: scopeDefaults)
         bind()
         hydrateFromCache()
     }
@@ -566,6 +621,8 @@ public final class DaemonStore: ObservableObject {
                     self?.motherPeeks    = [:]
                     self?.fredMailbox    = nil
                     self?.fredCalendar   = nil
+                    self?.fredNeedsYou   = nil
+                    self?.fredSources    = []
                     self?.teriTodos      = nil
                     self?.withheldTopics = []
                     self?.withheldReasons = [:]
@@ -697,6 +754,8 @@ public final class DaemonStore: ObservableObject {
         motherPeeks = [:]
         fredMailbox = nil
         fredCalendar = nil
+        fredNeedsYou = nil
+        fredSources = []
         teriTodos = nil
         withheldTopics = []
         withheldReasons = [:]
@@ -710,6 +769,8 @@ public final class DaemonStore: ObservableObject {
         lastKnownAt = nil
         scopeSelection = .all
         scopeDefaults.removeObject(forKey: Self.scopeDefaultsKey)
+        lastSentTarget = nil
+        LastSendStore.clear(from: scopeDefaults)
     }
 
     // MARK: - Message handling
@@ -914,9 +975,11 @@ public final class DaemonStore: ObservableObject {
             // over the backplane transport, whatever arrives.
             break
 
-        case .fredState(let mailbox, let calendar):
+        case .fredState(let mailbox, let calendar, let needsYou, let sources):
             fredMailbox  = mailbox
             fredCalendar = calendar
+            fredNeedsYou = needsYou
+            fredSources  = sources ?? []
             // Real data arriving means the daemon is no longer withholding it.
             withheldTopics.remove("fred")
 
@@ -1209,6 +1272,12 @@ extension DaemonStore {
         }
     }
 
+    /// The system is short of memory: the chats kept off screen let go of their pictures (tray and
+    /// retry bytes). The chat on screen keeps its tray.
+    public func memoryPressure() {
+        for kept in retainedActions { kept.dropPictureBytes() }
+    }
+
     /// The screen locked (`protectedDataWillBecomeUnavailableNotification`): the Act session ends.
     public func protectedDataWillBecomeUnavailable() {
         actSession.protectedDataWillBecomeUnavailable()
@@ -1253,12 +1322,23 @@ extension DaemonStore {
             .sink { [weak actions] phase, gate in
                 actions?.update(chatCurrent: phase == .live, gateOpen: gate)
             }
+        let imagesFeed = created.$deviceImageLimits
+            .sink { [weak actions] limits in actions?.update(imageLimits: limits) }
         let turnsFeed = created.$turns
             .sink { [weak actions] turns in actions?.reconcile(turns: turns) }
         let gate = created.$approvalsGate
             .dropFirst()
             .sink { [weak self] gate in self?.approvalGates["\(host)|\(tag)"] = gate }
-        hostedChat = (created, actions, [link, feed, turnsFeed, gate])
+        // A message reaching Queued or Delivered makes this the last session sent to (host and tag only).
+        var reach = SendReach(existing: actions.messages)
+        let sent = actions.$messages
+            .sink { [weak self] messages in
+                guard reach.reached(messages) else { return }
+                let target = SendTarget(host: host, tag: tag)
+                self?.lastSentTarget = target
+                if let defaults = self?.scopeDefaults { LastSendStore.save(target, to: defaults) }
+            }
+        hostedChat = (created, actions, [link, feed, imagesFeed, turnsFeed, gate, sent])
         return (created, actions)
     }
 

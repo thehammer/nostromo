@@ -9,6 +9,11 @@
 // socket when it is cancelled, which is how `PushDetailFetcher`'s deadline ends it.
 //
 // It cannot bring the WireGuard tunnel up: with the tunnel down the connect simply fails.
+//
+// TLS (T3): a credential with a pin is fetched over `wss://` with that pin, never plaintext; a key
+// mismatch, a 426, a 4001 or a 4002 is just a failed fetch (the notification keeps its own text) and
+// never changes the credential. The caller passes the Keychain item's CURRENT token, read fresh for
+// this push; never a rotation's previous token.
 
 import Foundation
 
@@ -26,15 +31,23 @@ public struct WebSocketPushDetailTransport: PushDetailTransport {
     private let host: String
     private let port: UInt16
     private let token: String
+    private let pin: ServerPin?
 
-    public init(host: String, port: UInt16, token: String) {
+    /// `pin`: the credential's; `wss://` pinned when set, `ws://` only for a pinless credential.
+    public init(host: String, port: UInt16, token: String, pin: ServerPin?) {
         self.host = host
         self.port = port
         self.token = token
+        self.pin = pin
+    }
+
+    /// From the credential as the Keychain holds it now: its current token and its pin.
+    public init(host: String, port: UInt16, credential: DeviceCredential) {
+        self.init(host: host, port: port, token: credential.token, pin: credential.serverPin)
     }
 
     public func request(itemRef: String) async throws -> Data {
-        let channel = try WebSocketChannel(host: host, port: port, bearer: token,
+        let channel = try WebSocketChannel(host: host, port: port, bearer: token, pin: pin,
                                            maximumMessageSize: PushDetailWire.maxFrameBytes)
         return try await withTaskCancellationHandler {
             channel.resume()

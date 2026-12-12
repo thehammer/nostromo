@@ -1,0 +1,49 @@
+{
+  "card": {
+    "agent": {
+      "name": "Cody"
+    },
+    "card_digest": "AcDxarx6L4UQAs_Ih3Uu-Cu75VgNjH8iRcAjjsmRc6c",
+    "card_id": "YKvy8zQUPR1DtkGAuDVuppa-OBpuq2bpTvJrEZGtBeQ",
+    "created_at_ms": 1733400000000,
+    "cwd": "/Users/rivera/Code/blog",
+    "deadline_at_ms": 1733400900000,
+    "deny_only": null,
+    "description": "List the files",
+    "display": {
+      "command_count": 1,
+      "invisible_count": 0,
+      "lines": [
+        {
+          "kind": "command",
+          "number": 1,
+          "segments": [
+            {
+              "kind": "plain",
+              "text": "echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+          ]
+        }
+      ],
+      "non_ascii_count": 0,
+      "unparsed": false
+    },
+    "display_name": "Bash",
+    "extras": [
+      {
+        "name": "k",
+        "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "mcp": null,
+    "nonce": "AAECAwQFBgcICQoLDA0ODw",
+    "preview": null,
+    "reason_kind": "ask_rule",
+    "stall_id": "YKvy8zQUPR1DtkGA",
+    "text_omitted": false,
+    "tool_kind": "bash",
+    "tool_name": "Bash"
+  },
+  "deny_only": null,
+  "digest": "AcDxarx6L4UQAs_Ih3Uu-Cu75VgNjH8iRcAjjsmRc6c"
+}

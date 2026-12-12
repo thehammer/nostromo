@@ -24,7 +24,7 @@ use super::device_approvals::DeviceApprovalsSwitch;
 use super::devices::{DeviceKind, Egress, SatelliteAdmin};
 use super::peer::SensitiveTags;
 use super::protocol::{FocusMeta, ServerMsg};
-use super::uplink::{device_approval_gate, Forwarder, UplinkRelay};
+use super::uplink::{device_approval_gate, focus_approvals_open, Forwarder, UplinkRelay};
 use crate::approvals::device::ApprovalsGate;
 
 const TAG: &str = "cody-b";
@@ -393,4 +393,118 @@ mod sharing {
         let g = gate_over(&h).with(Egress::Work, true, &["admin-portal"]);
         assert_eq!(g.gate(), ApprovalsGate::FocusClosed);
     }
+}
+
+// ── the focus part of the gate is the same rule, not a copy ──────────────────
+
+impl Gate {
+    fn focus_at(&self, tag: &str) -> ApprovalsGate {
+        focus_approvals_open(&self.relay, &self.forwarder, tag)
+    }
+}
+
+/// For one gate: the focus-only function says `focus`; the device gate says
+/// `device`; and the device gate is open exactly when the focus is open and the
+/// device is accepted (`accepted`).
+fn assert_split(
+    name: &str,
+    g: &Gate,
+    tag: &str,
+    accepted: bool,
+    focus: ApprovalsGate,
+    device: ApprovalsGate,
+) {
+    let f = g.focus_at(tag);
+    let d = g.at(tag);
+    assert_eq!(f, focus, "{name}: focus gate");
+    assert_eq!(d, device, "{name}: device gate");
+    assert_eq!(
+        d == ApprovalsGate::Open,
+        f == ApprovalsGate::Open && accepted,
+        "{name}: the two disagree about when a card is shown"
+    );
+}
+
+#[test]
+fn the_focus_gate_and_the_device_gate_agree_on_every_closed_step() {
+    use ApprovalsGate::{FocusClosed, NotAccepted, Open, SwitchedOff};
+    assert_split("all open", &Gate::open(), TAG, true, Open, Open);
+    assert_split(
+        "work",
+        &Gate::open().with(Egress::Work, true, &["admin-portal"]),
+        TAG,
+        true,
+        FocusClosed,
+        FocusClosed,
+    );
+    let g = Gate::open();
+    g.switch.configure(false, None);
+    assert_split("switch off", &g, TAG, true, SwitchedOff, SwitchedOff);
+    let g = Gate::open();
+    g.roster(vec![]);
+    assert_split("device not accepted", &g, TAG, false, Open, NotAccepted);
+    let g = Gate::open();
+    g.tags.mark_tag(TAG);
+    assert_split("sensitive", &g, TAG, true, FocusClosed, FocusClosed);
+    assert_split(
+        "protected repository",
+        &Gate::open().with(Egress::Personal, true, &["blog"]),
+        TAG,
+        true,
+        FocusClosed,
+        FocusClosed,
+    );
+    assert_split(
+        "no transcripts shared",
+        &Gate::open().with(Egress::Personal, false, &["admin-portal"]),
+        TAG,
+        true,
+        FocusClosed,
+        FocusClosed,
+    );
+    assert_split(
+        "unknown focus",
+        &Gate::open(),
+        "cody-unknown",
+        true,
+        FocusClosed,
+        FocusClosed,
+    );
+    let g = Gate::open();
+    g.relay.set_focus_gate(TAG, false).unwrap();
+    assert_split("per-focus switch", &g, TAG, true, FocusClosed, FocusClosed);
+    assert_split("the other focus", &g, OTHER_TAG, true, Open, Open);
+    let g = Gate::open();
+    g.tags.mark_network_driven(TAG);
+    assert_split("network-steered", &g, TAG, true, FocusClosed, FocusClosed);
+}
+
+#[test]
+fn the_focus_gate_says_nothing_about_the_device_and_the_device_step_keeps_its_place() {
+    use ApprovalsGate::{FocusClosed, NotAccepted, Open, SwitchedOff};
+    // Switch off and nobody accepted: both say the switch.
+    let g = Gate::open();
+    g.switch.configure(false, None);
+    g.roster(vec![]);
+    assert_split(
+        "switch and device",
+        &g,
+        TAG,
+        false,
+        SwitchedOff,
+        SwitchedOff,
+    );
+    // Nobody accepted and the focus closed: the focus function says the focus,
+    // the device function says the device (step 3 comes before 4).
+    let g = Gate::open();
+    g.roster(vec![]);
+    g.relay.set_focus_gate(TAG, false).unwrap();
+    assert_split("device and focus", &g, TAG, false, FocusClosed, NotAccepted);
+    // A stranger: the focus is open, the stranger is not accepted.
+    let g = Gate::open();
+    assert_eq!(g.focus_at(TAG), Open);
+    assert_eq!(
+        device_approval_gate(&g.relay, &g.forwarder, TAG, "dev-stranger"),
+        NotAccepted
+    );
 }

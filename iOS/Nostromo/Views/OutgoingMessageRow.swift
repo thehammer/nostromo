@@ -22,13 +22,29 @@ struct OutgoingMessageRow: View {
     var body: some View {
         let controls = OutgoingRow.controls(for: message, canRetry: actions.canRetry(message))
         VStack(alignment: .trailing, spacing: 4) {
-            HStack {
-                Spacer(minLength: 40)
-                Text(message.text)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.15))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            if !message.images.isEmpty {
+                HStack(spacing: 6) {
+                    Spacer(minLength: 40)
+                    ForEach(Array(message.images.enumerated()), id: \.offset) { _, image in
+                        Image(decorative: image.thumbnail, scale: 1)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(height: 56)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+            // A message that is only pictures has no bubble.
+            if !(message.text == ActCopy.imageOnlyText && !message.images.isEmpty) {
+                HStack {
+                    Spacer(minLength: 40)
+                    Text(message.text)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(0.15))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
             }
             HStack(spacing: 8) {
                 Text(actions.statusText(for: message))
@@ -58,6 +74,8 @@ struct OutgoingMessageRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(message.images.isEmpty ? "" : ImageTrayWords.rowLabel(
+            count: message.images.count, status: actions.statusText(for: message)))
         .onChange(of: message.state) { _, _ in
             AccessibilityNotification.Announcement(actions.statusText(for: message)).post()
         }
@@ -67,6 +85,8 @@ struct OutgoingMessageRow: View {
         } message: {
             Text(ActCopy.discardMayHaveReached(actions.host))
         }
+        // The dialog covers the chat: an approval card under it is not being read.
+        .chatCover(confirmingDismiss)
     }
 
     private var isNotSent: Bool {

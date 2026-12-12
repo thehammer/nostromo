@@ -142,6 +142,7 @@ fn setup_with(
             publish_topics: None,
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
+            pin: None,
         },
         phi_repos: phi.unwrap_or_else(|| vec!["admin-portal".into(), "referral-monitor".into()]),
     }
@@ -580,6 +581,7 @@ impl<'k> Signer<'k> {
             tag: tag.into(),
             text: text.into(),
             proof: self.proof("send", host, tag, text.as_bytes(), &id, at_ms),
+            images: vec![],
         }
     }
 
@@ -906,6 +908,7 @@ impl RawSat {
                 client_id: format!("raw-{host}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: host.to_string(),
                     egress,

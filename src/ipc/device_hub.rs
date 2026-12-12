@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -18,7 +20,7 @@ use super::devices::{
     ActGrantError, ConfirmOutcome, DeviceKind, DeviceRegistry, Egress, PairRefusedReason,
     RevokeError, RevokedBy, SatelliteAdmin, Secret,
 };
-use super::pairing::{CheckAnswer, PairingTable};
+use super::pairing::{CheckAnswer, PairingTable, RotationClass, RotationRefused};
 use super::peer::PeerTrust;
 use super::protocol::{ClientMsg, ServerMsg};
 use super::router::Router;
@@ -96,11 +98,19 @@ impl HubCell {
     }
 }
 
+/// See [`DeviceHub::set_admission_gate`].
+pub type AdmissionGate =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 pub struct DeviceHub {
     registry: Arc<DeviceRegistry>,
     pairing: Mutex<PairingTable>,
     /// Live connections per device id.
     conns: Mutex<HashMap<String, usize>>,
+    /// The build each connected device reported in its `Hello`, validated;
+    /// in memory only, forgotten when its last connection ends. Information
+    /// only (see `client_build`).
+    client_builds: Mutex<HashMap<String, super::client_build::ClientBuild>>,
     pair_host: String,
     ws_port: u16,
     broadcast: OnceLock<broadcast::Sender<ServerMsg>>,
@@ -125,6 +135,99 @@ pub struct DeviceHub {
     /// milliseconds so it also rises across restarts. The lock makes the
     /// sequence order match the order the registry was read in.
     roster_seq: Mutex<u64>,
+    /// The listener's bound address, set once it is bound (`set_bound`): what
+    /// the watch address list is built from. Unset: `pair_host` alone.
+    bound: OnceLock<std::net::SocketAddr>,
+    /// Watch-pairing requests by phone: ids seen (a replayed proof is refused)
+    /// and the request times (a rate limit).
+    pair_watch: Mutex<PairWatchState>,
+    /// The cards this primary itself passed through the wrist rule for a
+    /// watch, per open watch attach (by the attach's router key): what a
+    /// watch's Allow is checked against before it is forwarded (see
+    /// [`Self::wrist_passed`]).
+    wrist_passes: Mutex<HashMap<String, WristPasses>>,
+    /// The listener's TLS, once the identity is loaded (`ipc::tls`).
+    tls: OnceLock<Arc<super::tls::TlsState>>,
+    /// Test only: awaited by `run_paired` between the upgrade's token check and
+    /// its subscription to registry changes (see [`Self::set_admission_gate`]).
+    admission_gate: OnceLock<AdmissionGate>,
+    /// `[devices] require_tls`: refuse plaintext from the network (426).
+    require_tls: std::sync::atomic::AtomicBool,
+    /// Tests only: judge a loopback peer as if it came from the network.
+    loopback_is_network: std::sync::atomic::AtomicBool,
+    /// Token rotation requests per device id (the rate limit), in memory.
+    rotate_hits: Mutex<HashMap<String, std::collections::VecDeque<Instant>>>,
+}
+
+/// Token rotation requests one device may make in [`ROTATE_WINDOW`].
+pub const ROTATE_LIMIT: usize = 5;
+pub const ROTATE_WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// Every reason a token rotation is refused with, in the order the checks run
+/// (THE WIRE §5.2; `tests/fixtures/tls/rotate-refusal-reasons.json`).
+pub const ROTATE_REFUSALS: [&str; 9] = [
+    "tls_required",
+    "token_not_current",
+    "rate_limited",
+    "proof_required",
+    "bad_proof",
+    "code_invalid",
+    "code_expired",
+    "issuer_not_secure",
+    ROTATE_NOT_PERMITTED,
+];
+
+/// A rotation refused for any other reason (record not active, a kind that
+/// cannot rotate, a save that failed).
+const ROTATE_NOT_PERMITTED: &str = "not_permitted";
+
+/// A device's or satellite's request to rotate its own token, as the
+/// connection that carries it knows it.
+#[derive(Debug, Clone, Copy)]
+pub struct RotateRequest<'a> {
+    pub request_id: &'a str,
+    pub device_id: &'a str,
+    /// `devices::hash_token` of the token this connection was admitted with.
+    pub admitted_token_hash: &'a str,
+    /// The connection is TLS.
+    pub secure: bool,
+    /// Never logged, echoed or kept after the check.
+    pub code: &'a str,
+    pub proof: Option<&'a str>,
+}
+
+/// The most card digests one watch attach remembers as passed; the oldest
+/// goes first.
+const MAX_WRIST_PASSES: usize = 256;
+
+/// What one watch attach was served as Allow-able.
+struct WristPasses {
+    device_id: String,
+    host: String,
+    /// `(card id, card digest)`, oldest first.
+    cards: std::collections::VecDeque<(String, String)>,
+}
+
+#[derive(Default)]
+struct PairWatchState {
+    seen: HashMap<(String, String), Instant>,
+    hits: HashMap<String, std::collections::VecDeque<Instant>>,
+    /// Refusals written to Device activity, per phone: bounded so a copied
+    /// token sending bad requests cannot push other lines out of the log.
+    logged_refusals: HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+/// Watch-pairing requests one phone may make a minute.
+const PAIR_WATCH_PER_MINUTE: usize = 6;
+/// How long a used proof id is remembered (more than twice its 60 s life).
+const PAIR_WATCH_SEEN_TTL: Duration = Duration::from_secs(150);
+
+/// A watch that redeemed its code over HTTP. The token is the response's only
+/// appearance and never printed (`Secret`).
+pub struct WatchPaired {
+    pub device_id: String,
+    pub token: Secret,
+    pub name: String,
 }
 
 /// One live connection of a device: an id (for removal) and where to write.
@@ -164,6 +267,11 @@ impl Drop for ConnGuard {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     conns.remove(&self.device_id);
+                    self.hub
+                        .client_builds
+                        .lock()
+                        .unwrap()
+                        .remove(&self.device_id);
                 }
             }
         }
@@ -208,6 +316,7 @@ impl DeviceHub {
             registry,
             pairing: Mutex::new(PairingTable::new(pairing_ttl)),
             conns: Mutex::new(HashMap::new()),
+            client_builds: Mutex::new(HashMap::new()),
             pair_host,
             ws_port,
             broadcast: OnceLock::new(),
@@ -219,11 +328,227 @@ impl DeviceHub {
             report_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
+            bound: OnceLock::new(),
+            pair_watch: Mutex::new(PairWatchState::default()),
+            wrist_passes: Mutex::new(HashMap::new()),
+            tls: OnceLock::new(),
+            admission_gate: OnceLock::new(),
+            require_tls: std::sync::atomic::AtomicBool::new(false),
+            loopback_is_network: std::sync::atomic::AtomicBool::new(false),
+            rotate_hits: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Serve TLS on the listener with this identity (the first call wins).
+    /// Test only: make every paired connection wait on `gate` after the
+    /// upgrade admitted its token and before it subscribes to registry changes,
+    /// so a test can change the registry in exactly that window. The first call
+    /// wins.
+    #[doc(hidden)]
+    pub fn set_admission_gate(&self, gate: AdmissionGate) {
+        let _ = self.admission_gate.set(gate);
+    }
+
+    /// Wait for the test gate, if one is set.
+    pub(super) async fn admission_gate(&self) {
+        if let Some(gate) = self.admission_gate.get() {
+            gate().await;
+        }
+    }
+
+    pub fn set_tls(&self, state: Arc<super::tls::TlsState>) {
+        let _ = self.tls.set(state);
+    }
+
+    /// The listener's TLS, when the identity is loaded.
+    pub fn tls(&self) -> Option<Arc<super::tls::TlsState>> {
+        self.tls.get().cloned()
+    }
+
+    /// `[devices] require_tls`: refuse plaintext from the network with 426.
+    pub fn set_require_tls(&self, on: bool) {
+        self.require_tls.store(on, Ordering::SeqCst);
+    }
+
+    pub fn require_tls(&self) -> bool {
+        self.require_tls.load(Ordering::SeqCst)
+    }
+
+    /// Tests only: treat a loopback peer as a network one, so the refusal of
+    /// plaintext under `require_tls` can be seen from 127.0.0.1.
+    #[cfg(feature = "test-support")]
+    pub fn treat_loopback_as_network(&self) {
+        self.loopback_is_network.store(true, Ordering::SeqCst);
+    }
+
+    /// Must a plaintext connection from `ip` be refused (426)? Only with
+    /// `require_tls` on, and never from loopback (`127.0.0.0/8`, `::1`).
+    pub fn refuses_plaintext_from(&self, ip: std::net::IpAddr) -> bool {
+        let loopback = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(v6.is_loopback(), |v4| v4.is_loopback()),
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        };
+        self.require_tls() && (!loopback || self.loopback_is_network.load(Ordering::SeqCst))
+    }
+
+    /// The pin (`sha256/…`) of the loaded identity.
+    pub fn tls_pin(&self) -> Option<String> {
+        self.tls.get().map(|t| t.identity().pin().to_string())
+    }
+
+    /// The pairing link: `fp=` carries the pin (without `sha256/`) when the
+    /// identity is loaded; `v` stays 1 (older apps ignore unknown keys).
+    fn pair_link(&self, code: &str) -> (String, Option<String>) {
+        let mut url = format!(
+            "nostromo://pair?v=1&host={}&port={}&code={}",
+            self.pair_host, self.ws_port, code
+        );
+        let identity = self.tls.get().map(|t| t.identity());
+        if let Some(id) = &identity {
+            let fp = id.pin().trim_start_matches("sha256/");
+            url.push_str(&format!("&fp={fp}"));
+        }
+        (url, identity.map(|id| id.fingerprint().to_string()))
+    }
+
+    /// Record that the watch attach `conn_key` (of `device_id` to `host`) was
+    /// served these cards as Allow-able, each having passed
+    /// [`card_fits_a_wrist`](crate::approvals::device::card_fits_a_wrist) here.
+    /// Kept until [`Self::forget_wrist_passes`] (the attach's lease ends).
+    pub fn note_wrist_passes(
+        &self,
+        conn_key: &str,
+        device_id: &str,
+        host: &str,
+        passed: Vec<(String, String)>,
+    ) {
+        if passed.is_empty() {
+            return;
+        }
+        let mut all = self.wrist_passes.lock().unwrap();
+        let entry = all
+            .entry(conn_key.to_string())
+            .or_insert_with(|| WristPasses {
+                device_id: device_id.to_string(),
+                host: host.to_string(),
+                cards: Default::default(),
+            });
+        for card in passed {
+            if entry.cards.contains(&card) {
+                continue;
+            }
+            if entry.cards.len() >= MAX_WRIST_PASSES {
+                entry.cards.pop_front();
+            }
+            entry.cards.push_back(card);
+        }
+    }
+
+    /// The watch attach `conn_key` is closed: nothing it was served may be
+    /// Allowed any more.
+    pub fn forget_wrist_passes(&self, conn_key: &str) {
+        self.wrist_passes.lock().unwrap().remove(conn_key);
+    }
+
+    /// Did one of `device_id`'s open attaches to `host` serve it the card
+    /// `card_id` with `card_digest` as Allow-able?
+    pub fn wrist_passed(
+        &self,
+        device_id: &str,
+        host: &str,
+        card_id: &str,
+        card_digest: &str,
+    ) -> bool {
+        self.wrist_passes.lock().unwrap().values().any(|p| {
+            p.device_id == device_id
+                && p.host == host
+                && p.cards
+                    .iter()
+                    .any(|(id, digest)| id == card_id && digest == card_digest)
+        })
+    }
+
+    /// Record the listener's bound address (the first call wins).
+    pub fn set_bound(&self, bound: std::net::SocketAddr) {
+        let _ = self.bound.set(bound);
+    }
+
+    /// The port devices are told to connect to.
+    pub fn ws_port(&self) -> u16 {
+        self.ws_port
+    }
+
+    /// What a watch should try, in order (see `watch_http::watch_addresses`).
+    pub fn watch_addresses(&self) -> Vec<String> {
+        super::watch_http::watch_addresses(
+            &self.pair_host,
+            self.bound.get().map(|b| b.ip()),
+            &super::watch_http::interface_ips(),
+        )
+    }
+
+    /// Redeem a code over the HTTP watch path: the device is **always** a
+    /// watch. The issuer (the phone's connection, or the Mac that started an
+    /// unlocked code) is told `device_pair_outcome` with `kind: "watch"`.
+    /// `secure`: the request arrived over TLS (the token is then secured).
+    pub fn pair_watch_http(
+        &self,
+        code: &str,
+        secure: bool,
+    ) -> Result<WatchPaired, PairRefusedReason> {
+        let taken = self
+            .pairing
+            .lock()
+            .unwrap()
+            .take_watch(code, Instant::now())?;
+        let redeemed = match self.registry.redeem_with_transport(
+            super::devices::WATCH_NAME,
+            DeviceKind::Watch,
+            None,
+            None,
+            None,
+            secure,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("could not save a new device: {e:#}");
+                taken.notify_failed();
+                return Err(PairRefusedReason::Invalid);
+            }
+        };
+        taken.notify_paired(&redeemed.name, false);
+        if let Some(phone) = taken.watch_for() {
+            self.log_watch_activity(phone, "", super::act::ActivityKind::AddedWatch, None);
+        }
+        info!(device = %redeemed.device_id, kind = ?DeviceKind::Watch, "device paired");
+        self.broadcast_devices();
+        Ok(WatchPaired {
+            device_id: redeemed.device_id,
+            token: Secret(redeemed.token),
+            name: redeemed.name,
         })
     }
 
     pub fn registry(&self) -> &Arc<DeviceRegistry> {
         &self.registry
+    }
+
+    /// A bearer token presented to the listener (see
+    /// `DeviceRegistry::present`); a change the devices list shows is
+    /// broadcast.
+    pub fn present_token(
+        &self,
+        token: &str,
+        secure: bool,
+        peer: Option<std::net::IpAddr>,
+    ) -> super::devices::TokenCheck {
+        let presented = self.registry.present(token, Utc::now(), secure, peer);
+        if presented.changed {
+            self.broadcast_devices();
+        }
+        presented.check
     }
 
     /// The host table and routed-request table for satellite uplinks.
@@ -249,6 +574,19 @@ impl DeviceHub {
     /// Record an authenticated connection of `device_id`, unless it already
     /// has `max` sockets open.
     pub fn try_connected(self: &Arc<Self>, device_id: &str, max: usize) -> Option<ConnGuard> {
+        self.try_connected_over(device_id, max, None)
+    }
+
+    /// [`Self::try_connected`], recording how the connection arrived
+    /// (`last_transport`, over TLS when `secure`) once it is admitted under
+    /// the cap and before the connect's touch writes it with `last_seen_at`.
+    /// A connection refused at the cap records nothing.
+    pub fn try_connected_over(
+        self: &Arc<Self>,
+        device_id: &str,
+        max: usize,
+        secure: Option<bool>,
+    ) -> Option<ConnGuard> {
         {
             let mut conns = self.conns.lock().unwrap();
             let n = conns.entry(device_id.to_string()).or_insert(0);
@@ -256,6 +594,10 @@ impl DeviceHub {
                 return None;
             }
             *n += 1;
+        }
+        if let Some(secure) = secure {
+            self.registry
+                .note_transport(device_id, super::devices::LastTransport::of(secure));
         }
         Some(self.connected_guard(device_id))
     }
@@ -282,8 +624,37 @@ impl DeviceHub {
 
     fn devices_msg(&self) -> ServerMsg {
         let conns = self.conns.lock().unwrap();
-        let (devices, hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let (mut devices, mut hosts) = self.registry.summaries(|id| conns.contains_key(id));
+        let builds = self.client_builds.lock().unwrap();
+        for d in devices.iter_mut().chain(hosts.iter_mut()) {
+            d.client_build = d.connected.then(|| builds.get(&d.id).cloned()).flatten();
+        }
         ServerMsg::Devices { devices, hosts }
+    }
+
+    /// Remember the build `device_id` said it is in its `Hello` (already
+    /// validated by the decoder); `None` forgets an earlier one.
+    pub fn note_client_build(
+        &self,
+        device_id: &str,
+        build: Option<super::client_build::ClientBuild>,
+    ) {
+        let mut builds = self.client_builds.lock().unwrap();
+        let before = match &build {
+            Some(b) => builds.insert(device_id.to_string(), b.clone()),
+            None => builds.remove(device_id),
+        };
+        drop(builds);
+        // A Hello that changes nothing (most do: an older app reports none)
+        // sends no extra `devices` frame.
+        if before != build {
+            self.broadcast_devices();
+        }
+    }
+
+    /// The build a connected device reported, if it did.
+    pub fn client_build_of(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_builds.lock().unwrap().get(device_id).cloned()
     }
 
     pub fn broadcast_devices(&self) {
@@ -318,7 +689,8 @@ impl DeviceHub {
         }
     }
 
-    /// Redeem a code: the one thing that uses it up.
+    /// Redeem a code: the one thing that uses it up. `secure`: the pairing
+    /// socket is TLS (the new token is then secured).
     pub fn pair(
         &self,
         socket: u64,
@@ -326,6 +698,7 @@ impl DeviceHub {
         name: &str,
         kind: DeviceKind,
         replace: bool,
+        secure: bool,
     ) -> ServerMsg {
         let taken =
             self.pairing
@@ -342,12 +715,13 @@ impl DeviceHub {
         } else {
             name
         };
-        let redeemed = match self.registry.redeem_with_egress(
+        let redeemed = match self.registry.redeem_with_transport(
             proposed,
             kind,
             taken.admin,
             taken.egress,
             taken.matched_device.as_deref(),
+            secure,
         ) {
             Ok(r) => r,
             Err(e) => {
@@ -388,6 +762,126 @@ impl DeviceHub {
         }
     }
 
+    /// A device's or satellite's own token rotation (THE WIRE §5): a
+    /// re-authentication that keeps the record. The checks run in order and
+    /// the first that fails answers, with nothing changed on disk:
+    /// TLS; the connection's token is still current; the rate limit; on a
+    /// record holding an Act grant, a proof by its Act key (before the code,
+    /// so a bad proof never uses one up); a fresh pairing code of the
+    /// record's class; from a secure issuer. On success the code is used up,
+    /// its issuer is told `secured`, and the record gets a pending token
+    /// (promoted at its first use over TLS). The answer goes to the asking
+    /// connection only; neither the code nor the token is ever logged.
+    pub fn rotate_token_at(
+        &self,
+        req: &RotateRequest<'_>,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> ServerMsg {
+        let outcome = self.rotate_checked(req, now, wall);
+        let reason = match &outcome {
+            Ok(_) => "secured",
+            Err(reason) => reason,
+        };
+        info!(device = %req.device_id, outcome = reason, "device token rotation");
+        match outcome {
+            Ok(token) => ServerMsg::DeviceTokenRotated {
+                request_id: req.request_id.to_string(),
+                token: Secret(token),
+            },
+            Err(reason) => admin_error(req.request_id, reason),
+        }
+    }
+
+    fn rotate_checked(
+        &self,
+        req: &RotateRequest<'_>,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Result<String, &'static str> {
+        if !req.secure {
+            return Err("tls_required");
+        }
+        if !self
+            .registry
+            .is_current_token(req.device_id, req.admitted_token_hash)
+        {
+            return Err("token_not_current");
+        }
+        if !self.rotate_allowed(req.device_id, now) {
+            return Err("rate_limited");
+        }
+        let subject = self
+            .registry
+            .rotation_subject(req.device_id)
+            .ok_or(ROTATE_NOT_PERMITTED)?;
+        let class = if subject.kind.is_phone_or_ipad() {
+            RotationClass::Phone
+        } else if subject.kind.is_satellite() {
+            RotationClass::Satellite {
+                name: &subject.name,
+            }
+        } else {
+            return Err(ROTATE_NOT_PERMITTED);
+        };
+        if let Some(key) = &subject.act_key {
+            let proof = req.proof.ok_or("proof_required")?;
+            let pin = self.tls_pin().ok_or("bad_proof")?;
+            let signed = super::act::proof::rotate_bytes(req.device_id, req.request_id, &pin);
+            let verified = match (key, signed) {
+                (Some(key), Ok(bytes)) => super::act::proof::verify(key, &bytes, proof),
+                _ => false,
+            };
+            if !verified {
+                return Err("bad_proof");
+            }
+        }
+        let taken = self
+            .pairing
+            .lock()
+            .unwrap()
+            .take_for_rotation(req.code, class, now)
+            .map_err(|refused| match refused {
+                RotationRefused::Invalid => "code_invalid",
+                RotationRefused::Expired => "code_expired",
+                RotationRefused::IssuerNotSecure => "issuer_not_secure",
+            })?;
+        match self.registry.rotate_token_at(req.device_id, wall) {
+            Ok(token) => {
+                taken.notify_secured(&subject.name, subject.kind);
+                // `old_token_seen_at` was cleared.
+                self.broadcast_devices();
+                Ok(token)
+            }
+            Err(e) => {
+                warn!(device = %req.device_id, "could not save a token rotation: {e:#}");
+                taken.notify_failed();
+                Err(ROTATE_NOT_PERMITTED)
+            }
+        }
+    }
+
+    /// Count a rotation request of `device_id` at `now`: false when it already
+    /// made [`ROTATE_LIMIT`] in the last [`ROTATE_WINDOW`] (not counted then).
+    fn rotate_allowed(&self, device_id: &str, now: Instant) -> bool {
+        let mut hits = self.rotate_hits.lock().unwrap();
+        hits.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= ROTATE_WINDOW)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let q = hits.entry(device_id.to_string()).or_default();
+        if q.len() >= ROTATE_LIMIT {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
     // ── admin side ────────────────────────────────────────────────────────────
 
     /// Cancel every pairing a connection owns. Called when it goes away.
@@ -395,9 +889,7 @@ impl DeviceHub {
         self.pairing.lock().unwrap().drop_connection(conn_key);
     }
 
-    /// Run a device-admin or `DeviceUnpairSelf` verb for this connection.
-    /// Admin verbs are for local peers only; a network peer's is left for the
-    /// normal refusal path.
+    /// [`Self::dispatch_on`] for a connection that is not TLS.
     pub fn dispatch(
         self: &Arc<Self>,
         msg: &ClientMsg,
@@ -406,6 +898,48 @@ impl DeviceHub {
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
+        self.dispatch_on(msg, trust, ws_device, false, None, conn_key, reply)
+    }
+
+    /// Run a device-admin, `DeviceUnpairSelf` or `DeviceRotateToken` verb for
+    /// this connection. Admin verbs are for local peers only; a network peer's
+    /// is left for the normal refusal path. `secure`: the connection arrived
+    /// over TLS. `admitted_token`: the hash of the token a WebSocket
+    /// connection was admitted with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_on(
+        self: &Arc<Self>,
+        msg: &ClientMsg,
+        trust: PeerTrust,
+        ws_device: Option<&str>,
+        secure: bool,
+        admitted_token: Option<&str>,
+        conn_key: &str,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) -> Dispatched {
+        // A device's or a satellite's own token, never another's.
+        if let ClientMsg::DeviceRotateToken {
+            request_id,
+            code,
+            proof,
+        } = msg
+        {
+            return match (trust, ws_device) {
+                (PeerTrust::Paired | PeerTrust::Satellite { .. }, Some(id)) => {
+                    let req = RotateRequest {
+                        request_id,
+                        device_id: id,
+                        admitted_token_hash: admitted_token.unwrap_or_default(),
+                        secure,
+                        code,
+                        proof: proof.as_deref(),
+                    };
+                    let _ = reply.send(self.rotate_token_at(&req, Instant::now(), Utc::now()));
+                    Dispatched::Handled
+                }
+                _ => Dispatched::NotHandled,
+            };
+        }
         if matches!(msg, ClientMsg::DeviceUnpairSelf) {
             return match (trust, ws_device) {
                 (PeerTrust::Paired, Some(id)) => {
@@ -416,7 +950,7 @@ impl DeviceHub {
             };
         }
         if let PeerTrust::Satellite { admin } = trust {
-            return self.dispatch_satellite(msg, admin, ws_device, conn_key, reply);
+            return self.dispatch_satellite(msg, admin, ws_device, secure, conn_key, reply);
         }
         if trust.is_network() {
             return Dispatched::NotHandled;
@@ -445,6 +979,8 @@ impl DeviceHub {
                     Some(host) => (DeviceKind::Satellite, Some(host.clone())),
                     None => (DeviceKind::Iphone, name_hint.clone()),
                 };
+                // A local admin connection on the primary is a secure issuer:
+                // its codes may secure a paired device.
                 let started = self.pairing.lock().unwrap().start(
                     conn_key,
                     None,
@@ -453,18 +989,18 @@ impl DeviceHub {
                     kind,
                     admin.filter(|_| satellite.is_some()),
                     (*egress).filter(|_| satellite.is_some()),
+                    true,
                     Instant::now(),
                 );
                 self.schedule_expiry();
+                let (server_url, server_fingerprint) = self.pair_link(&started.code);
                 ServerMsg::DevicePairing {
                     request_id: request_id.clone(),
                     pairing_id: started.pairing_id,
-                    server_url: format!(
-                        "nostromo://pair?v=1&host={}&port={}&code={}",
-                        self.pair_host, self.ws_port, started.code
-                    ),
+                    server_url,
                     code: started.code,
                     expires_at: started.expires_at,
+                    server_fingerprint,
                 }
             }
             ClientMsg::DevicePairCancel {
@@ -543,6 +1079,7 @@ impl DeviceHub {
         msg: &ClientMsg,
         snapshot: SatelliteAdmin,
         ws_device: Option<&str>,
+        secure: bool,
         conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
@@ -572,7 +1109,7 @@ impl DeviceHub {
                         if self
                             .registry
                             .kind_of(&target.id)
-                            .is_none_or(|k| k.is_satellite()) =>
+                            .is_none_or(|k| !k.is_device()) =>
                     {
                         admin_error(request_id, revoke_reason(RevokeError::Unknown))
                     }
@@ -600,6 +1137,14 @@ impl DeviceHub {
                 origin,
                 ..
             } if level == SatelliteAdmin::Full => {
+                // A code a satellite relays may secure a paired device only
+                // when the uplink is TLS and the satellite's own token is
+                // secured now: else the code may have crossed the network in
+                // the clear on its way to the Mac that shows it.
+                let issuer_secure = secure
+                    && ws_device
+                        .and_then(|id| self.registry.rotation_subject(id))
+                        .is_some_and(|s| s.token_secured);
                 let started = self.pairing.lock().unwrap().start_capped(
                     conn_key,
                     origin.clone(),
@@ -608,6 +1153,7 @@ impl DeviceHub {
                     DeviceKind::Iphone,
                     None,
                     None,
+                    issuer_secure,
                     Instant::now(),
                 );
                 let Some(started) = started else {
@@ -615,15 +1161,14 @@ impl DeviceHub {
                     return Dispatched::Handled;
                 };
                 self.schedule_expiry();
+                let (server_url, server_fingerprint) = self.pair_link(&started.code);
                 ServerMsg::DevicePairing {
                     request_id: request_id.to_string(),
                     pairing_id: started.pairing_id,
-                    server_url: format!(
-                        "nostromo://pair?v=1&host={}&port={}&code={}",
-                        self.pair_host, self.ws_port, started.code
-                    ),
+                    server_url,
                     code: started.code,
                     expires_at: started.expires_at,
+                    server_fingerprint,
                 }
             }
             // Raising Act on a device is the widest thing an uplink can ask for:
@@ -673,24 +1218,44 @@ impl DeviceHub {
         device_id: &str,
         tx: mpsc::UnboundedSender<ServerMsg>,
     ) -> SenderGuard {
+        let guard = self.attach_quiet_sender(device_id, tx.clone());
+        let _ = tx.send(self.act_state_for(device_id));
+        // A raise that is still open and unconfirmed is offered again: the
+        // operator often raises first and unlocks the phone afterwards.
+        if let Some(offer) = self.act_offer_for(device_id) {
+            let _ = tx.send(offer);
+        }
+        guard
+    }
+
+    /// Keep a sender so what is sent to `device_id` reaches it, without telling
+    /// it anything now: a watch's one HTTP action listens for its own results
+    /// for as long as the guard lives.
+    pub fn attach_quiet_sender(
+        self: &Arc<Self>,
+        device_id: &str,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    ) -> SenderGuard {
         let id = self.sender_ids.fetch_add(1, Ordering::Relaxed);
         self.senders
             .lock()
             .unwrap()
             .entry(device_id.to_string())
             .or_default()
-            .push((id, tx.clone()));
-        let _ = tx.send(self.act_state_for(device_id));
-        // A raise that is still open and unconfirmed is offered again: the
-        // operator often raises first and unlocks the phone afterwards.
-        if let Some(raise) = self.registry.open_offer(device_id, Instant::now()) {
-            let _ = tx.send(offer_msg(raise));
-        }
+            .push((id, tx));
         SenderGuard {
             hub: Arc::clone(self),
             device_id: device_id.to_string(),
             id,
         }
+    }
+
+    /// The offer of a raise still open for `device_id` (the same grant id and
+    /// challenge a connect is given), if any.
+    pub fn act_offer_for(&self, device_id: &str) -> Option<ServerMsg> {
+        self.registry
+            .open_offer(device_id, Instant::now())
+            .map(offer_msg)
     }
 
     /// Send `msg` to every live connection of `device_id`.
@@ -875,15 +1440,20 @@ impl DeviceHub {
     /// record: the id comes from the connection, never from the frame. Every
     /// other peer is left for the normal refusal path.
     pub fn act_dispatch(
-        &self,
+        self: &Arc<Self>,
         msg: &ClientMsg,
         trust: PeerTrust,
         ws_device: Option<&str>,
+        conn_key: &str,
         reply: &mpsc::UnboundedSender<ServerMsg>,
     ) -> Dispatched {
         let (PeerTrust::Paired, Some(device_id)) = (trust, ws_device) else {
             return Dispatched::NotHandled;
         };
+        if let ClientMsg::DeviceActPairWatch { nonce, proof } = msg {
+            self.pair_watch_request(device_id, conn_key, nonce, proof, reply);
+            return Dispatched::Handled;
+        }
         if matches!(
             msg,
             ClientMsg::DeviceActSend { .. }
@@ -892,7 +1462,7 @@ impl DeviceHub {
                 | ClientMsg::DeviceActApprove { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
-            self.act.handle(self, device_id, msg);
+            self.act.handle(&**self, device_id, msg);
             return Dispatched::Handled;
         }
         let ClientMsg::DeviceActConfirm {
@@ -944,6 +1514,182 @@ impl DeviceHub {
             }
         }
         Dispatched::Handled
+    }
+
+    /// An Act phone's signed request for a watch pairing code. Only a phone or
+    /// iPad that holds Act may mint a second, durable device (a stolen phone
+    /// token alone must not), so: standing, Act, shape, signature, freshness
+    /// (60 s), replay, rate; each refusal is a `DeviceActResult` to this
+    /// connection. The code is never logged.
+    fn pair_watch_request(
+        self: &Arc<Self>,
+        device_id: &str,
+        conn_key: &str,
+        nonce: &str,
+        proof: &super::act::ActProof,
+        reply: &mpsc::UnboundedSender<ServerMsg>,
+    ) {
+        use super::act::{proof as act_proof, rules, ActRefusal, ActState};
+        let clock = self.act.clock();
+        let now_ms = clock.wall_ms();
+        let refuse = |reason: ActRefusal| {
+            warn!(device = %device_id, reason = reason.as_str(), "a watch pairing request was refused");
+            self.log_refused_watch_request(device_id, &proof.action_id, reason);
+            let _ = reply.send(ServerMsg::DeviceActResult {
+                action_id: super::act::loggable(&proof.action_id, super::act::LOG_ACTION_ID_MAX),
+                host: String::new(),
+                state: ActState::Refused,
+                reason: Some(reason),
+                at_ms: now_ms,
+                server_time_ms: now_ms,
+                by: None,
+                choice: None,
+            });
+        };
+        if !matches!(
+            self.registry.standing(device_id),
+            Some(super::devices::DeviceStanding::Active)
+        ) {
+            return refuse(ActRefusal::Revoked);
+        }
+        // A watch may hold Act, but only a phone or iPad mints a watch.
+        let holds_act = self
+            .registry
+            .kind_of(device_id)
+            .is_some_and(DeviceKind::is_phone_or_ipad);
+        let Some(key) = self.registry.act_key(device_id).filter(|_| holds_act) else {
+            return refuse(ActRefusal::NotAct);
+        };
+        let nonce_ok = URL_SAFE_NO_PAD
+            .decode(nonce)
+            .is_ok_and(|b| (16..=64).contains(&b.len()));
+        if !act_proof::is_action_id(&proof.action_id) || !nonce_ok {
+            return refuse(ActRefusal::Malformed);
+        }
+        let verified = act_proof::action_bytes(
+            super::act::PAIR_WATCH_WORD,
+            device_id,
+            "",
+            "",
+            &proof.action_id,
+            proof.created_at_ms,
+            &rules::body_sha256(nonce.as_bytes()),
+        )
+        .is_ok_and(|msg| act_proof::verify(&key, &msg, &proof.sig));
+        if !verified {
+            return refuse(ActRefusal::BadProof);
+        }
+        if let Err(reason) = rules::check_fresh_pair_watch(proof.created_at_ms, now_ms) {
+            return refuse(reason);
+        }
+        let refused = {
+            let now = clock.mono();
+            let mut st = self.pair_watch.lock().unwrap();
+            st.seen
+                .retain(|_, at| now.duration_since(*at) < PAIR_WATCH_SEEN_TTL);
+            let key = (device_id.to_string(), proof.action_id.clone());
+            // Spent from here on, whatever the rate check says: a request
+            // refused for rate stays refused and cannot be replayed later.
+            if st.seen.insert(key, now).is_some() {
+                Some(ActRefusal::Malformed)
+            } else {
+                let hits = st.hits.entry(device_id.to_string()).or_default();
+                while hits
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+                {
+                    hits.pop_front();
+                }
+                if hits.len() >= PAIR_WATCH_PER_MINUTE {
+                    Some(ActRefusal::RateLimited)
+                } else {
+                    hits.push_back(now);
+                    None
+                }
+            }
+        };
+        // Refused outside the lock: refusing writes to the log, which takes it.
+        if let Some(reason) = refused {
+            return refuse(reason);
+        }
+        let started = self.pairing.lock().unwrap().start_watch(
+            conn_key,
+            device_id,
+            reply.clone(),
+            Instant::now(),
+        );
+        self.schedule_expiry();
+        info!(device = %device_id, "a watch pairing code was issued");
+        let _ = reply.send(ServerMsg::DeviceWatchPairing {
+            request_id: proof.action_id.clone(),
+            code: started.code,
+            expires_at_ms: started.expires_at.timestamp_millis().max(0) as u64,
+            addresses: self.watch_addresses(),
+            port: self.ws_port,
+            pin: self.tls_pin(),
+        });
+    }
+
+    /// One Device activity line about a phone adding a watch: which phone, what
+    /// (closed words) and when. This primary's log is where it goes: Device
+    /// activity is per Mac, and the primary is the Mac that mints the device.
+    fn log_watch_activity(
+        &self,
+        phone: &str,
+        action_id: &str,
+        kind: super::act::ActivityKind,
+        reason: Option<super::act::ActRefusal>,
+    ) {
+        use super::act::{ActState, ActivityEntry};
+        self.act.log().append(&ActivityEntry {
+            ts: self.act.clock().now_utc(),
+            device_id: super::act::loggable(phone, super::act::LOG_DEVICE_ID_MAX),
+            device_name: self.registry.name_of(phone).unwrap_or_default(),
+            host: String::new(),
+            tag: String::new(),
+            focus_label: None,
+            kind,
+            action_id: super::act::loggable(action_id, super::act::LOG_ACTION_ID_MAX),
+            result: reason.map(|_| ActState::Refused),
+            reason,
+            suppressed: 0,
+            image_count: 0,
+            image_bytes: 0,
+        });
+    }
+
+    /// A refused watch-pairing request, at most [`PAIR_WATCH_PER_MINUTE`] lines
+    /// a minute per phone.
+    fn log_refused_watch_request(
+        &self,
+        phone: &str,
+        action_id: &str,
+        reason: super::act::ActRefusal,
+    ) {
+        let now = self.act.clock().mono();
+        let allowed = {
+            let mut st = self.pair_watch.lock().unwrap();
+            let q = st.logged_refusals.entry(phone.to_string()).or_default();
+            while q
+                .front()
+                .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60))
+            {
+                q.pop_front();
+            }
+            let allowed = q.len() < PAIR_WATCH_PER_MINUTE;
+            if allowed {
+                q.push_back(now);
+            }
+            allowed
+        };
+        if allowed {
+            self.log_watch_activity(
+                phone,
+                action_id,
+                super::act::ActivityKind::RefusedAction,
+                Some(reason),
+            );
+        }
     }
 
     /// Tell every admin client something under no request id.
@@ -1018,6 +1764,40 @@ impl DeviceHub {
     }
 }
 
+/// Who the push engine may tell about a satellite session's held approvals
+/// (device approvals slice 2): exactly who the router would deliver that
+/// session's card to. Weak: the hub owns the engine through its cell.
+pub struct HubApprovalEligibility(pub std::sync::Weak<DeviceHub>);
+
+impl crate::push::ApprovalEligibility for HubApprovalEligibility {
+    fn may_answer(&self, host: &str, device_id: &str) -> bool {
+        use super::act::primary::ActHub;
+        self.0.upgrade().is_some_and(|hub| {
+            ActHub::act_key(&*hub, device_id).is_some() && hub.host_accepts(host, device_id)
+        })
+    }
+
+    fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|hub| hub.router.attached_with_cards(device_id, host, tag))
+    }
+
+    fn session_shared(&self, host: &str, tag: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|hub| hub.router.publishes(host, tag))
+    }
+
+    fn host_settled(&self, host: &str) -> bool {
+        self.0.upgrade().is_some_and(|hub| {
+            hub.router.personal_hosts().iter().any(|h| h == host)
+                && hub.accepted_by_host.lock().unwrap().contains_key(host)
+                && hub.router.has_published(host)
+        })
+    }
+}
+
 impl super::act::primary::ActHub for DeviceHub {
     fn act_key(&self, device_id: &str) -> Option<super::act::proof::PublicKey> {
         self.registry.act_key(device_id)
@@ -1025,6 +1805,10 @@ impl super::act::primary::ActHub for DeviceHub {
 
     fn device_name(&self, device_id: &str) -> Option<String> {
         self.registry.name_of(device_id)
+    }
+
+    fn device_kind(&self, device_id: &str) -> Option<super::devices::DeviceKind> {
+        self.registry.kind_of(device_id)
     }
 
     fn host_accepts(&self, host: &str, device_id: &str) -> bool {
@@ -1037,6 +1821,14 @@ impl super::act::primary::ActHub for DeviceHub {
 
     fn send_to_device(&self, device_id: &str, msg: ServerMsg) {
         DeviceHub::send_to_device(self, device_id, msg)
+    }
+
+    fn wrist_passed(&self, device_id: &str, host: &str, card_id: &str, card_digest: &str) -> bool {
+        DeviceHub::wrist_passed(self, device_id, host, card_id, card_digest)
+    }
+
+    fn client_build(&self, device_id: &str) -> Option<super::client_build::ClientBuild> {
+        self.client_build_of(device_id)
     }
 }
 
@@ -1147,6 +1939,179 @@ mod tests {
         assert!(work_rx.try_recv().is_err());
     }
 
+    // ── the build a device reported in its Hello ─────────────────────────────
+
+    fn phone_build(commit: &str, dirty: bool) -> super::super::client_build::ClientBuild {
+        super::super::client_build::ClientBuild {
+            commit: commit.into(),
+            date: "2026-12-10".into(),
+            dirty,
+        }
+    }
+
+    /// A hub whose `Devices` broadcasts can be read, with a paired iPhone.
+    fn hub_with_phone() -> (
+        tempfile::TempDir,
+        Arc<DeviceHub>,
+        String,
+        broadcast::Receiver<ServerMsg>,
+    ) {
+        let (dir, hub) = hub();
+        let (tx, rx) = broadcast::channel(64);
+        hub.set_broadcast(tx);
+        let phone = hub
+            .registry()
+            .redeem("iPhone", DeviceKind::Iphone, None, None)
+            .unwrap();
+        (dir, hub, phone.device_id, rx)
+    }
+
+    /// The build the most recent `Devices` broadcast gives `device_id`.
+    fn broadcast_build(
+        rx: &mut broadcast::Receiver<ServerMsg>,
+        device_id: &str,
+    ) -> Option<super::super::client_build::ClientBuild> {
+        let mut last = None;
+        while let Ok(m) = rx.try_recv() {
+            if let ServerMsg::Devices { devices, .. } = m {
+                last = Some(devices);
+            }
+        }
+        let devices = last.expect("a Devices broadcast");
+        devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .unwrap_or_else(|| panic!("{device_id} is in the list"))
+            .client_build
+            .clone()
+    }
+
+    #[test]
+    fn a_connected_devices_reported_build_is_carried_in_the_devices_list() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", true)));
+
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            Some(phone_build("81f40b076db1", true))
+        );
+        assert_eq!(
+            hub.client_build_of(&id),
+            Some(phone_build("81f40b076db1", true))
+        );
+    }
+
+    #[test]
+    fn a_connected_device_that_reported_no_build_carries_none() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+
+        hub.note_client_build(&id, None);
+
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+        assert_eq!(hub.client_build_of(&id), None);
+    }
+
+    #[test]
+    fn a_later_hello_without_a_build_forgets_the_earlier_one() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        hub.note_client_build(&id, None);
+
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+        assert_eq!(hub.client_build_of(&id), None);
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_carries_no_build_in_the_list() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            None,
+            "a build is shown for a connected device only"
+        );
+    }
+
+    #[test]
+    fn a_build_is_forgotten_when_the_devices_last_connection_drops() {
+        let (_d, hub, id, mut rx) = hub_with_phone();
+        let first = hub.connected(&id);
+        let second = hub.connected(&id);
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        drop(first);
+        assert_eq!(
+            hub.client_build_of(&id),
+            Some(phone_build("81f40b076db1", false)),
+            "still connected on the other socket"
+        );
+        assert_eq!(
+            broadcast_build(&mut rx, &id),
+            Some(phone_build("81f40b076db1", false))
+        );
+
+        drop(second);
+        assert_eq!(hub.client_build_of(&id), None, "no connection, no build");
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+
+        // Connecting again does not bring the old build back.
+        let _again = hub.connected(&id);
+        assert_eq!(hub.client_build_of(&id), None);
+        assert_eq!(broadcast_build(&mut rx, &id), None);
+    }
+
+    #[test]
+    fn each_device_has_its_own_build() {
+        let (_d, hub, a, mut rx) = hub_with_phone();
+        let b = hub
+            .registry()
+            .redeem("iPad", DeviceKind::Ipad, None, None)
+            .unwrap()
+            .device_id;
+        let _ca = hub.connected(&a);
+        let _cb = hub.connected(&b);
+
+        hub.note_client_build(&a, Some(phone_build("aaaaaaaaaaaa", false)));
+        hub.note_client_build(&b, Some(phone_build("bbbbbbbbbbbb", true)));
+
+        assert_eq!(
+            hub.client_build_of(&a),
+            Some(phone_build("aaaaaaaaaaaa", false))
+        );
+        assert_eq!(
+            hub.client_build_of(&b),
+            Some(phone_build("bbbbbbbbbbbb", true))
+        );
+        assert_eq!(
+            broadcast_build(&mut rx, &a),
+            Some(phone_build("aaaaaaaaaaaa", false))
+        );
+    }
+
+    /// The primary's `ActHub` answer is the hub's own record, so it is what the
+    /// forwarded Act frame carries.
+    #[test]
+    fn the_act_hub_names_the_build_the_device_reported_to_this_primary() {
+        use crate::ipc::act::primary::ActHub;
+        let (_d, hub, id, _rx) = hub_with_phone();
+        let _conn = hub.connected(&id);
+        assert_eq!(ActHub::client_build(&*hub, &id), None);
+
+        hub.note_client_build(&id, Some(phone_build("81f40b076db1", false)));
+
+        assert_eq!(
+            ActHub::client_build(&*hub, &id),
+            Some(phone_build("81f40b076db1", false))
+        );
+        assert_eq!(ActHub::client_build(&*hub, "someone-else"), None);
+    }
+
     #[test]
     fn a_device_connection_cap_counts_and_releases() {
         let (_d, hub) = hub();
@@ -1221,7 +2186,7 @@ mod tests {
         };
         std::fs::create_dir(dir.path().join("devices.json.tmp")).unwrap();
 
-        let reply = hub.pair(7, &started, "Phone", DeviceKind::Iphone, false);
+        let reply = hub.pair(7, &started, "Phone", DeviceKind::Iphone, false, false);
         assert!(matches!(reply, ServerMsg::PairRefused { .. }), "{reply:?}");
         let heard = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await

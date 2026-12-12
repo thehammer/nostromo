@@ -14,6 +14,11 @@ public enum ConnectionNotice: Equatable {
     case unreachable(banner: String, age: String?)
     /// iOS's Local Network permission blocks the address.
     case localNetworkDenied
+    /// The server refuses plaintext: secure this device (`SecurityCopy.secureConnectionNeededBanner`).
+    case secureConnectionNeeded
+    /// The pinned server showed another key (`SecurityCopy.serverKeyChangedBanner`). Never "can't
+    /// reach", never unpaired.
+    case serverKeyChanged(seen: String)
 
     public static let tryNow = "Try now"
 
@@ -32,6 +37,10 @@ public enum ConnectionNotice: Equatable {
             return .unreachable(banner: unreachableBanner, age: isStale ? when.map { "Showing \($0)" } : nil)
         case .localNetworkDenied:
             return .localNetworkDenied
+        case .secureConnectionNeeded:
+            return .secureConnectionNeeded
+        case .serverKeyChanged(let seen):
+            return .serverKeyChanged(seen: seen)
         }
     }
 

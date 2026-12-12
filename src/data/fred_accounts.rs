@@ -466,6 +466,37 @@ pub fn merge_mailboxes(
     }
 }
 
+/// One list of events from every account that has data, sorted by start. A
+/// meeting invited to two accounts is kept once, from the earlier account.
+fn merge_events(
+    parts: &[(&FredAccount, Option<&CalendarSnapshot>)],
+    pick: impl Fn(&CalendarSnapshot) -> &Vec<CalendarEvent>,
+) -> Vec<CalendarEvent> {
+    let mut seen: HashSet<(String, Option<DateTime<Utc>>)> = HashSet::new();
+    let mut events: Vec<CalendarEvent> = Vec::new();
+    for (account, snap) in parts {
+        let Some(snap) = snap.filter(|s| s.updated_at.is_some()) else {
+            continue;
+        };
+        let mut mine = Vec::new();
+        for event in pick(snap) {
+            if let Some(key) = &event.dedupe_key {
+                if seen.contains(&(key.clone(), event.start)) {
+                    continue;
+                }
+                mine.push((key.clone(), event.start));
+            }
+            let mut event = event.clone();
+            event.id = prefixed(&account.label, &event.id);
+            event.account = Some(account.label.clone());
+            events.push(event);
+        }
+        seen.extend(mine);
+    }
+    events.sort_by_key(|e| (e.start, e.end));
+    events
+}
+
 /// One merged Today list from every account, in config order. Pure.
 pub fn merge_calendars(
     now: DateTime<Utc>,
@@ -484,35 +515,15 @@ pub fn merge_calendars(
         })
         .collect();
 
-    // A meeting invited to two accounts is kept once, from the earlier account.
-    let mut seen: HashSet<(String, Option<DateTime<Utc>>)> = HashSet::new();
-    let mut events: Vec<CalendarEvent> = Vec::new();
-    for (account, snap) in parts {
-        let Some(snap) = snap.filter(|s| s.updated_at.is_some()) else {
-            continue;
-        };
-        let mut mine = Vec::new();
-        for event in &snap.events {
-            if let Some(key) = &event.dedupe_key {
-                if seen.contains(&(key.clone(), event.start)) {
-                    continue;
-                }
-                mine.push((key.clone(), event.start));
-            }
-            let mut event = event.clone();
-            event.id = prefixed(&account.label, &event.id);
-            event.account = Some(account.label.clone());
-            events.push(event);
-        }
-        seen.extend(mine);
-    }
-    events.sort_by_key(|e| (e.start, e.end));
+    let events = merge_events(parts, |snap| &snap.events);
+    let pending_invites = merge_events(parts, |snap| &snap.pending_invites);
     let (next, sweater) = next_and_sweater(&events, now);
 
     let c = combine(&views, !events.is_empty());
     CalendarSnapshot {
         stale: c.state == SourceState::Stale,
         events,
+        pending_invites,
         next,
         sweater,
         error: c.error,

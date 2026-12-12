@@ -27,11 +27,13 @@ pub mod authored_pr_verbs;
 pub mod chat_safe;
 pub mod claude_login;
 pub mod client;
+pub mod client_build;
 pub mod codec;
 mod control_scan;
 pub mod decisions;
 pub mod device_approvals;
 pub mod device_hub;
+pub mod device_read;
 pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;
@@ -53,6 +55,7 @@ pub mod sharing_hub;
 pub mod stream_json;
 pub mod task_output;
 pub mod tasks;
+pub mod tls;
 pub mod uplink;
 #[cfg(test)]
 mod uplink_gate_tests;
@@ -60,6 +63,7 @@ pub mod uplink_redact;
 #[cfg(test)]
 mod uplink_sharing_tests;
 pub mod uplink_wire;
+pub mod watch_http;
 pub mod ws;
 
 pub use client::{ConnectionState, DaemonClient};

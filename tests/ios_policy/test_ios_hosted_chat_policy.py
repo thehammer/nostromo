@@ -274,11 +274,15 @@ FOCUS_LIST = os.path.join(VIEWS_DIR, "FocusListView.swift")
 
 COMPOSER_VIEW = os.path.join(VIEWS_DIR, "HostedChatComposer.swift")
 OUTGOING_ROW = os.path.join(VIEWS_DIR, "OutgoingMessageRow.swift")
+IMAGE_TRAY = os.path.join(VIEWS_DIR, "ComposerImageTray.swift")
+ATTACH_BUTTON = os.path.join(VIEWS_DIR, "ComposerAttachButton.swift")
 STALL_CARD = os.path.join(VIEWS_DIR, "ApprovalStallCard.swift")
 APPROVAL_CARD = os.path.join(VIEWS_DIR, "ApprovalCardView.swift")
 APPROVAL_READER = os.path.join(VIEWS_DIR, "ApprovalReaderView.swift")
 UNLOCKED_BAR = os.path.join(VIEWS_DIR, "SendingUnlockedBar.swift")
 GRANT_SHEET = os.path.join(VIEWS_DIR, "ActGrantSheet.swift")
+OFFER_BANNER = os.path.join(VIEWS_DIR, "ScreenshotOfferBanner.swift")
+OFFER_SHEET = os.path.join(VIEWS_DIR, "SendScreenSheet.swift")
 ASK_QUESTION = os.path.join(VIEWS_DIR, "AskQuestionPrompt.swift")
 
 # Phase 2 (Act tier, slice 6) deliberately revises the phase-1 view rules. What stays forbidden in the
@@ -314,7 +318,11 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot"},
-    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking"},
+    "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
+                                "sourceHostLine", "outgoingText"},
+    # The picture tray (Remove is the only control) and the attach button (picture in, never a send).
+    "ComposerImageTray.swift": {"imageTray", "removeImage", "trayProblem", "sourceHostLine"},
+    "ComposerAttachButton.swift": {"attachAvailability", "sendInFlight", "imageLimits", "imageTray", "attach"},
     "OutgoingMessageRow.swift": {"retry", "discard", "statusText", "canRetry", "host"},
     "TranscriptBlocks.swift": set(),
     "AskQuestionPrompt.swift": set(),
@@ -326,14 +334,21 @@ ACTIONS_ALLOWED = {
     "ApprovalReaderView.swift": set(),
     "SendingUnlockedBar.swift": set(),
     "ActGrantSheet.swift": set(),
+    # The screenshot offer's banner and sheet are handed closures and use no `HostedChatActions` at all:
+    # the picture reaches a chat's tray only through the app root's hand-off (NostromoApp.swift, which
+    # test_ios_act_view_rules.py pins), never from these views.
+    "ScreenshotOfferBanner.swift": set(),
+    "SendScreenSheet.swift": set(),
 }
 QUESTION_FILE_FORBIDDEN = re.compile(r"\bHostedChatActions\b|\bactions\b|\.(?:send|stop|retry|discard|confirm|withdraw)\(")
 ACT_VIEW_FILES = {
     "HostedChatView.swift": CHAT_VIEW, "TranscriptBlocks.swift": TRANSCRIPT_BLOCKS,
     "AskQuestionPrompt.swift": ASK_QUESTION, "HostedChatComposer.swift": COMPOSER_VIEW,
     "OutgoingMessageRow.swift": OUTGOING_ROW, "ApprovalStallCard.swift": STALL_CARD,
+    "ComposerImageTray.swift": IMAGE_TRAY, "ComposerAttachButton.swift": ATTACH_BUTTON,
     "ApprovalCardView.swift": APPROVAL_CARD, "ApprovalReaderView.swift": APPROVAL_READER,
     "SendingUnlockedBar.swift": UNLOCKED_BAR, "ActGrantSheet.swift": GRANT_SHEET,
+    "ScreenshotOfferBanner.swift": OFFER_BANNER, "SendScreenSheet.swift": OFFER_SHEET,
 }
 
 
@@ -407,7 +422,20 @@ def question_prompt_violations(source):
 
 
 def transcript_view_violations(source):
-    return ["passes expandableTools"] if "expandableTools" in _strip_line_comments(source) else []
+    """The primary's transcript draws tool calls as `BlockView` always has: a summary and a Result chip,
+    never an expandable row (the daemon applies no `chat_safe` on that path, so full input and output
+    must never be drawn). It may pass `foldedItems` only as the layout's PLAIN items (blocks and a
+    title-and-state agent row), never `items` (expandable rows), and never build a `HostedToolRow`."""
+    code = _strip_line_comments(source)
+    out = []
+    if "expandableTools" in code:
+        out.append("passes expandableTools")
+    if "HostedToolRow" in code or "hostedItems" in code:
+        out.append("draws an expandable hosted row")
+    for m in re.finditer(r"foldedItems:\s*([^\s,)]+)", code):
+        if m.group(1) != "laidOut.plainItems":
+            out.append("passes foldedItems that are not the layout's plain items: " + m.group(1))
+    return out
 
 
 def focus_list_chat_violations(source):
@@ -471,9 +499,19 @@ class ChatViewPolicyTests(unittest.TestCase):
 
     def test_transcript_view_bites_on_expandable_tools(self):
         real = _read(TRANSCRIPT_VIEW)
-        edited = real.replace("onAnswer: { store.send($0) })", 'onAnswer: { store.send($0) }, expandableTools: "h")')
+        edited = real.replace("onAnswer: { store.send($0) }", 'onAnswer: { store.send($0) }, expandableTools: "h"')
         self.assertNotEqual(edited, real)
         self.assertTrue(transcript_view_violations(edited))
+
+    def test_transcript_view_bites_on_expandable_rows_under_the_fold_name(self):
+        # The first version of the fold fixup passed the expandable items as `foldedItems`.
+        real = _read(TRANSCRIPT_VIEW)
+        self.assertEqual(transcript_view_violations(real), [])
+        edited = real.replace("foldedItems: laidOut.plainItems", "foldedItems: laidOut.items")
+        self.assertNotEqual(edited, real)
+        self.assertTrue(transcript_view_violations(edited))
+        self.assertTrue(transcript_view_violations(real + "\nHostedToolRow(row: r, host: h)"))
+        self.assertTrue(transcript_view_violations(real + "\nTurnCard(turn: t, hostedItems: x)"))
 
     def test_focus_list_bites_when_the_chat_check_is_wrong(self):
         real = _read(FOCUS_LIST)

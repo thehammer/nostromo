@@ -49,11 +49,11 @@ use super::{
         FEATURE_AUTHORED_PRS_CONFLICTS, FEATURE_AUTHORED_PRS_MERGE,
         FEATURE_AUTHORED_PRS_MERGE_QUEUE, FEATURE_AUTHORED_PRS_NOTIFY, FEATURE_AUTHORED_PRS_PERRI,
         FEATURE_COMMAND_OFFERS, FEATURE_CONVERSATION_HISTORY, FEATURE_DEVICE_APPROVALS,
-        FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS, FEATURE_RUN_COMMAND,
-        FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS, FEATURE_STANDUP,
-        FEATURE_STANDUP_SEND, FEATURE_TERMINAL_STAGING_ONLY, FEATURE_TRACKER_ACK_DROPPED,
-        FEATURE_TRACKER_CONFLICT_IDS, FEATURE_TRACKER_EDIT, MAX_FRAME_LEN, MIN_CLIENT_VERSION,
-        PROTOCOL_VERSION,
+        FEATURE_DEVICE_READ_SAFE, FEATURE_FOCUS_ACTIVITY, FEATURE_LOGIN, FEATURE_MERGED_TURNS,
+        FEATURE_RUN_COMMAND, FEATURE_SESSION_MCP, FEATURE_SESSION_QUEUE, FEATURE_SLASH_COMMANDS,
+        FEATURE_STANDUP, FEATURE_STANDUP_SEND, FEATURE_TERMINAL_STAGING_ONLY,
+        FEATURE_TRACKER_ACK_DROPPED, FEATURE_TRACKER_CONFLICT_IDS, FEATURE_TRACKER_EDIT,
+        MAX_FRAME_LEN, MIN_CLIENT_VERSION, PROTOCOL_VERSION,
     },
     router::{client_host, Routed},
     seq::{
@@ -73,6 +73,7 @@ use crate::data::authored_prs::wire::AuthoredPrResult;
 use crate::data::work::{
     fred_detail_service, work_service, SendOutcome, SendRequest, SourceState, WorkError, WorkResult,
 };
+use crate::ipc::device_read::{conversation_read_tag, device_read_decision, ReadHost, ReadRefusal};
 use crate::ipc::device_sharing::{MarkCode, MarkReason};
 use crate::terminal::{
     self, access, audit::RefusalChannel as TerminalRefusalChannel, OperatorCap, TerminalManager,
@@ -174,6 +175,8 @@ pub struct Server {
     /// The daemon's sensitive-tag registry, handed to the push engine so that
     /// `PushDetail` never returns text for a sensitive focus (W16).
     sensitive: SensitiveTags,
+    /// `config.toml`, handed to the uplink (see [`Server::set_uplink_config_path`]).
+    uplink_config_path: std::sync::OnceLock<PathBuf>,
 }
 
 impl Server {
@@ -309,6 +312,7 @@ impl Server {
             terminals,
             hub,
             sensitive,
+            uplink_config_path: std::sync::OnceLock::new(),
         })
     }
 
@@ -429,12 +433,18 @@ impl Server {
     /// `false` when there is no registry or `[push]` does not configure a relay.
     /// Call after [`Server::bind_ws`].
     pub fn start_push(&self, config: crate::push::ConfigSource, local_host: String) -> bool {
-        let Some(registry) = self.hub.get().map(|h| Arc::clone(h.registry())) else {
+        let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
+        let registry = Arc::clone(hub.registry());
         let Some(engine) = crate::push::PushEngine::new(config, local_host, Some(registry)) else {
             return false;
         };
+        // An approval is pushed to exactly the devices the router would deliver
+        // its card to (device approvals slice 2).
+        engine.set_approval_eligibility(Arc::new(super::device_hub::HubApprovalEligibility(
+            Arc::downgrade(&hub),
+        )));
         let retained = Arc::clone(&self.retained);
         let source: crate::push::RetainedSource =
             Arc::new(move || retained.lock().unwrap().values().cloned().collect());
@@ -505,6 +515,13 @@ impl Server {
         );
     }
 
+    /// The `config.toml` the satellite's uplink reads when a secured token
+    /// meets a `ws://` config (to tell "restart" from "secure again"). Set
+    /// before [`Self::bind_uplink`]; unset, it always says "restart".
+    pub fn set_uplink_config_path(&self, path: PathBuf) {
+        let _ = self.uplink_config_path.set(path);
+    }
+
     /// [`Self::bind_uplink`] with the uplink's deadlines set (tests use short ones).
     pub fn bind_uplink_with_timings(
         &self,
@@ -542,6 +559,7 @@ impl Server {
             dispatch,
             relay,
             timings,
+            config_path: self.uplink_config_path.get().cloned(),
         });
     }
 }
@@ -618,13 +636,15 @@ impl LocalDispatch {
         &self,
         tag: &str,
         text: &str,
+        images: &[String],
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
         sender: crate::ipc::session_manager::DeviceSender,
         on_outcome: crate::ipc::session_manager::OutcomeHook,
     ) -> anyhow::Result<()> {
         self.session_mgr
             .lock()
             .unwrap()
-            .send_device_message(tag, text, sender, on_outcome)
+            .send_device_message_with_images(tag, text, images, image_sources, sender, on_outcome)
             .map(|_| ())
     }
 
@@ -722,6 +742,15 @@ impl LocalDispatch {
         self.session_mgr.lock().unwrap().approvals().cloned()
     }
 
+    /// The asking agent of `tag` from the fixed set, and its project path (read
+    /// locally, never sent): see `SessionManager::decision_focus_facts`.
+    pub(super) fn decision_focus_facts(
+        &self,
+        tag: &str,
+    ) -> (crate::push::wire::AgentClass, Option<String>) {
+        self.session_mgr.lock().unwrap().decision_focus_facts(tag)
+    }
+
     /// The daemon's focus registry: which tag belongs to which project.
     pub(super) fn focus_registry(&self) -> Vec<crate::ipc::protocol::FocusMeta> {
         self.session_mgr.lock().unwrap().focus_registry()
@@ -775,6 +804,16 @@ pub(super) enum PeerOrigin {
         /// with the router; until then `run_paired` drops its `publish` and
         /// `reply` frames.
         admitted: Arc<UplinkAdmission>,
+        /// A watch's one-shot read (`watch_http`): the same paired session, but
+        /// it answers the phone's start-up list requests and ends as soon as its
+        /// replay is written, never entering the broadcast loop.
+        snapshot: bool,
+        /// The connection arrived over TLS (`ipc::tls`).
+        secure: bool,
+        /// `devices::hash_token` of the token the connection was admitted
+        /// with: a rotation from a connection whose token was since replaced
+        /// is refused (`token_not_current`).
+        admitted_token: String,
     },
 }
 
@@ -884,6 +923,24 @@ impl PeerOrigin {
                 satellite: Some(link),
                 ..
             } => link.req_tx.take().map(|tx| (link.info.clone(), tx)),
+            _ => None,
+        }
+    }
+
+    /// Is this a watch's snapshot-only session?
+    fn is_snapshot(&self) -> bool {
+        matches!(self, PeerOrigin::Ws { snapshot: true, .. })
+    }
+
+    /// Did this connection arrive over TLS? (Never for Unix or TCP.)
+    fn is_secure(&self) -> bool {
+        matches!(self, PeerOrigin::Ws { secure: true, .. })
+    }
+
+    /// The hash of the token a WebSocket peer was admitted with.
+    fn admitted_token(&self) -> Option<&str> {
+        match self {
+            PeerOrigin::Ws { admitted_token, .. } => Some(admitted_token),
             _ => None,
         }
     }
@@ -1114,6 +1171,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         FEATURE_RUN_COMMAND.to_string(),
         FEATURE_COMMAND_OFFERS.to_string(),
         FEATURE_FOCUS_ACTIVITY.to_string(),
+        FEATURE_DEVICE_READ_SAFE.to_string(),
         FEATURE_SLASH_COMMANDS.to_string(),
         FEATURE_CONVERSATION_HISTORY.to_string(),
         FEATURE_SESSION_QUEUE.to_string(),
@@ -1196,7 +1254,7 @@ where
     // ── Handshake ─────────────────────────────────────────────────────────────
 
     let hello_bytes = read_frame(&mut reader).await?;
-    let hello: ClientMsg = serde_json::from_slice(&hello_bytes)?;
+    let hello: ClientMsg = super::codec::decode_frame(&hello_bytes)?;
 
     // `claimed_id` is what the client sent; used only for log context.
     // `conn_key` is a server-minted UUID used as the registry routing key so
@@ -1206,13 +1264,14 @@ where
         ClientMsg::Hello { role, .. } => role.clone(),
         _ => None,
     };
-    let (claimed_id, conn_key, client_kind, merge_capable) = match hello {
+    let (claimed_id, conn_key, client_kind, merge_capable, client_build) = match hello {
         ClientMsg::Hello {
             ref client_id,
             protocol_version,
             ref client_kind,
             ref capabilities,
             role: _,
+            ref client_build,
         } => {
             if protocol_version < MIN_CLIENT_VERSION {
                 let err = ServerMsg::Error {
@@ -1230,6 +1289,7 @@ where
                 Uuid::new_v4().to_string(),
                 client_kind.clone(),
                 capabilities.iter().any(|c| c == FEATURE_MERGED_TURNS),
+                client_build.clone(),
             )
         }
         _ => {
@@ -1263,6 +1323,23 @@ where
             return Ok(());
         }
     };
+    // The build the client reported (already validated by the decoder; never
+    // logged): a paired device's goes in the hub, the operator app's in
+    // `OPERATOR_APP` until this connection ends. Information only.
+    if let PeerOrigin::Ws {
+        device_id,
+        satellite: None,
+        ..
+    } = &origin
+    {
+        if let Some(h) = hub.get() {
+            h.note_client_build(device_id, client_build.clone());
+        }
+    }
+    let _operator_build_guard = match (&client_build, trust == PeerTrust::OperatorApp) {
+        (Some(b), true) => Some(super::client_build::OPERATOR_APP.record(&conn_key, b.clone())),
+        _ => None,
+    };
     // Issued only once the peer is verified as the operator app, and required
     // in every `DecisionAnswer`: bytes written before verification (say, by a
     // process that then `exec`s the app) cannot contain it.
@@ -1278,10 +1355,15 @@ where
 
     let mut welcome = welcome_msg(&session_mgr.lock().unwrap(), operator_nonce.clone());
     // A daemon that serves device pairing is a primary: satellites may uplink.
-    if let (ServerMsg::Welcome { features, .. }, Some(_)) = (&mut welcome, hub.get()) {
+    if let (ServerMsg::Welcome { features, .. }, Some(h)) = (&mut welcome, hub.get()) {
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
+        features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
+        // TLS is served on the device listener (a hint: never a pin).
+        if h.tls().is_some() {
+            features.push(super::protocol::FEATURE_TLS.to_string());
+        }
     }
     // The Mac's "Approvals from devices" switch is for local peers: only the
     // verified Mac app can use it, and it shows the switch only with this.
@@ -1342,7 +1424,7 @@ where
     // ── Subscribe ─────────────────────────────────────────────────────────────
 
     let sub_bytes = read_frame(&mut reader).await?;
-    let sub: ClientMsg = serde_json::from_slice(&sub_bytes)?;
+    let sub: ClientMsg = super::codec::decode_frame(&sub_bytes)?;
 
     #[allow(clippy::type_complexity)]
     let (topics, renders_decisions, renders_approvals, capabilities, sub_nonce, resume): (
@@ -1483,8 +1565,11 @@ where
 
     // A paired device's live connection, so its Act state reaches it (and is
     // sent now, right after `Welcome`). Removed when this handler returns.
+    // A snapshot is not a live connection: it attaches no sender.
     let _act_sender = match (trust, hub.get(), origin.ws_device()) {
-        (PeerTrust::Paired, Some(h), Some(id)) => Some(h.attach_sender(id, targeted_tx.clone())),
+        (PeerTrust::Paired, Some(h), Some(id)) if !origin.is_snapshot() => {
+            Some(h.attach_sender(id, targeted_tx.clone()))
+        }
         _ => None,
     };
 
@@ -1817,6 +1902,107 @@ where
         .await;
     }
 
+    // ── Snapshot end (a watch's one-shot read) ────────────────────────────────
+    // The replay above is complete. Answer what the phone asks for at start (the
+    // focus and session lists) straight away, written through the same gates as
+    // a targeted reply, then end: the stream closing is the "complete" signal.
+    let snapshot_only = origin.is_snapshot();
+    if snapshot_only {
+        // The primary's own jobs and held approvals are broadcast with no host
+        // and so are not retained: a phone hears them live. A snapshot reads
+        // their current state and writes each through the exact path a live
+        // frame takes (topic, trust gate, sharing rule, redaction).
+        let (own_jobs, held) = {
+            let mgr = session_mgr.lock().unwrap();
+            (
+                mgr.own_jobs(),
+                mgr.approvals().map(|b| b.held_counts()).unwrap_or_default(),
+            )
+        };
+        let own = own_jobs
+            .map(|jobs| ServerMsg::MotherJobs { jobs, host: None })
+            .into_iter()
+            .chain(
+                held.into_iter()
+                    .map(|(tag, count)| ServerMsg::ApprovalPending {
+                        tag,
+                        count,
+                        host: None,
+                        devices_may_answer: false,
+                        agent_class: None,
+                        repo: None,
+                        repo_owner: None,
+                    }),
+            );
+        for msg in own {
+            if let Some(bytes) = broadcast_bytes(
+                Stamped::unsequenced(msg),
+                &topics,
+                presents_approvals,
+                trust,
+                &sensitive,
+                origin.ws_device(),
+            ) {
+                if write_outbound(&mut writer, &bytes, &conn_key)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        // Where the watch's own Act grant stands, and the open offer if a raise
+        // waits for its confirm: what a live connection is told after
+        // `Welcome` (`attach_sender`), so a watch can confirm over HTTP.
+        if let (Some(h), Some(id)) = (hub.get(), origin.ws_device()) {
+            let _ = targeted_tx.send(h.act_state_for(id));
+            if let Some(offer) = h.act_offer_for(id) {
+                let _ = targeted_tx.send(offer);
+            }
+        }
+        for request in [
+            ClientMsg::FocusList { host: None },
+            ClientMsg::SessionList { host: None },
+        ] {
+            handle_client_msg(
+                request,
+                trust,
+                origin.info(),
+                None,
+                &sensitive,
+                &conn_key,
+                &claimed_id,
+                &session_mgr,
+                &targeted_tx,
+                &broadcast_tx,
+                &perri_state_dir,
+                &decisions,
+                &held_mother_jobs,
+                None,
+                &terminals,
+            );
+        }
+        while let Ok(msg) = targeted_rx.try_recv() {
+            let Some(msg) = outbound(trust, msg, &sensitive) else {
+                continue;
+            };
+            let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {
+                continue;
+            };
+            let msg = for_satellite(msg, trust, origin.ws_device());
+            let msg = without_operator_presence(msg, trust);
+            let Ok(bytes) = serde_json::to_vec(&msg) else {
+                continue;
+            };
+            if write_outbound(&mut writer, &bytes, &conn_key)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     // ── Broadcast queue ───────────────────────────────────────────────────────
     // A task of its own takes the connection's frames off the broadcast channel
     // into a bounded queue, so a client that reads slowly costs only itself:
@@ -1863,7 +2049,20 @@ where
         }
     });
 
+    // A paired device's reads of this daemon's own sessions end when they are held.
+    let attach_watch = (trust == PeerTrust::Paired).then(|| {
+        spawn_device_attach_watch(
+            Arc::clone(&session_mgr),
+            sensitive.clone(),
+            conn_key.clone(),
+            targeted_tx.clone(),
+        )
+    });
+
     let result: Result<()> = loop {
+        if snapshot_only {
+            break Ok(());
+        }
         tokio::select! {
             // Broadcast events (activity, Mother, etc.), from the bounded queue.
             queued = queue_rx.recv() => {
@@ -1982,13 +2181,7 @@ where
                 // this targeted queue is the one place it is written, and only to
                 // a paired device (the router put it here after its own Act
                 // checks: a card reaches no other connection's queue).
-                let is_card_for_device = trust == PeerTrust::Paired
-                    && matches!(msg, ServerMsg::SessionApprovalCard { .. });
-                let Some(msg) = (if is_card_for_device {
-                    Some(msg)
-                } else {
-                    outbound(trust, msg, &sensitive)
-                }) else {
+                let Some(msg) = targeted_outbound(trust, msg, &sensitive) else {
                     continue;
                 };
                 let Some(msg) = without_notes_unless_model(msg, &topics, trust) else {
@@ -2040,9 +2233,10 @@ where
             frame = frames.recv() => {
                 match frame.unwrap_or_else(|| Err(anyhow::anyhow!("reader task ended"))) {
                     Ok(bytes) => {
-                        let msg: ClientMsg = match serde_json::from_slice(&bytes) {
+                        let msg: ClientMsg = match super::codec::decode_frame(&bytes) {
                             Ok(m) => m,
                             Err(e) => {
+                                // `e` carries no frame content (see `FrameDecodeError`).
                                 warn!(claimed_id, conn_key, "bad ClientMsg: {e}");
                                 continue;
                             }
@@ -2276,7 +2470,7 @@ where
                         }
                         // A paired device's Act verbs (the confirm), scoped to its own record.
                         if let Some(h) = hub.get() {
-                            if h.act_dispatch(&msg, trust, origin.ws_device(), &targeted_tx)
+                            if h.act_dispatch(&msg, trust, origin.ws_device(), &conn_key, &targeted_tx)
                                 == Dispatched::Handled
                             {
                                 continue;
@@ -2304,7 +2498,7 @@ where
                         }
                         // Pairing and device administration (see `DeviceHub::dispatch`).
                         match hub.get() {
-                            Some(h) => match h.dispatch(&msg, trust, origin.ws_device(), &conn_key, &targeted_tx) {
+                            Some(h) => match h.dispatch_on(&msg, trust, origin.ws_device(), origin.is_secure(), origin.admitted_token(), &conn_key, &targeted_tx) {
                                 Dispatched::Handled => continue,
                                 Dispatched::Unpaired => {
                                     replay_messages(&mut writer, [ServerMsg::DeviceUnpaired]).await;
@@ -2375,6 +2569,9 @@ where
 
     reader_task.abort();
     forwarder.abort();
+    if let Some(watch) = attach_watch {
+        watch.abort();
+    }
     debug!(
         claimed_id,
         conn_key, "client handler exiting; detaching sessions"
@@ -2916,6 +3113,28 @@ fn answer_queue_verb(
     });
 }
 
+/// What a connection's **targeted** queue writes for `msg`: for a paired
+/// device, an approval card as the router put it there (its one way out, after
+/// the router's own Act checks: a card reaches no other connection's queue) and
+/// the outcome of a watch pairing it asked for (`DeviceActPairWatch`; the
+/// pairing table writes only to the issuer); every other frame through
+/// `outbound`. The watch's HTTP attach and action use the same.
+pub(super) fn targeted_outbound(
+    trust: PeerTrust,
+    msg: ServerMsg,
+    sensitive: &SensitiveTags,
+) -> Option<ServerMsg> {
+    let is_card_for_device =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+    let is_watch_pair_outcome =
+        trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
+    if is_card_for_device || is_watch_pair_outcome {
+        Some(msg)
+    } else {
+        outbound(trust, msg, sensitive)
+    }
+}
+
 // ── client command dispatch ──────────────────────────────────────────────────────
 
 /// `conn_key` is the server-minted UUID for this connection (not the
@@ -2944,6 +3163,22 @@ fn handle_client_msg(
     cap: Option<&OperatorCap>,
     terminals: &Arc<Mutex<TerminalManager>>,
 ) {
+    // A paired device reads one of this daemon's own conversations only when
+    // the one decision both paths use says so (`device_read`): a refused
+    // attach is told so, typed and with its reason; a refused activity or
+    // model read gets the network refusal, as a satellite answers it.
+    if trust == PeerTrust::Paired && client_host(&msg).is_none() {
+        if let Some(requested) = conversation_read_tag(&msg) {
+            if let Err(refusal) = primary_read_decision(session_mgr, sensitive, requested) {
+                if matches!(msg, ClientMsg::SessionAttach { .. }) {
+                    let _ = targeted_tx.send(refusal.frame(requested, None));
+                } else {
+                    refuse_over_network(&msg, targeted_tx);
+                }
+                return;
+            }
+        }
+    }
     // Default-deny for network peers (see `peer::refuse_for_network`): anything
     // but an explicitly allowed read-only request changes nothing.
     if trust.is_network() && refuse_for_network(&msg, sensitive) {
@@ -4269,7 +4504,27 @@ fn handle_client_msg(
             });
         }
 
-        ClientMsg::WorkRefresh { source, fred } => {
+        ClientMsg::WorkRefresh {
+            source,
+            fred,
+            fred_source,
+            fred_reason,
+        } => {
+            // A named Fred source (Retry on one source, or Fred being opened)
+            // asks that source alone, and nothing else is refreshed.
+            if let Some(kind) = fred_source {
+                crate::data::fred_refresh::request_source(
+                    kind,
+                    fred_reason.unwrap_or(crate::data::fred_refresh::FredRefreshReason::Retry),
+                    std::time::Instant::now(),
+                );
+                return;
+            }
+            // `fred`: also wake Fred's mail and calendar sources now (the Mac's
+            // Retry on a stale Fred pane).
+            if fred {
+                crate::data::fred_refresh::request();
+            }
             tokio::spawn(async move {
                 if let Err(e) = work_service().refresh(source, fred).await {
                     debug!(code = %e.code, "WorkRefresh not performed");
@@ -4960,6 +5215,7 @@ fn handle_client_msg(
         ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
@@ -4994,6 +5250,7 @@ fn handle_client_msg(
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
             let _ = targeted_tx.send(ServerMsg::Error {
@@ -6448,6 +6705,75 @@ fn merge_result_code(result: &AuthoredPrResult<MergeDone>) -> &str {
     }
 }
 
+/// [`device_read_decision`] for a session this daemon hosts: no protected
+/// repos, no `share_transcripts`, no Share, and the agent its session runs.
+fn primary_read_decision(
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    devices: &SensitiveTags,
+    requested: &str,
+) -> std::result::Result<String, ReadRefusal> {
+    let mgr = session_mgr.lock().unwrap();
+    device_read_decision(
+        devices,
+        ReadHost::Primary,
+        &|tag| mgr.agent_of(tag),
+        requested,
+    )
+}
+
+/// How often a paired device's attaches are judged again when nothing has
+/// signalled a change (an unreadable registry, say): the read ends within it.
+const DEVICE_ATTACH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// End a paired device's read of one of this daemon's sessions once it may no
+/// longer read it (sharing turned off, a remote follow started, the registry
+/// unreadable): judged on every sharing change and every
+/// [`DEVICE_ATTACH_RECHECK`], as a satellite ends a routed attach.
+fn spawn_device_attach_watch(
+    session_mgr: Arc<Mutex<SessionManager>>,
+    devices: SensitiveTags,
+    conn_key: String,
+    tx: mpsc::UnboundedSender<ServerMsg>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut changes = devices.subscribe_changes();
+        let mut signalled = true;
+        let mut tick = tokio::time::interval(DEVICE_ATTACH_RECHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                changed = changes.changed(), if signalled => signalled = changed.is_ok(),
+            }
+            end_unreadable_attaches(&session_mgr, &devices, &conn_key, &tx);
+        }
+    })
+}
+
+/// Detach `conn_key` from each session it may no longer read, then tell it
+/// why. Detached first, so no frame of the session is produced for it after
+/// the refusal (one already queued is dropped by the network filter, which
+/// withholds the session now too).
+fn end_unreadable_attaches(
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    devices: &SensitiveTags,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    let mut mgr = session_mgr.lock().unwrap();
+    for tag in mgr.tags_attached_by(conn_key) {
+        let decision = device_read_decision(devices, ReadHost::Primary, &|t| mgr.agent_of(t), &tag);
+        if let Err(refusal) = decision {
+            mgr.detach(&tag, conn_key);
+            info!(
+                conn_key,
+                "a paired device's read ended: the session is held"
+            );
+            let _ = tx.send(refusal.frame(&tag, None));
+        }
+    }
+}
+
 /// The frame `refuse_over_network` sends for `msg`.
 fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
     let refusal = WorkError::requires_secure_connection();
@@ -6840,6 +7166,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         ServerMsg::ClaudeLoginState { .. } => true,
         // The keep-awake state: every local subscriber (a network peer never gets it).
         ServerMsg::KeepAwakeState { .. } => true,
+        // Sent to `devices` followers directly, never broadcast.
+        ServerMsg::UplinkSecurityState { .. } => false,
         ServerMsg::Activity(_)
         | ServerMsg::ActivitySnapshot { .. }
         | ServerMsg::ActivityHealth { .. } => subscribed(topics, Topic::Activity),
@@ -7113,6 +7441,7 @@ mod tests {
                     "tracker_conflict_ids_v1",
                     "tracker_ack_dropped_v1",
                     "session_mcp_v1",
+                    "device_read_safe_v1",
                 ] {
                     assert!(
                         features.iter().any(|f| f == advertised),
@@ -7761,6 +8090,7 @@ mod tests {
             user_parts: Vec::new(),
             sent_from: None,
             origin: None,
+            image_count: 0,
         }
     }
 

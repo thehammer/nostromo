@@ -31,10 +31,14 @@ struct FocusListView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: sections.map(\.rows.count))
-        .safeAreaInset(edge: .top, spacing: 0) { HostScopePicker() }
+        // By identity: the primary as the primary, never under its "This Mac" label.
+        .reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }.map(\.host.name)),
+                             includesPrimary: sections.contains { $0.host.isPrimary }))
+        .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .sheet(item: $hostedSelection) { selection in
             HostedFocusSheet(selection: selection)
         }
+        .appCover(hostedSelection != nil)
         .navigationDestination(item: $hostedChat) { selection in
             HostedChatView(host: selection.host, tag: selection.tag, label: selection.label)
         }

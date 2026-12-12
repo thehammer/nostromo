@@ -45,6 +45,11 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// The close code the daemon uses for "this server refuses you".
 pub const CLOSE_UNAUTHORIZED: u16 = 4001;
 
+/// The close code for "the token you connected with was replaced": a device
+/// reads it as a reason to reconnect, never as "unpaired" (written here from
+/// the wire contract; `tests/tls_wire_golden.rs` ties it to the daemon's).
+pub const CLOSE_TOKEN_REPLACED: u16 = 4002;
+
 // ── process-wide environment ──────────────────────────────────────────────────
 
 /// Tests that change process environment variables (a session needs `HOME`, the
@@ -85,16 +90,25 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
 
 /// Send every `tracing` event of this process (every level, no timestamps) to a
 /// buffer a test can read with [`captured_logs`]. Once per process.
+///
+/// Installed with `try_init`, which also bridges the `log` crate (rustls and
+/// other dependencies write there), through the filter `nostromd` uses
+/// (`quiet_wire_libraries`) at TRACE: a `log` record that reaches a real
+/// daemon's log reaches this buffer. That filter also holds the WebSocket
+/// library to errors (at TRACE it prints the upgrade request's
+/// `Authorization` header and every message), on the test clients' side as
+/// much as the daemon's.
 pub fn install_log_capture() {
     LOGS.get_or_init(|| {
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
+        let filter =
+            nostromo::ipc::tls::quiet_wire_libraries(tracing_subscriber::EnvFilter::new("trace"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
             .with_ansi(false)
             .without_time()
             .with_writer(Sink(Arc::clone(&buf)))
-            .finish();
-        let _ = tracing::subscriber::set_global_default(subscriber);
+            .try_init();
         buf
     });
 }
@@ -221,6 +235,12 @@ impl Rig {
     /// test (`HOME`, the approvals directory, the guard binary).
     pub async fn with_sessions() -> Self {
         Self::build(Duration::from_secs(300), true).await
+    }
+
+    /// A sessions rig with explicit WebSocket limits (a watch's attach and act
+    /// ceilings are among them).
+    pub async fn with_sessions_limits(limits: nostromo::ipc::ws::WsLimits) -> Self {
+        Self::build_with(Duration::from_secs(300), true, limits).await
     }
 
     async fn build(ttl: Duration, sessions: bool) -> Self {
@@ -564,6 +584,12 @@ impl Conn {
             .expect("the WebSocket upgrade completes")
     }
 
+    /// A connection over a WebSocket the caller opened itself (a TLS one,
+    /// `tests/support/tls_rig.rs`).
+    pub fn from_ws(ws: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Conn {
+        Conn::new(Io::Ws(Box::new(ws)))
+    }
+
     // ── writing ───────────────────────────────────────────────────────────────
 
     pub async fn send(&mut self, msg: &ClientMsg) {
@@ -704,6 +730,7 @@ impl Conn {
             protocol_version: PROTOCOL_VERSION,
             // Claimed over every transport: the claim never lifts a network peer.
             client_kind: as_app.then(|| MAC_APP_CLIENT_KIND.to_string()),
+            client_build: None,
             role: None,
         }
     }

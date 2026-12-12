@@ -1176,6 +1176,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         ServerMsg::MotherNoticeState { .. } => ServerClass::LocalOnly,
         // Whether this Mac is kept awake: local peers only.
         ServerMsg::KeepAwakeState { .. } => ServerClass::LocalOnly,
+        // A satellite's link to its primary: its own Mac only.
+        ServerMsg::UplinkSecurityState { .. } => ServerClass::LocalOnly,
         // The author's open PRs: repos, titles, check names and the focuses
         // that own them. Local peers only (SP3), and only on request.
         ServerMsg::AuthoredPrs { .. }
@@ -1301,6 +1303,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::Unauthorized { .. }
         | ServerMsg::DeviceUnpaired => ServerClass::Open,
 
+        // A rotated token: like `Paired`, written only to the connection that
+        // asked (its own token), never broadcast.
+        ServerMsg::DeviceTokenRotated { .. } => ServerClass::Open,
+
         // Push replies (W13): sent only to the one paired device that asked
         // (never broadcast), and carrying counts, host names, vocabulary phrases
         // and the device's own settings.
@@ -1317,6 +1323,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // sent it (every live connection of that device), never broadcast, and
         // carrying an action id, a host name, a state and a reason. Never text.
         ServerMsg::DeviceActResult { .. } => ServerClass::Open,
+        // A watch pairing code: written only to the one connection of the Act
+        // phone that asked (never broadcast), carrying the code, a time and the
+        // addresses of this primary's own listener.
+        ServerMsg::DeviceWatchPairing { .. } => ServerClass::Open,
 
         // The roster holds device keys and the acceptance view names devices:
         // never to a network peer. The roster reaches a satellite only as an
@@ -1447,6 +1457,11 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             servers: None,
             ..
         } => message.starts_with("requires_secure_connection"),
+        // A refused token rotation: a closed reason and the asker's own
+        // request id, written to that connection only.
+        ServerMsg::DeviceAdminError { reason, .. } => {
+            crate::ipc::device_hub::ROTATE_REFUSALS.contains(&reason.as_str())
+        }
         _ => false,
     }
 }
@@ -1471,6 +1486,9 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
         return match classify_server_msg(msg) {
             ServerClass::Admin => admin != SatelliteAdmin::Off,
             ServerClass::SatelliteControl => true,
+            // Its own rotated token, at every level: only ever written to the
+            // uplink that asked for it.
+            _ if matches!(msg, ServerMsg::DeviceTokenRotated { .. }) => true,
             _ => false,
         };
     }
@@ -1501,16 +1519,40 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
 }
 
 /// What a peer of this trust is actually sent for `msg`: `None` when it is
-/// withheld, otherwise the frame (trimmed for a network peer).
+/// withheld, otherwise the frame (trimmed for a network peer). No peer of any
+/// trust is sent the push facts of an `approval_pending` ([`without_push_facts`]).
 pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Option<ServerMsg> {
     if !may_receive(trust, &msg, tags) {
         return None;
     }
-    Some(if trust.is_network() {
-        redact_for_network_as(trust, msg, tags)
-    } else {
-        msg
+    Some(match trust {
+        // A paired device is the operator's own: it is disclosed conversation
+        // text, redacted and capped by the one trimming both paths use.
+        PeerTrust::Paired => super::chat_safe::for_device(redact_for_network_as(trust, msg, tags)),
+        _ if trust.is_network() => redact_for_network_as(trust, msg, tags),
+        _ => without_push_facts(msg),
     })
+}
+
+/// An `approval_pending` without the four facts a personal satellite stamps for
+/// the primary's push engine (device approvals slice 2): rebuilt with them
+/// `false`/`None`. Every other frame is returned as it is. Only the in-process
+/// push engine, which reads the broadcast channel, ever sees the facts.
+pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
+        },
+        other => other,
+    }
 }
 
 /// What the operator's **personal** satellite may publish, and what the
@@ -1529,7 +1571,7 @@ pub use super::uplink_redact::{is_uplink_metadata_shape, redact_for_uplink_metad
 /// What a satellite's uplink may send the primary: its handshake, topic
 /// selection, `Ping`, and the device-administration verbs (which
 /// `DeviceHub::dispatch` then judges per level; `DeviceUnpairSelf` is a
-/// phone's verb and is not here). Everything else, in particular every
+/// phone's verb and is not here), and `DeviceRotateToken` for its own token. Everything else, in particular every
 /// routable read verb, is refused before it reaches `handle_client_msg`, the
 /// router or any other dispatch: a satellite publishes, it does not consume
 /// another host's state.
@@ -1546,6 +1588,8 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
             | ClientMsg::DeviceSetAdmin { .. }
             | ClientMsg::DeviceSetTier { .. }
             | ClientMsg::DeviceAcceptancesReport { .. }
+            // Its own token, over TLS (judged by `DeviceHub::dispatch`).
+            | ClientMsg::DeviceRotateToken { .. }
     )
 }
 
@@ -1749,12 +1793,14 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // verified app only.
         | ClientMsg::AuthoredPrMerge { .. }
         // Pairing verbs are accepted only on a token-less pairing socket (ws.rs
-        // checks before dispatch); `DeviceUnpairSelf` is allowed to a `Paired`
-        // peer by `DeviceHub::dispatch`, not here. Every device-admin verb is
+        // checks before dispatch); `DeviceUnpairSelf` and `DeviceRotateToken`
+        // are allowed to a `Paired` peer (and the latter to a satellite, over
+        // TLS) by `DeviceHub::dispatch`, not here. Every device-admin verb is
         // refused for every network peer.
         | ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
@@ -1786,6 +1832,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An Allow once / Deny of a held tool-permission prompt is a signed
         // action too: checked on the primary, then by the satellite.
         | ClientMsg::DeviceActApprove { .. }
+        // A phone's signed request for a watch pairing code: the same hook, for
+        // a `Paired` peer that holds Act only.
+        | ClientMsg::DeviceActPairWatch { .. }
         // The Mac's per-focus switch: the satellite's operator app's alone.
         | ClientMsg::FocusDeviceSendSet { .. }
         // The "Approvals from devices" switch: the same.
@@ -1865,6 +1914,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         ClientMsg::PairCheck { .. }
         | ClientMsg::Pair { .. }
         | ClientMsg::DeviceUnpairSelf
+        | ClientMsg::DeviceRotateToken { .. }
         | ClientMsg::DevicePairStart { .. }
         | ClientMsg::DevicePairCancel { .. }
         | ClientMsg::DeviceList { .. }
@@ -1883,6 +1933,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
@@ -2131,9 +2182,10 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
         ServerMsg::SessionTasks { .. } => msg,
         // A tracker summary is a tag, a flag and five counts: nothing to trim.
         ServerMsg::TrackerSummary { .. } => msg,
-        // The approval count carries a tag and a number, nothing to trim (only a
-        // non-sensitive focus's reaches here; see `classify_server_msg`).
-        ServerMsg::ApprovalPending { .. } => msg,
+        // The approval count carries a tag and a number (only a non-sensitive
+        // focus's reaches here; see `classify_server_msg`); the push facts a
+        // satellite stamped for the primary's engine are removed.
+        ServerMsg::ApprovalPending { .. } => without_push_facts(msg),
         // What a model state says beyond the model itself is not for the LAN:
         // Bishop's budget posture, and who asked for the last change.
         ServerMsg::SessionModelState(mut state) => {
@@ -2257,6 +2309,8 @@ mod tests {
             ServerMsg::FredState {
                 mailbox: Default::default(),
                 calendar: Default::default(),
+                needs_you: None,
+                sources: Vec::new(),
             },
             ServerMsg::WorkSourceStatus { status },
             ServerMsg::WorkSnapshot {
@@ -2323,6 +2377,8 @@ mod tests {
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: false,
+                fred_source: None,
+                fred_reason: None,
             },
             ClientMsg::PicksRefresh {
                 reason: "manual".into(),
@@ -3297,6 +3353,7 @@ mod tests {
                 client_id: "c".into(),
                 protocol_version: 4,
                 client_kind: None,
+                client_build: None,
                 role: None,
             },
             ClientMsg::Subscribe {
@@ -3419,6 +3476,8 @@ mod tests {
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: false,
+                fred_source: None,
+                fred_reason: None,
             },
             ClientMsg::PicksRefresh {
                 reason: "manual".into(),
@@ -3624,6 +3683,7 @@ mod tests {
                     created_at_ms: 0,
                     sig: "s".into(),
                 },
+                images: vec![],
             },
             ClientMsg::DeviceActStop {
                 host: "h".into(),
@@ -3665,6 +3725,19 @@ mod tests {
                     created_at_ms: 0,
                     sig: "s".into(),
                 },
+            },
+            ClientMsg::DeviceActPairWatch {
+                nonce: "n".repeat(22),
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceRotateToken {
+                request_id: "r".into(),
+                code: "123456".into(),
+                proof: None,
             },
             ClientMsg::DeviceApprovalsSet {
                 request_id: "r".into(),
@@ -3956,7 +4029,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 135;
+    const CLIENT_MSG_VARIANTS: usize = 137;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4099,6 +4172,8 @@ mod tests {
             ClientMsg::DeviceActApprove { .. } => 132,
             ClientMsg::DeviceApprovalsSet { .. } => 133,
             ClientMsg::DeviceApprovalsGet { .. } => 134,
+            ClientMsg::DeviceActPairWatch { .. } => 135,
+            ClientMsg::DeviceRotateToken { .. } => 136,
         }
     }
 
@@ -4157,8 +4232,10 @@ mod tests {
         // 130 with `AuthoredPrMarkHandled`.
         // 132 with the two keep-awake verbs.
         // 135 with the device-approvals verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 135);
-        assert_eq!(every_client_msg().len(), 135);
+        // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
+        // 137 with `DeviceRotateToken` (TLS token rotation).
+        assert_eq!(CLIENT_MSG_VARIANTS, 137);
+        assert_eq!(every_client_msg().len(), 137);
     }
 
     #[test]
@@ -4233,6 +4310,7 @@ mod tests {
         "DeviceSetAdmin",
         "DeviceSetTier",
         "DeviceAcceptancesReport",
+        "DeviceRotateToken",
     ];
 
     /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a
@@ -4245,6 +4323,10 @@ mod tests {
         "DeviceActStatus",
         "DeviceActStop",
     ];
+
+    /// Device Act verbs the daemon takes that no phone sends yet: the phone job
+    /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
@@ -4261,11 +4343,12 @@ mod tests {
         );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let handled = |msg: &ClientMsg, trust: PeerTrust, dev: Option<&str>| {
-            hub.act_dispatch(msg, trust, dev, &tx) == Dispatched::Handled
+            hub.act_dispatch(msg, trust, dev, "conn", &tx) == Dispatched::Handled
         };
         for msg in every_client_msg() {
             let name = variant_name(&msg);
-            let expected = ACT_DEVICE_VERBS.contains(&name.as_str());
+            let expected = ACT_DEVICE_VERBS.contains(&name.as_str())
+                || ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE.contains(&name.as_str());
             assert_eq!(
                 handled(&msg, PeerTrust::Paired, Some("dev_x")),
                 expected,
@@ -4287,7 +4370,10 @@ mod tests {
                 assert!(!handled(&msg, trust, Some("dev_x")), "{name} for {trust:?}");
             }
         }
-        for name in ACT_DEVICE_VERBS {
+        for name in ACT_DEVICE_VERBS
+            .iter()
+            .chain(ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE)
+        {
             assert!(
                 every_client_msg().iter().any(|m| variant_name(m) == *name),
                 "no fixture for {name}"
@@ -5775,6 +5861,10 @@ mod tests {
             tag: tag.into(),
             count: 3,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         }
     }
 

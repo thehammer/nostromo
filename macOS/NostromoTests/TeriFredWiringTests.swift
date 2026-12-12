@@ -59,6 +59,27 @@ final class TeriFredWiringTests: XCTestCase {
         XCTAssertTrue(fred.contains("FredSurfaceView("))
     }
 
+    /// Retry on a stale or failed Fred pane asks the daemon to fetch now with the
+    /// existing refresh frame (its wire shape is pinned in WorkWireDecodingTests).
+    /// `FredBindings` needs the app's live store, so this is a source-as-text pin.
+    func testFredBindingsRetrySendsTheFredRefreshFrameToTheDaemon() throws {
+        let fred = try Self.source("UI/Views/FredBindings.swift")
+        XCTAssertTrue(fred.contains("onRetry:"), "the Fred surface must be given a Retry handler")
+        XCTAssertTrue(fred.contains("store.client.send(.refresh(source: nil, fred: true))"),
+                      "Retry sends the refresh frame with fred: true to the daemon")
+    }
+
+    /// Retry on one source's header and "Fred came on screen" send the refresh frame naming the source and the
+    /// reason (the wire shape is pinned in WorkWireDecodingTests). `FredBindings` needs the app's live store,
+    /// so this is a source-as-text pin.
+    func testFredBindingsNameTheSourceAndReasonOnRetryAndOnOpened() throws {
+        let fred = try Self.source("UI/Views/FredBindings.swift")
+        XCTAssertTrue(fred.contains("fredSource: kind, fredReason: .retry"),
+                      "a source's Retry wakes that source with reason retry")
+        XCTAssertTrue(fred.contains("fredSource: .calendar, fredReason: .opened"),
+                      "Fred coming on screen asks for a calendar refresh with reason opened")
+    }
+
     // MARK: - Helpers
 
     private static func source(_ relative: String) throws -> String {

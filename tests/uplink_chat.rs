@@ -89,6 +89,7 @@ fn setup_for(
             publish_topics: None,
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
+            pin: None,
         },
         phi_repos,
     }
@@ -1005,6 +1006,7 @@ async fn a_satellite_refuses_a_phi_repo_attach_by_itself_when_a_primary_sends_on
     fake.send(&UplinkFrame::Request {
         id: "phi-1".into(),
         device_id: None,
+        replay_end: false,
         msg: ClientMsg::SessionAttach {
             tag: "cody-phi".into(),
             host: None,
@@ -1028,6 +1030,7 @@ async fn a_satellite_refuses_a_phi_repo_attach_by_itself_when_a_primary_sends_on
     fake.send(&UplinkFrame::Request {
         id: "ok-1".into(),
         device_id: None,
+        replay_end: false,
         msg: ClientMsg::SessionAttach {
             tag: "cody-ok".into(),
             host: None,

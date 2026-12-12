@@ -23,7 +23,7 @@
 //! sensitive ones: the broadcast channel is ordered, so once the control frame
 //! shows up any earlier frame that was going to be delivered already has been.
 
-use nostromo::ipc::protocol::ReplLeaf;
+use nostromo::ipc::protocol::{AttachRefusal, ReplLeaf};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,6 +261,7 @@ async fn handshake_with_nonce<S: AsyncRead + AsyncWrite + Unpin>(
             protocol_version: PROTOCOL_VERSION,
             // Claimed over TCP too: the claim never lifts a network peer.
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )
@@ -302,6 +303,8 @@ fn fred_state(unread: usize) -> ServerMsg {
             ..Default::default()
         },
         calendar: CalendarSnapshot::default(),
+        needs_you: None,
+        sources: Vec::new(),
     }
 }
 
@@ -841,6 +844,8 @@ async fn a_tcp_client_s_work_and_fred_requests_are_refused_with_requires_secure_
         &ClientMsg::WorkRefresh {
             source: None,
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         },
     )
     .await;
@@ -920,6 +925,8 @@ async fn a_unix_client_s_work_requests_reach_the_work_service_and_get_its_answer
         &ClientMsg::WorkRefresh {
             source: Some(WorkSource::Jira),
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         },
     )
     .await;
@@ -2167,6 +2174,7 @@ async fn session_transcript_frames_for_a_sensitive_tag_are_never_broadcast_to_a_
         user_parts: Vec::new(),
         sent_from: None,
         origin: None,
+        image_count: 0,
     };
     for tag in ["fred", "teri", W] {
         h.broadcast(ServerMsg::SessionTurns {
@@ -8367,6 +8375,7 @@ mod background_tasks {
                 protocol_version: PROTOCOL_VERSION,
                 client_kind,
                 role: None,
+                client_build: None,
             })
             .await;
             tap.wait_until("the welcome", |f| count_type(f, "welcome") > 0)
@@ -13546,6 +13555,48 @@ fn a_paired_peer_is_a_network_peer_with_one_verb_more_than_a_tcp_peer() {
     ));
 }
 
+#[test]
+fn token_rotation_is_a_self_verb_a_satellite_may_send_and_the_network_policy_refuses() {
+    // Like `DeviceUnpairSelf`, `DeviceRotateToken` is run by `DeviceHub::dispatch`
+    // for a `Paired` or `Satellite` connection's own record (over TLS only:
+    // `tls_listener.rs`); the network policy itself never lets it through, so
+    // a TCP peer is refused.
+    let rotate = ClientMsg::DeviceRotateToken {
+        request_id: "r".into(),
+        code: "123456".into(),
+        proof: None,
+    };
+    assert!(nostromo::ipc::peer::satellite_allowed(&rotate));
+    assert_eq!(
+        nostromo::ipc::peer::network_policy(&rotate),
+        nostromo::ipc::peer::NetworkPolicy::Refused
+    );
+    let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+    assert!(refuse_for_network(&rotate, &tags));
+}
+
+#[tokio::test]
+async fn a_tcp_client_asking_to_rotate_a_token_is_refused_and_given_no_token() {
+    let h = spawn_server().await;
+    let (mut tcp, _) = h.tcp(vec![]).await;
+    let frames = attack(
+        &mut tcp,
+        ClientMsg::DeviceRotateToken {
+            request_id: "r".into(),
+            code: "123456".into(),
+            proof: None,
+        },
+    )
+    .await;
+    assert_refused(&frames, "device_rotate_token");
+    assert!(
+        !frames
+            .iter()
+            .any(|m| matches!(m, ServerMsg::DeviceTokenRotated { .. })),
+        "{frames:?}"
+    );
+}
+
 // ── Teri, Fred and work data never reaches a device ───────────────────────────
 
 #[tokio::test]
@@ -14067,6 +14118,10 @@ async fn a_paired_device_receives_the_approval_count_and_tracker_summary_of_an_o
             tag: tag.into(),
             count: 9,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
         h.broadcast(summary(tag));
     }
@@ -14074,6 +14129,10 @@ async fn a_paired_device_receives_the_approval_count_and_tracker_summary_of_an_o
         tag: "cody-ordinary".into(),
         count: 3,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     h.broadcast(summary("cody-ordinary"));
     h.broadcast(ServerMsg::Pong);
@@ -14168,6 +14227,8 @@ async fn a_paired_device_s_work_and_fred_requests_are_refused_and_reach_no_servi
             ClientMsg::WorkRefresh {
                 source: None,
                 fred: true,
+                fred_source: None,
+                fred_reason: None,
             },
         ),
     ];
@@ -14210,7 +14271,15 @@ async fn a_paired_device_cannot_attach_to_the_fred_session_and_never_receives_it
         },
     )
     .await;
-    assert_refused(&seen, "session_attach fred");
+    // The typed refusal, with no reason: a built-in is not a session on a device.
+    assert!(
+        seen.iter().any(|m| matches!(
+            m,
+            ServerMsg::SessionAttachRefused { tag, host: None, reason: AttachRefusal::StaysOnHost, kept: None }
+                if tag == "fred"
+        )),
+        "session_attach fred: expected `session_attach_refused`, got {seen:?}"
+    );
 
     // Control: a local peer attaches and sees the transcript, and a later turn
     // streams to it. Anything wrongly registered for the device would stream too.
@@ -14762,6 +14831,7 @@ async fn handshake_claiming_a_satellite_role<S: AsyncRead + AsyncWrite + Unpin>(
             client_id: "role-claim-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: Some(nostromo::ipc::protocol::HelloRole::Satellite {
                 host: "kobe".into(),
                 egress: nostromo::ipc::devices::Egress::Work,

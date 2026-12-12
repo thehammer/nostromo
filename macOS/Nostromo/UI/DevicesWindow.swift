@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import NostromoKit
 
 /// The gesture check of the device windows' own controls. The event a control acts on must belong to the
 /// control's window: a SwiftUI `.alert`, `.sheet` or popover is a window of its own, and a click there is
@@ -87,6 +88,13 @@ struct DevicesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let security = model.uplinkSecurity, let line = DeviceAdminCopy.uplinkSecurityLine(security) {
+                Text(line)
+                    .font(.callout)
+                    .foregroundColor(security.uplinkSecurity == .pinned ? .secondary : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             if let banner { Text(banner).foregroundColor(.secondary) }
             if model.adminAvailability == .serverUnreachable || model.adminAvailability == .daemonNotRunning,
                model.hasList {
@@ -134,9 +142,16 @@ struct DevicesView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(device.name).font(.headline)
-                            Text("\(device.kind.capitalized) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
+                            Text("\(DeviceKindCopy.kindAndConnection(device)) \u{00B7} Paired \(device.pairedAt.formatted(date: .abbreviated, time: .omitted))")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Text(DeviceAdminCopy.lastSeen(device)).font(.subheadline).foregroundColor(.secondary)
+                            if device.connected, let build = device.clientBuild {
+                                Text(build.displayLine).font(.subheadline).foregroundColor(.secondary)
+                            }
+                            if let seen = device.replacedCredentialSeenAt {
+                                Text(DeviceAdminCopy.oldTokenSeen(at: seen, secured: device.isSecured)).font(.subheadline)
+                                    .foregroundColor(.orange)
+                            }
                             if let status = model.revokeStatus[device.id] {
                                 Text(status).font(.subheadline)
                             }

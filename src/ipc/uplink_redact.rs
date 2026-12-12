@@ -559,10 +559,18 @@ pub fn redact_for_uplink_metadata(
             meta: metadata_focus(&meta, host_key),
             host,
         }),
-        ServerMsg::ApprovalPending { tag, count, host } => Some(ServerMsg::ApprovalPending {
+        // Rebuilt field by field: the push facts a personal satellite may stamp
+        // (device approvals slice 2) never leave a work host.
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => Some(ServerMsg::ApprovalPending {
             tag: pseudonymous_tag(host_key, &tag),
             count: count.min(MAX_COUNT as u32),
             host,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         }),
         ServerMsg::DecisionRequest {
             tag,
@@ -734,6 +742,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
+        | ServerMsg::DeviceTokenRotated { .. }
         | ServerMsg::PairRefused { .. }
         | ServerMsg::Unauthorized { .. }
         | ServerMsg::DeviceUnpaired
@@ -753,6 +762,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceWatchPairing { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         // The attach frames of the Act tier answer a routed attach, which a
@@ -772,7 +782,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::Gap { .. }
         | ServerMsg::DeviceAdminLevel { .. }
         // This Mac's own power state: never leaves the Mac.
-        | ServerMsg::KeepAwakeState { .. } => None,
+        | ServerMsg::KeepAwakeState { .. }
+        // A satellite's own link state: never leaves the Mac.
+        | ServerMsg::UplinkSecurityState { .. } => None,
     }
 }
 
@@ -826,8 +838,21 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             focuses.len() <= MAX_LIST && focuses.iter().all(focus_shape_ok)
         }
         ServerMsg::FocusCreated { meta, .. } => focus_shape_ok(meta),
-        ServerMsg::ApprovalPending { tag, count, .. } => {
-            is_focus_tag(tag) && u64::from(*count) <= MAX_COUNT
+        ServerMsg::ApprovalPending {
+            tag,
+            count,
+            devices_may_answer,
+            agent_class,
+            repo,
+            repo_owner,
+            ..
+        } => {
+            is_focus_tag(tag)
+                && u64::from(*count) <= MAX_COUNT
+                && !devices_may_answer
+                && agent_class.is_none()
+                && repo.is_none()
+                && repo_owner.is_none()
         }
         ServerMsg::DecisionRequest {
             tag,

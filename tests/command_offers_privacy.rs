@@ -226,6 +226,7 @@ async fn resuming_unix(d: &Daemon) -> Unix {
         client_id: "offers-privacy".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: None,
+        client_build: None,
         role: None,
     })
     .await;

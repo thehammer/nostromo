@@ -4,7 +4,8 @@
 // `Subscribe` (the daemon hangs up on a connection whose second frame is anything else), then
 // `DeviceUnpairSelf`, and wait for `DeviceUnpaired`. Used by Settings → Un-pair and by pairing with a
 // different server (D6). The caller decides what to do about "no": an unreachable server just means
-// its entry goes stale until the operator revokes it from the Devices list.
+// its entry goes stale until the operator revokes it from the Devices list. A pinned credential goes
+// over `wss://` with its pin only, and only with its current token (never a rotation's previous one).
 
 import Foundation
 
@@ -13,7 +14,8 @@ public enum DeviceUnpairer {
     /// Returns `true` only if the server answered `DeviceUnpaired` within `timeout`.
     public static func unpair(host: String, port: UInt16, credential: DeviceCredential,
                               timeout: TimeInterval = 5) async -> Bool {
-        guard let channel = try? WebSocketChannel(host: host, port: port, bearer: credential.token) else { return false }
+        guard let channel = try? WebSocketChannel(host: host, port: port, bearer: credential.token,
+                                                  pin: credential.serverPin) else { return false }
         defer { channel.cancel() }
         channel.resume()
         do {

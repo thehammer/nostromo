@@ -49,6 +49,8 @@ fn fred_state() -> ServerMsg {
             ..Default::default()
         },
         calendar: CalendarSnapshot::default(),
+        needs_you: None,
+        sources: Vec::new(),
     }
 }
 
@@ -268,6 +270,7 @@ async fn an_old_protocol_version_is_told_so_and_closed_on_a_paired_and_a_pairing
         client_id: "old-client".into(),
         protocol_version: 0,
         client_kind: None,
+        client_build: None,
         role: None,
     };
     for (what, mut ws) in [
@@ -548,11 +551,19 @@ async fn a_paired_device_receives_mother_jobs_and_approval_counts_for_ordinary_f
         tag: "fred".into(),
         count: 9,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     rig.server.broadcast(ServerMsg::ApprovalPending {
         tag: "cody-x".into(),
         count: 2,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
 
     ws.next_matching(
@@ -574,6 +585,60 @@ async fn a_paired_device_receives_mother_jobs_and_approval_counts_for_ordinary_f
         "{:?}",
         ws.inbox
     );
+}
+
+// ── watch HTTP on the same port leaves the phone's upgrade as it was ─────────
+
+#[tokio::test]
+async fn watch_requests_that_stall_never_delay_a_phone_s_upgrade() {
+    use tokio::io::AsyncWriteExt;
+    let rig = Rig::new().await;
+    let dev = rig.mint_device("iPhone");
+    // Half-sent watch requests wait for the rest of their head; a phone's
+    // upgrade is decided on its first bytes and goes straight through.
+    let mut stalled = Vec::new();
+    for partial in [
+        "POST /v1/watch/",
+        "POST /v1/watch/snapshot HTTP/1.1\r\nHost: x\r\n",
+    ] {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", rig.ws_port))
+            .await
+            .unwrap();
+        s.write_all(partial.as_bytes()).await.unwrap();
+        stalled.push(s);
+    }
+    let mut ws = tokio::time::timeout(Duration::from_secs(2), rig.device(&dev.token, &[], vec![]))
+        .await
+        .expect("the phone's upgrade was held up by a stalled watch request");
+    ws.sync().await;
+    assert_eq!(ws.closed, None);
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn a_phone_s_welcome_still_advertises_the_same_features_and_a_pairing_socket_still_pairs() {
+    let rig = Rig::new().await;
+    let dev = rig.mint_device("iPhone");
+    let ws = rig.device(&dev.token, &[], vec![]).await;
+    for feature in ["ws", "pair", "devices"] {
+        assert!(
+            ws.features().iter().any(|f| f == feature),
+            "{:?}",
+            ws.features()
+        );
+    }
+    // A token-less socket still reaches the pairing path.
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = admin.pair_start(None).await;
+    let (reply, _) = rig
+        .redeem(
+            &pairing.code,
+            "Second phone",
+            nostromo::ipc::devices::DeviceKind::Iphone,
+            false,
+        )
+        .await;
+    assert!(matches!(reply, ServerMsg::Paired { .. }), "{reply:?}");
 }
 
 // ── a socket with no token ────────────────────────────────────────────────────
@@ -695,8 +760,8 @@ async fn a_pairing_socket_is_closed_after_its_one_pair_whatever_the_answer() {
 }
 
 #[tokio::test]
-async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_device_is_not_counted()
-{
+async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_device_is_not_counted_but_is_answered_429_while_its_address_is_over(
+) {
     // The slot caps are not under test here: leave room for twenty sockets.
     let limits = nostromo::ipc::ws::WsLimits {
         max_unauthenticated_per_ip: 64,
@@ -720,9 +785,18 @@ async fn at_most_twenty_unauthenticated_upgrades_a_minute_per_address_and_a_devi
         Err(other) => panic!("expected HTTP 429, got {other:?}"),
         Ok(_) => panic!("the twenty-first upgrade was admitted"),
     }
-    // A valid token is never throttled by strangers' attempts.
-    let mut device = rig.device(&dev.token, &[], vec![]).await;
-    device.sync().await;
+    // A device's own connections are not counted against the limit, but an
+    // address that is over it is answered 429 before any token is looked at
+    // (as the watch's HTTP path is): so a valid token is throttled too while
+    // strangers at its address hold it over the limit.
+    match Conn::try_ws(rig.ws_port, Some(&dev.token), "/").await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status().as_u16(), 429);
+        }
+        Err(other) => panic!("expected HTTP 429, got {other:?}"),
+        Ok(_) => panic!("a device was admitted from an address over the limit"),
+    }
+    drop(open);
 }
 
 // ── the legacy TCP transport and the device verbs ─────────────────────────────

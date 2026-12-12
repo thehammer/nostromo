@@ -19,12 +19,16 @@ private struct ClientHello: Encodable {
     /// queued messages the daemon merged into one frame (`DaemonTurn.userParts`). Older daemons
     /// ignore the key.
     let capabilities     = [mergedTurnsFeature]
+    /// Which build this app is (`scripts/build-identity.sh`), only when it names a commit. The daemon shows
+    /// it to the agent on request (`nostromo.get_self`). Older daemons ignore the key.
+    let clientBuild      = BuildIdentity.reported.isKnown ? BuildIdentity.reported : nil
     enum CodingKeys: String, CodingKey {
         case type_           = "type"
         case clientId        = "client_id"
         case protocolVersion = "protocol_version"
         case clientKind      = "client_kind"
         case capabilities
+        case clientBuild     = "client_build"
     }
 }
 
@@ -210,7 +214,8 @@ enum ServerMsg {
     /// the PR `tag`'s focus has under review, or `nil` when it has none.
     case perriState(tag: String, queue: [PRQueueItem], current: PRDetail?, jiraSite: String? = nil)
     /// Broadcast snapshot of Fred's mailbox + calendar state.
-    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot)
+    case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
+                   needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
@@ -347,6 +352,7 @@ enum ServerMsg {
     case deviceRevoked(DeviceRevokedWire)
     case deviceAdminError(DeviceAdminErrorWire)
     case deviceAdminLevel(DeviceAdminLevelWire)
+    case uplinkSecurityState(UplinkSecurityStateWire)
     // ── device actions (Act tier; this Mac's own daemon, operator app only) ──
     case deviceActAcceptances(DeviceActAcceptancesWire)
     case deviceActivity(DeviceActivityWire)
@@ -685,6 +691,7 @@ struct DeviceSentFrom: Decodable, Equatable {
     var symbolName: String {
         switch deviceKind {
         case "ipad": return "ipad"
+        case "watch": return "applewatch"
         case "satellite": return "desktopcomputer"
         default: return "iphone"
         }
@@ -2519,7 +2526,7 @@ class NostromodClient {
 
         case "fred_state":
             if let m = try? decoder.decode(FredStateResp.self, from: raw) {
-                return .fredState(mailbox: m.mailbox, calendar: m.calendar)
+                return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
 
         case "teri_state":
@@ -2870,6 +2877,10 @@ class NostromodClient {
             if let m = try? decoder.decode(DeviceAdminLevelWire.self, from: raw) { return .deviceAdminLevel(m) }
             log.error("failed to decode device_admin_level")
 
+        case "uplink_security_state":
+            if let m = try? decoder.decode(UplinkSecurityStateWire.self, from: raw) { return .uplinkSecurityState(m) }
+            log.error("failed to decode uplink_security_state")
+
         case "device_act_acceptances":
             if let m = try? decoder.decode(DeviceActAcceptancesWire.self, from: raw) { return .deviceActAcceptances(m) }
             log.error("failed to decode device_act_acceptances")
@@ -3215,7 +3226,10 @@ private struct PerriStateResp: Decodable {
     }
 }
 
-private struct FredStateResp: Decodable { let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot }
+private struct FredStateResp: Decodable {
+    let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
+    let needs_you: FredNeedsYouSnapshot?; let sources: [FredSourceStatus]?
+}
 private struct TeriStateResp: Decodable { let todos: TeriTodosSnapshot }
 
 extension NostromodClient: SessionListRequesting {}

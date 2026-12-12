@@ -160,6 +160,7 @@ pub fn project(input: &ViewInput<'_>) -> Vec<(String, ServerMsg)> {
             host: None,
             open: input.gate_open,
             approvals: input.cards.map(|c| c.gate),
+            images: Some(super::images::ImageLimitsWire::current()),
         },
     ));
     frames
@@ -354,6 +355,7 @@ mod tests {
                     host: None,
                     open,
                     approvals: None,
+                    images: None,
                 },
             )
         };
@@ -555,6 +557,7 @@ mod tests {
             origin: None,
             user_parts: vec![],
             sent_from: None,
+            image_count: 0,
         }
     }
 
@@ -1114,5 +1117,50 @@ mod tests {
         assert_eq!(stall["state"], "waiting");
         assert_eq!(stall["tool"], "Bash");
         assert_eq!(stall["target"], "ls");
+    }
+
+    /// Every gate frame a satellite with picture support sends carries what it
+    /// takes, open or closed, with or without cards: the phone offers picture
+    /// controls only when it is there.
+    #[test]
+    fn every_gate_frame_carries_the_picture_limits() {
+        use crate::approvals::device::ApprovalsGate;
+        let want = super::super::images::ImageLimitsWire {
+            max_images: 3,
+            max_image_bytes: 1_048_576,
+            max_total_bytes: 1_572_864,
+            max_edge_px: 2048,
+        };
+        let cards = [
+            None,
+            Some(ApprovalsGate::Open),
+            Some(ApprovalsGate::SwitchedOff),
+            Some(ApprovalsGate::NotAccepted),
+            Some(ApprovalsGate::FocusClosed),
+        ];
+        for gate_open in [true, false] {
+            for gate in cards {
+                let frames = project(&ViewInput {
+                    tag: "t",
+                    turns: &[],
+                    held: &[],
+                    endings: &[],
+                    gate_open,
+                    host_name: "mac-a",
+                    cards: gate.map(|gate| CardsInput {
+                        device_kind: DeviceKind::Iphone,
+                        gate,
+                    }),
+                });
+                let gates: Vec<_> = frames
+                    .iter()
+                    .filter_map(|(_, m)| match m {
+                        ServerMsg::SessionDeviceGate { images, .. } => Some(*images),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(gates, [Some(want)], "open {gate_open}, cards {gate:?}");
+            }
+        }
     }
 }

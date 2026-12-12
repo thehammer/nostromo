@@ -155,6 +155,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Value {
             client_id: "keep-awake-it".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )

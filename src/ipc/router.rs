@@ -26,7 +26,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use rand::RngCore;
-use tokio::sync::{broadcast, mpsc::UnboundedSender};
+use tokio::sync::{broadcast, mpsc::UnboundedSender, oneshot};
 use tracing::{debug, warn};
 
 use super::chat_safe;
@@ -322,6 +322,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
+        | ServerMsg::DeviceTokenRotated { .. }
         | ServerMsg::PairRefused { .. }
         | ServerMsg::Unauthorized { .. }
         | ServerMsg::DeviceUnpaired
@@ -339,6 +340,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::DeviceActRoster { .. }
         | ServerMsg::DeviceActAcceptances { .. }
         | ServerMsg::DeviceActResult { .. }
+        | ServerMsg::DeviceWatchPairing { .. }
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::FocusDevicePresence { .. }
@@ -350,7 +352,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::HostUnavailable { .. }
         | ServerMsg::Gap { .. }
         | ServerMsg::DeviceAdminLevel { .. }
-        | ServerMsg::KeepAwakeState { .. } => MsgTag::Untagged,
+        | ServerMsg::KeepAwakeState { .. }
+        | ServerMsg::UplinkSecurityState { .. } => MsgTag::Untagged,
     }
 }
 
@@ -440,6 +443,91 @@ pub enum IngestDrop {
     Shape,
     /// A `personal` satellite's frame would be changed by the network filter.
     Egress,
+    /// An `approval_pending`'s push facts are inconsistent (a fact without
+    /// `devices_may_answer`, or `devices_may_answer` with nothing held) or a
+    /// repository or owner is not in its shape.
+    ApprovalFacts,
+}
+
+/// The push facts a satellite may stamp on `approval_pending` (device
+/// approvals slice 2), split off the frame.
+struct PushFacts {
+    devices_may_answer: bool,
+    agent_class: Option<crate::push::wire::AgentClass>,
+    repo: Option<String>,
+    repo_owner: Option<String>,
+}
+
+impl PushFacts {
+    /// Facts only with `devices_may_answer`, `devices_may_answer` only with a
+    /// request held, and a repository and owner only in the shapes a
+    /// notification may show.
+    fn consistent(&self, count: u32) -> bool {
+        let facts = self.agent_class.is_some() || self.repo.is_some() || self.repo_owner.is_some();
+        (self.devices_may_answer || !facts)
+            && (!self.devices_may_answer || count > 0)
+            && self
+                .repo
+                .as_deref()
+                .is_none_or(crate::push::vocab::valid_repo_name)
+            && self
+                .repo_owner
+                .as_deref()
+                .is_none_or(crate::push::owner::valid_owner)
+    }
+}
+
+/// `msg` without its push facts, and the facts (`None` for any other frame).
+fn split_push_facts(msg: ServerMsg) -> (ServerMsg, Option<(u32, PushFacts)>) {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer,
+            agent_class,
+            repo,
+            repo_owner,
+        } => (
+            ServerMsg::ApprovalPending {
+                tag,
+                count,
+                host,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
+            },
+            Some((
+                count,
+                PushFacts {
+                    devices_may_answer,
+                    agent_class,
+                    repo,
+                    repo_owner,
+                },
+            )),
+        ),
+        other => (other, None),
+    }
+}
+
+/// Put the push facts back on an admitted `approval_pending`.
+fn with_push_facts(msg: ServerMsg, facts: PushFacts) -> ServerMsg {
+    match msg {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => ServerMsg::ApprovalPending {
+            tag,
+            count,
+            host,
+            devices_may_answer: facts.devices_may_answer,
+            agent_class: facts.agent_class,
+            repo: facts.repo,
+            repo_owner: facts.repo_owner,
+        },
+        other => other,
+    }
 }
 
 /// The one path from a satellite's `publish` frame to the primary's broadcast
@@ -461,20 +549,33 @@ pub fn ingest_from_satellite(
         Some(Some(h)) if h == record.name => {}
         Some(_) => return Err(IngestDrop::WrongHost),
     }
-    // Step 3: the shape the record's egress allows.
+    // Step 3: an approval count's push facts are consistent, from any host;
+    // they are judged apart from the rest of the frame (no peer is sent them).
+    let (msg, facts) = split_push_facts(msg);
+    if let Some((count, facts)) = &facts {
+        if !facts.consistent(*count) {
+            return Err(IngestDrop::ApprovalFacts);
+        }
+    }
+    // Step 4: the shape the record's egress allows.
     match record.egress {
         Egress::Work => {
             if !is_uplink_metadata_shape(&msg) {
                 return Err(IngestDrop::Shape);
             }
+            // A work host's push facts are never kept: it publishes metadata only.
+            Ok(msg)
         }
         Egress::Personal => {
             if !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(IngestDrop::Egress);
             }
+            Ok(match facts {
+                Some((_, facts)) => with_push_facts(msg, facts),
+                None => msg,
+            })
         }
     }
-    Ok(msg)
 }
 
 // ── replies ───────────────────────────────────────────────────────────────────
@@ -657,6 +758,9 @@ struct Outstanding {
     approval_cards: bool,
     /// The paired device behind the attach.
     device_id: Option<String>,
+    /// Fired when the host says the attach's opening replay is queued
+    /// ([`UplinkFrame::ReplayEnd`]); only a watch's one-shot attach waits.
+    replay_end: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -864,6 +968,19 @@ impl Router {
         device_id: &str,
         msg: ClientMsg,
     ) -> Result<(), HostUnavailableReason> {
+        self.send_act_with_build(name, id, device_id, msg, None)
+    }
+
+    /// [`Self::send_act`] carrying the build `device_id` reported to this
+    /// primary (information only; see `UplinkFrame::Act`).
+    pub fn send_act_with_build(
+        &self,
+        name: &str,
+        id: String,
+        device_id: &str,
+        msg: ClientMsg,
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
+    ) -> Result<(), HostUnavailableReason> {
         let inner = self.inner.lock().unwrap();
         let up = inner
             .hosts
@@ -877,6 +994,7 @@ impl Router {
                 id,
                 device_id: device_id.to_string(),
                 msg,
+                client_build,
             })
             .map_err(|_| HostUnavailableReason::NotConnected)
     }
@@ -937,6 +1055,49 @@ impl Router {
         now: Instant,
         device_id: Option<&str>,
     ) -> Routed {
+        self.route_inner(host, msg, requester, conn_key, now, device_id, None)
+    }
+
+    /// [`Self::route_for_device`] for a watch's one-shot attach: the same
+    /// routed attach, and the host is asked to say when its opening replay is
+    /// queued; `replay_end` fires then (never a frame to any device).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_watch_attach(
+        &self,
+        host: &str,
+        msg: ClientMsg,
+        requester: &UnboundedSender<ServerMsg>,
+        conn_key: &str,
+        now: Instant,
+        device_id: &str,
+        replay_end: oneshot::Sender<()>,
+    ) -> Routed {
+        if !matches!(msg, ClientMsg::SessionAttach { .. }) {
+            return Routed::NotRoutable;
+        }
+        self.route_inner(
+            host,
+            msg,
+            requester,
+            conn_key,
+            now,
+            Some(device_id),
+            Some(replay_end),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_inner(
+        &self,
+        host: &str,
+        msg: ClientMsg,
+        requester: &UnboundedSender<ServerMsg>,
+        conn_key: &str,
+        now: Instant,
+        device_id: Option<&str>,
+        replay_end: Option<oneshot::Sender<()>>,
+    ) -> Routed {
+        let wants_end = replay_end.is_some();
         let Some(verb) = verb_of(&msg) else {
             return Routed::NotRoutable;
         };
@@ -1015,6 +1176,7 @@ impl Router {
                     id,
                     device_id: None,
                     msg: without_host(msg),
+                    replay_end: false,
                 });
             }
             return Routed::Sent;
@@ -1027,6 +1189,7 @@ impl Router {
                 if let Some(o) = inner.out.get_mut(&existing) {
                     o.approval_cards = wants_cards;
                     o.device_id = device_id.map(String::from);
+                    o.replay_end = replay_end;
                 }
                 existing
             }
@@ -1054,6 +1217,7 @@ impl Router {
                         expires: (verb != Verb::SessionAttach).then(|| now + SINGLE_ANSWER_TTL),
                         approval_cards: wants_cards,
                         device_id: device_id.map(String::from),
+                        replay_end,
                     },
                 );
                 id
@@ -1064,6 +1228,7 @@ impl Router {
                 id: id.clone(),
                 device_id: device_id.map(String::from),
                 msg: without_host(msg),
+                replay_end: wants_end,
             })
             .is_err()
         {
@@ -1094,6 +1259,7 @@ impl Router {
                         id,
                         device_id: None,
                         msg: ClientMsg::SessionDetach { tag, host: None },
+                        replay_end: false,
                     });
                 }
             }
@@ -1262,6 +1428,52 @@ impl Router {
         Ok(())
     }
 
+    /// A `replay_end` frame from `record`'s uplink: the attach `id` has queued
+    /// its opening replay. Only for an outstanding attach issued to that same
+    /// host; it fires the waiter, if one waits, and is never delivered as a
+    /// frame.
+    pub fn accept_replay_end(&self, record: &SatelliteRecord, id: &str) -> Result<(), ReplyDrop> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.out.get_mut(id) else {
+            return Err(ReplyDrop::UnknownId);
+        };
+        if entry.host != record.name {
+            return Err(ReplyDrop::ForeignHost);
+        }
+        if entry.verb != Verb::SessionAttach {
+            return Err(ReplyDrop::WrongVariant);
+        }
+        if let Some(waiter) = entry.replay_end.take() {
+            let _ = waiter.send(());
+        }
+        Ok(())
+    }
+
+    /// Ask the host of `conn_key`'s routed attach (a watch's, which asked for
+    /// `replay_end`) to work out its Act frames now and say again when they
+    /// are queued; `replay_end` fires then. `false`: no such attach (gone).
+    pub fn look_again(&self, conn_key: &str, replay_end: oneshot::Sender<()>) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((id, host)) = inner
+            .out
+            .iter()
+            .find(|(_, o)| o.verb == Verb::SessionAttach && o.conn_key == conn_key)
+            .map(|(id, o)| (id.clone(), o.host.clone()))
+        else {
+            return false;
+        };
+        let Some(up) = inner.hosts.get(&host) else {
+            return false;
+        };
+        if up.tx.send(UplinkFrame::Look { id: id.clone() }).is_err() {
+            return false;
+        }
+        if let Some(o) = inner.out.get_mut(&id) {
+            o.replay_end = Some(replay_end);
+        }
+        true
+    }
+
     /// Is `id` an outstanding attach on `host`?
     fn holds_attach(&self, id: &str, host: &str) -> bool {
         self.inner
@@ -1270,6 +1482,37 @@ impl Router {
             .out
             .get(id)
             .is_some_and(|o| o.host == host && o.verb == Verb::SessionAttach)
+    }
+
+    /// `host` has published its focus set since it (re)connected.
+    pub fn has_published(&self, host: &str) -> bool {
+        self.inner.lock().unwrap().published.contains_key(host)
+    }
+
+    /// Does `host` publish `tag` under its real name right now? The rule a card
+    /// is delivered by (see [`Self::accept_routed_reply_for`]); the push engine
+    /// asks it before it tells a device about the session's approvals.
+    pub fn publishes(&self, host: &str, tag: &str) -> bool {
+        !super::peer::is_opaque_shape(tag)
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .published
+                .get(host)
+                .is_some_and(|tags| tags.contains(tag))
+    }
+
+    /// Does `device_id` hold a live routed attach to `tag` on `host` that asked
+    /// for approval cards? (The push engine sends no approval alert to it.)
+    pub fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {
+        self.inner.lock().unwrap().out.values().any(|o| {
+            o.verb == Verb::SessionAttach
+                && o.approval_cards
+                && o.host == host
+                && o.tag.as_deref() == Some(tag)
+                && o.device_id.as_deref() == Some(device_id)
+        })
     }
 
     /// Count a drop and warn once per (host, variant) per hour.
@@ -1630,6 +1873,7 @@ mod tests {
             host: Some("sendai".into()),
             open: true,
             approvals: Some(crate::approvals::device::ApprovalsGate::Open),
+            images: None,
         };
         let tags = SensitiveTags::default();
         let sendai = rec("sendai", Egress::Personal);
@@ -2652,6 +2896,10 @@ mod tests {
             tag: "cody-ap".into(),
             count: 2,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         };
         [list, jobs, count]
             .into_iter()
@@ -2929,6 +3177,7 @@ mod tests {
                 origin: None,
                 user_parts: Vec::new(),
                 sent_from: None,
+                image_count: 0,
             }],
             host: host.map(String::from),
         }

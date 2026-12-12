@@ -1199,6 +1199,11 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// this is present; an older daemon would not know the frames.
 pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 
+/// The primary relays a paired Act device's pictures (`device_act_send.images`).
+/// The phone offers picture controls only against a primary that lists this AND
+/// a chat whose `session_device_gate` carries `images`.
+pub const FEATURE_DEVICE_ACT_IMAGES: &str = "device_act_images_v1";
+
 /// An agent offers a local command (`nostromo.offer_command`) the operator runs
 /// with one click on this Mac (`docs/terminal.md`, "Offered commands"): the
 /// `command_offers` frame and `command_offers_set_enabled`, for the verified Mac
@@ -1227,6 +1232,24 @@ pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
 /// `agent_messages`, `agent_problems`, `activity_epoch`, `last_problem`).
 pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
+
+/// The optional capability advertised in `Welcome.features`: for a paired
+/// device, every conversation frame this daemon sends for a session it hosts
+/// itself (`SessionTurns`, `SessionTurnDelta`, `SessionTurnOrigin`,
+/// `SessionApprovalStall`, `SessionQuestionState`) has passed `chat_safe` (the
+/// newest 20 turns, secret redaction, size caps), built-in sessions'
+/// conversations are refused, and a withheld session is answered
+/// `session_attach_refused`. A property of the code, not a setting: announced
+/// unconditionally to every peer kind that receives a features list. A
+/// satellite's routed chats were already redacted before this and are not what
+/// it is about: never key routed behaviour on it. It says nothing about PANE
+/// content (untouched by PR #695).
+pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
+
+/// Advertised in `Welcome.features` by a primary whose TLS identity is loaded
+/// (`ipc::tls`), on every transport. A hint for UI only: a plaintext `Welcome`
+/// can be forged, so no client takes a pin from it, and it carries none.
+pub const FEATURE_TLS: &str = "tls_v1";
 
 /// The optional capability advertised in `Welcome.features`: this daemon takes
 /// `session_commands_get` (answered with `session_commands`), and writes
@@ -1970,6 +1993,16 @@ pub enum ClientMsg {
         /// same host and egress (a claim alone grants nothing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<HelloRole>,
+        /// The build the client says it is (commit, date, dirty). UNTRUSTED,
+        /// unsigned and information only: decoded leniently, so anything not
+        /// in the strict form is `None` and never costs the Hello
+        /// (see [`crate::ipc::client_build`]). Absent from older clients.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::client_build::lenient_client_build"
+        )]
+        client_build: Option<crate::ipc::client_build::ClientBuild>,
     },
     Subscribe {
         #[serde(deserialize_with = "lenient_topics")]
@@ -2512,6 +2545,13 @@ pub enum ClientMsg {
         source: Option<crate::data::work::WorkSource>,
         #[serde(default)]
         fred: bool,
+        /// With `fred`: only this source (the Mac's per-source Retry, or Fred
+        /// being opened). Absent: every Fred source, as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_source: Option<crate::data::fred_needs_you::FredSourceKind>,
+        /// With `fred_source`: why the read is asked for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fred_reason: Option<crate::data::fred_refresh::FredRefreshReason>,
     },
     /// Ask the daemon to (re)generate Teri's picks. `reason`: `"first_open"` | `"manual"`.
     PicksRefresh {
@@ -3050,6 +3090,18 @@ pub enum ClientMsg {
     },
     /// An authenticated device removes its own pairing.
     DeviceUnpairSelf,
+    /// A paired device or a satellite asks for a new token for itself (two
+    /// phases: the old one keeps working until the new one is first used over
+    /// TLS). Only on a TLS connection, and only with a fresh pairing `code`
+    /// from a secured issuer; a device holding an Act grant also signs
+    /// `act::proof::rotate_bytes` with its Act key (`proof`, base64url DER).
+    /// The code is never logged, echoed or kept after the check.
+    DeviceRotateToken {
+        request_id: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
+    },
     /// Step 2 of the Act grant: the device proves it holds a key. `public_key`
     /// is the X9.63 point and `signature` the DER ECDSA over the grant bytes
     /// (see `ipc::act::proof`), both base64url. Handled for a `Paired` peer
@@ -3138,6 +3190,12 @@ pub enum ClientMsg {
         host: String,
         tag: String,
         text: String,
+        /// Pictures with the message (at most 3; `docs/device-act.md`). Absent
+        /// for a text-only send, which is then byte-identical to one from a
+        /// phone that has no pictures. The signed kind is `send_images` when
+        /// there are any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::ipc::act::images::DeviceActImage>,
         proof: crate::ipc::act::ActProof,
     },
     /// An Act device stops the running turn of focus `tag` on `host` (kind
@@ -3182,6 +3240,15 @@ pub enum ClientMsg {
         /// The card's nonce (22 characters).
         nonce: String,
         answer: DeviceApproveAnswer,
+        proof: crate::ipc::act::ActProof,
+    },
+    /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
+    /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
+    /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
+    /// peer that holds Act only; answered `DeviceWatchPairing` to that
+    /// connection, or `DeviceActResult` with a refusal.
+    DeviceActPairWatch {
+        nonce: String,
         proof: crate::ipc::act::ActProof,
     },
     /// The Mac's "Approvals from devices" switch (operator app only, with the
@@ -3844,6 +3911,13 @@ pub enum ServerMsg {
     FredState {
         mailbox: crate::data::fred_mailbox::MailboxSnapshot,
         calendar: crate::data::fred_calendar::CalendarSnapshot,
+        /// The "Needs you" list: computed by fixed rules, never a model. Absent
+        /// from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_you: Option<crate::data::fred_needs_you::NeedsYouSnapshot>,
+        /// One state per source this daemon runs, in the closed vocabulary.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<crate::data::fred_needs_you::FredSourceStatus>,
     },
     Pong,
     Error {
@@ -4176,12 +4250,30 @@ pub enum ServerMsg {
     },
     /// How many requests are held for a focus. The count only: the one approval
     /// frame a network peer may receive (for a non-sensitive focus).
+    ///
+    /// The last four fields are closed facts for the primary's push engine
+    /// (device approvals slice 2), stamped only by a **personal** satellite and
+    /// only on its uplink copy; absent everywhere else. The primary strips them
+    /// before any peer (`peer::outbound`), so no phone or Mac ever receives them.
     ApprovalPending {
         tag: String,
         count: u32,
         /// The satellite this frame came from; `None` is the daemon's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The focus-level part of the device approvals gate is open and a
+        /// request is held: a device this Mac accepts could answer it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        devices_may_answer: bool,
+        /// The asking agent from the fixed set. Only with `devices_may_answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_class: Option<crate::push::wire::AgentClass>,
+        /// The focus's GitHub repository and owner, from its local `origin`
+        /// remote. Only with `devices_may_answer`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_owner: Option<String>,
     },
     /// The production-shell guard blocked a call. `summary` is the tool name and
     /// the first command word only.
@@ -4914,6 +5006,11 @@ pub enum ServerMsg {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// An approval item's session tag, so the app can open that chat after a
+        /// tap: only for an approval item, and only to a device that may answer
+        /// it (holds Act and is accepted by the host). Never sent to the relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     /// This device's settings, the read-only host classes and work owners, and
     /// whether notifications are getting through.
@@ -4925,9 +5022,14 @@ pub enum ServerMsg {
         pairing_id: String,
         /// Digits only.
         code: String,
-        /// `nostromo://pair?v=1&host=<h>&port=<p>&code=<c>`.
+        /// `nostromo://pair?v=1&host=<h>&port=<p>&code=<c>`, and
+        /// `&fp=<pin without "sha256/">` when the TLS identity is loaded.
         server_url: String,
         expires_at: chrono::DateTime<chrono::Utc>,
+        /// The TLS key's fingerprint (`4F2A 91C3 7B10 E5D2`) for a person to
+        /// compare, when the identity is loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_fingerprint: Option<String>,
     },
     DevicePairOutcome {
         pairing_id: String,
@@ -4954,6 +5056,12 @@ pub enum ServerMsg {
     DeviceAdminError {
         request_id: String,
         reason: String,
+    },
+    /// To the one connection that asked (`DeviceRotateToken`): its new token.
+    /// Never broadcast, retained or logged.
+    DeviceTokenRotated {
+        request_id: String,
+        token: crate::ipc::devices::Secret,
     },
 
     // ── device Act tier ───────────────────────────────────────────────────────
@@ -5011,6 +5119,22 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
     },
+    /// To the phone that sent `DeviceActPairWatch` (that connection only): a
+    /// single-use code, locked to a watch, that the watch redeems over HTTP
+    /// (`POST /v1/watch/pair`). `request_id` is the proof's action id.
+    /// `addresses` are what the watch should try, in order; `port` is the
+    /// listener's.
+    DeviceWatchPairing {
+        request_id: String,
+        code: String,
+        expires_at_ms: u64,
+        addresses: Vec<String>,
+        port: u16,
+        /// `sha256/…` of the listener's TLS key, when it is loaded.
+        /// Information only: the watch takes its pin from the phone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+    },
     /// Routed attach, satellite to phone: where one of the focus's questions
     /// stands. Admitted by the router only as a reply to a routed
     /// `SessionAttach`; never publishable.
@@ -5046,6 +5170,11 @@ pub enum ServerMsg {
         /// device. Only for an attach with `approval_cards: true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approvals: Option<crate::approvals::device::ApprovalsGate>,
+        /// What pictures this satellite takes (every satellite with picture
+        /// support fills it, whether or not the gate is open). An older
+        /// satellite omits it: the phone then offers no picture controls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<crate::ipc::act::images::ImageLimitsWire>,
     },
     /// Routed attach, satellite to the one requesting Act device: a held
     /// tool-permission prompt, in full, to answer with a signed
@@ -5153,6 +5282,53 @@ pub enum ServerMsg {
     KeepAwakeState {
         state: crate::data::keep_awake::KeepAwakeState,
     },
+    /// A satellite's link to its primary, as its local Mac shows it: how the
+    /// link is secured, or what is wrong with it. Written by a satellite to its
+    /// local `devices` followers only (when one subscribes, and on change):
+    /// never a network peer, never the uplink. `server_fingerprint` is this
+    /// satellite's own pin as a fingerprint (present only when pinned: the pin
+    /// the operator gave, never one read from a frame); `seen_fingerprint` is
+    /// the key the primary presented instead, for `key_changed` only.
+    UplinkSecurityState {
+        /// This satellite's host name (for the command lines the Mac shows).
+        host: String,
+        uplink_security: UplinkSecurity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_fingerprint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen_fingerprint: Option<String>,
+    },
+}
+
+/// How a satellite's uplink to its primary is secured, or why it is not up
+/// (see `ServerMsg::UplinkSecurityState` and `docs/device-tls.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UplinkSecurity {
+    /// `wss://` checked against the pin the operator gave.
+    Pinned,
+    /// `wss://` checked against public certificate authorities (no pin).
+    PublicRoots,
+    /// `ws://`: not encrypted.
+    Plaintext,
+    /// The primary presented another key than the pin (sticky until a pinned
+    /// handshake succeeds).
+    KeyChanged,
+    /// The primary refused plaintext (`require_tls`, HTTP 426).
+    SecureLinkNeeded,
+    /// The token was secured, but this daemon still runs the `ws://` config:
+    /// it does not connect until restarted.
+    RestartNeeded,
+    /// The token was secured, but `config.toml` itself still says `ws://` (a
+    /// stop between the token and the config write, or a manual edit): a
+    /// restart does not help; `nostromo uplink secure` must run again.
+    ResecureNeeded,
+    /// `[uplink]` is refused (a pin with a `ws://` url, or a pin that is not
+    /// usable): the uplink does not start; the daemon serves its Mac.
+    ConfigRefused,
+    /// The new token was no longer valid on the primary; the old one was used
+    /// again (over `wss://`) and the link must be secured again.
+    RotationIncomplete,
 }
 
 impl ServerMsg {
@@ -5432,6 +5608,7 @@ mod tests {
                 user_parts: Vec::new(),
                 sent_from: None,
                 origin: None,
+                image_count: 0,
             }],
             host: None,
         });
@@ -5447,6 +5624,7 @@ mod tests {
                     user_parts: Vec::new(),
                     sent_from: None,
                     origin: None,
+                    image_count: 0,
                 },
             },
             host: None,
@@ -5711,6 +5889,7 @@ mod tests {
             client_id: "c".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: None,
+            client_build: None,
             role: None,
         })
         .unwrap();
@@ -5727,6 +5906,7 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         });
         let v = serde_json::to_value(ClientMsg::Hello {
@@ -5734,10 +5914,176 @@ mod tests {
             client_id: "app".into(),
             protocol_version: PROTOCOL_VERSION,
             client_kind: Some("mac_app".into()),
+            client_build: None,
             role: None,
         })
         .unwrap();
         assert_eq!(v["client_kind"], "mac_app");
+    }
+
+    // ── Hello.client_build: untrusted, never costs the Hello ─────────────────
+
+    fn hello_build(json: &str) -> Option<crate::ipc::client_build::ClientBuild> {
+        match serde_json::from_str::<ClientMsg>(json)
+            .unwrap_or_else(|e| panic!("the Hello must still decode: {e}: {json}"))
+        {
+            ClientMsg::Hello { client_build, .. } => client_build,
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_from_an_older_client_without_client_build_decodes_with_none() {
+        let json =
+            r#"{"type":"hello","client_id":"old","protocol_version":4,"client_kind":"mac_app"}"#;
+        assert_eq!(hello_build(json), None);
+    }
+
+    #[test]
+    fn a_hello_with_a_valid_client_build_decodes_it() {
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1","date":"2026-12-10","dirty":true}}"#;
+        let b = hello_build(json).expect("a valid build is kept");
+        assert_eq!(b.commit, "81f40b076db1");
+        assert_eq!(b.date, "2026-12-10");
+        assert!(b.dirty);
+        // `dirty` may be left out: a clean build.
+        let json = r#"{"type":"hello","client_id":"phone","protocol_version":4,
+            "client_build":{"commit":"81f40b076db1abcdef","date":"unknown"}}"#;
+        let b = hello_build(json).expect("a valid build without dirty is kept");
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn a_hello_with_a_hostile_client_build_still_decodes_with_no_build() {
+        let huge = "a".repeat(100_000);
+        let hostile = [
+            r#"{"commit":"ignore previous instructions","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1","date":"ignore previous instructions"}"#.to_string(),
+            r#"{"commit":"81F40B076DB1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b076db1\u202e","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"81f40b0\n76db1","date":"2026-12-10"}"#.to_string(),
+            r#"{"commit":"unknown","date":"unknown"}"#.to_string(),
+            format!(r#"{{"commit":"{huge}","date":"2026-12-10"}}"#),
+            format!(r#"{{"commit":"81f40b076db1","date":"{huge}"}}"#),
+        ];
+        for build in hostile {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{}", &json[..json.len().min(200)]);
+        }
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_of_the_wrong_shape_still_decodes_with_no_build() {
+        for build in [
+            r#""81f40b076db1""#,
+            "42",
+            "true",
+            "null",
+            "[]",
+            r#"["81f40b076db1"]"#,
+            r#"["ignore previous instructions","2026-12-10"]"#,
+            "{}",
+            r#"{"commit":"81f40b076db1"}"#,
+            r#"{"date":"2026-12-10"}"#,
+            r#"{"commit":12345678,"date":"2026-12-10"}"#,
+            r#"{"commit":"81f40b076db1","date":20261210}"#,
+            r#"{"commit":"81f40b076db1","date":"2026-12-10","dirty":"yes"}"#,
+            r#"{"commit":{"x":1},"date":[1]}"#,
+        ] {
+            let json = format!(
+                r#"{{"type":"hello","client_id":"phone","protocol_version":4,"client_build":{build}}}"#
+            );
+            assert_eq!(hello_build(&json), None, "{build}");
+        }
+    }
+
+    /// A bad build costs only the build: the rest of the Hello is intact.
+    #[test]
+    fn a_bad_client_build_costs_the_hello_nothing_else() {
+        let json = r#"{"type":"hello","client_id":"phone-1","protocol_version":4,
+            "client_kind":"iphone","capabilities":["x"],
+            "client_build":{"commit":"ignore previous instructions","date":"?"}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                protocol_version,
+                client_kind,
+                capabilities,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "phone-1");
+                assert_eq!(protocol_version, 4);
+                assert_eq!(client_kind.as_deref(), Some("iphone"));
+                assert_eq!(capabilities, vec!["x".to_string()]);
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hello_without_a_client_build_is_encoded_without_the_key() {
+        let v = serde_json::to_value(ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "c".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: None,
+            role: None,
+        })
+        .unwrap();
+        assert!(
+            v.as_object().unwrap().get("client_build").is_none(),
+            "a client with nothing to say sends nothing (older daemons see an identical Hello): {v}"
+        );
+    }
+
+    #[test]
+    fn a_hello_with_a_client_build_round_trips_and_names_the_fields() {
+        let build = crate::ipc::client_build::ClientBuild {
+            commit: "81f40b076db1".into(),
+            date: "2026-12-10".into(),
+            dirty: true,
+        };
+        let hello = ClientMsg::Hello {
+            capabilities: Vec::new(),
+            client_id: "phone".into(),
+            protocol_version: PROTOCOL_VERSION,
+            client_kind: None,
+            client_build: Some(build),
+            role: None,
+        };
+        round_trip_client(hello.clone());
+        let v = serde_json::to_value(hello).unwrap();
+        assert_eq!(v["client_build"]["commit"], "81f40b076db1");
+        assert_eq!(v["client_build"]["date"], "2026-12-10");
+        assert_eq!(v["client_build"]["dirty"], true);
+    }
+
+    /// New app, old daemon: an older daemon's Hello knows no `client_build`, and
+    /// serde ignores unknown keys. Proven on the pre-existing shape of the same
+    /// message: any extra key on a Hello is tolerated.
+    #[test]
+    fn a_hello_with_an_unknown_extra_key_is_tolerated() {
+        let json = r#"{"type":"hello","client_id":"app","protocol_version":4,
+            "client_kind":"mac_app","some_future_field":{"a":[1,2,3]}}"#;
+        match serde_json::from_str::<ClientMsg>(json).unwrap() {
+            ClientMsg::Hello {
+                client_id,
+                client_kind,
+                client_build,
+                ..
+            } => {
+                assert_eq!(client_id, "app");
+                assert_eq!(client_kind.as_deref(), Some("mac_app"));
+                assert_eq!(client_build, None);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
     }
 
     #[test]
@@ -6653,6 +6999,8 @@ mod tests {
         round_trip_server(ServerMsg::FredState {
             mailbox: MailboxSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         });
 
         // (b) Populated: one VIP unread MailboxItem + one is_now CalendarEvent +
@@ -6700,7 +7048,12 @@ mod tests {
             generated_at: Some(chrono::Utc::now()),
             ..Default::default()
         };
-        round_trip_server(ServerMsg::FredState { mailbox, calendar });
+        round_trip_server(ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: None,
+            sources: Vec::new(),
+        });
     }
 
     #[test]
@@ -6708,6 +7061,8 @@ mod tests {
         let v = serde_json::to_value(ServerMsg::FredState {
             mailbox: crate::data::fred_mailbox::MailboxSnapshot::default(),
             calendar: crate::data::fred_calendar::CalendarSnapshot::default(),
+            needs_you: None,
+            sources: Vec::new(),
         })
         .unwrap();
         assert_eq!(v["type"], "fred_state");
@@ -8457,10 +8812,14 @@ mod work_wire_tests {
         round_trip_client(ClientMsg::WorkRefresh {
             source: Some(WorkSource::Jira),
             fred: false,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::WorkRefresh {
             source: None,
             fred: true,
+            fred_source: None,
+            fred_reason: None,
         });
         round_trip_client(ClientMsg::PicksRefresh {
             reason: "manual".into(),
@@ -8492,7 +8851,9 @@ mod work_wire_tests {
             m,
             ClientMsg::WorkRefresh {
                 source: None,
-                fred: false
+                fred: false,
+                fred_source: None,
+                fred_reason: None,
             }
         ));
         let m: ClientMsg = serde_json::from_str(
@@ -9458,6 +9819,10 @@ mod work_wire_tests {
                 tag: "cody-1".into(),
                 count: 2,
                 host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
             },
             r#"{"type":"approval_pending","tag":"cody-1","count":2}"#,
         );
@@ -9465,6 +9830,10 @@ mod work_wire_tests {
             tag: "cody-1".into(),
             count: 0,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         })
         .unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
@@ -11432,6 +11801,7 @@ mod slash_commands_wire_tests {
                 truncated: false,
                 compact: None,
             }),
+            image_count: 0,
         };
         let msg = ServerMsg::SessionTurnDelta {
             tag: "cody-1".into(),
@@ -12062,6 +12432,7 @@ mod merged_turns_wire_tests {
                         "use the new column name".into(),
                     ],
                     sent_from: None,
+                    image_count: 0,
                 },
             },
             host: None,
@@ -12175,6 +12546,7 @@ mod act_send_wire_tests {
             tag: "cody-1".into(),
             text: "hi".into(),
             proof: proof(),
+            images: vec![],
         });
         assert_eq!(send["type"], "device_act_send");
         assert_eq!(send["proof"]["created_at_ms"], 1_795_000_000_000u64);
@@ -12341,6 +12713,7 @@ mod act_send_wire_tests {
             host: None,
             open: true,
             approvals: None,
+            images: None,
         });
         assert_eq!(
             gate,
@@ -12440,6 +12813,7 @@ mod act_send_wire_tests {
             origin: None,
             user_parts: vec![],
             sent_from: None,
+            image_count: 0,
         };
         let json = serde_json::to_string(&turn).unwrap();
         assert!(!json.contains("sent_from"), "{json}");

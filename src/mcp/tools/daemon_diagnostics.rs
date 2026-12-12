@@ -61,6 +61,11 @@ pub fn handle(state: &McpSharedState) -> Value {
     );
     obj.insert("pid".to_string(), json!(std::process::id()));
     obj.insert(
+        "daemon_build".to_string(),
+        super::build_json::daemon_build(),
+    );
+    obj.insert("app_build".to_string(), super::build_json::app_build());
+    obj.insert(
         "started_at".to_string(),
         json!(state.tool_stats.started_at_rfc3339()),
     );

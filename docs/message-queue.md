@@ -146,6 +146,38 @@ host. A concurrent Mac draft is untouched.
   never merges, no merged frame carries one. The line is information only: no permission, gate or tool decision
   reads it, the stored transcript and every client strip the whole note block, and text inside a message that looks
   like the block or the sentence stays message text. It does not say which device answered a permission prompt.
+  When the message carries pictures the line has a third sentence, built only from the entry's closed list of
+  sources (`app_screen`, `photo`, `pasted`), in wire order, never from a string the phone supplied:
+
+  ```
+  Sent from iPhone "Hammer's iPhone" (a paired device). It has a small screen and no Mac-only controls. It attached 1 picture: a capture of the Nostromo app's own screen on that iPhone.
+  ```
+
+  `It attached 3 pictures: <phrase>, <phrase>, <phrase>.` for several. The phrases: `app_screen` is `a capture of
+  the Nostromo app's own screen on that <iPhone|iPad|device>`, `photo` is `a picture from its photos`, `pasted` is
+  `a pasted picture`. A text-only device line is unchanged. See [device-act-images.md](device-act-images.md).
+* **Which build sent it.** When the phone reported its build the first sentence names it:
+
+  ```
+  Sent from iPhone "Hammer's iPhone" (a paired device), app build 81f40b076db1 (2026-12-10). It has a small screen and no Mac-only controls.
+  ```
+
+  `<commit12>+local` instead of `<commit12>` means the app was built from a tree with uncommitted edits. The clause is
+  left out when the phone reported nothing (an older app) or reported anything that is not exactly a lowercase hex
+  commit of 7 to 40 characters and a `YYYY-MM-DD` date (`unknown` counts as nothing). The build is **untrusted,
+  unsigned, information only**: the app sends it in `Hello.client_build` (`{commit, date, dirty}`, optional); the
+  daemon validates it and otherwise drops it to none (never rejecting the Hello, never logging it); the primary keeps
+  it in memory per connected device (not in `devices.json`) and sets it itself on the `act` frame it forwards to the
+  hosting Mac (`client_build`, optional). It is never taken from the device's signed payload, so nothing signed
+  changed. An older satellite ignores the field; an older primary sends none; so no clause appears with either.
+  Only hex, a date and `+local` ever reach the note: no free text, no version name. `nostromo device list` shows it
+  for connected devices in a `BUILD` column.
+
+  A message typed in the Mac app carries no per-message note. Instead an agent can ask: `nostromo.get_self` returns
+  `daemon_build` (`{commit, date}`) and, while the operator app is connected and reported one, `app_build`
+  (`{commit, date, dirty}`, else `null`); `nostromo.get_daemon_diagnostics` carries both. The Swift apps get the
+  build from `scripts/build-identity.sh`, an Xcode Run Script phase that writes it into the app's Info.plist from git
+  (`unknown` without git, never a failed build); Settings shows it (`Build 81f40b076db1 · 2026-12-10`).
 * **Take back.** The Mac may take a device entry back or remove it, like a typed one; the device is told
   `taken_back`. App-composed entries still cannot be.
 * **Never merged.** Merging needs `typed` entries only, so a device entry is always its own frame and its own turn.

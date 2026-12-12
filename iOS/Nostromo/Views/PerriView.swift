@@ -44,11 +44,11 @@ struct PerriView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: store.connected)
         .animation(.easeInOut(duration: 0.25), value: store.perriQueue.count)
+        .reportsScreen(VisibleScreen.perri(
+            satellites: Set(hosted.map(\.host.name)), primaryHasContent: primaryHasContent))
+        .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
         .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                HostScopePicker()
-                MissedUpdatesBanner(topics: MissedUpdatesNotice.perriTopics)
-            }
+            MissedUpdatesBanner(topics: MissedUpdatesNotice.perriTopics)
         }
         // Confirmation gate — nothing reaches GitHub until the user taps "Approve" here.
         .confirmationDialog(

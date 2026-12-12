@@ -2,7 +2,8 @@
 //
 // The in-app scanner. The camera permission is requested on first appearance only (never before
 // Scan Code). Denied: a message and a button to Enter Code Instead (PRD-AC2). A QR that is not a
-// `nostromo://pair` link is ignored with an inline hint.
+// `nostromo://pair` link is ignored with an inline hint. Securing an existing pairing (Settings ▸
+// Connection) shows its caption and no Enter Code Instead (Compare server key is the typed form).
 
 import SwiftUI
 import AVFoundation
@@ -10,7 +11,10 @@ import NostromoKit
 
 struct QRScannerView: View {
     let onLink: (PairLink) -> Void
-    let onEnterCode: () -> Void
+    /// nil: no Enter Code Instead button.
+    let onEnterCode: (() -> Void)?
+    /// What to point the camera at (securing: `SecurityCopy.scanCaption`).
+    var caption: String? = nil
 
     @State private var permission: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var hint: String?
@@ -22,11 +26,17 @@ struct QRScannerView: View {
                 ZStack(alignment: .bottom) {
                     ScannerRepresentable(onCode: handle(code:)).ignoresSafeArea()
                     VStack(spacing: 12) {
+                        if let caption {
+                            Text(caption).font(.footnote).multilineTextAlignment(.center)
+                                .padding(10).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                        }
                         if let hint {
                             Text(hint).padding(8).background(.thinMaterial, in: Capsule())
                         }
-                        Button("Enter Code Instead", action: onEnterCode)
-                            .buttonStyle(.borderedProminent)
+                        if let onEnterCode {
+                            Button("Enter Code Instead", action: onEnterCode)
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                     .padding(.bottom, 32)
                 }
@@ -36,8 +46,10 @@ struct QRScannerView: View {
                 VStack(spacing: 16) {
                     Text("Nostromo needs the camera to scan the pairing code. You can type the code instead.")
                         .multilineTextAlignment(.center)
-                    Button("Enter Code Instead", action: onEnterCode)
-                        .buttonStyle(.borderedProminent)
+                    if let onEnterCode {
+                        Button("Enter Code Instead", action: onEnterCode)
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
                 .padding(24)
             }

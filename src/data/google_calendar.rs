@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::data::{
     fred_calendar::{next_and_sweater, CalendarEvent, CalendarSnapshot},
-    fred_calendar_native::today_window,
+    fred_calendar_native::{read_window, ReadWindow},
     fred_mailbox_native::FredTiming,
     google_client::{failure_reason, with_query, GoogleClient},
     http_backoff::ThrottleBackoff,
@@ -146,6 +146,8 @@ impl GoogleCalendarSource {
                 _ = tokio::time::sleep(wait) => {}
                 _ = dirty_rx.recv() => {
                     debug!("google calendar '{}' dirty signal received", self.label);
+                    // N queued signals are one read, not N.
+                    while dirty_rx.try_recv().is_ok() {}
                 }
             }
         }
@@ -189,34 +191,32 @@ impl GoogleCalendarSource {
             Err(e) => return failure(backoff, "Calendar sign-in failed", &e),
         }
 
-        let window = self.today_window_now();
+        let window = self.read_window_now();
         match fetch_events(client, window).await {
             Ok(events) => {
                 debug!("google calendar '{label}' fetched {} events", events.len());
                 backoff.succeeded();
-                (build_snapshot(events, Utc::now()), None)
+                (build_snapshot(events, Utc::now(), window), None)
             }
             Err(e) => failure(backoff, "Calendar fetch failed", &e),
         }
     }
 
-    fn today_window_now(&self) -> (DateTime<Utc>, DateTime<Utc>) {
+    fn read_window_now(&self) -> ReadWindow {
         let now = Utc::now();
         match self.timing.day_offset {
-            Some(offset) => today_window(now, &offset),
-            None => today_window(now, &chrono::Local),
+            Some(offset) => read_window(now, &offset),
+            None => read_window(now, &chrono::Local),
         }
     }
 }
 
-/// Every event overlapping `window` on the primary calendar, following pages.
-/// A page without an `items` array is an error, never an empty day.
-async fn fetch_events(
-    client: &GoogleClient,
-    window: (DateTime<Utc>, DateTime<Utc>),
-) -> Result<Vec<RawEvent>> {
-    let time_min = window.0.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let time_max = window.1.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+/// Every event overlapping `window` (today and the next days) on the primary
+/// calendar, following pages. A page without an `items` array is an error,
+/// never an empty day.
+async fn fetch_events(client: &GoogleClient, window: ReadWindow) -> Result<Vec<RawEvent>> {
+    let time_min = window.start.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let time_max = window.end.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let mut events = Vec::new();
     let mut page_token: Option<String> = None;
     let mut pages = 0usize;
@@ -269,9 +269,14 @@ fn parse_time(t: &RawTime) -> Option<(DateTime<Utc>, bool)> {
     Some((date.and_hms_opt(0, 0, 0)?.and_utc(), true))
 }
 
+/// The operator organizes the event, or it has no attendees (his own entry).
+fn is_organizer(ev: &RawEvent) -> bool {
+    ev.organizer.as_ref().and_then(|o| o.is_self) == Some(true) || ev.attendees.is_empty()
+}
+
 /// The user's response in Graph's vocabulary.
 fn response_status(ev: &RawEvent) -> String {
-    if ev.organizer.as_ref().and_then(|o| o.is_self) == Some(true) || ev.attendees.is_empty() {
+    if is_organizer(ev) {
         return "organizer".to_owned();
     }
     let mine = ev.attendees.iter().find(|a| a.is_self == Some(true));
@@ -299,8 +304,12 @@ fn online_meeting_url(ev: &RawEvent) -> Option<String> {
     })
 }
 
-fn build_snapshot(raw_events: Vec<RawEvent>, now: DateTime<Utc>) -> CalendarSnapshot {
-    let mut events: Vec<CalendarEvent> = raw_events
+fn build_snapshot(
+    raw_events: Vec<RawEvent>,
+    now: DateTime<Utc>,
+    window: ReadWindow,
+) -> CalendarSnapshot {
+    let all: Vec<CalendarEvent> = raw_events
         .into_iter()
         .filter(|ev| ev.event_type.as_deref() != Some("workingLocation"))
         .filter_map(|ev| {
@@ -339,13 +348,14 @@ fn build_snapshot(raw_events: Vec<RawEvent>, now: DateTime<Utc>) -> CalendarSnap
                 is_cancelled,
                 response_status: response,
                 is_all_day,
+                is_organizer: is_organizer(&ev),
                 account: None,
                 dedupe_key: non_empty(ev.ical_uid.clone()),
             })
         })
         .collect();
 
-    events.sort_by_key(|ev| (ev.start, ev.end));
+    let (events, pending_invites) = window.split(all);
     let (next, sweater) = next_and_sweater(&events, now);
 
     let state = if events.is_empty() {
@@ -355,6 +365,7 @@ fn build_snapshot(raw_events: Vec<RawEvent>, now: DateTime<Utc>) -> CalendarSnap
     };
     CalendarSnapshot {
         events,
+        pending_invites,
         next,
         sweater,
         stale: false,
@@ -412,5 +423,36 @@ mod tests {
             "organizer"
         );
         assert_eq!(response_status(&event("{}")), "organizer");
+    }
+
+    #[test]
+    fn a_multi_day_all_day_invite_stays_through_its_last_local_date() {
+        use chrono::{FixedOffset, TimeZone};
+        // Google's all-day end date is exclusive: 12-10 to 12-12 ends on 12-13.
+        let trip = || {
+            event(
+                r#"{"id":"trip","summary":"Offsite","organizer":{"email":"o@x.com"},
+                "attendees":[{"email":"me@x.com","self":true,"responseStatus":"needsAction"}],
+                "start":{"date":"2026-12-10"},"end":{"date":"2026-12-13"}}"#,
+            )
+        };
+        let kept = |tz: FixedOffset, d: u32, h: u32| {
+            let now = tz
+                .with_ymd_and_hms(2026, 12, d, h, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc);
+            !build_snapshot(vec![trip()], now, read_window(now, &tz))
+                .pending_invites
+                .is_empty()
+        };
+        for tz in [
+            FixedOffset::west_opt(6 * 3600).unwrap(),
+            FixedOffset::east_opt(9 * 3600).unwrap(),
+        ] {
+            assert!(kept(tz, 10, 12), "first day");
+            assert!(kept(tz, 11, 12), "middle day");
+            assert!(kept(tz, 12, 23), "last day, 23:00");
+            assert!(!kept(tz, 13, 0), "gone once the 13th starts");
+        }
     }
 }

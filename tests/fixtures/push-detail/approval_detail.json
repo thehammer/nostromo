@@ -1,0 +1,20 @@
+{
+  "not_waiting": {
+    "item_ref": "fedcba9876543210",
+    "type": "push_detail",
+    "waiting": false
+  },
+  "waiting_with_tag": {
+    "host": "sendai",
+    "item_ref": "0123456789abcdef",
+    "tag": "claudia-7f3a9c",
+    "type": "push_detail",
+    "waiting": true
+  },
+  "waiting_without_tag": {
+    "host": "sendai",
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": true
+  }
+}

@@ -124,6 +124,15 @@ tokio-util = { version = "0.7", features = ["io"] }
 # GitHub API (Phase 4)
 octocrab = "0.41"
 
+# TLS on the device listener's own port (src/ipc/tls.rs). ring only, no
+# default features: aws-lc would add a C/cmake build to the Linux primary.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+# The daemon's self-signed certificate (pure Rust, ring backend).
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+# Certificate validity dates for rcgen (already in the lock graph).
+time = "0.3"
+
 # github-relay WebSocket subscriber
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 serde_yaml = "0.9"

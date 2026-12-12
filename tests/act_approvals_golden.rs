@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nostromo::approvals::device::{
-    card_for, card_id, digest_bytes, ApprovalsGate, DenyOnly, DeviceApprovalCardWire,
+    card_for, card_id, digest_bytes, line_orig, ApprovalsGate, DenyOnly, DeviceApprovalCardWire,
 };
 use nostromo::approvals::display::ApprovalDisplay;
 use nostromo::approvals::request::ToolKind;
@@ -42,6 +42,13 @@ const FILES: &[&str] = &[
     "client-device-approvals-set.json",
     "server-device-act-result-approve.json",
     "server-approval-resolved-by-device.json",
+    "approval-card-watch-120.json",
+    "approval-card-watch-121.json",
+    "approval-card-watch-280.json",
+    "approval-card-watch-281.json",
+    "server-session-approval-card-watch-wrist-limit.json",
+    "client-device-act-approve-watch.json",
+    "approve-signed-bytes-watch.json",
 ];
 
 fn dir() -> PathBuf {
@@ -307,24 +314,28 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::Open),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::SwitchedOff),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: true,
                 approvals: Some(ApprovalsGate::NotAccepted),
+                images: None,
             },
             ServerMsg::SessionDeviceGate {
                 tag: "cody-1".into(),
                 host: Some("kobe".into()),
                 open: false,
                 approvals: Some(ApprovalsGate::FocusClosed),
+                images: None,
             },
             // An attach that did not ask for cards: no `approvals` at all.
             ServerMsg::SessionDeviceGate {
@@ -332,6 +343,7 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 host: Some("kobe".into()),
                 open: true,
                 approvals: None,
+                images: None,
             },
         ]),
     );
@@ -452,4 +464,160 @@ fn the_files_listed_are_the_files_committed_here() {
     }
     have.retain(|h| FILES.contains(&h.as_str()));
     assert_eq!(have.len(), FILES.len());
+}
+
+// ── the watch ────────────────────────────────────────────────────────────────
+
+/// A command of exactly `n` Unicode scalars, on one line.
+fn command_of(n: usize) -> String {
+    format!("echo {}", "a".repeat(n - "echo ".len()))
+}
+
+/// What a watch signs for, as the wrist rule counts it.
+fn signed_scalars(card: &DeviceApprovalCardWire) -> usize {
+    let lines: usize = card
+        .display
+        .lines
+        .iter()
+        .map(|l| line_orig(l).chars().count())
+        .sum();
+    let extras: usize = card
+        .extras
+        .iter()
+        .map(|e| e.name.chars().count() + e.value.chars().count())
+        .sum();
+    lines + card.cwd.as_deref().map_or(0, |c| c.chars().count()) + extras
+}
+
+/// A request for a 120-scalar command whose lines, cwd and one `k` extra sum to `total`.
+fn signed_total_wire(id: &str, total: usize) -> ApprovalRequestWire {
+    let base = card_for(
+        DeviceKind::Watch,
+        &wire(id, "Bash", json!({ "command": command_of(120) })),
+    );
+    let spare = total - signed_scalars(&base);
+    wire(
+        id,
+        "Bash",
+        json!({ "command": command_of(120), "k": "a".repeat(spare - 1) }),
+    )
+}
+
+fn watch_card(w: &ApprovalRequestWire) -> DeviceApprovalCardWire {
+    card_for(DeviceKind::Watch, w)
+}
+
+#[test]
+fn the_wrist_boundary_cards_are_committed() {
+    let at_120 = watch_card(&wire(
+        "req-golden-watch-120",
+        "Bash",
+        json!({ "command": command_of(120) }),
+    ));
+    let over_121 = watch_card(&wire(
+        "req-golden-watch-121",
+        "Bash",
+        json!({ "command": command_of(121) }),
+    ));
+    let at_280 = watch_card(&signed_total_wire("req-golden-watch-280", 280));
+    let over_281 = watch_card(&signed_total_wire("req-golden-watch-281", 281));
+    assert_eq!(signed_scalars(&at_280), 280);
+    assert_eq!(signed_scalars(&over_281), 281);
+    assert_eq!(at_120.deny_only, None);
+    assert_eq!(over_121.deny_only, Some(DenyOnly::WristLimit));
+    assert_eq!(at_280.deny_only, None);
+    assert_eq!(over_281.deny_only, Some(DenyOnly::WristLimit));
+    for (name, card) in [
+        ("approval-card-watch-120.json", at_120),
+        ("approval-card-watch-121.json", over_121),
+        ("approval-card-watch-280.json", at_280),
+        ("approval-card-watch-281.json", over_281),
+    ] {
+        assert!(!card.text_omitted, "{name}: the text is sent in full");
+        let digest = card.card_digest.clone();
+        check(
+            name,
+            &json!({ "card": card, "deny_only": card.deny_only, "digest": digest }),
+        );
+    }
+}
+
+#[test]
+fn a_wrist_limited_card_is_committed_as_the_daemon_sends_it() {
+    let card = watch_card(&wire(
+        "req-golden-watch-wrist",
+        "Bash",
+        json!({ "command": "echo one\necho two" }),
+    ));
+    assert_eq!(card.deny_only, Some(DenyOnly::WristLimit));
+    check(
+        "server-session-approval-card-watch-wrist-limit.json",
+        &ServerMsg::SessionApprovalCard {
+            tag: "cody-1".into(),
+            host: Some("kobe".into()),
+            card,
+        },
+    );
+}
+
+#[test]
+fn a_watch_signs_the_approve_verb_in_the_same_bytes_as_a_phone() {
+    let card = watch_card(&wire(
+        "req-golden-watch-plain",
+        "Bash",
+        json!({ "command": "ls -la" }),
+    ));
+    assert_eq!(card.deny_only, None);
+    let (device_id, host, tag) = ("dev-golden-watch", "kobe", "cody-1");
+    let action_id = "7a2d3b4f-9c5e-4f60-8b7c-8d9e0f1a2b3c";
+    let created = 1_733_400_001_000u64;
+    let body = format!(
+        "{}\n{}\n{}\n{}",
+        card.card_id, card.card_digest, "allow_once", card.nonce
+    );
+    let body_hash = body_sha256(body.as_bytes());
+    let bytes = action_bytes(
+        "approve", device_id, host, tag, action_id, created, &body_hash,
+    )
+    .unwrap();
+    check(
+        "approve-signed-bytes-watch.json",
+        &json!({
+            "kind": "approve", "device_id": device_id, "host": host, "tag": tag,
+            "action_id": action_id, "created_at_ms": created,
+            "card_id": card.card_id, "card_digest": card.card_digest,
+            "answer": "allow_once", "nonce": card.nonce,
+            "body": body,
+            "bytes_b64": URL_SAFE_NO_PAD.encode(&bytes),
+            "body_sha256": body_hash,
+        }),
+    );
+    check(
+        "client-device-act-approve-watch.json",
+        &ClientMsg::DeviceActApprove {
+            host: host.into(),
+            tag: tag.into(),
+            card_id: card.card_id.clone(),
+            card_digest: card.card_digest.clone(),
+            nonce: card.nonce.clone(),
+            answer: DeviceApproveAnswer::AllowOnce,
+            proof: ActProof {
+                action_id: action_id.into(),
+                created_at_ms: created,
+                sig: "MEUCIQDplaceholdersignaturefordecodingtestsonlyAiBwcGxhY2Vob2xkZXI".into(),
+            },
+        },
+    );
+}
+
+#[test]
+fn wrist_limit_is_the_word_on_the_wire_and_an_unknown_word_still_decodes_unknown() {
+    assert_eq!(
+        serde_json::to_value(DenyOnly::WristLimit).unwrap(),
+        json!("wrist_limit")
+    );
+    let known: DenyOnly = serde_json::from_value(json!("wrist_limit")).unwrap();
+    assert_eq!(known, DenyOnly::WristLimit);
+    let unknown: DenyOnly = serde_json::from_value(json!("a_reason_from_the_future")).unwrap();
+    assert_eq!(unknown, DenyOnly::Unknown);
 }

@@ -497,6 +497,7 @@ mod tests {
                 mother: false,
                 decision: true,
                 review: false,
+                approval: true,
             },
             quiet: QuietHours {
                 start: "21:30".into(),

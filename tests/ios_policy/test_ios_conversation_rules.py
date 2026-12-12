@@ -33,7 +33,7 @@ mutation of the real file, with each mutation asserted to change the text.
 The shape the views must take, spelled out so the rules are not a guessing game:
   * `.textSelection(.enabled)` is a modifier on the `Text` of `BlockView`'s `case .text(` branch;
   * `scrollTo(` is always `proxy.scrollTo(Self.bottomID, ...)`;
-  * `.environment(\\.approvalVisibleArea, ConversationScroll.cardVisibleArea(...))`;
+  * `.environment(\\.approvalVisibleArea, ApprovalEndVisibility.cardArea(...))` (which is `ConversationScroll.cardVisibleArea` unless a cover is up);
   * `.scrollDismissesKeyboard(.interactively)`;
   * `.sensoryFeedback(trigger: ChatFeedback.Snapshot(...)) { ... }`, written exactly once, and
     `.sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(...)) { ... }`, written exactly once.
@@ -60,6 +60,7 @@ READER = os.path.join(VIEWS, "ApprovalReaderView.swift")
 STALL = os.path.join(VIEWS, "ApprovalStallCard.swift")
 ROW = os.path.join(VIEWS, "OutgoingMessageRow.swift")
 COMPOSER = os.path.join(VIEWS, "HostedChatComposer.swift")
+REPLY_VIEW = os.path.join(VIEWS, "ReplyMarkdownView.swift")
 FOCUS_LIST = os.path.join(VIEWS, "FocusListView.swift")
 CONVERSATION_SCROLL = os.path.join(KIT_UI, "ConversationScroll.swift")
 
@@ -205,8 +206,10 @@ def struct_body(code, name):
 # Rules
 # --------------------------------------------------------------------------
 
-def reply_selection_violations(source):
-    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`."""
+def reply_selection_violations(source, reply_view_source=None):
+    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`. When the branch
+    draws a `ReplyMarkdownView`, that view's file (`reply_view_source`) must carry `.textSelection(.enabled)`
+    too and never `.textSelection(.disabled)`."""
     code = code_of(source)
     body = struct_body(code, "BlockView")
     if body is None:
@@ -223,6 +226,14 @@ def reply_selection_violations(source):
     chain = expression_at(branch, texts[0])
     if not re.search(r"\.textSelection\(\s*\.enabled\s*\)", chain):
         return ["an assistant reply's Text is not selectable: no .textSelection(.enabled) on it"]
+    if "ReplyMarkdownView" in branch:
+        if reply_view_source is None:
+            return ["the reply branch draws ReplyMarkdownView but its source was not given"]
+        view = code_of(reply_view_source)
+        if not re.search(r"\.textSelection\(\s*\.enabled\s*\)", view):
+            return ["ReplyMarkdownView does not carry .textSelection(.enabled)"]
+        if re.search(r"\.textSelection\(\s*\.disabled\s*\)", view):
+            return ["ReplyMarkdownView carries .textSelection(.disabled)"]
     return []
 
 
@@ -247,6 +258,53 @@ def scroll_target_violations(name, source):
     return out
 
 
+def _body_span(code, pattern):
+    """(start, end) of the `{ ... }` body that follows the first match of `pattern`, None when absent."""
+    m = re.search(pattern, code)
+    if not m:
+        return None
+    end = balanced(code, m.end() - 1)
+    return (m.end(), end) if end > 0 else None
+
+
+def scroll_path_violations(code, scrolls):
+    """The chat's scroll path: no lazy stack (a lazy stack settles on estimated heights, the blank-screen
+    bug); the bottom marker never assigns `atBottom` from its own lifecycle; every `scrollTo(` sits in
+    `scrollToLatest` or the Latest button's function; both automatic `onChange` handlers go through
+    `scrollToLatest`."""
+    out = []
+    conv = _body_span(code, r"\bvar\s+conversation\s*:\s*some\s+View\s*\{")
+    if conv is None:
+        return ["the chat view has no `conversation`: the scan is stale"]
+    body = code[conv[0]:conv[1]]
+    if re.search(r"\bLazyVStack\b|\bLazyVGrid\b|\bLazyHStack\b", body):
+        out.append("conversation uses a lazy stack: its height and scrollTo target are estimated")
+    bottom = body.find(".id(Self.bottomID)")
+    starts = [m.start() for m in re.finditer(r"Color\.clear", body[:bottom])] if bottom >= 0 else []
+    if not starts:
+        out.append("conversation has no Color.clear bottom marker with .id(Self.bottomID): the scan is stale")
+    else:
+        marker = expression_at(body, starts[-1])
+        if re.search(r"\.onAppear\b|\.onDisappear\b", marker):
+            out.append("the bottom marker has onAppear/onDisappear: at-bottom must come from geometry, not a row's lifecycle")
+    spans = [_body_span(code, r"func\s+scrollToLatest\s*\([^{]*\{"),
+             _body_span(code, r"func\s+latestButton\s*\([^{]*\{")]
+    if spans[0] is None:
+        out.append("the chat view has no scrollToLatest helper")
+    if spans[1] is None:
+        out.append("the chat view has no latestButton function")
+    for m in scrolls:
+        if not any(sp and sp[0] <= m.start() < sp[1] for sp in spans):
+            out.append("scrollTo( outside scrollToLatest and the Latest button")
+    for trigger in (r"chat\.lastUpdated", r"transcriptTail"):
+        span = _body_span(code, r"\.onChange\(\s*of:\s*%s\s*\)[^{]*\{" % trigger)
+        if span is None:
+            out.append("no onChange(of: %s) handler: the scan is stale" % trigger)
+        elif "scrollToLatest(" not in code[span[0]:span[1]]:
+            out.append("the onChange(of: %s) handler does not go through scrollToLatest" % trigger)
+    return out
+
+
 def chat_view_latest_violations(source):
     """What the chat view must say and must not say for the Latest button to be safe."""
     code = code_of(source)
@@ -258,6 +316,7 @@ def chat_view_latest_violations(source):
         first = call_args(code, m.end() - 1).split(",")[0].strip()
         if first != "Self.bottomID":
             out.append("scrollTo( targets %r, not Self.bottomID" % first)
+    out += scroll_path_violations(code, scrolls)
     for m in re.finditer(r"(?<![\w])scrollPosition\s*\(", code):
         out.append("the chat view writes a scroll position (scrollPosition()")
     for name in ("ReadToEndGate", "readGate"):
@@ -273,8 +332,8 @@ def chat_view_latest_violations(source):
     for m in sets:
         args = call_args(code, m.start() + len(".environment"))
         value = args.split(",", 1)[1] if "," in args else ""
-        if not re.match(r"\s*ConversationScroll\.cardVisibleArea\(", value):
-            out.append("approvalVisibleArea is set from %r, not ConversationScroll.cardVisibleArea(" % value.strip()[:50])
+        if not re.match(r"\s*ApprovalEndVisibility\.cardArea\(", value):
+            out.append("approvalVisibleArea is set from %r, not ApprovalEndVisibility.cardArea(" % value.strip()[:50])
     if len(re.findall(r"\bapprovalVisibleArea\b", code)) != len(sets):
         out.append("approvalVisibleArea is named outside the one .environment(...) that sets it")
     return out
@@ -332,7 +391,7 @@ def _haptic_files():
 
 class RealTreeTests(unittest.TestCase):
     def test_an_assistant_reply_can_be_selected(self):
-        self.assertEqual(reply_selection_violations(_read(BLOCKS)), [])
+        self.assertEqual(reply_selection_violations(_read(BLOCKS), _read(REPLY_VIEW)), [])
 
     def test_no_approval_card_text_can_be_selected(self):
         for path in CARD_FILES:
@@ -375,21 +434,34 @@ struct BlockView: View {
 CHAT_VIEW_OK = r'''
 struct HostedChatView: View {
     private static let bottomID = "hosted-chat-bottom"
-    var body: some View {
+    var body: some View { conversation }
+
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+    }
+
+    private func latestButton(_ proxy: ScrollViewProxy) -> some View {
+        Button("Latest") { withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) } }
+    }
+
+    private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                ForEach(chat.stalls) { stall in
-                    ApprovalCardView(model: card, actions: actions)
-                        .id(card.card.cardId)
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(chat.stalls) { stall in
+                        ApprovalCardView(model: card, actions: actions)
+                            .id(card.card.cardId)
+                    }
+                    Color.clear.frame(height: 1)
+                        .id(Self.bottomID)
                 }
-                Color.clear.frame(height: 1)
-                    .id(Self.bottomID)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
             .environment(\.approvalVisibleArea,
-                         ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom))
+                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom, coverUp: covers.anyUp))
             .sensoryFeedback(trigger: ChatFeedback.Snapshot(messages: actions.messages, stop: actions.stopProgress,
                                                             answers: actions.answerProgress)) { old, new in
                 switch ChatFeedback.event(from: old, to: new) {
@@ -405,11 +477,12 @@ struct HostedChatView: View {
                 case nil: nil
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
-                Button("Latest") { withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) } }
-            }
+            .overlay(alignment: .bottomTrailing) { latestButton(proxy) }
             .onChange(of: chat.lastUpdated) { _, _ in
-                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if atBottom { scrollToLatest(proxy) }
+            }
+            .onChange(of: transcriptTail) { old, new in
+                if atBottom { scrollToLatest(proxy) }
             }
         }
     }
@@ -475,6 +548,35 @@ class ReplySelectionBitesTests(unittest.TestCase):
         self.assertTrue(reply_selection_violations(_mutate(BLOCKS_OK, "case .text(let s, _):", "case .prose(let s, _):")))
 
 
+REPLY_VIEW_OK = r'''
+struct ReplyMarkdownView: View {
+    let text: String
+    var body: some View { Text(verbatim: text).textSelection(.enabled) }
+}
+'''
+
+BLOCKS_RICH_OK = BLOCKS_OK.replace(
+    "            Text(s)\n                .font(.body)\n                .textSelection(.enabled)\n                .fixedSize(horizontal: false, vertical: true)\n",
+    "            if richReply {\n                ReplyMarkdownView(text: s)\n            } else {\n                Text(s)\n                    .font(.body)\n                    .textSelection(.enabled)\n            }\n")
+
+
+class ReplyViewSelectionBitesTests(unittest.TestCase):
+    def test_the_conforming_snippets_pass(self):
+        self.assertIn("ReplyMarkdownView", BLOCKS_RICH_OK)
+        self.assertEqual(reply_selection_violations(BLOCKS_RICH_OK, REPLY_VIEW_OK), [])
+
+    def test_bites_when_the_reply_view_is_not_selectable(self):
+        view = _mutate(REPLY_VIEW_OK, ".textSelection(.enabled)", "")
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
+
+    def test_bites_when_the_reply_view_disables_selection(self):
+        view = _mutate(REPLY_VIEW_OK, ".textSelection(.enabled)", ".textSelection(.disabled)")
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
+
+    def test_bites_when_the_reply_view_source_is_missing(self):
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK))
+
+
 class CardTextSelectionBitesTests(unittest.TestCase):
     def test_bites_when_a_card_file_makes_text_selectable(self):
         for path in CARD_FILES:
@@ -500,8 +602,35 @@ class LatestButtonBitesTests(unittest.TestCase):
         self.assertTrue(latest_button_violations(files), "%s: %r -> %r" % (file, old, new))
 
     def test_bites_when_scrollTo_targets_something_other_than_the_bottom(self):
-        self._bite("HostedChatView.swift", "if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }",
-                   "if atBottom { proxy.scrollTo(lastID, anchor: .bottom) }")
+        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n            .onChange(of: transcriptTail)",
+                   "if atBottom { proxy.scrollTo(lastID, anchor: .bottom) }\n            }\n            .onChange(of: transcriptTail)")
+        self._bite("HostedChatView.swift", "DispatchQueue.main.async { proxy.scrollTo(Self.bottomID, anchor: .bottom) }",
+                   "DispatchQueue.main.async { proxy.scrollTo(lastID, anchor: .bottom) }")
+
+    def test_bites_when_the_conversation_uses_a_lazy_stack(self):
+        self._bite("HostedChatView.swift", "VStack(alignment: .leading, spacing: 12) {", "LazyVStack(alignment: .leading, spacing: 12) {")
+
+    def test_bites_when_the_bottom_marker_follows_its_own_lifecycle(self):
+        self._bite("HostedChatView.swift", ".id(Self.bottomID)\n                }",
+                   ".id(Self.bottomID)\n                        .onAppear { atBottom = true }\n                }")
+        self._bite("HostedChatView.swift", ".id(Self.bottomID)\n                }",
+                   ".id(Self.bottomID)\n                        .onDisappear { atBottom = false }\n                }")
+
+    def test_an_onAppear_elsewhere_in_the_conversation_is_not_the_marker(self):
+        files = _latest_ok()
+        files["HostedChatView.swift"] = _mutate(CHAT_VIEW_OK, ".defaultScrollAnchor(.bottom)",
+                                                ".defaultScrollAnchor(.bottom)\n            .onAppear { if atBottom { scrollToLatest(proxy) } }")
+        self.assertEqual(latest_button_violations(files), [])
+
+    def test_bites_when_an_automatic_handler_scrolls_directly(self):
+        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n            .onChange(of: transcriptTail)",
+                   "if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }\n            }\n            .onChange(of: transcriptTail)")
+        self._bite("HostedChatView.swift", "if atBottom { scrollToLatest(proxy) }\n            }\n        }\n    }\n}",
+                   "if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }\n            }\n        }\n    }\n}")
+
+    def test_bites_when_a_scroll_sits_outside_the_helper_and_the_button(self):
+        self._bite("HostedChatView.swift", "Color.clear.frame(height: 1)",
+                   "Color.clear.frame(height: 1).onTapGesture { proxy.scrollTo(Self.bottomID, anchor: .bottom) }")
 
     def test_bites_when_the_latest_button_scrolls_to_an_approval_card(self):
         self._bite("HostedChatView.swift", "withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }",
@@ -513,7 +642,8 @@ class LatestButtonBitesTests(unittest.TestCase):
 
     def test_bites_when_the_visible_area_is_not_the_trimmed_one(self):
         self._bite("HostedChatView.swift",
-                   "ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom)", "visibleArea")
+                   "ApprovalEndVisibility.cardArea(", "ConversationScroll.cardVisibleArea(")
+        self._bite("HostedChatView.swift", "ApprovalEndVisibility.cardArea(", "identityArea(")
 
     def test_bites_when_the_visible_area_is_set_a_second_way(self):
         self._bite("HostedChatView.swift", "private static let bottomID",

@@ -15,20 +15,21 @@
 import Foundation
 
 public struct NotificationEnricher: Sendable {
-    public typealias TransportFactory = @Sendable (_ address: SharedPushState.Address, _ token: String) -> PushDetailTransport
+    public typealias TransportFactory = @Sendable (_ address: SharedPushState.Address, _ credential: DeviceCredential) -> PushDetailTransport
 
     private let state: SharedPushState
-    private let token: @Sendable () -> String?
+    private let credential: @Sendable () -> DeviceCredential?
     private let transport: TransportFactory
     private let clock: DeadlineClock
 
-    /// `token` reads the device token from the shared Keychain item, on demand.
+    /// `credential` reads the shared Keychain item, on demand, for every push: its current token and
+    /// its pin are used (never a rotation's previous token), and nothing here ever writes it.
     public init(state: SharedPushState,
-                token: @escaping @Sendable () -> String?,
-                transport: @escaping TransportFactory = { WebSocketPushDetailTransport(host: $0.host, port: $0.port, token: $1) },
+                credential: @escaping @Sendable () -> DeviceCredential?,
+                transport: @escaping TransportFactory = { WebSocketPushDetailTransport(host: $0.host, port: $0.port, credential: $1) },
                 clock: DeadlineClock = SystemDeadlineClock()) {
         self.state = state
-        self.token = token
+        self.credential = credential
         self.transport = transport
         self.clock = clock
     }
@@ -38,9 +39,9 @@ public struct NotificationEnricher: Sendable {
               EnrichmentPolicy.shouldEnrich(payload: payload, hostClasses: state.hostClasses,
                                             prefs: state.enrichment),
               let address = state.address,
-              let token = token(), !token.isEmpty
+              let credential = credential(), !credential.token.isEmpty
         else { return contract }
-        let fetcher = PushDetailFetcher(transport: transport(address, token), clock: clock)
+        let fetcher = PushDetailFetcher(transport: transport(address, credential), clock: clock)
         let detail = await fetcher.fetch(itemRef: payload.item)
         return NotificationContentComposer.compose(contract: contract, payload: payload, detail: detail)
     }

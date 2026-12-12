@@ -1,0 +1,18 @@
+{
+  "as_of_ms": 1733400002000,
+  "frames": [
+    {
+      "action_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+      "at_ms": 1733400002000,
+      "by": "Apple Watch",
+      "choice": "allow_once",
+      "host": "kobe",
+      "reason": null,
+      "server_time_ms": 1733400002000,
+      "state": "answered",
+      "type": "device_act_result"
+    }
+  ],
+  "pending": false,
+  "v": 1
+}

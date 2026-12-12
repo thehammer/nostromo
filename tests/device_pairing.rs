@@ -1268,6 +1268,107 @@ async fn a_phone_cannot_redeem_a_satellite_code_nor_a_satellite_a_phone_code() {
     assert_refused(&reply, PairRefusedReason::Invalid);
 }
 
+// ── the watch kind: never made over a WebSocket, never replaced by another kind ──
+
+#[tokio::test]
+async fn a_websocket_pair_naming_the_watch_kind_or_an_unknown_one_is_refused_and_makes_no_device() {
+    let rig = Rig::new().await;
+    let mut admin = rig.unix(vec![], false).await;
+    for kind in [DeviceKind::Watch, DeviceKind::Unknown] {
+        let pairing = admin.pair_start(None).await;
+        let (reply, _) = rig.redeem(&pairing.code, "Not a phone", kind, false).await;
+        assert_refused(&reply, PairRefusedReason::Invalid);
+    }
+    let (devices, hosts) = admin.device_list().await;
+    assert!(
+        devices.is_empty() && hosts.is_empty(),
+        "{devices:?} {hosts:?}"
+    );
+
+    // Control: the same kind of code, for a phone, still pairs.
+    let pairing = admin.pair_start(None).await;
+    let (reply, _) = rig
+        .redeem(&pairing.code, "iPhone", DeviceKind::Iphone, false)
+        .await;
+    paired(reply);
+}
+
+#[tokio::test]
+async fn a_pair_that_proves_a_record_of_another_kind_replaces_nothing() {
+    let rig = Rig::new().await;
+    let (mut admin, old, mut old_ws) = paired_and_connected(&rig, "iPhone").await;
+
+    // The proof is good (the server knows this phone), but the pairing is for an iPad.
+    let (pairing, mut sock, challenge) = open_code(&mut admin, &rig).await;
+    let proof = proof_for(&old.token, &challenge, &pairing.code);
+    assert_eq!(
+        knows_device_of(&sock.pair_check(&pairing.code, Some(&proof)).await),
+        Some(true)
+    );
+    sock.send(&ClientMsg::Pair {
+        code: pairing.code.clone(),
+        name: "iPhone".into(),
+        kind: DeviceKind::Ipad,
+        replace: true,
+    })
+    .await;
+    let new = paired(
+        sock.next_matching("Paired", |m| matches!(m, ServerMsg::Paired { .. }))
+            .await,
+    );
+    assert!(!new.replaced, "an iPad replaced an iPhone record");
+    assert_eq!(new.name, "iPhone 2", "the old name is still taken");
+
+    old_ws.sync().await;
+    assert_eq!(old_ws.closed, None, "the old phone stays active");
+    let (devices, _) = admin.device_list().await;
+    assert!(
+        devices.iter().all(|d| d.revoked_at.is_none()),
+        "{devices:?}"
+    );
+    assert_eq!(devices.len(), 2);
+}
+
+#[tokio::test]
+async fn a_watchs_token_proof_replaces_nothing_and_a_watch_is_never_replaced_by_a_phone() {
+    let rig = Rig::new().await;
+    let mut admin = rig.unix(vec![Topic::Devices], false).await;
+    let watch = rig
+        .registry
+        .redeem("Watch", DeviceKind::Watch, None, None)
+        .unwrap();
+    let phone = rig.pair_phone(&mut admin, "iPhone").await;
+
+    // A phone's pairing that proves the watch's token: nothing is replaced.
+    let (pairing, mut sock, challenge) = open_code(&mut admin, &rig).await;
+    let proof = proof_for(&watch.token, &challenge, &pairing.code);
+    let _ = sock.pair_check(&pairing.code, Some(&proof)).await;
+    sock.send(&ClientMsg::Pair {
+        code: pairing.code.clone(),
+        name: "iPhone".into(),
+        kind: DeviceKind::Iphone,
+        replace: true,
+    })
+    .await;
+    let new = paired(
+        sock.next_matching("Paired", |m| matches!(m, ServerMsg::Paired { .. }))
+            .await,
+    );
+    assert!(!new.replaced);
+    assert_eq!(
+        rig.registry.validate(&watch.token),
+        TokenCheck::Active {
+            id: watch.device_id.clone()
+        }
+    );
+    assert_eq!(
+        rig.registry.validate(&phone.token),
+        TokenCheck::Active {
+            id: phone.device_id.clone()
+        }
+    );
+}
+
 // ── (u) nothing about mail or scope is on the wire ────────────────────────────
 
 #[tokio::test]

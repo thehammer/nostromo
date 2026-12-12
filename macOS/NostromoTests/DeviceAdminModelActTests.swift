@@ -138,6 +138,13 @@ final class DeviceAdminModelActTests: XCTestCase {
         XCTAssertEqual(setTierCalls().count, 1)
     }
 
+    func testRaiseWorksForAnAppleWatch() {
+        connect()
+        list([device("w1", "Apple Watch", kind: "watch", tier: "watch")])
+        model.raiseAct(deviceId: "w1", gesture: human)
+        XCTAssertEqual(transport.calls, [.setTier(request: "r1", device: "w1", tier: "act")])
+    }
+
     func testRaiseSendsNothingForADeviceThatCannotHoldAct() {
         connect()
         list([device("h1", "sendai", kind: "satellite")])

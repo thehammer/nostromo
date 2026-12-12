@@ -5,6 +5,10 @@
 // are not paired" (an `Unauthorized` frame or close code 4001) ever moves the app to
 // `notPaired`. A timeout, a refused connection, DNS, TLS, a dropped socket or an HTTP error at the
 // upgrade is `unreachable`, however long it lasts, because it tells us nothing about the pairing.
+// Two answers about TLS have their own states and are never `unreachable` or `notPaired`: the
+// server's key is not the pinned one (`serverKeyChanged`), and the server refuses plaintext
+// (`secureConnectionNeeded`, HTTP 426). Close code 4002 (`token replaced`) is not a state at all: the
+// client reconnects at once with the credential's current token.
 
 import Foundation
 import Network
@@ -19,6 +23,11 @@ public enum ConnectionState: Equatable {
     /// The server said this device is not (or no longer) paired. The only way into the
     /// no-longer-paired screen.
     case notPaired(reason: String)
+    /// The server at the address showed a key that is not the one this device pinned. `seen` is its
+    /// fingerprint (empty for a key that is not P-256). Not unreachable, not unpaired.
+    case serverKeyChanged(seen: String)
+    /// The server refuses plaintext (`require_tls`): this pinless device must be secured first.
+    case secureConnectionNeeded
 }
 
 /// How one connection attempt or live socket ended, before it is turned into a `ConnectionState`.
@@ -35,11 +44,23 @@ public enum ConnectionFailure: Equatable {
     case badAddress
     /// The local-network probe says iOS is blocking the address.
     case localNetworkDenied
+    /// The pinned server showed another key (`PinnedSessionDelegate`).
+    case serverKeyChanged(seen: String)
+    /// HTTP 426 with `X-Nostromo-Refused: tls_required` (or 426 alone), or a `device_admin_error`
+    /// `tls_required`.
+    case tlsRequired
+    /// Close code 4002: this connection's token was replaced by a rotated one. Reconnect at once.
+    case tokenReplaced
     /// Anything else.
     case other
 
     /// The server's close code for "not paired".
     public static let unauthorizedCloseCode = 4001
+    /// The server's close code for "this connection's token was replaced" (`token replaced`).
+    public static let tokenReplacedCloseCode = 4002
+    /// The header a 426 carries, and its value for "plaintext refused".
+    public static let refusedHeader = "X-Nostromo-Refused"
+    public static let tlsRequiredReason = "tls_required"
 
     /// The only classification rule. Table-tested (`ConnectionClassificationTests`).
     public var state: ConnectionState {
@@ -50,6 +71,13 @@ public enum ConnectionFailure: Equatable {
             return .notPaired(reason: "unauthorized")
         case .localNetworkDenied:
             return .localNetworkDenied
+        case .serverKeyChanged(let seen):
+            return .serverKeyChanged(seen: seen)
+        case .tlsRequired:
+            return .secureConnectionNeeded
+        case .tokenReplaced:
+            // Not a failure of the link: the client reconnects at once with the current token.
+            return .connecting
         case .closed, .httpStatus, .transport, .badAddress, .other:
             return .unreachable
         }
@@ -60,7 +88,8 @@ public enum ConnectionFailure: Equatable {
     var mayBeLocalNetworkPolicy: Bool {
         switch self {
         case .transport, .other: return true
-        case .unauthorizedFrame, .closed, .httpStatus, .badAddress, .localNetworkDenied: return false
+        case .unauthorizedFrame, .closed, .httpStatus, .badAddress, .localNetworkDenied,
+             .serverKeyChanged, .tlsRequired, .tokenReplaced: return false
         }
     }
 }

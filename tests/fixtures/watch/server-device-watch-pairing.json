@@ -1,0 +1,12 @@
+{
+  "type": "device_watch_pairing",
+  "request_id": "3f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+  "code": "483920",
+  "expires_at_ms": 1733400301000,
+  "addresses": [
+    "tokyo.example",
+    "192.168.1.20",
+    "fd00::5"
+  ],
+  "port": 47101
+}

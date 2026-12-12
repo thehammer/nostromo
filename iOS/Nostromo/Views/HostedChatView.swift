@@ -32,7 +32,7 @@ struct HostedChatView: View {
         Group {
             if let chat, let actions {
                 HostedChatContent(chat: chat, actions: actions, actStore: store.deviceActStore,
-                                  host: host, tag: tag, label: label,
+                                  host: host, tag: tag, label: label, hostEgress: store.hostEgress[host],
                                   hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
                     // A new store (after a wipe or another window's chat) is a new view, so
                     // its scroll position and state start clean.
@@ -68,12 +68,28 @@ private struct HostedChatContent: View {
     let host: String
     let tag: String
     let label: String
+    /// What the host last said it may do with content (nil: never heard from, treated as work).
+    let hostEgress: HostEgress?
     let hasPendingDecision: Bool
 
+    /// Whether the chat follows the newest content: true at the end and past it, false only when a person
+    /// scrolled up (`ConversationScroll.follows`). Drives the automatic scrolls, the Latest button and the
+    /// approval cards' visible area.
     @State private var atBottom = true
+    /// The measured content frame and the place derived from it. Not view state: it changes on every scrolled
+    /// frame and must not re-render the transcript.
+    @State private var tracker = ScrollTracker()
+    /// A finger is on the transcript. Resets itself if the gesture is cancelled.
+    @GestureState private var dragging = false
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
+    /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
+    /// it: while one is up the cards are handed an empty area, so their read gate does not run.
+    @StateObject private var covers = ChatCovers()
+    /// Whether the app presents something above this chat (a decision, the Act grant, a notification's
+    /// sheet, the pairing cover, Settings, a banner's confirmation): it covers the cards just the same.
+    @Environment(\.appCoverUp) private var appCoverUp
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     /// Cards this screen has already had as the current one: a card that comes back (a reconnect, a
@@ -82,6 +98,13 @@ private struct HostedChatContent: View {
     @State private var marker = ConversationScroll.LatestMarker()
     private static let bottomID = "hosted-chat-bottom"
 
+    /// Plain storage for the scroll bookkeeping (see `tracker`).
+    private final class ScrollTracker {
+        var content = CGRect.null
+        var place = ConversationScroll.Place.atEnd
+        var corrections = 0
+    }
+
     var body: some View {
         Group {
             if case .staysOnHost(let kept) = chat.phase {
@@ -89,7 +112,12 @@ private struct HostedChatContent: View {
             } else if chat.phase == .loading && chat.turns.isEmpty {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                // This gesture is an ancestor of every approval card in the view tree (it wraps the whole
+                // conversation). It runs no action: it only records that a finger is down (`dragging`). The
+                // policy scan allows exactly this and nothing else there. iOS 17 has no scroll-phase callback;
+                // a drag that starts on a button still counts, which errs toward "leave it alone".
                 conversation
+                    .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
             }
         }
         .navigationTitle(label)
@@ -97,6 +125,12 @@ private struct HostedChatContent: View {
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // Every cover presented inside the chat (header, conversation, box) reports here.
+        .environment(\.chatCovers, covers)
+        // This chat's host is on screen, and nothing it presents (the approval reader, the attach popover)
+        // may be photographed for the screenshot offer.
+        .reportsScreen(.chat(host: host))
+        .reportsPrompt(covers.anyUp)
     }
 
     // MARK: - Footer
@@ -105,7 +139,7 @@ private struct HostedChatContent: View {
     private var footer: some View {
         let availability = actions.canSend
         if availability == .ok {
-            HostedChatComposer(actions: actions, host: host)
+            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)
         } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
                                                    deviceName: actStore.deviceName, host: host,
                                                    actDisabledReason: actStore.actDisabledReason,
@@ -281,15 +315,50 @@ private struct HostedChatContent: View {
         return ApprovalCardModel(card: card, gate: chat.approvalsGate, host: host)
     }
 
+    /// The newest message's id and the message count: enough to tell this phone's own send from a removal.
+    private struct MessageEnd: Equatable {
+        var lastId: String?
+        var count: Int
+    }
+
+    private var messageEnd: MessageEnd {
+        MessageEnd(lastId: actions.messages.last?.id, count: actions.messages.count)
+    }
+
     private var transcriptTail: ConversationScroll.Tail {
+        // Only the main agent's blocks count: a background agent's progress is not new content.
         ConversationScroll.Tail(turnCount: chat.turns.count, lastTurnId: chat.turns.last?.id,
-                                lastTurnBlockCount: chat.turns.last?.blocks.count ?? 0,
+                                lastTurnBlockCount: chat.layout.turns.last?.ownBlockCount ?? 0,
                                 stallCount: chat.stalls.count, messageCount: actions.messages.count)
     }
 
     private var isNotCurrent: Bool {
         if case .notCurrent = chat.phase { return true }
         return false
+    }
+
+    /// The one automatic scroll to the newest content: now, and once more on the next main-queue turn, after
+    /// layout. The second pass is skipped while a finger is on the transcript.
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        DispatchQueue.main.async {
+            if !dragging { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        }
+    }
+
+    /// The content or the viewport moved: work out where the chat stands, follow or stop following, and
+    /// recover from the blank state (scrolled past the end) unless a finger is down.
+    private func refreshPlace(_ proxy: ScrollViewProxy) {
+        let place = ConversationScroll.place(content: tracker.content, visible: visibleArea)
+        let previous = tracker.place
+        tracker.place = place
+        let follows = ConversationScroll.follows(place)
+        if atBottom != follows { atBottom = follows }
+        if place == .atEnd, previous != .atEnd { marker.reachedBottom() }
+        if place == .pastEnd, dragging { return }
+        let step = ConversationScroll.correction(for: place, done: tracker.corrections)
+        tracker.corrections = step.done
+        if step.scroll { scrollToLatest(proxy) }
     }
 
     private func latestButton(_ proxy: ScrollViewProxy) -> some View {
@@ -318,14 +387,15 @@ private struct HostedChatContent: View {
     private var conversation: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 12) {
                     Text(HostedChatCopy.earlierOnHost(host))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .center)
-                    ForEach(chat.turns, id: \.id) { turn in
-                        TurnCard(turn: turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
-                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName)
+                    ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
+                        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
+                                 hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
+                                 hostedItems: laidOut.items)
                     }
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
@@ -347,18 +417,27 @@ private struct HostedChatContent: View {
                     }
                     Color.clear.frame(height: 1)
                         .id(Self.bottomID)
-                        .onAppear { atBottom = true; marker.reachedBottom() }
-                        .onDisappear { atBottom = false }
                 }
                 .padding()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    tracker.content = frame
+                    refreshPlace(proxy)
+                }
                 .frame(maxWidth: 720)
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area in
+                visibleArea = area
+                refreshPlace(proxy)
+            }
+            .onChange(of: dragging) { _, isDragging in
+                if !isDragging { refreshPlace(proxy) }
+            }
             .environment(\.approvalVisibleArea,
-                         ConversationScroll.cardVisibleArea(chat: visibleArea, latestButtonShown: !atBottom))
+                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
+                                                        coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)))
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom { latestButton(proxy) }
             }
@@ -387,13 +466,28 @@ private struct HostedChatContent: View {
             }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
-                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if atBottom { scrollToLatest(proxy) }
+            }
+            // This phone's own message was added: the chat follows, whatever the place was.
+            .onChange(of: messageEnd) { old, new in
+                // Keyed on the newest id: at the message cap an append is trimmed in the same call, so the count
+                // does not grow. A removal or an in-place change (a retry) does not pin.
+                guard ConversationScroll.pinsOnSend(oldLastId: old.lastId, newLastId: new.lastId,
+                                                    oldCount: old.count, newCount: new.count) else { return }
+                atBottom = true
+                marker.reachedBottom()
+                scrollToLatest(proxy)
+            }
+            // On return to the chat.
+            .onAppear { if atBottom { scrollToLatest(proxy) } }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, atBottom { scrollToLatest(proxy) }
             }
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
                     marker.contentArrived(atBottom: false)
                 }
-                if atBottom { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+                if atBottom { scrollToLatest(proxy) }
             }
         }
     }

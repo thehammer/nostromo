@@ -19,11 +19,25 @@ struct ClientHello: Encodable {
     /// What this client can render beyond the base protocol. `merged_turns_v1`: a turn may answer
     /// several queued messages merged into one frame (`DaemonTurn.userParts`).
     let capabilities:    [String]
+    /// The build this app says it is (`Hello.client_build`), nil when it does not know it. Untrusted and
+    /// information only on the daemon's side; older daemons ignore the key.
+    let clientBuild:     BuildIdentity?
 
-    init(clientId: String, protocolVersion: Int, capabilities: [String] = ["merged_turns_v1"]) {
+    init(clientId: String, protocolVersion: Int, capabilities: [String] = ["merged_turns_v1"],
+         clientBuild: BuildIdentity? = BuildIdentity.reported) {
         self.clientId = clientId
         self.protocolVersion = protocolVersion
         self.capabilities = capabilities
+        self.clientBuild = clientBuild
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type_, forKey: .type_)
+        try c.encode(clientId, forKey: .clientId)
+        try c.encode(protocolVersion, forKey: .protocolVersion)
+        try c.encode(capabilities, forKey: .capabilities)
+        try c.encodeIfPresent(clientBuild?.helloPayload, forKey: .clientBuild)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -31,6 +45,7 @@ struct ClientHello: Encodable {
         case clientId        = "client_id"
         case protocolVersion = "protocol_version"
         case capabilities
+        case clientBuild     = "client_build"
     }
 }
 
@@ -457,6 +472,32 @@ public struct ClientDeviceUnpairSelf: Encodable, Equatable {
     enum CodingKeys: String, CodingKey { case type_ = "type" }
 }
 
+/// A paired device asks for a new token for itself (T1 "Token rotation"): only on its own pinned TLS
+/// connection, with a fresh pairing `code` from a secured issuer, and `proof` (the Act key's signature
+/// over `ActProof.rotateBytes`) when the device holds an Act grant. Mirrors `ClientMsg::DeviceRotateToken`.
+/// `proof` is omitted from the wire when nil. Never printed: the code is redacted.
+public struct ClientDeviceRotateToken: Encodable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
+                                       CustomReflectable {
+    let type_ = "device_rotate_token"
+    public let requestId: String
+    public let code: String
+    public let proof: String?
+    public init(requestId: String, code: String, proof: String?) {
+        self.requestId = requestId; self.code = code; self.proof = proof
+    }
+    enum CodingKeys: String, CodingKey { case type_ = "type", requestId = "request_id", code, proof }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type_, forKey: .type_)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(code, forKey: .code)
+        try c.encodeIfPresent(proof, forKey: .proof)
+    }
+    public var description: String { "ClientDeviceRotateToken(request: \(requestId), code: <redacted>, proof: \(proof == nil ? "none" : "<present>"))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: ["requestId": requestId]) }
+}
+
 /// What kind of device is pairing (`DeviceKind` in `src/ipc/devices.rs`; a phone never sends
 /// `satellite`).
 public enum DeviceKindWire: String, Codable, Equatable {
@@ -511,8 +552,18 @@ struct ClientDeviceActSend: Codable, Equatable {
     let host: String
     let tag: String
     let text: String
+    /// Nil for a text-only send: the key is then not on the wire at all.
+    var images: [ClientDeviceActImage]?
     let proof: ActProofWire
-    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, text, proof }
+    enum CodingKeys: String, CodingKey { case type_ = "type", host, tag, text, images, proof }
+}
+
+/// One picture of a send: `data` is standard padded base64 of the JPEG.
+struct ClientDeviceActImage: Codable, Equatable {
+    let mediaType: String
+    let source: String
+    let data: String
+    enum CodingKeys: String, CodingKey { case mediaType = "media_type", source, data }
 }
 
 struct ClientDeviceActAnswer: Codable, Equatable {

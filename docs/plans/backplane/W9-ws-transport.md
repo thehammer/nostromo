@@ -746,8 +746,8 @@ read from the job's base ref, so a worker can neither add nor loosen a gate.
   the daemon that owns `devices.json`.
 - Any Swift change: iOS (W11), Mac app (W15).
 - `seq`/replay/heartbeats (W12).
-- TLS on the WS listener (`wss://` is a later config switch; the endpoint is
-  reached inside WireGuard).
+- TLS on the WS listener (since done on the same port, pinned key, with a
+  `require_tls` switch: see `docs/device-tls.md`).
 - Removing the raw TCP listener or mDNS (deprecate only).
 - Binary frames of any kind (closed with 1003). Terminals and PTYs (the PTY
   host is gone; terminal-pane frames are `LocalOnly`).

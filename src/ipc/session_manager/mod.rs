@@ -290,6 +290,9 @@ pub struct DeviceSender {
     pub device_name: String,
     pub device_kind: crate::ipc::devices::DeviceKind,
     pub action_id: String,
+    /// The build the primary says the device reported (validated; shown in
+    /// the note as information only, never trusted for anything).
+    pub client_build: Option<crate::ipc::client_build::ClientBuild>,
 }
 
 /// What to do when a queued message is actually delivered (see
@@ -681,6 +684,9 @@ pub struct SessionManager {
     /// Who queued each Mother job, when the daemon wires one in. Fed the
     /// focus registry here so a focus's current name and `closed` follow it.
     origin_book: Option<OriginBook>,
+    /// The daemon's Mother job list, for a read that cannot wait for the next
+    /// broadcast (a watch's snapshot).
+    jobs_feed: Option<crate::mother::JobsFeed>,
     /// Every CLI this daemon has spawned, on disk beside the store, so the next
     /// start can reap what this one could not.
     ledger: Arc<ChildLedger>,
@@ -901,6 +907,7 @@ impl SessionManager {
                 crate::conversations::outside::path_beside(&store_path),
             ),
             origin_book: None,
+            jobs_feed: None,
             store_path,
             focus_registry: Vec::new(),
             bridges: None,
@@ -1896,12 +1903,31 @@ impl SessionManager {
         sender: DeviceSender,
         on_outcome: OutcomeHook,
     ) -> Result<String> {
-        let mut message = PendingMessage::user(text, &[]);
+        self.send_device_message_with_images(tag, text, &[], Vec::new(), sender, on_outcome)
+    }
+
+    /// [`Self::send_device_message`] with pictures: `images` are the staged
+    /// files' absolute paths (written 0600 by `act::image_staging`) and
+    /// `image_sources` what the device says each is, in the same order. They go
+    /// through the queue and `encode_images` like a picture pasted on the Mac;
+    /// the sources only feed the note's closed sentence.
+    pub fn send_device_message_with_images(
+        &mut self,
+        tag: &str,
+        text: &str,
+        images: &[String],
+        image_sources: Vec<crate::ipc::act::images::ImageSource>,
+        sender: DeviceSender,
+        on_outcome: OutcomeHook,
+    ) -> Result<String> {
+        let mut message = PendingMessage::user(text, images);
         message.kind = EntryKind::Device {
             device_id: sender.device_id,
             device_name: sender.device_name,
             device_kind: sender.device_kind,
             action_id: sender.action_id,
+            client_build: sender.client_build.map(Box::new),
+            image_sources,
         };
         message.on_outcome = Some(on_outcome);
         self.send_message(tag, message)
@@ -3143,6 +3169,16 @@ impl SessionManager {
         self.origin_book = Some(book);
     }
 
+    /// Hand over the daemon's Mother job list.
+    pub fn configure_jobs_feed(&mut self, feed: crate::mother::JobsFeed) {
+        self.jobs_feed = Some(feed);
+    }
+
+    /// The daemon's own jobs as the live broadcast last carried them.
+    pub fn own_jobs(&self) -> Option<Vec<crate::mother::MotherJob>> {
+        self.jobs_feed.as_ref()?.current_jobs()
+    }
+
     /// The origin book, when the daemon wired one in.
     pub fn origin_book(&self) -> Option<OriginBook> {
         self.origin_book.clone()
@@ -3311,6 +3347,15 @@ impl SessionManager {
         self.sessions.get(tag).map(|s| s.alive()).unwrap_or(false)
     }
 
+    /// The tags connection `client_id` is attached to.
+    pub fn tags_attached_by(&self, client_id: &str) -> Vec<String> {
+        self.sessions
+            .values()
+            .filter(|s| s.attached_clients.contains(client_id))
+            .map(|s| s.tag.clone())
+            .collect()
+    }
+
     /// Run every future session of `tag` under `restrictions` (a restart or a
     /// crash recovery included). Not undone for the life of the process: the
     /// tag is reserved for restricted use.
@@ -3455,6 +3500,10 @@ impl SessionManager {
         let mut targets = Vec::new();
         for (tag, session) in &mut self.sessions {
             session.intentional_stop.store(true, Ordering::SeqCst);
+            // Nothing queued or held outlives the daemon: a device's staged
+            // pictures go now.
+            session.shared.login.release_staged_files();
+            queue::remove_device_files(&session.shared);
             for (_, h) in session.forwarders.drain() {
                 h.abort();
             }

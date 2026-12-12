@@ -437,6 +437,7 @@ async fn a_request_is_held_and_broadcast_when_the_session_is_guarded_and_a_prese
                 tag: ptag,
                 count,
                 host: None,
+                ..
             },
         ) => {
             assert_eq!((tag.as_str(), ptag.as_str(), *count), (T, T, 1));

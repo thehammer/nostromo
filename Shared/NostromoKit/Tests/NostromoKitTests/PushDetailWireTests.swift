@@ -44,6 +44,33 @@ final class PushDetailWireTests: XCTestCase {
         XCTAssertEqual(detail.host, "sendai")
     }
 
+    func testAnApprovalAnswerNamesTheSessionByItsTag() throws {
+        let detail = try XCTUnwrap(parse("""
+        {"type":"push_detail","item_ref":"0123456789abcdef","waiting":true,"host":"sendai","tag":"claudia-7f3a9c"}
+        """))
+        XCTAssertEqual(detail.tag, "claudia-7f3a9c")
+        XCTAssertTrue(detail.waiting)
+        XCTAssertEqual(detail.host, "sendai")
+    }
+
+    func testAnAnswerWithoutATagStillParsesAsBefore() throws {
+        let detail = try XCTUnwrap(parse("""
+        {"type":"push_detail","item_ref":"x","waiting":true,"text":"hello","host":"sendai"}
+        """))
+        XCTAssertNil(detail.tag)
+        XCTAssertEqual(detail.text, "hello")
+    }
+
+    func testATagThatIsNotAValidFocusTagIsNeverSurfaced() {
+        let longTag = String(repeating: "t", count: 65)
+        let literals = ["\"\"", "\".\"", "\"..\"", "\"../etc\"", "\"a b\"", "\"a/b\"", "\"tág\"", "\"\(longTag)\"",
+                        "7", "null", "true", "[\"a\"]", "{\"a\":1}"]
+        for literal in literals {
+            let detail = parse("{\"type\":\"push_detail\",\"item_ref\":\"x\",\"waiting\":true,\"host\":\"sendai\",\"tag\":\(literal)}")
+            XCTAssertNil(detail?.tag, "tag \(literal)")
+        }
+    }
+
     func testTextAndHostAreOptional() throws {
         let detail = try XCTUnwrap(parse(#"{"type":"push_detail","item_ref":"x","waiting":false}"#))
         XCTAssertEqual(detail.itemRef, "x")

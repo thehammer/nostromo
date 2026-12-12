@@ -259,6 +259,9 @@ class TabBarView: NSView {
         SidebarBadgeModel.debouncedRefresh(sources: [
             store.$fredMailbox.map { _ in () }.eraseToAnyPublisher(),
             store.$fredCalendar.map { _ in () }.eraseToAnyPublisher(),
+            store.$fredNeedsYou.map { _ in () }.eraseToAnyPublisher(),
+            store.$fredSources.map { _ in () }.eraseToAnyPublisher(),
+            store.$fredNeedsYouIsCurrent.map { _ in () }.eraseToAnyPublisher(),
             store.$teriTodos.map { _ in () }.eraseToAnyPublisher(),
             store.$perriQueue.map { _ in () }.eraseToAnyPublisher(),
             store.$perriQueueStale.map { _ in () }.eraseToAnyPublisher(),
@@ -599,7 +602,8 @@ class TabBarView: NSView {
             if let label = store.deviceAdmin.presenceLabel(for: tag) { out[tag] = label }
         })
         badges.update(BadgeInputs(
-            fredMailbox: store.fredMailbox, fredCalendar: store.fredCalendar, teriTodos: store.teriTodos,
+            fredMailbox: store.fredMailbox, fredCalendar: store.fredCalendar,
+            fredNeedsYou: store.fredNeedsYou, fredSources: store.fredSources, fredNeedsYouIsCurrent: store.fredNeedsYouIsCurrent, teriTodos: store.teriTodos,
             motherStatus: store.motherStatus, perriQueueCount: store.perriQueue.count,
             perriQueueStale: store.perriQueueStale, perriQueueError: store.perriQueueError,
             perriQueueLoading: store.perriQueueLoading), now: Date(),

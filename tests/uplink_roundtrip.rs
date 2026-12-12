@@ -73,6 +73,7 @@ fn setup_for(
             publish_topics: None,
             device_admin: local,
             share_transcripts: true,
+            pin: None,
         },
         phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
     }
@@ -274,6 +275,10 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         tag: "fred".into(),
         count: 9,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     sat.server.broadcast(ServerMsg::Hosts { hosts: vec![] });
     sat.server.broadcast(ServerMsg::DeviceAdminLevel {
@@ -284,6 +289,10 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         tag: "cody-x".into(),
         count: 2,
         host: None,
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
     });
     let m = watcher
         .next_matching("the ordinary count", |m| {
@@ -291,7 +300,9 @@ async fn sensitive_and_administrative_frames_never_reach_the_primary_and_ordinar
         })
         .await;
     match m {
-        ServerMsg::ApprovalPending { tag, count, host } => {
+        ServerMsg::ApprovalPending {
+            tag, count, host, ..
+        } => {
             assert_eq!(
                 (tag.as_str(), count, host.as_deref()),
                 ("cody-x", 2, Some("sat"))
@@ -1064,7 +1075,7 @@ async fn a_crafted_primary_runs_only_the_six_reads_and_only_for_a_personal_satel
         .enumerate()
         {
             if let Ok(m) = serde_json::from_value::<ClientMsg>(msg) {
-                fake.send(&UplinkFrame::Request { id: format!("bad{i}"), msg: m, device_id: None });
+                fake.send(&UplinkFrame::Request { id: format!("bad{i}"), msg: m, device_id: None, replay_end: false });
             }
         }
         // Bare frames and wrong-direction envelopes are dropped too.
@@ -1078,6 +1089,7 @@ async fn a_crafted_primary_runs_only_the_six_reads_and_only_for_a_personal_satel
         fake.send(&UplinkFrame::Request {
             id: "read1".into(),
             device_id: None,
+            replay_end: false,
             msg: ClientMsg::SessionList { host: None },
         });
         tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1260,6 +1272,10 @@ async fn a_tag_the_daemons_live_sensitive_set_holds_never_leaves_through_the_rea
             tag: tag.into(),
             count,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
     }
     let m = watcher

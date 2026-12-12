@@ -29,9 +29,10 @@ import test_ci_dispatch as d
 
 CI_YML = Path(d.CI_YML_PATH)
 RUNNER_JOBS = (d.SHARD_JOB, "swift-tests-kit", "ios-simulator-build")
-ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code", "pymac")
+ALL_OUTPUTS = ("swift", "mac", "kit", "ios", "code", "pymac", "rsmac")
 CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios)\b"
-ANY_CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios|code|pymac)\b"
+ANY_CLASSIFIER_OUTPUT = r"outputs\.(?:swift|mac|kit|ios|code|pymac|rsmac)\b"
+RUST_MACOS = d.RUST_MACOS
 PY_LINUX, PY_MACOS, PY_AGGREGATE, PY_PARTS = d.PY_LINUX, d.PY_MACOS, d.PY_AGGREGATE, d.PY_PARTS
 PY_NAME = {
     PY_LINUX: "Python tooling tests (Linux)",
@@ -236,7 +237,7 @@ def check_python_macos_part(text):
         out.append("%s must stay pinned to macos-26, not macos-latest" % PY_MACOS)
     if re.search(ANY_CLASSIFIER_OUTPUT, d._job_level(block, "if") or ""):
         out.append("%s has a job-level `if:` on the classifier" % PY_MACOS)
-    if re.search(r"outputs\.(?:swift|mac|kit|ios|code)\b", block):
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code|rsmac)\b", block):
         out.append("%s reads an output other than `pymac`" % PY_MACOS)
     steps = _part_steps(block)
     if len(steps) < 2:
@@ -244,6 +245,65 @@ def check_python_macos_part(text):
     for step in steps:
         if _step_gate(step) != d.PYMAC_GATE:
             out.append("%s step %r is not gated on exactly `%s`" % (PY_MACOS, step.splitlines()[0].strip(), d.PYMAC_GATE))
+    return out
+
+
+def check_rust_macos_job(text):
+    """`rust-macos` (`Rust macOS (platform code)`) is the only Rust job on a macOS runner: `runs-on` is
+    exactly the `rsmac` switch (macos-26 pinned, Linux when every step is skipped), every step after
+    checkout is gated on exactly `rsmac`, nothing at job level reads the classifier, the toolchain is
+    the pinned one with clippy, clippy runs over all targets with warnings denied before the runner,
+    each step limit is under the job limit, and the concurrency is per event and cancels only PRs.
+    `Build & Lint` aggregates it and requires `success` (check_required_check_is_the_aggregate...)."""
+    block = d._job_blocks(text).get(RUST_MACOS)
+    if block is None:
+        return ["job `%s` is missing" % RUST_MACOS]
+    out = []
+    got = d._job_level(block, "runs-on")
+    if got != d.RSMAC_RUNS_ON:
+        out.append("%s runs-on is %r, expected %r" % (RUST_MACOS, got, d.RSMAC_RUNS_ON))
+    if "macos-latest" in block:
+        out.append("%s must stay pinned to macos-26, not macos-latest" % RUST_MACOS)
+    if final_name(d._job_level(block, "name") or "") != "Rust macOS (platform code)":
+        out.append("%s must produce the check name `Rust macOS (platform code)`" % RUST_MACOS)
+    if re.search(ANY_CLASSIFIER_OUTPUT, d._job_level(block, "if") or ""):
+        out.append("%s has a job-level `if:` on the classifier" % RUST_MACOS)
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code|pymac)\b", block):
+        out.append("%s reads an output other than `rsmac`" % RUST_MACOS)
+    steps = _part_steps(block)
+    if len(steps) < 2:
+        out.append("%s has fewer than two steps after checkout; there is nothing to gate" % RUST_MACOS)
+    for step in steps:
+        if _step_gate(step) not in (d.RSMAC_GATE, d.RSMAC_GATE_ALWAYS):
+            out.append("%s step %r is not gated on `%s`" % (RUST_MACOS, step.splitlines()[0].strip(), d.RSMAC_GATE))
+    uses = [st for st in steps if "dtolnay/rust-toolchain@" in st]
+    if len(uses) != 1 or not re.search(r"toolchain:\s*1\.100\.0\b", uses[0]) or "components: clippy" not in uses[0]:
+        out.append("%s must install the pinned toolchain 1.100.0 with the clippy component" % RUST_MACOS)
+    runs = "\n".join(re.findall(r"(?m)^\s+run:.*$|^          .*$", block))
+    clippy = runs.find("cargo clippy --all-targets -- -D warnings")
+    runner = runs.find("python3 scripts/ci_rust_macos.py run")
+    if clippy < 0 or runner < 0 or clippy > runner:
+        out.append("%s must run `cargo clippy --all-targets -- -D warnings`, then the runner" % RUST_MACOS)
+    if re.search(r"(?m)^\s+run:.*cargo test\b", block):
+        out.append("%s must not run cargo test directly (the runner lists the tests)" % RUST_MACOS)
+    if "actions/cache" in block:
+        out.append("%s must not use a cargo cache (docs/ci.md, Where the time goes)" % RUST_MACOS)
+    job_limit = re.search(r"(?m)^    timeout-minutes:\s*(\d+)\s*$", block)
+    if not job_limit or int(job_limit.group(1)) != 40:
+        out.append("%s job timeout must be 40 minutes" % RUST_MACOS)
+    else:
+        step_limits = [int(m) for m in re.findall(r"(?m)^        timeout-minutes:\s*(\d+)\s*$", block)]
+        if len(step_limits) < 2 or any(n >= 40 for n in step_limits) or sum(step_limits) >= 40:
+            out.append("%s step timeouts %r must be set and sum to under the 40-minute job limit"
+                       % (RUST_MACOS, step_limits))
+    expected = {
+        "group": "rust-macos-${{ github.event_name }}-${{ github.ref }}",
+        "cancel-in-progress": d.CANCEL_EXPECTED,
+    }
+    for key, want in expected.items():
+        m = re.search(r"(?m)^      %s:[ \t]*(.*?)[ \t]*$" % key, block)
+        if not m or m.group(1) != want:
+            out.append("%s concurrency %s is %r, expected %r" % (RUST_MACOS, key, m.group(1) if m else None, want))
     return out
 
 
@@ -338,7 +398,7 @@ def check_rust_parts_stay_on_ubuntu(text):
     blocks = d._job_blocks(text)
     return [
         "job `%s` runs-on is %r, expected ubuntu-24.04" % (key, d._job_level(blocks.get(key, ""), "runs-on"))
-        for key in d.RUST_PARTS
+        for key in d.RUST_LINUX_PARTS
         if d._job_level(blocks.get(key, ""), "runs-on") != "ubuntu-24.04"
     ]
 
@@ -357,7 +417,10 @@ def check_no_job_is_gated_on_the_wrong_output(text):
     for key in d.CODE_JOBS:
         if re.search(CLASSIFIER_OUTPUT, blocks.get(key, "")):
             out.append("code job `%s` reads a Swift group output" % key)
-    if re.search(r"outputs\.(?:swift|mac|kit|ios|code)\b", blocks.get(PY_MACOS, "")):
+    for key, block in blocks.items():
+        if key not in (RUST_MACOS, "changes") and re.search(r"outputs\.rsmac\b", block):
+            out.append("job `%s` reads the `rsmac` output; only `%s` may" % (key, RUST_MACOS))
+    if re.search(r"outputs\.(?:swift|mac|kit|ios|code|rsmac)\b", blocks.get(PY_MACOS, "")):
         out.append("`%s` reads an output other than `pymac`" % PY_MACOS)
     if re.search(ANY_CLASSIFIER_OUTPUT, blocks.get(PY_AGGREGATE, "")):
         out.append("`%s` (the required check) reads the classifier" % PY_AGGREGATE)
@@ -373,6 +436,7 @@ CHECKS = (
     check_python_aggregate_judges_both_parts,
     check_python_linux_part,
     check_python_macos_part,
+    check_rust_macos_job,
     check_no_python_part_has_a_job_level_if_on_the_classifier,
     check_python_parts_run_their_target_then_the_skip_check,
     check_python_linux_shellcheck_is_pinned,
@@ -433,7 +497,7 @@ class BitesTests(unittest.TestCase):
                 self.assertTrue(check_required_names_are_produced(mutated))
 
     def test_a_rust_part_on_the_code_switch_fails(self):
-        for key in d.RUST_PARTS:
+        for key in d.RUST_LINUX_PARTS:
             mutated = mutate_job(
                 self.text, key,
                 lambda b: b.replace("runs-on: ubuntu-24.04", "runs-on: " + d.CODE_RUNS_ON, 1))
@@ -464,6 +528,84 @@ class BitesTests(unittest.TestCase):
             mutated = mutate_job(self.text, key, lambda b: b.replace(old, old.replace("outputs." + own, "outputs." + other), 1))
             with self.subTest(job=key, other=other):
                 self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+
+class RustMacosBitesTests(unittest.TestCase):
+    """Mutation proofs for `rust-macos`: every rule of check_rust_macos_job trips on the real workflow."""
+
+    def setUp(self):
+        self.text = CI_YML.read_text()
+
+    def bites(self, fn, check=check_rust_macos_job):
+        self.assertTrue(check(mutate_job(self.text, RUST_MACOS, fn)))
+
+    def test_the_real_job_passes(self):
+        self.assertEqual(check_rust_macos_job(self.text), [])
+
+    def test_a_missing_job_fails(self):
+        self.assertTrue(check_rust_macos_job(self.text.replace("  rust-macos:\n", "  renamed:\n", 1)))
+
+    def test_runs_on_must_follow_rsmac(self):
+        for bad in ("macos-26", "ubuntu-24.04", d.CODE_RUNS_ON, d.PYMAC_RUNS_ON,
+                    d.RSMAC_RUNS_ON.replace("macos-26", "macos-latest")):
+            with self.subTest(runs_on=bad):
+                self.bites(lambda b: b.replace(d.RSMAC_RUNS_ON, bad, 1))
+
+    def test_a_job_level_if_on_the_classifier_fails(self):
+        self.bites(lambda b: b.replace("\n    if: ", "\n    if: needs.changes.outputs.rsmac == 'true' && ", 1))
+
+    def test_an_ungated_step_fails(self):
+        for step in ("Install Rust toolchain", "Log toolchain and OS versions",
+                     "Compile every target for macOS (clippy)", "Platform tests (macOS)"):
+            with self.subTest(step=step):
+                self.bites(lambda b: re.sub(r"(      - name: %s\n)        if: [^\n]*\n" % re.escape(step), r"\1", b, count=1))
+
+    def test_a_step_on_another_output_fails(self):
+        for other in ("code", "pymac", "mac"):
+            with self.subTest(other=other):
+                self.bites(lambda b: b.replace("outputs.rsmac == 'true'\n        uses", "outputs.%s == 'true'\n        uses" % other, 1))
+
+    def test_the_toolchain_must_be_pinned_with_clippy(self):
+        self.bites(lambda b: b.replace("toolchain: 1.100.0", "toolchain: stable", 1))
+        self.bites(lambda b: b.replace("components: clippy", "components: rustfmt", 1))
+
+    def test_clippy_must_cover_all_targets_deny_warnings_and_come_first(self):
+        self.bites(lambda b: b.replace("cargo clippy --all-targets -- -D warnings", "cargo clippy -- -D warnings", 1))
+        self.bites(lambda b: b.replace("cargo clippy --all-targets -- -D warnings", "cargo clippy --all-targets", 1))
+        self.bites(lambda b: b.replace("run: cargo clippy --all-targets -- -D warnings", "run: true", 1))
+
+    def test_a_bare_cargo_test_fails(self):
+        self.bites(lambda b: b.replace("python3 scripts/ci_rust_macos.py run", "cargo test", 1))
+        self.bites(lambda b: b + "      - name: x\n        if: %s\n        run: cargo test\n" % d.RSMAC_GATE)
+
+    def test_a_cache_fails(self):
+        self.bites(lambda b: b + "      - uses: actions/cache@v4\n        if: %s\n" % d.RSMAC_GATE)
+
+    def test_timeouts_must_nest_under_the_job_limit(self):
+        self.bites(lambda b: b.replace("timeout-minutes: 40", "timeout-minutes: 60", 1))
+        self.bites(lambda b: b.replace("timeout-minutes: 20", "timeout-minutes: 40", 1))
+        self.bites(lambda b: b.replace("        timeout-minutes: 15\n", "", 1))
+
+    def test_concurrency_must_be_per_event_and_cancel_only_prs(self):
+        self.bites(lambda b: b.replace("rust-macos-${{ github.event_name }}-", "rust-macos-", 1))
+        self.bites(lambda b: b.replace("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", 1))
+
+    def test_build_and_lint_must_need_it_and_require_success(self):
+        text = self.text
+        self.assertIn("rust-macos]", text)
+        self.assertTrue(d.check_required_check_is_the_aggregate_of_the_rust_parts(
+            mutate_job(text, "build", lambda b: b.replace("rust-test, rust-macos]", "rust-test]", 1))))
+        self.assertTrue(d.check_required_check_is_the_aggregate_of_the_rust_parts(
+            mutate_job(text, "build", lambda b: b.replace('[ "$MACOS" = success ]', "true", 1))))
+
+    def test_another_job_reading_rsmac_fails(self):
+        mutated = mutate_job(self.text, "build", lambda b: b.replace("    steps:", "    env:\n      X: ${{ needs.changes.outputs.rsmac }}\n    steps:", 1))
+        self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
+
+    def test_the_required_check_names_are_unchanged(self):
+        self.assertEqual(set(REQUIRED), {
+            "Build & Lint", "Rust format", "Rust clippy", "Rust tests", "Python tooling tests",
+            "Detect changed paths", "Swift tests (Mac app)", "Swift tests (NostromoKit)", "iOS simulator build"})
 
 
 class PythonToolingBitesTests(unittest.TestCase):

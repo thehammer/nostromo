@@ -56,7 +56,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
 
     func testItReturnsThePushDetailFrameTheServerAnswersAfterAWelcome() async throws {
         let server = try await startDaemonLikeServer()
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         let data = try await request(transport)
 
@@ -73,7 +73,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
 
     func testTheSubscribeNamesOneNarrowTopicNeverTheEmptyEverythingList() async throws {
         let server = try await startDaemonLikeServer()
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         _ = try await request(transport)
 
@@ -86,7 +86,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
     func testNothingIsSentUntilTheWelcomeHasArrived() async throws {
         // A server that does not welcome: the client has said hello and waits.
         let server = try await startServer(onReady: nil)
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
         let task = Task { try await transport.request(itemRef: "item-1") }
 
         await assertEventually("hello reaches the server") {
@@ -105,7 +105,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
         let junk = [detailWithheld, #"{"type":"hosts","hosts":[]}"#, "not json at all", #"{"no_type":true}"#,
                     #"{"type":"push_detail_ack"}"#]
         let server = try await startDaemonLikeServer(replies: junk + [detailReply])
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         let data = try await request(transport)
 
@@ -116,7 +116,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
         // The Welcome is frame 1; the reply would be frame `maxFramesRead + 2`.
         let junk = Array(repeating: detailWithheld, count: WebSocketPushDetailTransport.maxFramesRead)
         let server = try await startDaemonLikeServer(replies: junk + [detailReply])
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         do {
             _ = try await request(transport)
@@ -136,7 +136,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
         XCTAssertLessThan(10 + 2, WebSocketPushDetailTransport.maxFramesRead)
         XCTAssertGreaterThan(10 * 15_000, WebSocketPushDetailTransport.maxBytesRead)
         let server = try await startDaemonLikeServer(replies: junk + [detailReply])
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         do {
             _ = try await request(transport)
@@ -150,7 +150,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
 
     func testAnUnauthorizedFrameIsAnError() async throws {
         let server = try await startServer(onReady: { $0.send(detailUnauthorized) })
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
 
         do {
             _ = try await request(transport)
@@ -167,7 +167,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
     func testTheTokenGoesOnlyInTheAuthorizationHeaderAndNoOriginIsSent() async throws {
         let capture = try await RawUpgradeCapture.start()
         defer { capture.stop() }
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: capture.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: capture.port, token: detailToken, pin: nil)
 
         _ = try? await request(transport)   // the capture hangs up after reading the upgrade request
 
@@ -180,7 +180,7 @@ final class WebSocketPushDetailTransportTests: XCTestCase {
 
     func testCancellingARequestClosesTheSocket() async throws {
         let server = try await startServer()   // welcomes, never answers the question
-        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken)
+        let transport = WebSocketPushDetailTransport(host: "127.0.0.1", port: server.port, token: detailToken, pin: nil)
         let task = Task { try await transport.request(itemRef: "item-1") }
 
         await assertEventually("hello, subscribe and push_detail reach the server") {

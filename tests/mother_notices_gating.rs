@@ -199,6 +199,7 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, topics: Va
             protocol_version: PROTOCOL_VERSION,
             // Claimed on every transport: the claim alone never lifts a peer.
             client_kind: Some(MAC_APP_CLIENT_KIND.into()),
+            client_build: None,
             role: None,
         },
     )
@@ -595,6 +596,7 @@ fn notice_turn(id: &str) -> Turn {
         origin,
         user_parts: Vec::new(),
         sent_from: None,
+        image_count: 0,
     }
 }
 

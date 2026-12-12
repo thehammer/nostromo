@@ -45,6 +45,12 @@ pub enum ItemKey {
         repo: String,
         number: u64,
     },
+    /// The tool-permission requests held in one satellite session that a paired
+    /// device may answer: one item per session, however many requests.
+    Approval {
+        host: String,
+        tag: String,
+    },
 }
 
 impl ItemKey {
@@ -54,6 +60,7 @@ impl ItemKey {
             ItemKey::Mother { .. } | ItemKey::Attention { .. } => PushKind::Mother,
             ItemKey::Decision { .. } => PushKind::Decision,
             ItemKey::Review { .. } => PushKind::Review,
+            ItemKey::Approval { .. } => PushKind::Approval,
         }
     }
 }
@@ -103,6 +110,15 @@ pub enum Detail {
         repo: String,
         owner: Option<String>,
     },
+    /// Never a tool, a command, a path, a card or the session's tag or name:
+    /// the agent from the fixed set, how many requests are held, and the
+    /// repository under the personal-host rule.
+    Approval {
+        agent: AgentClass,
+        count: u32,
+        repo: Option<String>,
+        owner: Option<String>,
+    },
 }
 
 /// One item waiting on the operator.
@@ -127,6 +143,10 @@ pub struct Waiting {
 impl Waiting {
     pub fn kind(&self) -> PushKind {
         self.key.kind()
+    }
+
+    pub fn is_approval(&self) -> bool {
+        matches!(self.detail, Detail::Approval { .. })
     }
 
     /// Count-only items never push on their own.
@@ -285,6 +305,37 @@ pub fn decision_item(host: &str, facts: &DecisionFacts, raised: DateTime<Utc>) -
             choices: facts.choices,
             deadline: facts.deadline,
             presence: facts.presence,
+            repo: facts.repo.clone(),
+            owner: facts.owner.clone(),
+        },
+        preexisting: false,
+    }
+}
+
+/// What a satellite's stamped `approval_pending` says about one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalFacts {
+    pub tag: String,
+    pub count: u32,
+    pub agent: Option<AgentClass>,
+    pub repo: Option<String>,
+    pub owner: Option<String>,
+}
+
+/// A session's held approval requests as one item. It starts when the engine
+/// first saw a request held there (`raised`).
+pub fn approval_item(host: &str, facts: &ApprovalFacts, raised: DateTime<Utc>) -> Waiting {
+    Waiting {
+        key: ItemKey::Approval {
+            host: host.to_string(),
+            tag: facts.tag.clone(),
+        },
+        item_ref: String::new(),
+        host: host.to_string(),
+        start: Some(raised),
+        detail: Detail::Approval {
+            agent: facts.agent.unwrap_or(AgentClass::Other),
+            count: facts.count,
             repo: facts.repo.clone(),
             owner: facts.owner.clone(),
         },

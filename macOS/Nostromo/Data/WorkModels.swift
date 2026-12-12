@@ -1,4 +1,5 @@
 import Foundation
+import NostromoKit
 
 // Wire models for the Teri/Fred work views. Mirrors `src/data/work/model.rs`
 // and the frames in `src/ipc/protocol.rs` (design contract §3/§4). Field names
@@ -374,12 +375,20 @@ struct WorkSendRequest: Equatable {
     }
 }
 
+/// Why a Fred refresh was asked for.
+enum FredRefreshReason: String, Codable, Equatable {
+    case retry
+    case opened
+}
+
 /// Every client → daemon frame added for the work views. Encodes to the wire
 /// shape in `src/ipc/protocol.rs`; refused with `requires_secure_connection`
 /// over TCP, so only the Unix-socket client sends these.
 enum WorkClientMessage: Encodable, Equatable {
     case detailRequest(requestId: String, itemId: String)
-    case refresh(source: WorkSource?, fred: Bool)
+    /// `fredSource` / `fredReason` name which Fred source to wake and why (`retry`: a button press;
+    /// `opened`: Fred came on screen). Both are omitted from the wire when nil.
+    case refresh(source: WorkSource?, fred: Bool, fredSource: FredSourceKind? = nil, fredReason: FredRefreshReason? = nil)
     case picksRefresh(reason: String)
     case sendPreviewRequest(requestId: String, itemId: String)
     case send(WorkSendRequest)
@@ -399,6 +408,8 @@ enum WorkClientMessage: Encodable, Equatable {
 
     private enum K: String, CodingKey {
         case type, source, fred, reason, text, destination, agent, label, instruction
+        case fredSource       = "fred_source"
+        case fredReason       = "fred_reason"
         case requestId        = "request_id"
         case itemId           = "item_id"
         case workingDirectory = "working_directory"
@@ -413,9 +424,11 @@ enum WorkClientMessage: Encodable, Equatable {
              .sendPreviewRequest(let requestId, let itemId):
             try c.encode(requestId, forKey: .requestId)
             try c.encode(itemId, forKey: .itemId)
-        case .refresh(let source, let fred):
+        case .refresh(let source, let fred, let fredSource, let fredReason):
             try c.encodeIfPresent(source, forKey: .source)
             try c.encode(fred, forKey: .fred)
+            try c.encodeIfPresent(fredSource, forKey: .fredSource)
+            try c.encodeIfPresent(fredReason, forKey: .fredReason)
         case .picksRefresh(let reason):
             try c.encode(reason, forKey: .reason)
         case .send(let r):

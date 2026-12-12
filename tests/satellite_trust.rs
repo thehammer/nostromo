@@ -70,11 +70,16 @@ fn control_frames() -> Vec<(&'static str, ServerMsg)> {
                 json!({"type": "device_admin_level", "level": "revoke_only", "pair_from": ["kobe"]}),
             ),
         ),
+        // An admin refusal (the hub's own reason). `not_permitted` is not used
+        // here: it is also a token-rotation refusal, which a paired device
+        // receives for its own request (`device_hub::ROTATE_REFUSALS`).
         (
             "device_admin_error",
-            server(
-                json!({"type": "device_admin_error", "request_id": "r", "reason": "not_permitted"}),
-            ),
+            server(json!({
+                "type": "device_admin_error",
+                "request_id": "r",
+                "reason": "not_permitted_on_this_mac"
+            })),
         ),
     ]
 }
@@ -308,6 +313,7 @@ fn a_hello_without_a_role_serialises_exactly_as_it_did_before() {
         client_id: "c".into(),
         protocol_version: 4,
         client_kind: None,
+        client_build: None,
         capabilities: vec![],
         role: None,
     };
@@ -332,6 +338,7 @@ fn a_satellite_role_is_tagged_by_kind_and_round_trips() {
         client_id: "c".into(),
         protocol_version: 4,
         client_kind: None,
+        client_build: None,
         capabilities: vec![],
         role: Some(HelloRole::Satellite {
             host: "kobe".into(),

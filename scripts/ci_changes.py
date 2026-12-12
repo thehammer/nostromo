@@ -2,10 +2,10 @@
 """Decide which PR-check job groups a pull request's changed paths can affect.
 
     git diff -z --name-only --no-renames HEAD^1 HEAD | python3 scripts/ci_changes.py
-    # prints exactly five lines, in this order:
-    #   mac=true|false  kit=true|false  ios=true|false  code=true|false  pymac=true|false
+    # prints exactly six lines, in this order:
+    #   mac=  kit=  ios=  code=  pymac=  rsmac=   (each true|false)
 
-Used by the `changes` job in `.github/workflows/ci.yml`. Five independent gates:
+Used by the `changes` job in `.github/workflows/ci.yml`. Six independent gates:
 
   * `mac` gates the Mac app shards (and their aggregate `Swift tests (Mac app)`).
   * `kit` gates `Swift tests (NostromoKit)`.
@@ -13,13 +13,15 @@ Used by the `changes` job in `.github/workflows/ci.yml`. Five independent gates:
   * `code` gates the Rust jobs (fmt, clippy, tests) and `Python tooling tests (Linux)`.
   * `pymac` gates `Python tooling tests (macOS-only set)`, the only Python job that needs a macOS
     runner (see "The `pymac` gate" below).
+  * `rsmac` gates `Rust macOS (platform code)`, the only Rust job on a macOS runner (see "The
+    `rsmac` gate" below).
 
 A gated job is skipped only when its output is `false`.
 
 Default-run by construction: a path is skippable only if it matches the short
 allow-lists below, and a gate runs its jobs when ANY changed path is not
 skippable for it. An unknown path, a malformed path or an empty list all mean
-"run". Any internal error prints all five as `true`. Adding a new top-level
+"run". Any internal error prints all six as `true`. Adding a new top-level
 directory therefore never silently skips the Mac compile gate or the Rust tests.
 
 Paths that no Swift group reads (all of mac, kit and ios are `false` when ALL
@@ -112,12 +114,32 @@ skips (the truth-table tests check it on every row), so the macOS job never runs
 The classifier stays standalone and never imports `tests/`. A policy test fails if a registered
 test starts reading a path this gate skips.
 
+The `rsmac` gate. `Rust macOS (platform code)` compiles every target for macOS (clippy) and runs the
+tests of the files that hold platform-specific Rust (`target_os` / `target_vendor` cfgs;
+`cfg(unix)` is true on Linux and macOS alike and does not count). `rsmac` is `true` when ANY
+changed path is relevant:
+  1. it is in `_RUST_PLATFORM_FILES` or `_RUST_MACOS_RUN_EXTRA`;
+  2. it is a `.rs` file under `src/` or `tests/` that exists in the checkout and whose text matches
+     `has_platform_cfg` (a new, unlisted platform file runs the job before anyone lists it); a read
+     error other than "does not exist" counts as relevant;
+  3. it is `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml` or under `.cargo/`;
+  4. it is the job's own wiring or unknown: `.github/**`, `scripts/ci_changes.py`,
+     `scripts/ci_rust_macos.py`, `.config/**`, other root files, any unnamed top-level directory.
+Skippable: `docs/**`, `.claude/**`, `macOS/**`, `iOS/**`, `Shared/**`, `tests/fixtures/**`,
+`bin/**`, `dist/**`, other `scripts/**`, Python suite paths, and any other `.rs` (or other) file
+under `src/` or `tests/`. `tests/ci_policy/test_ci_changes.py` derives the platform files from the
+tree and fails when one is missing from `_RUST_PLATFORM_FILES`.
+It does NOT catch: a change to an unlisted file that breaks a listed macOS branch (the post-merge
+run on `main`, where every output is `true`, is the net), nor behaviour that differs on macOS in
+code with no platform cfg (POSIX code), beyond `tests/run_orphan_sweep.rs`.
+
 Pass `--no-renames` to git: a rename is then two paths (old and new), so moving a
 file out of `macOS/` into `docs/` still counts the deleted `macOS/` path.
 
 Standard library only; Python 3.9+.
 """
 
+import re
 import sys
 
 # Not read by any Swift build or test.
@@ -138,6 +160,7 @@ _FIXTURE_READERS = {
     "background-activity": frozenset(("kit",)),
     "command_offers": frozenset(("mac",)),
     "device-admin": frozenset(("mac",)),
+    "fred": frozenset(("mac", "kit")),
     "focus_activity": frozenset(("kit",)),
     "hosts": frozenset(("mac", "kit")),
     "mother-contract": frozenset(("mac", "kit")),
@@ -175,6 +198,7 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "sensitive_text",
         "terminal_text",
         "transcript",
+        "watch",
     )
 )
 
@@ -213,6 +237,43 @@ _PYMAC_SKIPPABLE_PREFIXES = (
     "tests/fixtures/",
 )
 
+# A target_os / target_vendor test in any cfg form: #[cfg(...)], #![cfg(...)], #[cfg_attr(...)], cfg!(...),
+# [target.'cfg(...)'.dependencies]. `unix` / `target_family` are deliberately NOT matched: true on Linux and macOS alike.
+_PLATFORM_CFG_RE = re.compile(r'\btarget_(?:os|vendor)\s*=\s*"')
+
+# Rust files with a platform cfg (or gated by a parent's cfg'd `mod`). The guard in
+# tests/ci_policy/test_ci_changes.py derives the set from the tree and fails if one is missing here.
+_RUST_PLATFORM_FILES = frozenset(
+    (
+        "src/bin/nostromd.rs",
+        "src/data/google_client.rs",
+        "src/data/keep_awake/macos.rs",
+        "src/data/keep_awake/mod.rs",
+        "src/ipc/orphans.rs",
+        "src/ipc/peer_verify.rs",
+        "src/ipc/task_output.rs",
+        "src/terminal/session.rs",
+        "tests/graph_connect_timeout.rs",
+        "tests/linux_startup.rs",
+        "tests/peer_code_identity_macos.rs",
+        "tests/ws_heartbeat.rs",
+    )
+)
+
+# Tests with no platform cfg that are run on macOS for their behaviour.
+_RUST_MACOS_RUN_EXTRA = {
+    "tests/run_orphan_sweep.rs": "calls orphans::boot_id() on the host and kills process groups: the macOS boot-id path",
+    "tests/support/run_rig.rs": "helper module of run_orphan_sweep.rs",
+}
+
+_RSMAC_ROOT_FILES = frozenset(("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml"))
+_RSMAC_OWN_SCRIPTS = frozenset(("scripts/ci_changes.py", "scripts/ci_rust_macos.py"))
+_RSMAC_SKIPPABLE_PREFIXES = ("docs/", ".claude/", "macOS/", "iOS/", "Shared/", "tests/fixtures/", "bin/", "dist/")
+
+
+def has_platform_cfg(text):
+    return _PLATFORM_CFG_RE.search(text) is not None
+
 
 def parse_nul_separated(data):
     """Split `git diff -z --name-only` output into paths."""
@@ -250,6 +311,23 @@ def code_jobs_needed(paths):
 def pymac_jobs_needed(paths):
     """True unless every path is provably irrelevant to the macOS-only Python tests."""
     return _needed(paths, _pymac_skippable)
+
+
+def rsmac_jobs_needed(paths, read=None):
+    """True unless every path is provably irrelevant to the Rust macOS job.
+
+    `read(path)` returns the file's text (default: open it relative to the cwd) and raises
+    FileNotFoundError for a missing (deleted) file.
+    """
+    if not paths:
+        return True
+    reader = read or _read_text
+    return not all(_rsmac_skippable(p, reader) for p in paths)
+
+
+def _read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
 
 
 def _needed(paths, skippable):
@@ -351,6 +429,27 @@ def _pymac_skippable(path):
     )
 
 
+def _rsmac_skippable(path, read):
+    if not _is_plain_repo_path(path):
+        return False
+    if path in _RUST_PLATFORM_FILES or path in _RUST_MACOS_RUN_EXTRA:
+        return False
+    if path in _RSMAC_ROOT_FILES or path.startswith(".cargo/") or path in _RSMAC_OWN_SCRIPTS:
+        return False
+    if path.startswith(_RSMAC_SKIPPABLE_PREFIXES) or path.startswith("scripts/"):
+        return True
+    if path.split("/")[0] not in ("src", "tests"):
+        return False  # .github, .config, root files, unknown directories
+    if path.endswith(".rs"):
+        try:
+            return not has_platform_cfg(read(path))
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+    return True
+
+
 def main():
     try:
         paths = parse_nul_separated(sys.stdin.buffer.read())
@@ -359,9 +458,17 @@ def main():
         ios = ios_jobs_needed(paths)
         code = code_jobs_needed(paths)
         pymac = pymac_jobs_needed(paths)
+        rsmac = rsmac_jobs_needed(paths)
     except Exception:  # fail safe: run everything
-        mac = kit = ios = code = pymac = True
-    for name, value in (("mac", mac), ("kit", kit), ("ios", ios), ("code", code), ("pymac", pymac)):
+        mac = kit = ios = code = pymac = rsmac = True
+    for name, value in (
+        ("mac", mac),
+        ("kit", kit),
+        ("ios", ios),
+        ("code", code),
+        ("pymac", pymac),
+        ("rsmac", rsmac),
+    ):
         print("%s=%s" % (name, "true" if value else "false"))
     return 0
 

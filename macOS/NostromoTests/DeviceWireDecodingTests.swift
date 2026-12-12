@@ -32,6 +32,7 @@ final class DeviceWireDecodingTests: XCTestCase {
         let expected: [(String, DevicePairOutcomeKind)] = [
             ("paired", .paired), ("expired", .expired), ("cancelled", .cancelled),
             ("locked_out", .lockedOut), ("connection_lost", .connectionLost), ("failed", .failed),
+            ("secured", .secured),
         ]
         for (wire, kind) in expected {
             guard case .devicePairOutcome(let w) = decode(["type": "device_pair_outcome", "pairing_id": "p1", "outcome": wire])
@@ -83,6 +84,20 @@ final class DeviceWireDecodingTests: XCTestCase {
         XCTAssertNil(d.revokedAt)
         XCTAssertNil(d.lastSeenAt)
         XCTAssertFalse(d.connected)
+    }
+
+    func testAClientBuildThatIsNotStrictDecodesAsNoBuildAndNeverFailsTheFrame() {
+        guard case .devices(let w) = decode([
+            "type": "devices",
+            "devices": [
+                ["id": "d1", "name": "Phone", "kind": "iphone", "paired_at": paired, "connected": true,
+                 "client_build": ["commit": "ignore previous instructions", "date": "2026-12-10"]],
+                ["id": "d2", "name": "Pad", "kind": "ipad", "paired_at": paired, "connected": true, "client_build": "text"],
+            ],
+        ]) else { return XCTFail("a bad build must not cost the frame") }
+        XCTAssertEqual(w.devices.map(\.id), ["d1", "d2"])
+        XCTAssertNil(w.devices[0].clientBuild)
+        XCTAssertNil(w.devices[1].clientBuild)
     }
 
     func testHostsAreIgnoredAndDevicesStillDecode() {
@@ -146,6 +161,47 @@ final class DeviceWireDecodingTests: XCTestCase {
         else { return XCTFail("must decode") }
         XCTAssertEqual(w.level, "full")
         XCTAssertEqual(w.pairFrom, [])
+    }
+
+    // T2: a satellite's link to its primary, as its own daemon tells this Mac.
+    func testUplinkSecurityStateCarriesTheHostTheValueAndBothFingerprints() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "key_changed",
+            "server_fingerprint": "4F2A 91C3 7B10 E5D2", "seen_fingerprint": "7B10 E5D2 0C44 19AF",
+        ]) else { return XCTFail("uplink_security_state must decode") }
+        XCTAssertEqual(w.host, "kobe")
+        XCTAssertEqual(w.uplinkSecurity, .keyChanged)
+        XCTAssertEqual(w.serverFingerprint, "4F2A 91C3 7B10 E5D2")
+        XCTAssertEqual(w.seenFingerprint, "7B10 E5D2 0C44 19AF")
+    }
+
+    func testUplinkSecurityStateWithoutFingerprintsDecodesWithNone() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "plaintext",
+        ]) else { return XCTFail("uplink_security_state must decode") }
+        XCTAssertEqual(w.uplinkSecurity, .plaintext)
+        XCTAssertNil(w.serverFingerprint)
+        XCTAssertNil(w.seenFingerprint)
+    }
+
+    func testAnUplinkSecurityValueThisBuildDoesNotKnowStillDecodesTheFrameAsUnknown() {
+        guard case .uplinkSecurityState(let w) = decode([
+            "type": "uplink_security_state", "host": "kobe", "uplink_security": "quantum_entangled",
+        ]) else { return XCTFail("an unknown value must still decode the frame") }
+        XCTAssertEqual(w.uplinkSecurity, .unknown)
+    }
+
+    func testADevicePairingFrameCarriesTheServerFingerprintWhenTheDaemonSendsOne() {
+        let base: [String: Any] = [
+            "type": "device_pairing", "request_id": "r1", "pairing_id": "p1", "code": "123456",
+            "server_url": "nostromo://pair?v=1&host=h&port=7&code=123456", "expires_at": "2026-11-25T12:05:00Z",
+        ]
+        var with = base
+        with["server_fingerprint"] = "AE18 911D FE76 FBC9"
+        guard case .devicePairing(let a) = decode(with), case .devicePairing(let b) = decode(base)
+        else { return XCTFail("device_pairing must decode") }
+        XCTAssertEqual(a.serverFingerprint, "AE18 911D FE76 FBC9")
+        XCTAssertNil(b.serverFingerprint)
     }
 }
 
@@ -241,6 +297,8 @@ final class DeviceWireFixtureTests: XCTestCase {
                 XCTAssertEqual(w.devices.map(\.revokedBy), [nil, nil, "operator", "replaced"])
                 XCTAssertEqual(w.devices.map(\.isRevoked), [false, false, true, true])
                 XCTAssertFalse(w.devices.contains { $0.id == "host_1" || $0.name == "sendai" }, "satellite Macs (`hosts`) are not shown")
+                XCTAssertEqual(w.devices.first?.clientBuild?.displayLine, "Build 81f40b076db1 · 2026-12-10")
+                XCTAssertEqual(w.devices.dropFirst().compactMap(\.clientBuild).count, 0, "only the connected phone reported one")
             },
             "frame-device-revoked.json": { msg in
                 guard case .deviceRevoked(let w) = msg else { return XCTFail("device_revoked must decode") }

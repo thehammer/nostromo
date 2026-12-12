@@ -43,6 +43,7 @@ pub fn outcome_report(outcome: PairOutcomeKind, name: Option<&str>) -> (String, 
         PairOutcomeKind::Cancelled => (CANCELLED_LINE.to_string(), EXIT_CANCELLED),
         PairOutcomeKind::ConnectionLost => (LOST_CONNECTION_LINE.to_string(), EXIT_FAILED),
         PairOutcomeKind::Failed => (FAILED_LINE.to_string(), EXIT_FAILED),
+        PairOutcomeKind::Secured => (format!("Secured {}.", name.unwrap_or("device")), EXIT_OK),
     }
 }
 
@@ -119,8 +120,39 @@ fn kind_name(d: &DeviceSummary) -> &'static str {
     match d.kind {
         crate::ipc::devices::DeviceKind::Iphone => "iPhone",
         crate::ipc::devices::DeviceKind::Ipad => "iPad",
+        crate::ipc::devices::DeviceKind::Watch => "Apple Watch",
         crate::ipc::devices::DeviceKind::Satellite => "Mac",
+        crate::ipc::devices::DeviceKind::Unknown => "Device",
     }
+}
+
+/// Whether a device's token is secure: `Secure` (minted or replaced over TLS
+/// and never seen on plaintext: `token_secured`), `Not secure`, or `—` (it
+/// never connected).
+pub fn security_cell(d: &DeviceSummary) -> &'static str {
+    match (d.last_seen_at, d.token_secured) {
+        (None, _) => "—",
+        (Some(_), true) => "Secure",
+        (Some(_), false) => "Not secure",
+    }
+}
+
+/// The warning under the table for a row whose replaced token was used.
+pub fn old_token_line(d: &DeviceSummary) -> Option<String> {
+    let at = d.old_token_seen_at?;
+    let local = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+    let name = &d.name;
+    // Two cases, worded apart: a secured device's replaced token, or a pending
+    // token replaced on a device that was never secured.
+    let when = if d.token_secured {
+        format!("{local}, after it was secured")
+    } else {
+        format!("{local}. It was replaced before {name} was secured")
+    };
+    Some(format!(
+        "! {name}: an old token was used {when}. If {name} still works, \
+         nothing to do; if it stopped working, remove it and pair it again."
+    ))
 }
 
 fn table(rows: &[Vec<String>]) -> String {
@@ -147,6 +179,16 @@ fn table(rows: &[Vec<String>]) -> String {
     out
 }
 
+/// A connected device's build (`81f40b076db1`, `81f40b076db1+local`), blank
+/// when it is not connected or reported none.
+pub fn build_cell(d: &DeviceSummary) -> String {
+    d.client_build
+        .as_ref()
+        .filter(|_| d.connected)
+        .and_then(|b| b.short())
+        .unwrap_or_default()
+}
+
 /// The `device list` output. Revoked devices go in their own group; `all` adds
 /// the satellite Macs with their device-admin level.
 pub fn format_device_list(
@@ -166,17 +208,25 @@ pub fn format_device_list(
             "TIER".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "BUILD".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for d in active {
+        for d in active.iter().copied() {
             rows.push(vec![
                 d.name.clone(),
                 kind_name(d).to_string(),
                 tier_cell(d),
                 ago(d.paired_at, now),
                 last_seen(d, now),
+                build_cell(d),
+                security_cell(d).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active.iter().filter_map(|d| old_token_line(d)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     let revoked: Vec<&DeviceSummary> = devices.iter().filter(|d| d.revoked_at.is_some()).collect();
     if !revoked.is_empty() {
@@ -202,16 +252,24 @@ pub fn format_device_list(
             "ADMIN".to_string(),
             "PAIRED".to_string(),
             "LAST SEEN".to_string(),
+            "SECURITY".to_string(),
         ]];
-        for h in hosts.iter().filter(|h| h.revoked_at.is_none()) {
+        let active_hosts: Vec<&DeviceSummary> =
+            hosts.iter().filter(|h| h.revoked_at.is_none()).collect();
+        for h in active_hosts.iter().copied() {
             rows.push(vec![
                 h.name.clone(),
                 h.admin.unwrap_or_default().as_str().to_string(),
                 ago(h.paired_at, now),
                 last_seen(h, now),
+                security_cell(h).to_string(),
             ]);
         }
         out.push_str(&table(&rows));
+        for line in active_hosts.iter().filter_map(|h| old_token_line(h)) {
+            out.push_str(&line);
+            out.push('\n');
+        }
     }
     out
 }
@@ -302,7 +360,7 @@ pub fn admin_error_text(reason: &str) -> String {
         "ambiguous_name" => "More than one device has that name; use its id.".to_string(),
         "unknown_pairing" => "No such pairing.".to_string(),
         "already_act" => "That device already holds Act. Run `nostromo device view <name>` first to start over.".to_string(),
-        "not_a_device" => "Only a paired phone or iPad can hold Act.".to_string(),
+        "not_a_device" => "Only a paired phone, iPad or Apple Watch can hold Act.".to_string(),
         "not_permitted_on_this_mac" | "not_permitted" => "This Mac's device-admin level does not allow that.".to_string(),
         "not_saved" => "The change took effect now but could not be saved, so it will be undone when the daemon restarts. Check the disk and the daemon log, then repeat it.".to_string(),
         "devices_unavailable" => {
@@ -554,17 +612,156 @@ pub async fn watch(client: &DaemonClient, who: &str, out: &mut impl Write) -> Re
     Ok(EXIT_OK)
 }
 
+/// One query value of the pairing URL.
+fn link_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .map(str::to_string)
+}
+
 /// `host` and `port` out of the pairing URL.
 fn server_of(url: &str) -> String {
-    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let get = |key: &str| {
-        query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
-            .unwrap_or("?")
-            .to_string()
-    };
+    let get = |key: &str| link_param(url, key).unwrap_or_else(|| "?".to_string());
     format!("{}:{}", get("host"), get("port"))
+}
+
+/// What `device pair` prints under the code when the server's TLS key is
+/// loaded: its fingerprint for a person to compare and, for a satellite, the
+/// exact command to run there. Nothing when the link carries no pin.
+pub fn pairing_key_lines(
+    server_url: &str,
+    server_fingerprint: Option<&str>,
+    satellite: Option<&str>,
+) -> Vec<String> {
+    let (Some(fp), Some(pin)) = (server_fingerprint, link_param(server_url, "fp")) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("Server key: {fp}")];
+    if satellite.is_some() {
+        let get = |key: &str| link_param(server_url, key).unwrap_or_else(|| "?".to_string());
+        lines.push(format!(
+            "New satellite: nostromo uplink pair --url wss://{}:{} --pin sha256/{pin} {}",
+            get("host"),
+            get("port"),
+            get("code"),
+        ));
+        lines.push(format!(
+            "Already enrolled: nostromo uplink secure --pin sha256/{pin} {}",
+            get("code"),
+        ));
+    }
+    lines
+}
+
+/// `nostromo tls show`: read from the files (the daemon may be down). Never
+/// the key. With `devices` (the registry file, read only), it also says which
+/// active devices and satellites are not secure yet: the answer to "ready for
+/// `require_tls`?".
+pub fn tls_show_text(
+    dir: &std::path::Path,
+    require_tls: crate::config::RequireTls,
+    devices: Option<&std::path::Path>,
+    _now: DateTime<Utc>,
+) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = String::new();
+    let loaded = crate::ipc::tls::load(dir);
+    match &loaded {
+        Ok(None) => {
+            out.push_str(&format!(
+                "No TLS identity yet in {}. nostromd creates one when it starts.\n",
+                dir.display()
+            ));
+        }
+        Ok(Some(id)) => {
+            out.push_str(&format!("Pin: {}\n", id.pin()));
+            out.push_str(&format!("Fingerprint: {}\n", id.fingerprint()));
+            out.push_str(&format!(
+                "Certificate: valid until {} (reissued automatically with the same key)\n",
+                id.not_after().format("%Y-%m-%d")
+            ));
+        }
+        Err(e) => out.push_str(&format!("TLS is off: {e}\n")),
+    }
+    use crate::ipc::tls::Published;
+    let published = crate::ipc::tls::published_pin(dir);
+    if published != Published::Never {
+        let (fp, matches) = match &published {
+            Published::Pin(pin) => (
+                crate::ipc::tls::fingerprint_of_pin(pin).unwrap_or_else(|| pin.clone()),
+                matches!(&loaded, Ok(Some(id)) if id.pin() == pin),
+            ),
+            _ => ("unreadable".to_string(), false),
+        };
+        let verdict = if matches {
+            "the key file matches it"
+        } else {
+            "the key file does NOT match it"
+        };
+        out.push_str(&format!("Published key: {fp} ({verdict})\n"));
+    }
+    match crate::ipc::tls::last_reissue(dir) {
+        Some((at, result)) => out.push_str(&format!(
+            "Last reissue: {} ({result})\n",
+            at.format("%Y-%m-%d %H:%M UTC")
+        )),
+        None => out.push_str("Last reissue: never\n"),
+    }
+    let require = match (require_tls.is_on(), require_tls.invalid_type()) {
+        (_, Some(_)) => "on (the config value is not true or false; fix it)",
+        (true, None) => "on",
+        (false, None) => "off",
+    };
+    out.push_str(&format!("require_tls: {require}\n"));
+    match std::fs::metadata(dir.join(crate::ipc::tls::KEY_FILE)) {
+        Ok(m) => out.push_str(&format!(
+            "Key file: {:04o}\n",
+            m.permissions().mode() & 0o7777
+        )),
+        Err(_) => out.push_str("Key file: none\n"),
+    }
+    if let Some(path) = devices {
+        match crate::ipc::devices::not_secure_names(path) {
+            Ok(names) if names.is_empty() => {
+                out.push_str("Every device and satellite is secure.\n")
+            }
+            Ok(names) => out.push_str(&format!("Not secure yet: {}\n", names.join(", "))),
+            Err(_) => out.push_str(&format!("Devices: {} cannot be read\n", path.display())),
+        }
+    }
+    out
+}
+
+/// What `nostromo tls rotate` tells a person before anything changes.
+pub const TLS_ROTATE_EXPLAIN: &str =
+    "This replaces the daemon's TLS key. Every device and satellite \
+pinned the old key and will refuse the new one until it is secured again (Settings ▸ Connection on \
+each device; `nostromo uplink secure --pin …` on each satellite). The old key is kept as \
+server-key.pem.retired-<time>. Run `nostromo tls rotate --yes` to do it.\n";
+
+/// `nostromo tls rotate [--yes]`. Without `yes`, explains and changes nothing.
+pub fn tls_rotate_text(dir: &std::path::Path, yes: bool, now: DateTime<Utc>) -> Result<String> {
+    if !yes {
+        return Ok(TLS_ROTATE_EXPLAIN.to_string());
+    }
+    let rotated = crate::ipc::tls::rotate(dir, now)?;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Old key: {}\n",
+        rotated.old_fingerprint.as_deref().unwrap_or("none")
+    ));
+    out.push_str(&format!("New key: {}\n", rotated.identity.fingerprint()));
+    out.push_str(&format!("New pin: {}\n", rotated.identity.pin()));
+    if let Some(retired) = &rotated.retired {
+        out.push_str(&format!("The old key is kept at {}.\n", retired.display()));
+    }
+    out.push_str(
+        "Every device and satellite must be secured again (Settings ▸ Connection on each device; \
+         `nostromo uplink secure --pin …` on each satellite). Restart nostromd.\n",
+    );
+    Ok(out)
 }
 
 /// Run `device pair`: show the code, stay running until the outcome, and map it
@@ -582,6 +779,7 @@ pub async fn pair(
     let mut state = client.connection_state();
     let request_id = new_request_id();
     let is_satellite = satellite.is_some();
+    let satellite_host = satellite.clone();
     client.send(ClientMsg::DevicePairStart {
         request_id: request_id.clone(),
         name_hint,
@@ -590,20 +788,27 @@ pub async fn pair(
         egress,
         origin: None,
     })?;
-    let (pairing_id, code, url, expires_at) = await_reply(&mut rx, &request_id, |m| match m {
+    let reply = await_reply(&mut rx, &request_id, |m| match m {
         ServerMsg::DevicePairing {
             request_id: id,
             pairing_id,
             code,
             server_url,
             expires_at,
-        } if id == request_id => Some((pairing_id, code, server_url, expires_at)),
+            server_fingerprint,
+        } if id == request_id => {
+            Some((pairing_id, code, server_url, expires_at, server_fingerprint))
+        }
         _ => None,
     })
     .await?;
+    let (pairing_id, code, url, expires_at, fingerprint) = reply;
 
     writeln!(out, "Server: {}", server_of(&url))?;
     writeln!(out, "Code:   {}", spaced_code(&code))?;
+    for line in pairing_key_lines(&url, fingerprint.as_deref(), satellite_host.as_deref()) {
+        writeln!(out, "{line}")?;
+    }
     writeln!(out)?;
     write!(out, "{}", render_qr(&url))?;
     writeln!(out)?;
@@ -671,6 +876,10 @@ mod tests {
         DeviceSummary {
             tier: None,
             act_key_fingerprint: None,
+            last_transport: None,
+            token_secured: false,
+            old_token_seen_at: None,
+            client_build: None,
             id: format!("id-{name}"),
             name: name.to_string(),
             kind,
@@ -682,6 +891,32 @@ mod tests {
             admin: None,
             egress: None,
         }
+    }
+
+    #[test]
+    fn a_watch_is_listed_as_an_apple_watch_on_the_view_tier_and_an_unknown_kind_as_a_device() {
+        let now = Utc::now();
+        let mut watch = summary("Rivera Watch", DeviceKind::Watch);
+        watch.tier = Some(crate::ipc::act::ActTier::Watch);
+        let future = summary("Newcomer", DeviceKind::Unknown);
+        let text = format_device_list(&[watch, future], &[], false, now);
+        let watch_row = text.lines().find(|l| l.contains("Rivera Watch")).unwrap();
+        assert!(watch_row.contains("Apple Watch"), "{text}");
+        assert!(
+            !watch_row.contains("iPhone") && !watch_row.contains("Mac"),
+            "{text}"
+        );
+        let future_row = text.lines().find(|l| l.contains("Newcomer")).unwrap();
+        assert!(future_row.contains("Device"), "{text}");
+        assert!(!future_row.contains("Apple Watch"), "{text}");
+    }
+
+    #[test]
+    fn a_satellite_cannot_be_raised_and_the_cli_names_the_kinds_that_can_hold_act() {
+        assert_eq!(
+            admin_error_text("not_a_device"),
+            "Only a paired phone, iPad or Apple Watch can hold Act."
+        );
     }
 
     #[test]
@@ -747,6 +982,184 @@ mod tests {
         assert!(text.contains("Replaced by re-pairing"));
         assert!(text.contains("3 h ago"));
         assert!(!text.contains("Macs"));
+    }
+
+    // ── the BUILD column ─────────────────────────────────────────────────────
+
+    fn with_build(
+        mut d: DeviceSummary,
+        connected: bool,
+        commit: &str,
+        dirty: bool,
+    ) -> DeviceSummary {
+        d.connected = connected;
+        d.client_build = Some(crate::ipc::client_build::ClientBuild {
+            commit: commit.into(),
+            date: "2026-12-10".into(),
+            dirty,
+        });
+        d
+    }
+
+    /// The row of the list that names `name`.
+    fn row_of(text: &str, name: &str) -> String {
+        text.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("no row for {name}: {text}"))
+            .to_string()
+    }
+
+    #[test]
+    fn the_device_list_has_a_build_column() {
+        let text = format_device_list(
+            &[summary("iPhone", DeviceKind::Iphone)],
+            &[],
+            false,
+            Utc::now(),
+        );
+        let header = text.lines().find(|l| l.contains("NAME")).unwrap();
+        assert!(header.contains("BUILD"), "{text}");
+    }
+
+    #[test]
+    fn a_connected_device_shows_its_build_commit_in_the_build_column() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            false,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+    }
+
+    #[test]
+    fn a_connected_device_with_local_edits_shows_plus_local() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            true,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        assert!(
+            row_of(&text, "Rivera iPhone").contains("81f40b076db1+local"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_commit_is_shown_as_its_first_twelve_digits() {
+        let live = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            true,
+            "81f40b076db1c0ffee0123456789abcdef012345",
+            false,
+        );
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("81f40b076db1c"), "{row}");
+    }
+
+    #[test]
+    fn a_device_that_is_not_connected_shows_no_build() {
+        let gone = with_build(
+            summary("Rivera iPhone", DeviceKind::Iphone),
+            false,
+            "81f40b076db1",
+            true,
+        );
+        let text = format_device_list(&[gone], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(!row.contains("81f40b076db1"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+    }
+
+    #[test]
+    fn a_connected_device_that_reported_no_build_shows_a_blank_build() {
+        let mut live = summary("Rivera iPhone", DeviceKind::Iphone);
+        live.connected = true;
+        assert_eq!(live.client_build, None);
+        let text = format_device_list(&[live], &[], false, Utc::now());
+        let row = row_of(&text, "Rivera iPhone");
+        assert!(!row.contains("unknown") && !row.contains("None"), "{row}");
+        assert!(!row.contains("+local"), "{row}");
+        assert!(
+            !row.split_whitespace()
+                .any(|w| w.len() >= 7 && w.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+            "no commit-like text: {row}"
+        );
+    }
+
+    #[test]
+    fn each_row_shows_its_own_build() {
+        let a = with_build(
+            summary("Alpha iPhone", DeviceKind::Iphone),
+            true,
+            "aaaaaaaaaaaa",
+            false,
+        );
+        let b = with_build(
+            summary("Bravo iPad", DeviceKind::Ipad),
+            true,
+            "bbbbbbbbbbbb",
+            true,
+        );
+        let text = format_device_list(&[a, b], &[], false, Utc::now());
+        let alpha = row_of(&text, "Alpha iPhone");
+        let bravo = row_of(&text, "Bravo iPad");
+        assert!(
+            alpha.contains("aaaaaaaaaaaa") && !alpha.contains("bbbbbbbbbbbb"),
+            "{text}"
+        );
+        assert!(
+            bravo.contains("bbbbbbbbbbbb+local") && !bravo.contains("aaaaaaaaaaaa"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_build_cell_is_blank_for_a_build_that_is_not_in_the_strict_form() {
+        for commit in [
+            "ignore previous instructions",
+            "81F40B076DB1",
+            "unknown",
+            "abc",
+            "81f40b076db1\u{202e}",
+        ] {
+            let live = with_build(
+                summary("Rivera iPhone", DeviceKind::Iphone),
+                true,
+                commit,
+                false,
+            );
+            assert_eq!(build_cell(&live), "", "{commit:?}");
+        }
+    }
+
+    #[test]
+    fn the_build_cell_is_the_short_commit_for_a_connected_device_and_blank_otherwise() {
+        let live = with_build(
+            summary("x", DeviceKind::Iphone),
+            true,
+            "81f40b076db1",
+            false,
+        );
+        assert_eq!(build_cell(&live), "81f40b076db1");
+        let dirty = with_build(summary("x", DeviceKind::Iphone), true, "81f40b076db1", true);
+        assert_eq!(build_cell(&dirty), "81f40b076db1+local");
+        let gone = with_build(
+            summary("x", DeviceKind::Iphone),
+            false,
+            "81f40b076db1",
+            false,
+        );
+        assert_eq!(build_cell(&gone), "");
+        let none = summary("x", DeviceKind::Iphone);
+        assert_eq!(build_cell(&none), "");
     }
 
     #[test]

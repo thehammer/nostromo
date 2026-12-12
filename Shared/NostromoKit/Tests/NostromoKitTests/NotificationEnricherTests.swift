@@ -52,9 +52,9 @@ final class NotificationEnricherTests: XCTestCase {
             let transport = self.transport
             return NotificationEnricher(
                 state: state,
-                token: { tokenValue },
-                transport: { address, token in
-                    self.recordConnection(address, token)
+                credential: { tokenValue.map { DeviceCredential(token: $0, deviceId: "dev-1", serverId: "srv-1", name: "iPhone") } },
+                transport: { address, credential in
+                    self.recordConnection(address, credential.token)
                     return transport
                 },
                 clock: clock)
@@ -151,6 +151,13 @@ final class NotificationEnricherTests: XCTestCase {
 
     func testAReplacementIsNeverAskedAbout() async {
         await assertRefused("replacement", userInfo: userInfo(resolved: true))
+    }
+
+    func testAnApprovalIsNeverAskedAboutEvenOnAPersonalHostWithEverythingOn() async {
+        // Paired, with a token, personal host, details on (the defaults of `makeRig`), and a primary that
+        // would answer with the request's words: the lock screen still gets the contract, untouched.
+        await assertRefused("approval", userInfo: userInfo(kind: "approval"))
+        await assertRefused("approval withdrawal", userInfo: userInfo(kind: "approval", resolved: true))
     }
 
     func testASummaryIsNeverAskedAbout() async {

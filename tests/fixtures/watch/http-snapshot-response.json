@@ -1,0 +1,137 @@
+{
+  "addresses": [
+    "tokyo.example",
+    "192.168.1.20"
+  ],
+  "as_of_ms": 1733400001000,
+  "features": [
+    "ws",
+    "pair",
+    "devices"
+  ],
+  "frames": [
+    {
+      "host": "kobe",
+      "jobs": [
+        {
+          "adherence_notes": null,
+          "adherence_status": null,
+          "created_at": null,
+          "current_activity": "waiting on you",
+          "current_tier": null,
+          "cycles": [],
+          "finished_at": null,
+          "id": "job-1",
+          "isolation": "",
+          "kind": null,
+          "paused_reason": null,
+          "phases": [],
+          "plan_path": null,
+          "question": null,
+          "repo": "",
+          "started_at": null,
+          "state": "awaiting",
+          "title": "Port the importer"
+        }
+      ],
+      "type": "mother_jobs"
+    },
+    {
+      "sessions": [
+        {
+          "agent_name": "cody",
+          "alive": true,
+          "remote_control": false,
+          "session_id": null,
+          "state": "awaiting_permission",
+          "tag": "cody-1",
+          "view_name": "Cody"
+        }
+      ],
+      "type": "session_list_resp"
+    },
+    {
+      "focuses": [
+        {
+          "agent_name": "cody",
+          "display_name": "Cody",
+          "is_built_in": false,
+          "label": "PORT-12",
+          "tag": "cody-1"
+        }
+      ],
+      "type": "focus_list_resp"
+    },
+    {
+      "focuses": [
+        {
+          "agent_name": "cody",
+          "display_name": "Cody",
+          "is_built_in": false,
+          "tag": "cody-2"
+        }
+      ],
+      "host": "kobe",
+      "type": "focus_registry_updated"
+    },
+    {
+      "count": 2,
+      "host": "kobe",
+      "tag": "cody-1",
+      "type": "approval_pending"
+    },
+    {
+      "choices": [
+        {
+          "id": "a",
+          "label": "Postgres"
+        },
+        {
+          "id": "b",
+          "label": "SQLite"
+        }
+      ],
+      "host": "kobe",
+      "prompt": "Which database?",
+      "request_id": "req-1",
+      "tag": "cody-2",
+      "type": "decision_request"
+    },
+    {
+      "choice_id": "a",
+      "host": "kobe",
+      "request_id": "req-0",
+      "resolution": "answered",
+      "tag": "cody-2",
+      "type": "decision_resolved"
+    },
+    {
+      "hosts": [
+        {
+          "connected_since": "2026-11-23T12:00:00Z",
+          "egress": "personal",
+          "last_seen": "2026-11-23T12:05:00Z",
+          "name": "kobe"
+        }
+      ],
+      "type": "hosts"
+    },
+    {
+      "alert": null,
+      "hosts_accepted": [
+        "kobe"
+      ],
+      "key_id": "Zm9vYmFyYmF6cXV4",
+      "server_time_ms": 1733400001000,
+      "tier": "act",
+      "type": "device_act_state"
+    },
+    {
+      "challenge": "challenge-000000000000000000000000000000000",
+      "expires_at": "2026-11-30T12:10:00Z",
+      "grant_id": "grant-0000000000000000",
+      "type": "device_act_offer"
+    }
+  ],
+  "v": 1
+}

@@ -25,7 +25,11 @@
 //!   gone, are told nothing of it;
 //! * (f) the built-in focuses are never in a device's focus or session list;
 //! * (g) an older satellite's focus list (built-ins included) is still taken in;
-//! * (h) the sharing audit and the daemon's TRACE log hold no canary.
+//! * (h) the sharing audit and the daemon's TRACE log hold no canary;
+//! * (i) a paired device that asks a satellite's session list through the
+//!   primary (`SessionList { host }`) is sent the ordinary session's row and
+//!   no withheld one, at View and at Act; a work satellite refuses it, an
+//!   unknown host is closed, a flood is bounded and a watch cannot ask.
 //!
 //! What it does not cover: an MCP tool call on the satellite. The tools gate on
 //! the raw registry, which (b) shows still answers "sensitive" for a shared
@@ -70,6 +74,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 #[path = "support/ws_rig.rs"]
 mod rig;
 use rig::*;
+#[path = "support/watch_rig.rs"]
+mod watch;
 
 const FAKE_CLI: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -98,6 +104,7 @@ fn setup_for(
     token_path: PathBuf,
     egress: Egress,
     share_transcripts: bool,
+    phi_repos: Vec<String>,
 ) -> SatelliteSetup {
     SatelliteSetup {
         host: name.to_string(),
@@ -110,12 +117,35 @@ fn setup_for(
             publish_topics: None,
             device_admin: SatelliteAdmin::Full,
             share_transcripts,
+            pin: None,
         },
-        phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
+        phi_repos,
     }
 }
 
+fn default_phi_repos() -> Vec<String> {
+    vec!["admin-portal".into(), "referral-monitor".into()]
+}
+
 fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts: bool) -> Sat {
+    start_with_phi(
+        url,
+        token,
+        name,
+        egress,
+        share_transcripts,
+        default_phi_repos(),
+    )
+}
+
+fn start_with_phi(
+    url: String,
+    token: &str,
+    name: &str,
+    egress: Egress,
+    share_transcripts: bool,
+    phi_repos: Vec<String>,
+) -> Sat {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("sat.sock");
     let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
@@ -136,7 +166,7 @@ fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts
     let token_path = tmp.path().join("uplink-token");
     nostromo::uplink_cli::write_token(&token_path, token).unwrap();
     server.bind_uplink(
-        setup_for(name, url, token_path, egress, share_transcripts),
+        setup_for(name, url, token_path, egress, share_transcripts, phi_repos),
         tmp.path().join("tag-key"),
         session_mgr.clone(),
         perri,
@@ -152,6 +182,11 @@ fn start(url: String, token: &str, name: &str, egress: Egress, share_transcripts
 
 /// Enrol `name` on the primary and start a satellite dialing it.
 async fn join(primary: &Rig, name: &str, egress: Egress) -> Sat {
+    join_with_phi(primary, name, egress, default_phi_repos()).await
+}
+
+/// `join` with the satellite's resolved protected-repo list given.
+async fn join_with_phi(primary: &Rig, name: &str, egress: Egress, phi_repos: Vec<String>) -> Sat {
     let r = primary
         .registry
         .redeem_with_egress(
@@ -162,12 +197,13 @@ async fn join(primary: &Rig, name: &str, egress: Egress) -> Sat {
             None,
         )
         .expect("a satellite record");
-    let sat = start(
+    let sat = start_with_phi(
         format!("ws://127.0.0.1:{}", primary.ws_port),
         &r.token,
         name,
         egress,
         true,
+        phi_repos,
     );
     Rig::wait_until("the uplink to be admitted", || {
         primary.hub.router().is_connected(name)
@@ -223,25 +259,38 @@ impl Drop for SatelliteSessions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .kill_all_on_shutdown();
-        std::env::remove_var(CLAUDE_BIN_ENV);
     }
 }
 
-fn start_fake_session_on(sat: &Sat) {
+/// The fake `claude`, installed once for the whole test process.
+///
+/// `CLAUDE_BIN_ENV` is process-global and plain `cargo test` runs this file's
+/// tests as threads of one process, so a per-test wrapper (set on spawn, removed
+/// on drop) let one test's drop pull the binary out from under another test's
+/// spawn: its session never started and "the turn to end" never came. One
+/// wrapper that is never removed, logging to a fresh directory per session,
+/// cannot be raced.
+fn install_fake_claude() {
     use std::os::unix::fs::PermissionsExt;
-    let fake_dir = sat.tmp.path().join("fake");
-    std::fs::create_dir_all(&fake_dir).unwrap();
-    let wrapper = fake_dir.join("claude");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nFAKE_CLAUDE_LOG_DIR='{}' exec python3 -I '{FAKE_CLI}' \"$@\"\n",
-            fake_dir.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::set_var(CLAUDE_BIN_ENV, &wrapper);
+    static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let wrapper = WRAPPER.get_or_init(|| {
+        let dir = TempDir::new().unwrap().keep();
+        let wrapper = dir.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nFAKE_CLAUDE_LOG_DIR=\"$(mktemp -d \"$(dirname \"$0\")/log.XXXXXX\")\" exec python3 -I '{FAKE_CLI}' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
+    });
+    std::env::set_var(CLAUDE_BIN_ENV, wrapper);
+}
+
+fn start_fake_session_on(sat: &Sat) {
+    install_fake_claude();
     let work = sat.tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     sat.session_mgr
@@ -880,6 +929,7 @@ impl FakePrimary {
         self.send(&UplinkFrame::Request {
             id: id.into(),
             device_id: None,
+            replay_end: false,
             msg,
         });
     }
@@ -2160,4 +2210,1043 @@ async fn nothing_of_the_session_is_in_the_daemons_log_even_at_trace() {
             .join("\n")
     );
     let _ = a.w;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// (i) a paired device asks a satellite's session list through the primary
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// What limits a routed `SessionList` (router.rs): `MAX_OUTSTANDING_PER_REQUESTER`
+// open requests per device connection, `MAX_OUTSTANDING_PER_HOST` per satellite,
+// a 10 s expiry on each. There is no per-second rate for this verb (only
+// attaches have one). Over a cap the answer is `HostUnavailable { busy }`.
+
+/// One session of the satellite and the text that must stay with it.
+struct Hidden {
+    tag: String,
+    marker: String,
+}
+
+struct RoutedWorld {
+    phone: Conn,
+    driver: Conn,
+    _sessions: Vec<SatelliteSessions>,
+    kobe: Sat,
+    hidden: Vec<Hidden>,
+    primary: Rig,
+}
+
+fn session_meta(tag: &str, marker: &str, project: &str) -> FocusMeta {
+    serde_json::from_value(json!({
+        "tag": tag, "display_name": format!("Name {marker}"), "agent_name": "cody",
+        "is_built_in": false, "project_path": project,
+        "label": format!("Label {marker}"), "session_summary": format!("Summary {marker}"),
+    }))
+    .unwrap()
+}
+
+/// Start `tag` under the fake `claude` on `sat`.
+fn start_session(sat: &Sat, tag: &str, view: &str) {
+    install_fake_claude();
+    let work = sat.tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    sat.session_mgr
+        .lock()
+        .unwrap()
+        .spawn_session(
+            tag.into(),
+            "cody".into(),
+            view.into(),
+            Some(work),
+            None,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{tag} starts: {e}"));
+}
+
+const ORDINARY: &str = "ok-1";
+const ORDINARY_VIEW: &str = "ordinary view";
+
+/// A personal satellite "kobe" with: an ordinary session (one turn done, so its
+/// activity counters exist), five that the sharing rules withhold (a work-item
+/// mark, a remote shell, an unreasoned mark, one kept on the Mac, one in a
+/// protected repo) and four built-in focuses; and a paired phone.
+async fn routed_world(act: bool) -> RoutedWorld {
+    let primary = Rig::with_sessions().await;
+    let kobe = join(&primary, "kobe", Egress::Personal).await;
+    let sessions = vec![SatelliteSessions(Arc::clone(&kobe.session_mgr))];
+    start_session(&kobe, ORDINARY, ORDINARY_VIEW);
+    let mut metas = vec![session_meta(ORDINARY, "ordinary", "/code/blog")];
+    let mut hidden = Vec::new();
+    let reasons: [(&str, Option<MarkReason>); 5] = [
+        ("held", Some(work_item_now())),
+        ("shell", Some(remote_shell_now())),
+        (
+            "unreasoned",
+            Some(MarkReason::new(MarkCode::NoReasonRecorded, Utc::now())),
+        ),
+        ("kept", None),
+        ("phi", None),
+    ];
+    kobe.configure_sharing(SharingSetting::default());
+    for (kind, reason) in reasons {
+        let marker = canary(&kind.to_uppercase());
+        let tag = format!("{kind}-{marker}");
+        let project = if kind == "phi" {
+            "/code/admin-portal"
+        } else {
+            "/code/other"
+        };
+        start_session(&kobe, &tag, &format!("view {marker}"));
+        metas.push(session_meta(&tag, &marker, project));
+        if let Some(r) = reason {
+            kobe.tags().mark_tag_for(&tag, r);
+        }
+        if kind == "kept" {
+            kobe.tags().keep_session(&tag).expect("kept");
+        }
+        hidden.push(Hidden { tag, marker });
+    }
+    {
+        let mut mgr = kobe.session_mgr.lock().unwrap();
+        for (tag, _) in BUILT_INS.iter().take(4) {
+            mgr.spawn_program_for_test(tag, "/bin/sleep".into(), vec!["30".into()])
+                .unwrap_or_else(|e| panic!("stand-in for {tag}: {e}"));
+            metas.push(builtin(tag, tag));
+        }
+        mgr.set_focus_registry(metas.clone());
+    }
+    let mut driver = Rig::unix_at(&kobe.socket, vec![]).await;
+    driver
+        .send(&ClientMsg::SessionAttach {
+            tag: ORDINARY.into(),
+            host: None,
+            approval_cards: false,
+        })
+        .await;
+    driver.sync().await;
+    let path = kobe.tmp.path().join("turn.jsonl");
+    std::fs::write(&path, format!("{}\n", text_line("a turn"))).unwrap();
+    driver
+        .send(&ClientMsg::SessionSend {
+            tag: ORDINARY.into(),
+            text: format!("TRANSCRIPT:{} ", path.display()),
+            images: Vec::new(),
+            client_ref: None,
+        })
+        .await;
+    driver
+        .next_matching("the turn to end", is_turn_completed)
+        .await;
+    driver
+        .send(&ClientMsg::FocusRegistryPush { focuses: metas })
+        .await;
+    driver.sync().await;
+
+    let token = if act {
+        watch::act_phone(&primary, "Phone").minted.token
+    } else {
+        primary.mint_device("Phone").token
+    };
+    let mut phone = primary.device(&token, &[], vec![]).await;
+    phone.take_all();
+    RoutedWorld {
+        phone,
+        driver,
+        _sessions: sessions,
+        kobe,
+        hidden,
+        primary,
+    }
+}
+
+impl RoutedWorld {
+    async fn list(phone: &mut Conn, host: &str) -> ServerMsg {
+        phone
+            .send(&ClientMsg::SessionList {
+                host: Some(host.into()),
+            })
+            .await;
+        phone
+            .next_matching("the answer", |m| {
+                matches!(
+                    m,
+                    ServerMsg::SessionListResp { .. } | ServerMsg::HostUnavailable { .. }
+                )
+            })
+            .await
+    }
+
+    /// Everything withheld, in every frame the phone was sent so far.
+    fn assert_phone_clean(&self) {
+        for h in &self.hidden {
+            assert_clean("the paired device", &self.phone.raw, &[&h.marker, &h.tag]);
+        }
+        let seen = raw_json(&self.phone.raw);
+        for v in &seen {
+            for (built_in, _) in BUILT_INS.iter().take(4) {
+                if matches!(
+                    v["type"].as_str(),
+                    Some("session_list_resp" | "focus_list_resp" | "focus_registry_updated")
+                ) {
+                    assert!(!names_tag(v, built_in), "{built_in} in {v}");
+                }
+            }
+        }
+    }
+}
+
+async fn ordinary_row_only(act: bool) {
+    let mut w = routed_world(act).await;
+    let m = RoutedWorld::list(&mut w.phone, "kobe").await;
+    let ServerMsg::SessionListResp { sessions, host } = m else {
+        panic!("not a list: {m:?}");
+    };
+    assert_eq!(host.as_deref(), Some("kobe"), "stamped with the host");
+    let tags: Vec<&str> = sessions.iter().map(|s| s.tag.as_str()).collect();
+    assert_eq!(tags, [ORDINARY], "exactly the ordinary session");
+    let row = &sessions[0];
+    assert_eq!(row.view_name, ORDINARY_VIEW);
+    assert!(
+        row.agent_turns.is_some()
+            && row.agent_messages.is_some()
+            && row.agent_problems.is_some()
+            && row.activity_epoch.is_some(),
+        "the activity fields are present: {row:?}"
+    );
+    // Ask again after the world has settled and let everything else arrive.
+    w.phone
+        .send(&ClientMsg::FocusList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    w.phone
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    w.driver.sync().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    w.phone.sync().await;
+    w.assert_phone_clean();
+    // The control: the phone could see the ordinary session (so the absence of
+    // the others is the rule's doing).
+    assert!(
+        w.phone.raw.iter().any(|f| f.contains(ORDINARY)),
+        "control: the ordinary session was shown"
+    );
+}
+
+#[tokio::test]
+async fn a_view_device_asking_a_satellites_session_list_gets_the_ordinary_row_only() {
+    ordinary_row_only(false).await;
+}
+
+#[tokio::test]
+async fn an_act_device_asking_a_satellites_session_list_gets_the_ordinary_row_only() {
+    ordinary_row_only(true).await;
+}
+
+#[tokio::test]
+async fn a_satellite_that_shares_nothing_answers_with_an_empty_list() {
+    let primary = Rig::with_sessions().await;
+    let osaka = join(&primary, "osaka", Egress::Personal).await;
+    let _sessions = SatelliteSessions(Arc::clone(&osaka.session_mgr));
+    let marker = canary("ONLYKEPT");
+    start_session(&osaka, &format!("kept-{marker}"), &format!("view {marker}"));
+    osaka.configure_sharing(SharingSetting::default());
+    osaka
+        .tags()
+        .keep_session(&format!("kept-{marker}"))
+        .unwrap();
+    osaka
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![session_meta(
+            &format!("kept-{marker}"),
+            &marker,
+            "/code/x",
+        )]);
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    match RoutedWorld::list(&mut phone, "osaka").await {
+        ServerMsg::SessionListResp { sessions, .. } => {
+            assert!(
+                sessions.is_empty(),
+                "an empty list, never rows: {sessions:?}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    phone.sync().await;
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+}
+
+#[tokio::test]
+async fn a_work_satellites_session_list_is_refused_to_a_device_and_nothing_of_it_arrives() {
+    let primary = Rig::with_sessions().await;
+    let work = join(&primary, "kobe", Egress::Work).await;
+    let _sessions = SatelliteSessions(Arc::clone(&work.session_mgr));
+    let marker = canary("WORKROW");
+    start_session(&work, &format!("w-{marker}"), &format!("view {marker}"));
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    match RoutedWorld::list(&mut phone, "kobe").await {
+        ServerMsg::HostUnavailable { host, reason } => {
+            assert_eq!(host, "kobe");
+            assert_eq!(reason, HostUnavailableReason::EgressMetadata);
+        }
+        other => panic!("a closed refusal expected, not {other:?}"),
+    }
+    // What a work host does publish about sessions is metadata only: the
+    // activity fields, view name and session id are absent.
+    let info: nostromo::ipc::protocol::SessionInfo = serde_json::from_value(json!({
+        "tag": format!("w-{marker}"), "agent_name": "cody", "view_name": format!("view {marker}"),
+        "session_id": "sess-1", "alive": true, "remote_control": false, "state": "idle",
+        "agent_turns": 3, "agent_messages": 2, "agent_problems": 1, "activity_epoch": "epoch-1",
+    }))
+    .unwrap();
+    work.server.broadcast(ServerMsg::SessionListResp {
+        sessions: vec![info],
+        host: None,
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.sync().await;
+    let lists: Vec<Value> = raw_json(&phone.raw)
+        .into_iter()
+        .filter(|v| v["type"] == "session_list_resp")
+        .collect();
+    assert!(
+        !lists.is_empty(),
+        "control: the metadata rows were published"
+    );
+    for v in lists {
+        {
+            for row in v["sessions"].as_array().into_iter().flatten() {
+                for field in [
+                    "agent_turns",
+                    "agent_messages",
+                    "agent_problems",
+                    "activity_epoch",
+                    "session_id",
+                ] {
+                    assert!(row.get(field).is_none_or(Value::is_null), "{field}: {row}");
+                }
+                assert_eq!(row["view_name"], "", "{row}");
+            }
+        }
+    }
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+}
+
+#[tokio::test]
+async fn an_unknown_or_gone_host_is_a_closed_answer_not_a_hang() {
+    let primary = Rig::with_sessions().await;
+    let _gone = join(&primary, "gone", Egress::Personal).await;
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    primary
+        .registry
+        .revoke("gone", RevokedBy::Operator)
+        .expect("the satellite is revoked");
+    Rig::wait_until("the uplink to drop", || {
+        !primary.hub.router().is_connected("gone")
+    })
+    .await;
+    for host in ["nope", "gone"] {
+        let m = within_answer(&mut phone, host).await;
+        assert!(
+            matches!(
+                m,
+                ServerMsg::HostUnavailable {
+                    reason: HostUnavailableReason::NotConnected,
+                    ..
+                }
+            ),
+            "{host}: {m:?}"
+        );
+    }
+}
+
+async fn within_answer(phone: &mut Conn, host: &str) -> ServerMsg {
+    tokio::time::timeout(Duration::from_secs(5), RoutedWorld::list(phone, host))
+        .await
+        .expect("an answer, not a hang")
+}
+
+/// A satellite that does not filter (a modified one): its routed answer names a
+/// built-in focus. The primary's own checks (the ingest check on a reply and the
+/// device's outbound filter) keep it from the device, whatever the satellite did.
+#[tokio::test]
+async fn a_crafted_satellites_routed_list_that_names_a_built_in_never_reaches_a_device() {
+    let primary = Rig::with_sessions().await;
+    let mut craft = Craft::admit(&primary, "kobe", Egress::Personal).await;
+    let mut phone = primary
+        .device(&primary.mint_device("Phone").token, &[], vec![])
+        .await;
+    phone.take_all();
+    phone
+        .send(&ClientMsg::SessionList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    let start = Instant::now();
+    let id = loop {
+        craft.listen(Duration::from_millis(50)).await;
+        if let Some(f) = craft.frames.iter().find(|f| f["uplink"] == "request") {
+            break f["id"].as_str().unwrap().to_string();
+        }
+        assert!(
+            start.elapsed() < READ_TIMEOUT,
+            "no request: {:?}",
+            craft.frames
+        );
+    };
+    let marker = canary("BUILTINROW");
+    let row = |tag: &str, agent: &str, view: &str| {
+        serde_json::from_value::<nostromo::ipc::protocol::SessionInfo>(json!({
+            "tag": tag, "agent_name": agent, "view_name": view, "alive": true,
+            "remote_control": false, "state": "idle",
+        }))
+        .unwrap()
+    };
+    let reply = nostromo::ipc::uplink_wire::UplinkFrame::Reply {
+        id,
+        msg: ServerMsg::SessionListResp {
+            sessions: vec![row("cody-1", "cody", "fine"), row("fred", "fred", &marker)],
+            host: Some("kobe".into()),
+        },
+    };
+    craft
+        .ws
+        .send(Message::Text(serde_json::to_string(&reply).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    phone.sync().await;
+    assert_clean("the paired device", &phone.raw, &[&marker]);
+    for v in raw_json(&phone.raw) {
+        assert!(!names_tag(&v, "fred"), "{v}");
+    }
+}
+
+#[test]
+fn a_devices_flood_of_session_lists_is_bounded_per_connection_closed_and_starves_nothing() {
+    use nostromo::ipc::router::{Routed, Router, MAX_OUTSTANDING_PER_REQUESTER};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    let router = Router::new();
+    let mut hosts = Vec::new();
+    for h in ["kobe", "osaka", "sendai"] {
+        let (tx, rx) = unbounded_channel();
+        router.register(h, Egress::Personal, tx);
+        hosts.push(rx); // a satellite that never answers
+    }
+    let (phone_tx, _phone_rx) = unbounded_channel::<ServerMsg>();
+    let (other_tx, _other_rx) = unbounded_channel::<ServerMsg>();
+    let ask = |host: &str, conn: &str, tx: &_, now| {
+        router.route_for_device(
+            host,
+            ClientMsg::SessionList {
+                host: Some(host.into()),
+            },
+            tx,
+            conn,
+            now,
+            Some("dev"),
+        )
+    };
+    let t0 = std::time::Instant::now();
+    let (mut sent, mut busy) = (0, 0);
+    // Three satellites at once, every second for ten seconds (injected clock).
+    for second in 0..10u64 {
+        let now = t0 + Duration::from_secs(second);
+        for h in ["kobe", "osaka", "sendai"] {
+            match ask(h, "phone", &phone_tx, now) {
+                Routed::Sent => sent += 1,
+                Routed::Unavailable(HostUnavailableReason::Busy) => busy += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        // Whatever the flood, an Act send of the same device does not use the
+        // request slots at all.
+        assert!(router
+            .send_act(
+                "kobe",
+                format!("act-{second}"),
+                "dev",
+                ClientMsg::SessionList { host: None }
+            )
+            .is_ok());
+    }
+    // Another device's list, in the middle of the window, is not starved: the
+    // cap is per connection, so the flood took none of its slots.
+    assert_eq!(
+        ask("kobe", "other", &other_tx, t0 + Duration::from_secs(5)),
+        Routed::Sent,
+        "another device is not starved"
+    );
+    // The cap is per connection, held for the 10 s expiry, then it frees.
+    assert_eq!(sent, MAX_OUTSTANDING_PER_REQUESTER, "{sent} {busy}");
+    assert_eq!(sent + busy, 30);
+    let later = t0 + Duration::from_secs(25);
+    assert_eq!(ask("kobe", "phone", &phone_tx, later), Routed::Sent);
+}
+
+#[tokio::test]
+async fn a_watch_token_cannot_ask_a_satellites_session_list_and_its_snapshot_carries_no_withheld_row(
+) {
+    let w = routed_world(false).await;
+    let watch_tok = watch::mint_watch(&w.primary, "Watch");
+    // The snapshot is the only place satellite rows reach a watch.
+    let snapshot = watch::snapshot_frames(w.primary.ws_port, &watch_tok.token).await;
+    let text = serde_json::to_string(&snapshot).unwrap();
+    // The control: the snapshot does carry a satellite's row (the ordinary
+    // one), so the absence of the withheld ones is the rules' doing.
+    assert!(
+        text.contains(ORDINARY),
+        "the snapshot carries no satellite row, which proves nothing: {text}"
+    );
+    for h in &w.hidden {
+        assert!(
+            !text.contains(&h.marker) && !text.contains(&h.tag),
+            "{text}"
+        );
+    }
+    // No watch endpoint takes a session-list request.
+    for path in ["/v1/watch/session_list", "/v1/watch/sessions"] {
+        let r = watch::exchange(
+            w.primary.ws_port,
+            &watch::post(path, Some(&watch_tok.token), r#"{"host":"kobe"}"#),
+        )
+        .await;
+        assert!(r.status >= 400, "{path}: {} {}", r.status, r.text());
+        for h in &w.hidden {
+            assert!(!r.text().contains(&h.marker));
+        }
+    }
+    // And a watch token gets no session list on a WebSocket either.
+    let mut req = format!("ws://127.0.0.1:{}/", w.primary.ws_port)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", watch_tok.token)).unwrap(),
+    );
+    match tokio_tungstenite::connect_async(req).await {
+        // The refusal: the upgrade itself is answered with a client error.
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert!(
+                resp.status().is_client_error(),
+                "a watch token is refused the WebSocket: {}",
+                resp.status()
+            );
+        }
+        Err(other) => panic!("expected an HTTP refusal, got {other:?}"),
+        // Or it is let in, and then must be told nothing of a session list and
+        // must not keep serving one.
+        Ok((mut ws, _)) => {
+            let ask = serde_json::to_string(&ClientMsg::SessionList {
+                host: Some("kobe".into()),
+            })
+            .unwrap();
+            let _ = ws.send(Message::Text(ask)).await;
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(t)))) => {
+                        assert!(!t.contains("session_list_resp"), "{t}");
+                        for h in &w.hidden {
+                            assert!(!t.contains(&h.marker), "{t}");
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// (j) the same ask with device sharing ON (the operator's own configuration)
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// (i) runs with the default settings, where "sharing is off" alone withholds
+// most rows and several rules are never exercised on their own. Here each
+// satellite shares with its owner's devices, and each rule is the only thing
+// standing between a row and the phone.
+
+/// The operator's `[device_sharing]`: the setting and both sub-options on.
+fn operator_setting() -> SharingSetting {
+    SharingSetting {
+        share_sessions_with_devices: true,
+        also_share_remote_shell_sessions: true,
+        also_share_unreasoned_marks: true,
+    }
+}
+
+/// One session of a satellite and what the rules should do with it.
+struct Case {
+    kind: &'static str,
+    tag: String,
+    marker: String,
+}
+
+/// A personal satellite with one session of every kind, and the setting it runs.
+struct Satellite {
+    host: String,
+    sat: Sat,
+    _sessions: SatelliteSessions,
+    cases: Vec<Case>,
+    /// Kept so the satellite's focus registry (and its driver) stay alive.
+    _driver: Conn,
+}
+
+impl Satellite {
+    fn case(&self, kind: &str) -> &Case {
+        self.cases.iter().find(|c| c.kind == kind).expect("a kind")
+    }
+
+    /// The tags of `kinds`, sorted.
+    fn tags_of(&self, kinds: &[&str]) -> Vec<String> {
+        let mut tags: Vec<String> = kinds.iter().map(|k| self.case(k).tag.clone()).collect();
+        tags.sort();
+        tags
+    }
+
+    /// What the rules let a device see under `setting`, by kind.
+    fn shared_kinds(setting: SharingSetting, admin_portal_exempt: bool) -> Vec<&'static str> {
+        let mut kinds = vec!["ordinary", "work"];
+        if setting.also_share_remote_shell_sessions {
+            kinds.push("shell");
+        }
+        if setting.also_share_unreasoned_marks {
+            kinds.push("unreasoned");
+        }
+        if admin_portal_exempt {
+            kinds.push("exempt");
+        }
+        kinds
+    }
+
+    /// The kinds that must never reach a device, whatever the setting.
+    const NEVER: [&'static str; 4] = ["kept", "withheld", "restricted", "phi"];
+
+    /// Every marker and tag of the kinds in `kinds` (the satellite's own).
+    fn secrets_of(&self, kinds: &[&str]) -> Vec<String> {
+        kinds
+            .iter()
+            .flat_map(|k| [self.case(k).marker.clone(), self.case(k).tag.clone()])
+            .collect()
+    }
+}
+
+/// Bring up a personal satellite `host` on `primary`: sharing `setting`, with
+/// `phi_repos_exempt = exempt`, and (one turn done on the ordinary one, so its
+/// activity counters exist):
+///
+/// * `ordinary`: unmarked, `/code/blog`;
+/// * `work`: marked with a work item;
+/// * `shell`: marked as a remote shell;
+/// * `unreasoned`: marked with no recorded reason;
+/// * `kept`: unmarked but kept on the Mac;
+/// * `withheld`: work-item marked and kept on the Mac (explicitly withheld);
+/// * `restricted`: carries a Restricted mark;
+/// * `phi`: in `referral-monitor`, which is never exempted here;
+/// * `exempt`: in `admin-portal`, which `exempt` may name;
+///
+/// and four built-in focuses.
+async fn satellite_with(
+    primary: &Rig,
+    host: &str,
+    setting: SharingSetting,
+    exempt: &[&str],
+) -> Satellite {
+    let exempt: Vec<String> = exempt.iter().map(|s| s.to_string()).collect();
+    let phi = nostromo::config::resolve_phi_repos(&[], &exempt)
+        .expect("a valid exemption")
+        .repos;
+    let sat = join_with_phi(primary, host, Egress::Personal, phi).await;
+    let sessions = SatelliteSessions(Arc::clone(&sat.session_mgr));
+    sat.configure_sharing(setting);
+    let kinds: [(&'static str, &str); 9] = [
+        ("ordinary", "/code/blog"),
+        ("work", "/code/other"),
+        ("shell", "/code/other"),
+        ("unreasoned", "/code/other"),
+        ("kept", "/code/other"),
+        ("withheld", "/code/other"),
+        ("restricted", "/code/other"),
+        ("phi", "/code/referral-monitor"),
+        ("exempt", "/code/admin-portal"),
+    ];
+    let mut cases = Vec::new();
+    let mut metas = Vec::new();
+    for (kind, project) in kinds {
+        let marker = canary(&format!("{}{}", kind.to_uppercase(), host.to_uppercase()));
+        let tag = format!("{kind}-{marker}");
+        start_session(&sat, &tag, &format!("view {marker}"));
+        metas.push(session_meta(&tag, &marker, project));
+        match kind {
+            "work" => sat.tags().mark_tag_for(&tag, work_item_now()),
+            "shell" => sat.tags().mark_tag_for(&tag, remote_shell_now()),
+            "unreasoned" => sat.tags().mark_tag_for(
+                &tag,
+                MarkReason::new(MarkCode::NoReasonRecorded, Utc::now()),
+            ),
+            "restricted" => sat
+                .tags()
+                .mark_tag_for(&tag, MarkReason::new(MarkCode::Restricted, Utc::now())),
+            "withheld" => {
+                sat.tags().mark_tag_for(&tag, work_item_now());
+                sat.tags().keep_session(&tag).expect("kept");
+            }
+            "kept" => sat.tags().keep_session(&tag).expect("kept"),
+            _ => {}
+        }
+        cases.push(Case { kind, tag, marker });
+    }
+    {
+        let mut mgr = sat.session_mgr.lock().unwrap();
+        for (tag, _) in BUILT_INS.iter().take(4) {
+            mgr.spawn_program_for_test(tag, "/bin/sleep".into(), vec!["30".into()])
+                .unwrap_or_else(|e| panic!("stand-in for {tag}: {e}"));
+            metas.push(builtin(tag, tag));
+        }
+        mgr.set_focus_registry(metas.clone());
+    }
+    let ordinary = cases[0].tag.clone();
+    let mut driver = Rig::unix_at(&sat.socket, vec![]).await;
+    driver
+        .send(&ClientMsg::SessionAttach {
+            tag: ordinary.clone(),
+            host: None,
+            approval_cards: false,
+        })
+        .await;
+    driver.sync().await;
+    let path = sat.tmp.path().join("turn.jsonl");
+    std::fs::write(&path, format!("{}\n", text_line("a turn"))).unwrap();
+    driver
+        .send(&ClientMsg::SessionSend {
+            tag: ordinary,
+            text: format!("TRANSCRIPT:{} ", path.display()),
+            images: Vec::new(),
+            client_ref: None,
+        })
+        .await;
+    driver
+        .next_matching("the turn to end", is_turn_completed)
+        .await;
+    driver
+        .send(&ClientMsg::FocusRegistryPush { focuses: metas })
+        .await;
+    driver.sync().await;
+    Satellite {
+        host: host.to_string(),
+        sat,
+        _sessions: sessions,
+        cases,
+        _driver: driver,
+    }
+}
+
+/// A paired phone on `primary`, at View or at Act.
+async fn paired_phone(primary: &Rig, act: bool) -> Conn {
+    let token = if act {
+        watch::act_phone(primary, "Phone").minted.token
+    } else {
+        primary.mint_device("Phone").token
+    };
+    let mut phone = primary.device(&token, &[], vec![]).await;
+    phone.take_all();
+    phone
+}
+
+/// The session list `host` answers, stamped with that host.
+async fn session_rows(phone: &mut Conn, host: &str) -> Vec<nostromo::ipc::protocol::SessionInfo> {
+    match within_answer(phone, host).await {
+        ServerMsg::SessionListResp {
+            sessions,
+            host: stamped,
+        } => {
+            assert_eq!(stamped.as_deref(), Some(host), "stamped with its host");
+            sessions
+        }
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+fn sorted_tags(rows: &[nostromo::ipc::protocol::SessionInfo]) -> Vec<String> {
+    let mut tags: Vec<String> = rows.iter().map(|r| r.tag.clone()).collect();
+    tags.sort();
+    tags
+}
+
+/// Frames `frames` of the phone name none of `secrets`, and no built-in focus
+/// or session in any list frame.
+fn assert_frames_clean(frames: &[String], secrets: &[String]) {
+    for secret in secrets {
+        assert_clean("the paired device", frames, &[secret]);
+    }
+    for v in raw_json(frames) {
+        if matches!(
+            v["type"].as_str(),
+            Some("session_list_resp" | "focus_list_resp" | "focus_registry_updated")
+        ) {
+            for (built_in, _) in BUILT_INS.iter().take(4) {
+                assert!(!names_tag(&v, built_in), "{built_in} in {v}");
+            }
+        }
+    }
+}
+
+/// Ask `sat` for its list and check the rows against the rules, then settle
+/// and check every frame the phone has been sent.
+async fn assert_list_matches_rules(
+    phone: &mut Conn,
+    sat: &Satellite,
+    setting: SharingSetting,
+    exempt: bool,
+) {
+    let shared = Satellite::shared_kinds(setting, exempt);
+    let rows = session_rows(phone, &sat.host).await;
+    assert_eq!(
+        sorted_tags(&rows),
+        sat.tags_of(&shared),
+        "exactly the shared kinds {shared:?} on {}: {rows:?}",
+        sat.host
+    );
+    for row in &rows {
+        let case = sat.cases.iter().find(|c| c.tag == row.tag).unwrap();
+        assert_eq!(row.view_name, format!("view {}", case.marker));
+        assert!(
+            row.agent_turns.is_some()
+                && row.agent_messages.is_some()
+                && row.agent_problems.is_some()
+                && row.activity_epoch.is_some(),
+            "the activity fields are present on {}: {row:?}",
+            case.kind
+        );
+    }
+    let mut withheld: Vec<&str> = Satellite::NEVER.to_vec();
+    for k in ["shell", "unreasoned", "exempt"] {
+        if !shared.contains(&k) {
+            withheld.push(k);
+        }
+    }
+    phone
+        .send(&ClientMsg::FocusList {
+            host: Some(sat.host.clone()),
+        })
+        .await;
+    phone
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.sync().await;
+    assert_frames_clean(&phone.raw, &sat.secrets_of(&withheld));
+}
+
+async fn operator_configuration(act: bool) {
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", operator_setting(), &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, act).await;
+    assert_list_matches_rules(&mut phone, &kobe, operator_setting(), true).await;
+    // The control: the shared kinds really were shown (so the absence of the
+    // others is the rules' doing).
+    for kind in ["ordinary", "work", "shell", "unreasoned", "exempt"] {
+        assert!(
+            phone
+                .raw
+                .iter()
+                .any(|f| f.contains(&kobe.case(kind).marker)),
+            "control: {kind} was shown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_sharing_on_a_view_device_gets_the_shared_rows_and_not_one_withheld_row() {
+    operator_configuration(false).await;
+}
+
+#[tokio::test]
+async fn with_sharing_on_an_act_device_gets_the_shared_rows_and_not_one_withheld_row() {
+    operator_configuration(true).await;
+}
+
+#[tokio::test]
+async fn with_sharing_on_and_the_remote_shell_flag_off_only_the_remote_shell_row_is_withheld() {
+    let setting = SharingSetting {
+        also_share_remote_shell_sessions: false,
+        ..operator_setting()
+    };
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", setting, &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    assert_list_matches_rules(&mut phone, &kobe, setting, true).await;
+    assert!(phone
+        .raw
+        .iter()
+        .any(|f| f.contains(&kobe.case("unreasoned").marker)));
+}
+
+#[tokio::test]
+async fn with_sharing_on_and_the_unreasoned_flag_off_only_the_unreasoned_row_is_withheld() {
+    let setting = SharingSetting {
+        also_share_unreasoned_marks: false,
+        ..operator_setting()
+    };
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", setting, &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    assert_list_matches_rules(&mut phone, &kobe, setting, true).await;
+    assert!(phone
+        .raw
+        .iter()
+        .any(|f| f.contains(&kobe.case("shell").marker)));
+}
+
+#[tokio::test]
+async fn a_protected_repo_that_is_exempted_is_listed_and_one_that_is_not_is_withheld() {
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", operator_setting(), &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    let rows = session_rows(&mut phone, "kobe").await;
+    let tags = sorted_tags(&rows);
+    assert!(
+        tags.contains(&kobe.case("exempt").tag),
+        "exempted: {tags:?}"
+    );
+    assert!(
+        !tags.contains(&kobe.case("phi").tag),
+        "not exempted: {tags:?}"
+    );
+    phone.sync().await;
+    assert_frames_clean(&phone.raw, &kobe.secrets_of(&["phi"]));
+}
+
+#[tokio::test]
+async fn without_an_exemption_both_protected_repos_are_withheld_with_sharing_on() {
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", operator_setting(), &[]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    assert_list_matches_rules(&mut phone, &kobe, operator_setting(), false).await;
+}
+
+/// A session shared at the first request and withheld at the second is gone
+/// from the second reply and from every frame after it.
+async fn a_change_between_two_requests(kind: &str, withhold: impl Fn(&Satellite, &str)) {
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", operator_setting(), &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    let target = kobe.case(kind);
+    let first = sorted_tags(&session_rows(&mut phone, "kobe").await);
+    assert!(
+        first.contains(&target.tag),
+        "{kind} shared at first: {first:?}"
+    );
+
+    withhold(&kobe, &target.tag);
+    let from = phone.raw.len();
+    let second = session_rows(&mut phone, "kobe").await;
+    assert!(
+        !sorted_tags(&second).contains(&target.tag),
+        "{kind} still listed: {second:?}"
+    );
+    let rest: Vec<&str> = ["ordinary", "work", "shell", "unreasoned", "exempt"]
+        .into_iter()
+        .filter(|k| *k != kind)
+        .collect();
+    assert_eq!(
+        sorted_tags(&second),
+        kobe.tags_of(&rest),
+        "only {kind} left"
+    );
+    // Everything the phone is sent afterwards, a focus list and a ping later.
+    phone
+        .send(&ClientMsg::FocusList {
+            host: Some("kobe".into()),
+        })
+        .await;
+    phone
+        .next_matching("the focus list", |m| {
+            matches!(m, ServerMsg::FocusListResp { .. })
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    phone.sync().await;
+    let after: Vec<String> = phone.raw[from..].to_vec();
+    assert_frames_clean(&after, &[target.marker.clone(), target.tag.clone()]);
+}
+
+#[tokio::test]
+async fn a_session_kept_on_the_mac_between_two_requests_is_gone_from_the_second_reply_and_after() {
+    a_change_between_two_requests("work", |sat, tag| {
+        sat.sat.tags().keep_session(tag).expect("kept");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_marked_restricted_between_two_requests_is_gone_from_the_second_reply_and_after()
+{
+    a_change_between_two_requests("shell", |sat, tag| {
+        sat.sat
+            .tags()
+            .mark_tag_for(tag, MarkReason::new(MarkCode::Restricted, Utc::now()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_personal_satellites_asked_at_once_each_answer_with_only_their_own_rows() {
+    let primary = Rig::with_sessions().await;
+    let kobe = satellite_with(&primary, "kobe", operator_setting(), &["admin-portal"]).await;
+    let osaka = satellite_with(&primary, "osaka", operator_setting(), &["admin-portal"]).await;
+    let mut phone = paired_phone(&primary, false).await;
+    for host in ["kobe", "osaka"] {
+        phone
+            .send(&ClientMsg::SessionList {
+                host: Some(host.into()),
+            })
+            .await;
+    }
+    let shared = Satellite::shared_kinds(operator_setting(), true);
+    for (sat, other) in [(&kobe, &osaka), (&osaka, &kobe)] {
+        let host = sat.host.clone();
+        let answer = phone
+            .next_matching("a host's answer", move |m| {
+                matches!(m, ServerMsg::SessionListResp { host: h, .. } if h.as_deref() == Some(host.as_str()))
+            })
+            .await;
+        let ServerMsg::SessionListResp { sessions, host } = answer else {
+            unreachable!()
+        };
+        assert_eq!(host.as_deref(), Some(sat.host.as_str()));
+        assert_eq!(sorted_tags(&sessions), sat.tags_of(&shared));
+        // Not one marker or tag of the other satellite, shared or not.
+        let all: Vec<&str> = other.cases.iter().map(|c| c.kind).collect();
+        for s in &sessions {
+            for secret in other.secrets_of(&all) {
+                assert!(
+                    !format!("{s:?}").contains(&secret),
+                    "{} carries {secret}",
+                    sat.host
+                );
+            }
+        }
+    }
+    phone.sync().await;
+    for sat in [&kobe, &osaka] {
+        assert_frames_clean(&phone.raw, &sat.secrets_of(&Satellite::NEVER));
+    }
 }

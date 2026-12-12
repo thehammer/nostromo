@@ -158,6 +158,43 @@ answer buttons (see "Lock-screen actions on decisions", withdrawn).
 - **(v1)** Size unknown (GitHub never returned the line counts during the
   grace delay): the size phrase is omitted, never guessed — `PR #4821 · 3 waiting`.
 
+**Approval request** — **(added 2026-12-07 for device approvals slice 2,
+operator approved)** sent when a tool-permission request is held in a
+**satellite** session that a paired device may answer from its chat
+(`docs/device-approvals.md`): the Mac's "Approvals from devices" switch is on,
+the session is open to devices, and the device holds Act and is accepted by
+that Mac. **Nothing is pushed for a request no device could answer** (switch
+off, session kept on the Mac, protected repository, work host, device not
+accepted, a session on the primary itself): it stays red on the Mac and a
+"Needs you" row in the phone's Queue. One notification per **session**, not per
+request. A Deny-only request is pushed the same, with the same text.
+
+| May appear | Never appears |
+|---|---|
+| Kind ("Approval") | The request's text, the tool or its kind (*run a command*, *edit a file*, an MCP tool name) |
+| Host name | The command, a file path, the session's working directory |
+| Which agent is asking, from the fixed set: *Mother*, *Perri*, *Fred*, *Teri*, *Claudia*; any other session is *A session* | Any approval card, stall, nonce or digest |
+| Number of requests waiting in that session, when there are two or more (*· 3 requests*; the count when it is sent, not updated) | The session's tag or name |
+| Repository name — **personal hosts only, and only when its owner is not a work organisation** | Repository name from a work host, or of an employer-owned repository on any host |
+
+- **Title:** `Approval · sendai` **Body:** `A session is waiting for your approval`
+- Personal host, personally owned repository, three held — **Title:**
+  `Approval · sendai · nostromo` **Body:** `Claudia is waiting for your approval · 3 requests`
+
+Timing and level: pushed **30 seconds** after the session's first held request
+if still unanswered (answered at the Mac in that time, nothing is sent),
+**time-sensitive**, expiring 15 minutes after it is sent (the broker's own
+timeout). Never coalesced into a Summary and never counted toward a burst;
+counted in the morning and evening Summary totals; held by quiet hours like
+every kind. A device attached to that session's chat with cards is sent
+nothing (the card is on its screen). A session that asks again within 2
+minutes of its last audible alert replaces its notification **silently**, in
+place. Withdrawn like every kind: `Approval · <host>` / `<Agent> no longer needs
+you`. A per-device "Approvals" kind switch (default on). Only a phone build
+that declares it can decode the kind is ever sent one. The phone's app (never
+the relay, never the extension) learns the session's tag from `push_detail` to
+open that chat after a tap; the extension never runs for an approval.
+
 **Withdrawn item** — **(v1)** when an item stops needing the operator (see
 "Answered elsewhere means gone"), its notification is replaced in place, passively and without sound,
 by `<Kind> · <host>` / `<ref> no longer needs you` (for example
@@ -614,9 +651,11 @@ Visibility and retention:
 - **(v1) Any notification about the message queue.** *(later: a count is a
   cheap option in the app first.)*
 - **Notifications for other events**: Mother jobs succeeding or failing,
-  calendar events, budget posture changes, mail, approvals. Each is a
-  candidate later kind with its own row in this contract (a count-only
-  "approval needed" kind is the most natural next one).
+  calendar events, budget posture changes, mail. Each is a candidate later
+  kind with its own row in this contract.
+- **(2026-12-07)** Approvals are no longer out of scope for a device that may
+  answer them (the *Approval request* row above). A count-only "answer on your
+  Mac" kind for requests no device could answer remains out of scope.
 - **Re-notifying an unanswered item** on a timer, including mirroring Mother's
   24-hour and daily Mac reminders.
 - **Changing Mother's Mac notifications.** They keep working as they do today.

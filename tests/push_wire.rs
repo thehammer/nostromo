@@ -103,7 +103,7 @@ fn register_push_round_trips_and_names_its_fields() {
     assert_eq!(v["environment"], "production");
     assert_eq!(
         v["capabilities"],
-        json!({"nse": false, "nse_withdraw": false})
+        json!({"nse": false, "nse_withdraw": false, "approvals": false})
     );
     let back: ClientMsg = serde_json::from_value(v).unwrap();
     assert_eq!(
@@ -1103,6 +1103,7 @@ fn the_nse_flag_survives_a_round_trip_and_is_named_nse() {
     let caps = PushCapabilities {
         nse: true,
         nse_withdraw: false,
+        approvals: false,
     };
     let v = serde_json::to_value(caps).unwrap();
     assert_eq!(v["nse"], true);
@@ -1149,6 +1150,7 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         waiting: true,
         text: Some("Should I split the uploader module?".into()),
         host: Some("sendai".into()),
+        tag: None,
     };
     assert_eq!(
         serde_json::to_value(&with_text).unwrap(),
@@ -1168,6 +1170,7 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         waiting: false,
         text: None,
         host: None,
+        tag: None,
     };
     let v = serde_json::to_value(&bare).unwrap();
     assert_eq!(
@@ -1182,6 +1185,7 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         waiting: true,
         text: None,
         host: Some("kobe".into()),
+        tag: None,
     };
     let v = serde_json::to_value(&no_text).unwrap();
     assert_eq!(
@@ -1212,7 +1216,9 @@ fn a_push_detail_reply_round_trips_and_tolerates_unknown_fields_and_absent_optio
             waiting,
             text,
             host,
+            tag,
         } => {
+            assert_eq!(tag, None);
             assert_eq!(item_ref, "0123456789abcdef");
             assert!(waiting);
             assert_eq!(text, None);
@@ -1220,4 +1226,178 @@ fn a_push_detail_reply_round_trips_and_tolerates_unknown_fields_and_absent_optio
         }
         other => panic!("{other:?}"),
     }
+}
+
+// ── device approvals slice 2b: the Approval kind on the wire ─────────────────
+//
+// Additive like everything else here: a phone (or a stored settings file) from
+// before the kind existed decodes with the kind ON and the capability OFF, so an
+// old phone is never sent a kind it cannot decode.
+
+#[test]
+fn the_approval_kind_is_the_word_approval_on_the_relay_and_on_the_wire() {
+    assert_eq!(PushKind::Approval.as_str(), "approval");
+    assert_eq!(
+        serde_json::to_value(PushKind::Approval).unwrap(),
+        json!("approval")
+    );
+    let back: PushKind = serde_json::from_value(json!("approval")).unwrap();
+    assert_eq!(back, PushKind::Approval);
+}
+
+#[test]
+fn the_approval_switch_defaults_on_when_absent_and_is_its_own_switch() {
+    use nostromo::push::wire::PushKinds;
+
+    // Absent: on, whatever else is said.
+    let none: PushKinds = serde_json::from_str("{}").unwrap();
+    assert!(
+        none.approval && none.enabled(PushKind::Approval),
+        "{none:?}"
+    );
+    assert_eq!(none, PushKinds::default());
+    assert!(PushKinds::default().approval);
+    let old: PushKinds =
+        serde_json::from_str(r#"{"mother":false,"decision":true,"review":true}"#).unwrap();
+    assert!(
+        old.approval,
+        "a settings file from before the kind: {old:?}"
+    );
+
+    // An explicit off turns off that kind only.
+    let off: PushKinds = serde_json::from_str(r#"{"approval":false}"#).unwrap();
+    assert!(!off.approval && !off.enabled(PushKind::Approval));
+    assert!(off.mother && off.decision && off.review);
+    assert!(off.enabled(PushKind::Mother) && off.enabled(PushKind::Decision));
+    assert!(off.enabled(PushKind::Review));
+
+    // And no other switch governs it.
+    let only_approval = PushKinds {
+        mother: false,
+        decision: false,
+        review: false,
+        approval: true,
+    };
+    assert!(only_approval.enabled(PushKind::Approval));
+    assert!(!only_approval.enabled(PushKind::Mother));
+    assert!(!only_approval.enabled(PushKind::Decision));
+    assert!(!only_approval.enabled(PushKind::Review));
+
+    // Named `approval` on the wire, in the prefs a phone reads back.
+    let v = serde_json::to_value(PushPrefs::default()).unwrap();
+    assert_eq!(v["kinds"]["approval"], true, "{v}");
+    let prefs: PushPrefs = serde_json::from_value(json!({"kinds": {"approval": false}})).unwrap();
+    assert!(!prefs.kinds.approval && prefs.kinds.mother);
+    let status = ServerMsg::PushStatus(PushStatusBody {
+        prefs,
+        host_classes: Default::default(),
+        work_owners: vec!["Carefeed".into()],
+        last_ok_at: None,
+        failing_since: None,
+        review_queue_unfetched: vec![],
+        registrations_refused: false,
+    });
+    let v = serde_json::to_value(&status).unwrap();
+    assert_eq!(v["prefs"]["kinds"]["approval"], false, "{v}");
+}
+
+#[test]
+fn the_approvals_capability_defaults_off_and_each_flag_stands_alone() {
+    let decode = |text: &str| -> PushCapabilities {
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"))
+    };
+    let none = decode("{}");
+    assert!(!none.approvals, "{none:?}");
+    assert_eq!(none, PushCapabilities::default());
+    // A phone that predates the flag: the other flags decode, this one is off.
+    let old = decode(r#"{"nse":true,"nse_withdraw":false}"#);
+    assert!(old.nse && !old.approvals, "{old:?}");
+
+    let only = decode(r#"{"approvals":true}"#);
+    assert!(
+        only.approvals && !only.nse && !only.nse_withdraw,
+        "{only:?}"
+    );
+    let nse_only = decode(r#"{"nse":true}"#);
+    assert!(nse_only.nse && !nse_only.approvals);
+
+    let caps = PushCapabilities {
+        approvals: true,
+        ..Default::default()
+    };
+    let v = serde_json::to_value(caps).unwrap();
+    assert_eq!(v["approvals"], true, "named `approvals`: {v}");
+    let back: PushCapabilities = serde_json::from_value(v).unwrap();
+    assert_eq!(back, caps);
+}
+
+#[test]
+fn a_register_push_says_whether_the_phone_can_show_approvals_and_one_that_does_not_still_decodes() {
+    // The capability object from before the flag existed.
+    let old = register_push(
+        r#"{"type":"register_push","apns_token":"abab","environment":"production","tz":"UTC","capabilities":{"nse":true}}"#,
+    );
+    // No capability object at all.
+    let bare = register_push(
+        r#"{"type":"register_push","apns_token":"abab","environment":"production","tz":"UTC"}"#,
+    );
+    let new = register_push(
+        r#"{"type":"register_push","apns_token":"abab","environment":"production","tz":"UTC","capabilities":{"nse":false,"nse_withdraw":false,"approvals":true}}"#,
+    );
+    let caps = |m: ClientMsg| match m {
+        ClientMsg::RegisterPush { capabilities, .. } => capabilities,
+        other => panic!("{other:?}"),
+    };
+    assert!(!caps(old).approvals);
+    assert!(!caps(bare).approvals);
+    assert!(caps(new).approvals);
+}
+
+#[test]
+fn a_push_waiting_item_of_the_approval_kind_names_it_and_has_no_ref() {
+    let msg = ServerMsg::PushWaiting {
+        items: vec![PushWaitingItem {
+            item_ref: "0123456789abcdef".into(),
+            kind: PushKind::Approval,
+            host: "sendai".into(),
+            ref_: None,
+        }],
+        badge: 1,
+    };
+    let v = serde_json::to_value(&msg).unwrap();
+    assert_eq!(v["items"][0]["kind"], "approval", "{v}");
+    assert!(v["items"][0].get("ref").is_none(), "{v}");
+    let back: ServerMsg = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&back).unwrap(), v);
+}
+
+#[test]
+fn a_push_detail_reply_carries_a_tag_only_when_there_is_one() {
+    let with_tag = ServerMsg::PushDetail {
+        item_ref: "0123456789abcdef".into(),
+        waiting: true,
+        text: None,
+        host: Some("sendai".into()),
+        tag: Some("claudia-1".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&with_tag).unwrap(),
+        json!({
+            "type": "push_detail",
+            "item_ref": "0123456789abcdef",
+            "waiting": true,
+            "host": "sendai",
+            "tag": "claudia-1",
+        })
+    );
+    // An older reply (no `tag` key) decodes with none; the key is never written as null.
+    let msg: ServerMsg = serde_json::from_value(json!({
+        "type": "push_detail", "item_ref": "0123456789abcdef", "waiting": true, "host": "sendai"
+    }))
+    .unwrap();
+    match &msg {
+        ServerMsg::PushDetail { tag, .. } => assert_eq!(*tag, None),
+        other => panic!("{other:?}"),
+    }
+    assert!(serde_json::to_value(&msg).unwrap().get("tag").is_none());
 }

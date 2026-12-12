@@ -1608,6 +1608,16 @@ impl ApprovalBroker {
 
     /// The requests held for a human on `tag`, oldest first: a read-only
     /// view for a device's attach (it ends nothing, unlike [`Self::snapshot`]).
+    /// Per focus tag, how many requests are held for a human right now (tags
+    /// with none are left out), in tag order.
+    pub fn held_counts(&self) -> Vec<(String, u32)> {
+        let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
+        for p in lock(&self.inner.state).pending.values().filter(|p| p.held) {
+            *counts.entry(p.ident.tag.clone()).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
     pub fn held_for_tag(&self, tag: &str) -> Vec<ApprovalRequestWire> {
         let mut wires: Vec<ApprovalRequestWire> = lock(&self.inner.state)
             .pending
@@ -2610,6 +2620,10 @@ impl Inner {
                 tag: pending.ident.tag.clone(),
                 count: held_after,
                 host: None,
+                devices_may_answer: false,
+                agent_class: None,
+                repo: None,
+                repo_owner: None,
             });
         }
         Ok(Some(Finished {
@@ -3519,6 +3533,10 @@ impl Inner {
             tag,
             count,
             host: None,
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
         });
         if self.grace_epoch.load(Ordering::SeqCst) != epoch_at_check {
             // The presenter set changed while this request was being prepared:

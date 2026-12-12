@@ -88,6 +88,9 @@ struct PairDeviceView: View {
         case .paired(let name):
             Text(DeviceAdminCopy.paired(name: name)).font(.title3)
             Button("Done", action: close).keyboardShortcut(.defaultAction)
+        case .secured(let name):
+            Text(DeviceAdminCopy.secured(name: name)).font(.title3)
+            Button("Done", action: close).keyboardShortcut(.defaultAction)
         case .expired:
             message(DeviceAdminCopy.expired)
             newCode
@@ -117,6 +120,9 @@ struct PairDeviceView: View {
             }
             Text(serverAddress(info.serverUrl)).font(.callout).foregroundColor(.secondary)
             Text(DeviceAdminCopy.groupedCode(info.code)).font(.system(size: 34, weight: .semibold, design: .monospaced))
+            if let fingerprint = info.serverFingerprint {
+                Text(DeviceAdminCopy.serverKey(fingerprint)).font(.callout.monospaced()).foregroundColor(.secondary)
+            }
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(DeviceAdminCopy.countdown(until: info.expiresAt, now: context.date)).foregroundColor(.secondary)
             }

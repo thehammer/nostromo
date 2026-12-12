@@ -25,8 +25,27 @@
 //! Every helper exits when the socket reaches EOF, so dropping the test's end
 //! of a connection reaps forked grandchildren too; direct children are also
 //! killed on drop.
+//!
+//! Two kinds of host (`tests/support/runtime_enforcement.rs` has the rule):
+//!
+//! * One that enforces the hardened runtime (System Integrity Protection on,
+//!   e.g. the operator's Mac): every test asserts the real property.
+//! * One that does not (SIP off, e.g. GitHub's hosted macOS runners): the
+//!   verifier refuses every peer `RuntimeNotEnforced` before it can say
+//!   `Pinned` or `WrongPath`, by design, and nothing lets a test get past that.
+//!   The tests whose property lies beyond that refusal assert the refusal
+//!   EXACTLY (never an acceptance) and print `NOT EXERCISED on this host ...`;
+//!   the five whose refusal comes earlier assert the same on both.
+//!
+//! Which one this is, is asked once per test binary with the product's own
+//! condition ([`runtime_enforced`], of a running copy of the pinned helper).
+//! `NOSTROMO_REQUIRE_RUNTIME_ENFORCED=1` (`make test-code-identity`: the real
+//! verification) fails every test on a host that does not enforce it.
 
 #![cfg(target_os = "macos")]
+
+#[path = "support/runtime_enforcement.rs"]
+mod runtime_enforcement;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -42,13 +61,15 @@ use std::time::{Duration, Instant};
 use nostromo::ipc::{
     decisions::DecisionRegistry,
     peer_verify::{
-        audit_token, still_same_operator, verify_code, CodeIdentity, MacPeerVerifier, OperatorPin,
-        PeerInfo, PeerVerifier, UnverifiedReason, APP_BUNDLE_ID, INSTALLED_APP_EXE, PIN_FILE_NAME,
+        audit_token, runtime_enforced, still_same_operator, verify_code, CodeIdentity,
+        MacPeerVerifier, OperatorPin, PeerInfo, PeerVerifier, UnverifiedReason, APP_BUNDLE_ID,
+        INSTALLED_APP_EXE, PIN_FILE_NAME,
     },
     protocol::{ClientMsg, DecisionChoice, ServerMsg, Topic, PROTOCOL_VERSION},
     server::Server,
     SessionManager,
 };
+use runtime_enforcement::{CodeCheck, Exercised, Host};
 
 const HELPER_C: &str = r#"
 #include <errno.h>
@@ -479,24 +500,70 @@ fn unverified(reason: UnverifiedReason) -> CodeIdentity {
     CodeIdentity::Unverified { reason }
 }
 
+fn pinned_as_the_app() -> CodeIdentity {
+    CodeIdentity::Pinned {
+        identifier: APP_BUNDLE_ID.to_string(),
+    }
+}
+
+// ── which kind of host ───────────────────────────────────────────────────────
+
+/// Does this host enforce the hardened runtime? Asked once per test binary of a
+/// running copy of the pinned helper (signed with the runtime), by the
+/// product's own condition ([`runtime_enforced`]: the one behind
+/// `RuntimeNotEnforced`). It cannot tell: the tests fail.
+fn host() -> Host {
+    static HOST: OnceLock<Host> = OnceLock::new();
+    *HOST.get_or_init(|| {
+        let h = helpers();
+        let (dir, listener, socket) = listen();
+        let mut helper = Helper::spawn(
+            &h.pinned,
+            dir.path(),
+            &socket,
+            Some(&bytes_file(dir.path(), b"a")),
+            "hold",
+            None,
+        );
+        let mut stream = accept(&listener, &mut helper);
+        assert_eq!(read_byte(&mut stream, "the probe's byte"), b'a');
+        let token = audit_token(stream.as_fd()).expect("the probe's audit token");
+        assert_eq!(token.pid(), helper.pid(), "the probe is the pinned helper");
+        let host = match runtime_enforced(&token) {
+            Some(true) => Host::EnforcesRuntime,
+            Some(false) => Host::DoesNotEnforceRuntime,
+            None => panic!(
+                "cannot read the kernel's code-signing status of the running pinned helper: \
+                 cannot tell whether this host enforces the hardened runtime"
+            ),
+        };
+        runtime_enforcement::say(&format!("code-identity tests: host = {host:?}"));
+        host
+    })
+}
+
+/// Starts a test of the code-identity check on this host (fails at once in
+/// demand mode on a host that does not enforce the runtime).
+fn check(test: &'static str) -> CodeCheck {
+    CodeCheck::begin(test, host(), runtime_enforcement::demanded())
+}
+
 // ── the cases ────────────────────────────────────────────────────────────────
 
 #[test]
 fn the_pinned_helper_is_pinned_as_the_app() {
+    let c = check("the_pinned_helper_is_pinned_as_the_app");
     let h = helpers();
     let info = verify_helper(&h.pinned, &h.pinned);
-    assert_eq!(
-        info.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
-    );
+    c.code(&info.code, pinned_as_the_app(), "the pinned helper");
     assert_ne!(info.pidversion, 0);
     assert_eq!(info.path_bundle_id, None, "the helper is in no bundle");
 }
 
 #[test]
 fn a_fake_bundle_claiming_the_apps_id_fails_the_requirement() {
+    // Refused before the runtime check: the same on both kinds of host.
+    check("a_fake_bundle_claiming_the_apps_id_fails_the_requirement");
     let h = helpers();
     // Same identifier, the right Info.plist, a bundle named Nostromo.app; but
     // another cdhash than the pinned one.
@@ -511,6 +578,8 @@ fn a_fake_bundle_claiming_the_apps_id_fails_the_requirement() {
 
 #[test]
 fn a_binary_with_another_identifier_fails_the_requirement() {
+    // Refused before the runtime check: the same on both kinds of host.
+    check("a_binary_with_another_identifier_fails_the_requirement");
     let h = helpers();
     let info = verify_helper(&h.unpinned, &h.pinned);
     assert_eq!(info.code, unverified(UnverifiedReason::RequirementFailed));
@@ -518,6 +587,8 @@ fn a_binary_with_another_identifier_fails_the_requirement() {
 
 #[test]
 fn pinned_code_without_the_hardened_runtime_is_refused() {
+    // Refused before the runtime check: the same on both kinds of host.
+    check("pinned_code_without_the_hardened_runtime_is_refused");
     let h = helpers();
     let info = verify_helper(&h.no_runtime, &h.no_runtime);
     assert_eq!(info.code, unverified(UnverifiedReason::NoRuntime));
@@ -525,9 +596,53 @@ fn pinned_code_without_the_hardened_runtime_is_refused() {
 
 #[test]
 fn pinned_code_that_allows_a_debugger_to_attach_is_refused() {
+    // Refused before the runtime check: the same on both kinds of host.
+    check("pinned_code_that_allows_a_debugger_to_attach_is_refused");
     let h = helpers();
     let info = verify_helper(&h.get_task_allow, &h.get_task_allow);
     assert_eq!(info.code, unverified(UnverifiedReason::GetTaskAllow));
+}
+
+#[test]
+fn on_a_host_that_does_not_enforce_the_runtime_no_helper_is_ever_accepted_as_the_app() {
+    let c =
+        check("on_a_host_that_does_not_enforce_the_runtime_no_helper_is_ever_accepted_as_the_app");
+    let h = helpers();
+    // Every variant, pinned to its own cdhash and taken to be the installed app (the
+    // most permissive setting a test can give the verifier), with what it is on a host
+    // that enforces the runtime.
+    let variants = [
+        ("pinned", &h.pinned, pinned_as_the_app()),
+        ("impostor", &h.impostor, pinned_as_the_app()),
+        ("fake bundle", &h.fake_bundle_exe, pinned_as_the_app()),
+        (
+            "unpinned (another identifier)",
+            &h.unpinned,
+            unverified(UnverifiedReason::RequirementFailed),
+        ),
+        (
+            "no runtime",
+            &h.no_runtime,
+            unverified(UnverifiedReason::NoRuntime),
+        ),
+        (
+            "get-task-allow",
+            &h.get_task_allow,
+            unverified(UnverifiedReason::GetTaskAllow),
+        ),
+    ];
+    for (name, binary, on_an_enforcing_host) in variants {
+        let code = verify_helper(binary, binary).code;
+        if c.host() == Host::DoesNotEnforceRuntime {
+            assert!(
+                !matches!(code, CodeIdentity::Pinned { .. }),
+                "{name}: accepted as the app on a host that does not enforce the runtime: {code:?}"
+            );
+        }
+        // Not `c.code`: this test is about both kinds of host, so it reports nothing.
+        let expected = runtime_enforcement::expected_on(c.host(), on_an_enforcing_host);
+        assert_eq!(code, expected, "{name} (host: {:?})", c.host());
+    }
 }
 
 // ── the installed-path binding ───────────────────────────────────────────────
@@ -539,39 +654,56 @@ fn pinned_code_that_allows_a_debugger_to_attach_is_refused() {
 #[test]
 fn pinned_code_running_from_another_existing_file_than_the_installed_app_is_refused_as_wrong_path()
 {
+    let c = check(
+        "pinned_code_running_from_another_existing_file_than_the_installed_app_is_refused_as_wrong_path",
+    );
     let h = helpers();
     // The installed app is (some other file at) h.unpinned; the pinned helper runs from elsewhere.
     let info = verify_helper_at(&h.pinned, &h.pinned, &h.unpinned);
-    assert_eq!(info.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &info.code,
+        unverified(UnverifiedReason::WrongPath),
+        "pinned code elsewhere",
+    );
 }
 
 #[test]
 fn pinned_code_is_refused_as_wrong_path_when_nothing_is_installed_at_the_expected_path() {
+    let c = check(
+        "pinned_code_is_refused_as_wrong_path_when_nothing_is_installed_at_the_expected_path",
+    );
     let h = helpers();
     let nowhere = tempfile::tempdir().unwrap();
     let missing = nowhere.path().join("Nostromo.app/Contents/MacOS/Nostromo");
     assert!(!missing.exists());
     let info = verify_helper_at(&h.pinned, &h.pinned, &missing);
-    assert_eq!(info.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &info.code,
+        unverified(UnverifiedReason::WrongPath),
+        "nothing installed",
+    );
 }
 
 #[test]
 fn rewriting_the_pin_to_name_an_attackers_binary_does_not_make_it_the_app_when_it_is_not_at_the_installed_path(
 ) {
+    let c = check("rewriting_the_pin_to_name_an_attackers_binary_does_not_make_it_the_app_when_it_is_not_at_the_installed_path");
     let h = helpers();
     // The attacker signs its own client with the app's identifier and writes ITS cdhash
     // into the (user-writable) pin: the code check alone passes...
     let at_its_own_path = verify_helper(&h.impostor, &h.impostor);
-    assert_eq!(
-        at_its_own_path.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        },
-        "precondition: with the path binding out of play the rewritten pin does match"
+    c.code(
+        &at_its_own_path.code,
+        pinned_as_the_app(),
+        "precondition: with the path binding out of play the rewritten pin does match",
     );
     // ...but the real app lives elsewhere (the installed path), so it is refused.
     let info = verify_helper_at(&h.impostor, &h.impostor, &h.pinned);
-    assert_eq!(info.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &info.code,
+        unverified(UnverifiedReason::WrongPath),
+        "the impostor elsewhere",
+    );
 }
 
 #[test]
@@ -581,19 +713,27 @@ fn residual_risk_an_attacker_who_also_replaces_the_installed_app_and_rewrites_th
     // trust. Replace the binary AT the installed path AND rewrite the pin to match, and
     // the verifier (by design) calls it the app. This test pins that boundary: if it ever
     // starts failing, the doc's residual-risk section needs updating too.
+    //
+    // That residual exists only on a host that enforces the runtime. On one that does
+    // not, every peer is refused `RuntimeNotEnforced` first (the operator app cannot
+    // answer there at all), so this asserts that early refusal instead.
+    let c = check(
+        "residual_risk_an_attacker_who_also_replaces_the_installed_app_and_rewrites_the_pin_is_accepted",
+    );
     let h = helpers();
     let info = verify_helper_at(&h.impostor, &h.impostor, &h.impostor);
-    assert_eq!(
-        info.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
+    c.code(
+        &info.code,
+        pinned_as_the_app(),
+        "the replaced app with a rewritten pin",
     );
 }
 
 #[test]
 fn a_binary_with_the_apps_identifier_but_another_cdhash_fails_the_requirement_even_at_the_installed_path(
 ) {
+    // Refused before the runtime check: the same on both kinds of host.
+    check("a_binary_with_the_apps_identifier_but_another_cdhash_fails_the_requirement_even_at_the_installed_path");
     let h = helpers();
     // The pin is the genuine app's (original pin); the impostor sits at the expected path
     // (it replaced the installed binary) but its cdhash is not the pinned one.
@@ -603,27 +743,32 @@ fn a_binary_with_the_apps_identifier_but_another_cdhash_fails_the_requirement_ev
 
 #[test]
 fn the_installed_app_may_be_named_through_a_symlink() {
+    let c = check("the_installed_app_may_be_named_through_a_symlink");
     let h = helpers();
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("Nostromo-link");
     std::os::unix::fs::symlink(&h.pinned, &link).unwrap();
     let info = verify_helper_at(&h.pinned, &h.pinned, &link);
-    assert_eq!(
-        info.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
+    c.code(
+        &info.code,
+        pinned_as_the_app(),
+        "the app named through a symlink",
     );
 }
 
 #[test]
 fn a_symlink_to_a_different_binary_is_not_the_installed_app() {
+    let c = check("a_symlink_to_a_different_binary_is_not_the_installed_app");
     let h = helpers();
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("Nostromo-link");
     std::os::unix::fs::symlink(&h.unpinned, &link).unwrap();
     let info = verify_helper_at(&h.pinned, &h.pinned, &link);
-    assert_eq!(info.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &info.code,
+        unverified(UnverifiedReason::WrongPath),
+        "a symlink to another binary",
+    );
 }
 
 // ── the directory-swap race ──────────────────────────────────────────────────
@@ -671,6 +816,7 @@ fn swap_loop(a: PathBuf, b: PathBuf, stop: Arc<AtomicBool>) -> std::thread::Join
 #[test]
 fn swapping_the_attackers_directory_with_a_symlink_to_the_installed_app_never_makes_it_the_app() {
     const ATTEMPTS: u32 = 300;
+    let c = check("swapping_the_attackers_directory_with_a_symlink_to_the_installed_app_never_makes_it_the_app");
     let h = helpers();
     let root = tempfile::tempdir().unwrap();
 
@@ -690,15 +836,20 @@ fn swapping_the_attackers_directory_with_a_symlink_to_the_installed_app_never_ma
 
     // Preconditions, so a pass is not vacuous: the installed copy IS accepted at the
     // installed path, and the attacker's copy, standing still, is refused.
+    // (On a host that does not enforce the runtime both are the early refusal, and so is
+    // every inspection of the race: it still never says `Pinned`.)
     let genuine = verify_helper_at(&installed, &installed, &installed);
-    assert_eq!(
-        genuine.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
+    c.code(
+        &genuine.code,
+        pinned_as_the_app(),
+        "precondition: the installed copy",
     );
     let standing_still = verify_helper_at(&attacker, &installed, &installed);
-    assert_eq!(standing_still.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &standing_still.code,
+        unverified(UnverifiedReason::WrongPath),
+        "precondition: the attacker's copy standing still",
+    );
 
     // The race: the attacker's client is connected; the directory it runs from is swapped
     // with the symlink in a tight loop while the daemon inspects it again and again.
@@ -747,17 +898,17 @@ fn swapping_the_attackers_directory_with_a_symlink_to_the_installed_app_never_ma
         pinned, 0,
         "{pinned} of {ATTEMPTS} inspections called the attacker the installed app"
     );
+    let refusal = c.expected_here(unverified(UnverifiedReason::WrongPath));
     assert!(
-        outcomes
-            .iter()
-            .all(|code| *code == unverified(UnverifiedReason::WrongPath)),
-        "every inspection must refuse as WrongPath: {outcomes:?}"
+        outcomes.iter().all(|code| *code == refusal),
+        "every inspection must refuse as {refusal:?}: {outcomes:?}"
     );
 }
 
 #[test]
 #[allow(clippy::redundant_closure)] // `new` is generic over `Into<PathBuf>`; the closure pins the argument type
 fn by_default_the_app_must_run_from_the_installed_applications_path() {
+    let c = check("by_default_the_app_must_run_from_the_installed_applications_path");
     let h = helpers();
     let dir = tempfile::tempdir().unwrap();
     let verifier = MacPeerVerifier::new(dir.path().join(PIN_FILE_NAME));
@@ -770,11 +921,18 @@ fn by_default_the_app_must_run_from_the_installed_applications_path() {
     // A correctly signed and pinned helper that is run from a temp dir (not from
     // /Applications) is not the app: it used to be Pinned wherever it ran.
     let info = inspect_helper(&h.pinned, &h.pinned, |pin| MacPeerVerifier::new(pin));
-    assert_eq!(info.code, unverified(UnverifiedReason::WrongPath));
+    c.code(
+        &info.code,
+        unverified(UnverifiedReason::WrongPath),
+        "pinned code outside /Applications",
+    );
 }
 
 #[test]
 fn a_token_taken_before_an_exec_names_no_code_afterwards_and_a_fresh_one_names_the_new_image() {
+    let c = check(
+        "a_token_taken_before_an_exec_names_no_code_afterwards_and_a_fresh_one_names_the_new_image",
+    );
     let h = helpers();
     let (dir, listener, socket) = listen();
     let pin = OperatorPin::load(&write_pin_for(dir.path(), APP_BUNDLE_ID, &h.pinned)).unwrap();
@@ -812,16 +970,16 @@ fn a_token_taken_before_an_exec_names_no_code_afterwards_and_a_fresh_one_names_t
         unverified(UnverifiedReason::NoSuchCode),
         "the old token must name no running code once the process exec'd"
     );
-    assert_eq!(
-        verify_code(&after, &pin),
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
+    c.code(
+        &verify_code(&after, &pin),
+        pinned_as_the_app(),
+        "after: the exec'd pinned image",
     );
 }
 
 #[test]
 fn a_forked_child_writing_on_the_apps_socket_is_another_peer() {
+    let c = check("a_forked_child_writing_on_the_apps_socket_is_another_peer");
     let h = helpers();
     let (dir, listener, socket) = listen();
     let verifier = MacPeerVerifier::with_app_exe(
@@ -841,11 +999,10 @@ fn a_forked_child_writing_on_the_apps_socket_is_another_peer() {
 
     let accepted = verifier.inspect(stream.as_fd(), true).expect("the app");
     assert_eq!(accepted.pid, helper.pid());
-    assert_eq!(
-        accepted.code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
+    c.code(
+        &accepted.code,
+        pinned_as_the_app(),
+        "the app before the fork",
     );
 
     stream.write_all(b"g").unwrap();
@@ -875,8 +1032,19 @@ fn a_forked_child_writing_on_the_apps_socket_is_another_peer() {
     );
 }
 
+/// The daemon runs this check on the app's `Hello` and again at every answer-time
+/// re-check; the app can't show or answer a decision until it is done. The bound
+/// is the "seconds, not milliseconds" regression line (a check was ~0.4 ms on
+/// both kinds of host): it times `verify_code` alone, its first (cold) call,
+/// never the helper's spawn or signing.
+///
+/// On a host that does not enforce the runtime the refusal comes from the
+/// kernel's status flags, read AFTER the requirement and resource validation,
+/// so the timed work is the same and the bound holds there too; only the
+/// `Pinned` result is out of reach (and reported NOT EXERCISED).
 #[test]
 fn one_code_check_with_resource_validation_takes_well_under_two_seconds() {
+    let c = check("one_code_check_with_resource_validation_takes_well_under_two_seconds");
     let h = helpers();
     let (dir, listener, socket) = listen();
     let pin = OperatorPin::load(&write_pin_for(dir.path(), APP_BUNDLE_ID, &h.pinned)).unwrap();
@@ -904,12 +1072,7 @@ fn one_code_check_with_resource_validation_takes_well_under_two_seconds() {
         first.as_secs_f64() * 1e3,
         second.as_secs_f64() * 1e3
     );
-    assert_eq!(
-        code,
-        CodeIdentity::Pinned {
-            identifier: APP_BUNDLE_ID.to_string()
-        }
-    );
+    c.code(&code, pinned_as_the_app(), "the pinned helper's code");
     assert!(
         first < Duration::from_secs(2),
         "one verify_code took {first:?}"
@@ -925,12 +1088,19 @@ struct LateVerifier {
     inner: MacPeerVerifier,
     delay: Duration,
     reinspects: std::sync::atomic::AtomicUsize,
+    /// The code every `inspect` found, in order.
+    inspected: Mutex<Vec<Option<CodeIdentity>>>,
 }
 
 impl PeerVerifier for LateVerifier {
     fn inspect(&self, fd: std::os::fd::BorrowedFd<'_>, verify_code: bool) -> Option<PeerInfo> {
         std::thread::sleep(self.delay);
-        self.inner.inspect(fd, verify_code)
+        let info = self.inner.inspect(fd, verify_code);
+        self.inspected
+            .lock()
+            .unwrap()
+            .push(info.as_ref().map(|i| i.code.clone()));
+        info
     }
 
     fn reinspect(&self, fd: std::os::fd::BorrowedFd<'_>, accepted: &PeerInfo) -> Option<PeerInfo> {
@@ -964,6 +1134,8 @@ fn parse_frames(mut bytes: &[u8]) -> Vec<ServerMsg> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_buffered_before_execing_the_pinned_app_is_refused_for_lacking_the_nonce() {
+    let c =
+        check("an_answer_buffered_before_execing_the_pinned_app_is_refused_for_lacking_the_nonce");
     let h = helpers();
     let tmp = tempfile::tempdir().unwrap();
     let socket_path = tmp.path().join("d.sock");
@@ -972,6 +1144,7 @@ async fn an_answer_buffered_before_execing_the_pinned_app_is_refused_for_lacking
         inner: MacPeerVerifier::with_app_exe(pin, &h.pinned),
         delay: Duration::from_millis(750),
         reinspects: Default::default(),
+        inspected: Default::default(),
     });
     let decisions = Arc::new(Mutex::new(DecisionRegistry::new()));
     let server = Server::bind(
@@ -1011,6 +1184,7 @@ async fn an_answer_buffered_before_execing_the_pinned_app_is_refused_for_lacking
         client_id: "buffered-attack".into(),
         protocol_version: PROTOCOL_VERSION,
         client_kind: Some("mac_app".into()),
+        client_build: None,
         role: None,
     });
     bytes.extend(frame(&ClientMsg::Subscribe {
@@ -1054,18 +1228,42 @@ async fn an_answer_buffered_before_execing_the_pinned_app_is_refused_for_lacking
 
     // The interesting branch: by the time it was verified the peer WAS the
     // pinned image, so the daemon took it for the operator app...
+    let inspected = verifier.inspected.lock().unwrap().clone();
+    let [Some(code)] = inspected.as_slice() else {
+        panic!("one Hello-time inspection that identified the peer: {inspected:?}");
+    };
     let welcome_nonce = frames.iter().find_map(|m| match m {
         ServerMsg::Welcome { operator_nonce, .. } => Some(operator_nonce.clone()),
         _ => None,
     });
-    assert!(
-        matches!(welcome_nonce, Some(Some(_))),
-        "the exec'd pinned image must have been verified as the operator app (Welcome with a nonce): {frames:?}"
-    );
-    assert!(
-        decisions.lock().unwrap().has_operator(),
-        "it counts as an operator"
-    );
+    match c.code(
+        code,
+        pinned_as_the_app(),
+        "the exec'd pinned image at Hello",
+    ) {
+        Exercised::Yes => {
+            assert!(
+                matches!(welcome_nonce, Some(Some(_))),
+                "the exec'd pinned image must have been verified as the operator app (Welcome with a nonce): {frames:?}"
+            );
+            assert!(
+                decisions.lock().unwrap().has_operator(),
+                "it counts as an operator"
+            );
+        }
+        // On a host that does not enforce the runtime it was refused at Hello: no
+        // operator, no nonce. The refusal of its buffered answer below still holds.
+        Exercised::No => {
+            assert!(
+                matches!(welcome_nonce, Some(None)),
+                "a refused peer is welcomed without a nonce: {frames:?}"
+            );
+            assert!(
+                !decisions.lock().unwrap().has_operator(),
+                "a refused peer is no operator"
+            );
+        }
+    }
 
     // ...and the answer it had buffered is refused all the same: no nonce.
     assert!(

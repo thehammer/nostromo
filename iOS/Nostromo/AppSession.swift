@@ -8,10 +8,16 @@
 //   1. clear the Keychain credential,
 //   2. wipe the store, which empties memory and deletes the cache file,
 //   3. only then show the screen.
+//
+// TLS (T3): the credential carries the primary's pin. The client, the pairing flow, the notification
+// extension and the unpairer all take it from the Keychain item (a pinned pairing is only ever used on
+// `wss://` with that pin). Securing an existing pairing ("Secure this iPhone") is driven by
+// `PairingFlowModel` / `DeviceSecurer`; this session restarts the client on the new token.
 
 import SwiftUI
 import UIKit
 import Combine
+import LocalAuthentication
 import NostromoKit
 
 @MainActor
@@ -31,11 +37,36 @@ final class AppSession: ObservableObject, PairingSideEffects {
     @Published var pendingLink: PairLink?
     /// Set when a pairing link was malformed. Nothing was sent.
     @Published var linkError: String?
+    /// Where an Approval notification or `nostromo://approval` link asked to go, until the Queue tab
+    /// has opened it. Never carries request text: the chat's own card shows that.
+    @Published var approvalChat: ApprovalChatTarget?
+    /// An approval route that asks only for the Queue tab.
+    @Published var approvalQueueRequested = false
+    /// What the pending route was asked for, and when: resolved again when it fires (after a hold).
+    private(set) var approvalHeld: ApprovalRoute.Held?
+    /// True while a tapped approval asks the primary where it waits (up to a few seconds).
+    @Published var approvalOpening = false
+    /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
+    @Published var dismissSheetsTick = 0
+    private var approvalWatch: AnyCancellable?
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
     /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
     /// not reach the server.
     @Published private(set) var forgottenNotice: String?
+    /// The credential as last read (Settings ▸ Connection redraws when the client secures it).
+    @Published private(set) var credentialRevision = 0
+    /// "Securing didn't finish. Scan a new code to try again.": the rotation's new token was refused
+    /// before it worked and the old one was restored.
+    @Published var securingNotice: String?
+    /// A banner asked for Settings ▸ Connection.
+    @Published var connectionSettingsRequested = false
+    /// The primary's `Welcome.features` lists `tls_v1`: a UI hint only, never a pin.
+    @Published private(set) var serverOffersTLS = false
+    /// The server at the address shows another key than the pinned one: Settings ▸ Connection offers
+    /// to secure this device again.
+    @Published private(set) var serverKeyChanged = false
+    private var rotationWatch: AnyCancellable?
 
     let credentials: DeviceCredentialStore
     private let cache: ContentCache
@@ -48,6 +79,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     private var client: WebSocketClient?
     /// The screen locking ends the Act session (`protectedDataWillBecomeUnavailable`).
     private var protectedDataWatch: AnyCancellable?
+    /// Memory pressure: chats not on screen let go of their pictures.
+    private var memoryWatch: AnyCancellable?
     /// The scene phase as last reported, so a store made after it is told too.
     private var lastScenePhase: ScenePhase = .inactive
     private var stateWatch: AnyCancellable?
@@ -67,6 +100,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
         protectedDataWatch = NotificationCenter.default
             .publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
             .sink { [weak self] _ in self?.store?.protectedDataWillBecomeUnavailable() }
+        memoryWatch = NotificationCenter.default
+            .publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in self?.store?.memoryPressure() }
         launch()
     }
 
@@ -93,7 +129,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     }
 
     private func startPaired(credential: DeviceCredential, address: String, port: UInt16) {
-        let client = WebSocketClient(host: address, port: port, credential: credential)
+        // The client reads the Keychain item for every attempt: after a rotation (or a 4002) it uses
+        // the current token, and a pinned credential only ever connects `wss://` with its pin.
+        let client = WebSocketClient(host: address, port: port, credential: credential, credentialStore: credentials)
         let credentials = self.credentials
         let store = DaemonStore(client: client, cache: cache, chatCache: chatCache,
                                 actCredential: { credentials.load() }, actDrafts: actDrafts)
@@ -104,12 +142,28 @@ final class AppSession: ObservableObject, PairingSideEffects {
         // from the App Group (never a token), and runs only for a device that says it has it.
         let shared = SharedPushState.app
         shared.address = SharedPushState.Address(host: address, port: port)
-        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true), shared: shared)
+        let push = PushModel(transport: client, capabilities: PushCapabilitiesWire(nse: true, approvals: true), shared: shared)
         self.push = push
         PushCoordinator.shared.model = push
+        approvalWatch = push.$approvalTapped.compactMap { $0 }.sink { [weak self, weak push] payload in
+            push?.approvalTapped = nil
+            Task { await self?.routeApproval(payload) }
+        }
         stateWatch = client.$state.sink { [weak self] state in
+            if case .serverKeyChanged = state { self?.serverKeyChanged = true }
+            else if state == .connected { self?.serverKeyChanged = false }
             if case .notPaired = state { self?.handleNotPaired() }
         }
+        rotationWatch = client.$credentialRevision.combineLatest(client.$securingDidNotFinish, client.$serverFeatures)
+            .sink { [weak self, weak client] _, didNotFinish, features in
+                guard let self else { return }
+                self.credentialRevision += 1
+                self.serverOffersTLS = features.contains("tls_v1")
+                if didNotFinish {
+                    self.securingNotice = SecurityCopy.securingDidNotFinish
+                    client?.acknowledgeSecuringNotice()
+                }
+            }
         phase = .paired
         client.start()
     }
@@ -127,6 +181,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         PushCoordinator.shared.reset()
         client = nil
         stateWatch = nil
+        rotationWatch = nil
         phase = .noLongerPaired            // 3. the screen
     }
 
@@ -165,6 +220,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     var credential: DeviceCredential? { credentials.load() }
     var serverAddress: String { ConnectionSettings.lastAddress ?? "" }
+    var serverPort: UInt16 { ConnectionSettings.webSocketPort }
 
     /// Changing the address keeps the pairing; the same credential reconnects there (PRD-AC33). If
     /// the new address answers "not paired", `handleNotPaired` takes it from there.
@@ -191,6 +247,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
         PushCoordinator.shared.reset()
         client = nil
         stateWatch = nil
+        rotationWatch = nil
         forgottenNotice = reached ? nil : PairingCopy.forgotten(kind: kindName)
         phase = .unpaired
     }
@@ -210,9 +267,11 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     // MARK: - Pairing
 
+    /// Pairing is TLS only: every pairing socket is pinned to the key from the QR's `fp` or the key the
+    /// operator compared.
     func makePairingModel() -> PairingFlowModel {
-        PairingFlowModel(kind: kind, credentials: credentials, effects: self) { address, port in
-            PairingClient(host: address, port: port)
+        PairingFlowModel(kind: kind, credentials: credentials, effects: self) { address, port, pin in
+            PairingClient(host: address, port: port, pin: pin)
         }
     }
 
@@ -220,6 +279,14 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// shows an error and sends nothing (PRD-AC6, W11-11).
     func handle(url: URL) {
         guard url.scheme?.lowercased() == "nostromo" else { return }
+        if url.host?.lowercased() == "approval" {
+            // A malformed approval link does nothing; a good one only names where to look.
+            if let link = ApprovalLink.parse(url) {
+                let request = ApprovalRoute.Request.link(link)
+                open(request.resolve(context: approvalContext()), request: request)
+            }
+            return
+        }
         switch PairLink.parse(url) {
         case .success(let link):
             linkError = nil
@@ -228,6 +295,66 @@ final class AppSession: ObservableObject, PairingSideEffects {
             pendingLink = nil
             linkError = "That isn't a valid Nostromo pairing link."
         }
+    }
+
+    /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
+    /// then open that session's chat on that host or the Queue tab. A host the phone does not know (yet)
+    /// gets a few seconds to appear; after that the item sheet says the machines are unreachable. The
+    /// route NEVER falls back to the primary's own chat. `approvalOpening` is the "Opening…" state.
+    func routeApproval(_ payload: PushPayload) async {
+        approvalOpening = true
+        defer { approvalOpening = false }
+        var detail: PushDetailWire?
+        if !payload.resolved, let address = SharedPushState.app.address, let credential = credentials.load() {
+            // The credential's current token and pin, read now: pinned `wss://` for a secured pairing.
+            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
+            detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
+        }
+        // The host (and the session the primary named) get a few seconds to appear in the store.
+        var route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
+        var waits = 0
+        while !payload.resolved, store != nil, waits < 12,
+              route == .unavailable || ApprovalRoute.awaitsNamedTag(payload: payload, detail: detail, context: approvalContext()) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
+            waits += 1
+        }
+        if route == .unavailable {
+            push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
+        } else {
+            open(route, request: .notification(payload, detail))
+        }
+    }
+
+    private func open(_ route: ApprovalRoute, request: ApprovalRoute.Request) {
+        approvalHeld = ApprovalRoute.Held(request: request, since: Date())
+        switch route {
+        case .chat(let host, let tag):
+            approvalChat = ApprovalChatTarget(host: host, tag: tag)
+        case .queue:
+            approvalQueueRequested = true
+        case .unavailable:
+            linkError = store == nil ? "Pair this phone first." : "Your machines are unreachable."
+        }
+    }
+
+    /// What the store knows, as `ApprovalRoute.Context.make` filters it to what a person could open by hand.
+    func approvalContext() -> ApprovalRoute.Context {
+        guard let store else { return ApprovalRoute.Context(waiting: [], connected: false) }
+        let rows = store.mergedQueue(primaryName: HostNames.primary).compactMap { row -> (host: String?, tag: String)? in
+            guard row.kind == .approval, let tag = row.tag else { return nil }
+            return (row.host, tag)
+        }
+        return ApprovalRoute.Context.make(hosts: store.hostEntries(primaryName: HostNames.primary), approvalRows: rows,
+                                          hostedFocuses: store.hostedFocuses,
+                                          connected: store.connectionState == .connected)
+    }
+
+    /// The route to open now: the held request resolved again against the store as it is NOW; nil (and
+    /// nothing opens) when the hold outlived its lifetime. Clears the pending route either way.
+    func takeApprovalRoute() -> ApprovalRoute? {
+        defer { approvalHeld = nil; approvalChat = nil; approvalQueueRequested = false }
+        return approvalHeld?.fire(now: Date(), context: approvalContext())
     }
 
     func dismissSuccess() { successName = nil }
@@ -246,6 +373,26 @@ final class AppSession: ObservableObject, PairingSideEffects {
     func unpairFromOldServer(address: String, port: UInt16, credential: DeviceCredential) async {
         _ = await DeviceUnpairer.unpair(host: address, port: port, credential: credential)
     }
+
+    /// An Act device signs the rotation with its Act key (one Face ID prompt); a View-only one sends no
+    /// proof.
+    var rotationSigner: RotationSigner? {
+        guard let store, store.deviceActStore.tier == .act else { return nil }
+        return ActRotationSigner(session: store.actSession, reason: SecurityCopy.faceIDReason(kind: kindName))
+    }
+
+    /// The pairing was secured (the new token is saved): reconnect with it, at the code's address.
+    func didSecure(address: String, port: UInt16) {
+        if address != serverAddress || port != serverPort {
+            changeAddress(to: address, port: port)
+        }
+        client?.stop()
+        client?.start()
+        credentialRevision += 1
+    }
+
+    /// A banner's Settings button.
+    func openConnectionSettings() { connectionSettingsRequested = true }
 
     func didPair(_ credential: DeviceCredential, address: String, port: UInt16) {
         client?.stop()
@@ -266,4 +413,26 @@ final class AppSession: ObservableObject, PairingSideEffects {
             self?.successName = nil
         }
     }
+}
+
+/// Signs the rotation bytes once with the Act key: a fresh Face ID prompt, never the open session's.
+struct ActRotationSigner: RotationSigner {
+    let session: ActSession
+    let reason: String
+
+    @MainActor func sign(_ bytes: Data) async -> Data? {
+        guard let context = await session.authenticateForAllow(reason: reason) else { return nil }
+        defer { context.invalidate() }
+        return try? session.signer(with: context)?.sign(bytes)
+    }
+}
+
+/// Where an approval route opens: a session's chat on a personal satellite, always as that host's
+/// hosted chat (never the primary's, whose tags can collide).
+struct ApprovalChatTarget: Hashable {
+    let host: String
+    let tag: String
+    /// The focus's name when the opener knows it (the screenshot offer's destination), else the chat
+    /// finds one from the Queue's rows.
+    var label: String? = nil
 }

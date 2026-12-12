@@ -218,6 +218,7 @@ async fn the_extensions_sequence_is_answered_with_the_line_for_a_personal_host_i
         waiting,
         text,
         host,
+        ..
     } = reply
     else {
         unreachable!()

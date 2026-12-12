@@ -31,7 +31,9 @@ use nostromo::ipc::act::{
 };
 use nostromo::ipc::codec::{read_frame, write_frame};
 use nostromo::ipc::decisions::DecisionRegistry;
+use nostromo::ipc::device_hub::{Dispatched, SenderGuard};
 use nostromo::ipc::devices::{DeviceKind, DeviceSummary, Egress, RevokedBy, SatelliteAdmin};
+use nostromo::ipc::peer::PeerTrust;
 use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
 use nostromo::ipc::protocol::{ClientMsg, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
@@ -43,6 +45,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -78,6 +81,7 @@ fn setup_for(
             publish_topics: None,
             device_admin: local,
             share_transcripts: true,
+            pin: None,
         },
         phi_repos: vec!["admin-portal".into(), "referral-monitor".into()],
     }
@@ -659,6 +663,7 @@ impl RawSat {
                 client_id: format!("raw-{host}"),
                 protocol_version: PROTOCOL_VERSION,
                 client_kind: None,
+                client_build: None,
                 role: Some(HelloRole::Satellite {
                     host: host.to_string(),
                     egress,
@@ -1447,6 +1452,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
         fake.send(&UplinkFrame::Request {
             id: format!("forged{i}"),
             device_id: None,
+            replay_end: false,
             msg: ClientMsg::DeviceActAccept {
                 request_id: "r".into(),
                 device_id: "dev_crafted".into(),
@@ -1460,6 +1466,7 @@ async fn a_primary_cannot_accept_a_device_for_its_satellites_human() {
     fake.send(&UplinkFrame::Request {
         id: "read1".into(),
         device_id: None,
+        replay_end: false,
         msg: ClientMsg::SessionList { host: None },
     });
     fake.wait_for("the answer to the read", |f| {
@@ -3109,6 +3116,10 @@ fn stub_device(tier: ActTier) -> DeviceSummary {
     DeviceSummary {
         tier: Some(tier),
         act_key_fingerprint: None,
+        last_transport: None,
+        token_secured: false,
+        old_token_seen_at: None,
+        client_build: None,
         id: "dev_stub".into(),
         name: "Phone".into(),
         kind: DeviceKind::Iphone,
@@ -3231,4 +3242,248 @@ async fn a_contest_about_another_device_does_not_become_this_raises_reason() {
         "{}",
         printed.text()
     );
+}
+
+// ── an Apple Watch is raised to Act as a phone is ─────────────────────────────
+//
+// A watch cannot open a WebSocket, so its half of the grant is driven at the
+// hub: what the hub sends the watch arrives on a channel, and the watch's
+// confirm is handed to the hub as the paired peer it would be.
+
+struct Watch {
+    id: String,
+    name: String,
+    frames: mpsc::UnboundedReceiver<ServerMsg>,
+    _guard: SenderGuard,
+}
+
+impl Watch {
+    fn new(primary: &Rig) -> Watch {
+        let r = primary
+            .registry
+            .redeem("Rivera Watch", DeviceKind::Watch, None, None)
+            .expect("a watch record");
+        let (tx, frames) = mpsc::unbounded_channel();
+        let guard = primary.hub.attach_sender(&r.device_id, tx);
+        Watch {
+            id: r.device_id,
+            name: r.name,
+            frames,
+            _guard: guard,
+        }
+    }
+
+    async fn next(&mut self, what: &str, pred: impl Fn(&ServerMsg) -> bool) -> ServerMsg {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let m = self.frames.recv().await.expect("the hub kept the channel");
+                if pred(&m) {
+                    return m;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {what}"))
+    }
+
+    async fn offer(&mut self) -> Offer {
+        match self
+            .next("the Act offer", |m| {
+                matches!(m, ServerMsg::DeviceActOffer { .. })
+            })
+            .await
+        {
+            ServerMsg::DeviceActOffer {
+                grant_id,
+                challenge,
+                expires_at,
+            } => Offer {
+                grant_id,
+                challenge,
+                expires_at,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    async fn state(&mut self, what: &str, pred: impl Fn(&State) -> bool) -> State {
+        let m = self
+            .next(what, |m| as_state(m).is_some_and(|s| pred(&s)))
+            .await;
+        as_state(&m).unwrap()
+    }
+
+    /// The watch's confirm, as the hub gets it from the paired peer.
+    fn confirm(&self, primary: &Rig, key: &DeviceKey, offer: &Offer) {
+        let sig = key.proof_for(&self.id, &offer.grant_id, &offer.challenge);
+        let (reply, _unread) = mpsc::unbounded_channel();
+        let done = primary.hub.act_dispatch(
+            &ClientMsg::DeviceActConfirm {
+                grant_id: offer.grant_id.clone(),
+                public_key: key.public_b64(),
+                signature: sig,
+            },
+            PeerTrust::Paired,
+            Some(&self.id),
+            "watch-conn",
+            &reply,
+        );
+        assert_eq!(done, Dispatched::Handled);
+    }
+}
+
+async fn raise_device(admin: &mut Conn, device: &str) -> String {
+    let rid = request_id();
+    admin
+        .send(&ClientMsg::DeviceSetTier {
+            request_id: rid.clone(),
+            device: device.to_string(),
+            tier: ActTierChange::Act,
+        })
+        .await;
+    rid
+}
+
+#[tokio::test]
+async fn a_watch_raised_by_name_or_by_id_is_offered_the_grant_for_ten_minutes() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut watch = Watch::new(&primary);
+
+    for (how, device) in [("by name", watch.name.clone()), ("by id", watch.id.clone())] {
+        raise_device(&mut admin, &device).await;
+        let offer = watch.offer().await;
+        let left = offer.expires_at - chrono::Utc::now();
+        assert!(
+            left > chrono::Duration::minutes(9) && left <= chrono::Duration::minutes(10),
+            "{how}: a raise waits ten minutes for the device, not {left}"
+        );
+        watch.state("pending", |s| s.tier == ActTier::Pending).await;
+        let (tier, _, _) = listed(&mut admin, &watch.id).await;
+        assert_eq!(tier, Some(ActTier::Pending), "{how}");
+        withdraw(&mut admin, &watch.id).await;
+        watch.state("Watch", |s| s.tier == ActTier::Watch).await;
+    }
+    // Neither raise was refused as "not a device".
+    admin.sync().await;
+    assert!(
+        admin
+            .take_all()
+            .iter()
+            .all(|m| refusal(m) != Some("not_a_device")),
+        "a watch is a device that may hold Act"
+    );
+}
+
+#[tokio::test]
+async fn a_watch_that_confirms_with_its_key_is_on_act_and_the_roster_says_it_is_a_watch() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut watch = Watch::new(&primary);
+    let key = DeviceKey::new();
+
+    raise_device(&mut admin, &watch.id).await;
+    let offer = watch.offer().await;
+    assert!(
+        primary.registry.act_roster().is_empty(),
+        "a raise grants nothing"
+    );
+    watch.confirm(&primary, &key, &offer);
+
+    let acted = watch.state("Act", |s| s.tier == ActTier::Act).await;
+    assert_eq!(acted.key_id, Some(key.key_id()));
+    let (tier, fingerprint, revoked) = listed(&mut admin, &watch.id).await;
+    assert_eq!(tier, Some(ActTier::Act));
+    assert_eq!(fingerprint, Some(key.fingerprint()));
+    assert!(!revoked);
+    let (devices, _) = admin.device_list().await;
+    assert_eq!(
+        devices.iter().find(|d| d.id == watch.id).map(|d| d.kind),
+        Some(DeviceKind::Watch)
+    );
+    let roster = primary.registry.act_roster();
+    assert_eq!(roster.len(), 1, "{roster:?}");
+    assert_eq!(roster[0].device_id, watch.id);
+    assert_eq!(roster[0].kind, DeviceKind::Watch);
+    assert_eq!(roster[0].key_id, key.key_id());
+    assert!(record_holds_act(&primary, &watch.id));
+}
+
+#[tokio::test]
+async fn a_second_different_key_on_a_watch_voids_the_grant() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut watch = Watch::new(&primary);
+    let (first, second) = (DeviceKey::new(), DeviceKey::new());
+
+    raise_device(&mut admin, &watch.id).await;
+    let offer = watch.offer().await;
+    watch.confirm(&primary, &first, &offer);
+    watch.state("Act", |s| s.tier == ActTier::Act).await;
+
+    watch.confirm(&primary, &second, &offer);
+    let voided = watch
+        .state("the contest", |s| s.alert == Some(ActAlert::Contested))
+        .await;
+    assert_eq!((voided.tier, voided.key_id), (ActTier::Watch, None));
+    assert!(primary.registry.act_roster().is_empty());
+    assert!(!record_holds_act(&primary, &watch.id));
+    let (tier, fingerprint, _) = listed(&mut admin, &watch.id).await;
+    assert_eq!((tier, fingerprint), (Some(ActTier::Watch), None));
+}
+
+#[tokio::test]
+async fn withdrawing_or_revoking_a_watch_on_act_takes_it_off_the_roster() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let mut withdrawn = Watch::new(&primary);
+    let mut revoked = Watch::new(&primary);
+    let key = DeviceKey::new();
+
+    for watch in [&mut withdrawn, &mut revoked] {
+        raise_device(&mut admin, &watch.id).await;
+        let offer = watch.offer().await;
+        watch.confirm(&primary, &key, &offer);
+        watch.state("Act", |s| s.tier == ActTier::Act).await;
+    }
+    assert_eq!(primary.registry.act_roster().len(), 2);
+
+    withdraw(&mut admin, &withdrawn.id).await;
+    withdrawn.state("Watch", |s| s.tier == ActTier::Watch).await;
+    let ids: Vec<String> = primary
+        .registry
+        .act_roster()
+        .into_iter()
+        .map(|e| e.device_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![revoked.id.clone()],
+        "only the other watch is left"
+    );
+    assert!(!record_holds_act(&primary, &withdrawn.id));
+
+    let answer = admin.revoke(&revoked.id).await;
+    assert!(
+        matches!(answer, ServerMsg::DeviceRevoked { .. }),
+        "{answer:?}"
+    );
+    assert!(primary.registry.act_roster().is_empty());
+    let (tier, fingerprint, is_revoked) = listed(&mut admin, &revoked.id).await;
+    assert!(is_revoked);
+    assert_ne!(tier, Some(ActTier::Act));
+    assert_eq!(fingerprint, None);
+    assert!(!record_holds_act(&primary, &revoked.id));
+}
+
+#[tokio::test]
+async fn a_watch_raise_that_is_never_confirmed_grants_nothing() {
+    let primary = Rig::new().await;
+    let mut admin = primary.unix(vec![Topic::Devices], false).await;
+    let watch = Watch::new(&primary);
+    raise_device(&mut admin, &watch.id).await;
+    let (tier, fingerprint, _) = listed(&mut admin, &watch.id).await;
+    assert_eq!((tier, fingerprint), (Some(ActTier::Pending), None));
+    assert!(primary.registry.act_roster().is_empty());
+    assert!(!record_holds_act(&primary, &watch.id));
 }

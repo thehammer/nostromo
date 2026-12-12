@@ -18,8 +18,6 @@
 
 #![recursion_limit = "512"]
 
-use nostromo::data::fred_calendar::CalendarSnapshot;
-use nostromo::data::fred_mailbox::MailboxSnapshot;
 use nostromo::data::teri_todos::TeriTodosSnapshot;
 use nostromo::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
 use nostromo::ipc::peer::{
@@ -716,10 +714,29 @@ fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
         ),
         (
             "fred_state",
-            ServerMsg::FredState {
-                mailbox: MailboxSnapshot::default(),
-                calendar: CalendarSnapshot::default(),
-            },
+            // Fred content in every new place it can appear: a row's title,
+            // sender, account, links, and an account label in a source status.
+            frame(json!({
+                "type": "fred_state",
+                "mailbox": {"generated_at": null, "unread_count": 1, "items": [], "stale": false, "error": null},
+                "calendar": {"events": [], "next": null, "sweater": "sage", "stale": false, "error": null},
+                "needs_you": {
+                    "rows": [{
+                        "id": "mail:1", "source": "mail", "kind": "unread_mail",
+                        "title": mk("needs_you_title"), "from": mk("needs_you_from"),
+                        "at": "2026-12-10T15:00:00Z", "account": mk("needs_you_account"),
+                        "web_link": mk("needs_you_link"), "join_url": mk("needs_you_join"),
+                        "dimmed": false
+                    }],
+                    "count": 1, "summary": "has_items",
+                    "worst": {"source": "mail", "state": "stale", "failing_accounts": [mk("worst_account")], "has_data": true}
+                },
+                "sources": [{
+                    "source": "calendar", "state": "stale",
+                    "checked_at": "2026-12-10T14:55:00Z",
+                    "failing_accounts": [mk("sources_account")], "has_data": true
+                }]
+            })),
         ),
         (
             "work_source_status",
@@ -987,8 +1004,12 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // `keep_awake_state` (LocalOnly, dropped too), then the two
         // device-sharing frames (the result of a verb and the state:
         // LocalOnly, dropped too), then the approval card and the approvals
-        // switch's state (never published)
-        140,
+        // switch's state (never published), then `device_watch_pairing` (a
+        // phone's own reply: never published), then `device_token_rotated`
+        // (a connection's own new token: never published), then
+        // `uplink_security_state` (a satellite's own link, to its own Mac:
+        // never published)
+        143,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -1264,6 +1285,40 @@ fn personal_egress_teri_fred_and_work_frames_are_withheld_from_a_network_peer() 
             "{name} to a local peer"
         );
     }
+}
+
+/// The planted markers really are in the Fred frame, so "withheld" above is not
+/// vacuous: the Needs-you rows, the worst source and each source status all
+/// carry Fred content or account labels.
+#[test]
+fn the_fred_frame_carries_markers_in_needs_you_and_sources_and_none_leave() {
+    let (_, msg) = dropped_frames()
+        .into_iter()
+        .find(|(n, _)| *n == "fred_state")
+        .unwrap();
+    let json = json_of(&msg);
+    for field in [
+        "needs_you_title",
+        "needs_you_from",
+        "needs_you_account",
+        "needs_you_link",
+        "needs_you_join",
+        "worst_account",
+        "sources_account",
+    ] {
+        assert!(json.contains(&mk(field)), "{field} is planted: {json}");
+    }
+    let tags = SensitiveTags::in_memory();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired] {
+        assert!(
+            outbound(trust, msg.clone(), &tags).is_none(),
+            "no Fred frame reaches a network peer"
+        );
+    }
+    assert!(
+        redact_for_uplink_metadata(msg, &KEY).is_none(),
+        "no Fred frame is published by a satellite"
+    );
 }
 
 #[test]

@@ -50,7 +50,8 @@ Every new enum has `#[serde(other)] Unknown`. The committed fixtures are `tests/
 * **New refusals:** `approvals_off`, `request_changed`, `timed_out`, `deny_only`, `not_pending`; a phone clock more than
   10 s behind the card's creation is the existing `clock_skew`.
 * **`deny_only` kinds on the card:** `too_long`, `hidden_characters`, `secret`, `settings_write` (new in the Perri
-  round), `stays_on_host`, `remote_command`, plus `unknown` for a kind a newer daemon adds.
+  round), `stays_on_host`, `remote_command`, `wrist_limit` (a watch's card only), plus `unknown` for a kind a newer
+  daemon adds.
 * **Switch (operator app only):** `device_approvals_set { request_id, enabled, operator_nonce }`,
   `device_approvals_get { request_id }`, answered and broadcast to the operator app's connections as
   `device_approvals_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted**
@@ -156,6 +157,7 @@ why, for (precedence in this order, `src/approvals/device.rs`):
 | `settings_write` | the **target** is Claude's or Nostromo's own configuration, whatever reason Claude Code gave (also a `settings_write` reason): a Write, Edit, MultiEdit or NotebookEdit whose path (normalised: `~`, `$HOME`, relative to the session's cwd, `.` and `..` resolved lexically, case-insensitive) has a `.claude` or `.nostromo` component, or is `~/.claude.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.mcp.json`, or Nostromo's `config.toml`; for Bash, any command that names such a path at all (also in a redirection, `tee`, `cp`, `mv`, `sed -i`, `install`, `ln`, a quote-split name, or a glob that could match one), or that runs from inside such a folder. One Allow here could write an allow-everything rule, so it never leaves the Mac |
 | `stays_on_host` | a safety-check prompt, `dangerouslyDisableSandbox` set on a Bash command, or a tool that needs Claude Code's own interface (`ExitPlanMode`, any `AskUserQuestion` that reaches here) |
 | `remote_command` | a remote or production command (see the table below) |
+| `wrist_limit` | **a watch only**, after every reason above (a request the phone would mark keeps that reason on the watch): a tool not on the watch's allow-list (`WATCH_ALLOWABLE_TOOLS`, today exactly `Bash`; so every file write or edit, every MCP tool, any tool added later and any other spelling or casing of a name); an `rm` / `rmdir` / `mv` preview; a command (the display reassembled) that is not exactly one line or is over 120 Unicode scalars; or more than 280 Unicode scalars in the display's text (each line's original text, as the digest hashes it), the working folder and every extra's name and value together. One rule function, run on the request by the host and again on the card by the primary before a watch is given it (see "Mixed versions" in [device-watch.md](device-watch.md#mixed-versions)). The full text is sent (`text_omitted` is false); the words "Too long for your watch" belong to the watch app |
 
 ### The remote-command rule is best effort
 
@@ -176,8 +178,10 @@ The `settings_write` Bash rule is best effort in the same way: a path assembled 
 (`d=.cla; d=${d}ude; echo x > $d/settings.json`) is not seen. The card shows the exact text, and the Mac's own
 guards still apply.
 
-A watch row will show less than a phone does; slice 1 has no watch cards, and `deny_only_for` for a watch device
-returns `too_long` for everything.
+A watch holding Act is sent the same cards as a phone, judged by `deny_only_for(Watch, …)`: the phone's table, then
+the wrist row. Its answers arrive over the watch's HTTP path ([device-watch.md](device-watch.md)) and are the same
+signed verb, checked the same way on the satellite (the answer-time check runs `deny_only_for` with the device's kind
+from the satellite's own record, so a watch's Allow for a wrist-limited card is refused `deny_only`).
 
 ## The card digest
 
@@ -215,10 +219,96 @@ When a device answers, the Mac card resolves in place to "Allowed from <device> 
 the Approvals log's Outcome column names the device. Any other outcome with a device name drops the name. A Mac
 click that loses the race reads "Already allowed from <device>" / "Already denied from <device>".
 
+## Push
+
+Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-relay.md](prds/push-relay.md),
+"Approval request") notifies a phone when a request it could answer is waiting, so it need not have the app open.
+
+* **When (D1).** Only for a **satellite** session whose focus-level gate is open (steps 1, 2 and 4 to 6 above:
+  personal, the switch on, attachable, the per-focus switch on, not network-steered) with a request held, and only
+  to a device for which step 3 holds on the primary: it holds Act now and the host's last acceptance report accepts
+  it (the router's own card rule, `HubApprovalEligibility` in `src/ipc/device_hub.rs`), and the host publishes the
+  session under its real tag right now. A request no device could answer (switch off, kept, protected, work host,
+  not accepted, a session on the primary) pushes nothing: it stays red on the Mac and a "Needs you" row in the
+  Queue. A Deny-only request pushes the same (D3): the engine never learns which requests are Deny-only.
+* **What it says (D2).** `Approval · <host>[ · <repo>]` / `<Agent> is waiting for your approval[ · <n> requests]`
+  (`<n>` ≥ 2, the count when sent); withdrawn in place, silently, as `<Agent> no longer needs you`. The agent is the
+  fixed set (else *A session*); the repository only under the personal-host, non-work-owner rule. No tool, tool
+  kind, command, path, working directory, card id, stall id, nonce, digest or tag can be expressed
+  (`vocab::conforms`).
+* **The facts on the uplink copy.** A personal satellite's uplink stamps four optional fields on its copy of
+  `approval_pending` after the forwarder shaped it: `devices_may_answer` (`focus_approvals_open` is open and the
+  count is above zero; the **same** function `device_approval_gate` calls, so there is one rule), and, only with it,
+  `agent_class`, `repo`, `repo_owner` (the focus's `origin` remote, read locally). The Mac's own broadcast is
+  unchanged. The value follows the gate without a new request: every held count is judged again every 3 s
+  (`APPROVAL_RECHECK`) and re-sent when its facts change; a reconnect replays it as the gate is now; a session that
+  was kept or marked while a request was held is told `count: 0` once it may be published again. A work satellite
+  never stamps them or re-checks them (its metadata copy is rebuilt field by field; its tags are pseudonymous, so a re-check would re-send every 3 s). A project path whose `git` remote could not be read is asked again after 60 s.
+* **Who strips them.** The primary's ingest check refuses an `approval_pending` whose facts are inconsistent (a fact
+  without `devices_may_answer`, `devices_may_answer` with nothing held, a repository or owner out of shape) from any
+  host, drops them from a work host's frame, and keeps them only for a personal host. `peer::outbound` removes them
+  for **every** peer trust, so no phone or Mac is ever sent them; only the in-process push engine, which reads the
+  broadcast channel, sees them.
+* **Eligibility per device.** One item per session. It is pushed, listed in `push_waiting` and counted in the badge
+  only for a device that registered `capabilities.approvals` (an older phone cannot decode the kind), has the
+  "Approvals" kind switch on (D6, default on) and passes the eligibility above. One filter feeds all three, so they
+  always agree.
+* **Timing (D4).** Due 30 s after the session's first held request (`[push] approval_grace_secs`); answered at the Mac
+  in that time, nothing is sent. Time-sensitive, priority 10, expiring 15 min after sending (`APPROVAL_TIMEOUT`).
+  Never coalesced, never counted toward a burst; held by quiet hours and counted in the Summaries (the passive "is
+  waiting" restore update below is not an alert: it goes out in quiet hours too, silent like a withdrawal). Nothing is
+  sent to a device attached to the session with cards (its end corrects only the badge; a restore update waits until
+  it detaches, see below). A re-ask within 2 min of the
+  session's last audible alert is passive. The collapse id stays the session's for 10 min after its item ends, so a
+  re-ask replaces its own notification. `mutable_content` is always false: the extension never runs for it. Already
+  waiting when the engine first heard from the host (10 s, a restart or a reconnect): counted, not pushed (D8).
+* **Episodes and reconnects.** A request is an *episode*: the session plus its start time. A device is alerted at most
+  once per episode, whatever happens to the host's uplink in between; a genuinely new request (a new start) follows the
+  30 s grace and the 2-minute quiet re-ask. While the host's uplink is down, or up but not yet settled (its Act report
+  and its published tags not yet back), whether a device may be told is *unknown, not no*: a notification already sent
+  is left as it is, nothing is posted, and the item stays in the badge, for at most 10 minutes (the engine forgets a
+  silent host after the same time). Past that the notification is withdrawn once, passively. If the host returns and
+  the request still waits, nothing is sent; if it is gone, one passive withdrawal. An item that comes back after being
+  withdrawn (the host stayed connected; see below) is restored by one passive in-place update (a host forgotten for
+  10 minutes is "first heard" again: D8). A real
+  withdrawal with the host connected (answered, switch off, session kept, acceptance removed) is sent at once.
+  The one ceiling, in `DeviceSchedule` (`schedule::Budget`): per approval session, at most 4 *badge-only corrections* per
+  10 minutes, and 24 per device. It never counts a new request's own announcement: every genuinely new waiting request
+  the phone could answer gets exactly one post (audible after the 30 s grace, or the silent in-place update for a re-ask
+  within 2 minutes), however many came before. A flap cannot produce one (a reconnect sends a request the phone was told
+  about straight to "counted"), and genuine re-asks are bounded by the 30 s grace (about two a minute per session at
+  most). Eligibility that flaps while connected is bounded by the cap on the corrections it causes, which genuine new
+  requests never reach. A request is marked told only when its post is handed to the publisher; if it cannot be (nothing
+  to render) it stays untold and is retried at the next evaluation, and its end is then a badge-only correction, never
+  "no longer needs you". A withdrawal of a delivered notification is not counted (an answered request must always
+  clear the lock screen). **A request that returns after its notification was withdrawn** (kept then shared again,
+  acceptance removed then restored; the phone's own Approvals kind switch off then on; the Mac's "Approvals from devices"
+  switch, the session's device switch or network steering off then on, for as long as the request is still held, up to the
+  10-minute memory) gets ONE passive in-place update, "<Agent> is waiting for
+  your approval" (no sound), so the lock screen and the badge are true again: at most one per (request, withdrawal)
+  pair, counted in the badge-correction budget. The Mac's switches keep the request's start while the session still
+  holds a request (the count ends the episode only when it reaches 0), so the return is the same request, never a
+  second audible alert. The update is not sent to a device attached to that session with cards (the card on screen
+  already says it); if the request still waits when the device detaches, the one update is sent then. With the budget spent the update waits until the request has stayed
+  back for 30 s, so a fast flap posts nothing more and the last post is true once it stops (shared: "is waiting";
+  kept: "no longer needs you"); in between, the lock screen may be wrong for at most 30 s. After 10 minutes absent
+  the memory of the alert is gone and the returning request is new: a second time-sensitive alert.
+* **`host_settled`.** It needs the host's acceptance report. A personal satellite answers every roster with a report
+  (empty when no device is accepted), so it settles on connecting. One with no acceptances store never reports and
+  never settles: harmless for pushes (no device is accepted there), and it holds only its own items, never another
+  host's.
+* **The tag in `push_detail`.** `push_detail` for an approval item never carries text; it carries the session's
+  `tag` only to a device that may answer it; to a device that may not be told about the item, it answers like a stale reference (not waiting), as `push_waiting` does; so the phone's app can open that chat after a tap. The tag never goes to
+  the relay or into a log line at INFO or above.
+* **What never leaves.** Request text, tool, command, path, cwd, card, stall, nonce, digest: none reaches a relay
+  body, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames
+  (`tests/push_approval_privacy.rs`).
+
 ## Threat notes
 
-* The phone to primary hop is plain `ws://` with a bearer token (D8). A party that can read LAN traffic can read a
-  card, as it can read transcripts today. It **cannot** forge an Allow: the satellite checks the Secure Enclave
+* The phone to primary hop is `wss://` pinned to the daemon's key once the phone is secured, and plain `ws://`
+  with a bearer token until then or for an older app (D8; see [device-tls.md](device-tls.md)). A party that can
+  read LAN traffic can read a card sent over plain `ws://`, as it can read transcripts there. It **cannot** forge an Allow: the satellite checks the Secure Enclave
   signature against the key it pinned when its human accepted the device. Per-Allow Face ID is enforced by the phone
   app; the Mac cannot verify it beyond the key's own `.userPresence` policy.
 * The satellite trusts the primary's `device_id` on a routed attach only to decide whether to **show** a card (a
@@ -239,3 +329,5 @@ click that loses the race reads "Already allowed from <device>" / "Already denie
 Install the daemon on the primary (Tokyo) and on the satellites (Kobe, Sendai). With the switch **off** nothing
 changes. An older app never sets `approval_cards` and sees what it saw; an older primary does not pass the flag on,
 so a newer satellite sends it no card; an older satellite refuses the new verb.
+
+See also [Apple Watch devices](device-watch.md): a watch may hold Act and answer the requests that fit a wrist.

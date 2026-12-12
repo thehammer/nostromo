@@ -48,6 +48,23 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=NOSTROMO_GIT_COMMIT={commit}");
 
+    // The commit's date in UTC (`YYYY-MM-DD`), or "unknown".
+    println!("cargo:rerun-if-env-changed=NOSTROMO_GIT_DATE");
+    let date = std::env::var("NOSTROMO_GIT_DATE")
+        .ok()
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            let out = Command::new("git")
+                .env("TZ", "UTC")
+                .args(["log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%d"])
+                .output()
+                .ok()?;
+            let d = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (out.status.success() && d.len() == 10).then_some(d)
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=NOSTROMO_GIT_DATE={date}");
+
     // Watch what moves the commit, whichever of these this checkout has.
     if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
         rerun_if_changed(&head);

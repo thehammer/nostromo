@@ -234,6 +234,7 @@ fn frames_that_belong_to_no_topic_are_not_numbered() {
         user_parts,
         origin: None,
         sent_from: None,
+        image_count: 0,
     };
     let unnumbered = [
         ServerMsg::Pong,

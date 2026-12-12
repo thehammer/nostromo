@@ -74,6 +74,17 @@ enum DeviceAdminCopy {
     }
 
     static func paired(name: String) -> String { "Paired: \(name)" }
+    static func secured(name: String) -> String {
+        "Secured \u{201C}\(name)\u{201D}. Its token was replaced over the encrypted connection."
+    }
+    /// Under a device row whose replaced token was used: after the device was secured, or (a device that was never
+    /// secured) a pending token that was replaced.
+    static func oldTokenSeen(at date: Date, secured: Bool) -> String {
+        let when = date.formatted(date: .abbreviated, time: .shortened)
+        let which = secured ? "\(when), after it was secured" : "\(when). It was replaced before this device was secured"
+        return "An old token for this device was used \(which). If it still works, nothing "
+            + "to do; if it stopped working, remove it and pair it again."
+    }
 
     // MARK: Act (device actions)
 
@@ -110,6 +121,15 @@ enum DeviceAdminCopy {
         "Its name is close to \(other), another device you have paired. Check the key before you accept."
     }
 
+    /// What the Device activity table calls `entry`'s kind: a sent message that carried pictures says how
+    /// many and how big ("Sent a message with 1 picture (240 KB)"); never what was in them.
+    static func activityKind(_ entry: DeviceActivityEntryWire) -> String {
+        guard entry.kind == "sent_message", entry.imageCount > 0 else { return activityKind(entry.kind) }
+        let noun = entry.imageCount == 1 ? "picture" : "pictures"
+        let size = ByteCountFormatter.string(fromByteCount: entry.imageBytes, countStyle: .file)
+        return "Sent a message with \(entry.imageCount) \(noun) (\(size))"
+    }
+
     /// What the Device activity table calls an entry's kind.
     static func activityKind(_ kind: String) -> String {
         switch kind {
@@ -120,6 +140,7 @@ enum DeviceAdminCopy {
         case "stopped_turn": return "Stopped a turn"
         case "refused_action": return "Refused an action"
         case "status": return "Checked status"
+        case "added_watch": return "Added an Apple Watch"
         default: return kind
         }
     }
@@ -167,6 +188,9 @@ enum DeviceAdminCopy {
         "timed_out": "The answer came too late",
         "deny_only": "This kind of request can only be denied from a device",
         "not_pending": "The request was no longer waiting",
+        "too_many_images": "too many pictures",
+        "image_too_large": "picture too large",
+        "image_unreadable": "picture could not be read",
         "unknown": "a reason this version does not know",
     ]
 
@@ -230,6 +254,39 @@ enum DeviceAdminCopy {
 
     static let tryAgain = "Try again"
     static let stopping = "Stopping\u{2026}"
+
+    /// `Server key 4F2A 91C3 7B10 E5D2` (non-breaking spaces in the fingerprint).
+    static func serverKey(_ fingerprint: String) -> String {
+        "Server key \(fingerprintText(fingerprint))"
+    }
+
+    /// The Devices screen's header line for this Mac's link to the primary, or nil for none. The satellite does
+    /// not know the primary's name, so it is "the primary".
+    static func uplinkSecurityLine(_ state: UplinkSecurityStateWire) -> String? {
+        switch state.uplinkSecurity {
+        case .pinned:
+            return state.serverFingerprint.map(serverKey)
+        case .publicRoots:
+            return "This Mac's link to the primary is checked against public certificate authorities, not a pinned key."
+        case .plaintext:
+            return "This Mac's link to the primary is not secure. Run `nostromo uplink secure`."
+        case .keyChanged:
+            let now = state.seenFingerprint.map { " (now \(fingerprintText($0)))" } ?? ""
+            return "The primary's server key changed\(now). Don't pair or secure devices until you check `nostromo tls show` on the primary."
+        case .secureLinkNeeded:
+            return "The primary now needs a secure link. Run `nostromo device pair --satellite \(state.host)` on the primary and the `uplink secure` line it prints here."
+        case .restartNeeded:
+            return "This Mac's link was secured. Restart nostromd to use it."
+        case .resecureNeeded:
+            return "This Mac's link was only half secured: its config still says ws://. Run `nostromo uplink secure` again with a new code from `nostromo device pair --satellite \(state.host)` on the primary."
+        case .configRefused:
+            return "This Mac's [uplink] settings are refused, so it doesn't connect to the primary: a pin needs a wss:// url, and the pin must be the sha256/… line from `nostromo tls show` on the primary. Fix config.toml and restart nostromd; `nostromo uplink status` says which."
+        case .rotationIncomplete:
+            return "Securing this Mac's link didn't finish. Run `uplink secure` again with a new code from the primary."
+        case .unknown:
+            return nil
+        }
+    }
 
     /// `4F2A 91C3 7B10 E5D2` with non-breaking spaces, so a narrow window never splits a group of four.
     static func fingerprintText(_ fingerprint: String) -> String {
@@ -315,6 +372,8 @@ struct DevicePairingInfo: Equatable, CustomStringConvertible, CustomDebugStringC
     let code: String
     let serverUrl: String
     let expiresAt: Date
+    /// Shown under the code as `Server key …` when the daemon sent it.
+    var serverFingerprint: String? = nil
     var description: String { "DevicePairingInfo(<redacted>)" }
     var debugDescription: String { description }
 }
@@ -332,6 +391,8 @@ final class DeviceAdminModel: ObservableObject {
         case issuing
         case showing(DevicePairingInfo)
         case paired(name: String)
+        /// A paired device used the code to replace its token over TLS.
+        case secured(name: String)
         case expired
         case lockedOut
         case connectionLost
@@ -347,6 +408,8 @@ final class DeviceAdminModel: ObservableObject {
     @Published private(set) var devices: [DeviceSummary] = []
     @Published private(set) var hasList = false
     @Published private(set) var level: DeviceAdminLevelWire?
+    /// This Mac's link to the primary, when this Mac is a satellite (its daemon says; nil on a primary).
+    @Published private(set) var uplinkSecurity: UplinkSecurityStateWire?
     @Published private(set) var connected = false
     @Published private(set) var devicesSupported = false
     /// Whether the daemon advertised `device_approvals_v1`.
@@ -883,6 +946,8 @@ final class DeviceAdminModel: ObservableObject {
             closedFocuses = Set(w.closed)
             gatesReceived = true
         case .deviceApprovalsState(let w): handleApprovalsState(w)
+        case .uplinkSecurityState(let w):
+            uplinkSecurity = w
         case .deviceAdminLevel(let w):
             level = w
             if lastError == "not_permitted_on_this_mac" || lastError == "server_unreachable" { lastError = nil }
@@ -900,7 +965,7 @@ final class DeviceAdminModel: ObservableObject {
         guard w.requestId == pendingPairRequest, case .issuing = pair else { return }
         pendingPairRequest = nil
         pair = .showing(DevicePairingInfo(pairingId: w.pairingId, code: w.code, serverUrl: w.serverUrl,
-                                          expiresAt: w.expiresAt))
+                                          expiresAt: w.expiresAt, serverFingerprint: w.serverFingerprint))
     }
 
     private func handleOutcome(_ w: DevicePairOutcomeWire) {
@@ -917,6 +982,7 @@ final class DeviceAdminModel: ObservableObject {
             lastError = "server_unreachable"
             requestList()
         case .failed: pair = .failed
+        case .secured: pair = .secured(name: w.name ?? "")
         case .unknown: pair = .issueFailed
         }
     }
