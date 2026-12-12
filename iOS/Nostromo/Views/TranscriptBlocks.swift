@@ -34,52 +34,68 @@ struct TurnCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // A message the CLI injected (a peer's, a skill, context) is not the
-            // user's: a muted, labelled marker row, never a user bubble. The
-            // daemon's stand-in `userInput` for it is not drawn.
-            if let injected = WakeMarkerText.injectedTurnMarker(for: turn.origin) {
-                InjectedMarkerRow(marker: injected)
-            } else if turn.userParts.count >= 2 {
-                // Several messages the daemon merged into one turn: one bubble each, in the
-                // order typed, then a muted caption.
-                VStack(alignment: .trailing, spacing: 6) {
-                    ForEach(Array(turn.userParts.enumerated()), id: \.offset) { _, part in
-                        HStack {
-                            Spacer()
-                            Text(part)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.accentColor.opacity(0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
-                    Text("sent together")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if let other = sentFromName {
-                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+            // A turn the daemon says the user did not type (a Mother or PR notice, a subscription, a
+            // skill, a summary, other injected context, another session's message, a background-task
+            // wake, terminal output or a follow notice) is a muted, labelled marker row, never a user
+            // bubble. The rule keys on the daemon's origin only (`TurnUserSlot`); a message sent from a
+            // device is always a message.
+            switch TurnUserSlot.of(turn) {
+            case .marker(let marker, let leftover):
+                InjectedMarkerRow(marker: marker, isExpanded: expandedBinding("marker"))
+                if let leftover {
+                    // Text the agent received that the marker does not explain: shown, never hidden.
+                    HStack {
+                        Spacer()
+                        Text(verbatim: leftover)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
-            } else if !turn.userInput.isEmpty || turn.imageCount > 0 {
-                // User message
-                VStack(alignment: .trailing, spacing: 2) {
-                    // A message that is only pictures has no bubble, only the chip.
-                    if !(turn.userInput == ActCopy.imageOnlyText && turn.imageCount > 0) && !turn.userInput.isEmpty {
-                        HStack {
-                            Spacer()
-                            Text(turn.userInput)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.accentColor.opacity(0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+            case .message:
+                if turn.userParts.count >= 2 {
+                    // Several messages the daemon merged into one turn: one bubble each, in the
+                    // order typed, then a muted caption.
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ForEach(Array(turn.userParts.enumerated()), id: \.offset) { _, part in
+                            HStack {
+                                Spacer()
+                                Text(part)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                        if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
+                        Text("sent together")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if let other = sentFromName {
+                            Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
-                    if let other = sentFromName {
-                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
+                } else if !turn.userInput.isEmpty || turn.imageCount > 0 {
+                    // User message
+                    VStack(alignment: .trailing, spacing: 2) {
+                        // A message that is only pictures has no bubble, only the chip.
+                        if !(turn.userInput == ActCopy.imageOnlyText && turn.imageCount > 0) && !turn.userInput.isEmpty {
+                            HStack {
+                                Spacer()
+                                Text(turn.userInput)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                        if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
+                        if let other = sentFromName {
+                            Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -279,25 +295,56 @@ struct HostedSubagentRowView: View {
 
 // MARK: - InjectedMarkerRow
 
-/// A peer message, loaded skill or injected context: left-aligned (the user's
-/// bubbles are right-aligned), muted, no bubble, with a leading glyph (in the
-/// kit's line) and a "Peer" / "Skill" / "Injected" label the sender cannot set.
+/// A turn the daemon says the user did not type (a Mother or PR notice, a subscription, a skill, a peer
+/// message, a background-task wake, terminal output, other injected context): left-aligned (the user's
+/// bubbles are right-aligned), muted, no bubble, with a leading glyph (in the kit's line) and a label
+/// ("Mother", "Peer", "Skill", ...) the sender cannot set. When the marker has detail lines, a tap shows
+/// them. Every string is drawn literally: no markdown, no link, nothing tappable but the expand toggle.
 struct InjectedMarkerRow: View {
     let marker: WakeMarkerText.InjectedTurnMarker
+    @Binding var isExpanded: Bool
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(marker.label.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(marker.content.line)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
+        if marker.isExpandable {
+            Button { isExpanded.toggle() } label: { content }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(marker.content.accessibilityLabel)
+                .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+        } else {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(marker.content.accessibilityLabel)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(marker.content.accessibilityLabel)
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: marker.label.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: marker.content.line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                if marker.isExpandable {
+                    Text(verbatim: isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if marker.isExpandable && isExpanded {
+                ForEach(Array(marker.content.tooltipLines.enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .contentShape(Rectangle())
     }
 }
 
