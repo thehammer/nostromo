@@ -8,7 +8,8 @@ test on a mutated copy of the real file (each mutation is asserted to change the
   3. wire_violations         -- read state never reaches the wire;
   4. off_limits_violations   -- the approval and Act files know nothing of the marker;
   5. hook_violations         -- the chat view reports "seen" from `refreshPlace` only, and stops on disappear;
-  6. report_screen_violations -- the `reportsScreen` texts are exactly what they were.
+  6. report_screen_violations -- the `reportsScreen` texts are exactly what they were;
+  7. coalescing_violations   -- a seen toggle asks for the lists through the debounced path.
 
 This suite must never report a skip; SuiteNeverSkipsTests guards it.
 
@@ -183,6 +184,19 @@ def wire_violations(tracker_src, seen_src, client_msg_src, store_src, ws_src):
     return found
 
 
+def coalescing_violations(store_src):
+    """A seen toggle asks through the debounced path: one reply streaming flips a chat's place often."""
+    found = []
+    code = code_of(store_src)
+    for hook in ("onBecameSeen", "onStoppedBeingSeen"):
+        m = re.search(hook + r"\s*=\s*\{", code)
+        if not m:
+            found.append(f"{hook} hook not found")
+        elif "requestNow(" in balanced(code, m.end() - 1):
+            found.append(f"{hook} calls requestNow(); use requestSoon()")
+    return found
+
+
 def off_limits_violations(sources):
     found = []
     for path, src in sources:
@@ -246,6 +260,9 @@ class RealTreeTests(unittest.TestCase):
     def test_off_limits(self):
         self.assertEqual(off_limits_violations(_off_limit_sources()), [])
 
+    def test_coalescing(self):
+        self.assertEqual(coalescing_violations(_read(DAEMON_STORE)), [])
+
     def test_hooks(self):
         self.assertEqual(hook_violations(_read(CHAT_VIEW)), [])
 
@@ -303,13 +320,21 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(wire_violations(_read(TRACKER), _read(SEEN_STORE), src, _read(DAEMON_STORE), _read(WEB_SOCKET)))
 
     def test_wire_bites_on_a_send_naming_read_state(self):
-        src = mutated(_read(DAEMON_STORE), "client.send(ClientSessionList())",
+        src = mutated(_read(DAEMON_STORE), "client.send(host.isEmpty ? ClientSessionList() : ClientSessionList(host: host))",
                       "client.send(ClientSessionList(seen: sessionActivity.states))")
         self.assertTrue(wire_violations(_read(TRACKER), _read(SEEN_STORE), _read(CLIENT_MSG), src, _read(WEB_SOCKET)))
 
     def test_wire_bites_on_a_new_allowed_type(self):
         src = mutated(_read(WEB_SOCKET), '"session_list",', '"session_list",\n        "session_seen",')
         self.assertTrue(wire_violations(_read(TRACKER), _read(SEEN_STORE), _read(CLIENT_MSG), _read(DAEMON_STORE), src))
+
+    def test_coalescing_bites_on_an_immediate_request_from_a_seen_toggle(self):
+        src = mutated(_read(DAEMON_STORE), "onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }",
+                      "onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestNow() }")
+        self.assertTrue(coalescing_violations(src))
+        src = mutated(_read(DAEMON_STORE), "onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }",
+                      "onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestNow() }")
+        self.assertTrue(coalescing_violations(src))
 
     def test_off_limits_bites(self):
         path = OFF_LIMITS[0]

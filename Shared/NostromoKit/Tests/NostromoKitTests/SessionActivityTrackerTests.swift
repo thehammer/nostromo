@@ -164,6 +164,7 @@ final class SessionActivityTrackerTests: XCTestCase {
     func testPruneLosesMarksAndReturnBaselinesSilently() {
         tracker.ingest(host: "", entries: [entry("a"), entry("b")])
         tracker.ingest(host: "", entries: [entry("b")])
+        tracker.ingest(host: "", entries: [entry("b")])
         XCTAssertNil(store.marks(for: key("a")))
         tracker.ingest(host: "", entries: [entry("a", messages: 7), entry("b")])
         XCTAssertEqual(tracker.state(for: key("a")), .none)
@@ -190,5 +191,39 @@ final class SessionActivityTrackerTests: XCTestCase {
         tracker.ingest(host: "", entries: [entry("a", messages: 1)])
         XCTAssertEqual(fired, 1)
         sub.cancel()
+    }
+
+    func testOneMissedListKeepsTheMarks() {
+        tracker.ingest(host: "", entries: [entry("a", messages: 1)])
+        tracker.ingest(host: "", entries: [])
+        XCTAssertNotNil(store.marks(for: key("a")), "one empty reply does not wipe")
+        tracker.ingest(host: "", entries: [entry("a", messages: 3)])
+        XCTAssertEqual(tracker.state(for: key("a")), .unread(count: 2), "and the marks still count")
+    }
+
+    func testTwoConsecutiveMissesPrune() {
+        tracker.ingest(host: "", entries: [entry("a", messages: 1)])
+        tracker.ingest(host: "", entries: [])
+        tracker.ingest(host: "", entries: [])
+        XCTAssertNil(store.marks(for: key("a")))
+        tracker.ingest(host: "", entries: [entry("a", messages: 5)])
+        XCTAssertEqual(tracker.state(for: key("a")), .none, "a first sight again: baselined silently")
+    }
+
+    func testReappearingResetsTheMissCount() {
+        tracker.ingest(host: "", entries: [entry("a", messages: 1)])
+        tracker.ingest(host: "", entries: [])
+        tracker.ingest(host: "", entries: [entry("a", messages: 1)])
+        tracker.ingest(host: "", entries: [])
+        XCTAssertNotNil(store.marks(for: key("a")), "miss, seen, miss: not two in a row")
+        tracker.ingest(host: "", entries: [])
+        XCTAssertNil(store.marks(for: key("a")))
+    }
+
+    func testMissesAreCountedPerHost() {
+        tracker.ingest(host: "s", entries: [entry("a")])
+        tracker.ingest(host: "", entries: [])
+        tracker.ingest(host: "", entries: [])
+        XCTAssertNotNil(store.marks(for: key("a", host: "s")), "another host's lists are not this host's misses")
     }
 }

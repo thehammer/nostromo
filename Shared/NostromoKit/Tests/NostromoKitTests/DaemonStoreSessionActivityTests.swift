@@ -78,6 +78,11 @@ private func letMainLoopTurn() async {
     }
 }
 
+private final class TestClock {
+    var date = Date(timeIntervalSince1970: 1_800_000_000)
+    func advance(_ seconds: TimeInterval) { date = date.addingTimeInterval(seconds) }
+}
+
 private enum Frame {
     static func list(_ counters: (turns: Int, messages: Int, problems: Int)? = (0, 0, 0), host: String? = nil,
                      tag: String = "a") -> String {
@@ -93,6 +98,12 @@ private enum Frame {
         let hostKey = host.map { #","host":"\#($0)""# } ?? ""
         return #"{"type":"session_state"\#(hostKey),"tag":"\#(tag)","state":"\#(state)"}"#
     }
+
+    static func unavailable(_ host: String) -> String {
+        #"{"type":"host_unavailable","host":"\#(host)","reason":"busy"}"#
+    }
+
+    static let error = #"{"type":"error","message":"nope"}"#
 
     static func hosts(_ entries: [(String, String)]) -> String {
         let list = entries.map { #"{"name":"\#($0.0)","egress":"\#($0.1)"}"# }.joined(separator: ",")
@@ -124,16 +135,18 @@ final class DaemonStoreSessionActivityTests: XCTestCase {
         let store: DaemonStore
         let transport: RecordingTransport
         let schedule: ManualSchedule
+        let clock: TestClock
     }
 
     private func makeRig(cache: ContentCache? = nil, features: Set<String> = [DaemonStore.focusActivityFeature]) async -> Rig {
         let transport = RecordingTransport()
         transport.features = features
         let schedule = ManualSchedule()
+        let clock = TestClock()
         let store = DaemonStore(client: transport, cache: cache, scopeDefaults: defaults,
-                                refreshSchedule: schedule.schedule)
+                                now: { clock.date }, refreshSchedule: schedule.schedule)
         await letMainLoopTurn()
-        return Rig(store: store, transport: transport, schedule: schedule)
+        return Rig(store: store, transport: transport, schedule: schedule, clock: clock)
     }
 
     private func connect(_ rig: Rig) async {
@@ -279,5 +292,169 @@ final class DaemonStoreSessionActivityTests: XCTestCase {
         XCTAssertTrue(rig.store.sessionActivityStates.isEmpty)
         XCTAssertTrue(rig.store.sessionActivity.states.isEmpty)
         XCTAssertNil(defaults.object(forKey: SessionSeenStore.defaultsKey))
+    }
+
+    // MARK: - The in-flight guard
+
+    private func rigWithSatellites(_ names: [String]) async -> Rig {
+        let rig = await makeRig()
+        await connect(rig)
+        await deliver(Frame.hosts(names.map { ($0, "personal") }), rig)
+        for name in [""] + names { await answer(name, rig) }
+        return rig
+    }
+
+    private func answer(_ host: String, _ rig: Rig) async {
+        await deliver(Frame.list((0, 0, 0), host: host.isEmpty ? nil : host), rig)
+    }
+
+    private func asked(_ rig: Rig, since before: Int) -> [String] {
+        Array(rig.transport.sessionListHosts.dropFirst(before))
+    }
+
+    func testAHostWithAPendingRequestIsSkippedWhileTheOthersAreAsked() async {
+        let rig = await rigWithSatellites(["studio", "attic"])
+        rig.store.refreshSessionListsNow()
+        let before = rig.transport.sessionListHosts.count
+        await answer("", rig)
+        await answer("attic", rig)
+        rig.store.refreshSessionListsNow()
+        XCTAssertEqual(asked(rig, since: before), ["", "attic"], "studio still owes its answer")
+    }
+
+    func testAReplyClearsTheGuard() async {
+        let rig = await rigWithSatellites(["studio"])
+        rig.store.refreshSessionListsNow()
+        await answer("studio", rig)
+        let before = rig.transport.sessionListHosts.count
+        rig.store.refreshSessionListsNow()
+        XCTAssertTrue(asked(rig, since: before).contains("studio"))
+    }
+
+    func testARefusalClearsTheGuard() async {
+        let rig = await rigWithSatellites(["studio"])
+        rig.store.refreshSessionListsNow()
+        await deliver(Frame.unavailable("studio"), rig)
+        await deliver(Frame.error, rig)
+        let before = rig.transport.sessionListHosts.count
+        rig.store.refreshSessionListsNow()
+        XCTAssertEqual(asked(rig, since: before), ["", "studio"])
+    }
+
+    func testADisconnectClearsTheGuard() async {
+        let rig = await rigWithSatellites(["studio"])
+        rig.store.refreshSessionListsNow()
+        let before = rig.transport.sessionListHosts.count
+        rig.transport.connectedSubject.send(false)
+        await letMainLoopTurn()
+        await connect(rig)
+        XCTAssertEqual(asked(rig, since: before).first, "", "asked again at once: the old request died with the connection")
+    }
+
+    func testTheGuardExpiresAfterTenSeconds() async {
+        let rig = await rigWithSatellites(["studio"])
+        rig.store.refreshSessionListsNow()
+        let before = rig.transport.sessionListHosts.count
+        rig.clock.advance(9.9)
+        rig.store.refreshSessionListsNow()
+        XCTAssertEqual(asked(rig, since: before), [])
+        rig.clock.advance(0.1)
+        rig.store.refreshSessionListsNow()
+        XCTAssertEqual(asked(rig, since: before), ["", "studio"])
+    }
+
+    func testASilentSatelliteGetsAtMostOneOutstandingRequestInTenRounds() async {
+        let rig = await rigWithSatellites(["studio", "attic", "loft"])
+        let before = rig.transport.sessionListHosts.count
+        for _ in 0..<10 {
+            rig.store.refreshSessionListsNow()
+            await answer("", rig)
+            await answer("studio", rig)
+            await answer("attic", rig)   // loft never answers
+            rig.clock.advance(0.5)
+        }
+        XCTAssertEqual(asked(rig, since: before).filter { $0 == "loft" }.count, 1)
+        XCTAssertEqual(asked(rig, since: before).filter { $0 == "studio" }.count, 10)
+    }
+
+    // MARK: - Coalescing and who triggers
+
+    func testSeenTogglesInsideTheWindowSendOneRound() async {
+        let rig = await rigWithSatellites(["studio"])
+        let viewer = UUID()
+        let key = SessionKey(host: "", tag: "a")
+        await deliver(Frame.list((0, 0, 0)), rig)
+        let before = rig.transport.sessionListHosts.count
+        for _ in 0..<4 {
+            rig.store.sessionActivity.setLooking(viewer: viewer, at: key)
+            rig.store.sessionActivity.setLooking(viewer: viewer, at: nil)
+        }
+        XCTAssertEqual(rig.transport.sessionListHosts.count, before, "nothing goes out inside the window")
+        XCTAssertEqual(rig.schedule.live.filter { !$0.repeating }.count, 1)
+        rig.schedule.live.first { !$0.repeating }?.fire()
+        XCTAssertEqual(asked(rig, since: before), ["", "studio"], "one round")
+    }
+
+    func testAWorkSatellitesStateChangeAsksNothing() async {
+        let rig = await makeRig()
+        await connect(rig)
+        await deliver(Frame.hosts([("office", "work"), ("studio", "personal")]), rig)
+        await deliver(Frame.state("mid_turn", host: "office"), rig)
+        XCTAssertTrue(rig.schedule.live.filter { !$0.repeating }.isEmpty)
+        await deliver(Frame.state("mid_turn", host: "studio"), rig)
+        XCTAssertEqual(rig.schedule.live.filter { !$0.repeating }.count, 1)
+    }
+
+    // MARK: - refreshSessionListsNow
+
+    func testRefreshNowAsksEveryoneAndLeavesTheListShownStateAlone() async {
+        let rig = await rigWithSatellites(["studio"])
+        rig.store.scenePhaseChanged(to: .active)
+        let before = rig.transport.sessionListHosts.count
+        await answer("", rig)
+        await answer("studio", rig)
+        rig.store.refreshSessionListsNow()
+        XCTAssertEqual(asked(rig, since: before), ["", "studio"])
+        XCTAssertTrue(rig.schedule.live.filter { $0.repeating }.isEmpty, "no backstop: the list is not shown")
+        rig.store.sessionListShown(true)
+        XCTAssertEqual(rig.schedule.live.filter { $0.repeating }.count, 1)
+        rig.store.sessionListShown(false)
+        rig.store.refreshSessionListsNow()
+        XCTAssertTrue(rig.schedule.live.filter { $0.repeating }.isEmpty, "and it never starts or stops one")
+    }
+
+    // MARK: - A failed request keeps what is known
+
+    func testARefusedRequestKeepsTheLastCountersAndMarkers() async {
+        let rig = await rigWithSatellites(["studio"])
+        await deliver(Frame.list((0, 1, 0), host: "studio"), rig)
+        await deliver(Frame.list((1, 3, 0), host: "studio"), rig)
+        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 2))
+        rig.store.refreshSessionListsNow()
+        await deliver(Frame.unavailable("studio"), rig)
+        await deliver(Frame.error, rig)
+        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 2))
+        XCTAssertNotNil(rig.store.hostedSessions["studio"])
+    }
+
+    // MARK: - The Queue tab's host badge
+
+    func testQueueRowsCarryNoHostBadgeBecauseOfASatellitesSessions() async {
+        let rig = await rigWithSatellites(["studio"])
+        await deliver(#"{"type":"mother_jobs","jobs":[{"id":"j1","state":"running","title":"T"}]}"#, rig)
+        let queue = rig.store.mergedQueue(primaryName: "Sendai", includeSessions: false)
+        XCTAssertEqual(queue.map(\.kind), [.job])
+        XCTAssertNil(queue.first?.hostBadge, "one Mac's jobs: no badge, whatever sessions other Macs have")
+        let sessions = rig.store.mergedQueue(primaryName: "Sendai")
+        XCTAssertTrue(sessions.contains { $0.kind == .session && $0.host == "studio" }, "the Sessions list is unchanged")
+    }
+
+    func testQueueRowsFromTwoMacsAreBadged() async {
+        let rig = await rigWithSatellites(["studio"])
+        await deliver(#"{"type":"mother_jobs","jobs":[{"id":"j1","state":"running","title":"T"}]}"#, rig)
+        await deliver(#"{"type":"mother_jobs","host":"studio","jobs":[{"id":"j2","state":"running","title":"U"}]}"#, rig)
+        let queue = rig.store.mergedQueue(primaryName: "Sendai", includeSessions: false)
+        XCTAssertEqual(queue.count, 2)
+        XCTAssertTrue(queue.allSatisfy { $0.hostBadge != nil })
     }
 }

@@ -38,6 +38,12 @@ public final class SessionActivityTracker {
     private var counters: [SessionKey: FocusActivityCounters] = [:]
     private var looking: [UUID: SessionKey] = [:]
     private var leavePending: Set<SessionKey> = []
+    /// Consecutive live lists of its host a saved key has been missing from. Not persisted.
+    private var missed: [SessionKey: Int] = [:]
+
+    /// A saved mark is dropped only after the session was missing from this many consecutive live lists
+    /// of its host, so one transient empty reply does not re-baseline everything.
+    static let missesBeforePrune = 2
 
     public init(store: SessionSeenStore) {
         self.store = store
@@ -60,7 +66,14 @@ public final class SessionActivityTracker {
             if state != .none { next[key] = state }
         }
         let listed = Set(entries.map(\.tag))
-        store.prune(host: host, keeping: listed)
+        var keep = listed
+        for key in store.keys where key.host == host && !listed.contains(key.tag) {
+            let count = (missed[key] ?? 0) + 1
+            missed[key] = count
+            if count < Self.missesBeforePrune { keep.insert(key.tag) } else { missed.removeValue(forKey: key) }
+        }
+        for tag in listed { missed.removeValue(forKey: SessionKey(host: host, tag: tag)) }
+        store.prune(host: host, keeping: keep)
         leavePending = leavePending.filter { $0.host != host || !listed.contains($0.tag) }
         publish(next)
     }
@@ -94,6 +107,7 @@ public final class SessionActivityTracker {
         states = [:]
         looking = [:]
         leavePending = []
+        missed = [:]
         store.removeAll()
         if hadStates { changes.send() }
     }

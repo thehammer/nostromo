@@ -170,7 +170,10 @@ public final class DaemonStore: ObservableObject {
     /// The merged list across Macs (Q8): "needs you" first, then recency; each row carries its
     /// Mac's name when the rows come from more than one Mac or the scope is a group of Macs.
     /// `primaryName` names the primary's rows.
-    public func mergedQueue(primaryName: String) -> [MergedQueueRow] {
+    ///
+    /// `includeSessions: false` is the Queue tab's: its host badges must depend only on the rows that
+    /// tab shows (jobs, approvals, decisions), not on which Macs happen to have sessions.
+    public func mergedQueue(primaryName: String, includeSessions: Bool = true) -> [MergedQueueRow] {
         MergedQueue.rows(primaryJobs: motherJobs, primarySessions: sessionList,
                          hostedJobs: hostedMotherJobs, hostedSessions: hostedSessions,
                          egress: hostEgress, primaryName: primaryName,
@@ -179,7 +182,8 @@ public final class DaemonStore: ObservableObject {
                          focusLabels: focusLabels(primaryName: primaryName),
                          answerHereFocuses: answerHereFocuses,
                          scope: displayScope(primaryName: primaryName),
-                         hosts: hostEntries(primaryName: primaryName))
+                         hosts: hostEntries(primaryName: primaryName),
+                         includeSessions: includeSessions)
     }
 
     /// The focuses (`"host|tag"`) whose waiting prompt this phone may answer itself: only while it
@@ -443,6 +447,8 @@ public final class DaemonStore: ObservableObject {
     /// Held strongly: the refresher keeps its requester weakly.
     private var sessionListRequester: SessionListRequester!
     private var listShown = false
+    /// Hosts (`""` for the primary) with a `session_list` request outstanding, and when it was sent.
+    private var listInFlight: [String: Date] = [:]
     private var sceneActive = false
     /// The on-disk last-known content, or `nil` for the legacy transport (which keeps no content
     /// across a drop and clears the screen on disconnect, as it always has).
@@ -605,8 +611,10 @@ public final class DaemonStore: ObservableObject {
                 self.sessionActivityStates = self.sessionActivity.states
             }
             .store(in: &cancellables)
-        sessionActivity.onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestNow() }
-        sessionActivity.onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestNow() }
+        // Debounced: a chat's place flips between at-end and above while a reply streams, and one
+        // reply must not cause a round per flip.
+        sessionActivity.onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
+        sessionActivity.onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
 
         // Forward connection state.
         client.connectionStatePublisher
@@ -644,12 +652,14 @@ public final class DaemonStore: ObservableObject {
                     // never sends its `decision_resolved`, so the cached copy would outlive it.
                     self?.cache?.forgetHostedDecisions()
                     // Request the current session lists (the primary's, and each connected personal satellite's).
+                    self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(true)
                     // Request the focus registry immediately after connecting.
                     self?.client.send(ClientFocusList())
                     // The daemon dropped this device's reports with the old connection.
                     if let self { for report in self.drawnReports.values { self.client.send(report) } }
                 } else {
+                    self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(false)
                     // With a cache, the cached collections are last-known content: keep them on
                     // screen, marked stale, until the next connection replaces them (PRD-AC22).
@@ -704,6 +714,7 @@ public final class DaemonStore: ObservableObject {
                 // A name the primary could not have admitted is no satellite's (see `HostName`).
                 if let host = frame.host, !HostName.isValid(host) { return }
                 if let raw = frame.raw { self?.cache?.record(host: frame.host, raw: raw) }
+                self?.noteRefusal(frame)
                 self?.handle(frame.msg, host: frame.host)
             }
             .store(in: &cancellables)
@@ -822,6 +833,7 @@ public final class DaemonStore: ObservableObject {
         // satellite's marks go by the per-list prune, the 200-entry bound and this wipe.)
         sessionActivity.wipe()
         sessionActivityStates = [:]
+        listInFlight.removeAll()
         scopeSelection = .all
         scopeDefaults.removeObject(forKey: Self.scopeDefaultsKey)
         lastSentTarget = nil
@@ -842,9 +854,13 @@ public final class DaemonStore: ObservableObject {
             refreshNeedsYouMother(host: host, jobs: jobs)
         case .sessionListResp(let list):
             hostedSessions[host] = list
+            listInFlight.removeValue(forKey: host)
             ingestSessionActivity(host: host, list: list)
         case .sessionState(let tag, let state):
-            if connected { sessionListRefresher.noteSessionState(tag: "\(host)|\(tag)", state: state.rawValue) }
+            // Only hosts that would be asked: a work satellite's state changes trigger no list request.
+            if connected, connectedPersonalSatellites().contains(host) {
+                sessionListRefresher.noteSessionState(tag: "\(host)|\(tag)", state: state.rawValue)
+            }
         case .focusListResp(let list), .focusRegistryUpdated(let list):
             hostedFocuses[host] = list
             // As for the primary: a PR pinned to a focus the host no longer lists is gone.
@@ -888,6 +904,7 @@ public final class DaemonStore: ObservableObject {
         case .sessionListResp(let list):
             // Replace the full sessions dict with the fresh snapshot.
             sessions = Dictionary(list.map { ($0.tag, $0) }, uniquingKeysWith: { _, last in last })
+            listInFlight.removeValue(forKey: "")
             ingestSessionActivity(host: "", list: list)
 
         case .sessionState(let tag, let state):
@@ -1024,7 +1041,7 @@ public final class DaemonStore: ObservableObject {
             // A satellite that just became reachable is asked for its list now (live frames only).
             if connected {
                 for name in connectedPersonalSatellites().subtracting(connectedBefore).sorted() {
-                    client.send(ClientSessionList(host: name))
+                    askForSessionList(host: name)
                 }
             }
             for host in valid { hostEgress[host.name] = host.egress }
@@ -1346,10 +1363,43 @@ extension DaemonStore {
 
     /// Asks the primary for its session list and each connected personal satellite for its own (a
     /// routed read the primary forwards). Nothing for a work satellite.
+    ///
+    /// A host that still owes an answer is not asked again (see `askForSessionList`).
     func requestSessionLists() {
-        client.send(ClientSessionList())
+        askForSessionList(host: "")
         for name in connectedPersonalSatellites().sorted() {
-            client.send(ClientSessionList(host: name))
+            askForSessionList(host: name)
+        }
+    }
+
+    /// Asks the primary and every connected personal satellite for its session list NOW, for another
+    /// feature that wants fresh counters (the "Send this screen" chooser). Goes through the refresher
+    /// and the in-flight guard, so a host that still owes an answer is skipped. It does NOT touch
+    /// `sessionListShown` or the 30 s backstop: those follow the Sessions list's own visibility.
+    public func refreshSessionListsNow() {
+        sessionListRefresher.requestNow()
+    }
+
+    /// How long a list request counts as outstanding: the router's own expiry for a routed request.
+    static let sessionListExpiry: TimeInterval = 10
+
+    /// The router allows few outstanding routed requests per connection, shared with an open chat's
+    /// attach, and a `host_unavailable` makes that chat show as not current. So a host with a list
+    /// request outstanding is not asked again until it answers, is refused, the connection drops, or
+    /// `sessionListExpiry` passes.
+    private func askForSessionList(host: String) {
+        let sentAt = now()
+        if let pending = listInFlight[host], sentAt.timeIntervalSince(pending) < Self.sessionListExpiry { return }
+        listInFlight[host] = sentAt
+        client.send(host.isEmpty ? ClientSessionList() : ClientSessionList(host: host))
+    }
+
+    /// A refusal ends the outstanding request: `host_unavailable` for a satellite, an error frame for the primary.
+    private func noteRefusal(_ frame: HostedServerMsg) {
+        switch frame.msg {
+        case .hostUnavailable(let host, _): listInFlight.removeValue(forKey: host)
+        case .error where frame.host == nil: listInFlight.removeValue(forKey: "")
+        default: break
         }
     }
 
