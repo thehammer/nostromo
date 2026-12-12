@@ -26,7 +26,7 @@ const PEM_END: &str = "-----END PRIVATE KEY-----";
 #[serde(rename_all = "snake_case")]
 pub enum KeyProblem {
     Missing,
-    /// Not a regular file (a symlink, a directory, a socket).
+    /// Not a regular file (a symlink, a directory, a named pipe, a socket).
     NotRegular,
     Owner,
     Permissions,
@@ -130,12 +130,26 @@ fn wipe(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Check and parse the key at `path` (ids are added with [`ApnsSigningKey::with_ids`]); `expected_dir` is the folder that holds
-/// it, which must be private to `euid` too.
-pub fn load_key(path: &Path, expected_dir: &Path, euid: u32) -> Result<ApnsSigningKey, KeyProblem> {
+/// The folder rule: owned by `euid`, no group or other access.
+pub fn check_folder(uid: u32, mode: u32, euid: u32) -> Result<(), KeyProblem> {
+    if uid != euid {
+        return Err(KeyProblem::Owner);
+    }
+    if mode & 0o077 != 0 {
+        return Err(KeyProblem::DirPermissions);
+    }
+    Ok(())
+}
+
+/// Check and parse the key at `path` (ids are added with
+/// [`ApnsSigningKey::with_ids`]). The folder that holds it is derived from
+/// `path` and must be private to `euid` too.
+pub fn load_key(path: &Path, euid: u32) -> Result<ApnsSigningKey, KeyProblem> {
+    // O_NONBLOCK: opening a named pipe read-only would otherwise wait for a
+    // writer. The handle is checked to be a regular file before any read.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|e| match e.raw_os_error() {
             Some(libc::ELOOP) => KeyProblem::NotRegular,
@@ -155,13 +169,12 @@ pub fn load_key(path: &Path, expected_dir: &Path, euid: u32) -> Result<ApnsSigni
     if meta.len() > MAX_KEY_BYTES {
         return Err(KeyProblem::TooLarge);
     }
-    let dir = std::fs::metadata(expected_dir).map_err(|_| KeyProblem::Unreadable)?;
-    if dir.uid() != euid {
-        return Err(KeyProblem::Owner);
-    }
-    if dir.mode() & 0o077 != 0 {
-        return Err(KeyProblem::DirPermissions);
-    }
+    let folder = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = std::fs::metadata(folder).map_err(|_| KeyProblem::Unreadable)?;
+    check_folder(dir.uid(), dir.mode(), euid)?;
 
     let mut raw = Vec::with_capacity(meta.len() as usize);
     let read = (&mut file).take(MAX_KEY_BYTES + 1).read_to_end(&mut raw);

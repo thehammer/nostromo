@@ -429,6 +429,79 @@ async fn a_confirmed_environment_is_never_probed() {
     );
 }
 
+// ── 6b. a probe that fails is not a dead token ───────────────────────────────
+
+#[tokio::test]
+async fn a_probe_that_is_unreachable_keeps_the_token_and_remembers_nothing() {
+    let rig = Rig::new().await;
+    rig.sandbox.script(vec![refuse(400, "BadDeviceToken")]);
+    rig.production.script(vec![Answer::Drop]);
+    let r = rig
+        .sender
+        .send_with_probe(&request(&token(1)), Sandbox, None)
+        .await;
+    assert_eq!(r.class, C::Unreachable);
+    assert_eq!(r.env_confirmed, None);
+}
+
+#[tokio::test]
+async fn a_probe_in_cooldown_keeps_the_token_and_remembers_nothing() {
+    let rig = Rig::new().await;
+    rig.production.script(vec![Answer::Drop]);
+    let other = rig.sender.send(&request(&token(2)), Production).await;
+    assert_eq!(other.class, C::Unreachable);
+    rig.sandbox.script(vec![refuse(400, "BadDeviceToken")]);
+    let r = rig
+        .sender
+        .send_with_probe(&request(&token(1)), Sandbox, None)
+        .await;
+    assert_eq!(r.class, C::CoolingDown);
+    assert_eq!(r.env_confirmed, None);
+}
+
+#[tokio::test]
+async fn a_probe_that_is_rate_fused_keeps_the_token_and_remembers_nothing() {
+    let rig = Rig::new().await;
+    let req = request(&token(1));
+    for _ in 0..59 {
+        assert_eq!(rig.sender.send(&req, Sandbox).await.class, C::Delivered);
+    }
+    rig.sandbox.set_default(refuse(400, "BadDeviceToken"));
+    let r = rig.sender.send_with_probe(&req, Sandbox, None).await;
+    assert_eq!(r.class, C::RateFused);
+    assert_eq!(r.env_confirmed, None);
+}
+
+#[tokio::test]
+async fn a_probe_refused_for_credentials_keeps_the_token_and_remembers_nothing() {
+    let rig = Rig::new().await;
+    rig.sandbox.script(vec![refuse(400, "BadDeviceToken")]);
+    rig.production
+        .script(vec![refuse(403, "InvalidProviderToken")]);
+    let r = rig
+        .sender
+        .send_with_probe(&request(&token(1)), Sandbox, None)
+        .await;
+    assert_eq!(r.class, C::CredentialsRefused);
+    assert_eq!(r.env_confirmed, None);
+}
+
+#[tokio::test]
+async fn a_probe_that_says_the_token_is_dead_makes_it_dead() {
+    for reason in ["Unregistered", "DeviceTokenNotForTopic", "BadDeviceToken"] {
+        let rig = Rig::new().await;
+        rig.sandbox.script(vec![refuse(400, "BadDeviceToken")]);
+        let status = if reason == "Unregistered" { 410 } else { 400 };
+        rig.production.script(vec![refuse(status, reason)]);
+        let r = rig
+            .sender
+            .send_with_probe(&request(&token(1)), Sandbox, None)
+            .await;
+        assert_eq!(r.class, C::DeadToken, "{reason}");
+        assert_eq!(r.env_confirmed, None, "{reason}");
+    }
+}
+
 // ── 7. unreachable and the cooldown ──────────────────────────────────────────
 
 async fn cooldown_secs(rig: &Rig, req: &RelayRequest) -> i64 {
@@ -647,8 +720,8 @@ async fn the_601st_send_in_a_window_is_fused_whatever_the_token() {
 
 // ── 9. the key checks ────────────────────────────────────────────────────────
 
-fn assert_key_problem(path: &Path, dir: &Path, euid: u32, want: KeyProblem) {
-    let got = load_key(path, dir, euid).err();
+fn assert_key_problem(path: &Path, euid: u32, want: KeyProblem) {
+    let got = load_key(path, euid).err();
     assert_eq!(got, Some(want), "{path:?}");
 }
 
@@ -686,7 +759,7 @@ fn a_valid_key_loads_and_nothing_is_written() {
         listing(k.dir.path()),
         std::fs::metadata(k.dir.path()).unwrap().modified().unwrap(),
     );
-    let loaded = load_key(&k.path, k.dir.path(), current_euid());
+    let loaded = load_key(&k.path, current_euid());
     assert!(loaded.is_ok());
     let after = (
         listing(k.dir.path()),
@@ -707,28 +780,28 @@ fn every_way_a_key_can_be_refused_is_its_own_class() {
     let path = dir.path().join("k.p8");
 
     // missing
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::Missing);
+    assert_key_problem(&path, euid, KeyProblem::Missing);
     // empty
     write_private(&path, "", 0o600);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::NotP256Pkcs8);
+    assert_key_problem(&path, euid, KeyProblem::NotP256Pkcs8);
     // group/other readable
     write_private(&path, &good_pem(), 0o644);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::Permissions);
+    assert_key_problem(&path, euid, KeyProblem::Permissions);
     write_private(&path, &good_pem(), 0o640);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::Permissions);
+    assert_key_problem(&path, euid, KeyProblem::Permissions);
     // owned by someone else (the daemon's euid is injected)
     write_private(&path, &good_pem(), 0o600);
-    assert_key_problem(&path, dir.path(), euid + 1, KeyProblem::Owner);
+    assert_key_problem(&path, euid + 1, KeyProblem::Owner);
     // too large
     write_private(&path, &"A".repeat(5 * 1024), 0o600);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::TooLarge);
+    assert_key_problem(&path, euid, KeyProblem::TooLarge);
     // an RSA PKCS#8 wrapper (rsaEncryption OID), not a P-256 key
     let rsa = [
         0x30, 0x1d, 0x02, 0x01, 0x00, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
         0x01, 0x01, 0x01, 0x05, 0x00, 0x04, 0x03, 0x30, 0x01, 0x00,
     ];
     write_private(&path, &pem_of(&rsa, "PRIVATE KEY"), 0o600);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::NotP256Pkcs8);
+    assert_key_problem(&path, euid, KeyProblem::NotP256Pkcs8);
     // a P-384 PKCS#8
     let rng = ring::rand::SystemRandom::new();
     let p384 = ring::signature::EcdsaKeyPair::generate_pkcs8(
@@ -737,35 +810,35 @@ fn every_way_a_key_can_be_refused_is_its_own_class() {
     )
     .unwrap();
     write_private(&path, &pem_of(p384.as_ref(), "PRIVATE KEY"), 0o600);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::NotP256Pkcs8);
+    assert_key_problem(&path, euid, KeyProblem::NotP256Pkcs8);
     // a SEC1 "EC PRIVATE KEY"
     write_private(
         &path,
         &pem_of(&[0x30, 0x03, 0x02, 0x01, 0x01], "EC PRIVATE KEY"),
         0o600,
     );
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::NotP256Pkcs8);
+    assert_key_problem(&path, euid, KeyProblem::NotP256Pkcs8);
     // two blocks
     let one = good_pem();
     write_private(&path, &format!("{one}{one}"), 0o600);
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::NotP256Pkcs8);
+    assert_key_problem(&path, euid, KeyProblem::NotP256Pkcs8);
     // a directory where the file should be
     let sub = dir.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    assert_key_problem(&sub, dir.path(), euid, KeyProblem::NotRegular);
+    assert_key_problem(&sub, euid, KeyProblem::NotRegular);
     // a symlink to a good key
     let target = dir.path().join("target.p8");
     write_private(&target, &good_pem(), 0o600);
     let link = dir.path().join("link.p8");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    assert_key_problem(&link, dir.path(), euid, KeyProblem::NotRegular);
+    assert_key_problem(&link, euid, KeyProblem::NotRegular);
     // a good key in an open folder
     write_private(&path, &good_pem(), 0o600);
-    assert!(load_key(&path, dir.path(), euid).is_ok());
+    assert!(load_key(&path, euid).is_ok());
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::DirPermissions);
+    assert_key_problem(&path, euid, KeyProblem::DirPermissions);
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
-    assert_key_problem(&path, dir.path(), euid, KeyProblem::DirPermissions);
+    assert_key_problem(&path, euid, KeyProblem::DirPermissions);
 }
 
 #[test]
@@ -997,4 +1070,86 @@ fn an_invalid_apns_table_does_not_break_the_rest_of_the_config() {
     );
     let none: nostromo::config::PushConfig = toml::from_str("enabled = true\n").unwrap();
     assert!(none.resolved_apns().is_none());
+}
+
+// ── Perri round 1 ────────────────────────────────────────────────────────────
+
+#[test]
+fn a_named_pipe_at_the_key_path_is_refused_and_does_not_hang() {
+    let dir = key_dir();
+    let path = dir.path().join("k.p8");
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a valid NUL-terminated path in a temp dir.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let euid = current_euid();
+    std::thread::spawn(move || {
+        let _ = tx.send(load_key(&path, euid).err());
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("load_key hung on a named pipe");
+    assert_eq!(got, Some(KeyProblem::NotRegular));
+}
+
+#[test]
+fn the_folder_rule_wants_the_daemons_own_private_folder() {
+    use nostromo::push::apns_key::check_folder;
+    assert_eq!(check_folder(501, 0o40700, 501), Ok(()));
+    assert_eq!(check_folder(0, 0o40700, 501), Err(KeyProblem::Owner));
+    assert_eq!(check_folder(502, 0o40700, 501), Err(KeyProblem::Owner));
+    assert_eq!(
+        check_folder(501, 0o40750, 501),
+        Err(KeyProblem::DirPermissions)
+    );
+    assert_eq!(
+        check_folder(501, 0o40707, 501),
+        Err(KeyProblem::DirPermissions)
+    );
+}
+
+#[test]
+fn the_folder_checked_is_the_keys_own() {
+    // The key sits in an open folder; there is no other folder to point at.
+    let k = TestKey::new();
+    std::fs::set_permissions(k.dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_key_problem(&k.path, current_euid(), KeyProblem::DirPermissions);
+}
+
+#[test]
+fn the_apple_client_does_not_follow_redirects() {
+    let src = include_str!("../src/push/apns.rs");
+    assert!(src.contains(".redirect(reqwest::redirect::Policy::none())"));
+}
+
+#[test]
+fn a_sender_without_key_and_team_ids_is_refused() {
+    let k = TestKey::new();
+    for ids in [None, Some(("", TEAM_ID)), Some((KEY_ID, ""))] {
+        let mut key = load_key(&k.path, current_euid()).unwrap();
+        if let Some((kid, tid)) = ids {
+            key = key.with_ids(kid, tid);
+        }
+        let made = ApnsSender::new(
+            key,
+            TOPIC.to_string(),
+            ApnsEndpoints::apple(),
+            Arc::new(ManualClock::new(T0)),
+            FixedJitter::new(0.5),
+        );
+        assert!(made.is_err(), "{ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_header_value_reqwest_rejects_is_a_local_error_not_an_unreachable_host() {
+    let rig = Rig::new().await;
+    let mut req = request(&token(1));
+    req.collapse_id = "bad\nid".into();
+    let r = rig.sender.send(&req, Sandbox).await;
+    assert_eq!(r.class, C::Rejected);
+    assert_eq!(rig.total_requests(), 0);
+    // No cooldown was entered: a good send goes straight out.
+    let ok = rig.sender.send(&request(&token(1)), Sandbox).await;
+    assert_eq!(ok.class, C::Delivered);
 }

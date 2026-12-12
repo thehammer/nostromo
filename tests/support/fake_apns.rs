@@ -83,13 +83,9 @@ impl TestKey {
     }
 
     pub fn load(&self) -> ApnsSigningKey {
-        load_key(
-            &self.path,
-            self.dir.path(),
-            nostromo::push::apns_key::current_euid(),
-        )
-        .expect("test key loads")
-        .with_ids(KEY_ID, TEAM_ID)
+        load_key(&self.path, nostromo::push::apns_key::current_euid())
+            .expect("test key loads")
+            .with_ids(KEY_ID, TEAM_ID)
     }
 }
 

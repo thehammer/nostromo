@@ -345,6 +345,16 @@ fn classify(status: u16, reason: Option<ApnsReason>) -> Verdict {
     }
 }
 
+/// Why a request produced no HTTP answer.
+enum PostError {
+    /// reqwest refused to build it (a bad header value): nothing was sent and
+    /// the environment is not at fault.
+    Local,
+    Network {
+        timed_out: bool,
+    },
+}
+
 #[derive(Deserialize)]
 struct Refusal {
     reason: Option<String>,
@@ -371,8 +381,12 @@ impl ApnsSender {
         clock: Arc<dyn Clock>,
         jitter: Arc<dyn Jitter>,
     ) -> Result<Self> {
+        if key.key_id().is_empty() || key.team_id().is_empty() {
+            anyhow::bail!("the APNs key has no key id or team id; call with_ids");
+        }
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
+            .redirect(reqwest::redirect::Policy::none())
             .http2_prior_knowledge()
             .timeout(endpoints.request_timeout)
             .connect_timeout(Duration::from_secs(5))
@@ -411,11 +425,16 @@ impl ApnsSender {
         }
         let other = other_env(env);
         let mut second = self.send(req, other).await;
-        if second.class == PushResultClass::Delivered {
-            second.env_confirmed = Some(other);
-            return second;
+        match second.class {
+            PushResultClass::Delivered => {
+                second.env_confirmed = Some(other);
+                second
+            }
+            // Dead only when the probe itself says so.
+            PushResultClass::DeadToken => first,
+            // Unreachable, cooling down, fused, paused...: say so, keep the token.
+            _ => second,
         }
-        first
     }
 
     /// Send one notification to `env`. Refuses, without a request, inside a
@@ -461,7 +480,14 @@ impl ApnsSender {
             };
             let (status, reason) = match self.post(req, env, &jwt, &body).await {
                 Ok(answer) => answer,
-                Err(timed_out) => {
+                Err(PostError::Local) => {
+                    warn!(
+                        env = env.as_str(),
+                        "push: a request header was refused locally"
+                    );
+                    return refuse(PushResultClass::Rejected, None);
+                }
+                Err(PostError::Network { timed_out }) => {
                     self.enter_cooldown(env);
                     warn!(
                         env = env.as_str(),
@@ -561,14 +587,14 @@ impl ApnsSender {
         cd.until = now + secs.max(1);
     }
 
-    /// One request. `Err(timed_out)` for anything short of an HTTP answer.
+    /// One request. `Err` for anything short of an HTTP answer.
     async fn post(
         &self,
         req: &RelayRequest,
         env: PushEnvironment,
         jwt: &str,
         body: &str,
-    ) -> Result<(u16, Option<ApnsReason>), bool> {
+    ) -> Result<(u16, Option<ApnsReason>), PostError> {
         let url = format!(
             "{}/3/device/{}",
             self.endpoints.base(env).as_str().trim_end_matches('/'),
@@ -586,7 +612,15 @@ impl ApnsSender {
             .body(body.to_string())
             .send()
             .await
-            .map_err(|e| e.is_timeout())?;
+            .map_err(|e| {
+                if e.is_builder() {
+                    PostError::Local
+                } else {
+                    PostError::Network {
+                        timed_out: e.is_timeout(),
+                    }
+                }
+            })?;
         let status = response.status().as_u16();
         if status == 200 {
             return Ok((status, None));
