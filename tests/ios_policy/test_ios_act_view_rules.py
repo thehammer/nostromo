@@ -1169,7 +1169,7 @@ def offer_view_violations(name, source):
     if name == "SendScreenSheet.swift":
         if not re.search(r"Button\(ScreenshotOfferCopy\.continueInChat\)", code) or "onContinue(" not in code:
             out.append("the sheet has no Continue in chat button that hands the choice on")
-        if not re.search(r"\.disabled\(\s*selection\s*==\s*nil\s*\)", code):
+        if not re.search(r"\.disabled\(\s*!\s*destinations\.contains\s*\{\s*\$0\.id\s*==\s*selection\s*\}\s*\)", code):
             out.append("Continue in chat is not off until a session is selected")
         if not re.search(r"Button\(ScreenshotOfferCopy\.cancel,\s*action:\s*onCancel\)", code):
             out.append("the sheet has no Cancel")
@@ -2078,7 +2078,7 @@ class ScreenshotOfferBitesTests(unittest.TestCase):
     def test_bites_on_the_sheet_sending_or_continuing_unselected(self):
         real = _read(OFFER_SHEET)
         self.assertEqual(offer_view_violations("SendScreenSheet.swift", real), [])
-        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace(".disabled(selection == nil)", "")))
+        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace(".disabled(!destinations.contains { $0.id == selection })", "")))
         self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("onContinue(chosen)", "")))
         self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("Button(ScreenshotOfferCopy.cancel, action: onCancel)", "EmptyView()")))
         for bad in ("actions.send(text: t)", "actions.attach(p)", "x.onLongPressGesture { }", "UIPasteboard.general.image = i"):

@@ -51,6 +51,12 @@ public enum SendChooser {
         return .noSessionRunning
     }
 
+    /// Whether the handshake and the host list have not both arrived yet: the facts behind "no personal
+    /// Mac" and "the primary takes no pictures" are not in.
+    public static func isSettling(connection: ConnectionState, hostListReceived: Bool) -> Bool {
+        connection == .connecting || !hostListReceived
+    }
+
     /// The chat that was on screen, as a destination, when it qualifies: the SAME rule as the composer's
     /// "This screen" button (`PictureRules.offersAttach`), on a personal host that is connected, while
     /// this device holds Act and the primary serves pictures. Nil otherwise (a work host's chat, a
@@ -70,13 +76,26 @@ public enum SendChooser {
         return [onScreen] + listed.filter { $0.target != onScreen.target }
     }
 
+    /// The selection after the list changed under it: kept while it is still listed, otherwise the
+    /// default rule's pick (nil when there is none, which leaves Continue off).
+    public static func reconciledSelection(_ selection: SendDestination.ID?, in state: SendChooserState) -> SendDestination.ID? {
+        guard case .destinations(let all, let preselected) = state else { return nil }
+        if let selection, all.contains(where: { $0.id == selection }) { return selection }
+        return preselected?.id
+    }
+
     /// The chooser's one answer. `refreshing` is true while the lists were just asked for and the bound
     /// has not passed.
     public static func state(listed: [SendDestination], onScreen: SendDestination?, lastSent: SendTarget?, openChat: SendTarget? = nil,
-                             refreshing: Bool, reason: SendChooserEmptyReason) -> SendChooserState {
+                             refreshing: Bool, settling: Bool = false,
+                             reason: SendChooserEmptyReason) -> SendChooserState {
         let all = destinations(listed: listed, onScreen: onScreen)
         if all.isEmpty {
-            return refreshing && reason == .noSessionRunning ? .loading : .empty(reason)
+            // "No session running" waits on the lists; "no personal Mac" and "no pictures yet" wait on the
+            // handshake and the host list (`settling`). Neither is stated before its facts are in.
+            let waiting = refreshing && (reason == .noSessionRunning
+                || (settling && (reason == .noPersonalMac || reason == .primaryTakesNoPictures)))
+            return waiting ? .loading : .empty(reason)
         }
         let preselected = onScreen ?? SendDestinations.defaultDestination(in: all, lastSent: lastSent, openChat: openChat)
         return .destinations(all, preselected: preselected)

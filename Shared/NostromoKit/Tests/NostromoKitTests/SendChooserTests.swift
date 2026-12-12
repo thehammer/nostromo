@@ -126,6 +126,94 @@ final class SendChooserTests: XCTestCase {
         XCTAssertEqual(SendChooserEmptyReason.sendingLocked.words, "Unlock sending first.")
     }
 
+    // MARK: - Not stated before its facts are in (settling)
+
+    private func settlingState(refreshing: Bool, settling: Bool, reason: SendChooserEmptyReason) -> SendChooserState {
+        SendChooser.state(listed: [], onScreen: nil, lastSent: nil, refreshing: refreshing, settling: settling, reason: reason)
+    }
+
+    func testNoPersonalMacAndNoPicturesWaitWhileTheHandshakeOrHostListIsSettling() {
+        XCTAssertEqual(settlingState(refreshing: true, settling: true, reason: .noPersonalMac), .loading)
+        XCTAssertEqual(settlingState(refreshing: true, settling: true, reason: .primaryTakesNoPictures), .loading)
+    }
+
+    func testNoPersonalMacAndNoPicturesAreStatedWhenNothingIsSettling() {
+        XCTAssertEqual(settlingState(refreshing: true, settling: false, reason: .noPersonalMac), .empty(.noPersonalMac))
+        XCTAssertEqual(settlingState(refreshing: true, settling: false, reason: .primaryTakesNoPictures),
+                       .empty(.primaryTakesNoPictures))
+    }
+
+    func testOnceTheBoundHasPassedTheReasonIsStatedEvenWhileSettling() {
+        XCTAssertEqual(settlingState(refreshing: false, settling: true, reason: .noPersonalMac), .empty(.noPersonalMac))
+        XCTAssertEqual(settlingState(refreshing: false, settling: true, reason: .primaryTakesNoPictures),
+                       .empty(.primaryTakesNoPictures))
+    }
+
+    func testSendingLockedIsNeverHiddenBySettling() {
+        XCTAssertEqual(settlingState(refreshing: true, settling: true, reason: .sendingLocked), .empty(.sendingLocked))
+    }
+
+    func testRowsAreShownWhileSettling() {
+        let a = dest("studio", "a")
+        XCTAssertEqual(SendChooser.state(listed: [a], onScreen: nil, lastSent: nil, refreshing: true, settling: true,
+                                         reason: .noPersonalMac),
+                       .destinations([a], preselected: nil))
+    }
+
+    func testTheNoSessionReasonStillWaitsOnTheListsWhetherOrNotSettling() {
+        XCTAssertEqual(settlingState(refreshing: true, settling: false, reason: .noSessionRunning), .loading)
+        XCTAssertEqual(settlingState(refreshing: true, settling: true, reason: .noSessionRunning), .loading)
+    }
+
+    func testTheFactsAreNotInWhileConnectingOrBeforeTheHostListArrives() {
+        XCTAssertTrue(SendChooser.isSettling(connection: .connecting, hostListReceived: true))
+        XCTAssertTrue(SendChooser.isSettling(connection: .connecting, hostListReceived: false))
+        XCTAssertTrue(SendChooser.isSettling(connection: .connected, hostListReceived: false))
+        XCTAssertFalse(SendChooser.isSettling(connection: .connected, hostListReceived: true))
+    }
+
+    // MARK: - The selection after the list changes under it
+
+    func testASelectionStillListedIsKept() {
+        let a = dest("studio", "a"), b = dest("tokyo", "b")
+        let state = SendChooserState.destinations([a, b], preselected: a)
+        XCTAssertEqual(SendChooser.reconciledSelection(b.id, in: state), b.id)
+    }
+
+    func testASelectionThatLeftTheListFallsToTheDefaultPick() {
+        let a = dest("studio", "a"), b = dest("tokyo", "b")
+        XCTAssertEqual(SendChooser.reconciledSelection(b.id, in: .destinations([a], preselected: a)), a.id)
+    }
+
+    func testNoSelectionTakesTheDefaultPick() {
+        let a = dest("studio", "a")
+        XCTAssertEqual(SendChooser.reconciledSelection(nil, in: .destinations([a], preselected: a)), a.id)
+    }
+
+    func testASelectionThatLeftWithNoDefaultPickIsNilSoContinueStaysOff() {
+        let a = dest("studio", "a"), b = dest("tokyo", "b")
+        XCTAssertNil(SendChooser.reconciledSelection("gone|x", in: .destinations([a, b], preselected: nil)))
+    }
+
+    func testThereIsNoSelectionWhenLoadingOrEmpty() {
+        let a = dest("studio", "a")
+        XCTAssertNil(SendChooser.reconciledSelection(a.id, in: .loading))
+        XCTAssertNil(SendChooser.reconciledSelection(a.id, in: .empty(.noSessionRunning)))
+        XCTAssertNil(SendChooser.reconciledSelection(nil, in: .empty(.noPersonalMac)))
+    }
+
+    // MARK: - A new screenshot forgets the chat of the last one
+
+    func testAScreenshotTakenOutsideAChatDoesNotKeepTheLastOnesChat() {
+        let store = ScreenshotOfferStore(schedule: { _, _ in {} })
+        store.screenshotTaken(picture(), shownChat: studio1)
+        XCTAssertEqual(store.shownChat, studio1, "sanity")
+
+        store.screenshotTaken(picture(), shownChat: nil)
+
+        XCTAssertNil(store.shownChat)
+    }
+
     // MARK: - Opening the chooser refreshes once
 
     private func picture() -> PreparedImage { ImageFixtures.prepared(bytes: 64, source: .appScreen) }
