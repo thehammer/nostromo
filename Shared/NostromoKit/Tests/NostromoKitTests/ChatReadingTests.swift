@@ -348,9 +348,18 @@ final class ChatReadingTests: XCTestCase {
         return out
     }
 
+    /// Items whose block is whitespace-only text: drawn as nothing, left out of the reading.
+    private func blankIds(_ b: HostedChatLayout.Turn) -> Set<String> {
+        Set(b.items.compactMap { item -> String? in
+            if case .block(_, .text(let s, _)) = item, !s.contains(where: { !$0.isWhitespace }) { return item.id }
+            return nil
+        })
+    }
+
     func testNoSequenceOfBlocksEverLosesReordersOrDuplicatesAnItem() {
         let pieces = Piece.allCases
         var failures: [String] = []
+        var fellBack: [String] = []
         var checked = 0
         for length in 0...5 {
             var total = 1
@@ -362,14 +371,107 @@ final class ChatReadingTests: XCTestCase {
                 for complete in [true, false] {
                     let b = built(turn(blocks(for: sequence), complete: complete, id: "e"))
                     checked += 1
-                    if flattened(b.readingRows) != b.items.map(\.id), failures.count < 5 {
-                        failures.append("\(sequence) complete=\(complete): \(flattened(b.readingRows)) vs \(b.items.map(\.id))")
+                    let blank = blankIds(b)
+                    let all = b.items.map(\.id)
+                    if ChatReading.isUnfolded(b.readingRows) {
+                        if fellBack.count < 5 { fellBack.append("\(sequence) complete=\(complete)") }
+                        if flattened(b.readingRows) != all, failures.count < 5 {
+                            failures.append("fallback \(sequence) complete=\(complete)")
+                        }
+                    } else if flattened(b.readingRows).filter({ !blank.contains($0) }) != all.filter({ !blank.contains($0) }),
+                              failures.count < 5 {
+                        failures.append("\(sequence) complete=\(complete): \(flattened(b.readingRows)) vs \(all)")
                     }
                 }
             }
         }
         XCTAssertGreaterThan(checked, 30_000)
         XCTAssertEqual(failures, [])
+        // Every sequence now folds: a fallback here means a real mismatch, not a blank item.
+        XCTAssertEqual(fellBack, [])
+    }
+
+    // MARK: - Realistic turns fold (they are not the fallback)
+
+    private func rowsOf(_ blocks: [DaemonTurnBlock], complete: Bool = true) -> (HostedChatLayout.Turn, [ChatReading.Row]) {
+        let b = built(turn(blocks, complete: complete))
+        return (b, b.readingRows)
+    }
+
+    func testATurnWithBlankTextBetweenItsMessagesAndSeveralCallsFoldsIntoOneActivityRow() throws {
+        let (b, rows) = rowsOf([
+            text("on it"), .text("\n\n"), call("c1"), result("c1"), call("c2", "Read", "a"), result("c2"),
+            call("c3"), result("c3"), text("done")])
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(b.items.map(\.id), ["b0", "b1", "tc1", "tc2", "tc3", "b8"])
+        XCTAssertEqual(rows.count, 2)
+        let fold = try XCTUnwrap(folds(rows).first)
+        XCTAssertEqual(fold.source, .activity)
+        XCTAssertEqual(fold.memberIds, ["b0", "tc1", "tc2", "tc3"])
+        XCTAssertEqual(rows[1].kind, .items(["b8"]))
+    }
+
+    func testABlankBlockBetweenTextAndAToolGroupStillFolds() throws {
+        let (b, rows) = rowsOf([text("start"), .text("  \n"), call("c1"), result("c1"), call("c2"), result("c2")])
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(b.items.map(\.id), ["b0", "b1", "tc1", "tc2"])
+        XCTAssertEqual(topLevel(rows), ["b0"])
+        XCTAssertEqual(folded(rows), ["tc1", "tc2"])
+        XCTAssertEqual(try XCTUnwrap(folds(rows).first).source, .toolGroup)
+    }
+
+    func testABlockWithOneVisibleCharacterInThatPositionIsNeverDroppedAndIsShown() {
+        let (b, rows) = rowsOf([text("start"), .text(" . "), call("c1"), result("c1"), call("c2"), result("c2")])
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(b.items.map(\.id), ["b0", "b1", "tc1", "tc2"])
+        XCTAssertEqual(flattened(rows), ["b0", "b1", "tc1", "tc2"])
+        XCTAssertEqual(topLevel(rows), ["b0", "b1"])
+    }
+
+    func testATurnWithASubagentRowFoldsAndKeepsTheAgentRowOutOfTopLevel() {
+        let (b, rows) = rowsOf([.text("\n")] + subagentBeforeReply())
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(flattened(rows).count, b.items.count - 1)
+        XCTAssertEqual(folded(rows).filter { $0.hasPrefix("a") }.count, 1)
+        XCTAssertFalse(topLevel(rows).contains { $0.hasPrefix("a") })
+    }
+
+    func testATurnEndingInAnErrorFoldsAndKeepsTheErrorTopLevel() {
+        let (b, rows) = rowsOf([text("go"), .text(" "), call("c1"), result("c1"), call("c2"), result("c2"), errorBlock()])
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(topLevel(rows).last, b.items.last?.id)
+        XCTAssertEqual(folded(rows), ["b0", "tc1", "tc2"])
+    }
+
+    func testATurnWithAnAskFoldsEachRunAndKeepsTheAskTopLevel() {
+        let (b, rows) = rowsOf([
+            text("a"), .text("\n"), call("c1"), result("c1"), call("c2"), result("c2"), ask(),
+            call("c3"), result("c3"), call("c4"), result("c4"), text("end")])
+
+        XCTAssertFalse(ChatReading.isUnfolded(rows))
+        XCTAssertEqual(folds(rows).count, 2)
+        XCTAssertTrue(topLevel(rows).contains("b6"))
+        XCTAssertEqual(topLevel(rows).last, "b11")
+        XCTAssertEqual(b.items.count, 8)
+    }
+
+    func testTheFallbackFlagIsTrueOnlyForTheUnfoldedRow() {
+        XCTAssertTrue(ChatReading.isUnfolded(ChatReading.rows(itemIds: ["x", "y", "z"], positions: [0, 1, 2],
+                                                              plan: simplePlan)))
+        XCTAssertFalse(ChatReading.isUnfolded(ChatReading.rows(itemIds: ["x", "y"], positions: [0, 1], plan: simplePlan)))
+    }
+
+    func testANamedBlankItemMayBeAbsentButAnUnnamedMissingItemStillFallsBack() {
+        let ids = ["x", "y", "z"]
+        XCTAssertFalse(ChatReading.isUnfolded(ChatReading.rows(itemIds: ids, positions: [0, 1, 2], plan: simplePlan,
+                                                               blankItemIds: ["z"])))
+        XCTAssertTrue(ChatReading.isUnfolded(ChatReading.rows(itemIds: ids, positions: [0, 1, 2], plan: simplePlan,
+                                                              blankItemIds: ["q"])))
     }
 
     // MARK: - A plan that does not line up draws the turn unfolded

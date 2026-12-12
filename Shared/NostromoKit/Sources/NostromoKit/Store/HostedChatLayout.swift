@@ -248,8 +248,15 @@ public struct HostedChatLayout {
         }
 
         let own = turn.blocks.filter { $0.subagentParent == nil && !$0.answers(agents: context.agentIds) }.count
+        var blank: Set<String> = []
+        for (item, position) in zip(items, positions) {
+            if case .block(_, .text(let text, _)) = item, !text.contains(where: { !$0.isWhitespace }) {
+                blank.insert(item.id)
+            }
+        }
         let reading = ChatReading.rows(itemIds: items.map(\.id), positions: positions,
-                                       plan: FocusPlanner.plan(blocks: fold, outcome: outcome, turnKey: turn.id))
+                                       plan: FocusPlanner.plan(blocks: fold, outcome: outcome, turnKey: turn.id),
+                                       blankItemIds: blank)
         return Turn(turn: turn, items: items, plainItems: plain, ownBlockCount: own, readingRows: reading)
     }
 
