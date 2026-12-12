@@ -128,14 +128,22 @@ public enum PlanMarkdown {
     /// reduced to its leaf (its text is kept) so a shape the bounds missed still costs a bounded amount.
     static let maxPathWork = 12_000_000
 
+    /// How a soft line break (a single newline inside a paragraph) is drawn.
+    public enum SoftBreaks: Sendable {
+        /// CommonMark's reading: a space. The Mac plan view's behaviour.
+        case space
+        /// A line break: what a chat reply's writer meant.
+        case lineBreak
+    }
+
     /// Never crashes and never throws: text Foundation cannot read at all is an empty document.
-    public static func parse(_ text: String) -> PlanDocument {
-        parseCounting(text).document
+    public static func parse(_ text: String, softBreaks: SoftBreaks = .space) -> PlanDocument {
+        parseCounting(text, softBreaks: softBreaks).document
     }
 
     /// [`parse`], and how many block-path components the runs of the parsed text had to be walked
     /// through: a measure of the work that does not depend on the machine (for tests).
-    static func parseCounting(_ text: String) -> (document: PlanDocument, pathComponents: Int) {
+    static func parseCounting(_ text: String, softBreaks: SoftBreaks = .space) -> (document: PlanDocument, pathComponents: Int) {
         // Sanitise first so an escape sequence cannot be split by the markdown syntax around it,
         // and again per span, so the model alone is safe whatever the parser did.
         let clean = boundingNesting(FoldTextSanitizer.sanitizeMultiline(text))
@@ -155,7 +163,7 @@ public enum PlanMarkdown {
                      link: run.link?.absoluteString,
                      image: run.imageURL?.absoluteString)
         }
-        var converter = Converter()
+        var converter = Converter(softBreaks: softBreaks)
         let blocks = converter.blocks(tree.roots, depth: 0)
         return (PlanDocument(blocks: blocks, outline: converter.outline), work)
     }
@@ -371,6 +379,7 @@ public enum PlanMarkdown {
     // MARK: Nodes to blocks
 
     private struct Converter {
+        let softBreaks: SoftBreaks
         var nextIndex = 0
         var outline: [PlanOutlineEntry] = []
 
@@ -388,7 +397,7 @@ public enum PlanMarkdown {
         private mutating func block(_ node: Node, depth: Int) -> [PlanBlock] {
             switch node.kind {
             case .header(level: let level):
-                let spans = Spans.make(node.runs)
+                let spans = Spans.make(node.runs, softBreaks)
                 guard !spans.isEmpty else { return [] }
                 let index = take()
                 let level = min(max(level, 1), 6)
@@ -396,7 +405,7 @@ public enum PlanMarkdown {
                 return [PlanBlock(index: index, kind: .heading(level: level, spans: spans))]
 
             case .paragraph:
-                let spans = Spans.make(node.runs)
+                let spans = Spans.make(node.runs, softBreaks)
                 guard !spans.isEmpty else { return [] }
                 return [PlanBlock(index: take(), kind: .paragraph(spans))]
 
@@ -434,7 +443,7 @@ public enum PlanMarkdown {
                 var header: [[PlanSpan]] = []
                 var rows: [[[PlanSpan]]] = []
                 for child in node.children {
-                    let cells = child.children.map { Spans.make($0.runs) }
+                    let cells = child.children.map { Spans.make($0.runs, softBreaks) }
                     switch child.kind {
                     case .tableHeaderRow: header = cells
                     case .tableRow: rows.append(cells)
@@ -472,20 +481,20 @@ public enum PlanMarkdown {
     // MARK: Runs to spans
 
     private enum Spans {
-        static func make(_ runs: [InlineRun]) -> [PlanSpan] {
+        static func make(_ runs: [InlineRun], _ softBreaks: SoftBreaks) -> [PlanSpan] {
             var result: [PlanSpan] = []
             var i = 0
             while i < runs.count {
                 if let url = runs[i].link {
                     var j = i
                     while j < runs.count, runs[j].link == url { j += 1 }
-                    let inner = plain(Array(runs[i..<j]))
+                    let inner = plain(Array(runs[i..<j]), softBreaks)
                     if !inner.isEmpty { result.append(.link(inner, url: url)) }
                     i = j
                 } else {
                     var j = i
                     while j < runs.count, runs[j].link == nil { j += 1 }
-                    result.append(contentsOf: plain(Array(runs[i..<j])))
+                    result.append(contentsOf: plain(Array(runs[i..<j]), softBreaks))
                     i = j
                 }
             }
@@ -493,7 +502,7 @@ public enum PlanMarkdown {
         }
 
         /// Runs without a link around them: images (adjacent runs of one image are one) and styled text.
-        private static func plain(_ runs: [InlineRun]) -> [PlanSpan] {
+        private static func plain(_ runs: [InlineRun], _ softBreaks: SoftBreaks) -> [PlanSpan] {
             var result: [PlanSpan] = []
             var i = 0
             while i < runs.count {
@@ -509,6 +518,7 @@ public enum PlanMarkdown {
                 }
                 i += 1
                 if run.intent.contains(.lineBreak) { result.append(.text("\n")); continue }
+                if softBreaks == .lineBreak, run.intent.contains(.softBreak) { result.append(.text("\n")); continue }
                 let text = FoldTextSanitizer.sanitizeInline(run.text)
                 guard !text.isEmpty else { continue }
                 var span: PlanSpan = run.intent.contains(.code) ? .code(text) : .text(text)
