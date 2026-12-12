@@ -285,7 +285,7 @@ so after a wake it reads again within about 10 s and the announcement follows th
 
 **The view.** The monitor publishes a read-only `CalendarView` (ids, instants and flags; Fred data of class
 `Sensitive`, no `Serialize`) for other daemon readers: the upcoming window, and an hourly read of each
-watched series' past 31 days (with `focus_subscriptions` on, the subscriptions' `calendar` selectors with a series feed the watched set; at most `MAX_WATCHED_SERIES` = 32 series are
+watched series over `[now − 31 d, now + 35 d]` (`SERIES_LOOK_BACK_DAYS` / `SERIES_LOOK_AHEAD_DAYS`; widening the read added no request; with `focus_subscriptions` on, every id of the subscriptions' `calendar` selectors with a series feeds the watched set; at most `MAX_WATCHED_SERIES` = 32 series are
 read, one paged request each per hour, and a warning with counts is logged when more are watched).
 `CalendarView::series_instances` answers `Known` or says why not (`Incomplete { skipped }` for a read that
 skipped items, `OverWatchLimit` for a series beyond the limit). With the switch off or Fred disabled no task
@@ -327,7 +327,15 @@ trust rule, message bytes, lane rules): `docs/mother-focus.md`, "Subscriptions (
   instruction from the current configuration (`Template::fill`); `confirm` is the only way back into the
   lane. Otherwise it is dropped (`subscription_dropped`, `stale`, or `invalid` for an item that is not what
   this daemon wrote or fails a check).
-- **Selectors.** Accepted: `{ account, series_id }`, `{ account, instance_id }`, `{ account, series_id,
+- **Quiet series.** The same series read yields a per-series activity summary (`SeriesActivity`: `Known
+  { past, ahead }` or `NotFound` for a Graph 404; absent when the read was incomplete or failed). The pure
+  rule `subscription_quiet::assess` marks a series-form subscription quiet when every id answered with
+  nothing ahead; `State::series_activity` warns once per subscription per run (log plus `subscription_quiet`
+  audit, counts only) and re-arms when it is no longer quiet. Nothing is sent to a session.
+  `calendar_series_for(tag)` returns **every** id of the tag's subscriptions: a reader must query
+  `series_instances` for each and merge, or it shows an ended series' empty days.
+- **Selectors.** Accepted: `{ account, series_id }`, `{ account, series_ids = [..up to 4..] }`, `{ account,
+  instance_id }`, `{ account, series_id,
   instance_id }`: each names ids an outside party or a new event cannot mint. Refused at load: `{ account }`
   alone (every entry of the account, so an invite or an agent with a calendar connector would choose the
   times that reach the instruction) and any raw `subject =`. A filled `series_id`/`instance_id` must start
@@ -401,6 +409,16 @@ they happen. What is left:
     to itself or another focus is a persistence channel for prompt injection. It must never take effect
     without a user's approval of the exact rendered action and subject (an approval card like the follow
     invitation), must be limited to the calling focus, capped in number, audited and revocable from the app.
+  - **S5 Tell the subscribed focus when it goes quiet.** A facts-only note in the subscription lane, for
+    example `<nostromo-subscription-quiet name="…" case="past_only" series="1" />` with an advisory and no
+    instruction. Risks: a turn the user did not ask for (tokens, attention); the agent may "fix" it by editing
+    `config.toml` (a protected write, but a prompt-free session could make it, steered by nothing more than a
+    quiet signal); a flapping series would re-arm and re-notify. Bounds: once per subscription per run,
+    behind its own switch, never carrying ids. Owner decision.
+  - **S6 Warn at start when subscriptions name series but the calendar monitor is off.** One warning and one
+    audit per run, in `nostromd.rs` (deferred while the session-autostart change touches that file).
+  - **S7 Subscriptions on an account the monitor does not read** (the monitor reads one Microsoft account).
+    They never get a quiet verdict. Warn once, as S6 does.
   - **S3 Kind filters** (`kinds = ["calendar.starting_soon"]`) once a source emits more than one kind.
   - **S4 A settings UI** for subscriptions in the Mac app (the daemon would write `config.toml` on the
     operator app's request only, like the notice switches).
@@ -616,6 +634,20 @@ the instance id {instance_id}`). Evidence: the Teri transcript, `~/.nostromo/aud
   told.
 - **S-H6** `focus_subscriptions = false` (restart): nothing is told, no `subscription_focuses` key in the
   store.
+
+- **S-H7** The live host, unchanged config (one subscription, a single `series_id`). After the install
+  restart the stand-up fires as before: one `subscription_delivered` for `teri` at the next occurrence,
+  message bytes as before. If that `series_id` is the new series there is no `subscription_quiet` line; if it
+  is still the old (ended) one, expect exactly one `subscription_quiet` with `case: "past_only"` within
+  about a minute of start (the first series read), and nothing more that run.
+- **S-H8** Change the selector to `series_ids = ["<old>", "<new>"]` while the daemon runs. Within about 5 s
+  there is one `subscriptions_loaded` (it applies on the first poll) and no quiet line for this definition.
+  The next occurrence of the new series is delivered.
+- **S-H9** Put a deliberately wrong (but well-formed) id in a test subscription. Within about a minute there
+  is one `subscription_quiet` with `case: "none"`, and the log line names `config_index` and the focus only
+  (grep the log for the id: no match).
+- **S-H10** Remove the old id, leaving `series_ids = ["<new>"]`. It applies about 5 to 10 s after the save
+  (two identical reads). Nothing waiting for the new series is taken back.
 
 ### Peer messages
 

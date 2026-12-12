@@ -10,8 +10,11 @@
 //! It runs only when `[agents.fred] starting_soon` is on and Fred is enabled.
 //! Every 60 s (decided by the wall clock, in steps of at most 10 s, because
 //! the monotonic clock stops while the Mac sleeps) it reads
-//! `[now - 24 h, now + 26 h]`, and hourly it reads each watched series' past
-//! 31 days. One Microsoft calendar per daemon: the account is the first
+//! `[now - 24 h, now + 26 h]`, and hourly it reads each watched series over
+//! `[now - 31 d, now + 35 d]` (one paged request per series, as before). From
+//! that read it also sends the engine a per-series activity summary (counts
+//! only), from which a subscription to a series that has gone quiet is warned
+//! about; announcements never come from it. One Microsoft calendar per daemon: the account is the first
 //! Microsoft account (legacy mode: `default`), through the Graph client Fred
 //! shares. An occurrence the organizer deleted (rather than cancelled)
 //! vanishes from Graph, so it reads as "no instance", not "cancelled".
@@ -36,9 +39,11 @@ use self::view::{
 };
 use crate::config::{Config, FredAccounts, FredProvider};
 use crate::data::fred_mailbox_native::{shared_graph_client, UnavailableGraph};
+use crate::data::graph_client::GraphHttpError;
 use crate::data::graph_client::{GraphClient, ThrottleBackoff};
 use crate::mother::notices::calendar_source::{
-    CalendarInstance, CalendarRead, SeriesRef, MAX_WATCHED_SERIES,
+    CalendarInstance, CalendarRead, SeriesActivity, SeriesActivityRead, SeriesRef,
+    MAX_WATCHED_SERIES, SERIES_LOOK_AHEAD_DAYS, SERIES_LOOK_BACK_DAYS,
 };
 use crate::mother::notices::NoticeEngine;
 
@@ -265,9 +270,10 @@ impl Monitor {
         self.series
             .retain(|id, _| wanted.iter().any(|s| &s.series_id == id));
         let covers = (
-            now - ChronoDuration::days(31),
-            now + ChronoDuration::days(1),
+            now - ChronoDuration::days(SERIES_LOOK_BACK_DAYS),
+            now + ChronoDuration::days(SERIES_LOOK_AHEAD_DAYS),
         );
+        let mut activity = BTreeMap::new();
         for s in wanted {
             let result = self
                 .fetch(&series_path(&s.series_id, covers.0, covers.1))
@@ -277,6 +283,20 @@ impl Monitor {
                 .get(&s.series_id)
                 .cloned()
                 .unwrap_or_else(ReadState::never_read);
+            // Only a complete read, or a definitive "no such series", is an
+            // answer; anything else is absent from the summary.
+            match &result {
+                Ok((instances, 0)) => {
+                    activity.insert(
+                        s.series_id.clone(),
+                        activity_of(instances, now.timestamp_millis()),
+                    );
+                }
+                Err(FailKind::NotFound) => {
+                    activity.insert(s.series_id.clone(), SeriesActivity::NotFound);
+                }
+                _ => {}
+            }
             let next = match result {
                 Ok((instances, skipped)) => {
                     debug!(
@@ -298,6 +318,12 @@ impl Monitor {
             }
         }
         self.publish();
+        if !activity.is_empty() {
+            self.engine.series_activity(SeriesActivityRead {
+                account: self.account.clone(),
+                series: activity,
+            });
+        }
     }
 
     /// One Graph read, or why it failed.
@@ -318,6 +344,7 @@ impl Monitor {
     fn fail_of(&mut self, e: &anyhow::Error) -> FailKind {
         match self.backoff.throttled(e) {
             Some(wait) => FailKind::Throttled(wait.max(POLL.to_std().unwrap_or(STEP))),
+            None if is_not_found(e) => FailKind::NotFound,
             None => FailKind::Plain(UnavailableWhy::Error),
         }
     }
@@ -345,6 +372,36 @@ impl Monitor {
 enum FailKind {
     Plain(UnavailableWhy),
     Throttled(Duration),
+    /// Graph answered 404: the id names no event (a deleted series, or a
+    /// mistyped id). The view still shows it as an error; only the activity
+    /// summary treats it as definitive.
+    NotFound,
+}
+
+/// Is `e` a Graph 404 (through any `.context(..)`)?
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<GraphHttpError>()
+        .is_some_and(|h| h.status == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// What a complete series read, taken at `read_at_ms`, shows. `past`: starts in
+/// `[read_at - 31 d, read_at)`, cancelled or not. `ahead`: starts in
+/// `[read_at, read_at + 35 d)` that the source would announce (not cancelled,
+/// not declined, not all-day).
+fn activity_of(instances: &[CalendarInstance], read_at_ms: i64) -> SeriesActivity {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let back = read_at_ms - SERIES_LOOK_BACK_DAYS * DAY_MS;
+    let end = read_at_ms + SERIES_LOOK_AHEAD_DAYS * DAY_MS;
+    let past = instances
+        .iter()
+        .filter(|i| (back..read_at_ms).contains(&i.start_ms))
+        .count();
+    let ahead = instances
+        .iter()
+        .filter(|i| (read_at_ms..end).contains(&i.start_ms))
+        .filter(|i| !i.cancelled && !i.declined && !i.all_day)
+        .count();
+    SeriesActivity::Known { past, ahead }
 }
 
 /// The read state after a failed try: the last good read is kept.
@@ -356,6 +413,7 @@ fn failing(
 ) -> ReadState {
     let why = match kind {
         FailKind::Plain(why) => why,
+        FailKind::NotFound => UnavailableWhy::Error,
         FailKind::Throttled(wait) => {
             let until = now + ChronoDuration::from_std(wait).unwrap_or_default();
             *quiet_until = Some(until);
@@ -453,5 +511,104 @@ mod tests {
         );
         assert!(quiet(now, quiet_until));
         assert!(series_due(now, None, true), "it would be due, if not quiet");
+    }
+
+    fn inst(start_ms: i64, cancelled: bool, declined: bool, all_day: bool) -> CalendarInstance {
+        CalendarInstance {
+            series_id: None,
+            instance_id: format!("i{start_ms}"),
+            start_ms,
+            end_ms: start_ms + 1,
+            cancelled,
+            declined,
+            all_day,
+        }
+    }
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    const AT: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn the_window_edges_decide_what_is_ahead() {
+        let plain = |ms| inst(ms, false, false, false);
+        let read = |ms| activity_of(&[plain(ms)], AT);
+        // The read instant counts as ahead; `read_at + 35 d` does not.
+        assert_eq!(read(AT), SeriesActivity::Known { past: 0, ahead: 1 });
+        assert_eq!(
+            read(AT + 35 * DAY - 1),
+            SeriesActivity::Known { past: 0, ahead: 1 }
+        );
+        assert_eq!(
+            read(AT + 35 * DAY),
+            SeriesActivity::Known { past: 0, ahead: 0 }
+        );
+        // The past is `[read_at - 31 d, read_at)`.
+        assert_eq!(
+            read(AT - 31 * DAY),
+            SeriesActivity::Known { past: 1, ahead: 0 }
+        );
+        assert_eq!(
+            read(AT - 31 * DAY - 1),
+            SeriesActivity::Known { past: 0, ahead: 0 }
+        );
+        assert_eq!(read(AT - 1), SeriesActivity::Known { past: 1, ahead: 0 });
+    }
+
+    #[test]
+    fn cancelled_declined_and_all_day_are_not_ahead_but_cancelled_is_past() {
+        let ahead = AT + DAY;
+        let instances = [
+            inst(ahead, true, false, false),
+            inst(ahead, false, true, false),
+            inst(ahead, false, false, true),
+        ];
+        assert_eq!(
+            activity_of(&instances, AT),
+            SeriesActivity::Known { past: 0, ahead: 0 }
+        );
+        let past = [inst(AT - DAY, true, false, false)];
+        assert_eq!(
+            activity_of(&past, AT),
+            SeriesActivity::Known { past: 1, ahead: 0 }
+        );
+    }
+
+    #[test]
+    fn a_graph_404_is_not_found_through_context_and_nothing_else_is() {
+        use anyhow::Context;
+        let http = |status: u16| {
+            anyhow::Error::new(GraphHttpError {
+                status: reqwest::StatusCode::from_u16(status).unwrap(),
+                url: String::new(),
+                body: String::new(),
+                retry_after: None,
+            })
+        };
+        assert!(is_not_found(&http(404)));
+        assert!(is_not_found(
+            &Err::<(), _>(http(404)).context("series read").unwrap_err()
+        ));
+        assert!(!is_not_found(&http(500)));
+        assert!(!is_not_found(&http(429)));
+        assert!(!is_not_found(&anyhow::anyhow!("boom")));
+    }
+
+    #[test]
+    fn a_not_found_series_still_shows_as_an_error_in_the_view() {
+        let mut quiet_until = None;
+        let state = failing(
+            &ReadState::never_read(),
+            FailKind::NotFound,
+            &mut quiet_until,
+            t(0),
+        );
+        assert!(matches!(
+            state.status,
+            ReadStatus::Failing {
+                why: UnavailableWhy::Error,
+                ..
+            }
+        ));
+        assert!(quiet_until.is_none());
     }
 }

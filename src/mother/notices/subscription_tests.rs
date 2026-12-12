@@ -23,7 +23,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 use crate::mother::notices::calendar_source::{
-    instance_subject, key_of, CalendarInstance, CalendarRead, ReadOutcome,
+    instance_subject, key_of, CalendarInstance, CalendarRead, ReadOutcome, SeriesActivity,
+    SeriesActivityRead,
 };
 use crate::mother::notices::{subscription, subscription_key, NoticeScope};
 use crate::test_log::{capture_logs, Logged};
@@ -2162,4 +2163,336 @@ fn a_legacy_three_fact_item_is_restored_without_the_attribute() {
     confirm_and_take_turns(&r);
     assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
     assert_eq!(dropped_for(&r, "invalid").len(), 1, "{:?}", r.audit());
+}
+
+// ── several series ids ───────────────────────────────────────────────────────
+
+fn ids_selector(ids: &[&str]) -> String {
+    let list: Vec<String> = ids.iter().map(|i| format!("\"{i}\"")).collect();
+    format!(
+        "calendar = {{ account = \"work\", series_ids = [{}] }}",
+        list.join(", ")
+    )
+}
+
+fn standup_ids(ids: &[&str]) -> String {
+    sub_toml("standup", TERI, &ids_selector(ids), ACTION)
+}
+
+/// The stand-up pair for an instance of series `series`.
+fn pair_of(series: &str, instance: &str, start: i64, announced: i64) -> String {
+    format!(
+        "{}\n{}",
+        element_of("standup", Some(series), instance, start, announced),
+        instruction(
+            "standup",
+            &format!(
+                "/standup-report --instance {instance} --meeting-start {}",
+                iso(start)
+            )
+        )
+    )
+}
+
+fn announce(r: &Rig, instances: Vec<CalendarInstance>) {
+    cal_read(r, instances.clone());
+    r.advance(5 * MIN);
+    cal_read(r, instances);
+}
+
+#[test]
+fn with_a_list_either_id_delivers_the_same_bytes_as_a_lone_series_id() {
+    // The first id: exactly the bytes of the single-id subscription.
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    announce_standup(&r);
+    r.after(10 * SEC);
+    assert_told_once(&r, TERI, &standup_message(START));
+
+    // The second id: the same bytes with that id as the series.
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    announce(&r, vec![instance(Some(SERIES_B), INST2, START)]);
+    r.after(10 * SEC);
+    assert_told_once(
+        &r,
+        TERI,
+        &message(&[pair_of(SERIES_B, INST2, START, ANNOUNCED)]),
+    );
+}
+
+#[test]
+fn two_ids_one_event_each_give_one_pair_each() {
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    announce(
+        &r,
+        vec![standup_at(START), instance(Some(SERIES_B), INST2, START)],
+    );
+    r.after(10 * SEC);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), 1, "{ds:#?}");
+    assert_eq!(ds[0].fresh.matches("<nostromo-subscription ").count(), 2);
+    assert_eq!(
+        ds[0]
+            .fresh
+            .matches(&format!("instance_id=\"{INST}\""))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ds[0]
+            .fresh
+            .matches(&format!("instance_id=\"{INST2}\""))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_series_ids_list_is_refused_at_load_with_the_hostile_ids_never_named() {
+    let long = "a".repeat(513);
+    let rule = "series_ids must be a list of 1 to 4 distinct valid ids";
+    for bad in ["*", "calendar://work/*", "a b", "", long.as_str()] {
+        for ids in [[bad, SERIES], [SERIES, bad]] {
+            let toml = standup_ids(&ids);
+            assert_refused_at_load(
+                &toml,
+                "calendar",
+                rule,
+                &[bad, SERIES, "work"]
+                    .map(|v| v)
+                    .iter()
+                    .copied()
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    // Not strings, a newline (TOML escapes), together with series_id or instance_id.
+    for selector in [
+        format!("calendar = {{ account = \"work\", series_ids = [\"{SERIES}\", 7] }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [7, \"{SERIES}\"] }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [[\"{SERIES}\"], \"{SERIES_B}\"] }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [\"{SERIES}\", \"x\\ny\"] }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [\"x\\ny\", \"{SERIES}\"] }}"),
+        "calendar = { account = \"work\", series_ids = [] }".to_owned(),
+        format!("calendar = {{ account = \"work\", series_ids = \"{SERIES}\" }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [\"{SERIES}\", \"{SERIES}\"] }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [\"{SERIES}\"], series_id = \"{SERIES_B}\" }}"),
+        format!("calendar = {{ account = \"work\", series_ids = [\"{SERIES}\"], instance_id = \"{INST}\" }}"),
+        ids_selector(&["A=", "B=", "C=", "D=", "E="]),
+    ] {
+        let toml = sub_toml("standup", TERI, &selector, ACTION);
+        assert_refused_at_load(&toml, "calendar", rule, &[SERIES, SERIES_B, INST]);
+    }
+}
+
+#[test]
+fn adding_an_id_keeps_what_waits_and_hears_the_new_series() {
+    let mut r = Rig::with_subscriptions(&standup());
+    r.reply(TERI, Reply::Down);
+    announce_standup(&r);
+    r.after(10 * SEC);
+    let attempts = sub_deliveries(&r).len();
+    r.set_subscriptions_toml(&standup_ids(&[SERIES, SERIES_B]));
+    assert!(dropped_for(&r, "stale").is_empty());
+
+    // The held message is delivered on Teri's next turn.
+    r.reply(TERI, Reply::Queued);
+    r.user_turn_starts(TERI);
+    r.after(30 * SEC);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), attempts + 1, "{ds:#?}");
+    assert_eq!(ds.last().unwrap().fresh, standup_message(START));
+    r.turn_ends(TERI);
+
+    // An instance of the added series reaches Teri.
+    r.advance(10 * MIN);
+    let announced = r.now();
+    cal_read(&r, vec![instance(Some(SERIES_B), INST3, T0 + 30 * MIN)]);
+    r.after(30 * SEC);
+    let ds = sub_deliveries(&r);
+    assert_eq!(ds.len(), attempts + 2, "{ds:#?}");
+    assert_eq!(
+        ds.last().unwrap().fresh,
+        message(&[pair_of(SERIES_B, INST3, T0 + 30 * MIN, announced)])
+    );
+}
+
+#[test]
+fn removing_an_id_takes_back_only_what_waits_under_it() {
+    let mut r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    r.reply(TERI, Reply::Down);
+    announce(
+        &r,
+        vec![standup_at(START), instance(Some(SERIES_B), INST2, START)],
+    );
+    r.after(10 * SEC);
+    r.set_subscriptions_toml(&standup_ids(&[SERIES]));
+
+    r.reply(TERI, Reply::Queued);
+    r.user_turn_starts(TERI);
+    r.after(30 * SEC);
+    let ds = sub_deliveries(&r);
+    let last = ds.last().unwrap();
+    assert!(
+        last.fresh.contains(&format!("instance_id=\"{INST}\"")),
+        "{}",
+        last.fresh
+    );
+    assert!(
+        !last.fresh.contains(&format!("instance_id=\"{INST2}\"")),
+        "{}",
+        last.fresh
+    );
+}
+
+#[test]
+fn a_restart_across_a_removed_id_drops_what_waited_for_it_stale() {
+    let r = waiting_then_restarted(Some(&standup_ids(&[SERIES_B])));
+    r.reply(TERI, Reply::Queued);
+    cal_read(&r, vec![standup_at(START)]);
+    r.after(30 * SEC);
+    r.user_turn_starts(TERI);
+    r.turn_ends(TERI);
+    r.after(HOUR);
+    assert!(r.deliveries().is_empty(), "{:#?}", r.deliveries());
+    assert_eq!(dropped_for(&r, "stale").len(), 1, "{:?}", r.audit());
+}
+
+// ── the quiet warning ────────────────────────────────────────────────────────
+
+fn activity(r: &Rig, pairs: &[(&str, SeriesActivity)]) {
+    r.engine.series_activity(SeriesActivityRead {
+        account: "work".to_owned(),
+        series: pairs.iter().map(|(id, a)| ((*id).to_owned(), *a)).collect(),
+    });
+}
+
+fn known(past: usize, ahead: usize) -> SeriesActivity {
+    SeriesActivity::Known { past, ahead }
+}
+
+fn quiet_audits(r: &Rig) -> Vec<Value> {
+    r.audit_events("subscription_quiet")
+}
+
+#[test]
+fn a_series_with_a_past_and_no_future_warns_past_only() {
+    let (logged, _guard) = capture_logs();
+    let r = Rig::with_subscriptions(&standup());
+    activity(&r, &[(SERIES, known(22, 0))]);
+    let audits = quiet_audits(&r);
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["focus"], TERI);
+    assert_eq!(audits[0]["index"], 0);
+    assert_eq!(audits[0]["case"], "past_only");
+    assert_eq!(audits[0]["series"], 1);
+    assert_eq!(audits[0]["past"], 22);
+    assert_eq!(logged.count("subscription quiet"), 1, "{}", logged.text());
+    assert_eq!(logged.count("re-created?"), 1);
+    // Nothing is sent to anyone and the store has no lane for it.
+    assert_nobody_told_however_long(&r, "a quiet series tells no session");
+}
+
+#[test]
+fn a_series_with_no_instance_or_not_found_warns_none() {
+    let r = Rig::with_subscriptions(&standup());
+    activity(&r, &[(SERIES, known(0, 0))]);
+    let audits = quiet_audits(&r);
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["case"], "none");
+
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    activity(
+        &r,
+        &[
+            (SERIES, SeriesActivity::NotFound),
+            (SERIES_B, SeriesActivity::NotFound),
+        ],
+    );
+    let audits = quiet_audits(&r);
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["case"], "none");
+    assert_eq!(audits[0]["series"], 2);
+}
+
+#[test]
+fn a_quiet_series_warns_once_a_run_and_again_after_it_was_not_quiet() {
+    let (logged, _guard) = capture_logs();
+    let r = Rig::with_subscriptions(&standup());
+    activity(&r, &[(SERIES, known(5, 0))]);
+    activity(&r, &[(SERIES, known(5, 0))]);
+    assert_eq!(quiet_audits(&r).len(), 1);
+    assert_eq!(logged.count("subscription quiet"), 1);
+    // Unknown (no answer) neither warns nor re-arms.
+    activity(&r, &[]);
+    activity(&r, &[(SERIES, known(5, 0))]);
+    assert_eq!(quiet_audits(&r).len(), 1);
+    // Not quiet re-arms.
+    activity(&r, &[(SERIES, known(5, 1))]);
+    activity(&r, &[(SERIES, known(5, 0))]);
+    assert_eq!(quiet_audits(&r).len(), 2);
+}
+
+#[test]
+fn an_edited_subscription_that_is_still_quiet_warns_again() {
+    let mut r = Rig::with_subscriptions(&standup());
+    activity(&r, &[(SERIES, known(5, 0))]);
+    r.set_subscriptions_toml(&standup_with_action("/standup-report-v2"));
+    activity(&r, &[(SERIES, known(5, 0))]);
+    assert_eq!(quiet_audits(&r).len(), 2);
+}
+
+#[test]
+fn an_id_without_a_complete_read_gives_no_warning() {
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    activity(&r, &[(SERIES_B, known(0, 0))]);
+    assert!(quiet_audits(&r).is_empty());
+    // Another id ahead is enough to be fine, even with one absent.
+    activity(&r, &[(SERIES_B, known(3, 2))]);
+    assert!(quiet_audits(&r).is_empty());
+}
+
+#[test]
+fn a_quiet_warning_names_no_id_account_or_subscription() {
+    let (logged, _guard) = capture_logs();
+    let r = Rig::with_subscriptions(&standup_ids(&[SERIES, SERIES_B]));
+    activity(
+        &r,
+        &[(SERIES, known(9, 0)), (SERIES_B, SeriesActivity::NotFound)],
+    );
+    assert_eq!(quiet_audits(&r).len(), 1);
+    let audit = std::fs::read_to_string(r.audit_path()).unwrap();
+    let log = logged.text();
+    for secret in [
+        SERIES.to_owned(),
+        SERIES_B.to_owned(),
+        key_of(SERIES),
+        key_of(SERIES_B),
+        "\"work\"".to_owned(),
+        "standup".to_owned(),
+    ] {
+        let in_audit: Vec<&str> = audit
+            .lines()
+            .filter(|l| l.contains("subscription_quiet") && l.contains(&secret))
+            .collect();
+        assert!(in_audit.is_empty(), "{secret} in the audit: {in_audit:?}");
+        let in_log: Vec<String> = logged
+            .lines_with("subscription quiet")
+            .into_iter()
+            .filter(|l| l.contains(&secret))
+            .collect();
+        assert!(in_log.is_empty(), "{secret} in the log: {in_log:?}\n{log}");
+    }
+}
+
+#[test]
+fn with_the_flag_off_a_quiet_summary_does_nothing() {
+    let r = Rig::with_subscriptions_flag_off(&standup());
+    let (logged, _guard) = capture_logs();
+    activity(&r, &[(SERIES, known(22, 0))]);
+    assert!(quiet_audits(&r).is_empty());
+    assert_eq!(logged.count("subscription quiet"), 0, "{}", logged.text());
+    assert!(!r.engine.lock().subscription_bookkeeping_held());
+    // The store was not dirtied by it.
+    assert!(!r.store_file().exists(), "nothing was written");
 }
