@@ -101,6 +101,11 @@ public final class ScreenshotOfferStore: ObservableObject {
     public typealias Scheduler = (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
 
     @Published public private(set) var offer = ScreenshotOffer()
+    /// Asks every host for its session list now (the chooser opening, the banner appearing). Set by the app.
+    public var refreshLists: () -> Void = {}
+    /// The chat that was on screen when the screenshot was taken: memory only, never kept past the picture.
+    public var shownChat: SendTarget? { offer.picture == nil ? nil : shownChatAtCapture }
+    private var shownChatAtCapture: SendTarget?
     /// A word about a picture that could not be put in the chat's tray (shown once, dismissable).
     @Published public private(set) var notice: String?
 
@@ -132,8 +137,10 @@ public final class ScreenshotOfferStore: ObservableObject {
     public var bannerUp: Bool { offer.isOffered || notice != nil }
 
     /// A new screenshot's picture: it replaces any on offer and any still waiting for a chat.
-    public func screenshotTaken(_ picture: PreparedImage) {
+    public func screenshotTaken(_ picture: PreparedImage, shownChat: SendTarget? = nil) {
         endDelivery()
+        shownChatAtCapture = shownChat
+        refreshLists()
         notice = nil
         offer.screenshotTaken(picture, at: now())
         cancelExpiry?()
@@ -141,6 +148,7 @@ public final class ScreenshotOfferStore: ObservableObject {
     }
 
     public func choose() {
+        if offer.isOffered { refreshLists() }
         offer.choose()
         cancelExpiry?()
         cancelExpiry = nil
@@ -276,6 +284,10 @@ public enum ScreenshotOfferCopy {
     public static let continueInChat = "Continue in chat"
     public static let nothingSentYet = "Nothing is sent until you tap Send in the chat."
     public static let noSessions = "No session can take a picture right now."
+    public static let lookingForSessions = "Looking for sessions…"
+    public static let sendingLocked = "Unlock sending first."
+    public static let noPersonalMac = "No personal Mac is connected."
+    public static let primaryTakesNoPictures = "The primary does not take pictures yet."
     public static let settingTitle = "Offer to send screenshots"
     public static let settingFooter = "When you take a screenshot in Nostromo, offer to send that screen to a session."
 }
