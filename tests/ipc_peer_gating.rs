@@ -3508,6 +3508,7 @@ async fn a_focus_pushed_with_the_fred_agent_under_a_custom_tag_is_sensitive_befo
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("my-mail", "My Mail", "fred", false)],
         },
     )
@@ -3545,6 +3546,7 @@ async fn a_tcp_client_cannot_grow_the_sensitive_registry_by_pushing_fred_focuses
     send(
         &mut tcp,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("tcp-pushed", "X", "fred", false)],
         },
     )
@@ -3605,6 +3607,8 @@ fn meta(tag: &str, display_name: &str, agent: &str, built_in: bool) -> FocusMeta
         label: Some(format!("LABEL-{tag}")),
         project_path: Some(format!("/Users/x/{tag}")),
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -3688,6 +3692,7 @@ async fn a_tcp_client_sees_redacted_focus_metadata_while_a_unix_client_sees_it_u
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: metas.clone(),
         },
     )
@@ -5301,6 +5306,8 @@ impl WorkService for AnnouncingWorkService {
             label: Some("SECRET-LABEL".into()),
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let updated = {
             let mut mgr = self.mgr.lock().unwrap();
@@ -5463,6 +5470,8 @@ fn junk_focus(i: usize) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -5482,6 +5491,7 @@ async fn a_tcp_client_pushing_many_huge_fred_looking_tags_cannot_make_the_daemon
         let frames = attack(
             &mut tcp,
             ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![junk_focus(i)],
             },
         )
@@ -5501,6 +5511,7 @@ async fn a_tcp_client_pushing_many_huge_fred_looking_tags_cannot_make_the_daemon
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![junk_focus(10)],
         },
     )
@@ -6953,6 +6964,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("first", "First", "cody", false)],
         },
     )
@@ -6964,6 +6976,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("keep-me", "Keep", "cody", false)],
         },
     )
@@ -6979,6 +6992,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     let frames = attack(
         &mut tcp,
         ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("tcp-pushed", "Pushed", "cody", false)],
         },
     )
@@ -6990,7 +7004,14 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
             .any(|m| matches!(m, ServerMsg::FocusRegistryUpdated { .. })),
         "{frames:?}"
     );
-    let frames = attack(&mut tcp, ClientMsg::FocusRegistryPush { focuses: vec![] }).await;
+    let frames = attack(
+        &mut tcp,
+        ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: vec![],
+        },
+    )
+    .await;
     assert_refused(&frames, "focus_registry_push wiping the registry");
 
     assert_eq!(
@@ -7838,6 +7859,7 @@ mod model_switching {
         send(
             &mut unix,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![pushed],
             },
         )

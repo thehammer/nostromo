@@ -1165,6 +1165,9 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Which sessions wait for a Claude sign-in: names tags and the claude
         // path; no content. A network peer has no use for it yet.
         ServerMsg::ClaudeLoginState { .. } => ServerClass::LocalOnly,
+        // Which focuses the daemon keeps a session for: tags, outcomes, times.
+        // For the verified operator app only.
+        ServerMsg::SessionAutostartState { .. } => ServerClass::LocalOnly,
         // The answer to a document action: a reason in plain English and maybe a
         // file URL on this machine. A network peer can never send the action.
         ServerMsg::PaneActionResult { .. } => ServerClass::LocalOnly,
@@ -1530,8 +1533,38 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         // text, redacted and capped by the one trimming both paths use.
         PeerTrust::Paired => super::chat_safe::for_device(redact_for_network_as(trust, msg, tags)),
         _ if trust.is_network() => redact_for_network_as(trust, msg, tags),
-        _ => without_push_facts(msg),
+        PeerTrust::OperatorApp => without_push_facts(msg),
+        // Another local process is not the operator's app: it is not told the
+        // folders and switches the daemon's auto-start runs on.
+        _ => without_run_facts(without_push_facts(msg)),
     })
+}
+
+/// A focus list frame without `cwd` and `keep_running` (the operator's app's
+/// run facts, `docs/session-autostart.md`). Every other frame is returned as it
+/// is.
+pub fn without_run_facts(msg: ServerMsg) -> ServerMsg {
+    fn strip(metas: &mut [FocusMeta]) {
+        for m in metas {
+            m.cwd = None;
+            m.keep_running = None;
+        }
+    }
+    match msg {
+        ServerMsg::FocusListResp { mut focuses, host } => {
+            strip(&mut focuses);
+            ServerMsg::FocusListResp { focuses, host }
+        }
+        ServerMsg::FocusRegistryUpdated { mut focuses, host } => {
+            strip(&mut focuses);
+            ServerMsg::FocusRegistryUpdated { focuses, host }
+        }
+        ServerMsg::FocusCreated { mut meta, host } => {
+            strip(std::slice::from_mut(&mut meta));
+            ServerMsg::FocusCreated { meta, host }
+        }
+        other => other,
+    }
 }
 
 /// An `approval_pending` without the four facts a personal satellite stamps for
@@ -2106,6 +2139,10 @@ fn disclosable_pass(text: &str, max: usize) -> Option<String> {
 /// `fred`/`teri` tag is public.
 fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags, disclose_text: bool) {
     meta.project_path = None;
+    // Run facts for the daemon's auto-start: a folder and a switch, for the
+    // operator's app only.
+    meta.cwd = None;
+    meta.keep_running = None;
     let sensitive = tags.focus_is_sensitive(&meta.tag, &meta.agent_name);
     if disclose_text && !sensitive {
         meta.label = meta
@@ -2447,6 +2484,8 @@ mod tests {
             label: label.map(String::from),
             project_path: Some("/Users/x/repo".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 
@@ -3181,6 +3220,8 @@ mod tests {
             label: Some("LABEL".into()),
             project_path: Some("/Users/x".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let ServerMsg::FocusCreated { meta: derived, .. } = redact_for_network(
             ServerMsg::FocusCreated {
@@ -3298,6 +3339,8 @@ mod tests {
                     label: None,
                     project_path: None,
                     select_for_client: None,
+                    cwd: None,
+                    keep_running: None,
                 };
                 let ServerMsg::FocusCreated { meta, .. } =
                     redact_for_network(ServerMsg::FocusCreated { meta, host: None }, &tags)
@@ -3427,7 +3470,10 @@ mod tests {
                 decision: PermissionDecision::Allow,
             },
             ClientMsg::SessionList { host: None },
-            ClientMsg::FocusRegistryPush { focuses: vec![] },
+            ClientMsg::FocusRegistryPush {
+                schema: None,
+                focuses: vec![],
+            },
             ClientMsg::FocusList { host: None },
             ClientMsg::MotherAction {
                 job_id: "j".into(),
@@ -6985,6 +7031,8 @@ mod huey_surface_tests {
             label: Some("LABEL".into()),
             project_path: Some("/Users/x".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

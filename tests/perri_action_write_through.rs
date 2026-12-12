@@ -239,6 +239,8 @@ fn focus_meta(tag: &str) -> nostromo::ipc::protocol::FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -272,6 +274,7 @@ async fn a_removed_focus_loses_its_pin_and_no_other_focus_is_touched() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri"), focus_meta("cody")],
         },
     )
@@ -300,6 +303,7 @@ async fn a_removed_focus_loses_its_pin_and_no_other_focus_is_touched() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri")],
         },
     )
@@ -312,6 +316,7 @@ async fn a_removed_focus_loses_its_pin_and_no_other_focus_is_touched() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri")],
         },
     )
@@ -349,6 +354,7 @@ async fn a_focus_recreated_under_a_reused_tag_inherits_no_pin() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri"), focus_meta(reused)],
         },
     )
@@ -370,6 +376,7 @@ async fn a_focus_recreated_under_a_reused_tag_inherits_no_pin() {
         send(
             &mut stream,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("perri")],
             },
         )
@@ -381,6 +388,7 @@ async fn a_focus_recreated_under_a_reused_tag_inherits_no_pin() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri"), focus_meta(reused)],
         },
     )
@@ -484,6 +492,7 @@ async fn a_daemon_created_focus_recreated_under_a_reused_tag_inherits_no_pin() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri"), focus_meta(reused)],
         },
     )
@@ -494,6 +503,7 @@ async fn a_daemon_created_focus_recreated_under_a_reused_tag_inherits_no_pin() {
         send(
             &mut stream,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("perri")],
             },
         )
@@ -545,6 +555,7 @@ async fn an_empty_push_leaves_every_pin_on_disk_while_a_daemon_created_focus_is_
         send(
             &mut stream,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("perri"), focus_meta("cody")],
             },
         )
@@ -594,7 +605,10 @@ async fn an_empty_push_leaves_every_pin_on_disk_while_a_daemon_created_focus_is_
     // The Mac reconnects and pushes before it has loaded anything.
     send(
         &mut stream,
-        &ClientMsg::FocusRegistryPush { focuses: vec![] },
+        &ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: vec![],
+        },
     )
     .await;
 
@@ -667,6 +681,7 @@ async fn a_pin_left_behind_while_the_daemon_was_down_is_swept_once_two_pushes_ag
         send(
             &mut stream,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("perri"), focus_meta("cody")],
             },
         )
@@ -743,6 +758,7 @@ async fn a_departed_focus_loses_its_pane_tree_and_bindings() {
     send(
         &mut stream,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta("perri"), focus_meta(departing)],
         },
     )
@@ -754,6 +770,7 @@ async fn a_departed_focus_loses_its_pane_tree_and_bindings() {
         send(
             &mut stream,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("perri")],
             },
         )

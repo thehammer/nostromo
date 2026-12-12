@@ -436,6 +436,8 @@ fn focus_meta(tag: &str, name: &str) -> FocusMeta {
         initial_model: None,
         initial_effort: None,
         no_codebase: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 

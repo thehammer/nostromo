@@ -1376,6 +1376,9 @@ where
     if trust == PeerTrust::OperatorApp {
         if let ServerMsg::Welcome { features, .. } = &mut welcome {
             features.push(super::protocol::FEATURE_DEVICE_SHARING.to_string());
+            if session_mgr.lock().unwrap().autostart().is_some() {
+                features.push(super::protocol::FEATURE_SESSION_AUTOSTART.to_string());
+            }
         }
     }
     // This daemon serves the keep-awake verbs to local peers (never a network peer).
@@ -1572,6 +1575,19 @@ where
         }
         _ => None,
     };
+
+    // The daemon's auto-start state: told to the verified operator app only,
+    // now and on every change (the runner paces the changes).
+    let mut autostart = None;
+    if trust == PeerTrust::OperatorApp {
+        let handle = session_mgr.lock().unwrap().autostart();
+        if let Some(handle) = handle {
+            let mut rx = handle.subscribe();
+            rx.borrow_and_update();
+            let _ = targeted_tx.send(handle.state_msg());
+            autostart = Some((rx, handle));
+        }
+    }
 
     // ── Satellite admission ───────────────────────────────────────────────────
     // The uplink is entered in the host table under the *record's* name (never
@@ -2195,6 +2211,21 @@ where
                 };
                 if write_outbound(&mut writer, &bytes, &conn_key).await.is_err() {
                     break Ok(());
+                }
+            }
+
+            // The auto-start state changed (operator app only).
+            changed = async {
+                match autostart.as_mut() {
+                    Some((rx, _)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match (changed, &autostart) {
+                    (Ok(()), Some((_, handle))) => {
+                        let _ = targeted_tx.send(handle.state_msg());
+                    }
+                    _ => autostart = None,
                 }
             }
 
@@ -4083,7 +4114,11 @@ fn handle_client_msg(
             let _ = targeted_tx.send(ServerMsg::SessionListResp { sessions, host: None });
         }
 
-        ClientMsg::FocusRegistryPush { focuses } => {
+        ClientMsg::FocusRegistryPush { focuses, schema } => {
+            // Only the verified app's schema-2 list is a complete picture with
+            // run facts: the one thing the auto-start book is written from.
+            let from_app_v2 = trust == PeerTrust::OperatorApp && schema == Some(2);
+            let pushed_for_book = if from_app_v2 { focuses.clone() } else { Vec::new() };
             let (updated, departed, reconcilable, pane_registry) = {
                 let mut mgr = session_mgr.lock().unwrap();
                 // Defence in depth: `refuse_for_network` already turns a network
@@ -4102,6 +4137,13 @@ fn handle_client_msg(
                     mgr.pane_registry(),
                 )
             };
+
+            // The auto-start book: the verified app's list is kept, and a focus
+            // gone for two pushes running leaves it (whoever pushed).
+            let autostart = session_mgr.lock().unwrap().autostart();
+            if let Some(autostart) = autostart {
+                autostart.on_registry_push(from_app_v2, &pushed_for_book, &departed);
+            }
 
             // W7 — D8: a focus that is gone takes its per-focus state with it.
             // This is the daemon's only signal that a focus was removed — the
@@ -7164,6 +7206,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         // Which sessions wait for a Claude sign-in: every local subscriber, whatever
         // its topics (like `Error`). A network peer never gets it (`LocalOnly`).
         ServerMsg::ClaudeLoginState { .. } => true,
+        // Sent to the operator app's connection directly, never broadcast.
+        ServerMsg::SessionAutostartState { .. } => false,
         // The keep-awake state: every local subscriber (a network peer never gets it).
         ServerMsg::KeepAwakeState { .. } => true,
         // Sent to `devices` followers directly, never broadcast.

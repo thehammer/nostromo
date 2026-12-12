@@ -168,6 +168,8 @@ fn focus(tag: &str, name: &str, agent: &str, project: Option<&Path>) -> FocusMet
         select_for_client: None,
         initial_model: None,
         initial_effort: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 

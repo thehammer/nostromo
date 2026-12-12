@@ -1840,6 +1840,8 @@ fn focus_meta(tag: &str) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -1869,6 +1871,7 @@ async fn when_the_user_removes_a_focus_its_terminal_is_closed_and_other_focuses_
     let from = live.app.mark();
     live.app
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta(TAG), focus_meta(OTHER)],
         })
         .await;
@@ -1876,6 +1879,7 @@ async fn when_the_user_removes_a_focus_its_terminal_is_closed_and_other_focuses_
     for round in 0..2 {
         live.app
             .send(&ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta(OTHER)],
             })
             .await;
@@ -1949,6 +1953,7 @@ async fn an_ordinary_local_process_cannot_remove_a_focus_to_take_its_terminal_wi
     // registry that lacks it, twice (an empty push is no evidence of removal).
     live.app
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![focus_meta(TAG)],
         })
         .await;
@@ -1956,6 +1961,7 @@ async fn an_ordinary_local_process_cannot_remove_a_focus_to_take_its_terminal_wi
     for _ in 0..2 {
         impostor
             .send(&ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![focus_meta("decoy")],
             })
             .await;

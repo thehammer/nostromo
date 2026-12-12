@@ -281,6 +281,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::ApprovalsLogRefused { .. }
         | ServerMsg::ApprovalAnswerRefused { .. }
         | ServerMsg::ClaudeLoginState { .. }
+        | ServerMsg::SessionAutostartState { .. }
         | ServerMsg::ActivityHealth { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
