@@ -144,7 +144,8 @@ struct TurnCard: View {
     /// everything else as usual.
     @ViewBuilder
     private func hostedBlocks(host: String, only shown: [String]? = nil) -> some View {
-        ForEach(hostedItems.filter { shown?.contains($0.id) ?? true }, id: \.id) { item in
+        let shownIds = shown.map(Set.init)
+        ForEach(hostedItems.filter { shownIds?.contains($0.id) ?? true }, id: \.id) { item in
             switch item {
             case .tool(let key, let row):
                 HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
@@ -197,6 +198,7 @@ struct TurnCard: View {
 struct HostedFoldRow: View {
     let fold: ChatReading.Fold
     @Binding var isExpanded: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Button { isExpanded.toggle() } label: {
@@ -204,7 +206,7 @@ struct HostedFoldRow: View {
                 Image(systemName: fold.source == .activity ? "list.bullet.indent" : "wrench").imageScale(.small)
                 Text(verbatim: fold.title)
                     .font(.caption)
-                    .lineLimit(2)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 if fold.isLive {
                     ProgressView().controlSize(.mini)
                 }
@@ -213,6 +215,7 @@ struct HostedFoldRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

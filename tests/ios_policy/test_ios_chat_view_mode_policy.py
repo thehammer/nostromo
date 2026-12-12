@@ -200,6 +200,17 @@ def switch_scroll_violations(source):
         out.append("a switch does not scroll through scrollToLatest")
     if re.search(r"(?<![\w])scrollTo\s*\(|(?<![\w])scrollPosition\s*\(", body):
         out.append("a switch scrolls directly")
+    if "followedBeforeSwitch == true" not in body:
+        out.append("a switch scrolls without this chat's own following flag")
+    if not re.search(r"followedBeforeSwitch\s*=\s*nil", body):
+        out.append("the own-switch flag is not cleared in the onChange")
+    if not re.search(r"if\s+ownSwitchFollowed\s*\{", body):
+        out.append("the scroll is not guarded by the own-switch flag")
+    # Only this chat's own menu may set the flag to a value.
+    for m in re.finditer(r"followedBeforeSwitch\s*=(?!=)(?!\s*nil\b)", code_of(source)):
+        line = code_of(source).count("\n", 0, m.start()) + 1
+        if "ConversationScroll.follows(tracker.place)" not in code_of(source)[m.start():m.start() + 120]:
+            out.append(f"the flag is set from somewhere other than the menu (line {line})")
     return out
 
 
@@ -351,14 +362,29 @@ class ModeReadsTests(unittest.TestCase):
 
 class SwitchScrollTests(unittest.TestCase):
     def test_bites_when_a_switch_scrolls_to_a_turn(self):
-        bad = _mutate(CHAT, "if tracker.followedBeforeSwitch { atBottom = true; scrollToLatest(proxy) }",
-                      "if tracker.followedBeforeSwitch { atBottom = true; scrollToLatest(proxy) }\n"
+        bad = _mutate(CHAT, "if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }",
+                      "if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }\n"
                       "                proxy.scrollTo(chat.layout.turns[0].turn.id)")
         self.assertTrue(switch_scroll_violations(bad))
 
     def test_bites_when_a_switch_does_not_scroll_to_latest(self):
-        bad = _mutate(CHAT, "if tracker.followedBeforeSwitch { atBottom = true; scrollToLatest(proxy) }",
+        bad = _mutate(CHAT, "if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }",
                       "if tracker.followedBeforeSwitch { atBottom = true }")
+        self.assertTrue(switch_scroll_violations(bad))
+
+
+class OwnSwitchOnlyTests(unittest.TestCase):
+    def test_bites_when_a_foreign_mode_change_can_scroll(self):
+        bad = _mutate(CHAT, "let ownSwitchFollowed = tracker.followedBeforeSwitch == true",
+                      "let ownSwitchFollowed = true")
+        self.assertTrue(switch_scroll_violations(bad))
+
+    def test_bites_when_the_flag_is_not_cleared(self):
+        bad = _mutate(CHAT, "tracker.followedBeforeSwitch = nil", "")
+        self.assertTrue(switch_scroll_violations(bad))
+
+    def test_bites_when_the_flag_defaults_to_following_again(self):
+        bad = _mutate(CHAT, "tracker.followedBeforeSwitch = nil", "tracker.followedBeforeSwitch = true")
         self.assertTrue(switch_scroll_violations(bad))
 
 

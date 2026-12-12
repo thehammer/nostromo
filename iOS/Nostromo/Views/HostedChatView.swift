@@ -108,8 +108,10 @@ private struct HostedChatContent: View {
         var content = CGRect.null
         var place = ConversationScroll.Place.atEnd
         var corrections = 0
-        /// Whether the chat was following (at the end or past it) the moment the view mode was switched.
-        var followedBeforeSwitch = true
+        /// Set only by this chat's own mode menu: whether the chat was following (at the end or past it)
+        /// the moment it made the switch. `nil` otherwise, so any other change to the mode (another open
+        /// chat, a second window, a wipe) never scrolls this chat.
+        var followedBeforeSwitch: Bool?
     }
 
     var body: some View {
@@ -135,7 +137,9 @@ private struct HostedChatContent: View {
                     Picker(ChatReadingCopy.menuLabel, selection: Binding(
                         get: { store.chatViewMode },
                         set: { mode in
-                            tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                            if mode != store.chatViewMode {
+                                tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                            }
                             store.selectChatViewMode(mode)
                         })) {
                         Text(ChatReadingCopy.focus).tag(TranscriptViewMode.focus)
@@ -521,7 +525,9 @@ private struct HostedChatContent: View {
             // The view mode was switched: the content height changes at once. Following: put the end back.
             // Scrolled up: no programmatic scroll (the scroll view keeps its offset).
             .onChange(of: store.chatViewMode) { _, _ in
-                if tracker.followedBeforeSwitch { atBottom = true; scrollToLatest(proxy) }
+                let ownSwitchFollowed = tracker.followedBeforeSwitch == true
+                tracker.followedBeforeSwitch = nil
+                if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }
             }
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {

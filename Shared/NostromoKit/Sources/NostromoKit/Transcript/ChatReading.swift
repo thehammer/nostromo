@@ -42,7 +42,12 @@ public enum ChatReading {
     ///   - positions: parallel to `itemIds`: the index, in the blocks `plan` was made from, of the
     ///     block each item stands for (a call's index for a tool or agent row).
     ///   - plan: `FocusPlanner.plan` of those blocks.
-    public static func rows(itemIds: [String], positions: [Int], plan: [FocusItem]) -> [Row] {
+    ///   - blankItemIds: the drawn items whose block is whitespace-only text outside a tool group. The
+    ///     Mac's plan places no such text, and it draws as nothing, so these are left out of the rows
+    ///     rather than forcing the turn to draw unfolded. An item with any visible character is never
+    ///     named here (the caller decides from the text itself), so no real text can be dropped.
+    public static func rows(itemIds: [String], positions: [Int], plan: [FocusItem],
+                            blankItemIds: Set<String> = []) -> [Row] {
         guard itemIds.count == positions.count else { return [unfolded(itemIds)] }
         var idAt: [Int: String] = [:]
         for (id, position) in zip(itemIds, positions) { idAt[position] = id }
@@ -106,12 +111,21 @@ public enum ChatReading {
             case .fold(let fold): return fold.memberIds
             }
         }
-        guard flattened == itemIds else { return [unfolded(itemIds)] }
+        guard flattened.filter({ !blankItemIds.contains($0) }) == itemIds.filter({ !blankItemIds.contains($0) })
+        else { return [unfolded(itemIds)] }
         return kinds.map { Row(id: $0.id, kind: $0.kind) }
     }
 
+    /// True when `rows` is the safety fallback: the plan and the drawn items did not line up, so the
+    /// whole turn is one unfolded row.
+    public static func isUnfolded(_ rows: [Row]) -> Bool {
+        rows.count == 1 && rows[0].id == unfoldedId
+    }
+
+    private static let unfoldedId = "i:all"
+
     private static func unfolded(_ itemIds: [String]) -> Row {
-        Row(id: "i:all", kind: .items(itemIds))
+        Row(id: unfoldedId, kind: .items(itemIds))
     }
 }
 
