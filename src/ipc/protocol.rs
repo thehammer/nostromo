@@ -555,6 +555,96 @@ pub struct FocusMeta {
     /// and `project_path` stays `None`. Absent (an older app): false.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub no_codebase: Option<bool>,
+    /// The absolute folder the focus's session runs in: the project folder, or a
+    /// no-codebase focus's private folder. From the operator's app only, to
+    /// keep the focus's session running (`docs/session-autostart.md`). Local
+    /// only: stripped for every network peer and the uplink.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cwd: Option<String>,
+    /// `Some(false)`: the operator opted this focus out of keeping a session
+    /// running. `None` or `Some(true)`: eligible. Local only, like `cwd`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub keep_running: Option<bool>,
+}
+
+// ── session autostart ──────────────────────────────────────────────────────────
+
+/// Why queued auto-starts are waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartWaitReason {
+    LowMemory,
+    Limit,
+    Staggering,
+    NotReady,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Starts that are queued, and why they wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartWaiting {
+    pub count: u32,
+    pub reason: AutostartWaitReason,
+}
+
+/// What caused an auto-start attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartTrigger {
+    Boot,
+    Notice,
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the last auto-start attempt for a focus ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartOutcome {
+    Started,
+    AlreadyRunning,
+    DeferredNotReady,
+    DeferredLowMemory,
+    Floor,
+    Limit,
+    CrashLoop,
+    Failed,
+    NotEligible,
+    OptedOut,
+    StoppedByUser,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why the daemon holds a focus back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartHold {
+    CrashLoop,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One focus's auto-start facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartEntryState {
+    pub tag: String,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trigger: Option<AutostartTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<AutostartOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<AutostartHold>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_after: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 // ── agent-authored pane layout (Phase 1: agent-driven-pane-layout) ───────────
@@ -1227,6 +1317,10 @@ pub const FEATURE_DEVICE_SHARING: &str = "device_sharing_v1";
 /// both installed; a Mac shows "Send to agent…" on report items only when it
 /// is present (an older daemon would answer `unknown_item`).
 pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
+
+/// The daemon keeps every open focus's session running and sends
+/// `session_autostart_state` to the verified operator app (`docs/session-autostart.md`).
+pub const FEATURE_SESSION_AUTOSTART: &str = "session_autostart_v1";
 
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
@@ -2243,6 +2337,10 @@ pub enum ClientMsg {
     /// daemon's in-memory registry wholesale.
     FocusRegistryPush {
         focuses: Vec<FocusMeta>,
+        /// `Some(2)`: a complete list from the operator's app with run facts
+        /// (`FocusMeta.cwd`, `keep_running`). Absent: an older app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<u32>,
     },
     /// Request a snapshot of the current focus registry.
     FocusList {
@@ -4319,6 +4417,21 @@ pub enum ServerMsg {
         reason: Option<String>,
     },
 
+    /// Which focuses the daemon keeps a session for, and what it last did about
+    /// each (REPLACE semantics): sent only to the verified operator app, after
+    /// the welcome and on change (at most once a second). `LocalOnly`: it names
+    /// tags and is never sent to a network peer, the uplink or a paired device.
+    SessionAutostartState {
+        /// The most sessions the daemon keeps started on its own.
+        max: u32,
+        /// Seconds between two starts.
+        stagger_secs: u32,
+        /// Present while starts are waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<AutostartWaiting>,
+        entries: Vec<AutostartEntryState>,
+    },
+
     /// Which sessions are waiting for a Claude sign-in, as a whole picture
     /// (REPLACE semantics): broadcast on every change and replayed to a local
     /// peer after Subscribe. `needs_login` is false exactly when `sessions` is
@@ -6172,6 +6285,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let json = serde_json::to_string(&full).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -6192,6 +6307,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let json = serde_json::to_string(&minimal).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -6314,9 +6431,12 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
 
         round_trip_client(ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta.clone()],
         });
         round_trip_client(ClientMsg::FocusList { host: None });
@@ -6396,6 +6516,8 @@ mod tests {
                 label: None,
                 project_path: None,
                 select_for_client: None,
+                cwd: None,
+                keep_running: None,
             },
             host: None,
         });

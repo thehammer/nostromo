@@ -2683,6 +2683,8 @@ fn registry_meta(tag: &str) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 

@@ -521,6 +521,8 @@ async fn create_focus_session(
         label: meta_label,
         project_path: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
         select_for_client,
+        cwd: None,
+        keep_running: None,
     };
     announce_focus(daemon, meta);
 

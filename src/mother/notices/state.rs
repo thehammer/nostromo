@@ -158,7 +158,7 @@ fn turn_of(event: &TurnEvent) -> Turn {
         // Handled before the delivery engine (`State::on_turn`), which never
         // sees it; were it ever reordered, a receipt is a harmless "other"
         // start rather than a panic on the notices worker.
-        TurnEvent::Peer(_) => Turn::Started {
+        TurnEvent::Peer(_) | TurnEvent::SessionStarted => Turn::Started {
             author: Author::Other,
         },
     }
@@ -1342,6 +1342,9 @@ impl State {
         if matches!(event, TurnEvent::Peer(_)) {
             return Vec::new();
         }
+        if matches!(event, TurnEvent::SessionStarted) {
+            return self.session_started(tag, now);
+        }
         if let Some(ledger) = self.peers.as_mut() {
             let hint = match event {
                 TurnEvent::Started {
@@ -1365,7 +1368,7 @@ impl State {
                 }
                 // A discarded turn did not run: it opens no self-echo window.
                 TurnEvent::Discarded => mark.in_turn = false,
-                TurnEvent::Peer(_) => {}
+                TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
             }
         }
         let effects = self.hub.on_turn(
@@ -1381,6 +1384,16 @@ impl State {
             self.terminal_forget(tag, now);
         }
         effects
+    }
+
+    /// `tag`'s session started: what was held because it was not running is
+    /// delivered (Quiet still waits for a turn).
+    pub(super) fn session_started(&mut self, tag: &str, now: i64) -> Vec<LaneEffect> {
+        self.hub.session_started(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            tag,
+            now,
+        )
     }
 
     pub(super) fn on_registry(&mut self, present: &[String], departed: &[String], now: i64) {

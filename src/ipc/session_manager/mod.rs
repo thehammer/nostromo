@@ -129,9 +129,10 @@ use control::ControlReply;
 pub use control::CONTROL_TIMEOUT;
 use inject::PendingOrigin;
 pub use inject::{
-    combine_injected, NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook,
-    INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX,
-    SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
+    combine_injected, LifecycleHook, NoticeDelivery, SessionEndHook, SessionLifecycle, StartOrigin,
+    TurnAuthor, TurnEvent, TurnHook, INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX,
+    PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX, SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
@@ -834,6 +835,15 @@ pub struct SessionManager {
     mcp_panel: mcp_panel::McpPanelState,
     /// Told when a session ends (terminal follow ends with it).
     session_end_hook: Option<SessionEndHook>,
+    /// Told when a session starts, exits or is stopped (the daemon's
+    /// auto-start keeps its books by it).
+    lifecycle_hook: Option<LifecycleHook>,
+    /// Who is starting the session `spawn_session` is about to start; read and
+    /// reset by it. Only [`Self::autostart_session`] and
+    /// [`Self::spawn_session_requested`] set it.
+    start_origin: StartOrigin,
+    /// The daemon's auto-start, when wired in (see `session_autostart_runner`).
+    autostart: Option<Arc<crate::ipc::session_autostart_runner::AutostartHandle>>,
     /// Told when a turn starts (and who wrote its message) or ends.
     turn_hook: TurnHookCell,
     /// The pids of the CLIs this daemon runs (see [`peer_receipt::PeerBook`]).
@@ -958,6 +968,9 @@ impl SessionManager {
             task_io: TaskIoConfig::default(),
             mcp_panel: mcp_panel::McpPanelState::default(),
             session_end_hook: None,
+            lifecycle_hook: None,
+            start_origin: StartOrigin::Other,
+            autostart: None,
             turn_hook: Arc::new(std::sync::RwLock::new(None)),
             peer_book: peer_receipt::PeerBook::default(),
             turn_note: Arc::new(std::sync::RwLock::new(None)),
@@ -1362,7 +1375,45 @@ impl SessionManager {
         no_codebase: bool,
     ) -> Result<Option<String>> {
         self.refuse_no_codebase_without_folder(&tag, cwd.as_deref(), no_codebase)?;
-        self.spawn_session(tag, agent_name, view_name, cwd, session_id, remote_control)
+        self.start_origin = StartOrigin::Client;
+        let started =
+            self.spawn_session(tag, agent_name, view_name, cwd, session_id, remote_control);
+        self.start_origin = StartOrigin::Other;
+        started
+    }
+
+    /// The daemon's auto-start of a focus's session: resumes the stored id,
+    /// writes nothing to the session, and is told apart from a client's start.
+    pub fn autostart_session(
+        &mut self,
+        tag: String,
+        agent_name: String,
+        view_name: String,
+        cwd: PathBuf,
+    ) -> Result<Option<String>> {
+        self.start_origin = StartOrigin::Autostart;
+        let started = self.spawn_session(tag, agent_name, view_name, Some(cwd), None, false);
+        self.start_origin = StartOrigin::Other;
+        started
+    }
+
+    /// Whether the daemon's MCP bridge is still being set up (a start would be
+    /// refused).
+    pub fn awaiting_mcp_bridge(&self) -> bool {
+        self.awaiting_mcp_bridge
+    }
+
+    /// Wire the daemon's auto-start (see `session_autostart_runner`).
+    pub fn configure_autostart(
+        &mut self,
+        handle: Arc<crate::ipc::session_autostart_runner::AutostartHandle>,
+    ) {
+        self.autostart = Some(handle);
+    }
+
+    /// The daemon's auto-start, when wired in.
+    pub fn autostart(&self) -> Option<Arc<crate::ipc::session_autostart_runner::AutostartHandle>> {
+        self.autostart.clone()
     }
 
     /// Spawn (or resume) a focus's persistent session. Idempotent: if the tag
@@ -1554,6 +1605,17 @@ impl SessionManager {
         // against it, and it is exported as `MOTHER_ORIGIN_SESSION`. It is
         // never logged.
         info!(tag, resume, "session spawned");
+        // The process can take a message now: whatever was held because the
+        // session was not running is due. A hook that only queues (it runs
+        // under this lock); the notice engine delivers after the lock is gone.
+        if let Some(session) = self.sessions.get(&tag) {
+            session.shared.turn_event(&tag, TurnEvent::SessionStarted);
+        }
+        let origin = std::mem::take(&mut self.start_origin);
+        self.lifecycle(SessionLifecycle::Started {
+            tag: tag.clone(),
+            origin,
+        });
         Ok(Some(effective_id))
     }
 
@@ -2373,6 +2435,11 @@ impl SessionManager {
         let lost = self.discard_queue_for_session_stop(tag);
         let watchers = self.attached_to(tag);
         self.stop_session(tag);
+        if self.sessions.contains_key(tag) {
+            self.lifecycle(SessionLifecycle::UserStopped {
+                tag: tag.to_owned(),
+            });
+        }
         self.queue_session_stopped(tag, &watchers, lost);
     }
 
@@ -2703,6 +2770,7 @@ impl SessionManager {
                 {
                     s.crash_times.pop_front();
                 }
+                self.lifecycle(SessionLifecycle::Exited { tag: tag.clone() });
             }
 
             // ── phase 3: decision ─────────────────────────────────────────────
@@ -2793,6 +2861,7 @@ impl SessionManager {
                     reg.lock().unwrap().cancel_tag(&tag);
                 }
                 self.session_ended(&tag);
+                self.lifecycle(SessionLifecycle::GuardTripped { tag: tag.clone() });
             } else if wants_recovery {
                 // Exit-code-aware restart policy:
                 //   exit 0 or signal (None) → restart immediately (clean shutdown).
@@ -3336,7 +3405,7 @@ impl SessionManager {
             tag.to_owned(),
             meta.agent_name,
             meta.display_name,
-            meta.project_path.map(PathBuf::from),
+            meta.cwd.or(meta.project_path).map(PathBuf::from),
             sid,
             false,
         )?;
@@ -5918,6 +5987,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 
@@ -6323,6 +6394,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }]);
 
         let finalized = mgr.ingest_activity_event(raw_activity_event(Some("fred"), None));
@@ -9085,6 +9158,8 @@ mod work_send_scope_tests {
             label: Some("SECRET".into()),
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

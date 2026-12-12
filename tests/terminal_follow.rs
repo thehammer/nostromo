@@ -170,6 +170,8 @@ fn focus_meta(tag: &str) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -1818,14 +1820,14 @@ follow_test! {
         // The app pushes its registry; a focus counts as gone once it is absent
         // from two consecutive pushes after having been in one.
         r.app
-            .send(&ClientMsg::FocusRegistryPush {
+            .send(&ClientMsg::FocusRegistryPush { schema: None,
                 focuses: vec![focus_meta("cody-a"), focus_meta("cody-other")],
             })
             .await;
         r.app.sync().await;
         for _ in 0..2 {
             r.app
-                .send(&ClientMsg::FocusRegistryPush {
+                .send(&ClientMsg::FocusRegistryPush { schema: None,
                     focuses: vec![focus_meta("cody-other")],
                 })
                 .await;
@@ -1870,7 +1872,7 @@ follow_test! {
         let before = a.count();
 
         // The app's push is what puts cody-a in the registry.
-        app.send(&ClientMsg::FocusRegistryPush {
+        app.send(&ClientMsg::FocusRegistryPush { schema: None,
             focuses: vec![focus_meta("cody-a"), focus_meta("cody-other")],
         })
         .await;
@@ -1880,7 +1882,7 @@ follow_test! {
         // Then a process that may not close terminals pushes it absent, twice.
         for _ in 0..2 {
             script
-                .send(&ClientMsg::FocusRegistryPush {
+                .send(&ClientMsg::FocusRegistryPush { schema: None,
                     focuses: vec![focus_meta("cody-other")],
                 })
                 .await;

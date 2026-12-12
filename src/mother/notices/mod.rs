@@ -259,6 +259,11 @@ pub trait SessionPort: Send + Sync {
         merged: &str,
         fresh: &str,
     ) -> anyhow::Result<NoticeDelivery>;
+    /// Whether `tag` has a session that can take a message now. A session
+    /// that started while a delivery was failing is found out by this.
+    fn is_live(&self, _tag: &str) -> bool {
+        false
+    }
     /// Take back a queued, unwritten notice for `tag`.
     fn withdraw(&self, tag: &str);
     /// Take back a queued, unwritten PR notice for `tag`.
@@ -270,6 +275,11 @@ pub trait SessionPort: Send + Sync {
     /// Take back the queued, unwritten subscription message for `tag`.
     fn withdraw_subscription(&self, _tag: &str) {}
 }
+
+/// Told that a notice for `tag` found no live session, so the daemon may start
+/// one (`docs/session-autostart.md`). Called with no lock held; it must not
+/// block.
+pub type NotRunningHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The coalesce key of generation `gen` of `tag`'s notices.
 pub fn notice_key(tag: &str, gen: u64) -> String {
@@ -361,6 +371,8 @@ pub struct NoticeEngine {
     /// held while writing. Taken only with the engine lock released.
     written: Mutex<u64>,
     port: RwLock<Option<Arc<dyn SessionPort>>>,
+    /// Told when a notice finds its focus's session not running.
+    not_running: RwLock<Option<NotRunningHook>>,
     /// Where each observer of the plane is shown what it watches. A leaf
     /// lock: taken only with the engine lock released.
     observers: Mutex<HashMap<ObserverId, ObserverTx>>,
@@ -394,6 +406,7 @@ impl NoticeEngine {
             store_path: config.store_path,
             written: Mutex::new(0),
             port: RwLock::new(None),
+            not_running: RwLock::new(None),
             observers: Mutex::new(HashMap::new()),
             changes: watch::channel(0).0,
             #[cfg(test)]
@@ -423,6 +436,11 @@ impl NoticeEngine {
     /// Where deliveries go from now on.
     pub fn set_port(&self, port: Arc<dyn SessionPort>) {
         *self.port.write().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    }
+
+    /// Be told when a notice finds no live session (see [`NotRunningHook`]).
+    pub fn set_not_running_hook(&self, hook: NotRunningHook) {
+        *self.not_running.write().unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     /// Bumped whenever something the app or the feed shows changed.
@@ -696,6 +714,13 @@ impl NoticeEngine {
         self.finish(st, effects);
     }
 
+    /// `tag`'s session started and can take a message: what was held because it
+    /// was not running is delivered. Normally this arrives as
+    /// `TurnEvent::SessionStarted` through [`Self::on_turn`].
+    pub fn session_started(&self, tag: &str) {
+        self.on_turn(tag, &TurnEvent::SessionStarted);
+    }
+
     /// The focus registry was pushed: `present` are its tags, `departed` the
     /// tags now gone for good. Called under the session manager's lock, so it
     /// only records: nothing is delivered, audited or written here (the next
@@ -807,7 +832,19 @@ impl NoticeEngine {
     /// Snapshot the store if it needs writing, release the lock, then write
     /// it, audit, publish and run `effects` (each delivery's outcome is
     /// applied under the lock again).
-    fn finish(&self, mut st: MutexGuard<'_, State>, effects: Vec<LaneEffect>) {
+    fn finish(&self, st: MutexGuard<'_, State>, effects: Vec<LaneEffect>) {
+        self.finish_checked(st, effects, true);
+    }
+
+    /// [`Self::finish`]. `recheck`: after a delivery fails for want of a
+    /// session, look once more whether one started meanwhile (its start found
+    /// the item in flight and delivered nothing).
+    fn finish_checked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        effects: Vec<LaneEffect>,
+        recheck: bool,
+    ) {
         let snapshot = (st.take_dirty() && self.store_path.is_some()).then(|| {
             st.saves += 1;
             (st.saves, st.store())
@@ -885,10 +922,15 @@ impl NoticeEngine {
                         Some(port) => port.deliver(&tag, &key, &merged, &fresh),
                         None => Err(anyhow::anyhow!("no session port")),
                     };
-                    if result.is_err() {
+                    let failed = result.is_err();
+                    if failed {
                         tracing::debug!(tag = %tag, gen, "not delivered: no live session");
+                        if !terminal {
+                            // Before the engine lock: the hook may take others.
+                            self.tell_not_running(&tag);
+                        }
                     }
-                    let lost = terminal && result.is_err();
+                    let lost = terminal && failed;
                     let now = self.now();
                     let mut st = self.lock();
                     st.delivered(&tag, &lane, gen, result.ok(), now);
@@ -897,9 +939,35 @@ impl NoticeEngine {
                         // sent: nothing waits for a session to come back.
                         st.terminal_forget(&tag, now);
                     }
-                    self.finish(st, Vec::new());
+                    // A session that started while this delivery was failing
+                    // found nothing held (the item was in flight), and the
+                    // outcome just recorded parked it until a turn: give it
+                    // the start it missed.
+                    let missed = failed
+                        && recheck
+                        && !terminal
+                        && self.port().is_some_and(|p| p.is_live(&tag));
+                    let effects = if missed {
+                        st.session_started(&tag, now)
+                    } else {
+                        Vec::new()
+                    };
+                    self.finish_checked(st, effects, false);
                 }
             }
+        }
+    }
+}
+
+impl NoticeEngine {
+    fn tell_not_running(&self, tag: &str) {
+        let hook = self
+            .not_running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(tag);
         }
     }
 }

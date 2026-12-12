@@ -384,6 +384,8 @@ fn metadata_focus(m: &FocusMeta, key: &[u8; 32]) -> FocusMeta {
         initial_model: None,
         initial_effort: None,
         no_codebase: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -400,6 +402,8 @@ fn focus_shape_ok(m: &FocusMeta) -> bool {
         && m.initial_model.is_none()
         && m.initial_effort.is_none()
         && m.no_codebase.is_none()
+        && m.cwd.is_none()
+        && m.keep_running.is_none()
 }
 
 fn metadata_session(s: &SessionInfo, key: &[u8; 32]) -> SessionInfo {
@@ -679,6 +683,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::ApprovalsLogRefused { .. }
         | ServerMsg::ApprovalAnswerRefused { .. }
         | ServerMsg::ClaudeLoginState { .. }
+        | ServerMsg::SessionAutostartState { .. }
         | ServerMsg::PaneActionResult { .. }
         | ServerMsg::Notification { .. }
         | ServerMsg::ActivitySnapshot { .. }

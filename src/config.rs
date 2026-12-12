@@ -740,6 +740,36 @@ pub struct Config {
     /// displays sleep. macOS only; the Mac app's Settings writes this key.
     /// See `docs/keep-awake.md`.
     pub keep_awake: KeepAwakeConfig,
+
+    /// `[session_autostart]`: how many sessions the daemon starts on its own and
+    /// how fast. Read only; the daemon never writes this file. See
+    /// `docs/session-autostart.md`.
+    pub session_autostart: SessionAutostartConfig,
+}
+
+/// `[session_autostart]` in `config.toml`: `max` (1-100, default 30) and
+/// `stagger_secs` (1-30, default 3). Out of range is clamped, with one log line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAutostartConfig {
+    pub max: Option<i64>,
+    pub stagger_secs: Option<i64>,
+}
+
+impl SessionAutostartConfig {
+    /// The values in force, clamped into range.
+    pub fn resolve(&self) -> crate::ipc::session_autostart::AutostartConfig {
+        let (cfg, changed) =
+            crate::ipc::session_autostart::AutostartConfig::clamped(self.max, self.stagger_secs);
+        if changed {
+            tracing::warn!(
+                max = cfg.max,
+                stagger_secs = cfg.stagger_secs,
+                "[session_autostart] value out of range; clamped"
+            );
+        }
+        cfg
+    }
 }
 
 /// `[keep_awake]` in `config.toml`. `enabled` defaults to true. A value that
@@ -860,6 +890,7 @@ impl Default for Config {
             qa: QaConfig::default(),
             devices: DevicesConfig::default(),
             keep_awake: KeepAwakeConfig::default(),
+            session_autostart: SessionAutostartConfig::default(),
         }
     }
 }

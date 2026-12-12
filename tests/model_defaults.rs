@@ -287,6 +287,8 @@ fn meta(tag: &str, agent: &str, model: Option<&str>, effort: Option<&str>) -> Fo
         initial_model: model.map(str::to_owned),
         initial_effort: effort.map(str::to_owned),
         no_codebase: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 

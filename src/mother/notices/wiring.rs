@@ -46,6 +46,15 @@ impl SessionPort for ManagerPort {
         mgr.inject_notice(tag, key, merged, fresh)
     }
 
+    fn is_live(&self, tag: &str) -> bool {
+        self.0.upgrade().is_some_and(|sessions| {
+            sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_live_session(tag)
+        })
+    }
+
     fn withdraw(&self, tag: &str) {
         if let Some(sessions) = self.0.upgrade() {
             sessions

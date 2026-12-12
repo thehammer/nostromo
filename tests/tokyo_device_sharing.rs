@@ -763,6 +763,7 @@ async fn a_held_tokyo_session_is_refused_with_its_kept_reason() {
 async fn opaque_id_of(t: &mut Tokyo, tag: &str, agent: &str) -> String {
     t.driver
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![FocusMeta {
                 initial_model: None,
                 initial_effort: None,
@@ -777,6 +778,8 @@ async fn opaque_id_of(t: &mut Tokyo, tag: &str, agent: &str) -> String {
                 label: None,
                 project_path: None,
                 select_for_client: None,
+                cwd: None,
+                keep_running: None,
             }],
         })
         .await;

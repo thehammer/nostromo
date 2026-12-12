@@ -174,7 +174,7 @@ impl PeerLedger {
                 self.armed.remove(tag);
                 self.kind.remove(tag);
             }
-            TurnEvent::Peer(_) => {}
+            TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
         }
         Vec::new()
     }
