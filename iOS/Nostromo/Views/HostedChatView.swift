@@ -157,7 +157,7 @@ private struct HostedChatContent: View {
                                 HStack {
                                     Text(mode == .focus ? ChatReadingCopy.focus : ChatReadingCopy.allActivity)
                                     Spacer(minLength: 16)
-                                    if mode == store.chatViewMode { Image(systemName: "checkmark") }
+                                    if mode == store.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
                                 }
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
@@ -175,6 +175,10 @@ private struct HostedChatContent: View {
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // The mode popover is registered here as well as on its toolbar button: toolbar content is hosted
+        // outside the chat's own hierarchy, and a reporter that could not see `chatCovers` would silently
+        // do nothing. This one is certainly inside the environment set on the next line.
+        .chatCover(showingModeMenu)
         // Every cover presented inside the chat (header, conversation, box) reports here.
         .environment(\.chatCovers, covers)
         // This chat's host is on screen, and nothing it presents (the approval reader, the attach popover)

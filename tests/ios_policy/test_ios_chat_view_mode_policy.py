@@ -486,5 +486,39 @@ class SuiteNeverSkipsTests(unittest.TestCase):
                 self.assertNotEqual(name, "skipTest", "a skipTest(...) call was found")
 
 
+BODY_COVER = re.compile(
+    r"\.chatCover\(showingModeMenu\)\s*(?://[^\n]*\n\s*)*\.environment\(\\\.chatCovers,\s*covers\)")
+
+
+def body_cover_violations(source):
+    """The mode popover is also registered on the chat's own view, directly inside the modifier that
+    provides `chatCovers`: toolbar content may not see that environment value, and a reporter without
+    it does nothing."""
+    out = []
+    if not BODY_COVER.search(source):
+        out.append("the mode popover is not registered on the chat body right before "
+                   ".environment(\\.chatCovers, covers)")
+    if source.count(".chatCover(showingModeMenu)") != 2:
+        out.append("expected exactly two .chatCover(showingModeMenu): the toolbar button and the chat body")
+    return out
+
+
+class ModePopoverBodyCoverTests(unittest.TestCase):
+    def test_the_mode_popover_is_registered_on_the_chat_body_too(self):
+        self.assertEqual(body_cover_violations(CHAT), [])
+
+    def test_bites_when_the_body_registration_is_removed(self):
+        mutated = BODY_COVER.sub(".environment(\\.chatCovers, covers)", CHAT, count=1)
+        self.assertNotEqual(mutated, CHAT)
+        self.assertTrue(body_cover_violations(mutated))
+
+    def test_bites_when_it_is_moved_outside_the_environment(self):
+        m = BODY_COVER.search(CHAT)
+        self.assertIsNotNone(m)
+        mutated = (CHAT[:m.start()] + ".environment(\\.chatCovers, covers)\n        .chatCover(showingModeMenu)"
+                   + CHAT[m.end():])
+        self.assertTrue(body_cover_violations(mutated))
+
+
 if __name__ == "__main__":
     unittest.main()
