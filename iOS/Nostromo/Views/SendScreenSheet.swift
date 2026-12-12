@@ -72,7 +72,7 @@ struct SendScreenSheet: View {
                     if let chosen = destinations.first(where: { $0.id == selection }) { onContinue(chosen) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selection == nil)
+                .disabled(!destinations.contains { $0.id == selection })
                 .frame(minHeight: 44)
                 Text(ScreenshotOfferCopy.nothingSentYet)
                     .font(.footnote)
@@ -85,7 +85,11 @@ struct SendScreenSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button(ScreenshotOfferCopy.cancel, action: onCancel) }
             }
             .onAppear { applyPreselection() }
-            .onChange(of: chooser) { _, _ in applyPreselection() }
+            .onChange(of: chooser) { _, _ in
+                applyPreselection()
+                // A destination that left the list (its Mac disconnected) is no longer the choice.
+                selection = SendChooser.reconciledSelection(selection, in: chooser)
+            }
             .task {
                 try? await Task.sleep(for: .seconds(SendChooser.loadingBound))
                 refreshing = false

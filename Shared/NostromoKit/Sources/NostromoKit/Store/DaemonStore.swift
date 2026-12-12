@@ -269,12 +269,15 @@ public final class DaemonStore: ObservableObject {
         if let shown, let open = hostedChat, open.store.host == shown.host, open.store.tag == shown.tag {
             let meta = hostedFocuses[shown.host]?.first { $0.tag == shown.tag }
             onScreen = SendChooser.onScreenChat(
-                shown: shown, label: meta?.displayName, isBuiltIn: meta?.isBuiltIn ?? false, host: hosts.first { $0.name == shown.host },
+                shown: shown, label: meta?.displayName, isBuiltIn: (meta?.isBuiltIn ?? false)
+                    || isBuiltInFocus(tag: shown.tag, agentName: meta?.agentName ?? ""),
+                host: hosts.first { $0.name == shown.host },
                 canAct: deviceActStore.canAct, primaryServesImages: deviceActClient.primaryServesImages,
                 attach: open.actions.attachAvailability)
         }
         return SendChooser.state(
             listed: listed, onScreen: onScreen, lastSent: lastSentTarget, openChat: openChatTarget, refreshing: refreshing,
+            settling: SendChooser.isSettling(connection: connectionState, hostListReceived: !hostInfos.isEmpty),
             reason: SendChooser.emptyReason(canAct: deviceActStore.canAct,
                                             primaryServesImages: deviceActClient.primaryServesImages, hosts: hosts))
     }
