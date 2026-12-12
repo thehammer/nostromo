@@ -196,7 +196,7 @@ final class TurnUserSlotTests: XCTestCase {
             .motherJobNotice(items: [mother(hostile), mother(hostile, id: "j2")]),
             .taskWake(items: [wake(hostile), wake(hostile)], omitted: 0),
             .peerMessage(items: [peer(hostile, body: hostile), peer(hostile, body: hostile)], omitted: 0),
-            .injectedContext(kind: "skill", title: hostile, text: hostile, truncated: false),
+            .injectedContext(kind: "skill", title: hostile, text: "", truncated: false),
             .injectedContext(kind: "pr_notice", title: hostile, text: "", truncated: false),
             .terminalDelivery(items: [term(pane: hostile), term(pane: hostile)]),
             .terminalDelivery(items: [term(pane: hostile)]),
