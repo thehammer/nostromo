@@ -657,6 +657,8 @@ async fn attaching_client_gets_one_perri_state_per_focus_each_with_its_own_pr() 
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
     let prs: nostromo::data::perri_pr::PrSnapshots = Arc::new(

@@ -1072,6 +1072,8 @@ mod tests {
             select_for_client: None,
             initial_model: None,
             initial_effort: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

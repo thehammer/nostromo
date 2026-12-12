@@ -25,6 +25,9 @@
 //! - `subscription_tests.rs`: a focus's own subscriptions to events on the
 //!   plane (a calendar entry starting soon), told with the user's standing
 //!   instruction in a lane of their own.
+//! - `session_start_tests.rs`: a session that starts receives what was held
+//!   because it was not running, and the auto-start is told of a notice that
+//!   found none.
 //! - `terminal_lane_tests.rs`: terminal follow through the plane.
 //! - `told_once_tests.rs`: a message the session already wrote is never
 //!   offered again while its echo is pending (job and PR lanes).
@@ -68,6 +71,8 @@ mod pr_routing_tests;
 mod pr_state_tests;
 #[path = "review_request_tests.rs"]
 mod review_request_tests;
+#[path = "session_start_tests.rs"]
+mod session_start_tests;
 #[path = "subscription_tests.rs"]
 mod subscription_tests;
 #[path = "terminal_lane_tests.rs"]

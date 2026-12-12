@@ -202,11 +202,20 @@ fn meta(tag: &str, agent: &str) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
 async fn push(s: &mut UnixStream, focuses: Vec<FocusMeta>) {
-    send(s, &ClientMsg::FocusRegistryPush { focuses }).await;
+    send(
+        s,
+        &ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses,
+        },
+    )
+    .await;
 }
 
 fn layouts_for<'a>(frames: &'a [ServerMsg], tag: &str) -> Vec<&'a PaneTree> {

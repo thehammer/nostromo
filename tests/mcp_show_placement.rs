@@ -169,6 +169,8 @@ fn register_focuses(harness: &Harness, tags: &[&str]) {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         })
         .collect();
     harness
@@ -1991,6 +1993,8 @@ fn register_focus_with_agent(harness: &Harness, tag: &str, agent: &str) {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     };
     harness
         .session_mgr
@@ -2145,6 +2149,8 @@ async fn a_show_aimed_at_a_perri_focus_from_a_non_perri_caller_is_a_noop() {
                 label: None,
                 project_path: None,
                 select_for_client: None,
+                cwd: None,
+                keep_running: None,
             })
             .collect(),
     );

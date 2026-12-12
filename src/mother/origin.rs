@@ -1266,6 +1266,8 @@ mod tests {
             initial_model: None,
             initial_effort: None,
             no_codebase: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

@@ -806,6 +806,32 @@ async fn main() -> Result<()> {
             peer_messages: config.observe_peer_messages,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
+    // Every open focus keeps a session: the book of focuses the verified app
+    // pushed (`~/.nostromo/session-autostart.json`), started staggered once the
+    // MCP bridge is configured (above), and woken by a held notice.
+    {
+        let book_path = nostromo::ipc::session_manager::default_store_path()
+            .with_file_name(nostromo::ipc::session_autostart::BOOK_FILE);
+        let (autostart, input) = nostromo::ipc::session_autostart_runner::AutostartHandle::new(
+            book_path,
+            nostromo::ipc::session_autostart::Validator::system(),
+            config.session_autostart.resolve(),
+        );
+        {
+            let mut mgr = session_mgr.lock().unwrap();
+            mgr.set_lifecycle_hook(autostart.lifecycle_hook());
+            mgr.configure_autostart(Arc::clone(&autostart));
+        }
+        notice_engine.set_not_running_hook(autostart.not_running_hook());
+        nostromo::ipc::session_autostart_runner::spawn_runner(
+            &autostart,
+            input,
+            &session_mgr,
+            Arc::new(nostromo::mother::notices::SystemClock),
+            nostromo::ipc::session_autostart_runner::system_memory(),
+        );
+        autostart.boot();
+    }
     // The subscriptions the user configured: applied now, then followed while
     // the daemon runs. Everything that needs to know which series matter reads
     // this one channel.

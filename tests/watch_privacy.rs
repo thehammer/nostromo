@@ -90,7 +90,10 @@ async fn scenario() -> Observed {
         .unwrap()
         .set_focus_registry(personal.clone());
     w.app
-        .send(&ClientMsg::FocusRegistryPush { focuses: personal })
+        .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: personal,
+        })
         .await;
 
     // The primary's own focuses: an ordinary one and one its sharing rule withholds.
@@ -123,7 +126,10 @@ async fn scenario() -> Observed {
         .unwrap()
         .set_focus_registry(on_work.clone());
     work_app
-        .send(&ClientMsg::FocusRegistryPush { focuses: on_work })
+        .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: on_work,
+        })
         .await;
 
     // Both hold a Bash approval whose command carries the marker.

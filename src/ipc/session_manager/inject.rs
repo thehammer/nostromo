@@ -39,6 +39,37 @@ pub const INJECT_MERGE_CAP: usize = 48 * 1024;
 /// up on it. Runs under the session manager's lock: it must not take it.
 pub type SessionEndHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// What happened to a session that the daemon's auto-start keeps track of
+/// (`docs/session-autostart.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLifecycle {
+    /// A session's process started (fresh, resumed, restarted or recovered).
+    Started { tag: String, origin: StartOrigin },
+    /// A session's process was found gone.
+    Exited { tag: String },
+    /// The operator stopped the session.
+    UserStopped { tag: String },
+    /// The crash-loop guard gave up on the session.
+    GuardTripped { tag: String },
+}
+
+/// Who started a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartOrigin {
+    /// The daemon's auto-start.
+    Autostart,
+    /// A client's `SessionSpawn` (the operator opening the focus).
+    Client,
+    /// Anything else: a restart, crash recovery, a daemon-created focus.
+    #[default]
+    Other,
+}
+
+/// Called with each [`SessionLifecycle`] event, **under the session manager's
+/// lock**: it must not take it, and must return at once (hand the event to
+/// another thread).
+pub type LifecycleHook = Arc<dyn Fn(&SessionLifecycle) + Send + Sync>;
+
 /// Called on a session's reader thread when a turn starts (with who wrote its
 /// message), ends, or the session's process goes away. Runs under **no**
 /// manager or session lock, but on the reader: it must return quickly and must
@@ -104,6 +135,10 @@ pub enum TurnEvent {
     /// turn or joined the one running): facts only, never its text. Heard only
     /// while peer observation is on.
     Peer(super::peer_receipt::PeerReceipt),
+    /// The session's process started and can take an injected message; no
+    /// turn began. Whatever was held because the session was not running is
+    /// due now. Never a turn: nothing about turns changes.
+    SessionStarted,
 }
 
 /// Who wrote the message a turn answers: taken from the message the session
@@ -407,6 +442,18 @@ impl SessionManager {
                 keep
             }
         });
+    }
+
+    /// Be told about sessions starting, exiting and being stopped (see
+    /// [`LifecycleHook`]).
+    pub fn set_lifecycle_hook(&mut self, hook: LifecycleHook) {
+        self.lifecycle_hook = Some(hook);
+    }
+
+    pub(super) fn lifecycle(&self, event: SessionLifecycle) {
+        if let Some(hook) = &self.lifecycle_hook {
+            hook(&event);
+        }
     }
 
     /// Be told when a session ends (see [`SessionEndHook`]).

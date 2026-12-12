@@ -545,7 +545,10 @@ impl World {
     /// which tells its subscribers (the uplink among them).
     async fn push_focuses(&mut self, focuses: Vec<FocusMeta>) {
         self.driver
-            .send(&ClientMsg::FocusRegistryPush { focuses })
+            .send(&ClientMsg::FocusRegistryPush {
+                schema: None,
+                focuses,
+            })
             .await;
         self.driver.sync().await;
     }
@@ -999,6 +1002,7 @@ async fn uplinked(mark: Option<MarkReason>) -> Uplinked {
         .await;
     driver
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![cody()],
         })
         .await;
@@ -1253,6 +1257,7 @@ async fn a_work_host_shows_a_paired_device_nothing_whatever_the_setting() {
         .await;
     driver
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![cody()],
         })
         .await;
@@ -1328,6 +1333,7 @@ async fn a_work_egress_host_publishes_nothing_about_a_sensitive_focus_whatever_t
         .await;
     driver
         .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![cody(), plain],
         })
         .await;
@@ -2339,7 +2345,10 @@ async fn routed_world(act: bool) -> RoutedWorld {
         .next_matching("the turn to end", is_turn_completed)
         .await;
     driver
-        .send(&ClientMsg::FocusRegistryPush { focuses: metas })
+        .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: metas,
+        })
         .await;
     driver.sync().await;
 
@@ -2944,7 +2953,10 @@ async fn satellite_with(
         .next_matching("the turn to end", is_turn_completed)
         .await;
     driver
-        .send(&ClientMsg::FocusRegistryPush { focuses: metas })
+        .send(&ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: metas,
+        })
         .await;
     driver.sync().await;
     Satellite {
