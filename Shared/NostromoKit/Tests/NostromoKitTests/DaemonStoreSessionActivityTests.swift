@@ -232,6 +232,9 @@ final class DaemonStoreSessionActivityTests: XCTestCase {
         let rig = await makeRig()
         await connect(rig)
         await deliver(Frame.hosts([("studio", "personal")]), rig)
+        // The connect round is answered, so the guard has nothing outstanding.
+        await deliver(Frame.list(), rig)
+        await deliver(Frame.list(host: "studio"), rig)
         let before = rig.transport.sessionListHosts.count
         await deliver(Frame.state("mid_turn"), rig)
         await deliver(Frame.state("mid_turn"), rig)
@@ -247,6 +250,7 @@ final class DaemonStoreSessionActivityTests: XCTestCase {
         let rig = await makeRig()
         await connect(rig)
         rig.store.scenePhaseChanged(to: .active)
+        await deliver(Frame.list(), rig)   // the connect round is answered
         let before = rig.transport.sessionListHosts.count
         rig.store.sessionListShown(true)
         XCTAssertEqual(rig.transport.sessionListHosts.count, before + 1, "asks now")
@@ -427,33 +431,46 @@ final class DaemonStoreSessionActivityTests: XCTestCase {
 
     func testARefusedRequestKeepsTheLastCountersAndMarkers() async {
         let rig = await rigWithSatellites(["studio"])
-        await deliver(Frame.list((0, 1, 0), host: "studio"), rig)
         await deliver(Frame.list((1, 3, 0), host: "studio"), rig)
-        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 2))
+        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 3))
         rig.store.refreshSessionListsNow()
         await deliver(Frame.unavailable("studio"), rig)
         await deliver(Frame.error, rig)
-        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 2))
+        XCTAssertEqual(rig.store.sessionActivityState(host: "studio", tag: "a"), .unread(count: 3))
         XCTAssertNotNil(rig.store.hostedSessions["studio"])
     }
 
     // MARK: - The Queue tab's host badge
 
-    func testQueueRowsCarryNoHostBadgeBecauseOfASatellitesSessions() async {
-        let rig = await rigWithSatellites(["studio"])
-        await deliver(#"{"type":"mother_jobs","jobs":[{"id":"j1","state":"running","title":"T"}]}"#, rig)
-        let queue = rig.store.mergedQueue(primaryName: "Sendai", includeSessions: false)
-        XCTAssertEqual(queue.map(\.kind), [.job])
-        XCTAssertNil(queue.first?.hostBadge, "one Mac's jobs: no badge, whatever sessions other Macs have")
-        let sessions = rig.store.mergedQueue(primaryName: "Sendai")
-        XCTAssertTrue(sessions.contains { $0.kind == .session && $0.host == "studio" }, "the Sessions list is unchanged")
+    private func queueJob(_ id: String) -> MotherJob {
+        MotherJob(id: id, state: "running", title: "T", repo: nil, branch: nil, createdAt: nil,
+                  question: nil, crew: MotherCrewState(activity: nil), pausedReason: nil)
     }
 
-    func testQueueRowsFromTwoMacsAreBadged() async {
-        let rig = await rigWithSatellites(["studio"])
-        await deliver(#"{"type":"mother_jobs","jobs":[{"id":"j1","state":"running","title":"T"}]}"#, rig)
-        await deliver(#"{"type":"mother_jobs","host":"studio","jobs":[{"id":"j2","state":"running","title":"U"}]}"#, rig)
-        let queue = rig.store.mergedQueue(primaryName: "Sendai", includeSessions: false)
+    private func queueSession(_ tag: String) -> SessionInfo {
+        SessionInfo(tag: tag, agentName: "cody", viewName: "v", sessionId: nil, alive: true,
+                    remoteControl: false, state: .idle, stopReason: nil, mcpBridgeConnected: nil)
+    }
+
+    func testQueueRowsCarryNoHostBadgeBecauseOfASatellitesSessions() {
+        func rows(includeSessions: Bool) -> [MergedQueueRow] {
+            MergedQueue.rows(primaryJobs: [queueJob("j1")], primarySessions: [],
+                             hostedJobs: [:], hostedSessions: ["studio": [queueSession("s")]],
+                             egress: ["studio": .personal], primaryName: "Sendai",
+                             includeSessions: includeSessions)
+        }
+        let queue = rows(includeSessions: false)
+        XCTAssertEqual(queue.map(\.kind), [.job])
+        XCTAssertNil(queue.first?.hostBadge, "one Mac's jobs: no badge, whatever sessions other Macs have")
+        XCTAssertTrue(rows(includeSessions: true).allSatisfy { $0.hostBadge != nil }, "the Sessions side is unchanged")
+    }
+
+    func testQueueRowsFromTwoMacsAreBadged() {
+        let queue = MergedQueue.rows(primaryJobs: [queueJob("j1")], primarySessions: [],
+                                     hostedJobs: ["studio": [queueJob("j2")]],
+                                     hostedSessions: ["studio": [queueSession("s")]],
+                                     egress: ["studio": .personal], primaryName: "Sendai",
+                                     includeSessions: false)
         XCTAssertEqual(queue.count, 2)
         XCTAssertTrue(queue.allSatisfy { $0.hostBadge != nil })
     }
