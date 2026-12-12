@@ -108,6 +108,8 @@ private struct HostedChatContent: View {
         var content = CGRect.null
         var place = ConversationScroll.Place.atEnd
         var corrections = 0
+        /// Whether the chat was following (at the end or past it) the moment the view mode was switched.
+        var followedBeforeSwitch = true
     }
 
     var body: some View {
@@ -127,6 +129,25 @@ private struct HostedChatContent: View {
         }
         .navigationTitle(label)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Picker(ChatReadingCopy.menuLabel, selection: Binding(
+                        get: { store.chatViewMode },
+                        set: { mode in
+                            tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                            store.selectChatViewMode(mode)
+                        })) {
+                        Text(ChatReadingCopy.focus).tag(TranscriptViewMode.focus)
+                        Text(ChatReadingCopy.allActivity).tag(TranscriptViewMode.allActivity)
+                    }
+                } label: {
+                    Image(systemName: store.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
+                }
+                .accessibilityLabel(ChatReadingCopy.menuLabel)
+                .accessibilityValue(ChatReadingCopy.accessibilityValue(store.chatViewMode))
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
@@ -408,7 +429,8 @@ private struct HostedChatContent: View {
                     ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
                         TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
-                                 hostedItems: laidOut.items)
+                                 hostedItems: laidOut.items,
+                                 readingRows: store.chatViewMode == .focus ? laidOut.readingRows : nil)
                     }
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
@@ -495,6 +517,11 @@ private struct HostedChatContent: View {
             .onAppear { if atBottom { scrollToLatest(proxy) } }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, atBottom { scrollToLatest(proxy) }
+            }
+            // The view mode was switched: the content height changes at once. Following: put the end back.
+            // Scrolled up: no programmatic scroll (the scroll view keeps its offset).
+            .onChange(of: store.chatViewMode) { _, _ in
+                if tracker.followedBeforeSwitch { atBottom = true; scrollToLatest(proxy) }
             }
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {

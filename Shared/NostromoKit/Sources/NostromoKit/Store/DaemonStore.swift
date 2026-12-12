@@ -154,6 +154,10 @@ public final class DaemonStore: ObservableObject {
     /// host that is gone.
     @Published public private(set) var scopeSelection: HostScope = .all
 
+    /// How the hosted chat draws a turn: `.focus` folds the activity away (the Mac's Focus), `.allActivity`
+    /// draws every call. One choice per device, kept in `scopeDefaults`, reset on unpair.
+    @Published public private(set) var chatViewMode: TranscriptViewMode = .focus
+
     /// The last session this device sent a message to (reached Queued or Delivered): host and tag only,
     /// never text. Kept in `scopeDefaults`; the screenshot offer preselects it.
     @Published public private(set) var lastSentTarget: SendTarget?
@@ -287,6 +291,12 @@ public final class DaemonStore: ObservableObject {
     /// What the scope picker offers right now.
     public func scopeOptions(primaryName: String) -> [HostScope] {
         HostScopeOptions.options(for: hostEntries(primaryName: primaryName))
+    }
+
+    /// Choose how the hosted chat draws activity (Focus or All activity) and remember it.
+    public func selectChatViewMode(_ mode: TranscriptViewMode) {
+        chatViewMode = mode
+        scopeDefaults.set(mode.rawValue, forKey: Self.chatViewModeDefaultsKey)
     }
 
     /// Choose what to show everywhere (Focuses, Perri, queue) and remember it.
@@ -491,6 +501,7 @@ public final class DaemonStore: ObservableObject {
     /// Where the scope selection is kept: `UserDefaults.standard` in the app, a throwaway suite in tests.
     private let scopeDefaults: UserDefaults
     static let scopeDefaultsKey = "nostromo.hostScope"
+    static let chatViewModeDefaultsKey = "nostromo.chatViewMode"
     /// Satellite decisions already resolved, so a late `decision_request` cannot bring one back.
     private var resolvedHostedDecisions: Set<String> = []
     private var needsYou: [String: NeedsYouAggregator] = [:]
@@ -532,6 +543,7 @@ public final class DaemonStore: ObservableObject {
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
+        self.chatViewMode = TranscriptViewMode(rawValue: scopeDefaults.string(forKey: Self.chatViewModeDefaultsKey) ?? "") ?? .focus
         self.lastSentTarget = LastSendStore.load(from: scopeDefaults)
         let requester = SessionListRequester()
         self.sessionListRequester = requester
@@ -854,6 +866,8 @@ public final class DaemonStore: ObservableObject {
         listInFlight.removeAll()
         scopeSelection = .all
         scopeDefaults.removeObject(forKey: Self.scopeDefaultsKey)
+        chatViewMode = .focus
+        scopeDefaults.removeObject(forKey: Self.chatViewModeDefaultsKey)
         lastSentTarget = nil
         LastSendStore.clear(from: scopeDefaults)
     }
