@@ -166,6 +166,16 @@ where
     Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
 }
 
+/// Decode a flag leniently: anything that is not a boolean (a newer peer's
+/// different type) reads as `false`, closed, instead of failing the whole frame.
+fn lenient_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
 /// Decode `Subscribe.resume` leniently: a topic this build does not know (a
 /// newer client's) or a value that is not an unsigned integer is dropped
 /// instead of failing the whole frame.
@@ -4370,7 +4380,11 @@ pub enum ServerMsg {
         /// A device this Mac accepts could answer this decision now: the
         /// switch is on, the focus is not sensitive or protected, and the card
         /// can be shown whole. Host-side fact: never on a frame to any peer.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "lenient_flag"
+        )]
         devices_may_answer: bool,
         /// Why this decision stays on the Mac, from its content alone.
         #[serde(
@@ -4381,7 +4395,11 @@ pub enum ServerMsg {
         stays_on_host: Option<DecisionStay>,
         /// Whether the connection this frame goes to may answer it. Declared
         /// here, stamped by the primary only; never sent by a host.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "lenient_flag"
+        )]
         you_may_answer: bool,
     },
 
@@ -13032,6 +13050,32 @@ mod act_send_wire_tests {
         assert_eq!(state["error"], "not_operator_app");
         assert!(state.get("enabled").is_none(), "hidden from a refused peer");
         assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn a_decision_flag_of_the_wrong_type_reads_closed_and_the_frame_still_decodes() {
+        for bad in ["\"yes\"", "1", "null", "[true]", "{\"a\":1}"] {
+            let text = format!(
+                r#"{{"type":"decision_request","tag":"t","request_id":"r","prompt":"p","choices":[],"devices_may_answer":{bad},"you_may_answer":{bad}}}"#
+            );
+            match serde_json::from_str::<ServerMsg>(&text) {
+                Ok(ServerMsg::DecisionRequest {
+                    devices_may_answer,
+                    you_may_answer,
+                    ..
+                }) => assert!(!devices_may_answer && !you_may_answer, "{bad}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        let on = r#"{"type":"decision_request","tag":"t","request_id":"r","prompt":"p","choices":[],"devices_may_answer":true,"you_may_answer":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(on),
+            Ok(ServerMsg::DecisionRequest {
+                devices_may_answer: true,
+                you_may_answer: true,
+                ..
+            })
+        ));
     }
 
     #[test]

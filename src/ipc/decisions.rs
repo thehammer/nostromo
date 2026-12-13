@@ -270,7 +270,7 @@ impl DecisionRegistry {
             choices,
             context_pane_id,
             host: None,
-            deadline: meta.deadline,
+            deadline: meta.deadline.map(to_whole_millis),
             agent_class: meta.agent_class,
             operator_presence: None,
             repo: meta.repo,
@@ -655,6 +655,13 @@ impl DecisionRegistry {
 }
 
 /// How an outcome is told on the wire, and the choice id an answer carries.
+/// A deadline cut to whole milliseconds. The wire carries exactly `.mmmZ` and the
+/// card digest hashes the same millisecond value, so a phone that reads the
+/// string back derives the digest the host holds.
+fn to_whole_millis(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(t.timestamp_millis()).unwrap_or(t)
+}
+
 fn outcome_parts(outcome: &DecisionOutcome) -> (DecisionResolution, Option<String>) {
     match outcome {
         DecisionOutcome::Answered(id) => (DecisionResolution::Answered, Some(id.clone())),
@@ -2476,6 +2483,47 @@ mod device_answer_tests {
                 tag: TAG,
                 request_id: &req.id,
                 card_digest: &right,
+                answer: &pick("approve"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            }),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    /// A deadline taken from the clock has nanoseconds. What goes on the wire must
+    /// be exactly `.mmmZ`, and the digest a phone derives from that string must be
+    /// the one the host holds.
+    #[test]
+    fn a_nanosecond_deadline_reaches_the_wire_cut_to_the_millisecond() {
+        let (mut r, c) = registry();
+        let nanos = chrono::DateTime::from_timestamp((T0 + 300_000) / 1000, 841_941_001).unwrap();
+        let req = raise_with(
+            &mut r,
+            TAG,
+            "Which one?",
+            None,
+            two(),
+            DecisionMeta {
+                deadline: Some(nanos),
+                ..DecisionMeta::default()
+            },
+        );
+        let wire = serde_json::to_value(&req.msg).unwrap();
+        let text = wire["deadline"].as_str().unwrap().to_string();
+        let fraction = text.split('.').nth(1).expect("a fractional part");
+        assert_eq!(fraction.len(), 4, "exactly .mmmZ on the wire: {text}");
+        assert!(text.ends_with(".841Z"), "{text}");
+        // The phone parses the string to milliseconds and hashes them.
+        let ms = chrono::DateTime::parse_from_rfc3339(&text)
+            .unwrap()
+            .timestamp_millis();
+        let phone = decision_card_digest(&req.id, Some(ms), "Which one?", None, &two());
+        assert_eq!(
+            r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &phone,
                 answer: &pick("approve"),
                 signed_at_ms: c.wall_ms(),
                 device_name: PHONE,

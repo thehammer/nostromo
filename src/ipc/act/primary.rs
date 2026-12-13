@@ -209,8 +209,8 @@ impl ActRouter {
         let Some(action) = Action::of(msg) else {
             return;
         };
-        // An approve refused before is refused again, whatever has changed
-        // since: a refusal is for good.
+        // An approve or a decide refused before is refused again, whatever has
+        // changed since: a refusal is for good.
         if let Some(reason) = self.refused_approve(device_id, &action) {
             return self.refuse(hub, device_id, &action, reason);
         }
@@ -220,9 +220,9 @@ impl ActRouter {
         }
     }
 
-    /// The reason this approve was refused here before, if it was.
+    /// The reason this approve or decide was refused here before, if it was.
     fn refused_approve(&self, device_id: &str, action: &Action<'_>) -> Option<ActRefusal> {
-        if action.kind != ActKind::Approve {
+        if !is_final_on_refusal(action.kind) {
             return None;
         }
         let now = self.clock.mono();
@@ -233,12 +233,12 @@ impl ActRouter {
             .map(|(reason, _)| *reason)
     }
 
-    /// Make a refusal of an approve final. Not a refusal of a signature that
+    /// Make a refusal of an approve or a decide final. Not a refusal of a signature that
     /// did not verify (it settles nothing about the id), and not one of an
     /// action that is already out with a satellite (that one has its own last
     /// word, which the satellite gives).
     fn remember_refused_approve(&self, device_id: &str, action: &Action<'_>, reason: ActRefusal) {
-        if action.kind != ActKind::Approve || reason == ActRefusal::BadProof {
+        if !is_final_on_refusal(action.kind) || reason == ActRefusal::BadProof {
             return;
         }
         let now = self.clock.mono();
@@ -685,6 +685,11 @@ fn is_answer_state(state: ActState) -> bool {
 /// 128 characters, no control characters.
 fn bounded(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(128).collect()
+}
+
+/// A refused signed answer to an approval or a decision stays refused.
+fn is_final_on_refusal(kind: ActKind) -> bool {
+    matches!(kind, ActKind::Approve | ActKind::Decide)
 }
 
 #[cfg(test)]

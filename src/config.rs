@@ -2672,6 +2672,31 @@ mod devices_tests {
     }
 
     #[test]
+    fn decisions_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().decisions_from_devices);
+        assert!(!devices("").decisions_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").decisions_from_devices);
+        assert!(
+            !devices("[devices]\napprovals_from_devices = true\n").decisions_from_devices,
+            "the approvals switch does not turn it on"
+        );
+        assert!(devices("[devices]\ndecisions_from_devices = true\n").decisions_from_devices);
+        assert!(!devices("[devices]\ndecisions_from_devices = false\n").decisions_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\ndecisions_from_devices = {bad}\napprovals_from_devices = true\n"
+            ));
+            assert!(
+                cfg.is_ok_and(
+                    |c| !c.devices.decisions_from_devices && c.devices.approvals_from_devices
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn require_tls_is_off_only_when_false_or_absent_and_any_other_value_turns_it_on() {
         assert!(!devices("").require_tls.is_on(), "off by default");
         assert!(!devices("[devices]\nrequire_tls = false\n")

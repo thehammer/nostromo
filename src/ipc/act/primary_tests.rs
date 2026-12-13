@@ -39,7 +39,9 @@ use super::proof::testing::TestKey;
 use super::proof::PublicKey;
 use super::{ActKind, ActProof, ActRefusal, ActState, ActivityKind};
 use crate::ipc::devices::Egress;
-use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, HostUnavailableReason, ServerMsg};
+use crate::ipc::protocol::{
+    ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer, HostUnavailableReason, ServerMsg,
+};
 use crate::ipc::router::{Router, SatelliteRecord};
 use crate::ipc::uplink_wire::UplinkFrame;
 
@@ -312,6 +314,8 @@ struct Draft {
     answer: Option<(Option<String>, String, String)>,
     /// For an approve: (card id, card digest, nonce, answer).
     approve: Option<(String, String, String, DeviceApproveAnswer)>,
+    /// For a decide: (request id, card digest, answer).
+    decide: Option<(String, String, DeviceDecisionAnswer)>,
 }
 
 impl Draft {
@@ -327,6 +331,22 @@ impl Draft {
             signed_host: MAC_A.into(),
             answer: None,
             approve: None,
+            decide: None,
+        }
+    }
+
+    /// A decide of the open request `request_id` (card `card_digest`) with `answer`.
+    fn decide(
+        created_ms: u64,
+        n: u32,
+        request_id: &str,
+        card_digest: &str,
+        answer: DeviceDecisionAnswer,
+    ) -> Self {
+        Self {
+            kind: ActKind::Decide,
+            decide: Some((request_id.to_string(), card_digest.to_string(), answer)),
+            ..Self::send(created_ms, n, "")
         }
     }
 
@@ -366,6 +386,13 @@ impl Draft {
     /// What the body hash covers: a send's text, a stop's nothing, an answer's
     /// `"{tool_use_id or ''}\n{turn_id}\n{block_index}\n{option_index}\n{option_label}"`.
     fn body(&self) -> String {
+        if let Some((request_id, digest, answer)) = &self.decide {
+            let said = match answer {
+                DeviceDecisionAnswer::Choice { choice_id } => format!("choice:{choice_id}"),
+                _ => "dismiss".to_string(),
+            };
+            return format!("{request_id}\n{digest}\n{said}");
+        }
         if let Some((card, digest, nonce, answer)) = &self.approve {
             return format!("{card}\n{digest}\n{}\n{nonce}", answer.as_str());
         }
@@ -398,7 +425,7 @@ impl Draft {
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
-            ActKind::Decide => unreachable!("decides are drafted in their own tests"),
+            ActKind::Decide => "decide",
         };
         let bytes = canonical(
             kind,
@@ -454,7 +481,18 @@ impl Draft {
                     proof,
                 }
             }
-            ActKind::Decide => unreachable!("decides are drafted in their own tests"),
+            ActKind::Decide => {
+                let (request_id, card_digest, answer) =
+                    self.decide.clone().expect("a decide draft");
+                ClientMsg::DeviceActDecide {
+                    host: self.frame_host.clone(),
+                    tag: self.frame_tag.clone(),
+                    request_id,
+                    card_digest,
+                    answer,
+                    proof,
+                }
+            }
         }
     }
 }
@@ -2187,5 +2225,101 @@ mod wrist_gate {
         let other = TestKey::new();
         r.go_signed_by(&d, &other);
         assert_refused(&mut r, &d, ActRefusal::BadProof);
+    }
+}
+
+mod decide_tests {
+    use super::*;
+
+    const REQUEST: &str = "11111111-1111-4111-8111-111111111111";
+    const DIGEST: &str = "ddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn decide(r: &Rig, n: u32) -> Draft {
+        Draft::decide(
+            r.clock.wall_ms(),
+            n,
+            REQUEST,
+            DIGEST,
+            DeviceDecisionAnswer::Choice {
+                choice_id: "a".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_decide_for_a_personal_host_is_forwarded_as_it_came() {
+        let mut r = rig();
+        let d = decide(&r, 1);
+        r.go(&d);
+        assert_eq!(r.results(), vec![]);
+        let [a, b, work] = r.drain_all();
+        assert_eq!(a.acts.len(), 1, "forwarded to the host it names");
+        assert!(matches!(a.acts[0].1, ClientMsg::DeviceActDecide { .. }));
+        assert_eq!(b.acts.len() + work.acts.len(), 0);
+    }
+
+    /// The primary's own sessions are not a host in its table: a decide for one
+    /// is refused `host_unreachable` here (answering them is a later slice).
+    #[test]
+    fn a_decide_for_the_primarys_own_session_is_refused_host_unreachable() {
+        let mut r = rig();
+        let d = decide(&r, 1).addressed_to("mac-primary");
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::HostUnreachable);
+    }
+
+    #[test]
+    fn a_decide_for_a_work_host_is_refused_egress_metadata_and_the_host_hears_nothing() {
+        let mut r = rig();
+        let d = decide(&r, 1).addressed_to(WORK);
+        r.go(&d);
+        assert_eq!(r.results(), vec![refused(&d, ActRefusal::EgressMetadata)]);
+        let [_, _, work] = r.drain_all();
+        assert!(work.acts.is_empty(), "no action");
+        assert!(work.servers.is_empty(), "no audit notice either");
+        assert_eq!(work.other, 0);
+    }
+
+    #[test]
+    fn a_decide_for_a_host_that_has_not_accepted_the_device_is_refused_not_accepted() {
+        let mut r = rig();
+        r.hub
+            .accepts
+            .lock()
+            .unwrap()
+            .remove(&(MAC_A.to_string(), DEVICE.to_string()));
+        let d = decide(&r, 1);
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::NotAccepted);
+    }
+
+    #[test]
+    fn a_refused_decide_stays_refused_with_the_same_reason_when_sent_again() {
+        let mut r = rig();
+        r.hub
+            .accepts
+            .lock()
+            .unwrap()
+            .remove(&(MAC_A.to_string(), DEVICE.to_string()));
+        let d = decide(&r, 1);
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::NotAccepted);
+        // The device is accepted afterwards; the same signed answer is not taken.
+        r.hub
+            .accepts
+            .lock()
+            .unwrap()
+            .insert((MAC_A.to_string(), DEVICE.to_string()));
+        r.go(&d);
+        assert_eq!(
+            r.results(),
+            vec![refused(&d, ActRefusal::NotAccepted); 2],
+            "told refused, for the same reason, again"
+        );
+        assert_eq!(r.acts_forwarded(), 0, "never forwarded");
+        // A fresh signed answer is a new action: taken now.
+        let again = decide(&r, 2);
+        r.go(&again);
+        assert_eq!(r.acts_forwarded(), 1);
     }
 }

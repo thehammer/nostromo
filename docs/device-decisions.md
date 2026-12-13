@@ -6,9 +6,11 @@ This page is the contract: the rule, the wire, the gate order, the card digest, 
 refusals, how a decision ends and the threats. It is the decision-shaped twin of [device-approvals.md](device-approvals.md);
 read that first for the parts the two share (the signed-action envelope, refusal finality, the activity log).
 
-This is the **host side** (the Mac running the session). The primary's routing of the verb and its own sessions, the push
-facts, work hosts, the Mac app's switch and the phone's card are later slices; their decoders ignore the new fields until
-then.
+This is the **host side** (the Mac running the session). The primary already forwards a decide to a personal satellite
+today, through the generic act path and with its own checks (the Act key, accepted, shape, signature, the 60 s window and
+the allowance); a refused decide is final there, like a refused approve. Only the primary's own sessions and the primary's
+`you_may_answer` stamp are a later slice (D2), together with the push facts, the Mac app's switch and the phone's card;
+their decoders ignore the new fields until then.
 
 ## The rule
 
@@ -108,7 +110,9 @@ then, for each choice in offered order:
 {byte_len(id)}:{id}\t{byte_len(label)}:{label}\t{byte_len(detail)}:{detail}\n
 ```
 
-`deadline_ms` is the deadline in milliseconds since the epoch. The device hashes what it drew and never echoes a digest
+`deadline_ms` is the deadline **as it is on the wire**, in milliseconds since the epoch, exact to the millisecond: the host
+cuts the deadline to whole milliseconds when it builds the request, so the frame carries exactly `.mmmZ` and the digest
+hashes that same value. A phone that parses the string reads the same number. The device hashes what it drew and never echoes a digest
 the daemon sent. The vectors are `tests/fixtures/act/decision-card-digest-*.json`; both the Mac and Kit decode them.
 
 ## `stays_on_host`

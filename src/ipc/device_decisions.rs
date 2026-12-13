@@ -85,3 +85,30 @@ impl DeviceDecisionsSwitch {
             .retain(|_, tx| tx.send(frame.clone()).is_ok());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_save_applies_nothing_and_a_good_one_applies_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("config.toml");
+        std::fs::create_dir_all(&bad).unwrap();
+        let switch = DeviceDecisionsSwitch::default();
+        switch.configure(false, Some(bad));
+        assert_eq!(switch.set(true), Err(DeviceDecisionsError::SaveFailed));
+        assert!(!switch.enabled(), "nothing was applied");
+
+        let good = dir.path().join("ok.toml");
+        switch.configure(false, Some(good.clone()));
+        switch.set(true).unwrap();
+        assert!(switch.enabled());
+        assert!(
+            crate::config::Config::load(Some(&good))
+                .unwrap()
+                .devices
+                .decisions_from_devices
+        );
+    }
+}

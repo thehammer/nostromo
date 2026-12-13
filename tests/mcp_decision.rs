@@ -1338,6 +1338,10 @@ fn operator_harness() -> Harness {
     h
 }
 
+fn whole_millis(t: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(t.timestamp_millis()).unwrap()
+}
+
 fn deadline_of(frame: &ServerMsg) -> Option<chrono::DateTime<chrono::Utc>> {
     match frame {
         ServerMsg::DecisionRequest { deadline, .. } => *deadline,
@@ -1351,6 +1355,8 @@ async fn ask_decision_stamps_a_deadline_of_now_plus_the_timeout() {
     let (frame, before, after) =
         ask_and_read_frame(&harness, ask_args_for("perri", Some(120))).await;
     let deadline = deadline_of(&frame).expect("the deadline is stamped");
+    // The wire carries whole milliseconds, so the lower edge is cut the same way.
+    let before = whole_millis(before);
     assert!(
         deadline >= before + chrono::Duration::seconds(120)
             && deadline <= after + chrono::Duration::seconds(120),
@@ -1372,6 +1378,7 @@ async fn the_deadline_follows_the_default_and_the_clamped_timeouts() {
         let (frame, before, after) =
             ask_and_read_frame(&harness, ask_args_for("perri", given)).await;
         let deadline = deadline_of(&frame).expect("the deadline is stamped");
+        let before = whole_millis(before);
         assert!(
             deadline >= before + chrono::Duration::seconds(want) && deadline <= after + chrono::Duration::seconds(want),
             "timeout {given:?}: deadline {deadline} is not now + {want} s (window {before} .. {after})"

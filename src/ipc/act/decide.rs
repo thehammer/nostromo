@@ -246,6 +246,20 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_second_deadline_is_hashed_as_whole_milliseconds() {
+        // 2026-12-13T23:17:54.841Z
+        let ms = 1_797_203_874_841_i64;
+        let bytes = format!("nostromo-decision-card/1\nreq\n{ms}\n2:Hi\n0:\n1\n1:a\t3:Yes\t0:\n");
+        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(bytes.as_bytes()));
+        let got = decision_card_digest("req", Some(ms), "Hi", None, &[choice("a", "Yes", None)]);
+        assert_eq!(got, expected);
+        let parsed = chrono::DateTime::parse_from_rfc3339("2026-12-13T23:17:54.841Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(parsed, ms);
+    }
+
+    #[test]
     fn no_deadline_is_an_empty_field_not_zero() {
         let with = decision_card_digest("r", Some(0), "p", None, &two());
         let without = decision_card_digest("r", None, "p", None, &two());
