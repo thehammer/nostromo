@@ -58,12 +58,17 @@ public struct MotherFocusNoticeState: Equatable, Sendable {
     public var heldBarReason: MotherHeldBarReason? {
         if chainHeld { return .loopGuard }
         if held?.reason == "cap" { return .cap }
+        if let held, held.reason == "session_not_running", held.count > 0 { return .sessionNotRunning(count: held.count) }
         return nil
     }
 }
 
 /// Why a focus shows the held bar.
-public enum MotherHeldBarReason: Equatable, Sendable { case loopGuard, cap }
+public enum MotherHeldBarReason: Equatable, Sendable {
+    case loopGuard, cap
+    /// Notices wait for this focus's session, which is not running.
+    case sessionNotRunning(count: Int)
+}
 
 public struct MotherNoticeStateWire: Equatable, Sendable {
     /// The global switch: `false` means no session is told about its jobs.

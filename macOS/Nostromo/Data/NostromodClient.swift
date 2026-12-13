@@ -183,6 +183,8 @@ enum ServerMsg {
     case motherAnnotations([String: MotherJobAnnotation])
     /// The notice switches and each focus's notice state (`mother_notice_state`).
     case motherNoticeState(MotherNoticeStateWire)
+    /// Which focus sessions the daemon is keeping running, and which are waiting (`session_autostart_state`).
+    case sessionAutostartState(SessionAutostartState)
     /// This Mac's keep-awake state (`keep_awake_state`), local only.
     case keepAwakeState(KeepAwakeState)
     case motherStatusline(MotherStatus)
@@ -1937,6 +1939,12 @@ class NostromodClient {
         return advertisedFeatures.contains(sessionQueueFeature)
     }
 
+    /// Whether the connection's last `welcome` advertised `session_autostart_v1`.
+    var daemonAdvertisesSessionAutostart: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(sessionAutostartFeature)
+    }
+
     /// Send the held message again, or drop it (CL2). Carries the connection's operator nonce, like
     /// `approvalAnswer`. Nothing is written unless the daemon advertised `claude_login_v1`.
     func sendClaudeLoginAction(action: ClaudeLoginActionKind, tag: String, holdID: String) {
@@ -2122,12 +2130,18 @@ class NostromodClient {
         /// The operator's label for the focus (the sidebar name; may be a Jira key). Nil when
         /// unset or blank, and then omitted from the JSON.
         var label: String? = nil
+        /// The absolute folder the focus's session runs in. Omitted when nil (and for a built-in).
+        var cwd: String? = nil
+        /// `false` when the operator opted this focus out of Keep Session Running. Omitted when kept running.
+        var keep_running: Bool? = nil
     }
 
     private struct FocusRegistryPushMsg: Encodable {
         let type_ = "focus_registry_push"
         let focuses: [FocusMetaWire]
-        enum CodingKeys: String, CodingKey { case type_ = "type", focuses }
+        /// Registry schema 2 carries each focus's folder and opt-out. Always sent: an old daemon ignores it.
+        var schema: Int? = 2
+        enum CodingKeys: String, CodingKey { case type_ = "type", focuses, schema }
     }
 
     /// Publish the full focus registry to the daemon, replacing its in-memory registry.
@@ -2431,6 +2445,12 @@ class NostromodClient {
         case "mother_notice_state":
             if let state = MotherNoticeStateWire.decode(from: json) { return .motherNoticeState(state) }
             log.error("failed to decode mother_notice_state")
+
+        case "session_autostart_state":
+            if let state = try? decoder.decode(SessionAutostartState.self, from: raw) {
+                return .sessionAutostartState(state)
+            }
+            log.error("failed to decode session_autostart_state")
 
         case "mother_statusline":
             return .motherStatusline(MotherStatus(

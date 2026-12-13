@@ -10,6 +10,7 @@ import Combine
 
 /// `welcome.features` entry for the queue wire.
 let sessionQueueFeature = "session_queue_v1"
+let sessionAutostartFeature = "session_autostart_v1"
 
 /// `welcome.features` entry, and this app's `hello.capabilities` entry, for merged turns.
 let mergedTurnsFeature = "merged_turns_v1"
