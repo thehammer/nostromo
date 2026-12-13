@@ -243,4 +243,106 @@ final class KeepSessionRunningMenuTests: XCTestCase {
             XCTAssertFalse(row.rowToolTip?.contains(phrase) == true, phrase)
         }
     }
+
+    // MARK: The visible status line
+
+    private func row(_ tabBar: TabBarView, _ f: Focus) throws -> NavTabItem {
+        try XCTUnwrap(rows(in: tabBar).first { $0.focus.id == f.id })
+    }
+
+    private func expectLine(_ expected: String?, entry: (Focus) -> AutostartEntry?, max: Int = 30,
+                            file: StaticString = #filePath, line: UInt = #line) throws {
+        let f = dynamicFocus(); store.add(f)
+        let tabBar = makeTabBar([f])
+        feed(waiting: nil, entries: entry(f).map { [$0] } ?? [], max: max)
+        let r = try row(tabBar, f)
+        XCTAssertEqual(r.autostartVisibleText, expected, file: file, line: line)
+    }
+
+    func testAnOptedOutFocusShowsNotKeptRunningInItsRow() throws {
+        let f = dynamicFocus(); store.add(f)
+        let tabBar = makeTabBar([f])
+        feed(waiting: nil)
+        try choose(try keepItem(in: tabBar, of: f))
+        XCTAssertEqual(try row(tabBar, f).autostartVisibleText, SessionAutostartCopy.line(keepRunning: false, entry: nil, max: 30, now: fixedNow))
+        XCTAssertEqual(try row(tabBar, f).autostartVisibleText, "Not kept running")
+    }
+
+    func testAWaitingFocusShowsEachReasonInItsRow() throws {
+        try expectLine("Waiting to start: low memory") { AutostartEntry(tag: $0.sessionTag, eligible: true, lastOutcome: .deferredLowMemory) }
+        try expectLine("Not started: limit of 12 reached", entry: { AutostartEntry(tag: $0.sessionTag, eligible: true, lastOutcome: .limit) }, max: 12)
+    }
+
+    func testAFailingFocusShowsItInItsRow() throws {
+        let expected = SessionAutostartCopy.line(outcome: .failed, failures: 1, attemptedAt: fixedNow, nextAttemptAfter: nil, max: 30, now: fixedNow)
+        XCTAssertNotNil(expected)
+        try expectLine(expected) { AutostartEntry(tag: $0.sessionTag, eligible: true, lastAttemptAt: self.fixedNow, lastOutcome: .failed, failures: 1) }
+    }
+
+    func testACrashHeldFocusShowsItInItsRow() throws {
+        try expectLine(SessionAutostartCopy.crashLoop) { AutostartEntry(tag: $0.sessionTag, eligible: true, held: .crashLoop) }
+    }
+
+    func testARunningFocusShowsNoLine() throws {
+        try expectLine(nil) { AutostartEntry(tag: $0.sessionTag, eligible: true, lastOutcome: .started) }
+    }
+
+    func testABuiltInFocusShowsNoLine() throws {
+        let builtIn = try XCTUnwrap(store.focuses.first { $0.isBuiltIn })
+        let tabBar = makeTabBar([builtIn])
+        feed(waiting: nil)
+        XCTAssertNil(try row(tabBar, builtIn).autostartVisibleText)
+        builtIn.keepRunning = false
+        feed(waiting: nil)
+        XCTAssertNil(try row(tabBar, builtIn).autostartVisibleText)
+    }
+
+    func testTheLabelsAccessibilityValueAndTheTooltipSayTheVisibleText() throws {
+        let f = dynamicFocus(); store.add(f)
+        let tabBar = makeTabBar([f])
+        feed(waiting: nil, entries: [AutostartEntry(tag: f.sessionTag, eligible: true, lastOutcome: .deferredLowMemory)])
+        let r = try row(tabBar, f)
+        let text = try XCTUnwrap(r.autostartVisibleText)
+        XCTAssertEqual(r.autostartLabelForTesting.accessibilityValue() as? String, text)
+        XCTAssertTrue(r.rowToolTip?.contains(text) == true, "\(String(describing: r.rowToolTip))")
+    }
+
+    // MARK: The line's place in the row
+
+    private func laidOutRow(width: CGFloat, line: String?, pill: Bool = false, attention: Bool = false) -> NavTabItem {
+        let f = dynamicFocus()
+        let item = NavTabItem(focus: f, label: "A fairly long focus name here", secondary: nil, indented: false)
+        item.frame = NSRect(x: 0, y: 0, width: width, height: Theme.navItemHeight)
+        item.needsAttention = attention
+        if pill { item.setBadge(FocusBadge(pill: "128", detail: nil, level: .info, accessibilityLabel: "ax")) }
+        item.autostartLine = line
+        item.layoutSubtreeIfNeeded()
+        return item
+    }
+
+    func testTheLineSitsAfterTheNameInsideTheRowAndClearsThePillAndAttentionDot() throws {
+        let long = SessionAutostartCopy.crashLoop
+        for width in [CGFloat(220), 160] {
+            let bare = laidOutRow(width: width, line: nil)
+            let item = laidOutRow(width: width, line: long, pill: true, attention: true)
+            let frame = item.autostartLabelForTesting.frame
+            XCTAssertTrue(item.bounds.contains(frame), "line inside the row (width \(width)): \(frame)")
+            XCTAssertGreaterThanOrEqual(frame.minX, item.labelFrame.maxX, "line starts after the name (width \(width))")
+            XCTAssertFalse(item.labelFrame.intersects(frame) && frame.width > 0, "line overlaps the name (width \(width))")
+            let pill = try XCTUnwrap(item.pillFrame)
+            let dot = try XCTUnwrap(item.attentionDotFrame)
+            XCTAssertFalse(frame.intersects(pill) && frame.width > 0, "line overlaps the pill (width \(width))")
+            XCTAssertFalse(frame.intersects(dot) && frame.width > 0, "line overlaps the attention dot (width \(width))")
+            XCTAssertLessThanOrEqual(frame.maxX, pill.minX, "width \(width)")
+            XCTAssertEqual(item.frame.height, bare.frame.height, "the line never changes the row's height")
+            XCTAssertEqual(item.fittingSize.height, bare.fittingSize.height, "width \(width)")
+        }
+    }
+
+    func testAShortLineShowsInFullBesideTheName() {
+        let item = laidOutRow(width: 220, line: "Not kept running")
+        let frame = item.autostartLabelForTesting.frame
+        XCTAssertGreaterThan(frame.width, 40)
+        XCTAssertEqual(frame.minX - item.labelFrame.maxX, 6, accuracy: 1.5)
+    }
 }

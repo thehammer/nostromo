@@ -105,8 +105,8 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         didSet {
             guard autostartLine != oldValue else { return }
             autostartLabel.stringValue = autostartLine ?? ""
+            autostartLabel.setAccessibilityValue(autostartLine)
             autostartLabel.isHidden = autostartLine == nil
-            labelClearsAutostart?.isActive = autostartLine != nil
             needsLayout = true
         }
     }
@@ -114,7 +114,8 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     var autostartVisibleText: String? { autostartLabel.isHidden ? nil : autostartLabel.stringValue }
     var autostartLabelForTesting: NSTextField { autostartLabel }
     private let autostartLabel = NSTextField(labelWithString: "")
-    private var labelClearsAutostart: NSLayoutConstraint?
+    private var autostartClearsPill: NSLayoutConstraint?
+    private var autostartClearsAttentionDot: NSLayoutConstraint?
     /// The quiet start-problem line (opted out, deferred, failing, held), in the tooltip and help. Nil in the normal case.
     var autostartNote: String? {
         didSet {
@@ -196,6 +197,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         didSet {
             attentionDot.isHidden = !needsAttention
             labelClearsAttentionDot?.isActive = needsAttention
+            autostartClearsAttentionDot?.isActive = needsAttention
             pillClearsAttentionDot?.isActive = needsAttention
             pillAtEdge?.isActive = !needsAttention
             updateBadgeReserve()
@@ -436,12 +438,18 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             autostartLabel.maximumNumberOfLines = 1
             autostartLabel.isHidden = true
             autostartLabel.translatesAutoresizingMaskIntoConstraints = false
-            autostartLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            // Lower than the name's (250), so the line shrinks and truncates before the name does.
+            autostartLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)
             autostartLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
             addSubview(autostartLabel)
-            let clears = label.trailingAnchor.constraint(lessThanOrEqualTo: autostartLabel.leadingAnchor, constant: -6)
-            labelClearsAutostart = clears
+            // Pinned 6 pt after the name's trailing edge (the name's own line, not the secondary-text slot). The
+            // pin is soft so a name that fills the row squeezes the line to nothing instead of breaking layout.
+            let pin = autostartLabel.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 6)
+            pin.priority = NSLayoutConstraint.Priority(750)
+            autostartClearsAttentionDot = autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: attentionDot.leadingAnchor, constant: -4)
+            autostartClearsAttentionDot?.isActive = needsAttention
             NSLayoutConstraint.activate([
+                pin,
                 autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: dot.leadingAnchor, constant: -4),
                 autostartLabel.centerYAnchor.constraint(equalTo: label.centerYAnchor),
                 autostartLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
@@ -490,6 +498,9 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         pillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         labelClearsPill = label.trailingAnchor.constraint(lessThanOrEqualTo: pillBox.leadingAnchor, constant: -4)
+        if !focus.isBuiltIn {
+            autostartClearsPill = autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: pillBox.leadingAnchor, constant: -4)
+        }
 
         // Environment badges (hazard red) just after the label: see `badgeClip`. These two constraints are
         // soft (800 and 900) and active only while badges show; the required ones above are untouched.
@@ -598,6 +609,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             pillBox.isHidden = true
         }
         labelClearsPill?.isActive = !pillBox.isHidden
+        autostartClearsPill?.isActive = !pillBox.isHidden
         updateBadgeReserve()
         applyNeedsYou(blocking: badge?.blocking ?? 0, waiting: badge?.waiting ?? 0)
 
