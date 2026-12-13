@@ -387,14 +387,17 @@ async fn scenario() -> Observed {
     // retained frames: feed it all of them.
     let push_dir = tempfile::tempdir().unwrap();
     let cfg = nostromo::config::PushConfig {
-        relay_url: Some("http://127.0.0.1:9".into()),
-        relay_token_path: Some(push_dir.path().join("token")),
         state_dir: Some(push_dir.path().join("push")),
         ..Default::default()
     };
-    let engine =
-        nostromo::push::PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None)
-            .expect("an enabled engine");
+    let engine = nostromo::push::PushEngine::with_sender(
+        Arc::new(move || cfg.clone()),
+        "local".into(),
+        None,
+        Arc::new(nostromo::push::transport::RecordingTransport::new()),
+        nostromo::push::SenderInfo::default(),
+    )
+    .expect("an enabled engine");
     for frame in primary_broadcast.iter().chain(primary_retained.iter()) {
         if let Ok(msg) = serde_json::from_str::<ServerMsg>(frame) {
             engine.ingest(msg, chrono::Utc::now());

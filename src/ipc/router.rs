@@ -331,6 +331,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PushWaiting { .. }
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
+        | ServerMsg::PushAdmin { .. }
+        | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::Devices { .. }

@@ -39,6 +39,8 @@ pub struct HubCell {
     relay: OnceLock<Arc<UplinkRelay>>,
     /// The push engine, on a primary that has `[push]` configured (W13).
     push: OnceLock<Arc<crate::push::PushEngine>>,
+    /// Why the engine did not start, when `[push]` was there to start it.
+    push_off: OnceLock<crate::push::PushOff>,
     /// The Mac's "Approvals from devices" switch (off until configured on).
     approvals: Arc<super::device_approvals::DeviceApprovalsSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
@@ -88,6 +90,15 @@ impl HubCell {
     /// The push engine, once the daemon starts it.
     pub fn push(&self) -> Option<&Arc<crate::push::PushEngine>> {
         self.push.get()
+    }
+
+    /// Why push is off, when the daemon tried to start it and could not.
+    pub fn push_off(&self) -> Option<crate::push::PushOff> {
+        self.push_off.get().copied()
+    }
+
+    pub fn set_push_off(&self, off: crate::push::PushOff) {
+        let _ = self.push_off.set(off);
     }
 
     pub fn set_push(

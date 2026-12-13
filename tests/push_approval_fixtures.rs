@@ -51,6 +51,7 @@ use nostromo::config::PushConfig;
 use nostromo::ipc::peer::PeerTrust;
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
 use nostromo::push::items::{approval_item, ApprovalFacts};
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::vocab::{
     conforms, render_alert, render_withdrawal, RenderContext, VocabContext,
 };
@@ -58,12 +59,25 @@ use nostromo::push::wire::{
     AgentClass, HostClass, PushCapabilities, PushEnvironment, PushKinds, PushPrefs, PushStatusBody,
     PushWaitingItem,
 };
+use nostromo::push::SenderInfo;
 use nostromo::push::{ApprovalEligibility, ConfigSource, Dispatched, PushEngine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the engine handed to Apple, as the JSON of its request.
+struct Sent {
+    body: Vec<u8>,
+}
+
+fn received(t: &RecordingTransport) -> Vec<Sent> {
+    t.sent()
+        .iter()
+        .map(|r| Sent {
+            body: serde_json::to_vec(r).unwrap(),
+        })
+        .collect()
+}
 
 /// What the random item id of an engine run is replaced by in every fixture
 /// (a valid 16-hex id, so a phone that validates the shape can still decode it).
@@ -377,7 +391,7 @@ impl ApprovalEligibility for Eligibility {
 }
 
 struct Harness {
-    relay: MockServer,
+    relay: Arc<RecordingTransport>,
     engine: Arc<PushEngine>,
     _tmp: TempDir,
     tx: mpsc::UnboundedSender<ServerMsg>,
@@ -387,25 +401,23 @@ struct Harness {
 
 impl Harness {
     async fn new(eligible: &[&'static str], attached: bool) -> Self {
-        let relay = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-            .mount(&relay)
-            .await;
+        let relay = Arc::new(RecordingTransport::new());
         let tmp = TempDir::new().unwrap();
-        let relay_token = tmp.path().join("relay-token");
-        std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay.uri()),
-            relay_token_path: Some(relay_token),
             state_dir: Some(tmp.path().join("push")),
             ..Default::default()
         };
         cfg.hosts.insert(HOST.into(), HostClass::Personal);
         let cfg = Arc::new(Mutex::new(cfg));
         let source: ConfigSource = Arc::new(move || cfg.lock().unwrap().clone());
-        let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            relay.clone(),
+            SenderInfo::default(),
+        )
+        .expect("an engine");
         let away = Arc::new(AtomicBool::new(false));
         engine.set_approval_eligibility(Arc::new(Eligibility {
             eligible: eligible.to_vec(),
@@ -489,10 +501,7 @@ impl Harness {
     }
 
     async fn posts(&self) -> Vec<Value> {
-        self.relay
-            .received_requests()
-            .await
-            .unwrap_or_default()
+        received(&self.relay)
             .iter()
             .map(|r| serde_json::from_slice(&r.body).expect("a JSON body"))
             .collect()

@@ -24,15 +24,29 @@ use nostromo::data::perri_queue::PrQueueItem;
 use nostromo::ipc::peer::PeerTrust;
 use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg};
 use nostromo::mother::MotherJob;
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::wire::{
     AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKind,
 };
+use nostromo::push::SenderInfo;
 use nostromo::push::{ApprovalEligibility, ConfigSource, Dispatched, PushEngine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the engine handed to Apple, as the JSON of its request.
+struct Sent {
+    body: Vec<u8>,
+}
+
+fn received(t: &RecordingTransport) -> Vec<Sent> {
+    t.sent()
+        .iter()
+        .map(|r| Sent {
+            body: serde_json::to_vec(r).unwrap(),
+        })
+        .collect()
+}
 
 /// What the relay accepts, as job 2a committed it.
 const RELAY_KINDS: &str = include_str!("../infra/push-relay/tests/fixtures/kinds.json");
@@ -134,7 +148,7 @@ fn secs(n: i64) -> Duration {
 }
 
 struct Harness {
-    relay: MockServer,
+    relay: Arc<RecordingTransport>,
     engine: Arc<PushEngine>,
     _tmp: TempDir,
     tx: mpsc::UnboundedSender<ServerMsg>,
@@ -143,25 +157,23 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let relay = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-            .mount(&relay)
-            .await;
+        let relay = Arc::new(RecordingTransport::new());
         let tmp = TempDir::new().unwrap();
-        let token = tmp.path().join("relay-token");
-        std::fs::write(&token, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay.uri()),
-            relay_token_path: Some(token),
             state_dir: Some(tmp.path().join("push")),
             ..Default::default()
         };
         cfg.hosts.insert("sat".into(), HostClass::Personal);
         let cfg = Arc::new(Mutex::new(cfg));
         let source: ConfigSource = Arc::new(move || cfg.lock().unwrap().clone());
-        let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            relay.clone(),
+            SenderInfo::default(),
+        )
+        .expect("an engine");
         engine.set_approval_eligibility(Arc::new(AnswersEveryone));
         let (tx, rx) = mpsc::unbounded_channel();
         Harness {
@@ -201,10 +213,7 @@ impl Harness {
 
     /// The `data.kind` of every request the relay received.
     async fn kinds_posted(&self) -> BTreeSet<String> {
-        self.relay
-            .received_requests()
-            .await
-            .unwrap_or_default()
+        received(&self.relay)
             .iter()
             .map(|r| {
                 let body: Value = serde_json::from_slice(&r.body).expect("a JSON body");

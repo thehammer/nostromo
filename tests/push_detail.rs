@@ -40,15 +40,15 @@ use nostromo::ipc::peer::{
 };
 use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, DecisionResolution, ServerMsg};
 use nostromo::mother::{MotherJob, WORK_SEND_JOB_LABEL};
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::wire::{
     HostClass, Presence, PushCapabilities, PushEnvironment, PushWaitingItem,
 };
+use nostromo::push::SenderInfo;
 use nostromo::push::{ConfigSource, Dispatched, PushEngine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ── fixtures: names, texts, time ─────────────────────────────────────────────
 
@@ -86,10 +86,6 @@ fn token() -> String {
     "ab".repeat(32)
 }
 
-fn ok_response() -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200}))
-}
-
 // ── the rig ──────────────────────────────────────────────────────────────────
 
 /// What the three kinds of waiting item are called in a failure message.
@@ -112,7 +108,7 @@ fn first_line_of(kind: Kind) -> &'static str {
 }
 
 struct Rig {
-    relay: MockServer,
+    transport: Arc<RecordingTransport>,
     engine: Arc<PushEngine>,
     cfg: Arc<Mutex<PushConfig>>,
     _tmp: TempDir,
@@ -128,18 +124,9 @@ impl Rig {
     }
 
     async fn with_config(edit: impl FnOnce(&mut PushConfig)) -> Self {
-        let relay = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(ok_response())
-            .mount(&relay)
-            .await;
+        let transport = Arc::new(RecordingTransport::new());
         let tmp = TempDir::new().unwrap();
-        let token_path = tmp.path().join("relay-token");
-        std::fs::write(&token_path, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay.uri()),
-            relay_token_path: Some(token_path),
             state_dir: Some(tmp.path().join("push")),
             ..Default::default()
         };
@@ -151,10 +138,17 @@ impl Rig {
             let cfg = Arc::clone(&cfg);
             Arc::new(move || cfg.lock().unwrap().clone())
         };
-        let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            transport.clone(),
+            SenderInfo::default(),
+        )
+        .expect("an engine");
         let (tx, rx) = mpsc::unbounded_channel();
         let mut rig = Rig {
-            relay,
+            transport,
             engine,
             cfg,
             _tmp: tmp,
@@ -1266,36 +1260,24 @@ async fn the_text_never_travels_through_the_relay_and_asking_for_it_sends_nothin
         "the phone can read all three lines"
     );
 
-    let before = rig
-        .relay
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .len();
+    let before = rig.transport.sent().len();
     let _ = shown(&mut rig);
-    let after = rig
-        .relay
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .len();
-    assert_eq!(before, after, "asking for detail makes no relay request");
+    let after = rig.transport.sent().len();
+    assert_eq!(before, after, "asking for detail makes no request to Apple");
 
     // Let everything that is due be pushed.
     rig.engine.step_at(t + secs(30)).await;
     rig.engine.step_at(t + secs(120)).await;
     let bodies: Vec<String> = rig
-        .relay
-        .received_requests()
-        .await
-        .unwrap_or_default()
+        .transport
+        .sent()
         .iter()
-        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .map(|r| serde_json::to_string(r).unwrap())
         .collect();
     assert!(!bodies.is_empty(), "something was pushed");
     for body in &bodies {
         for line in &wanted {
-            assert!(!body.contains(line), "{line} reached the relay: {body}");
+            assert!(!body.contains(line), "{line} reached Apple: {body}");
         }
         assert!(!body.contains(MARKER), "{body}");
     }

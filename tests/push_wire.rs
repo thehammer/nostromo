@@ -24,8 +24,9 @@ use nostromo::ipc::peer::{network_policy, satellite_allowed, NetworkPolicy, Sens
 use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg};
 use nostromo::ipc::uplink_redact::{is_uplink_metadata_shape, redact_for_uplink_metadata};
 use nostromo::push::wire::{
-    AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKind, PushOutcome,
-    PushPrefs, PushSentEntry, PushStatusBody, PushWaitingItem,
+    AgentClass, HostClass, Presence, PushAdminBody, PushAdminCooldown, PushAdminDevice,
+    PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs, PushResultClass,
+    PushSentEntry, PushStatusBody, PushWaitingItem,
 };
 use serde_json::{json, Value};
 
@@ -950,13 +951,17 @@ fn a_work_satellites_review_frame_keeps_the_changed_lines_number() {
 
 /// The only `ClientMsg` variants `src/push/` may name: the paired phone's
 /// verbs (the four of W13 and W16's `PushDetail`), which it matches (never
-/// builds) in `PushEngine::dispatch`.
-const PUSH_ENGINE_CLIENT_VERBS: [&str; 5] = [
+/// builds) in `PushEngine::dispatch`, and the operator's two (`PushAdminStatus`
+/// and `PushAdminTest`, P1b), which `push::admin` matches and answers with a
+/// read-out and a fixed test.
+const PUSH_ENGINE_CLIENT_VERBS: [&str; 7] = [
     "RegisterPush",
     "SetPushPrefs",
     "PushSentLog",
     "PushWaiting",
     "PushDetail",
+    "PushAdminStatus",
+    "PushAdminTest",
 ];
 
 /// What in `src` (a `src/push/` file) would let the engine answer something:
@@ -985,7 +990,8 @@ fn engine_answer_violations(file: &str, src: &str) -> Vec<String> {
     out
 }
 
-const PUSH_SOURCES: [(&str, &str); 14] = [
+const PUSH_SOURCES: [(&str, &str); 16] = [
+    ("admin.rs", include_str!("../src/push/admin.rs")),
     ("apns.rs", include_str!("../src/push/apns.rs")),
     ("apns_jwt.rs", include_str!("../src/push/apns_jwt.rs")),
     ("apns_key.rs", include_str!("../src/push/apns_key.rs")),
@@ -998,12 +1004,13 @@ const PUSH_SOURCES: [(&str, &str); 14] = [
     ("publisher.rs", include_str!("../src/push/publisher.rs")),
     ("schedule.rs", include_str!("../src/push/schedule.rs")),
     ("sent_log.rs", include_str!("../src/push/sent_log.rs")),
+    ("transport.rs", include_str!("../src/push/transport.rs")),
     ("vocab.rs", include_str!("../src/push/vocab.rs")),
     ("wire.rs", include_str!("../src/push/wire.rs")),
 ];
 
 #[test]
-fn the_push_engine_source_builds_no_answer_and_sends_only_relay_requests() {
+fn the_push_engine_source_builds_no_answer_and_sends_only_notification_requests() {
     // A file added to src/push/ must be added to the list above, or it escapes the scan.
     let mut on_disk: Vec<String> =
         std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/push"))
@@ -1020,7 +1027,7 @@ fn the_push_engine_source_builds_no_answer_and_sends_only_relay_requests() {
     for (name, src) in PUSH_SOURCES {
         assert_eq!(engine_answer_violations(name, src), Vec::<String>::new());
     }
-    // Not vacuous: the engine does send relay requests.
+    // Not vacuous: the engine does build notification requests.
     assert!(PUSH_SOURCES.iter().any(|(_, s)| s.contains("RelayRequest")));
 }
 
@@ -1403,4 +1410,123 @@ fn a_push_detail_reply_carries_a_tag_only_when_there_is_one() {
         other => panic!("{other:?}"),
     }
     assert!(serde_json::to_value(&msg).unwrap().get("tag").is_none());
+}
+
+// ── the operator's push verbs (P1b) ──────────────────────────────────────────
+
+#[test]
+fn the_push_admin_messages_serialise_as_specified() {
+    let status = ClientMsg::PushAdminStatus {
+        request_id: "r1".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&status).unwrap(),
+        json!({"type": "push_admin_status", "request_id": "r1"})
+    );
+    let test = ClientMsg::PushAdminTest {
+        request_id: "r2".into(),
+        device: "phone".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(&test).unwrap(),
+        json!({"type": "push_admin_test", "request_id": "r2", "device": "phone"})
+    );
+
+    let result = ServerMsg::PushAdminTestResult {
+        request_id: "r2".into(),
+        class: Some(PushResultClass::DeadToken),
+        status: Some(400),
+        reason: Some("BadDeviceToken".into()),
+        environment: None,
+        refused: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        json!({
+            "type": "push_admin_test_result", "request_id": "r2",
+            "class": "dead_token", "status": 400, "reason": "BadDeviceToken"
+        })
+    );
+    let refused = ServerMsg::PushAdminTestResult {
+        request_id: "r3".into(),
+        class: None,
+        status: None,
+        reason: None,
+        environment: None,
+        refused: Some("rate_limited".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&refused).unwrap(),
+        json!({"type": "push_admin_test_result", "request_id": "r3", "refused": "rate_limited"})
+    );
+
+    let body = PushAdminBody {
+        mode: "apns".into(),
+        off_reason: None,
+        key_id_fp: Some("sha256:1a2b3c4d".into()),
+        team_id: Some("<TEAM_ID>".into()),
+        topic: Some("<BUNDLE_ID>".into()),
+        jwt_age_min: Some(12),
+        cooldown: PushAdminCooldown {
+            sandbox_secs: 0,
+            production_secs: 120,
+        },
+        credentials_refused: false,
+        devices: vec![PushAdminDevice {
+            device_id: "phone".into(),
+            reported_env: PushEnvironment::Production,
+            confirmed_env: Some(PushEnvironment::Sandbox),
+            last_result: Some(PushResultClass::Delivered),
+            last_ok_at: None,
+            failing_since: None,
+        }],
+    };
+    let msg = ServerMsg::PushAdmin {
+        request_id: "r1".into(),
+        body,
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(value["type"], "push_admin");
+    assert_eq!(value["body"]["mode"], "apns");
+    assert_eq!(value["body"]["key_id_fp"], "sha256:1a2b3c4d");
+    assert_eq!(value["body"]["cooldown"]["production_secs"], 120);
+    assert_eq!(value["body"]["devices"][0]["confirmed_env"], "sandbox");
+    assert_eq!(value["body"]["devices"][0]["last_result"], "delivered");
+    let back: ServerMsg = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&back).unwrap(), value);
+}
+
+#[test]
+fn neither_push_admin_verb_is_a_network_or_a_satellite_verb() {
+    let verbs = [
+        ClientMsg::PushAdminStatus {
+            request_id: "r".into(),
+        },
+        ClientMsg::PushAdminTest {
+            request_id: "r".into(),
+            device: "phone".into(),
+        },
+    ];
+    for msg in &verbs {
+        assert_eq!(network_policy(msg), NetworkPolicy::Refused, "{msg:?}");
+        assert!(!satellite_allowed(msg), "{msg:?}");
+    }
+}
+
+#[test]
+fn a_push_admin_reply_is_never_delivered_to_a_network_or_paired_peer() {
+    use nostromo::ipc::peer::{outbound, PeerTrust};
+    let tags = SensitiveTags::in_memory();
+    let reply = ServerMsg::PushAdminTestResult {
+        request_id: "r".into(),
+        class: Some(PushResultClass::Delivered),
+        status: Some(200),
+        reason: None,
+        environment: Some(PushEnvironment::Sandbox),
+        refused: None,
+    };
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+        assert!(outbound(trust, reply.clone(), &tags).is_none(), "{trust:?}");
+    }
+    assert!(outbound(PeerTrust::LocalOther, reply, &tags).is_some());
 }

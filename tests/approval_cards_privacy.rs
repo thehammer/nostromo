@@ -580,13 +580,17 @@ fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
     use nostromo::push::{Dispatched, PushEngine};
     let dir = tempfile::tempdir().unwrap();
     let cfg = nostromo::config::PushConfig {
-        relay_url: Some("http://127.0.0.1:9".into()),
-        relay_token_path: Some(dir.path().join("token")),
         state_dir: Some(dir.path().join("push")),
         ..Default::default()
     };
-    let engine =
-        PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+    let engine = PushEngine::with_sender(
+        Arc::new(move || cfg.clone()),
+        "local".into(),
+        None,
+        Arc::new(nostromo::push::transport::RecordingTransport::new()),
+        nostromo::push::SenderInfo::default(),
+    )
+    .expect("engine");
     let card: DeviceApprovalCardWire = serde_json::from_value(json!({
         "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
         "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",

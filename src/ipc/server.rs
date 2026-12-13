@@ -430,20 +430,60 @@ impl Server {
 impl Server {
     /// Start the push engine (W13), on a primary that serves device pairing:
     /// it needs the device registry to tell a revoked phone from a live one.
-    /// `false` when there is no registry or `[push]` does not configure a relay.
-    /// Call after [`Server::bind_ws`].
+    /// `false` when there is no registry or the engine cannot start (`[push]`
+    /// disabled or without a usable `[push.apns]`); the reason is kept for
+    /// `nostromo push status`. Call after [`Server::bind_ws`].
     pub fn start_push(&self, config: crate::push::ConfigSource, local_host: String) -> bool {
         let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
         let registry = Arc::clone(hub.registry());
-        let Some(engine) = crate::push::PushEngine::new(config, local_host, Some(registry)) else {
+        let engine = match crate::push::PushEngine::start(config, local_host, Some(registry)) {
+            Ok(engine) => engine,
+            Err(off) => {
+                if let Some(line) = off.line() {
+                    warn!("{line}");
+                }
+                self.hub.set_push_off(off);
+                return false;
+            }
+        };
+        self.wire_push(&hub, engine)
+    }
+
+    /// [`Server::start_push`] over a given transport (tests): nothing reaches Apple.
+    #[cfg(feature = "test-support")]
+    pub fn start_push_with_sender(
+        &self,
+        config: crate::push::ConfigSource,
+        local_host: String,
+        transport: Arc<dyn crate::push::transport::PushTransport>,
+    ) -> bool {
+        let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
+        let registry = Arc::clone(hub.registry());
+        let Some(engine) = crate::push::PushEngine::with_sender(
+            config,
+            local_host,
+            Some(registry),
+            transport,
+            crate::push::SenderInfo::default(),
+        ) else {
+            return false;
+        };
+        self.wire_push(&hub, engine)
+    }
+
+    fn wire_push(
+        &self,
+        hub: &Arc<super::device_hub::DeviceHub>,
+        engine: Arc<crate::push::PushEngine>,
+    ) -> bool {
         // An approval is pushed to exactly the devices the router would deliver
         // its card to (device approvals slice 2).
         engine.set_approval_eligibility(Arc::new(super::device_hub::HubApprovalEligibility(
-            Arc::downgrade(&hub),
+            Arc::downgrade(hub),
         )));
         let retained = Arc::clone(&self.retained);
         let source: crate::push::RetainedSource =
@@ -2437,6 +2477,10 @@ where
                                     }
                                 }
                             }
+                        }
+                        // `nostromo push status` / `push test`: a local peer's.
+                        if crate::push::admin::handle(&hub, &msg, trust, &targeted_tx) {
+                            continue;
                         }
                         // A paired phone's push verbs (W13), scoped to its own device
                         // record. Every other peer falls through to the refusal.
@@ -5320,7 +5364,9 @@ fn handle_client_msg(
         | ClientMsg::SetPushPrefs { .. }
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
-        | ClientMsg::PushDetail { .. } => {
+        | ClientMsg::PushDetail { .. }
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. } => {
             debug!(?trust, "push verb ignored on this connection");
         }
 

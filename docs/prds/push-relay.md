@@ -1,7 +1,7 @@
 # PRD: Tell the operator what needs them, without telling anyone else
 
 **Author:** Ada
-**Status:** Signed off by Ada 2026-11-23. Design loop closed for Archie (S1–S8 signed, S4 withdrawn, new S7a specified; the operator answered Q3–Q7 of Ada's memo). Open questions 3 and 5 were answered 2026-11-23 (Fred on Sendai reads Google accounts; calendar stays home), and open question 4 of `docs/prds/daemon-pairing-flow.md` (employer policy on Kobe metadata) on 2026-11-24: yes, Kobe's fixed-vocabulary metadata may leave Kobe for the server, this relay, Apple and a personal phone. No operator question is open. See "Sign-off and decision log" at the end.
+**Status:** **Superseded 2026-12-12: the relay was never deployed and will not be; the daemon sends straight to Apple (`docs/push.md`, `src/push/apns.rs`). What a notification contains, and every rule about it, is unchanged; the relay sections below are history. The privacy note under "Privacy note (paste-ready)" is the current text.** Signed off by Ada 2026-11-23. Design loop closed for Archie (S1–S8 signed, S4 withdrawn, new S7a specified; the operator answered Q3–Q7 of Ada's memo). Open questions 3 and 5 were answered 2026-11-23 (Fred on Sendai reads Google accounts; calendar stays home), and open question 4 of `docs/prds/daemon-pairing-flow.md` (employer policy on Kobe metadata) on 2026-11-24: yes, Kobe's fixed-vocabulary metadata may leave Kobe for the server, this relay, Apple and a personal phone. No operator question is open. See "Sign-off and decision log" at the end.
 **Answers:** Q2 in `docs/plans/backplane-sequencing.md`
 **Unblocks wedge:** W13 `push-relay` (`docs/plans/backplane/W13-push-relay.md`) and W16 `ios-push-enrichment`
 **Surface:** iPhone (and iPad, same app) notifications; the operator's own machines; the hosted relay as seen from outside.
@@ -412,23 +412,14 @@ screen says so and links to iOS Settings.
 
 ### Privacy note (paste-ready)
 
-> Nostromo sends push notifications through a small relay that runs in a
-> cloud account dedicated to it, owned personally by the operator and
-> separate from any employer account. A notification contains only the kind
-> of event, the name of the machine it came from, a short reference number,
-> and fixed phrases such as "asked a question" or "times out in 4 min". It
-> never contains questions, prompts, PR titles, people's names, mail
-> subjects, or the names of work repositories; repository names appear only
-> for machines the operator has marked personal, and never for repositories
-> owned by the operator's employer. The relay passes each notification to
-> Apple and does not store it. It keeps a delivery record — the time, the
-> kind of event, whether Apple accepted it, and an anonymous device
-> reference — for 7 days, then deletes it. Apple holds an undelivered
-> notification for at most 4 hours (or until a decision's deadline). For
-> machines the operator has marked personal, fuller details are fetched by
-> the phone directly from the operator's own machines over their private VPN
-> and are never sent through the relay. For work machines, no fuller details
-> reach the phone at all.
+> Notifications go from the operator's own primary machine straight to
+> Apple's push service; there is no relay and no cloud account. Apple holds a
+> notification it could not deliver until it expires: four hours, or the
+> decision's deadline, or the approval's timeout. A notification carries only
+> the kind of item, the host's name, a short random reference and fixed
+> phrases; never a question, a title, a name, a command or a work
+> repository's name. The record of what was sent is kept on the primary for
+> seven days.
 
 ### Where the relay runs (v1)
 

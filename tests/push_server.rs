@@ -36,18 +36,18 @@ use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
 use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg, Topic, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
 use nostromo::ipc::SessionManager;
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::wire::{
     AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKinds, PushPrefs,
     QuietHours,
 };
+use nostromo::push::SenderInfo;
 use nostromo::push::{ConfigSource, PushEngine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::broadcast;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "support/ws_rig.rs"]
 mod rig;
@@ -196,12 +196,8 @@ async fn presence_is_stripped_from_every_decision_a_phone_is_sent_not_just_the_f
 // ── Welcome.features ─────────────────────────────────────────────────────────
 
 fn engine_config(rig: &Rig) -> ConfigSource {
-    let token = rig.tmp.path().join("relay-token");
-    std::fs::write(&token, "fake-relay-token\n").unwrap();
     let cfg = PushConfig {
-        // Nothing is ever sent in these tests; the address is never contacted.
-        relay_url: Some("http://127.0.0.1:9".into()),
-        relay_token_path: Some(token),
+        // Nothing is ever sent in these tests: the transport records.
         state_dir: Some(rig.tmp.path().join("push")),
         ..Default::default()
     };
@@ -239,7 +235,11 @@ async fn the_welcome_names_presence_on_every_daemon_and_push_only_once_the_engin
     }
 
     assert!(
-        rig.server.start_push(engine_config(&rig), "tokyo".into()),
+        rig.server.start_push_with_sender(
+            engine_config(&rig),
+            "tokyo".into(),
+            Arc::new(RecordingTransport::new()),
+        ),
         "a primary with [push] starts it"
     );
     let paired = rig.device(&dev.token, &[], vec![]).await;
@@ -253,7 +253,7 @@ async fn the_welcome_names_presence_on_every_daemon_and_push_only_once_the_engin
 }
 
 #[tokio::test]
-async fn the_engine_does_not_start_on_a_primary_without_a_relay_or_when_disabled() {
+async fn the_engine_does_not_start_on_a_primary_without_push_apns_or_when_disabled() {
     let rig = Rig::new().await;
     for cfg in [
         PushConfig::default(),
@@ -297,7 +297,11 @@ fn is_push_reply(m: &ServerMsg) -> bool {
 #[tokio::test]
 async fn a_paired_phone_registers_and_reads_its_own_state_over_the_websocket() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let dev = rig.mint_device("Phone");
     let mut phone = rig.device(&dev.token, &[], vec![]).await;
 
@@ -371,7 +375,11 @@ async fn a_paired_phone_registers_and_reads_its_own_state_over_the_websocket() {
 #[tokio::test]
 async fn no_other_peer_is_served_a_push_verb_and_none_can_register_a_device() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let dev = rig.mint_device("Phone");
     let mut phone = rig.device(&dev.token, &[], vec![]).await;
     phone.send(&register(&"ab".repeat(32))).await;
@@ -431,7 +439,11 @@ async fn no_other_peer_is_served_a_push_verb_and_none_can_register_a_device() {
 #[tokio::test]
 async fn two_paired_phones_have_separate_records_and_cannot_touch_each_others() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let a = rig.mint_device("Phone A");
     let b = rig.mint_device("Phone B");
     let mut pa = rig.device(&a.token, &[], vec![]).await;
@@ -1015,19 +1027,12 @@ async fn next_decision_from(rx: &mut broadcast::Receiver<ServerMsg>, host: &str)
     .unwrap_or_else(|_| panic!("no DecisionRequest from {host} reached the primary"))
 }
 
-async fn engine_with_relay(hosts: &[(&str, HostClass)]) -> (MockServer, Arc<PushEngine>, TempDir) {
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
+async fn engine_with_transport(
+    hosts: &[(&str, HostClass)],
+) -> (Arc<RecordingTransport>, Arc<PushEngine>, TempDir) {
+    let relay = Arc::new(RecordingTransport::new());
     let tmp = TempDir::new().unwrap();
-    let token = tmp.path().join("relay-token");
-    std::fs::write(&token, "fake-relay-token\n").unwrap();
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(token),
         state_dir: Some(tmp.path().join("push")),
         ..Default::default()
     };
@@ -1035,7 +1040,14 @@ async fn engine_with_relay(hosts: &[(&str, HostClass)]) -> (MockServer, Arc<Push
         cfg.hosts.insert(h.to_string(), *c);
     }
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+    let engine = PushEngine::with_sender(
+        source,
+        "tokyo".into(),
+        None,
+        relay.clone(),
+        SenderInfo::default(),
+    )
+    .expect("an engine");
     (relay, engine, tmp)
 }
 
@@ -1093,7 +1105,7 @@ async fn a_personal_satellites_decision_reaches_the_primarys_engine_with_presenc
     }
 
     // The engine, given what the primary's channel carried, sends it at once.
-    let (relay, engine, _tmp) = engine_with_relay(&[("sat", HostClass::Personal)]).await;
+    let (relay, engine, _tmp) = engine_with_transport(&[("sat", HostClass::Personal)]).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     // (UTC: 10:00 there is outside quiet hours; in Chicago it would be 04:00.)
     let registration = ClientMsg::RegisterPush {
@@ -1116,11 +1128,9 @@ async fn a_personal_satellites_decision_reaches_the_primarys_engine_with_presenc
     engine.ingest(frame, when);
     engine.step_at(when).await;
     let posts: Vec<Value> = relay
-        .received_requests()
-        .await
-        .unwrap()
+        .sent()
         .iter()
-        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .map(|r| serde_json::to_value(r).unwrap())
         .collect();
     assert_eq!(posts.len(), 1, "{posts:#?}");
     assert_eq!(posts[0]["title"], "Decision · sat · bishop");
@@ -1188,9 +1198,6 @@ async fn every_daemon_says_presence_and_a_satellite_never_runs_the_engine() {
     assert!(!features.iter().any(|f| f == "push"), "{features:?}");
     assert!(!features.iter().any(|f| f == "push_detail"), "{features:?}");
     // A satellite has no device registry, so `start_push` cannot start an engine there.
-    let source: ConfigSource = Arc::new(|| PushConfig {
-        relay_url: Some("http://127.0.0.1:9".into()),
-        ..Default::default()
-    });
+    let source: ConfigSource = Arc::new(PushConfig::default);
     assert!(!sat.server.start_push(source, "sat".into()));
 }

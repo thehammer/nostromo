@@ -1,8 +1,8 @@
 //! The direct call to Apple: one HTTP/2 `POST /3/device/<token>` per
 //! notification, signed with the operator's APNs key.
 //!
-//! What a notification carries is fixed by `docs/prds/push-relay.md` (the
-//! [`payload`] below is the relay's, ported verbatim). This module logs the
+//! What a notification carries is fixed by `docs/prds/push-relay.md` ([`payload`]
+//! below builds it). This module logs the
 //! result class, the HTTP status, Apple's closed `reason`, the environment and
 //! counters, never a token, a JWT, key material or a payload.
 //!
@@ -138,7 +138,7 @@ pub enum ApnsReason {
 }
 
 impl ApnsReason {
-    fn parse(word: &str) -> Self {
+    pub fn from_word(word: &str) -> Self {
         match word {
             "BadCertificate" => Self::BadCertificate,
             "BadCertificateEnvironment" => Self::BadCertificateEnvironment,
@@ -235,6 +235,19 @@ impl From<SendResult> for Delivery {
             _ => Delivery::Unreachable,
         }
     }
+}
+
+/// What the sender can say about itself without a token, a key or a JWT:
+/// the figures `nostromo push status` shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SenderStatus {
+    /// Seconds since the provider token was minted; `None` before the first.
+    pub jwt_age_secs: Option<i64>,
+    /// Seconds left of each environment's cooldown (0: none).
+    pub sandbox_cooldown_secs: u32,
+    pub production_cooldown_secs: u32,
+    /// Apple refused the credentials and sends are paused.
+    pub credentials_refused: bool,
 }
 
 /// Where the cooldown's ±20 % comes from; injected so tests are exact.
@@ -406,6 +419,21 @@ impl ApnsSender {
             jitter,
             state: Mutex::new(State::default()),
         })
+    }
+
+    /// The sender's own figures, read now.
+    pub fn status(&self) -> SenderStatus {
+        let now = self.clock.now_unix();
+        let st = self.state.lock().expect("apns state");
+        let left = |c: &Cooldown| (c.until - now).clamp(0, u32::MAX as i64) as u32;
+        SenderStatus {
+            jwt_age_secs: st.token.age_secs(self.clock.as_ref()),
+            sandbox_cooldown_secs: left(&st.sandbox),
+            production_cooldown_secs: left(&st.production),
+            credentials_refused: st
+                .credentials_refused_until
+                .is_some_and(|until| now < until),
+        }
     }
 
     /// Send to the environment `confirmed` names, else `reported`; when Apple
@@ -631,7 +659,7 @@ impl ApnsSender {
             .ok()
             .and_then(|b| serde_json::from_slice::<Refusal>(&b).ok())
             .and_then(|r| r.reason)
-            .map(|word| ApnsReason::parse(&word))
+            .map(|word| ApnsReason::from_word(&word))
             .or(Some(ApnsReason::Other));
         Ok((status, reason))
     }

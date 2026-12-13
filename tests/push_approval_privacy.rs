@@ -11,7 +11,7 @@
 //!   directory and the focus's project path carry marker C. The markers are
 //!   assembled at run time, so no literal is in this source;
 //! * the primary runs the real push engine (`Server::start_push`, which wires
-//!   the eligibility the daemon injects), pointed at a wiremock relay and a
+//!   the eligibility the daemon injects), over a recording transport and a
 //!   temporary state directory, with a short `approval_grace_secs`;
 //! * three paired phones, all registered for push with
 //!   `capabilities.approvals: true`:
@@ -69,12 +69,26 @@ include!("support/act_world.rs");
 include!("support/approvals_helpers.rs");
 
 use nostromo::config::PushConfig;
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::vocab::{conforms, VocabContext};
 use nostromo::push::wire::{HostClass, PushCapabilities, PushEnvironment};
 use nostromo::push::ConfigSource;
+use nostromo::push::SenderInfo;
 use tokio::sync::broadcast::error::TryRecvError;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the engine handed to Apple, as the JSON of its request.
+struct Sent {
+    body: Vec<u8>,
+}
+
+fn apns_received(t: &RecordingTransport) -> Vec<Sent> {
+    t.sent()
+        .iter()
+        .map(|r| Sent {
+            body: serde_json::to_vec(r).unwrap(),
+        })
+        .collect()
+}
 
 /// A unique string that is not in this file's text.
 fn marker(what: &str) -> String {
@@ -264,13 +278,13 @@ fn relay_posts_to(posts: &[Value], apns_token: &str) -> Vec<Value> {
 
 /// Poll the relay until a request `pred` accepts arrives, for at most `limit`.
 async fn relay_gets(
-    relay: &MockServer,
+    relay: &RecordingTransport,
     limit: Duration,
     pred: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
     let start = Instant::now();
     loop {
-        let posts = relay.received_requests().await.unwrap_or_default();
+        let posts = apns_received(relay);
         for post in posts {
             if let Ok(body) = serde_json::from_slice::<Value>(&post.body) {
                 if pred(&body) {
@@ -356,18 +370,9 @@ async fn scenario() -> Observed {
 
     // The primary, running the push engine against a relay that accepts everything.
     let primary = Rig::with_sessions().await;
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
-    let relay_token = primary.tmp.path().join("relay-token");
-    std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
+    let relay = Arc::new(RecordingTransport::new());
     let state_dir = primary.tmp.path().join("push");
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(relay_token),
         state_dir: Some(state_dir.clone()),
         approval_grace_secs: Some(1),
         ..Default::default()
@@ -376,7 +381,9 @@ async fn scenario() -> Observed {
     cfg.hosts.insert("wk".into(), HostClass::Work);
     let source: ConfigSource = Arc::new(move || cfg.clone());
     // Before any satellite joins, so the engine hears of `sat` when it connects.
-    assert!(primary.server.start_push(source, "tokyo".into()));
+    assert!(primary
+        .server
+        .start_push_with_sender(source, "tokyo".into(), relay.clone()));
     let mut primary_rx = primary.server.tx.subscribe();
 
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
@@ -464,7 +471,7 @@ async fn scenario() -> Observed {
         Some(p) => p["data"]["item"].as_str().unwrap().to_string(),
         None => panic!(
             "no approval alert reached the device that may answer within 20 s; the relay was sent: {:#?}",
-            relay.received_requests().await.unwrap_or_default().iter()
+            apns_received(&relay).iter()
                 .map(|r| String::from_utf8_lossy(&r.body).into_owned())
                 .collect::<Vec<_>>()
         ),
@@ -516,7 +523,7 @@ async fn scenario() -> Observed {
             Err(_) => break,
         }
     }
-    let received = relay.received_requests().await.unwrap_or_default();
+    let received = apns_received(&relay);
     let relay_bodies: Vec<String> = received
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
@@ -861,18 +868,9 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     let kept_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
     let open_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
     let primary = Rig::with_sessions().await;
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
-    let relay_token = primary.tmp.path().join("relay-token");
-    std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
+    let relay = Arc::new(RecordingTransport::new());
     let state_dir = primary.tmp.path().join("push");
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(relay_token),
         state_dir: Some(state_dir.clone()),
         // Long enough to keep the session inside it, short enough for a test.
         approval_grace_secs: Some(6),
@@ -880,7 +878,9 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     };
     cfg.hosts.insert(HOST.into(), HostClass::Personal);
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    assert!(primary.server.start_push(source, "tokyo".into()));
+    assert!(primary
+        .server
+        .start_push_with_sender(source, "tokyo".into(), relay.clone()));
     let mut primary_rx = primary.server.tx.subscribe();
 
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
@@ -986,7 +986,7 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             frames.push(raw.clone());
         }
     }
-    let received = relay.received_requests().await.unwrap_or_default();
+    let received = apns_received(&relay);
     let bodies: Vec<String> = received
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())

@@ -3449,6 +3449,18 @@ pub enum ClientMsg {
     OperatorPresence {
         state: crate::push::wire::Presence,
     },
+    /// The direct sender's state for `nostromo push status` (reply:
+    /// `PushAdmin`). A shell on the primary's (the operator app or another
+    /// local peer); refused for every network, paired and satellite peer.
+    PushAdminStatus {
+        request_id: String,
+    },
+    /// Send one fixed test notification to `device` (reply:
+    /// `PushAdminTestResult`). Same trust as `PushAdminStatus`.
+    PushAdminTest {
+        request_id: String,
+        device: String,
+    },
 }
 
 // ── background tasks ──────────────────────────────────────────────────────────
@@ -5128,6 +5140,30 @@ pub enum ServerMsg {
     /// This device's settings, the read-only host classes and work owners, and
     /// whether notifications are getting through.
     PushStatus(crate::push::wire::PushStatusBody),
+    /// The reply to `PushAdminStatus`; written only to the connection that asked.
+    PushAdmin {
+        request_id: String,
+        body: crate::push::wire::PushAdminBody,
+    },
+    /// The reply to `PushAdminTest`: the class of what came of the one send, and
+    /// Apple's status and closed reason word when it answered. Never a token.
+    PushAdminTestResult {
+        request_id: String,
+        /// Absent when no request was made (see `refused`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<crate::push::wire::PushResultClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The environment Apple answered for; absent when it did not answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<crate::push::wire::PushEnvironment>,
+        /// Set when push is off or the test was refused without a request:
+        /// `off:<reason>`, `rate_limited` or `unknown_device`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
 
     // ── device administration (daemon → local admin client) ───────────────────
     DevicePairing {

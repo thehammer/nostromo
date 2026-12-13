@@ -1,16 +1,16 @@
 # Push notifications: operator guide to on-phone enrichment (W16)
 
-A push notification from the relay carries a fixed-vocabulary sentence (`Job 3f9a1c2e asked a
+A push notification carries a fixed-vocabulary sentence (`Job 3f9a1c2e asked a
 question`) and nothing the operator or a repository wrote. **Enrichment** is the one exception: when a
 notification arrives on your phone and the phone can reach your Mac (the WireGuard on-demand tunnel is
 up), the phone's Notification Service Extension asks the primary, over the phone's own authenticated
 socket, for the item's **first line** (a Mother job's question, a PR's title, a decision's prompt, at most
-140 characters) and shows it as the notification body. The line never passes through the relay or Apple.
+140 characters) and shows it as the notification body. The line never passes through Apple.
 If the phone cannot reach the primary within about four seconds, the notification shows the fixed
 sentence, unchanged.
 
 This page is the operator's reference for turning enrichment on and off and for what it can still expose.
-Setting up the relay itself is in [`infra/push-relay/README.md`](../infra/push-relay/README.md); the product
+Setting up sending (your APNs key) is in [`docs/push.md`](push.md); the product
 contract is [`docs/prds/push-relay.md`](prds/push-relay.md) ("On-phone enrichment") and the plan is
 [`docs/plans/backplane/W16-ios-push-enrichment.md`](plans/backplane/W16-ios-push-enrichment.md).
 
@@ -46,7 +46,7 @@ Enrichment is **default-deny**. The primary returns text for an item only if **a
 
 ```toml
 [push]
-relay_url = "https://<function-url>"
+# direct sending to Apple is set up under [push.apns]: see docs/push.md
 work_owners = ["my-employer-org"]   # added to Carefeed
 phi_repos = ["billing"]             # added to admin-portal and referral-monitor
 ```
@@ -110,7 +110,7 @@ the notification offers no choice buttons.
 - **For one host on one phone:** switch off **Show full details** for it in the phone's notification
   settings.
 - **Everything push, not only enrichment:** `enabled = false` under `[push]` (no restart), or remove
-  `relay_url`.
+  `[push.apns]`.
 
 ## What it does not do
 

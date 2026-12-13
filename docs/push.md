@@ -1,0 +1,103 @@
+# Push notifications: sending straight to Apple
+
+The primary's daemon tells your phone, with a push notification, when something needs you: a Mother job that
+stopped to ask, a decision, a review, an approval request. It sends each one **directly to Apple's push service
+(APNs)**, signed with your own APNs key. There is no relay and no cloud account.
+
+What a notification may contain is fixed (see [`docs/prds/push-relay.md`](prds/push-relay.md), "What a notification
+says"): the kind of item, the host's name, a short random reference and fixed phrases. First lines of items reach the
+phone another way, only for hosts you mark personal: [`docs/push-enrichment.md`](push-enrichment.md).
+
+## Privacy note
+
+> Notifications go from the operator's own primary machine straight to
+> Apple's push service; there is no relay and no cloud account. Apple holds a
+> notification it could not deliver until it expires: four hours, or the
+> decision's deadline, or the approval's timeout. A notification carries only
+> the kind of item, the host's name, a short random reference and fixed
+> phrases; never a question, a title, a name, a command or a work
+> repository's name. The record of what was sent is kept on the primary for
+> seven days.
+
+## Set up
+
+You need an APNs **authentication key** (a `.p8` file) from your Apple developer account, its **Key ID**, your
+**Team ID**, and the iOS app's **bundle id**.
+
+1. Create the key in Apple's developer portal (Certificates, Identifiers & Profiles, Keys, enable Apple Push
+   Notifications service). Download `AuthKey_<KEY_ID>.p8` once; Apple will not show it again.
+2. Put it where the daemon looks, owned by the user that runs `nostromd`, with the folder private and the file
+   readable by you alone. The daemon checks this and **refuses a key that is too open; it never changes a mode
+   for you**:
+
+   ```bash
+   mkdir -p ~/.nostromo/push
+   chmod 700 ~/.nostromo/push
+   mv ~/Downloads/AuthKey_<KEY_ID>.p8 ~/.nostromo/push/
+   chmod 600 ~/.nostromo/push/AuthKey_<KEY_ID>.p8
+   ```
+
+3. Add the table to `~/.nostromo/config.toml` on the primary:
+
+   ```toml
+   [push.apns]
+   key_id  = "<KEY_ID>"      # 10 characters, from the key's name
+   team_id = "<TEAM_ID>"     # 10 characters, your Apple developer team
+   topic   = "<BUNDLE_ID>"   # the iOS app's bundle id
+   # key_path = "~/.nostromo/push/AuthKey_<KEY_ID>.p8"   # the default
+   ```
+
+4. Restart `nostromd`, then check it (below).
+
+`relay_url` and `relay_token_path` under `[push]` are **deprecated and ignored**. An old `config.toml` that still
+has them loads. With `relay_url` and no `[push.apns]`, push is off and the log says so once
+(`push: relay mode was removed; configure [push.apns]`); with both, the daemon sends direct and logs that
+`relay_url` is ignored.
+
+## Check it
+
+```bash
+nostromo push status      # what the daemon says, and each phone's last result
+nostromo push test <device>   # one fixed notification: "Nostromo test", with this host's name
+```
+
+`push status` shows the mode, the key by a fingerprint of its Key ID only (never the key, the id or a token), your
+team and topic, how old the provider token is, any cooldown, whether Apple has refused the credentials, and per
+phone the environment it reported, the one confirmed, the last result and the last delivery. With the daemon not
+running it says so and reads the key and the device files itself (it checks, it does not change anything).
+
+`push test` prints one line and exits 0 only when Apple accepted it: `delivered (sandbox)`,
+`rejected 400 BadTopic`, `unreachable (cooling down)`, `off: permissions`. A device gets one test a minute.
+Only a shell on the primary can run either (the operator app and other local processes); a paired phone, a TCP
+peer and a satellite are refused.
+
+## Sandbox and production
+
+Apple has two push hosts. A build installed from Xcode registers a **sandbox** token; TestFlight and App Store
+builds register a **production** one. The phone reports which it believes. If Apple answers `BadDeviceToken` for the
+reported one, the daemon tries the other host **once**; if that accepts it, the environment is confirmed and
+remembered for that phone (`confirmed` in `push status`), and later sends go straight there. A token both hosts
+refuse is forgotten until the phone registers again.
+
+## Troubleshooting, by result
+
+| `push status` / `push test` says | What it means | What to do |
+|---|---|---|
+| `off: missing` | no key file at `key_path` | check the file name and `[push.apns]` |
+| `off: permissions` | the key is readable by others | `chmod 600` the file |
+| `off: dir_permissions` | the key's folder is open to others | `chmod 700` the folder |
+| `off: owner` | the file or folder is not owned by the daemon's user | `chown` it to that user |
+| `off: not_regular` | the path is a symlink or not a file | put the real file there |
+| `off: too_large`, `not_p256_pkcs8` | not an APNs `.p8` key | download the key again |
+| `off: config_incomplete` | `key_id`, `team_id`, `topic` or `key_path` invalid | fix `[push.apns]` |
+| `off: relay_removed` | only the removed `relay_url` is set | add `[push.apns]` |
+| `off: not_configured` | no `[push.apns]` | set it up as above |
+| `off: disabled` | `enabled = false` under `[push]` | remove it |
+| `rejected 403 ...` / credentials refused | Apple refused the key or team; sends pause for an hour | check `key_id`, `team_id`, that the key has APNs enabled |
+| `rejected 400 BadTopic` / `TopicDisallowed` | `topic` is not the app's bundle id, or the key is not for it | fix `topic` |
+| `dead token` | Apple says the phone's token no longer works | open the app so it registers again |
+| `unreachable (cooling down)` | Apple was not reached; the daemon waits and backs off | wait, then `push test` |
+| `rate limited` | a second test inside a minute, or an unknown device | wait, or check the device name |
+
+A notification Apple could not reach is **not retried**: the next change of state is the retry. The sent log on the
+phone shows such a line as *relay unreachable*, which now means "Apple not reached".

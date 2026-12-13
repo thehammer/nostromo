@@ -412,6 +412,41 @@ pub async fn connect() -> Result<DaemonClient> {
         .with_context(|| format!("is nostromd running? (socket {})", path.display()))
 }
 
+/// The daemon's push read-out (`nostromo push status`).
+pub async fn push_status(client: &DaemonClient) -> Result<crate::push::wire::PushAdminBody> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::PushAdminStatus {
+        request_id: request_id.clone(),
+    })?;
+    await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::PushAdmin {
+            request_id: id,
+            body,
+        } if id == request_id => Some(body),
+        _ => None,
+    })
+    .await
+}
+
+/// One fixed test notification to `device` (`nostromo push test`). The reply
+/// can take Apple's timeout, so this waits longer than a read.
+pub async fn push_test(client: &DaemonClient, device: &str) -> Result<ServerMsg> {
+    let mut rx = client.subscribe();
+    let request_id = new_request_id();
+    client.send(ClientMsg::PushAdminTest {
+        request_id: request_id.clone(),
+        device: device.to_string(),
+    })?;
+    await_reply(&mut rx, &request_id, |m| match m {
+        ServerMsg::PushAdminTestResult {
+            request_id: ref id, ..
+        } if *id == request_id => Some(m),
+        _ => None,
+    })
+    .await
+}
+
 pub async fn list(client: &DaemonClient, all: bool, out: &mut impl Write) -> Result<i32> {
     let mut rx = client.subscribe();
     let request_id = new_request_id();
