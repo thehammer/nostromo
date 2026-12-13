@@ -553,25 +553,6 @@ names above: `Swift tests (Mac app)` (the aggregate; do **not** add the
 are not already required). Keep `Launch smoke (advisory)` out of the
 required set; see its promotion criteria below.
 
-**Push relay.** `.github/workflows/push-relay.yml` (the standalone `infra/push-relay` crate:
-fmt, clippy `-D warnings`, tests) has no `paths:` filter, so it always starts and always reports.
-A `changes` job skips the relay job on a pull request that touches nothing under
-`infra/push-relay/` (or the workflow file); a job skipped by its `if:` counts as passed for a
-required check, and its name is the plain literal `Push relay (fmt, clippy, tests)` for that
-reason. If `changes` itself fails the relay job runs. To make it required (an admin action; do it
-after the workflow has merged and run green once on `main`, because GitHub only offers a context
-it has seen):
-
-```
-gh api -X POST repos/thehammer/nostromo/branches/main/protection/required_status_checks/contexts \
-  --input - <<< '["Push relay (fmt, clippy, tests)"]'
-```
-
-(`POST .../contexts` adds to the existing list; it does not replace it. Read the list back with
-`gh api repos/thehammer/nostromo/branches/main/protection/required_status_checks --jq .contexts`.)
-`Launch smoke (advisory)` stays path-filtered and non-required on purpose, and `mac-scroll-loop`
-is manual only.
-
 **The required check did not change.** Today the only required context on
 `main` is `Build & Lint`. After the Rust job was split into `Rust format`,
 `Rust clippy` and `Rust tests`, `Build & Lint` is an aggregate job with the

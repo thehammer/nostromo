@@ -498,7 +498,6 @@ class CodeGateRunsEverythingElseTests(unittest.TestCase):
             "Shared/NostromoKit/Package.swift",
             "bin/nostromo-dev",
             "dist/systemd/nostromd.service",
-            "infra/push-relay/README.md",
             ".mother/crew.yml",
             ".swiftlint.yml",
             "something-new-nobody-classified",
@@ -1232,8 +1231,8 @@ class RealPullRequestShapeTests(unittest.TestCase):
     ]
     # d191dd4d chore(mother): raise python-test and swift-ci gate timeouts (#519)
     UNKNOWN_ROOT_DIR = [".mother/crew.yml", "docs/ci.md", "docs/mother-crew.md", "tests/gates/test_crew_config.py"]
-    # b2cb5415 docs(push-relay): correct Lambda concurrency quota advice (100-unit floor) (#543): a README outside docs/
-    README_OUTSIDE_DOCS = ["infra/push-relay/README.md"]
+    # A README outside docs/ is not a docs-only change.
+    README_OUTSIDE_DOCS = ["infra/example/README.md"]
 
     def verdicts(self, paths):
         return swift_needed(paths), code_needed(paths)

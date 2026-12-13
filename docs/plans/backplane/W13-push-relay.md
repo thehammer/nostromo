@@ -1,5 +1,7 @@
 # W13 — Push notifications: closed-vocabulary push engine on the primary, a stateless AWS relay, and iOS registration
 
+> **2026-12-13: superseded.** The relay was never deployed. The primary now sends to Apple directly (see `docs/push.md`); `infra/push-relay/` was removed and lives in git history.
+
 ## Refreshed 2026-11-24 against `origin/main` `4cafd5e8` (W9 as built; Perri's #522 review items)
 
 Wins over the sections below where they differ.
