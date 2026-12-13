@@ -462,7 +462,11 @@ fn decision_frame_for(
         agent_class: agent,
         operator_presence: presence,
         repo: Some(repo.into()),
-        repo_owner: Some(owner.into()), devices_may_answer: false, stays_on_host: None, you_may_answer: false,}
+        repo_owner: Some(owner.into()),
+        devices_may_answer: false,
+        stays_on_host: None,
+        you_may_answer: false,
+    }
 }
 
 fn resolved_frame(host: Option<&str>, id: &str) -> ServerMsg {
@@ -471,7 +475,9 @@ fn resolved_frame(host: Option<&str>, id: &str) -> ServerMsg {
         request_id: id.into(),
         resolution: DecisionResolution::Answered,
         choice_id: Some("c0".into()),
-        host: host.map(str::to_string), by_device: None,}
+        host: host.map(str::to_string),
+        by_device: None,
+    }
 }
 
 // ── assertions on what was handed to Apple ─────────────────────────────────────────

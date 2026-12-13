@@ -1,0 +1,110 @@
+{
+  "devices_may_answer": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "devices_may_answer": true,
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "plain": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "stays_hidden_characters": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "stays_on_host": "hidden_characters",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "stays_too_long": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "stays_on_host": "too_long",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "stays_too_many_choices": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "stays_on_host": "too_many_choices",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "you_may_answer": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "devices_may_answer": true,
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request",
+    "you_may_answer": true
+  }
+}

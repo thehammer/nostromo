@@ -2704,7 +2704,10 @@ mod tests {
             panic!("a decision request");
         };
         assert!(!devices_may_answer && !you_may_answer);
-        assert_eq!(stays_on_host, Some(crate::ipc::protocol::DecisionStay::TooLong));
+        assert_eq!(
+            stays_on_host,
+            Some(crate::ipc::protocol::DecisionStay::TooLong)
+        );
         assert_eq!(prompt, "p");
     }
 

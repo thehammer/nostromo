@@ -54,6 +54,7 @@ use tracing::{info, warn};
 use super::acceptances::Standing;
 use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
+use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use super::images::{self, CheckedImage};
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
@@ -61,7 +62,6 @@ use super::{
     loggable, ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL,
     ACT_MAX_STATUS_IDS, LOG_ACTION_ID_MAX, LOG_DEVICE_ID_MAX, LOG_TAG_MAX,
 };
-use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use crate::approvals::broker::{
     DeviceAnswerResult, DeviceApprove, DeviceApproveResult, DeviceDecision,
 };

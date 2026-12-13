@@ -84,11 +84,11 @@ pub fn stays_on_host(
         return Some(DecisionStay::TooManyChoices);
     }
     let texts = || {
-        std::iter::once(prompt)
-            .chain(detail)
-            .chain(choices.iter().flat_map(|c| {
-                std::iter::once(c.label.as_str()).chain(c.detail.as_deref())
-            }))
+        std::iter::once(prompt).chain(detail).chain(
+            choices
+                .iter()
+                .flat_map(|c| std::iter::once(c.label.as_str()).chain(c.detail.as_deref())),
+        )
     };
     if texts().any(|t| t.chars().any(is_hidden_char)) {
         return Some(DecisionStay::HiddenCharacters);
@@ -111,7 +111,10 @@ pub fn decide_body(
     card_digest: &str,
     answer: &DeviceDecisionAnswer,
 ) -> Option<String> {
-    Some(format!("{request_id}\n{card_digest}\n{}", answer.signed_form()?))
+    Some(format!(
+        "{request_id}\n{card_digest}\n{}",
+        answer.signed_form()?
+    ))
 }
 
 /// The shape of a decide's fields: a UUID request id, a 43-character digest, and
@@ -303,7 +306,9 @@ mod tests {
     #[test]
     fn five_choices_stay_on_the_host_and_four_do_not() {
         let many = |n: usize| -> Vec<DecisionChoice> {
-            (0..n).map(|i| choice(&format!("c{i}"), "L", None)).collect()
+            (0..n)
+                .map(|i| choice(&format!("c{i}"), "L", None))
+                .collect()
         };
         assert_eq!(stays_on_host("p", None, &many(4)), None);
         assert_eq!(
@@ -346,7 +351,10 @@ mod tests {
         );
         // Newlines alone do not count toward the scalars.
         let newlines = "\n".repeat(60);
-        assert_eq!(stays_on_host(&newlines, None, &[choice("a", "L", None)]), None);
+        assert_eq!(
+            stays_on_host(&newlines, None, &[choice("a", "L", None)]),
+            None
+        );
     }
 
     #[test]
@@ -380,7 +388,9 @@ mod tests {
 
     #[test]
     fn the_precedence_is_choices_then_hidden_then_long() {
-        let five: Vec<DecisionChoice> = (0..5).map(|i| choice(&format!("c{i}"), "L", None)).collect();
+        let five: Vec<DecisionChoice> = (0..5)
+            .map(|i| choice(&format!("c{i}"), "L", None))
+            .collect();
         let long_hidden = format!("{}\u{200B}", "x".repeat(5_000));
         assert_eq!(
             stays_on_host(&long_hidden, None, &five),
@@ -443,7 +453,10 @@ mod tests {
             stays_on_host: None,
         };
         for kind in [DeviceKind::Iphone, DeviceKind::Ipad] {
-            assert!(device_may_answer_decision(open, true, true, kind), "{kind:?}");
+            assert!(
+                device_may_answer_decision(open, true, true, kind),
+                "{kind:?}"
+            );
             assert!(!device_may_answer_decision(open, false, true, kind));
             assert!(!device_may_answer_decision(open, true, false, kind));
             assert!(!device_may_answer_decision(
@@ -465,8 +478,15 @@ mod tests {
                 kind
             ));
         }
-        for kind in [DeviceKind::Watch, DeviceKind::Satellite, DeviceKind::Unknown] {
-            assert!(!device_may_answer_decision(open, true, true, kind), "{kind:?}");
+        for kind in [
+            DeviceKind::Watch,
+            DeviceKind::Satellite,
+            DeviceKind::Unknown,
+        ] {
+            assert!(
+                !device_may_answer_decision(open, true, true, kind),
+                "{kind:?}"
+            );
         }
     }
 }

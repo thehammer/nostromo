@@ -29,11 +29,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
 use crate::approvals::device::ApprovalsGate;
-use crate::ipc::act::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use crate::config::{SatelliteSetup, UplinkTransport};
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::act::activity_log::ActivityLog;
 use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
+use crate::ipc::act::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };

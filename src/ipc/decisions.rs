@@ -2178,7 +2178,7 @@ mod device_answer_tests {
                 ..
             } => (
                 request_id.clone(),
-                resolution.clone(),
+                *resolution,
                 choice_id.clone(),
                 by_device.clone(),
             ),
@@ -2968,7 +2968,7 @@ mod device_answer_tests {
                 stays_on_host: None
             }
         );
-        assert!(r.restamp_active().iter().all(|m| facts_of(m).0 == false));
+        assert!(r.restamp_active().iter().all(|m| !facts_of(m).0));
     }
 
     #[test]

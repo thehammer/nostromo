@@ -1,0 +1,18 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoKOTpDb250aW51ZT8KMDoKMgoyOmdvCTI6R28JMDoKNDpzdG9wCTQ6U3RvcAkwOgo",
+  "choices": [
+    {
+      "id": "go",
+      "label": "Go"
+    },
+    {
+      "id": "stop",
+      "label": "Stop"
+    }
+  ],
+  "deadline_ms": null,
+  "detail": null,
+  "digest": "ss2TpMx3Aqy0fRwxfYFn8YuC25_ckcfRzCmrbpEerf8",
+  "prompt": "Continue?",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

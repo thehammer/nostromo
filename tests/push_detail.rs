@@ -405,7 +405,11 @@ impl Ask {
             agent_class: None,
             operator_presence: Some(Presence::Active),
             repo: self.repo.clone(),
-            repo_owner: self.owner.clone(), devices_may_answer: false, stays_on_host: None, you_may_answer: false,}
+            repo_owner: self.owner.clone(),
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        }
     }
 }
 
@@ -415,7 +419,9 @@ fn resolved_frame(host: Option<&str>, id: &str) -> ServerMsg {
         request_id: id.into(),
         resolution: DecisionResolution::Answered,
         choice_id: Some("c0".into()),
-        host: host.map(str::to_string), by_device: None,}
+        host: host.map(str::to_string),
+        by_device: None,
+    }
 }
 
 // ── what a reply says ────────────────────────────────────────────────────────

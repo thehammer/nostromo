@@ -1,0 +1,15 @@
+{
+  "type": "device_act_decide",
+  "host": "studio",
+  "tag": "cody-1",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+  "card_digest": "toh7hc_iOZEiQpF9fJFO4Via7yJalIouSnVXPUGSb9E",
+  "answer": {
+    "kind": "dismiss"
+  },
+  "proof": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "created_at_ms": 1733400001000,
+    "sig": "MEUCIQDplaceholdersignaturefordecodingtestsonlyAiBwcGxhY2Vob2xkZXI"
+  }
+}

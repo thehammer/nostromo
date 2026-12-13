@@ -168,7 +168,10 @@ fn the_card_digest_vectors_are_committed() {
         Some(DEADLINE),
         "Déployer ? 🚀",
         Some("日本語の説明"),
-        vec![choice("oui", "Oui ✅", Some("é")), choice("non", "Non", None)],
+        vec![
+            choice("oui", "Oui ✅", Some("é")),
+            choice("non", "Non", None),
+        ],
     );
     vector(
         "decision-card-digest-no-deadline.json",
@@ -289,16 +292,15 @@ fn the_request_resolved_switch_and_result_frames_are_committed() {
             "stays_hidden_characters": request(false, Some(DecisionStay::HiddenCharacters), false),
         }),
     );
-    let resolved = |resolution, choice_id: Option<&str>, by: Option<&str>| {
-        ServerMsg::DecisionResolved {
+    let resolved =
+        |resolution, choice_id: Option<&str>, by: Option<&str>| ServerMsg::DecisionResolved {
             tag: "cody-1".into(),
             request_id: REQUEST_ID.into(),
             resolution,
             choice_id: choice_id.map(str::to_owned),
             host: None,
             by_device: by.map(str::to_owned),
-        }
-    };
+        };
     check(
         "server-decision-resolved-by-device.json",
         &json!([

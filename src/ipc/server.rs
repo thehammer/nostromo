@@ -7700,7 +7700,11 @@ mod tests {
             agent_class: None,
             operator_presence: Some(crate::push::wire::Presence::Away),
             repo: Some("admin-portal".into()),
-            repo_owner: Some("Carefeed".into()), devices_may_answer: false, stays_on_host: None, you_may_answer: false,}
+            repo_owner: Some("Carefeed".into()),
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        }
     }
 
     #[test]
@@ -8068,7 +8072,11 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,}
+            repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        }
     }
 
     #[test]
@@ -8104,7 +8112,9 @@ mod tests {
             request_id: "req-1".into(),
             resolution: crate::ipc::protocol::DecisionResolution::Answered,
             choice_id: Some("approve".into()),
-            host: None, by_device: None,}
+            host: None,
+            by_device: None,
+        }
     }
 
     #[test]

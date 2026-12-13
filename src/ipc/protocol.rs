@@ -2070,7 +2070,9 @@ impl DeviceApproveAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DeviceDecisionAnswer {
-    Choice { choice_id: String },
+    Choice {
+        choice_id: String,
+    },
     Dismiss,
     #[serde(other)]
     Unknown,
@@ -7747,7 +7749,11 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,});
+            repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        });
     }
 
     #[test]
@@ -7764,7 +7770,11 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,})
+            repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        })
         .unwrap();
         let obj = v.as_object().unwrap();
         assert!(
@@ -7789,7 +7799,11 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,});
+            repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        });
     }
 
     #[test]
@@ -7866,7 +7880,11 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,})
+            repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
+        })
         .unwrap();
         assert_eq!(v["type"], "decision_request");
     }
@@ -7989,7 +8007,9 @@ mod tests {
             request_id: "req-6".into(),
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
-            host: None, by_device: None,});
+            host: None,
+            by_device: None,
+        });
     }
 
     #[test]
@@ -7999,7 +8019,9 @@ mod tests {
             request_id: "req-7".into(),
             resolution: DecisionResolution::Dismissed,
             choice_id: None,
-            host: None, by_device: None,});
+            host: None,
+            by_device: None,
+        });
     }
 
     /// `choice_id: None` must be indistinguishable on the wire from a message
@@ -8012,7 +8034,9 @@ mod tests {
             request_id: "req-8".into(),
             resolution: DecisionResolution::Timeout,
             choice_id: None,
-            host: None, by_device: None,})
+            host: None,
+            by_device: None,
+        })
         .unwrap();
         let obj = v.as_object().unwrap();
         assert!(
@@ -8026,7 +8050,9 @@ mod tests {
             request_id: "req-8".into(),
             resolution: DecisionResolution::Timeout,
             choice_id: None,
-            host: None, by_device: None,});
+            host: None,
+            by_device: None,
+        });
     }
 
     #[test]
@@ -8036,7 +8062,9 @@ mod tests {
             request_id: "req-8b".into(),
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
-            host: None, by_device: None,})
+            host: None,
+            by_device: None,
+        })
         .unwrap();
         assert_eq!(v["choice_id"], "approve");
     }
@@ -8048,7 +8076,9 @@ mod tests {
             request_id: "req-9".into(),
             resolution: DecisionResolution::Cancelled,
             choice_id: None,
-            host: None, by_device: None,})
+            host: None,
+            by_device: None,
+        })
         .unwrap();
         assert_eq!(v["type"], "decision_resolved");
     }
@@ -12954,7 +12984,10 @@ mod act_send_wire_tests {
             proof: proof(),
         });
         assert_eq!(decide["type"], "device_act_decide");
-        assert_eq!(decide["answer"], serde_json::json!({"kind": "choice", "choice_id": "yes"}));
+        assert_eq!(
+            decide["answer"],
+            serde_json::json!({"kind": "choice", "choice_id": "yes"})
+        );
         let dismiss = round_trip_client(ClientMsg::DeviceActDecide {
             host: "studio".into(),
             tag: "cody-1".into(),
@@ -13049,7 +13082,10 @@ mod act_send_wire_tests {
             .unwrap()
         };
         assert!(resolved(None).get("by_device").is_none());
-        assert_eq!(resolved(Some("Sample iPhone"))["by_device"], "Sample iPhone");
+        assert_eq!(
+            resolved(Some("Sample iPhone"))["by_device"],
+            "Sample iPhone"
+        );
     }
 
     #[test]

@@ -239,17 +239,14 @@ struct Rig {
     dir: tempfile::TempDir,
 }
 
-fn start(
-    path: &Path,
-    clock: &Arc<ActClock>,
-    key: &TestKey,
-    egress: Egress,
-) -> (
+type Started = (
     Arc<ActExecutor>,
     Arc<Target>,
     Arc<ActivityLog>,
     Arc<Mutex<Vec<ServerMsg>>>,
-) {
+);
+
+fn start(path: &Path, clock: &Arc<ActClock>, key: &TestKey, egress: Egress) -> Started {
     let log = Arc::new(ActivityLog::open(path));
     let target = target(&log, key);
     let (exec, _rx) = ActExecutor::new(

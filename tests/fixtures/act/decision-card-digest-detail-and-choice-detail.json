@@ -1,0 +1,24 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoxNzMzNDAwOTAwMDAwCjE1OldoaWNoIGRhdGFiYXNlPwo0MzpUaGUgbWlncmF0aW9uIHJ1bnMgdG9uaWdodC4KVGFrZSB5b3VyIHRpbWUuCjMKMjpwZwk4OlBvc3RncmVzCTExOnRoZSBkZWZhdWx0CjI6bXkJNTpNeVNRTAkwOgoyOnNxCTY6U1FMaXRlCTg6ZGV2IG9ubHkK",
+  "choices": [
+    {
+      "detail": "the default",
+      "id": "pg",
+      "label": "Postgres"
+    },
+    {
+      "id": "my",
+      "label": "MySQL"
+    },
+    {
+      "detail": "dev only",
+      "id": "sq",
+      "label": "SQLite"
+    }
+  ],
+  "deadline_ms": 1733400900000,
+  "detail": "The migration runs tonight.\nTake your time.",
+  "digest": "k6HKfkM827OobJaFUDa_vKjSqNvcWBVgydqTMBTgIPw",
+  "prompt": "Which database?",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

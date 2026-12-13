@@ -299,7 +299,9 @@ impl<'a> Action<'a> {
             }
         }
         if self.kind == ActKind::Decide {
-            let ok = self.decide.is_some_and(|d| super::decide::decide_shape_ok(&d));
+            let ok = self
+                .decide
+                .is_some_and(|d| super::decide::decide_shape_ok(&d));
             if !ok {
                 return Err(ActRefusal::Malformed);
             }
