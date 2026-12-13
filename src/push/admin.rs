@@ -1,8 +1,9 @@
 //! The operator's two push verbs (`nostromo push status` and `push test`).
 //!
-//! A shell on the primary's: served for the verified operator app and any other
-//! local peer, refused for a network, paired or satellite peer before they get
-//! here (`peer::network_policy`, `peer::satellite_allowed`). Nothing here puts a
+//! Served for the verified operator app and any other local peer. The server
+//! calls [`handle`] before its network refusal, so the trust check here is the
+//! only gate for a TCP, paired or routed peer: it answers them with the same
+//! `requires_secure_connection` refusal and nothing else. Nothing here puts a
 //! token, a `push_id`, a key or a JWT on the wire.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -19,6 +20,9 @@ use crate::ipc::peer::PeerTrust;
 use crate::ipc::protocol::ClientMsg;
 use crate::push::wire::PushOutcome;
 
+/// The off word for a host that has no push engine to configure.
+pub const NOT_HERE: &str = "not_here";
+
 /// A device is sent at most one test in this long.
 pub const TEST_INTERVAL: ChronoDuration = ChronoDuration::seconds(60);
 
@@ -33,18 +37,28 @@ pub fn handle(
     let (ClientMsg::PushAdminStatus { .. } | ClientMsg::PushAdminTest { .. }) = msg else {
         return false;
     };
-    // The network policy already refused every other peer; this is the second lock.
+    // The only gate: the server's network refusal comes after this hook.
     if !matches!(trust, PeerTrust::OperatorApp | PeerTrust::LocalOther) {
-        debug!(?trust, "push admin verb ignored: not a local peer");
+        debug!(?trust, "push admin verb refused: not a local peer");
+        let (ClientMsg::PushAdminStatus { request_id }
+        | ClientMsg::PushAdminTest { request_id, .. }) = msg
+        else {
+            return true;
+        };
+        let _ = reply.send(ServerMsg::DeviceAdminError {
+            request_id: request_id.clone(),
+            reason: "requires_secure_connection".to_string(),
+        });
         return true;
     }
     let engine = hub.push().cloned();
-    let off = hub.push_off().unwrap_or(PushOff::NotConfigured);
+    // Never set on a satellite or a primary without a device registry.
+    let off = hub.push_off().map_or(NOT_HERE.to_string(), PushOff::word);
     match msg.clone() {
         ClientMsg::PushAdminStatus { request_id } => {
             let body = match &engine {
                 Some(engine) => engine.admin_status(),
-                None => off_body(off),
+                None => off_body(off.clone()),
             };
             let _ = reply.send(ServerMsg::PushAdmin { request_id, body });
         }
@@ -54,7 +68,7 @@ pub fn handle(
             tokio::spawn(async move {
                 let msg = match engine {
                     Some(engine) => engine.admin_test(&request_id, &device, Utc::now()).await,
-                    None => refusal(&request_id, format!("off:{}", off.word())),
+                    None => refusal(&request_id, format!("off:{off}")),
                 };
                 let _ = reply.send(msg);
             });
@@ -64,10 +78,10 @@ pub fn handle(
     true
 }
 
-fn off_body(off: PushOff) -> PushAdminBody {
+fn off_body(off: String) -> PushAdminBody {
     PushAdminBody {
         mode: "off".to_string(),
-        off_reason: Some(off.word()),
+        off_reason: Some(off),
         key_id_fp: None,
         team_id: None,
         topic: None,

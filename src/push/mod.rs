@@ -1229,6 +1229,20 @@ impl PushEngine {
             debug!("push: a device was removed before its notification was sent");
             return None;
         };
+        if device.apns_token.is_empty() {
+            // Apple dropped the token: no request is made and nothing is logged
+            // as sent; the device's last result says why.
+            let result = apns::SendResult {
+                class: PushResultClass::NoToken,
+                status: None,
+                reason: None,
+                env_used: device.environment,
+                env_confirmed: None,
+            };
+            let mut st = self.state.lock().unwrap();
+            record_result(&mut st, &send, &result);
+            return Some(result);
+        }
         let result = self.transport.send(&send.request, &device).await;
         let mut st = self.state.lock().unwrap();
         record_result(&mut st, &send, &result);
@@ -1269,6 +1283,13 @@ fn record_result(st: &mut State, send: &Outgoing, result: &apns::SendResult) {
             warn!("push environment not saved: {e:#}");
         }
     }
+    // Before a dead token is forgotten, while it is still the current one.
+    if let Err(e) = st
+        .devices
+        .set_last_result(&send.push_id, token, result.class)
+    {
+        warn!("push result not saved: {e:#}");
+    }
     if result.class == PushResultClass::DeadToken {
         match st.devices.forget_dead_token(&send.push_id, token) {
             Ok(Some(id)) => {
@@ -1278,9 +1299,6 @@ fn record_result(st: &mut State, send: &Outgoing, result: &apns::SendResult) {
             Ok(None) => {}
             Err(e) => warn!("dead token not cleared: {e:#}"),
         }
-    }
-    if let Err(e) = st.devices.set_last_result(&send.push_id, result.class) {
-        warn!("push result not saved: {e:#}");
     }
 }
 

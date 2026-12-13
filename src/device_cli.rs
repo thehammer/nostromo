@@ -374,9 +374,26 @@ pub fn admin_error_text(reason: &str) -> String {
 
 /// Wait for the daemon's reply to `request_id`: a frame `pick` accepts, or a
 /// `DeviceAdminError`.
+/// How long a read waits for the daemon.
+const READ_WAIT: Duration = Duration::from_secs(10);
+
+/// How long `push test` waits: the sender's worst case (see
+/// [`crate::push::apns::SEND_WITH_PROBE_WORST_CASE`]) plus a margin.
+pub const PUSH_TEST_WAIT: Duration =
+    Duration::from_secs(crate::push::apns::SEND_WITH_PROBE_WORST_CASE.as_secs() + 10);
+
 async fn await_reply<T>(
     rx: &mut broadcast::Receiver<ServerMsg>,
     request_id: &str,
+    pick: impl Fn(ServerMsg) -> Option<T>,
+) -> Result<T> {
+    await_reply_within(rx, request_id, READ_WAIT, pick).await
+}
+
+async fn await_reply_within<T>(
+    rx: &mut broadcast::Receiver<ServerMsg>,
+    request_id: &str,
+    wait_for: Duration,
     pick: impl Fn(ServerMsg) -> Option<T>,
 ) -> Result<T> {
     let wait = async {
@@ -396,7 +413,7 @@ async fn await_reply<T>(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(10), wait)
+    tokio::time::timeout(wait_for, wait)
         .await
         .context("the daemon did not answer")?
 }
@@ -430,7 +447,8 @@ pub async fn push_status(client: &DaemonClient) -> Result<crate::push::wire::Pus
 }
 
 /// One fixed test notification to `device` (`nostromo push test`). The reply
-/// can take Apple's timeout, so this waits longer than a read.
+/// can take several of Apple's timeouts (a send, a re-minted token and the
+/// environment probe), so this waits [`PUSH_TEST_WAIT`], not a read's wait.
 pub async fn push_test(client: &DaemonClient, device: &str) -> Result<ServerMsg> {
     let mut rx = client.subscribe();
     let request_id = new_request_id();
@@ -438,7 +456,7 @@ pub async fn push_test(client: &DaemonClient, device: &str) -> Result<ServerMsg>
         request_id: request_id.clone(),
         device: device.to_string(),
     })?;
-    await_reply(&mut rx, &request_id, |m| match m {
+    await_reply_within(&mut rx, &request_id, PUSH_TEST_WAIT, |m| match m {
         ServerMsg::PushAdminTestResult {
             request_id: ref id, ..
         } if *id == request_id => Some(m),

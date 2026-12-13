@@ -121,7 +121,7 @@ impl Rig {
         rig
     }
 
-    /// A peer the handler refuses: it must answer nothing, at once.
+    /// A peer the handler refuses: it answers the refusal at once, nothing else.
     fn ask_refused(&self, msg: ClientMsg, trust: PeerTrust) -> Option<ServerMsg> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         assert!(admin::handle(&self.hub, &msg, trust, &tx), "{msg:?}");
@@ -377,11 +377,14 @@ async fn the_verbs_are_served_for_the_operator_app_and_other_local_peers_only() 
         PeerTrust::Routed,
     ] {
         let rig = Rig::new().await;
-        assert!(rig.ask_refused(status_msg(), trust).is_none(), "{trust:?}");
-        assert!(
-            rig.ask_refused(test_msg("phone"), trust).is_none(),
-            "{trust:?}"
-        );
+        for (msg, id) in [(status_msg(), "s"), (test_msg("phone"), "t")] {
+            let reply = rig.ask_refused(msg, trust);
+            assert!(
+                matches!(&reply, Some(ServerMsg::DeviceAdminError { request_id, reason })
+                    if request_id == id && reason == "requires_secure_connection"),
+                "{trust:?}: the refusal and no admin reply, got {reply:?}"
+            );
+        }
         assert_eq!(rig.fake.request_count(), 0, "{trust:?}: no send");
     }
 }
@@ -437,7 +440,7 @@ async fn with_the_engine_off_both_verbs_answer_with_its_reason() {
     let Some(ServerMsg::PushAdmin { body, .. }) = rx.recv().await else {
         panic!()
     };
-    assert_eq!(body.off_reason.as_deref(), Some("not_configured"));
+    assert_eq!(body.off_reason.as_deref(), Some(admin::NOT_HERE));
 }
 
 // ── the status text ──────────────────────────────────────────────────────────
@@ -627,4 +630,30 @@ async fn relay_url_is_never_contacted() {
         relay.accept().is_err(),
         "no connection ever reached relay_url"
     );
+}
+
+#[test]
+fn the_push_test_wait_exceeds_the_senders_worst_case() {
+    assert!(
+        nostromo::device_cli::PUSH_TEST_WAIT > nostromo::push::apns::SEND_WITH_PROBE_WORST_CASE
+    );
+}
+
+#[tokio::test]
+async fn a_test_for_a_device_whose_token_was_dropped_makes_no_request_and_says_no_token() {
+    let rig = Rig::new().await;
+    // Apple refused the token as dead: the device keeps its record, not its token.
+    rig.fake
+        .script(vec![fake_apns::refuse(410, "Unregistered")]);
+    let t0 = base();
+    rig.engine.admin_test("t", "phone", t0).await;
+    let before = rig.fake.request_count();
+    let reply = rig
+        .engine
+        .admin_test("t", "phone", t0 + Duration::seconds(120))
+        .await;
+    let reply = Some(reply);
+    let (class, ..) = result_of(reply);
+    assert_eq!(class, Some(PushResultClass::NoToken));
+    assert_eq!(rig.fake.request_count(), before, "no request was made");
 }

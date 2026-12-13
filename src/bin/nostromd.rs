@@ -618,15 +618,16 @@ async fn main() -> Result<()> {
     }
 
     // ── Push notifications (W13) ──────────────────────────────────────────────
-    // Primary only, and only with a `[push]` table naming a relay. Satellites
-    // send nothing to the relay: they stamp facts on frames they already publish.
+    // Primary only, and only with a `[push]` table. The engine sends straight
+    // to Apple (APNs). Satellites send nothing: they stamp facts on frames they
+    // already publish.
     if satellite.is_none() {
         if let Some(push) = config.push.clone() {
             let local_host = nostromo::push::local_host_label(config.host_name.as_deref());
             if server.start_push(nostromo::push::config_from_file(push), local_host) {
                 info!("push engine started");
             } else {
-                info!("push engine not started (no relay configured, disabled, or no device registry)");
+                info!("push engine not started (disabled, not configured for APNs, or no device registry)");
             }
         }
     }

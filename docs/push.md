@@ -5,7 +5,7 @@ stopped to ask, a decision, a review, an approval request. It sends each one **d
 (APNs)**, signed with your own APNs key. There is no relay and no cloud account.
 
 What a notification may contain is fixed (see [`docs/prds/push-relay.md`](prds/push-relay.md), "What a notification
-says"): the kind of item, the host's name, a short random reference and fixed phrases. First lines of items reach the
+says"): the kind of item, the host's name, a short random reference and fixed phrases (and, for a host marked personal, a non-work repository's name). First lines of items reach the
 phone another way, only for hosts you mark personal: [`docs/push-enrichment.md`](push-enrichment.md).
 
 ## Privacy note
@@ -15,9 +15,9 @@ phone another way, only for hosts you mark personal: [`docs/push-enrichment.md`]
 > notification it could not deliver until it expires: four hours, or the
 > decision's deadline, or the approval's timeout. A notification carries only
 > the kind of item, the host's name, a short random reference and fixed
-> phrases; never a question, a title, a name, a command or a work
-> repository's name. The record of what was sent is kept on the primary for
-> seven days.
+> phrases and, for a host marked personal, a non-work repository's name;
+> never a question, a title, a name, a command or a work repository's name.
+> The record of what was sent is kept on the primary for seven days.
 
 ## Set up
 
@@ -97,7 +97,8 @@ refuse is forgotten until the phone registers again.
 | `rejected 400 BadTopic` / `TopicDisallowed` | `topic` is not the app's bundle id, or the key is not for it | fix `topic` |
 | `dead token` | Apple says the phone's token no longer works | open the app so it registers again |
 | `unreachable (cooling down)` | Apple was not reached; the daemon waits and backs off | wait, then `push test` |
-| `rate limited` | a second test inside a minute, or an unknown device | wait, or check the device name |
+| `rate limited` | a second test inside a minute | wait a minute |
+| `unknown device` | no registered device has that name | check the device name |
 
 A notification Apple could not reach is **not retried**: the next change of state is the retry. The sent log on the
-phone shows such a line as *relay unreachable*, which now means "Apple not reached".
+phone shows such a line as *Apple unreachable*.

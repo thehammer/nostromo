@@ -64,9 +64,9 @@ fn the_privacy_note_is_the_same_in_the_guide_and_the_prd_and_says_there_is_no_re
         "notification it could not deliver until it expires: four hours, or the",
         "decision's deadline, or the approval's timeout. A notification carries only",
         "the kind of item, the host's name, a short random reference and fixed",
-        "phrases; never a question, a title, a name, a command or a work",
-        "repository's name. The record of what was sent is kept on the primary for",
-        "seven days.",
+        "phrases and, for a host marked personal, a non-work repository's name;",
+        "never a question, a title, a name, a command or a work repository's name.",
+        "The record of what was sent is kept on the primary for seven days.",
     ];
     for rel in ["docs/push.md", "docs/prds/push-relay.md"] {
         let text = read(rel);

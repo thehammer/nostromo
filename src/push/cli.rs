@@ -235,6 +235,7 @@ fn off_text(word: &str) -> String {
         "not_configured" => {
             "push is not configured: add [push.apns] (see docs/push.md)".to_string()
         }
+        super::admin::NOT_HERE => "push is configured on the primary, not on this host".to_string(),
         "relay_removed" => "push: relay mode was removed; configure [push.apns]".to_string(),
         other => {
             match serde_json::from_value::<KeyProblem>(serde_json::Value::String(other.to_string()))
@@ -325,6 +326,10 @@ pub fn test_line(msg: &ServerMsg) -> (String, bool) {
             false,
         ),
         Some(PushResultClass::RateFused) => ("unreachable (send limit reached)".to_string(), false),
+        Some(PushResultClass::NoToken) => (
+            "no token; the phone must open the app to register again".to_string(),
+            false,
+        ),
         None => ("no result".to_string(), false),
     }
 }

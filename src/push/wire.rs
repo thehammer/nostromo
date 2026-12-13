@@ -101,6 +101,8 @@ pub enum PushResultClass {
     CoolingDown,
     CredentialsRefused,
     RateFused,
+    /// The device has no token (Apple dropped it): nothing was sent.
+    NoToken,
 }
 
 impl PushResultClass {
@@ -114,6 +116,7 @@ impl PushResultClass {
             Self::CoolingDown => "cooling_down",
             Self::CredentialsRefused => "credentials_refused",
             Self::RateFused => "rate_fused",
+            Self::NoToken => "no_token",
         }
     }
 }

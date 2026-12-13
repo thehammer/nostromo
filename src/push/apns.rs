@@ -54,6 +54,17 @@ pub struct ApnsEndpoints {
     request_timeout: Duration,
 }
 
+/// How long one request to Apple may take (connect included).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most requests one send can make: the first, a retry with a re-minted
+/// provider token, and the same two again for the other environment's probe.
+pub const MAX_REQUESTS_PER_SEND_WITH_PROBE: u32 = 4;
+
+/// The longest a send with the environment probe can take.
+pub const SEND_WITH_PROBE_WORST_CASE: Duration =
+    Duration::from_secs(REQUEST_TIMEOUT.as_secs() * MAX_REQUESTS_PER_SEND_WITH_PROBE as u64);
+
 impl ApnsEndpoints {
     /// `api.push.apple.com` and `api.sandbox.push.apple.com`.
     pub fn apple() -> Self {
@@ -61,7 +72,7 @@ impl ApnsEndpoints {
             production: Url::parse(PRODUCTION_HOST).expect("constant"),
             sandbox: Url::parse(SANDBOX_HOST).expect("constant"),
             extra_root: None,
-            request_timeout: Duration::from_secs(10),
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -72,7 +83,7 @@ impl ApnsEndpoints {
             production: base.clone(),
             sandbox: base,
             extra_root: Some(root),
-            request_timeout: Duration::from_secs(10),
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -83,7 +94,7 @@ impl ApnsEndpoints {
             production,
             sandbox,
             extra_root: Some(root),
-            request_timeout: Duration::from_secs(10),
+            request_timeout: REQUEST_TIMEOUT,
         }
     }
 

@@ -417,9 +417,9 @@ screen says so and links to iOS Settings.
 > notification it could not deliver until it expires: four hours, or the
 > decision's deadline, or the approval's timeout. A notification carries only
 > the kind of item, the host's name, a short random reference and fixed
-> phrases; never a question, a title, a name, a command or a work
-> repository's name. The record of what was sent is kept on the primary for
-> seven days.
+> phrases and, for a host marked personal, a non-work repository's name;
+> never a question, a title, a name, a command or a work repository's name.
+> The record of what was sent is kept on the primary for seven days.
 
 ### Where the relay runs (v1)
 
