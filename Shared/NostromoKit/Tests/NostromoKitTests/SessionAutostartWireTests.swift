@@ -99,7 +99,27 @@ final class SessionAutostartWireTests: XCTestCase {
         XCTAssertNil(e.lastStartedAt)
         XCTAssertNil(e.nextAttemptAfter)
         XCTAssertNil(e.held)
+        XCTAssertNil(e.waiting)
         XCTAssertEqual(e.failures, 0)
+    }
+
+    func testAQueuedFocusCarriesItsOwnWaitingReason() throws {
+        let frame = try fixtureFrames()[0]
+        let memory = try XCTUnwrap(frame.entry(tag: "sample-waiting-low-memory"))
+        XCTAssertEqual(memory.waiting, .lowMemory)
+        XCTAssertNil(memory.lastOutcome, "never attempted, yet it says why it waits")
+        XCTAssertEqual(try XCTUnwrap(frame.entry(tag: "sample-waiting-limit")).waiting, .limit)
+        XCTAssertNil(try XCTUnwrap(frame.entry(tag: "sample-started")).waiting)
+    }
+
+    func testASweepStartCarriesTheSweepTrigger() throws {
+        let e = try XCTUnwrap(try fixtureFrames()[0].entry(tag: "sample-swept"))
+        XCTAssertEqual(e.lastTrigger, .sweep)
+    }
+
+    func testAnUnknownWaitingWordBecomesUnknown() throws {
+        let s = try decode(entryFrame(#","waiting":"solar_flare""#))
+        XCTAssertEqual(s.entries.first?.waiting, .unknown)
     }
 
     func testEntryLookupReturnsNilForAnUnknownTag() throws {
@@ -124,6 +144,7 @@ final class SessionAutostartWireTests: XCTestCase {
     func testTriggerWordsDecode() throws {
         XCTAssertEqual(try decode(entryFrame(#","last_trigger":"boot""#)).entries.first?.lastTrigger, .boot)
         XCTAssertEqual(try decode(entryFrame(#","last_trigger":"notice""#)).entries.first?.lastTrigger, .notice)
+        XCTAssertEqual(try decode(entryFrame(#","last_trigger":"sweep""#)).entries.first?.lastTrigger, .sweep)
     }
 
     func testUnknownWordsBecomeUnknownWithoutCostingTheFrame() throws {

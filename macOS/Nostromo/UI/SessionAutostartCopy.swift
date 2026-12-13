@@ -26,14 +26,26 @@ enum SessionAutostartCopy {
 
     // MARK: - A focus's status line
 
-    /// The quiet line under a focus: only when it is opted out, deferred, failing or held. Nil in the normal case.
+    /// The quiet line under a focus: only when it is opted out, waiting to start, failing or held. Nil in the normal case.
     static func line(keepRunning: Bool, entry: AutostartEntry?, max: Int, now: Date,
                      calendar: Calendar = .current) -> String? {
         if !keepRunning { return "Not kept running" }
         guard let entry else { return nil }
         if entry.held == .crashLoop { return crashLoop }
+        if let reason = entry.waiting { return waiting(reason, max: max) }
         return line(outcome: entry.lastOutcome, failures: entry.failures, attemptedAt: entry.lastAttemptAt,
                     nextAttemptAfter: entry.nextAttemptAfter, max: max, now: now, calendar: calendar)
+    }
+
+    /// Why one queued focus has not started yet. Whatever its last attempt came to, it is waiting now.
+    static func waiting(_ reason: AutostartWaitingReason, max: Int) -> String {
+        switch reason {
+        case .lowMemory:  return "Waiting for memory"
+        case .limit:      return "Waiting to start: limit of \(max) reached"
+        case .staggering: return "Waiting to start: next in line"
+        case .notReady:   return "Waiting for the daemon to finish starting"
+        case .unknown:    return "Waiting to start"
+        }
     }
 
     /// The line for one outcome. Nil for `started`, `already_running`, `not_eligible`, `deferred_not_ready`,
@@ -68,6 +80,7 @@ enum SessionAutostartCopy {
         switch trigger {
         case .boot:    return "when the daemon started"
         case .notice:  return "for a waiting notice"
+        case .sweep:   return "by the daemon's periodic check"
         case .unknown: return "for a reason this app does not know"
         }
     }

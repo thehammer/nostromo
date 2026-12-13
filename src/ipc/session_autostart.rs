@@ -326,7 +326,7 @@ impl Book {
 
     /// Keep what a verified schema-2 push carries: new entries are added and
     /// known ones updated. Invalid entries are skipped, never stored. Returns
-    /// the tags that were not in the book before and are eligible.
+    /// the tags that are newly eligible: not in the book before, or opted back in.
     pub fn upsert(&mut self, pushed: &[FocusMeta], v: &Validator) -> Vec<String> {
         let mut added = Vec::new();
         for m in pushed {
@@ -341,6 +341,10 @@ impl Book {
             }
             match self.registry.iter_mut().find(|e| e.tag == entry.tag) {
                 Some(known) => {
+                    // Opting back in is a new want to keep a session.
+                    if entry.keep_running && !known.keep_running {
+                        added.push(entry.tag.clone());
+                    }
                     let extra = std::mem::take(&mut known.extra);
                     *known = BookEntry { extra, ..entry };
                 }
@@ -460,6 +464,7 @@ impl Book {
                     held: s.and_then(|s| s.held),
                     failures: s.map_or(0, |s| s.failures),
                     next_attempt_after: s.and_then(floor_ends),
+                    waiting: None,
                 }
             })
             .collect()

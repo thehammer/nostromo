@@ -88,6 +88,16 @@ failure count and the floor. The app reconnecting re-opens its sessions the same
   - Linux: `/proc/pressure/memory` (`some avg10 >= 10.0` is elevated), else `/proc/meminfo`
     (`MemAvailable` under 10% of `MemTotal`).
   - Anything else, or unreadable: unknown, treated as normal (one log line per daemon run).
+- **Nothing waits unseen.** Every queued focus is published with its own reason in the state frame (`waiting`
+  on its entry: `low_memory`, `limit`, `staggering`, `not_ready`), including one never attempted (the memory
+  hold and the stagger record no outcome). The aggregate `waiting.count` is the same queue. A focus queued
+  behind a failed start's floor is told by its `floor` outcome instead.
+- **Sweep.** Every 30 seconds after boot the daemon queues each eligible focus in the registry that has no
+  session, is not queued, is not held or stopped by the operator, and has had no attempt for 60 seconds
+  (trigger `sweep`). It goes through the same queue and policy, so it is still one start per stagger, still
+  held by memory and the limit, and still obeys the floor. It exists so a missed trigger (a session that
+  ended with no notice, a focus opted back in, an entry decided `already_running` that later exited) can
+  never strand a focus. A focus opted back in is also queued at once.
 - **Wake on notice.** A held Mother, PR, review or subscription notice that would wake an agent, for a focus
   whose session is down, queues that focus. The policy above still applies, so a storm of notices for an
   exited focus is at most one start per floor, and an opted-out, closed, stopped or crash-held focus is not
@@ -106,7 +116,7 @@ Values out of range are clamped, with one log line.
 
 ## The log line
 
-Exactly one line per attempt: `session autostart` with `tag`, `trigger` (`boot` or `notice`) and `outcome`
+Exactly one line per attempt: `session autostart` with `tag`, `trigger` (`boot`, `notice` or `sweep`) and `outcome`
 (`started`, `already_running`, `deferred_not_ready`, `deferred_low_memory`, `floor`, `limit`, `crash_loop`,
 `failed`, `not_eligible`, `opted_out`, `stopped_by_user`). Nothing else: no name, folder or error text.
 
@@ -114,8 +124,10 @@ Exactly one line per attempt: `session autostart` with `tag`, `trigger` (`boot` 
 
 The daemon sends `session_autostart_state` to the verified Mac app only, after the welcome and on change (at
 most once a second): `max`, `stagger_secs`, `waiting { count, reason }` (`low_memory`, `limit`, `staggering`,
-`not_ready`), and per focus `eligible`, the last attempt, start, trigger and outcome, `held`, `failures` and
-`next_attempt_after`. It is never sent to a network peer, the uplink or a paired device. The phone sees only
+`not_ready`), and per focus `eligible`, the last attempt, start, trigger and outcome, `held`, `failures`,
+`next_attempt_after` and `waiting` (why this focus is queued and has not started; absent when it is not
+queued). The Mac row's quiet line says it ("Waiting for memory", "Waiting to start: limit of 30 reached");
+a daemon that predates `waiting` only gave the aggregate count, so a row could not name which focuses waited. It is never sent to a network peer, the uplink or a paired device. The phone sees only
 what it always did: a session that is up, or not. It advertises `session_autostart_v1` in `welcome.features`.
 
 `SendMessage` from one session to another is not mediated by the daemon. Auto-start helps only by keeping the

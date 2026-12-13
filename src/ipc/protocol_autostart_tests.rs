@@ -214,6 +214,7 @@ fn a_state_frame() -> ServerMsg {
                 held: None,
                 failures: 0,
                 next_attempt_after: Some(utc("2026-10-20T12:05:00Z")),
+                waiting: None,
             },
             AutostartEntryState {
                 tag: "sample-2".into(),
@@ -225,6 +226,20 @@ fn a_state_frame() -> ServerMsg {
                 held: Some(AutostartHold::CrashLoop),
                 failures: 3,
                 next_attempt_after: None,
+                waiting: None,
+            },
+            // Queued and never attempted: the reason is its own.
+            AutostartEntryState {
+                tag: "sample-3".into(),
+                eligible: true,
+                last_attempt_at: None,
+                last_started_at: None,
+                last_trigger: None,
+                last_outcome: None,
+                held: None,
+                failures: 0,
+                next_attempt_after: None,
+                waiting: Some(AutostartWaitReason::LowMemory),
             },
         ],
     }
@@ -251,7 +266,8 @@ fn the_state_frame_survives_a_round_trip() {
                     reason: AutostartWaitReason::LowMemory
                 })
             );
-            assert_eq!(entries.len(), 2);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[2].waiting, Some(AutostartWaitReason::LowMemory));
             assert_eq!(entries[1].held, Some(AutostartHold::CrashLoop));
             assert_eq!(entries[1].failures, 3);
             assert_eq!(entries[0].last_outcome, Some(AutostartOutcome::Started));
@@ -286,6 +302,7 @@ fn a_state_frame_with_nothing_waiting_and_a_never_attempted_focus_omits_what_it_
             held: None,
             failures: 0,
             next_attempt_after: None,
+            waiting: None,
         }],
     };
     let v = serde_json::to_value(frame).unwrap();
@@ -298,6 +315,7 @@ fn a_state_frame_with_nothing_waiting_and_a_never_attempted_focus_omits_what_it_
         "last_outcome",
         "held",
         "next_attempt_after",
+        "waiting",
     ] {
         assert!(
             !entry.contains_key(key),
@@ -431,6 +449,10 @@ fn every_known_word_is_spelled_in_snake_case() {
     assert_eq!(
         serde_json::to_value(AutostartTrigger::Notice).unwrap(),
         "notice"
+    );
+    assert_eq!(
+        serde_json::to_value(AutostartTrigger::Sweep).unwrap(),
+        "sweep"
     );
     assert_eq!(
         serde_json::to_value(AutostartHold::CrashLoop).unwrap(),

@@ -594,6 +594,8 @@ pub struct AutostartWaiting {
 pub enum AutostartTrigger {
     Boot,
     Notice,
+    /// The periodic sweep found a focus with no session and no recent attempt.
+    Sweep,
     #[serde(other)]
     Unknown,
 }
@@ -645,6 +647,10 @@ pub struct AutostartEntryState {
     pub failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_attempt_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set while this focus is queued to start, and why it has not yet. Absent
+    /// from an older daemon, which only said how many were waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<AutostartWaitReason>,
 }
 
 // ── agent-authored pane layout (Phase 1: agent-driven-pane-layout) ───────────

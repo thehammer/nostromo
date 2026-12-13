@@ -111,6 +111,27 @@
         "next_attempt_after": "2026-12-10T14:24:00Z"
       },
       {
+        "tag": "sample-swept",
+        "eligible": true,
+        "last_attempt_at": "2026-12-10T14:08:00Z",
+        "last_started_at": "2026-12-10T14:08:00Z",
+        "last_trigger": "sweep",
+        "last_outcome": "started",
+        "failures": 0
+      },
+      {
+        "tag": "sample-waiting-low-memory",
+        "eligible": true,
+        "failures": 0,
+        "waiting": "low_memory"
+      },
+      {
+        "tag": "sample-waiting-limit",
+        "eligible": true,
+        "failures": 0,
+        "waiting": "limit"
+      },
+      {
         "tag": "sample-never-attempted",
         "eligible": true,
         "failures": 0

@@ -34,6 +34,10 @@ pub const MEMORY_CALM: Duration = Duration::from_secs(30);
 pub const NOT_READY_RETRY: Duration = Duration::from_secs(3);
 /// The state frame is published at most this often.
 pub const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+/// How often the sweep looks for a focus that has no session and nothing queued.
+pub const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// A focus tried more recently than this is left alone by the sweep.
+pub const SWEEP_QUIET: Duration = Duration::from_secs(60);
 /// Triggers waiting for the runner; a full channel drops the newest.
 const TRIGGER_CAPACITY: usize = 256;
 
@@ -61,6 +65,8 @@ struct Inner {
     /// Bumped (at most once a second) when what the app shows changed.
     published: watch::Sender<u64>,
     waiting: Mutex<Option<AutostartWaiting>>,
+    /// Why each queued focus has not started yet.
+    queued: Mutex<HashMap<String, AutostartWaitReason>>,
     /// The tags of the operator's latest complete list, once the verified app
     /// has sent one this run.
     registry: Mutex<Option<HashSet<String>>>,
@@ -106,6 +112,7 @@ impl AutostartHandle {
             life_tx,
             published: watch::channel(0).0,
             waiting: Mutex::new(None),
+            queued: Mutex::new(HashMap::new()),
             registry: Mutex::new(None),
             dirty,
         });
@@ -187,7 +194,14 @@ impl AutostartHandle {
             max: self.inner.cfg.max,
             stagger_secs: self.inner.cfg.stagger_secs,
             waiting: lock(&self.inner.waiting).clone(),
-            entries: lock(&self.inner.book).entry_states(),
+            entries: {
+                let queued = lock(&self.inner.queued);
+                let mut entries = lock(&self.inner.book).entry_states();
+                for e in &mut entries {
+                    e.waiting = queued.get(&e.tag).copied();
+                }
+                entries
+            },
         }
     }
 
@@ -239,6 +253,18 @@ pub fn spawn_runner(
     clock: Arc<dyn Clock>,
     memory: MemoryReader,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_runner_with_sweep(handle, input, sessions, clock, memory, Some(SWEEP_EVERY))
+}
+
+/// [`spawn_runner`] with the sweep's period chosen (`None`: no sweep).
+pub(crate) fn spawn_runner_with_sweep(
+    handle: &Arc<AutostartHandle>,
+    input: RunnerInput,
+    sessions: &Arc<Mutex<SessionManager>>,
+    clock: Arc<dyn Clock>,
+    memory: MemoryReader,
+    sweep_every: Option<Duration>,
+) -> tokio::task::JoinHandle<()> {
     let runner = Runner {
         inner: Arc::clone(&handle.inner),
         sessions: Arc::downgrade(sessions),
@@ -255,6 +281,9 @@ pub fn spawn_runner(
         publish_at: None,
         last_publish: None,
         settle_at: None,
+        booted: false,
+        sweep_every,
+        sweep_at: Instant::now(),
     };
     tokio::spawn(runner.run(input))
 }
@@ -283,6 +312,10 @@ struct Runner {
     publish_at: Option<Instant>,
     last_publish: Option<Instant>,
     settle_at: Option<Instant>,
+    /// The daemon has said it can start sessions: only then does the sweep run.
+    booted: bool,
+    sweep_every: Option<Duration>,
+    sweep_at: Instant,
 }
 
 impl Runner {
@@ -320,6 +353,10 @@ impl Runner {
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Boot => {
+                if !self.booted {
+                    self.booted = true;
+                    self.sweep_at = Instant::now() + self.sweep_every.unwrap_or_default();
+                }
                 let tags: Vec<String> = lock(&self.inner.book)
                     .eligible()
                     .map(|e| e.tag.clone())
@@ -401,13 +438,17 @@ impl Runner {
         let mut at: Vec<Instant> = Vec::new();
         at.extend(self.publish_at);
         at.extend(self.settle_at);
-        if !self.queue.is_empty() {
+        if self.booted && self.sweep_every.is_some() {
+            at.push(self.sweep_at);
+        }
+        if let Some(due) = self.queue.iter().map(|q| q.not_before).min() {
+            // When something could next start: it is due, the stagger has
+            // passed, and neither the limit nor the memory hold stands.
+            let mut next = due.max(self.next_start);
             if self.low_memory {
-                at.push(self.memory_check_at);
-            } else if let Some(due) = self.queue.iter().map(|q| q.not_before).min() {
-                let at_due = due.max(self.next_start);
-                at.push(self.limit_until.map_or(at_due, |l| at_due.max(l)));
+                next = next.max(self.memory_check_at);
             }
+            at.push(self.limit_until.map_or(next, |l| next.max(l)));
         }
         at.into_iter().min()
     }
@@ -415,6 +456,13 @@ impl Runner {
     /// Everything that is due at `now`: settle checks, one start, the publish.
     fn work(&mut self, now: Instant) {
         self.settle();
+        if let Some(every) = self
+            .sweep_every
+            .filter(|_| self.booted && now >= self.sweep_at)
+        {
+            self.sweep_at = now + every;
+            self.sweep();
+        }
         let limited = self.limit_until.is_some_and(|until| now < until);
         if !limited && self.queue.iter().any(|q| q.not_before <= now) && now >= self.next_start {
             if self.memory_allows(now) {
@@ -471,23 +519,100 @@ impl Runner {
         true
     }
 
+    /// A registered, eligible focus with no session, nothing queued and no
+    /// recent attempt is queued again, so a missed trigger never strands it.
+    /// The queue's pacing still holds: one start per stagger.
+    fn sweep(&mut self) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let wall = self.now();
+        let stranded: Vec<String> = {
+            let mgr = lock(&sessions);
+            let registry = lock(&self.inner.registry).clone();
+            let book = lock(&self.inner.book);
+            book.eligible()
+                .filter(|e| {
+                    let state = book.state.get(&e.tag);
+                    self.queue.iter().all(|q| q.tag != e.tag)
+                        && !self.user_stopped.contains(&e.tag)
+                        && registry.as_ref().is_none_or(|r| r.contains(&e.tag))
+                        && state.is_none_or(|s| s.held.is_none())
+                        && state
+                            .and_then(|s| s.last_attempt_at)
+                            .is_none_or(|at| (wall - at).to_std().is_ok_and(|d| d >= SWEEP_QUIET))
+                        && !mgr.has_live_session(&e.tag)
+                })
+                .map(|e| e.tag.clone())
+                .collect()
+        };
+        if !stranded.is_empty() {
+            tracing::info!(
+                target: "session_autostart",
+                count = stranded.len(),
+                "sweep queued focuses with no session"
+            );
+            for tag in stranded {
+                self.enqueue(tag, AutostartTrigger::Sweep);
+            }
+            self.mark_dirty();
+        }
+    }
+
+    /// Publish what is queued and why each focus has not started. A focus
+    /// queued behind a failed start's floor is told by its own outcome.
     fn set_waiting(&mut self) {
-        let waiting = (!self.queue.is_empty()).then(|| AutostartWaiting {
+        let now = Instant::now();
+        let limited = self.limit_until.is_some_and(|until| now < until);
+        let global = if self.low_memory {
+            AutostartWaitReason::LowMemory
+        } else if limited {
+            AutostartWaitReason::Limit
+        } else if self.queue.iter().any(|q| q.not_before > now) {
+            AutostartWaitReason::NotReady
+        } else {
+            AutostartWaitReason::Staggering
+        };
+        let waiting = (!self.queue.is_empty()).then_some(AutostartWaiting {
             count: self.queue.len() as u32,
-            reason: if self.low_memory {
-                AutostartWaitReason::LowMemory
-            } else if self.limit_until.is_some_and(|until| Instant::now() < until) {
-                AutostartWaitReason::Limit
-            } else if self.queue.iter().any(|q| q.not_before > Instant::now()) {
-                AutostartWaitReason::NotReady
-            } else {
-                AutostartWaitReason::Staggering
-            },
+            reason: global,
         });
-        let mut slot = lock(&self.inner.waiting);
-        if *slot != waiting {
-            *slot = waiting;
-            drop(slot);
+        let mut per_focus = HashMap::new();
+        {
+            let book = lock(&self.inner.book);
+            for q in &self.queue {
+                let reason = if self.low_memory {
+                    Some(AutostartWaitReason::LowMemory)
+                } else if limited {
+                    Some(AutostartWaitReason::Limit)
+                } else if q.not_before > now {
+                    book.floor_ends_at(&q.tag)
+                        .is_none()
+                        .then_some(AutostartWaitReason::NotReady)
+                } else {
+                    Some(AutostartWaitReason::Staggering)
+                };
+                if let Some(reason) = reason {
+                    per_focus.insert(q.tag.clone(), reason);
+                }
+            }
+        }
+        let mut changed = false;
+        {
+            let mut slot = lock(&self.inner.waiting);
+            if *slot != waiting {
+                *slot = waiting;
+                changed = true;
+            }
+        }
+        {
+            let mut slot = lock(&self.inner.queued);
+            if *slot != per_focus {
+                *slot = per_focus;
+                changed = true;
+            }
+        }
+        if changed {
             self.mark_dirty();
         }
     }

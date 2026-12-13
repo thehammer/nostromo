@@ -146,6 +146,9 @@ fn state_entries() -> Vec<nostromo::ipc::protocol::AutostartEntryState> {
     add("sample-opted-out", false);
     add("sample-stopped-by-user", true);
     add("sample-held", true);
+    add("sample-swept", true);
+    add("sample-waiting-low-memory", true);
+    add("sample-waiting-limit", true);
     add("sample-never-attempted", true);
 
     book.record_started("sample-started", AutostartTrigger::Boot, at(0));
@@ -177,7 +180,17 @@ fn state_entries() -> Vec<nostromo::ipc::protocol::AutostartEntryState> {
     for minute in 5..8 {
         book.record_failure("sample-held", None, at(minute));
     }
-    book.entry_states()
+    // Found by the sweep and started.
+    book.record_started("sample-swept", AutostartTrigger::Sweep, at(8));
+    // Queued, never attempted: the runner says why each waits.
+    let mut states = book.entry_states();
+    for (tag, why) in [
+        ("sample-waiting-low-memory", AutostartWaitReason::LowMemory),
+        ("sample-waiting-limit", AutostartWaitReason::Limit),
+    ] {
+        states.iter_mut().find(|e| e.tag == tag).unwrap().waiting = Some(why);
+    }
+    states
 }
 
 /// One frame per reason a start waits, the first with every entry, and one

@@ -170,12 +170,35 @@ final class SessionAutostartCopyTests: XCTestCase {
         XCTAssertEqual(line(entry: entry(outcome: .floor, failures: 1)), "Start failed \(dot) next try 3:54 am")
     }
 
+    func testAQueuedFocusSaysItIsWaitingAndWhyWhetherOrNotItWasEverAttempted() {
+        let table: [AutostartWaitingReason: String] = [
+            .lowMemory:  "Waiting for memory",
+            .limit:      "Waiting to start: limit of 30 reached",
+            .staggering: "Waiting to start: next in line",
+            .notReady:   "Waiting for the daemon to finish starting",
+            .unknown:    "Waiting to start",
+        ]
+        XCTAssertEqual(Set(table.keys), Set(AutostartWaitingReason.allCases), "every reason is worded")
+        for (reason, expected) in table {
+            let never = AutostartEntry(tag: "t", eligible: true, waiting: reason)
+            XCTAssertEqual(SessionAutostartCopy.line(keepRunning: true, entry: never, max: 30, now: now, calendar: chicago),
+                           expected, "\(reason)")
+        }
+    }
+
+    func testAFocusTheUserOptedOutOfSaysSoEvenWhenTheDaemonListsItWaiting() {
+        let e = AutostartEntry(tag: "t", eligible: true, waiting: .lowMemory)
+        XCTAssertEqual(SessionAutostartCopy.line(keepRunning: false, entry: e, max: 30, now: now, calendar: chicago),
+                       "Not kept running")
+    }
+
     // MARK: Trigger
 
     func testEveryTriggerHasExactlyOneWording() {
         let table: [AutostartTrigger: String] = [
             .boot:    "when the daemon started",
             .notice:  "for a waiting notice",
+            .sweep:   "by the daemon's periodic check",
             .unknown: "for a reason this app does not know",
         ]
         XCTAssertEqual(Set(table.keys), Set(AutostartTrigger.allCases), "every trigger is worded")
