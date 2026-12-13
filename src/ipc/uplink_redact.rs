@@ -755,6 +755,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::PushWaiting { .. }
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
+        | ServerMsg::PushAdmin { .. }
+        | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::Devices { .. }

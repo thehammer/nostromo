@@ -80,8 +80,12 @@ enum Push {
     /// Manage the owners whose repository names never appear in a notification.
     #[command(subcommand)]
     WorkOwner(WorkOwner),
-    /// Devices, their settings and last delivery, and the relay URL (no tokens).
+    /// The direct sender's state: key fingerprint, provider token age, cooldowns
+    /// and each device's environment and last result (no tokens, keys or JWTs).
     Status,
+    /// Send one fixed test notification to a device. Prints the result; exits 0
+    /// only when Apple accepted it. One test a minute per device.
+    Test { device: String },
 }
 
 #[derive(Subcommand)]
@@ -182,7 +186,7 @@ async fn main() {
     let result = match cli.command {
         Some(Command::Device(device)) => run(device).await,
         Some(Command::Uplink(uplink)) => run_uplink(uplink).await,
-        Some(Command::Push(push)) => run_push(push),
+        Some(Command::Push(push)) => run_push(push).await,
         Some(Command::Tls(tls)) => run_tls(tls),
         None => {
             use clap::CommandFactory;
@@ -312,12 +316,24 @@ fn satellite_host(config: &nostromo::config::Config) -> anyhow::Result<String> {
     })
 }
 
-fn run_push(push: Push) -> anyhow::Result<i32> {
+async fn run_push(push: Push) -> anyhow::Result<i32> {
     let mut out = std::io::stdout();
     match push {
         Push::Status => {
             let config = nostromo::config::Config::load(None)?;
-            nostromo::push::cli::status(&config, &mut out)?;
+            // The daemon knows the live figures; without it, the files.
+            let live = match device_cli::connect().await {
+                Ok(client) => Some(device_cli::push_status(&client).await?),
+                Err(_) => None,
+            };
+            nostromo::push::cli::status_with(&config, live.as_ref(), &mut out)?;
+        }
+        Push::Test { device } => {
+            let client = device_cli::connect().await?;
+            let reply = device_cli::push_test(&client, &device).await?;
+            let (line, ok) = nostromo::push::cli::test_line(&reply);
+            writeln!(out, "{line}")?;
+            return Ok(if ok { 0 } else { 1 });
         }
         Push::Host { name, class } => {
             let path = nostromo::config::default_config_path()?;

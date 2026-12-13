@@ -1318,6 +1318,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_) => ServerClass::Open,
 
+        // The operator's push read-out and test result: written only to the
+        // local connection that asked; never to a network or paired peer.
+        ServerMsg::PushAdmin { .. } | ServerMsg::PushAdminTestResult { .. } => ServerClass::Admin,
+
         // Act tier replies: written only to the one paired device they are about
         // (never broadcast), and carrying its own tier, key id, accepting host
         // names and a clock reading.
@@ -1889,6 +1893,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
         | ClientMsg::PushDetail { .. }
+        // The operator's `push status` / `push test`: a shell on the primary's.
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. }
         | ClientMsg::OperatorPresence { .. }
         // A paired device's report of what it drew (A2UI Observe), handled by
         // `drawn_reports::dispatch` for `(Paired, Some(device_id))` only; the
@@ -1979,6 +1986,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
         | ClientMsg::PushDetail { .. }
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. }
         | ClientMsg::OperatorPresence { .. }
         | ClientMsg::Hello { .. }
         | ClientMsg::Subscribe { .. }
@@ -3819,6 +3828,13 @@ mod tests {
             ClientMsg::PushDetail {
                 item_ref: "0123456789abcdef".into(),
             },
+            ClientMsg::PushAdminStatus {
+                request_id: "r".into(),
+            },
+            ClientMsg::PushAdminTest {
+                request_id: "r".into(),
+                device: "d".into(),
+            },
             ClientMsg::OperatorPresence {
                 state: crate::push::wire::Presence::Away,
             },
@@ -4075,7 +4091,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 137;
+    const CLIENT_MSG_VARIANTS: usize = 139;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4220,6 +4236,8 @@ mod tests {
             ClientMsg::DeviceApprovalsGet { .. } => 134,
             ClientMsg::DeviceActPairWatch { .. } => 135,
             ClientMsg::DeviceRotateToken { .. } => 136,
+            ClientMsg::PushAdminStatus { .. } => 137,
+            ClientMsg::PushAdminTest { .. } => 138,
         }
     }
 
@@ -4280,8 +4298,9 @@ mod tests {
         // 135 with the device-approvals verbs.
         // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
         // 137 with `DeviceRotateToken` (TLS token rotation).
-        assert_eq!(CLIENT_MSG_VARIANTS, 137);
-        assert_eq!(every_client_msg().len(), 137);
+        // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
+        assert_eq!(CLIENT_MSG_VARIANTS, 139);
+        assert_eq!(every_client_msg().len(), 139);
     }
 
     #[test]

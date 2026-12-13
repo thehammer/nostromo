@@ -1030,8 +1030,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // (a connection's own new token: never published), then
         // `uplink_security_state` (a satellite's own link, to its own Mac:
         // never published), then `session_autostart_state` (which focuses the
-        // daemon keeps a session for: LocalOnly, dropped too)
-        144,
+        // daemon keeps a session for: LocalOnly, dropped too), then the two
+        // operator push replies (`push_admin`, `push_admin_test_result`: a
+        // local shell's, never published)
+        146,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

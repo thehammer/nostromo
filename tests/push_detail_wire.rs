@@ -28,13 +28,12 @@ use std::time::Duration;
 use nostromo::config::PushConfig;
 use nostromo::ipc::devices::RevokedBy;
 use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg, Topic};
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::wire::{
     HostClass, Presence, PushCapabilities, PushEnvironment, PushWaitingItem,
 };
 use nostromo::push::ConfigSource;
-use serde_json::{json, Value};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use serde_json::Value;
 
 #[path = "support/ws_rig.rs"]
 mod rig;
@@ -54,7 +53,6 @@ const NARROW: Topic = Topic::Terminal;
 /// every push, and a phone that has registered for pushes on its app connection.
 struct Env {
     rig: Rig,
-    _relay: MockServer,
     token: String,
     device_id: String,
     app: Conn,
@@ -65,24 +63,18 @@ struct Env {
 impl Env {
     async fn new() -> Self {
         let rig = Rig::new().await;
-        let relay = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-            .mount(&relay)
-            .await;
-        let relay_token = rig.tmp.path().join("relay-token");
-        std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay.uri()),
-            relay_token_path: Some(relay_token),
             state_dir: Some(rig.tmp.path().join("push")),
             ..Default::default()
         };
         cfg.hosts.insert(PERSONAL.into(), HostClass::Personal);
         cfg.hosts.insert(WORK.into(), HostClass::Work);
         let source: ConfigSource = Arc::new(move || cfg.clone());
-        assert!(rig.server.start_push(source, "tokyo".into()));
+        assert!(rig.server.start_push_with_sender(
+            source,
+            "tokyo".into(),
+            Arc::new(RecordingTransport::new())
+        ));
 
         let dev = rig.mint_device("Phone");
         let mut app = rig.device(&dev.token, &[], vec![]).await;
@@ -97,7 +89,6 @@ impl Env {
             .await;
         Env {
             rig,
-            _relay: relay,
             token: dev.token,
             device_id: dev.device_id,
             app,

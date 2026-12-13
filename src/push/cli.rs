@@ -1,6 +1,6 @@
 //! `nostromo push ...` (W13): the operator's classification of hosts, edited
-//! only from a shell on the primary (there is no wire message for it, S5), and
-//! a status read-out that never prints a token.
+//! only from a shell on the primary (there is no wire message for it, S5), a
+//! status read-out and a test send, neither of which prints a token.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,9 +11,13 @@ use toml_edit::{value, DocumentMut, Item, Table};
 
 use crate::config::edit::{read_doc, write_doc};
 use crate::config::{Config, PushConfig};
+use crate::ipc::protocol::ServerMsg;
+use crate::push::apns_key::{current_euid, key_id_fingerprint, load_key, KeyProblem};
 use crate::push::devices::DeviceStore;
 use crate::push::sent_log::SentLog;
-use crate::push::wire::HostClass;
+use crate::push::wire::{
+    HostClass, PushAdminBody, PushAdminDevice, PushEnvironment, PushResultClass,
+};
 
 /// `[push.hosts]`: mark `host` as `work` or `personal`. The engine re-reads the
 /// table on each render, so no restart is needed. Other keys and comments in the
@@ -58,15 +62,27 @@ pub fn add_work_owner(config_path: &Path, owner: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Devices with their settings and last delivery, and the relay URL. Never a token.
+/// Push's state, read from the config and the files (the daemon is not
+/// running). Never a token.
 pub fn status(config: &Config, out: &mut impl Write) -> Result<()> {
+    status_with(config, None, out)
+}
+
+/// The same read-out. With `live` (the daemon's answer) the mode, key, token and
+/// device lines are the daemon's; without it they come from the config and the
+/// files, and the key is read-only checked (`load_key` prints only its class).
+/// Never a token, a key or a JWT.
+pub fn status_with(
+    config: &Config,
+    live: Option<&PushAdminBody>,
+    out: &mut impl Write,
+) -> Result<()> {
     let push = config.push.clone().unwrap_or_default();
     let dir = state_dir(&push);
-    writeln!(
-        out,
-        "relay: {}",
-        push.relay_url.as_deref().unwrap_or("(not set)")
-    )?;
+    match live {
+        Some(body) => write_live(body, out)?,
+        None => write_offline(&push, out)?,
+    }
     writeln!(out, "enabled: {}", push.enabled)?;
     for (host, class) in &push.hosts {
         writeln!(out, "host {host}: {class:?}")?;
@@ -85,7 +101,6 @@ pub fn status(config: &Config, out: &mut impl Write) -> Result<()> {
         )?;
     }
     let devices = DeviceStore::load(dir.join("devices.json"));
-    let log = SentLog::load(dir.join("sent.jsonl"), Utc::now());
     // A corrupt file reads as no devices, and the phone only sees "failed": say why.
     if let Some(file) = devices.unreadable_file() {
         writeln!(
@@ -94,36 +109,229 @@ pub fn status(config: &Config, out: &mut impl Write) -> Result<()> {
             file.display()
         )?;
     }
-    let mut any = false;
-    for device in devices.iter() {
-        any = true;
-        let status = log.status(&device.push_id);
-        let on = |b: bool| if b { "on" } else { "off" };
-        let kinds = &device.prefs.kinds;
-        writeln!(
-            out,
-            "device {}: {:?}, mother {}, decision {}, review {}, quiet {}-{} ({}), evening {}, last delivery {}{}",
-            device.device_id,
-            device.environment,
-            on(kinds.mother),
-            on(kinds.decision),
-            on(kinds.review),
-            device.prefs.quiet.start,
-            device.prefs.quiet.end,
-            on(device.prefs.quiet.enabled),
-            device.prefs.evening_summary.as_deref().unwrap_or("off"),
-            status
-                .last_ok_at
-                .map_or("never".to_string(), |t| t.to_rfc3339()),
-            status
-                .failing_since
-                .map_or(String::new(), |t| format!(", failing since {}", t.to_rfc3339())),
-        )?;
-    }
-    if !any && devices.unreadable_file().is_none() {
-        writeln!(out, "no devices registered")?;
+    match live {
+        Some(body) => {
+            for d in &body.devices {
+                writeln!(out, "{}", device_line(d))?;
+            }
+            if body.devices.is_empty() && devices.unreadable_file().is_none() {
+                writeln!(out, "no devices registered")?;
+            }
+        }
+        None => {
+            let log = SentLog::load(dir.join("sent.jsonl"), Utc::now());
+            let mut any = false;
+            for device in devices.iter() {
+                any = true;
+                let status = log.status(&device.push_id);
+                writeln!(
+                    out,
+                    "{}",
+                    device_line(&PushAdminDevice {
+                        device_id: device.device_id.clone(),
+                        reported_env: device.environment,
+                        confirmed_env: device.env_confirmed,
+                        last_result: device.last_result,
+                        last_ok_at: status.last_ok_at,
+                        failing_since: status.failing_since,
+                    })
+                )?;
+            }
+            if !any && devices.unreadable_file().is_none() {
+                writeln!(out, "no devices registered")?;
+            }
+        }
     }
     Ok(())
+}
+
+fn write_live(body: &PushAdminBody, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "mode: {}", body.mode)?;
+    if body.mode != "apns" {
+        writeln!(
+            out,
+            "{}",
+            off_text(body.off_reason.as_deref().unwrap_or("not_configured"))
+        )?;
+        return Ok(());
+    }
+    if let Some(fp) = &body.key_id_fp {
+        writeln!(out, "key: loaded (key id {fp})")?;
+    }
+    if let Some(team) = &body.team_id {
+        writeln!(out, "team: {team}")?;
+    }
+    if let Some(topic) = &body.topic {
+        writeln!(out, "topic: {topic}")?;
+    }
+    match body.jwt_age_min {
+        Some(min) => writeln!(out, "provider token: {min} min old")?,
+        None => writeln!(out, "provider token: none yet")?,
+    }
+    let c = body.cooldown;
+    if c.sandbox_secs == 0 && c.production_secs == 0 {
+        writeln!(out, "cooldown: none")?;
+    } else {
+        writeln!(
+            out,
+            "cooldown: sandbox {} s, production {} s",
+            c.sandbox_secs, c.production_secs
+        )?;
+    }
+    if body.credentials_refused {
+        writeln!(out, "credentials: refused by Apple; sends are paused")?;
+    }
+    Ok(())
+}
+
+fn write_offline(push: &PushConfig, out: &mut impl Write) -> Result<()> {
+    writeln!(out, "daemon: not running (showing what the files say)")?;
+    if !push.enabled {
+        writeln!(out, "mode: off")?;
+        writeln!(out, "{}", off_text("disabled"))?;
+        return Ok(());
+    }
+    match push.resolved_apns() {
+        None => {
+            writeln!(out, "mode: off")?;
+            let relay = push
+                .relay_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            writeln!(
+                out,
+                "{}",
+                off_text(if relay {
+                    "relay_removed"
+                } else {
+                    "not_configured"
+                })
+            )?;
+        }
+        Some(Err(problem)) => {
+            writeln!(out, "mode: off")?;
+            writeln!(out, "key: {}", problem.line())?;
+        }
+        Some(Ok(resolved)) => {
+            match load_key(&resolved.key_path, current_euid()) {
+                Ok(_) => writeln!(
+                    out,
+                    "key: loaded (key id {})",
+                    key_id_fingerprint(&resolved.key_id)
+                )?,
+                Err(problem) => writeln!(out, "key: {}", problem.line())?,
+            }
+            writeln!(out, "team: {}", resolved.team_id)?;
+            writeln!(out, "topic: {}", resolved.topic)?;
+        }
+    }
+    Ok(())
+}
+
+/// What an `off_reason` word means, in one line.
+fn off_text(word: &str) -> String {
+    match word {
+        "disabled" => "push is switched off ([push] enabled = false)".to_string(),
+        "not_configured" => {
+            "push is not configured: add [push.apns] (see docs/push.md)".to_string()
+        }
+        super::admin::NOT_HERE => "push is configured on the primary, not on this host".to_string(),
+        "relay_removed" => "push: relay mode was removed; configure [push.apns]".to_string(),
+        other => {
+            match serde_json::from_value::<KeyProblem>(serde_json::Value::String(other.to_string()))
+            {
+                Ok(problem) => problem.line().to_string(),
+                Err(_) => "push is off".to_string(),
+            }
+        }
+    }
+}
+
+/// `device <id>: reported production, confirmed sandbox, last result delivered,
+/// last delivery <rfc3339>`.
+fn device_line(d: &PushAdminDevice) -> String {
+    let env = |e: PushEnvironment| match e {
+        PushEnvironment::Production => "production",
+        PushEnvironment::Sandbox => "sandbox",
+    };
+    format!(
+        "device {}: reported {}, confirmed {}, last result {}, last delivery {}{}",
+        d.device_id,
+        env(d.reported_env),
+        d.confirmed_env.map_or("none", env),
+        d.last_result.map_or("none", PushResultClass::as_str),
+        d.last_ok_at.map_or("never".to_string(), |t| t.to_rfc3339()),
+        d.failing_since.map_or(String::new(), |t| format!(
+            ", failing since {}",
+            t.to_rfc3339()
+        )),
+    )
+}
+
+/// The one line `nostromo push test` prints, and whether it is a success.
+pub fn test_line(msg: &ServerMsg) -> (String, bool) {
+    let ServerMsg::PushAdminTestResult {
+        class,
+        status,
+        reason,
+        environment,
+        refused,
+        ..
+    } = msg
+    else {
+        return ("the daemon sent an unexpected reply".to_string(), false);
+    };
+    if let Some(refused) = refused {
+        let line = match refused.strip_prefix("off:") {
+            Some(word) => off_text(word),
+            None if refused == "rate_limited" => {
+                "rate limited: one test a minute for each device".to_string()
+            }
+            None if refused == "unknown_device" => "unknown device".to_string(),
+            None => refused.clone(),
+        };
+        return (line, false);
+    }
+    let answer = || {
+        format!(
+            "{} {}",
+            status.map_or(String::new(), |s| s.to_string()),
+            reason.as_deref().unwrap_or("")
+        )
+        .trim()
+        .to_string()
+    };
+    match class {
+        Some(PushResultClass::Delivered) => (
+            match environment {
+                Some(PushEnvironment::Production) => "delivered (production)".to_string(),
+                Some(PushEnvironment::Sandbox) => "delivered (sandbox)".to_string(),
+                None => "delivered".to_string(),
+            },
+            true,
+        ),
+        Some(PushResultClass::Rejected) => {
+            (format!("rejected {}", answer()).trim().to_string(), false)
+        }
+        Some(PushResultClass::DeadToken) => (
+            format!("dead token {}; the phone must register again", answer()).replace("  ", " "),
+            false,
+        ),
+        Some(PushResultClass::Unreachable) => {
+            ("unreachable (Apple not reached)".to_string(), false)
+        }
+        Some(PushResultClass::CoolingDown) => ("unreachable (cooling down)".to_string(), false),
+        Some(PushResultClass::CredentialsRefused) => (
+            "credentials refused by Apple; sends are paused".to_string(),
+            false,
+        ),
+        Some(PushResultClass::RateFused) => ("unreachable (send limit reached)".to_string(), false),
+        Some(PushResultClass::NoToken) => (
+            "no token; the phone must open the app to register again".to_string(),
+            false,
+        ),
+        None => ("no result".to_string(), false),
+    }
 }
 
 fn state_dir(push: &PushConfig) -> PathBuf {

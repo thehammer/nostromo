@@ -943,7 +943,7 @@ fn a_device_file_from_before_the_new_fields_loads_and_round_trips() {
     assert_eq!((d.env_confirmed, d.last_result), (None, None));
 
     assert!(store.set_env_confirmed("p1", "abcd", Production).unwrap());
-    assert!(store.set_last_result("p1", C::DeadToken).unwrap());
+    assert!(store.set_last_result("p1", "abcd", C::DeadToken).unwrap());
     let again = DeviceStore::load(&path);
     let d = again.get("d1").unwrap();
     assert_eq!(d.env_confirmed, Some(Production));
@@ -1152,4 +1152,20 @@ async fn a_header_value_reqwest_rejects_is_a_local_error_not_an_unreachable_host
     // No cooldown was entered: a good send goes straight out.
     let ok = rig.sender.send(&request(&token(1)), Sandbox).await;
     assert_eq!(ok.class, C::Delivered);
+}
+
+#[test]
+fn a_late_result_for_an_old_token_does_not_label_the_re_registered_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("push").join("devices.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"devices":{"d1":{"device_id":"d1","apns_token":"ef01","environment":"sandbox","push_id":"p1"}}}"#,
+    )
+    .unwrap();
+    let mut store = DeviceStore::load(&path);
+    assert!(!store.set_last_result("p1", "abcd", C::DeadToken).unwrap());
+    assert_eq!(store.get("d1").unwrap().last_result, None);
+    assert!(store.set_last_result("p1", "ef01", C::Delivered).unwrap());
 }

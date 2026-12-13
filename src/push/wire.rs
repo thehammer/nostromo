@@ -101,6 +101,24 @@ pub enum PushResultClass {
     CoolingDown,
     CredentialsRefused,
     RateFused,
+    /// The device has no token (Apple dropped it): nothing was sent.
+    NoToken,
+}
+
+impl PushResultClass {
+    /// The word used on the wire and in `push status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Rejected => "rejected",
+            Self::DeadToken => "dead_token",
+            Self::Unreachable => "unreachable",
+            Self::CoolingDown => "cooling_down",
+            Self::CredentialsRefused => "credentials_refused",
+            Self::RateFused => "rate_fused",
+            Self::NoToken => "no_token",
+        }
+    }
 }
 
 /// What this build of the phone app can do. Every flag defaults to `false`,
@@ -274,6 +292,51 @@ pub struct PushStatusBody {
     /// the file is fine.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registrations_refused: bool,
+}
+
+/// The reply to `PushAdminStatus`: the operator's view of the direct sender.
+/// Never a token, a `push_id`, a key or a JWT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminBody {
+    /// `apns` or `off`.
+    pub mode: String,
+    /// Why it is off: a key problem word (`missing`, `permissions`, ...),
+    /// `relay_removed`, `not_configured` or `disabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_reason: Option<String>,
+    /// `sha256:` and eight hex characters of the Key ID; never the id itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Minutes since the provider token was minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_age_min: Option<u32>,
+    pub cooldown: PushAdminCooldown,
+    pub credentials_refused: bool,
+    pub devices: Vec<PushAdminDevice>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminCooldown {
+    pub sandbox_secs: u32,
+    pub production_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminDevice {
+    pub device_id: String,
+    pub reported_env: PushEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_env: Option<PushEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<PushResultClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {

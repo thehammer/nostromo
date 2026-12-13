@@ -304,14 +304,16 @@ fn nostromo_dir() -> PathBuf {
     home_dir().join(".nostromo")
 }
 
-/// The `[push]` table (W13). The key is `push.relay_url`, not the top-level
+/// The `[push]` table (W13). `push.relay_url` is not the top-level
 /// `relay_url`, which is the GitHub relay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PushConfig {
-    /// The push relay's function URL. Absent: the engine does not start.
+    /// Deprecated and ignored: relay mode was removed (push goes straight to
+    /// Apple, see `[push.apns]`). Still parsed so an old `config.toml` loads;
+    /// alone it turns push off with one fixed log line.
     pub relay_url: Option<String>,
-    /// Where the relay's bearer token lives (default `~/.nostromo/push-relay-token`).
+    /// Deprecated and ignored with `relay_url`; nothing reads this path.
     pub relay_token_path: Option<PathBuf>,
     /// Kill switch (default `true`).
     pub enabled: bool,

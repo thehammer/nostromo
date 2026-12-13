@@ -258,9 +258,20 @@ impl DeviceStore {
         Ok(true)
     }
 
-    /// Record how the last direct send for `push_id` ended.
-    pub fn set_last_result(&mut self, push_id: &str, class: PushResultClass) -> Result<bool> {
-        let Some(record) = self.devices.values_mut().find(|d| d.push_id == push_id) else {
+    /// Record how the last direct send for `push_id` ended. Ignored (`false`)
+    /// for an unknown device or a token that has changed since: a late result
+    /// for an old token says nothing about the device's current one.
+    pub fn set_last_result(
+        &mut self,
+        push_id: &str,
+        token: &str,
+        class: PushResultClass,
+    ) -> Result<bool> {
+        let Some(record) = self
+            .devices
+            .values_mut()
+            .find(|d| d.push_id == push_id && d.apns_token == token)
+        else {
             return Ok(false);
         };
         if record.last_result == Some(class) {

@@ -1,9 +1,12 @@
 //! W13-8..24, 35, 37 (partly): the push engine, end to end, in process.
 //!
-//! A real `PushEngine` (the one `nostromd` starts) against a `wiremock` relay.
-//! Nothing here touches AWS, Apple or a real token: the relay is a local mock,
-//! every APNs token is an obvious fake (`"ab".repeat(32)`), and the clock is
-//! fabricated. The engine is driven the way its own loop drives it, minus the
+//! A real `PushEngine` (the one `nostromd` starts) over a recording transport:
+//! every notification the engine hands to Apple is kept as the JSON of its
+//! `RelayRequest` (the closed vocabulary), and a result can be scripted.
+//! `tests/push_apns_engine.rs` runs the same engine against the loopback fake
+//! APNs server and checks Apple's headers and body. Nothing here touches Apple
+//! or a real token: every APNs token is an obvious fake (`"ab".repeat(32)`),
+//! and the clock is fabricated. The engine is driven the way its own loop drives it, minus the
 //! wall clock: `ingest(frame, now)` is what the broadcast channel delivers and
 //! `step_at(now)` plans AND sends (awaiting each send). A paired phone's verbs
 //! go through `dispatch(msg, trust, ws_device, reply)`.
@@ -33,12 +36,17 @@ use nostromo::push::wire::{
     AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKind, PushOutcome,
     PushPrefs, PushSentEntry, PushStatusBody, PushWaitingItem,
 };
-use nostromo::push::{ConfigSource, Dispatched, PushEngine};
+#[path = "support/fake_apns.rs"]
+mod fake_apns;
+
+use nostromo::push::apns::{ApnsEndpoints, ApnsSender, Jitter, SendResult};
+use nostromo::push::apns_jwt::ManualClock;
+use nostromo::push::transport::RecordingTransport;
+use nostromo::push::wire::PushResultClass;
+use nostromo::push::{ConfigSource, Dispatched, PushEngine, SenderInfo};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 // ── time ─────────────────────────────────────────────────────────────────────
 
@@ -66,8 +74,26 @@ fn token_b() -> String {
 
 // ── the rig ──────────────────────────────────────────────────────────────────
 
+/// The loopback Apple a [`Rig::on_fake_apns`] engine talks to: one server per
+/// environment, a test key and a clock that never moves on its own.
+struct ApnsFixture {
+    sandbox: fake_apns::FakeApns,
+    production: fake_apns::FakeApns,
+    _key: fake_apns::TestKey,
+    _clock: ManualClock,
+}
+
+struct NoJitter;
+
+impl Jitter for NoJitter {
+    fn unit(&self) -> f64 {
+        0.5
+    }
+}
+
 struct Rig {
-    relay: MockServer,
+    apns: Option<ApnsFixture>,
+    transport: Arc<RecordingTransport>,
     engine: Arc<PushEngine>,
     cfg: Arc<Mutex<PushConfig>>,
     tmp: TempDir,
@@ -76,51 +102,45 @@ struct Rig {
     tokens: BTreeMap<String, String>,
 }
 
-fn ok_response() -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200}))
+/// What Apple said, as the sender reports it.
+fn result(class: PushResultClass, status: Option<u16>, reason: Option<&str>) -> SendResult {
+    SendResult {
+        class,
+        status,
+        reason: reason.map(apns_reason),
+        env_used: PushEnvironment::Sandbox,
+        env_confirmed: None,
+    }
 }
 
-fn dead_url() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    format!("http://127.0.0.1:{port}")
+fn apns_reason(word: &str) -> nostromo::push::apns::ApnsReason {
+    nostromo::push::apns::ApnsReason::from_word(word)
 }
 
 impl Rig {
-    /// A relay that answers every push with Apple's 200.
+    /// A transport that answers every push with Apple's 200.
     async fn new() -> Self {
-        let rig = Self::build(None, None, |_| {}).await;
-        rig.mount(ok_response(), None).await;
-        rig
+        Self::build(None, |_| {}).await
     }
 
     async fn with_hosts(hosts: &[(&str, HostClass)]) -> Self {
         let hosts: Vec<(String, HostClass)> =
             hosts.iter().map(|(h, c)| (h.to_string(), *c)).collect();
-        let rig = Self::build(None, None, move |cfg| {
+        Self::build(None, move |cfg| {
             for (h, c) in hosts {
                 cfg.hosts.insert(h, c);
             }
         })
-        .await;
-        rig.mount(ok_response(), None).await;
-        rig
+        .await
     }
 
-    /// No relay behaviour mounted yet: the caller mounts what it wants, in order.
+    /// Nothing scripted: every send is delivered until the caller scripts otherwise.
     async fn build(
         registry: Option<Arc<DeviceRegistry>>,
-        relay_url: Option<String>,
         edit: impl FnOnce(&mut PushConfig),
     ) -> Self {
-        let relay = MockServer::start().await;
         let tmp = TempDir::new().unwrap();
-        let token = tmp.path().join("relay-token");
-        std::fs::write(&token, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay_url.unwrap_or_else(|| relay.uri())),
-            relay_token_path: Some(token),
             state_dir: Some(tmp.path().join("push")),
             ..Default::default()
         };
@@ -130,10 +150,19 @@ impl Rig {
             let cfg = Arc::clone(&cfg);
             Arc::new(move || cfg.lock().unwrap().clone())
         };
-        let engine = PushEngine::new(source, "tokyo".into(), registry).expect("an engine");
+        let transport = Arc::new(RecordingTransport::new());
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            registry,
+            transport.clone(),
+            SenderInfo::default(),
+        )
+        .expect("an engine");
         let (tx, rx) = mpsc::unbounded_channel();
         Rig {
-            relay,
+            apns: None,
+            transport,
             engine,
             cfg,
             tmp,
@@ -143,14 +172,52 @@ impl Rig {
         }
     }
 
-    async fn mount(&self, response: ResponseTemplate, times: Option<u64>) {
-        let mut mock = Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(response);
-        if let Some(n) = times {
-            mock = mock.up_to_n_times(n);
-        }
-        mock.mount(&self.relay).await;
+    /// The engine as the daemon builds it, over the real sender, with Apple's two
+    /// hosts replaced by loopback fakes that check the JWT's signature. The
+    /// clock is a fixed instant, so a cooldown or a refused-credentials window
+    /// never ends on its own.
+    async fn on_fake_apns() -> Self {
+        let mut rig = Self::build(None, |_| {}).await;
+        let key = fake_apns::TestKey::new();
+        let identity = fake_apns::Identity::new();
+        let sandbox = fake_apns::FakeApns::start(&identity, key.public.clone()).await;
+        let production = fake_apns::FakeApns::start(&identity, key.public.clone()).await;
+        let clock = ManualClock::new(base().timestamp());
+        let sender = ApnsSender::new(
+            key.load(),
+            fake_apns::TOPIC.to_string(),
+            ApnsEndpoints::for_tests_split(production.url(), sandbox.url(), identity.root()),
+            Arc::new(clock.clone()),
+            Arc::new(NoJitter),
+        )
+        .unwrap();
+        let cfg = Arc::clone(&rig.cfg);
+        let source: ConfigSource = Arc::new(move || cfg.lock().unwrap().clone());
+        // Same state directory: the engine reads what the rig wrote.
+        rig.engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            Arc::new(sender),
+            SenderInfo::default(),
+        )
+        .unwrap();
+        rig.apns = Some(ApnsFixture {
+            sandbox,
+            production,
+            _key: key,
+            _clock: clock,
+        });
+        rig
+    }
+
+    fn fake(&self) -> &ApnsFixture {
+        self.apns.as_ref().expect("on_fake_apns")
+    }
+
+    /// The next sends answer with these, in order, then `Delivered`.
+    fn script(&self, results: Vec<SendResult>) {
+        self.transport.script(results);
     }
 
     fn state_dir(&self) -> std::path::PathBuf {
@@ -239,15 +306,11 @@ impl Rig {
 
     // ── what reached the relay ───────────────────────────────────────────────
 
-    async fn raw_posts(&self) -> Vec<wiremock::Request> {
-        self.relay.received_requests().await.unwrap_or_default()
-    }
-
     async fn posts(&self) -> Vec<Value> {
-        self.raw_posts()
-            .await
+        self.transport
+            .sent()
             .iter()
-            .map(|r| serde_json::from_slice(&r.body).expect("a JSON body"))
+            .map(|r| serde_json::to_value(r).expect("a JSON body"))
             .collect()
     }
 
@@ -413,7 +476,7 @@ fn resolved_frame(host: Option<&str>, id: &str) -> ServerMsg {
     }
 }
 
-// ── assertions on what the relay saw ─────────────────────────────────────────
+// ── assertions on what was handed to Apple ─────────────────────────────────────────
 
 fn keys(v: &Value) -> BTreeSet<String> {
     v.as_object().unwrap().keys().cloned().collect()
@@ -430,7 +493,7 @@ fn is_hex(s: &str, len: usize) -> bool {
 }
 
 /// The shape every request has, whatever it says: Apple's `alert` push type
-/// only (never a background push), exactly the fields the relay accepts, and a
+/// only (never a background push), exactly the fields of the vocabulary, and a
 /// `data` object of only the vocabulary's keys.
 fn assert_request_shape(p: &Value) {
     assert_eq!(p["push_type"], "alert", "never a background push: {p}");
@@ -523,20 +586,6 @@ async fn a_satellite_mother_job_is_posted_once_at_the_end_of_its_grace_delay_wit
     assert_eq!(p["data"]["host"], "kobe");
     assert_eq!(p["data"]["ref"], "Job 3f9a1c2e");
     assert_eq!(keys(&p["data"]), set(&["item", "kind", "host", "ref"]));
-
-    // The request itself: POST /push with the daemon's bearer.
-    let raw = rig.raw_posts().await;
-    assert_eq!(raw[0].method.as_str(), "POST");
-    assert_eq!(raw[0].url.path(), "/push");
-    assert_eq!(
-        raw[0]
-            .headers
-            .get("authorization")
-            .unwrap()
-            .to_str()
-            .unwrap(),
-        "Bearer fake-relay-token"
-    );
 
     // One notification per item over its lifetime: no reminders, however long it waits.
     for t in [121, 600, 3 * 3600] {
@@ -1259,7 +1308,7 @@ async fn the_daemons_own_decision_is_labelled_with_the_local_host_name() {
     assert_eq!(posts[0]["body"], "Fred is waiting on you · 3 choices");
 }
 
-// ── W13-14: quiet hours at the relay ─────────────────────────────────────────
+// ── W13-14: quiet hours ─────────────────────────────────────────
 
 #[tokio::test]
 async fn nothing_is_posted_in_quiet_hours_but_withdrawals_and_the_morning_summary_are() {
@@ -1408,8 +1457,7 @@ async fn a_revoked_device_is_sent_nothing_and_its_record_is_deleted() {
     let phone = registry
         .redeem("Phone", DeviceKind::Iphone, None, None)
         .unwrap();
-    let mut rig = Rig::build(Some(Arc::clone(&registry)), None, |_| {}).await;
-    rig.mount(ok_response(), None).await;
+    let mut rig = Rig::build(Some(Arc::clone(&registry)), |_| {}).await;
     let t0 = base();
     rig.register(&phone.device_id, &token_a());
     rig.start(&["kobe"], t0).await;
@@ -1453,8 +1501,7 @@ async fn a_revoked_device_is_sent_nothing_and_its_record_is_deleted() {
 async fn a_device_the_registry_does_not_know_is_dropped_not_notified() {
     let reg_dir = TempDir::new().unwrap();
     let registry = Arc::new(DeviceRegistry::load(reg_dir.path().join("devices.json")).unwrap());
-    let mut rig = Rig::build(Some(registry), None, |_| {}).await;
-    rig.mount(ok_response(), None).await;
+    let mut rig = Rig::build(Some(registry), |_| {}).await;
     let t0 = base();
     rig.register("never-paired", &token_a());
     rig.start(&["kobe"], t0).await;
@@ -1465,13 +1512,12 @@ async fn a_device_the_registry_does_not_know_is_dropped_not_notified() {
     assert!(rig.posts().await.is_empty());
 }
 
-// ── W13-18: relay failures ───────────────────────────────────────────────────
+// ── W13-18: Apple failures ───────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_relay_error_is_logged_not_retried_and_sets_failing_since_until_the_next_success() {
-    let mut rig = Rig::build(None, None, |_| {}).await;
-    rig.mount(ResponseTemplate::new(500), Some(1)).await;
-    rig.mount(ok_response(), None).await;
+async fn an_apple_outage_is_logged_not_retried_and_sets_failing_since_until_the_next_success() {
+    let mut rig = Rig::build(None, |_| {}).await;
+    rig.script(vec![result(PushResultClass::Unreachable, Some(503), None)]);
     let t0 = base();
     rig.register("dev-1", &token_a());
     rig.start(&["kobe"], t0).await;
@@ -1513,8 +1559,12 @@ async fn a_relay_error_is_logged_not_retried_and_sets_failing_since_until_the_ne
 }
 
 #[tokio::test]
-async fn an_unreachable_relay_is_logged_and_not_retried() {
-    let mut rig = Rig::build(None, Some(dead_url()), |_| {}).await;
+async fn an_unreachable_apple_is_logged_and_not_retried() {
+    let mut rig = Rig::build(None, |_| {}).await;
+    rig.script(vec![
+        result(PushResultClass::Unreachable, None, None),
+        result(PushResultClass::Unreachable, None, None),
+    ]);
     let t0 = base();
     rig.register("dev-1", &token_a());
     rig.start(&["kobe"], t0).await;
@@ -1529,36 +1579,41 @@ async fn an_unreachable_relay_is_logged_and_not_retried() {
     assert_eq!(rig.status("dev-1").failing_since, Some(t0 + secs(120)));
 }
 
+/// Every class that means "Apple was not reached" keeps the one wire word.
 #[tokio::test]
-async fn a_missing_relay_token_is_a_relay_unreachable_not_a_post() {
-    let mut rig = Rig::new().await;
-    std::fs::remove_file(rig.tmp.path().join("relay-token")).unwrap();
-    let t0 = base();
-    rig.register("dev-1", &token_a());
-    rig.start(&["kobe"], t0).await;
-    rig.engine
-        .ingest(jobs_frame(Some("kobe"), vec![awaiting("aaaa0001", t0)]), t0);
-    rig.engine.step_at(t0).await;
-    rig.engine.step_at(t0 + secs(120)).await;
-    assert!(
-        rig.posts().await.is_empty(),
-        "no unauthenticated request leaves"
-    );
-    assert_eq!(
-        rig.sent_log("dev-1")[0].outcome,
-        PushOutcome::RelayUnreachable
-    );
+async fn every_class_that_did_not_reach_apple_logs_relay_unreachable_and_is_not_retried() {
+    for class in [
+        PushResultClass::Unreachable,
+        PushResultClass::CoolingDown,
+        PushResultClass::CredentialsRefused,
+        PushResultClass::RateFused,
+    ] {
+        let mut rig = Rig::build(None, |_| {}).await;
+        rig.script(vec![result(class, None, None)]);
+        let t0 = base();
+        rig.register("dev-1", &token_a());
+        rig.start(&["kobe"], t0).await;
+        rig.engine
+            .ingest(jobs_frame(Some("kobe"), vec![awaiting("aaaa0001", t0)]), t0);
+        rig.engine.step_at(t0).await;
+        rig.engine.step_at(t0 + secs(120)).await;
+        rig.engine.step_at(t0 + secs(240)).await;
+        let log = rig.sent_log("dev-1");
+        assert_eq!(log.len(), 1, "{class:?}: {log:?}");
+        assert_eq!(log[0].outcome, PushOutcome::RelayUnreachable, "{class:?}");
+        assert_eq!(rig.status("dev-1").failing_since, Some(t0 + secs(120)));
+        assert_eq!(rig.posts().await.len(), 1, "{class:?}: not retried");
+    }
 }
 
 #[tokio::test]
 async fn an_apple_rejection_is_logged_as_rejected_by_apple_and_counts_as_failing() {
-    let mut rig = Rig::build(None, None, |_| {}).await;
-    rig.mount(
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"apns_status": 410, "apns_reason": "Unregistered"})),
-        None,
-    )
-    .await;
+    let mut rig = Rig::build(None, |_| {}).await;
+    rig.script(vec![result(
+        PushResultClass::DeadToken,
+        Some(410),
+        Some("Unregistered"),
+    )]);
     let t0 = base();
     rig.register("dev-1", &token_a());
     rig.start(&["kobe"], t0).await;
@@ -1570,45 +1625,6 @@ async fn an_apple_rejection_is_logged_as_rejected_by_apple_and_counts_as_failing
     assert_eq!(log[0].outcome, PushOutcome::RejectedByApple);
     assert_eq!(rig.status("dev-1").failing_since, Some(t0 + secs(120)));
     assert_eq!(rig.posts().await.len(), 1, "and not retried");
-}
-
-#[tokio::test]
-async fn the_relay_token_is_read_on_every_send_so_rotating_it_needs_no_restart() {
-    let mut rig = Rig::new().await;
-    let t0 = base();
-    rig.register("dev-1", &token_a());
-    rig.start(&["kobe"], t0).await;
-    rig.engine.ingest(
-        jobs_frame(
-            Some("kobe"),
-            vec![
-                awaiting("aaaa0001", t0),
-                awaiting("aaaa0002", t0 + secs(300)),
-            ],
-        ),
-        t0,
-    );
-    rig.engine.step_at(t0).await;
-    rig.engine.step_at(t0 + secs(120)).await;
-    std::fs::write(rig.tmp.path().join("relay-token"), "rotated-token\n").unwrap();
-    rig.engine.step_at(t0 + secs(300)).await;
-    rig.engine.step_at(t0 + secs(420)).await;
-    let raw = rig.raw_posts().await;
-    let auth: Vec<String> = raw
-        .iter()
-        .map(|r| {
-            r.headers
-                .get("authorization")
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(
-        auth,
-        vec!["Bearer fake-relay-token", "Bearer rotated-token"]
-    );
 }
 
 // ── W13-24: the sent log ─────────────────────────────────────────────────────
@@ -1817,7 +1833,7 @@ async fn the_status_carries_host_classes_and_work_owners_read_only_and_carefeed_
         vec!["carefeed".to_string(), "Acme".to_string()],
     ] {
         let owners = configured.clone();
-        let mut rig = Rig::build(None, None, move |cfg| {
+        let mut rig = Rig::build(None, move |cfg| {
             cfg.work_owners = owners;
             cfg.hosts.insert("kobe".into(), HostClass::Work);
             cfg.hosts.insert("sendai".into(), HostClass::Personal);
@@ -2163,7 +2179,7 @@ async fn a_time_zone_the_build_does_not_know_registers_as_utc() {
 }
 
 #[tokio::test]
-async fn registering_again_keeps_the_settings_and_the_relays_device_reference() {
+async fn registering_again_keeps_the_settings_and_the_devices_reference() {
     let mut rig = Rig::new().await;
     rig.register("dev-1", &token_a());
     let mut prefs = rig.status("dev-1").prefs;
@@ -2390,16 +2406,19 @@ async fn a_restarted_engine_reloads_devices_and_the_sent_log_from_disk() {
     rig.engine.step_at(t0 + secs(120)).await;
     // A new engine on the same state directory.
     let state_dir = rig.state_dir();
-    let relay_uri = rig.relay.uri();
-    let token = rig.tmp.path().join("relay-token");
     let cfg = PushConfig {
-        relay_url: Some(relay_uri),
-        relay_token_path: Some(token),
         state_dir: Some(state_dir),
         ..Default::default()
     };
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    let engine = PushEngine::new(source, "tokyo".into(), None).unwrap();
+    let engine = PushEngine::with_sender(
+        source,
+        "tokyo".into(),
+        None,
+        Arc::new(RecordingTransport::new()),
+        SenderInfo::default(),
+    )
+    .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     assert_eq!(
         engine.dispatch(
@@ -2419,37 +2438,7 @@ async fn a_restarted_engine_reloads_devices_and_the_sent_log_from_disk() {
     }
 }
 
-// ── the engine only starts when it should ────────────────────────────────────
-
-#[tokio::test]
-async fn the_engine_does_not_start_without_a_relay_or_when_disabled() {
-    let make = |cfg: PushConfig| -> Option<Arc<PushEngine>> {
-        let source: ConfigSource = Arc::new(move || cfg.clone());
-        PushEngine::new(source, "tokyo".into(), None)
-    };
-    let dir = TempDir::new().unwrap();
-    let base_cfg = PushConfig {
-        relay_url: Some("https://relay.example".into()),
-        state_dir: Some(dir.path().join("push")),
-        ..Default::default()
-    };
-    assert!(make(base_cfg.clone()).is_some());
-    assert!(make(PushConfig {
-        relay_url: None,
-        ..base_cfg.clone()
-    })
-    .is_none());
-    assert!(make(PushConfig {
-        relay_url: Some("  ".into()),
-        ..base_cfg.clone()
-    })
-    .is_none());
-    assert!(make(PushConfig {
-        enabled: false,
-        ..base_cfg
-    })
-    .is_none());
-}
+// The start / off matrix (with the real key loader) is `push_apns_engine.rs`.
 
 // ── the status says what the engine cannot yet see or save ───────────────────
 
@@ -2530,13 +2519,12 @@ async fn registrations_are_reported_refused_only_while_devices_json_is_unreadabl
     let mut healthy = Rig::new().await;
     assert!(!healthy.register("dev-1", &token_a()).registrations_refused);
 
-    let mut rig = Rig::build(None, None, |cfg| {
+    let mut rig = Rig::build(None, |cfg| {
         let dir = cfg.state_dir.clone().unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("devices.json"), b"{ not json, but registrations").unwrap();
     })
     .await;
-    rig.mount(ok_response(), None).await;
     let status = rig.register("dev-1", &token_a());
     assert!(
         status.registrations_refused,
@@ -2675,10 +2663,10 @@ async fn a_known_decision_sent_again_does_not_count_against_the_cap_or_move_its_
         .ingest(resolved_frame(Some("kobe"), "k063"), t0 + secs(11)));
 }
 
-// ── W13-1, B9: nothing a worker or person wrote is in a relay request ────────
+// ── W13-1, B9: nothing a worker or person wrote is in a notification ────────
 
 #[tokio::test]
-async fn no_marker_appears_anywhere_in_any_relay_request_for_any_kind_or_host_class() {
+async fn no_marker_appears_anywhere_in_any_notification_for_any_kind_or_host_class() {
     let mut rig =
         Rig::with_hosts(&[("kobe", HostClass::Work), ("sendai", HostClass::Personal)]).await;
     let t0 = base();
@@ -2759,21 +2747,17 @@ async fn no_marker_appears_anywhere_in_any_relay_request_for_any_kind_or_host_cl
     }
     rig.engine.step_at(burst_at + secs(200)).await;
 
-    let raw = rig.raw_posts().await;
+    let raw = rig.transport.sent();
     assert!(raw.len() >= 12, "the scenario sent {} requests", raw.len());
     let ctx = VocabContext {
         hosts: hosts.iter().map(|h| h.to_string()).collect(),
         repos: vec!["bishop".into()],
     };
     for req in &raw {
-        let body = String::from_utf8(req.body.clone()).unwrap();
+        let body = serde_json::to_string(req).unwrap();
         assert!(
             !body.to_ascii_lowercase().contains("marker"),
-            "free text in a relay request: {body}"
-        );
-        assert!(
-            !body.contains("fake-relay-token"),
-            "the bearer token is a header, never a body: {body}"
+            "free text in a notification: {body}"
         );
         let p: Value = serde_json::from_str(&body).unwrap();
         assert_request_shape(&p);
@@ -2787,11 +2771,7 @@ async fn no_marker_appears_anywhere_in_any_relay_request_for_any_kind_or_host_cl
         }
     }
     // The personal host's personally-owned repository did show; no other did.
-    let titles: Vec<String> = raw
-        .iter()
-        .filter_map(|r| serde_json::from_slice::<Value>(&r.body).ok())
-        .filter_map(|p| p["title"].as_str().map(str::to_string))
-        .collect();
+    let titles: Vec<String> = raw.iter().filter_map(|r| r.title.clone()).collect();
     assert!(
         titles.iter().any(|t| t == "Mother · sendai · bishop"),
         "{titles:?}"
@@ -3274,18 +3254,21 @@ async fn a_decision_past_its_deadline_is_dropped_by_housekeeping() {
 /// good: the engine repairs from the retained frames (the lag is what a W12 `Gap` is).
 #[tokio::test(start_paused = true)]
 async fn a_lagged_receiver_is_repaired_from_the_retained_frames_at_the_next_tick() {
-    let relay = MockServer::start().await;
+    let transport = Arc::new(RecordingTransport::new());
     let tmp = TempDir::new().unwrap();
-    let token = tmp.path().join("relay-token");
-    std::fs::write(&token, "fake-relay-token\n").unwrap();
     let cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(token),
         state_dir: Some(tmp.path().join("push")),
         ..Default::default()
     };
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    let engine = PushEngine::new(source, "tokyo".into(), None).unwrap();
+    let engine = PushEngine::with_sender(
+        source,
+        "tokyo".into(),
+        None,
+        transport.clone(),
+        SenderInfo::default(),
+    )
+    .unwrap();
     let (tx, mut reply_rx) = mpsc::unbounded_channel();
     let registration = ClientMsg::RegisterPush {
         apns_token: token_a(),
@@ -3637,17 +3620,19 @@ async fn turning_enabled_off_in_the_config_stops_pushes_without_a_restart_and_ba
 // ── a token Apple says is dead ───────────────────────────────────────────────
 
 async fn rig_answering(status: u16, reason: &str) -> Rig {
-    let rig = Rig::build(None, None, |_| {}).await;
-    rig.mount(
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"apns_status": status, "apns_reason": reason})),
-        None,
-    )
-    .await;
+    let rig = Rig::build(None, |_| {}).await;
+    // The class the sender gives Apple's answer (`apns::classify`).
+    let class = match (status, reason) {
+        (200, _) => PushResultClass::Delivered,
+        (410, _) | (400, "BadDeviceToken" | "DeviceTokenNotForTopic") => PushResultClass::DeadToken,
+        (403, "InvalidProviderToken") => PushResultClass::CredentialsRefused,
+        _ => PushResultClass::Rejected,
+    };
+    rig.script(vec![result(class, Some(status), Some(reason)); 20]);
     rig
 }
 
-/// Two jobs three minutes apart: how many pushes reach the relay, and the rig.
+/// Two jobs three minutes apart: how many pushes reach Apple, and the rig.
 async fn two_jobs_pushed(mut rig: Rig) -> (usize, Rig) {
     let t0 = base();
     rig.register("dev-1", &token_a());
@@ -3701,11 +3686,13 @@ async fn a_410_unregistered_token_is_dropped_so_nothing_more_is_sent_until_the_p
 async fn a_400_bad_device_token_is_dropped_too_but_other_refusals_keep_the_registration() {
     let (posts, _rig) = two_jobs_pushed(rig_answering(400, "BadDeviceToken").await).await;
     assert_eq!(posts, 1, "BadDeviceToken drops the token");
+    // A token made for another app can never work for this topic: the sender
+    // classes it dead too (P1a), so it is dropped, not retried.
+    let (posts, _rig) = two_jobs_pushed(rig_answering(400, "DeviceTokenNotForTopic").await).await;
+    assert_eq!(posts, 1, "DeviceTokenNotForTopic drops the token");
 
     for (status, reason) in [
         (400, "PayloadTooLarge"),
-        // The token is fine for another app; only this topic is wrong.
-        (400, "DeviceTokenNotForTopic"),
         (403, "InvalidProviderToken"),
         (429, "TooManyRequests"),
     ] {
@@ -4059,4 +4046,274 @@ async fn each_device_gets_the_flag_it_registered_with() {
     assert_eq!((with.len(), without.len()), (1, 1));
     assert_mutable_content(&with, true, "the device with the extension");
     assert_mutable_content(&without, false, "the device without it");
+}
+
+// ── the same engine over the real sender, against the loopback fake Apple ────
+//
+// What reaches Apple: path, headers and body, with the JWT's signature checked.
+// (The vocabulary of `RelayRequest` is asserted above; this is its wire form.)
+
+fn devices_on_disk(rig: &Rig) -> nostromo::push::devices::DeviceStore {
+    nostromo::push::devices::DeviceStore::load(rig.state_dir().join("devices.json"))
+}
+
+#[tokio::test]
+async fn a_mother_job_reaches_apple_with_the_headers_and_body_the_relay_used_to_build() {
+    let mut rig = Rig::on_fake_apns().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine
+        .ingest(jobs_frame(Some("kobe"), vec![awaiting("3f9a1c2e", t0)]), t0);
+    rig.engine.step_at(t0).await;
+    rig.engine.step_at(t0 + secs(120)).await;
+
+    let seen = rig.fake().sandbox.requests();
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert_eq!(rig.fake().production.request_count(), 0);
+    let r = &seen[0];
+    assert_eq!(r.method, "POST");
+    assert_eq!(r.path, format!("/3/device/{}", token_a()));
+    assert!(r.jwt_signature_ok, "signed with the key");
+    assert_eq!(r.header("apns-topic"), fake_apns::TOPIC);
+    assert_eq!(r.header("apns-push-type"), "alert");
+    assert_eq!(r.header("apns-priority"), "10");
+    assert_eq!(
+        r.header("apns-expiration"),
+        (t0 + secs(120) + Duration::hours(4))
+            .timestamp()
+            .to_string()
+    );
+    let item = r.header("apns-collapse-id").to_string();
+    assert!(is_hex(&item, 16), "an opaque random item ref: {item}");
+    let aps = &r.body["aps"];
+    assert_eq!(aps["alert"]["title"], "Mother · kobe");
+    assert_eq!(aps["alert"]["body"], "Job 3f9a1c2e asked a question");
+    assert_eq!(aps["thread-id"], "kobe");
+    assert_eq!(aps["category"], "nostromo.mother");
+    assert_eq!(aps["interruption-level"], "active");
+    assert_eq!(aps["sound"], "default");
+    assert_eq!(aps["badge"], 1);
+    assert!(aps.get("mutable-content").is_none());
+    assert_eq!(r.body["item"], item.as_str());
+    assert_eq!(r.body["kind"], "mother");
+    assert_eq!(r.body["host"], "kobe");
+    assert_eq!(r.body["ref"], "Job 3f9a1c2e");
+    assert_eq!(keys(&r.body), set(&["aps", "item", "kind", "host", "ref"]));
+    assert_eq!(
+        devices_on_disk(&rig).get("dev-1").unwrap().last_result,
+        Some(PushResultClass::Delivered)
+    );
+}
+
+#[tokio::test]
+async fn a_decision_reaches_apple_time_sensitive_and_expiring_at_its_deadline() {
+    let mut rig = Rig::on_fake_apns().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    let deadline = t0 + secs(300);
+    rig.engine.ingest(
+        decision_frame(
+            Some("kobe"),
+            "req-1",
+            Some(deadline),
+            Some(AgentClass::Claudia),
+            Some(Presence::Active),
+        ),
+        t0,
+    );
+    rig.engine.step_at(t0).await;
+    rig.engine.step_at(t0 + secs(30)).await;
+    let seen = rig.fake().sandbox.requests();
+    assert_eq!(seen.len(), 1);
+    let r = &seen[0];
+    assert_eq!(
+        r.header("apns-expiration"),
+        deadline.timestamp().to_string()
+    );
+    assert_eq!(r.body["aps"]["interruption-level"], "time-sensitive");
+    assert_eq!(r.body["aps"]["alert"]["title"], "Decision · kobe");
+    assert_eq!(r.body["kind"], "decision");
+    assert!(r.body.get("ref").is_none(), "a decision has no reference");
+}
+
+#[tokio::test]
+async fn a_replacement_uses_the_same_collapse_id_and_a_badge_only_push_is_priority_5() {
+    let mut rig = Rig::on_fake_apns().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine
+        .ingest(jobs_frame(Some("kobe"), vec![awaiting("3f9a1c2e", t0)]), t0);
+    rig.engine.step_at(t0).await;
+    rig.engine.step_at(t0 + secs(120)).await;
+    rig.engine.ingest(
+        jobs_frame(Some("kobe"), vec![running("3f9a1c2e")]),
+        t0 + secs(150),
+    );
+    rig.engine.step_at(t0 + secs(150)).await;
+    let seen = rig.fake().sandbox.requests();
+    assert_eq!(seen.len(), 2, "{seen:#?}");
+    assert_eq!(
+        seen[1].header("apns-collapse-id"),
+        seen[0].header("apns-collapse-id"),
+        "replaces in place"
+    );
+    assert_eq!(seen[1].body["aps"]["interruption-level"], "passive");
+    assert!(seen[1].body["aps"].get("sound").is_none(), "no sound");
+    assert_eq!(seen[1].body["resolved"], true);
+    assert_eq!(seen[1].header("apns-priority"), "10");
+
+    // An item that never had a notification leaves as a badge-only push.
+    let mut quiet = Rig::on_fake_apns().await;
+    quiet.register("dev-1", &token_a());
+    quiet.engine.ingest(
+        jobs_frame(Some("kobe"), vec![awaiting("3f9a1c2e", t0 - secs(3600))]),
+        t0,
+    );
+    quiet.engine.step_at(t0).await;
+    quiet
+        .engine
+        .ingest(jobs_frame(Some("kobe"), vec![]), t0 + secs(4000));
+    quiet.engine.step_at(t0 + secs(4000)).await;
+    let seen = quiet.fake().sandbox.requests();
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert_eq!(seen[0].header("apns-priority"), "5");
+    assert!(seen[0].body["aps"].get("alert").is_none(), "no text");
+    assert_eq!(seen[0].body["aps"]["badge"], 0);
+}
+
+#[tokio::test]
+async fn a_dead_token_is_forgotten_with_its_schedule_and_the_result_is_kept() {
+    let mut rig = Rig::on_fake_apns().await;
+    rig.fake()
+        .sandbox
+        .script(vec![fake_apns::refuse(410, "Unregistered")]);
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine.ingest(
+        jobs_frame(
+            Some("kobe"),
+            vec![
+                awaiting("aaaa0001", t0),
+                awaiting("aaaa0002", t0 + secs(300)),
+            ],
+        ),
+        t0,
+    );
+    for t in [0, 120, 300, 420, 600] {
+        rig.engine.step_at(t0 + secs(t)).await;
+    }
+    assert_eq!(
+        rig.fake().sandbox.request_count(),
+        1,
+        "nothing more goes to a dead token"
+    );
+    let device = devices_on_disk(&rig).get("dev-1").cloned().unwrap();
+    assert_eq!(device.apns_token, "", "the token is forgotten");
+    assert_eq!(device.last_result, Some(PushResultClass::DeadToken));
+    assert_eq!(
+        rig.sent_log("dev-1")[0].outcome,
+        PushOutcome::RejectedByApple
+    );
+}
+
+#[tokio::test]
+async fn the_environment_a_probe_proved_is_saved_and_used_from_then_on() {
+    let mut rig = Rig::on_fake_apns().await;
+    // The phone said sandbox; Apple says that token is not a sandbox one.
+    rig.fake()
+        .sandbox
+        .script(vec![fake_apns::refuse(400, "BadDeviceToken")]);
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine.ingest(
+        jobs_frame(
+            Some("kobe"),
+            vec![
+                awaiting("aaaa0001", t0),
+                awaiting("aaaa0002", t0 + secs(300)),
+            ],
+        ),
+        t0,
+    );
+    rig.engine.step_at(t0).await;
+    rig.engine.step_at(t0 + secs(120)).await;
+    assert_eq!(rig.fake().sandbox.request_count(), 1);
+    assert_eq!(rig.fake().production.request_count(), 1, "one probe");
+    let device = devices_on_disk(&rig).get("dev-1").cloned().unwrap();
+    assert_eq!(device.environment, PushEnvironment::Sandbox, "as reported");
+    assert_eq!(device.env_confirmed, Some(PushEnvironment::Production));
+    assert_eq!(device.last_result, Some(PushResultClass::Delivered));
+    assert_eq!(device.apns_token, token_a(), "the token is not dead");
+
+    rig.engine.step_at(t0 + secs(300)).await;
+    rig.engine.step_at(t0 + secs(420)).await;
+    assert_eq!(rig.fake().sandbox.request_count(), 1, "no second probe");
+    assert_eq!(rig.fake().production.request_count(), 2);
+}
+
+#[tokio::test]
+async fn refused_credentials_and_a_cooldown_log_relay_unreachable_with_no_request() {
+    for (answer, class) in [
+        (
+            fake_apns::refuse(403, "InvalidProviderToken"),
+            PushResultClass::CredentialsRefused,
+        ),
+        (
+            fake_apns::Answer::Status(503, None),
+            PushResultClass::Unreachable,
+        ),
+    ] {
+        let mut rig = Rig::on_fake_apns().await;
+        rig.fake().sandbox.script(vec![answer]);
+        let t0 = base();
+        rig.register("dev-1", &token_a());
+        rig.start(&["kobe"], t0).await;
+        rig.engine.ingest(
+            jobs_frame(
+                Some("kobe"),
+                vec![
+                    awaiting("aaaa0001", t0),
+                    awaiting("aaaa0002", t0 + secs(300)),
+                ],
+            ),
+            t0,
+        );
+        rig.engine.step_at(t0).await;
+        rig.engine.step_at(t0 + secs(120)).await;
+        assert_eq!(rig.fake().sandbox.request_count(), 1, "{class:?}");
+        assert_eq!(
+            devices_on_disk(&rig).get("dev-1").unwrap().last_result,
+            Some(class)
+        );
+
+        // The next job inside the pause: the clock has not moved.
+        rig.engine.step_at(t0 + secs(300)).await;
+        rig.engine.step_at(t0 + secs(420)).await;
+        assert_eq!(
+            rig.fake().sandbox.request_count(),
+            1,
+            "{class:?}: no request while paused"
+        );
+        let log = rig.sent_log("dev-1");
+        assert_eq!(log.len(), 2, "{class:?}: {log:?}");
+        assert!(
+            log.iter()
+                .all(|e| e.outcome == PushOutcome::RelayUnreachable),
+            "{class:?}: {log:?}"
+        );
+        let last = devices_on_disk(&rig).get("dev-1").unwrap().last_result;
+        assert_eq!(
+            last,
+            Some(if class == PushResultClass::CredentialsRefused {
+                PushResultClass::CredentialsRefused
+            } else {
+                PushResultClass::CoolingDown
+            })
+        );
+    }
 }

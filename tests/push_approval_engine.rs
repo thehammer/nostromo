@@ -1,6 +1,6 @@
 //! Device approvals slice 2b: the push engine's `Approval` kind, end to end, in process.
 //!
-//! A real `PushEngine` against a `wiremock` relay, on a fabricated clock, driven the
+//! A real `PushEngine` over a recording transport, on a fabricated clock, driven the
 //! way `tests/push_engine.rs` drives it: `ingest(frame, now)` is what the broadcast
 //! channel delivers, `step_at(now)` plans AND sends, a paired phone's verbs go through
 //! `dispatch`. Nothing touches AWS, Apple or a real token.
@@ -36,19 +36,33 @@ use nostromo::config::PushConfig;
 use nostromo::ipc::peer::PeerTrust;
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
 use nostromo::mother::MotherJob;
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::vocab::{conforms, VocabContext};
 use nostromo::push::wire::{
     AgentClass, HostClass, PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs,
     PushSentEntry, PushWaitingItem, QuietHours,
 };
+use nostromo::push::SenderInfo;
 use nostromo::push::{
     ApprovalEligibility, ConfigSource, Dispatched, PushEngine, APPROVAL_SEED_WINDOW,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the engine handed to Apple, as the JSON of its request.
+struct Sent {
+    body: Vec<u8>,
+}
+
+fn received(t: &RecordingTransport) -> Vec<Sent> {
+    t.sent()
+        .iter()
+        .map(|r| Sent {
+            body: serde_json::to_vec(r).unwrap(),
+        })
+        .collect()
+}
 
 // ── time ─────────────────────────────────────────────────────────────────────
 
@@ -100,10 +114,6 @@ fn approvals() -> PushCapabilities {
         approvals: true,
         ..Default::default()
     }
-}
-
-fn ok_response() -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200}))
 }
 
 // ── the eligibility the primary would inject, as a test double ───────────────
@@ -207,7 +217,7 @@ impl ApprovalEligibility for Eligibility {
 // ── the rig ──────────────────────────────────────────────────────────────────
 
 struct Rig {
-    relay: MockServer,
+    relay: Arc<RecordingTransport>,
     engine: Arc<PushEngine>,
     elig: Arc<Eligibility>,
     tmp: TempDir,
@@ -232,18 +242,9 @@ impl Rig {
     }
 
     async fn build(inject: bool, edit: impl FnOnce(&mut PushConfig)) -> Self {
-        let relay = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/push"))
-            .respond_with(ok_response())
-            .mount(&relay)
-            .await;
+        let relay = Arc::new(RecordingTransport::new());
         let tmp = TempDir::new().unwrap();
-        let token = tmp.path().join("relay-token");
-        std::fs::write(&token, "fake-relay-token\n").unwrap();
         let mut cfg = PushConfig {
-            relay_url: Some(relay.uri()),
-            relay_token_path: Some(token),
             state_dir: Some(tmp.path().join("push")),
             ..Default::default()
         };
@@ -252,7 +253,14 @@ impl Rig {
         edit(&mut cfg);
         let cfg = Arc::new(Mutex::new(cfg));
         let source: ConfigSource = Arc::new(move || cfg.lock().unwrap().clone());
-        let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            relay.clone(),
+            SenderInfo::default(),
+        )
+        .expect("an engine");
         let elig = Arc::new(Eligibility::default());
         if inject {
             engine.set_approval_eligibility(Arc::clone(&elig) as Arc<dyn ApprovalEligibility>);
@@ -366,10 +374,7 @@ impl Rig {
     // ── what reached the relay ───────────────────────────────────────────────
 
     async fn posts(&self) -> Vec<Value> {
-        self.relay
-            .received_requests()
-            .await
-            .unwrap_or_default()
+        received(&self.relay)
             .iter()
             .map(|r| serde_json::from_slice(&r.body).expect("a JSON body"))
             .collect()

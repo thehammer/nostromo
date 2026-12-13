@@ -132,6 +132,17 @@ pub fn host_label(host: &str) -> &str {
     }
 }
 
+/// The title of the fixed notification `nostromo push test` sends.
+pub const TEST_TITLE: &str = "Nostromo test";
+
+/// The test notification's text: a fixed title and the host's name.
+pub fn render_test(host: &str) -> Rendered {
+    Rendered {
+        title: TEST_TITLE.to_string(),
+        body: host_label(host).to_string(),
+    }
+}
+
 /// The repository name a notification may show for an item on `host`: only on
 /// a personal host, only when the owner is known and is not a work owner (an
 /// unknown owner counts as one), and only if the name has the allowed shape.

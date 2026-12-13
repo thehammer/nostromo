@@ -3,12 +3,13 @@
 //! The engine watches everything the primary sees (its own frames and every
 //! satellite's), derives what is waiting on the operator ([`items`]), decides
 //! when each device is told ([`schedule`], a pure state machine), renders the
-//! text from a closed vocabulary ([`vocab`]) and hands it to a stateless relay
-//! ([`publisher`]) that talks to Apple. Satellites send nothing to the relay.
+//! text from a closed vocabulary ([`vocab`]) and sends it straight to Apple
+//! ([`apns`], through [`transport`]). Satellites send nothing to Apple.
 //!
-//! No text a worker, an agent, a person or GitHub wrote ever reaches a relay
-//! request: see [`vocab`] and [`items`].
+//! No text a worker, an agent, a person or GitHub wrote ever reaches a
+//! notification: see [`vocab`] and [`items`].
 
+pub mod admin;
 pub mod apns;
 pub mod apns_jwt;
 pub mod apns_key;
@@ -20,6 +21,7 @@ pub mod owner;
 pub mod publisher;
 pub mod schedule;
 pub mod sent_log;
+pub mod transport;
 pub mod vocab;
 pub mod wire;
 
@@ -44,13 +46,14 @@ use items::{
     approval_item, decision_item, job_waits, mother_items, review_items, ApprovalFacts,
     DecisionFacts, Detail, ItemKey, Waiting,
 };
-use publisher::{Delivery, InterruptionLevel, Publisher, PushType, RelayData, RelayRequest};
+use publisher::{Delivery, InterruptionLevel, PushType, RelayData, RelayRequest};
 use schedule::{enabled_waiting, DeviceSchedule, Effect, ScheduleCfg};
 use sent_log::{SentLine, SentLog};
+use transport::PushTransport;
 use vocab::{render_alert, render_summary, render_withdrawal, RenderContext, Rendered};
 use wire::{
-    HostClass, PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs, PushStatusBody,
-    PushWaitingItem,
+    HostClass, PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs,
+    PushResultClass, PushStatusBody, PushWaitingItem,
 };
 
 /// Advertised in `Welcome.features` by a primary that runs the engine.
@@ -266,7 +269,9 @@ struct Outgoing {
 
 pub struct PushEngine {
     config: ConfigSource,
-    publisher: Publisher,
+    transport: Arc<dyn PushTransport>,
+    /// What `push status` names about the sender: never the key itself.
+    info: SenderInfo,
     registry: Option<Arc<DeviceRegistry>>,
     local_host: String,
     /// The daemon's sensitive-tag registry, for `PushDetail` (W16). Empty until set.
@@ -274,35 +279,161 @@ pub struct PushEngine {
     /// Who may answer an approval (device approvals slice 2). Unset: nobody.
     eligibility: Mutex<Option<Arc<dyn ApprovalEligibility>>>,
     state: Mutex<State>,
-    /// Serialises sends, so a notification and its replacement reach the relay
+    /// Serialises sends, so a notification and its replacement reach Apple
     /// in the order they were decided.
     gate: tokio::sync::Mutex<()>,
+    /// When each device was last sent a test (`nostromo push test`).
+    last_test: Mutex<BTreeMap<String, DateTime<Utc>>>,
 }
 
+/// What the sender is signed in as, for `push status`: the Key ID only as its
+/// fingerprint.
+#[derive(Debug, Clone, Default)]
+pub struct SenderInfo {
+    pub key_id_fp: String,
+    pub team_id: String,
+    pub topic: String,
+}
+
+/// Why the engine is not running. The words are what `push status` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOff {
+    /// `[push] enabled = false`.
+    Disabled,
+    /// No `[push.apns]` (and no `relay_url`).
+    NotConfigured,
+    /// No `[push.apns]`, but the removed `relay_url` is set.
+    RelayRemoved,
+    Key(apns_key::KeyProblem),
+}
+
+impl PushOff {
+    /// The word on the wire and in `push status`.
+    pub fn word(self) -> String {
+        match self {
+            Self::Disabled => "disabled".to_string(),
+            Self::NotConfigured => "not_configured".to_string(),
+            Self::RelayRemoved => "relay_removed".to_string(),
+            Self::Key(p) => serde_json::to_value(p)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The one fixed line logged at start; none for a plain off switch or an
+    /// unconfigured table, which are not problems.
+    pub fn line(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled | Self::NotConfigured => None,
+            Self::RelayRemoved => Some("push: relay mode was removed; configure [push.apns]"),
+            Self::Key(p) => Some(p.line()),
+        }
+    }
+}
+
+/// Logged once when both the removed `relay_url` and `[push.apns]` are set.
+pub const RELAY_URL_IGNORED_LINE: &str = "push: relay_url is ignored; sending direct to Apple";
+
 impl PushEngine {
-    /// The engine, or `None` when `[push]` is absent, disabled, or names no relay.
+    /// The engine, or `None` (with its one line logged) when it cannot run.
     pub fn new(
         config: ConfigSource,
         local_host: String,
         registry: Option<Arc<DeviceRegistry>>,
     ) -> Option<Arc<Self>> {
+        match Self::start(config, local_host, registry) {
+            Ok(engine) => Some(engine),
+            Err(off) => {
+                if let Some(line) = off.line() {
+                    warn!("{line}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Build the engine from `[push]` and `[push.apns]`: validate the config,
+    /// load the key and make the sender for Apple's two hosts.
+    pub fn start(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+    ) -> Result<Arc<Self>, PushOff> {
         let cfg = config();
-        let relay_url = cfg.relay_url.clone().filter(|u| !u.trim().is_empty())?;
         if !cfg.enabled {
+            return Err(PushOff::Disabled);
+        }
+        let has_relay = cfg
+            .relay_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let resolved = match cfg.resolved_apns() {
+            None if has_relay => return Err(PushOff::RelayRemoved),
+            None => return Err(PushOff::NotConfigured),
+            Some(r) => r.map_err(PushOff::Key)?,
+        };
+        let key = apns_key::load_key(&resolved.key_path, apns_key::current_euid())
+            .map_err(PushOff::Key)?
+            .with_ids(&resolved.key_id, &resolved.team_id);
+        let sender = apns::ApnsSender::new(
+            key,
+            resolved.topic.clone(),
+            apns::ApnsEndpoints::apple(),
+            Arc::new(apns_jwt::SystemClock),
+            Arc::new(apns::RandomJitter),
+        )
+        .map_err(|_| PushOff::Key(apns_key::KeyProblem::ConfigIncomplete))?;
+        if has_relay {
+            warn!("{RELAY_URL_IGNORED_LINE}");
+        }
+        let info = SenderInfo {
+            key_id_fp: apns_key::key_id_fingerprint(&resolved.key_id),
+            team_id: resolved.team_id,
+            topic: resolved.topic,
+        };
+        Ok(Self::build(
+            config,
+            local_host,
+            registry,
+            Arc::new(sender),
+            info,
+        ))
+    }
+
+    /// An engine over any transport: the loopback fake or a recording one. `None`
+    /// when `[push]` is disabled.
+    #[cfg(feature = "test-support")]
+    pub fn with_sender(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+        transport: Arc<dyn PushTransport>,
+        info: SenderInfo,
+    ) -> Option<Arc<Self>> {
+        if !config().enabled {
             return None;
         }
+        Some(Self::build(config, local_host, registry, transport, info))
+    }
+
+    fn build(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+        transport: Arc<dyn PushTransport>,
+        info: SenderInfo,
+    ) -> Arc<Self> {
+        let cfg = config();
         let home = dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let state_dir = cfg
             .state_dir
             .clone()
             .unwrap_or_else(|| home.join(".nostromo").join("push"));
-        let token_path = cfg
-            .relay_token_path
-            .clone()
-            .unwrap_or_else(|| home.join(".nostromo").join("push-relay-token"));
         let now = Utc::now();
-        Some(Arc::new(Self {
-            publisher: Publisher::new(&relay_url, token_path),
+        Arc::new(Self {
+            transport,
+            info,
             config,
             registry,
             local_host,
@@ -333,7 +464,8 @@ impl PushEngine {
                 last_prune: now,
             }),
             gate: tokio::sync::Mutex::new(()),
-        }))
+            last_test: Mutex::new(BTreeMap::new()),
+        })
     }
 
     /// Use the daemon's sensitive-tag registry when deciding whether an item's
@@ -1077,55 +1209,97 @@ impl PushEngine {
     async fn deliver(&self, sends: Vec<Outgoing>, now: DateTime<Utc>) {
         let _gate = self.gate.lock().await;
         for send in sends {
-            let delivery = self.publisher.send(&send.request).await;
-            let mut st = self.state.lock().unwrap();
-            if let Delivery::Rejected { status, reason } = &delivery {
-                if token_is_dead(*status, reason.as_deref()) {
-                    match st
-                        .devices
-                        .forget_dead_token(&send.push_id, &send.request.apns_token)
-                    {
-                        Ok(Some(id)) => {
-                            warn!(device = %id, "apns refused a token as dead; waiting for a new one");
-                            st.schedules.remove(&id);
-                        }
-                        Ok(None) => {}
-                        Err(e) => warn!("dead token not cleared: {e:#}"),
-                    }
-                }
-            }
-            let outcome = |ok: PushOutcome| match &delivery {
-                Delivery::Delivered => ok,
-                Delivery::Rejected { .. } => PushOutcome::RejectedByApple,
-                Delivery::Unreachable => PushOutcome::RelayUnreachable,
-            };
-            match send.log {
-                Some((kind, host, title, body, ok)) => st.sent.append(
-                    SentLine {
-                        ts: now,
-                        push_id: send.push_id,
-                        kind,
-                        host,
-                        title,
-                        body,
-                        outcome: outcome(ok),
-                    },
-                    now,
-                ),
-                None => {
-                    st.sent
-                        .note_status(&send.push_id, outcome(PushOutcome::DeliveredToApple), now)
-                }
-            }
+            self.deliver_one(send, now).await;
         }
+    }
+
+    /// One send and its log line, with the gate held by the caller. `None` when
+    /// the device was removed first.
+    async fn deliver_one(&self, send: Outgoing, now: DateTime<Utc>) -> Option<apns::SendResult> {
+        let device = {
+            let st = self.state.lock().unwrap();
+            let found = st
+                .devices
+                .iter()
+                .find(|d| d.push_id == send.push_id)
+                .cloned();
+            found
+        };
+        let Some(device) = device else {
+            debug!("push: a device was removed before its notification was sent");
+            return None;
+        };
+        if device.apns_token.is_empty() {
+            // Apple dropped the token: no request is made and nothing is logged
+            // as sent; the device's last result says why.
+            let result = apns::SendResult {
+                class: PushResultClass::NoToken,
+                status: None,
+                reason: None,
+                env_used: device.environment,
+                env_confirmed: None,
+            };
+            let mut st = self.state.lock().unwrap();
+            record_result(&mut st, &send, &result);
+            return Some(result);
+        }
+        let result = self.transport.send(&send.request, &device).await;
+        let mut st = self.state.lock().unwrap();
+        record_result(&mut st, &send, &result);
+        let delivery = Delivery::from(result.clone());
+        // `RelayUnreachable` keeps its wire word; it now means "Apple not reached".
+        let outcome = |ok: PushOutcome| match &delivery {
+            Delivery::Delivered => ok,
+            Delivery::Rejected { .. } => PushOutcome::RejectedByApple,
+            Delivery::Unreachable => PushOutcome::RelayUnreachable,
+        };
+        match send.log {
+            Some((kind, host, title, body, ok)) => st.sent.append(
+                SentLine {
+                    ts: now,
+                    push_id: send.push_id,
+                    kind,
+                    host,
+                    title,
+                    body,
+                    outcome: outcome(ok),
+                },
+                now,
+            ),
+            None => st
+                .sent
+                .note_status(&send.push_id, outcome(PushOutcome::DeliveredToApple), now),
+        }
+        Some(result)
     }
 }
 
-/// Whether Apple's answer means the token will never work again: `410` (the app
-/// was uninstalled, `Unregistered`) or `400 BadDeviceToken`. Anything else
-/// (payload, topic, throttling) is not the token's fault.
-fn token_is_dead(status: u16, reason: Option<&str>) -> bool {
-    status == 410 || (status == 400 && reason == Some("BadDeviceToken"))
+/// What a send's result does to the device record: the environment a probe
+/// proved, how the send ended, and a dead token forgotten (with its schedule).
+fn record_result(st: &mut State, send: &Outgoing, result: &apns::SendResult) {
+    let token = &send.request.apns_token;
+    if let Some(env) = result.env_confirmed {
+        if let Err(e) = st.devices.set_env_confirmed(&send.push_id, token, env) {
+            warn!("push environment not saved: {e:#}");
+        }
+    }
+    // Before a dead token is forgotten, while it is still the current one.
+    if let Err(e) = st
+        .devices
+        .set_last_result(&send.push_id, token, result.class)
+    {
+        warn!("push result not saved: {e:#}");
+    }
+    if result.class == PushResultClass::DeadToken {
+        match st.devices.forget_dead_token(&send.push_id, token) {
+            Ok(Some(id)) => {
+                warn!(device = %id, "apns refused a token as dead; waiting for a new one");
+                st.schedules.remove(&id);
+            }
+            Ok(None) => {}
+            Err(e) => warn!("dead token not cleared: {e:#}"),
+        }
+    }
 }
 
 /// How long Apple holds an approval alert: the broker's own timeout.
@@ -1545,13 +1719,22 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
-    fn pc(url: &str, dir: &Path) -> PushConfig {
+    fn pc(dir: &Path) -> PushConfig {
         PushConfig {
-            relay_url: Some(url.to_string()),
-            relay_token_path: Some(dir.join("token")),
             state_dir: Some(dir.join("push")),
             ..Default::default()
         }
+    }
+
+    /// An engine that sends nowhere: the recording transport.
+    fn test_engine(source: ConfigSource) -> Option<Arc<PushEngine>> {
+        PushEngine::with_sender(
+            source,
+            "local".into(),
+            None,
+            Arc::new(transport::RecordingTransport::new()),
+            SenderInfo::default(),
+        )
     }
 
     fn decision_frame(request_id: &str) -> ServerMsg {
@@ -1576,9 +1759,8 @@ mod tests {
     #[test]
     fn a_flood_of_decisions_never_holds_more_texts_than_the_per_host_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = pc("http://127.0.0.1:9", dir.path());
-        let engine =
-            PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
         for i in 0..MAX_DECISIONS_PER_HOST * 3 {
             engine.ingest(decision_frame(&format!("r{i}")), Utc::now());
         }
@@ -1590,9 +1772,8 @@ mod tests {
     #[test]
     fn a_resolved_decision_loses_its_text_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = pc("http://127.0.0.1:9", dir.path());
-        let engine =
-            PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
         engine.ingest(decision_frame("r1"), Utc::now());
         assert_eq!(engine.state.lock().unwrap().texts.len(), 1);
         engine.ingest(
@@ -1611,7 +1792,7 @@ mod tests {
     #[tokio::test]
     async fn the_config_is_never_read_while_the_state_lock_is_held() {
         let dir = tempfile::tempdir().unwrap();
-        let base = pc("http://127.0.0.1:9", dir.path());
+        let base = pc(dir.path());
         let engine_cell: Arc<OnceLock<std::sync::Weak<PushEngine>>> = Arc::new(OnceLock::new());
         let held = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1632,7 +1813,7 @@ mod tests {
                 base.clone()
             })
         };
-        let engine = PushEngine::new(source, "local".into(), None).expect("an enabled engine");
+        let engine = test_engine(source).expect("an enabled engine");
         engine_cell.set(Arc::downgrade(&engine)).unwrap();
 
         engine.step_at(Utc::now()).await;
@@ -1648,7 +1829,7 @@ mod tests {
     #[test]
     fn a_config_that_stops_parsing_keeps_the_last_good_table_and_a_fixed_one_is_picked_up() {
         let dir = tempfile::tempdir().unwrap();
-        let startup = pc("http://relay.example", dir.path());
+        let startup = pc(dir.path());
         let answers: Arc<Mutex<Vec<anyhow::Result<Option<PushConfig>>>>> =
             Arc::new(Mutex::new(vec![
                 Err(anyhow::anyhow!("expected `=` at line 3")),
@@ -1683,14 +1864,10 @@ mod tests {
         let loads = Arc::new(AtomicUsize::new(0));
         let source = {
             let loads = Arc::clone(&loads);
-            config_reloading(
-                pc("http://relay.example", dir.path()),
-                Duration::from_secs(3600),
-                move || {
-                    loads.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                },
-            )
+            config_reloading(pc(dir.path()), Duration::from_secs(3600), move || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
         };
         for _ in 0..5 {
             source();

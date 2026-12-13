@@ -1,15 +1,9 @@
-//! The request to the relay (W13): one `POST {relay_url}/push` per notification,
-//! 5 s timeout, **no retry and no queue**.
-//!
-//! The body's types are the vocabulary of what may leave this machine: there is
-//! no `background` push type, no free-text field, and a `data` object of exactly
-//! the five keys the relay accepts.
+//! The closed vocabulary of one notification (W13): the types of what may leave
+//! this machine for Apple. There is no `background` push type, no free-text
+//! field, and a `data` object of exactly the five keys the app reads.
+//! [`crate::push::apns`] turns one into Apple's request; there is no relay.
 
-use std::path::PathBuf;
-use std::time::Duration;
-
-use serde::{Deserialize, Serialize};
-use tracing::warn;
+use serde::Serialize;
 
 use crate::push::wire::PushEnvironment;
 
@@ -46,7 +40,7 @@ pub struct RelayData {
     pub resolved: Option<bool>,
 }
 
-/// The relay's request body. The relay mirrors it with `deny_unknown_fields`.
+/// One notification to one device, before it becomes Apple's request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RelayRequest {
     pub push_id: String,
@@ -64,7 +58,7 @@ pub struct RelayRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     pub badge: u32,
-    /// Sets `aps.mutable-content`, for W16's extension; `false` in W13.
+    /// Sets `aps.mutable-content`, for W16's extension.
     pub mutable_content: bool,
     pub data: RelayData,
 }
@@ -74,78 +68,8 @@ pub struct RelayRequest {
 pub enum Delivery {
     /// Apple accepted it.
     Delivered,
-    /// The relay answered and Apple refused (`apns_status`, `apns_reason`).
+    /// Apple answered and refused (its status and closed `reason` word).
     Rejected { status: u16, reason: Option<String> },
-    /// The relay could not be reached or did not answer properly.
+    /// Apple was not reached: unreachable, cooling down, credentials refused or fused.
     Unreachable,
-}
-
-#[derive(Debug, Deserialize)]
-struct RelayResponse {
-    apns_status: u16,
-    #[serde(default)]
-    apns_reason: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Publisher {
-    client: reqwest::Client,
-    url: String,
-    token_path: PathBuf,
-}
-
-impl Publisher {
-    pub fn new(relay_url: &str, token_path: PathBuf) -> Self {
-        Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap_or_default(),
-            url: format!("{}/push", relay_url.trim_end_matches('/')),
-            token_path,
-        }
-    }
-
-    /// Send one notification. No retry: the next change of state is the retry.
-    /// Logs the outcome class only, never a token, title or body.
-    pub async fn send(&self, request: &RelayRequest) -> Delivery {
-        // Read on every send, so rotating the token needs no restart.
-        let token = match std::fs::read_to_string(&self.token_path) {
-            Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => {
-                warn!("push relay token is missing or empty");
-                return Delivery::Unreachable;
-            }
-        };
-        let response = match self
-            .client
-            .post(&self.url)
-            .bearer_auth(token)
-            .json(request)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(timeout = e.is_timeout(), "push relay request failed");
-                return Delivery::Unreachable;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            warn!(
-                status = status.as_u16(),
-                "push relay answered with an error"
-            );
-            return Delivery::Unreachable;
-        }
-        match response.json::<RelayResponse>().await {
-            Ok(r) if r.apns_status == 200 => Delivery::Delivered,
-            Ok(r) => Delivery::Rejected {
-                status: r.apns_status,
-                reason: r.apns_reason,
-            },
-            Err(_) => Delivery::Unreachable,
-        }
-    }
 }
