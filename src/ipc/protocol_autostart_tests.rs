@@ -266,7 +266,8 @@ fn the_state_frame_survives_a_round_trip() {
                     reason: AutostartWaitReason::LowMemory
                 })
             );
-            assert_eq!(entries.len(), 2);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[2].waiting, Some(AutostartWaitReason::LowMemory));
             assert_eq!(entries[1].held, Some(AutostartHold::CrashLoop));
             assert_eq!(entries[1].failures, 3);
             assert_eq!(entries[0].last_outcome, Some(AutostartOutcome::Started));
