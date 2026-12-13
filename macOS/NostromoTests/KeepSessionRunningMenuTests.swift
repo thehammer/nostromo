@@ -292,8 +292,7 @@ final class KeepSessionRunningMenuTests: XCTestCase {
         let tabBar = makeTabBar([builtIn])
         feed(waiting: nil)
         XCTAssertNil(try row(tabBar, builtIn).autostartVisibleText)
-        builtIn.keepRunning = false
-        feed(waiting: nil)
+        feed(waiting: nil, entries: [AutostartEntry(tag: builtIn.sessionTag, eligible: true, lastOutcome: .deferredLowMemory)])
         XCTAssertNil(try row(tabBar, builtIn).autostartVisibleText)
     }
 
