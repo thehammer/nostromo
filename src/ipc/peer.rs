@@ -4449,8 +4449,9 @@ mod tests {
         // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
         // 137 with `DeviceRotateToken` (TLS token rotation).
         // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
-        assert_eq!(CLIENT_MSG_VARIANTS, 139);
-        assert_eq!(every_client_msg().len(), 139);
+        // 142 with `DeviceActDecide` and the decisions switch's two verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 142);
+        assert_eq!(every_client_msg().len(), 142);
     }
 
     #[test]
