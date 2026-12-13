@@ -113,7 +113,11 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     /// What the status label shows. Exposed for tests.
     var autostartVisibleText: String? { autostartLabel.isHidden ? nil : autostartLabel.stringValue }
     var autostartLabelForTesting: NSTextField { autostartLabel }
-    private let autostartLabel = NSTextField(labelWithString: "")
+    private let autostartLabel: NSTextField = {
+        let l = NSTextField(labelWithString: "")
+        l.isHidden = true   // built-in rows never show it
+        return l
+    }()
     private var autostartClearsPill: NSLayoutConstraint?
     private var autostartClearsAttentionDot: NSLayoutConstraint?
     /// The quiet start-problem line (opted out, deferred, failing, held), in the tooltip and help. Nil in the normal case.
@@ -436,7 +440,6 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             autostartLabel.textColor = Theme.fgMuted
             autostartLabel.lineBreakMode = .byTruncatingTail
             autostartLabel.maximumNumberOfLines = 1
-            autostartLabel.isHidden = true
             autostartLabel.translatesAutoresizingMaskIntoConstraints = false
             // Lower than the name's (250), so the line shrinks and truncates before the name does.
             autostartLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)

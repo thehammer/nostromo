@@ -308,9 +308,9 @@ final class KeepSessionRunningMenuTests: XCTestCase {
 
     // MARK: The line's place in the row
 
-    private func laidOutRow(width: CGFloat, line: String?, pill: Bool = false, attention: Bool = false) -> NavTabItem {
+    private func laidOutRow(width: CGFloat, line: String?, name: String = "A fairly long focus name here", pill: Bool = false, attention: Bool = false) -> NavTabItem {
         let f = dynamicFocus()
-        let item = NavTabItem(focus: f, label: "A fairly long focus name here", secondary: nil, indented: false)
+        let item = NavTabItem(focus: f, label: name, secondary: nil, indented: false)
         item.frame = NSRect(x: 0, y: 0, width: width, height: Theme.navItemHeight)
         item.needsAttention = attention
         if pill { item.setBadge(FocusBadge(pill: "128", detail: nil, level: .info, accessibilityLabel: "ax")) }
@@ -339,9 +339,9 @@ final class KeepSessionRunningMenuTests: XCTestCase {
     }
 
     func testAShortLineShowsInFullBesideTheName() {
-        let item = laidOutRow(width: 220, line: "Not kept running")
-        let frame = item.autostartLabelForTesting.frame
-        XCTAssertGreaterThan(frame.width, 40)
-        XCTAssertEqual(frame.minX - item.labelFrame.maxX, 6, accuracy: 1.5)
+        let item = laidOutRow(width: 220, line: "Not kept running", name: "Cody")
+        let line = item.autostartLabelForTesting
+        XCTAssertGreaterThan(line.frame.width, 40)
+        XCTAssertEqual(line.alignmentRect(forFrame: line.frame).minX - item.nameAlignmentFrame.maxX, 6, accuracy: 1)
     }
 }
