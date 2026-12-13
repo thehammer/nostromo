@@ -162,8 +162,7 @@ async fn the_request_has_the_exact_path_headers_and_the_relays_body() {
 
 #[test]
 fn the_payload_is_byte_identical_to_the_relays_for_the_same_request() {
-    // Copied from infra/push-relay/tests/handler.rs
-    // (`an_alert_carries_title_body_level_thread_sound_badge_and_the_routing_keys`).
+    // Pinned from the retired push relay's handler test (see git history of infra/push-relay).
     let expected = r#"{"aps":{"alert":{"body":"Mother finished the job","title":"Job finished"},"badge":2,"category":"nostromo.mother","interruption-level":"time-sensitive","sound":"default","thread-id":"thread-1"},"host":"sendai","item":"item-1","kind":"mother","ref":"job-42","resolved":false}"#;
     assert_eq!(payload(&request(&token(1))).to_string(), expected);
 

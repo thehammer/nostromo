@@ -61,7 +61,7 @@ class RustToolchainPinTests(unittest.TestCase):
         toml = (ROOT / "rust-toolchain.toml").read_text()
         sandbox = (ROOT / ".rwx" / "sandbox.yml").read_text()
         self.assertEqual(violations(toml, workflows, sandbox), [])
-        # Not vacuous: ci.yml (3), push-relay.yml and deep-fuzz.yml install the toolchain.
+        # Not vacuous: ci.yml (4) and deep-fuzz.yml install the toolchain.
         _, steps, _ = toolchain_versions(toml, workflows, sandbox)
         self.assertGreaterEqual(len(steps), 5)
 
