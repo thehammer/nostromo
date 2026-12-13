@@ -650,6 +650,25 @@ fn a_no_codebase_focus_and_an_opted_out_one_keep_their_flags() {
 }
 
 #[test]
+fn a_focus_opted_back_in_is_reported_as_newly_eligible() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = meta("quiet", "cody", Some(dir.path()));
+    out.keep_running = Some(false);
+    let mut book = Book::default();
+    assert!(book.upsert(&[out], &validator()).is_empty());
+
+    let back_in = meta("quiet", "cody", Some(dir.path()));
+    assert_eq!(
+        book.upsert(std::slice::from_ref(&back_in), &validator()),
+        ["quiet"]
+    );
+    assert!(
+        book.upsert(&[back_in], &validator()).is_empty(),
+        "only the change is news"
+    );
+}
+
+#[test]
 fn a_plugin_qualified_agent_is_checked_as_pushed() {
     let dir = tempfile::tempdir().unwrap();
     let mut book = Book::default();

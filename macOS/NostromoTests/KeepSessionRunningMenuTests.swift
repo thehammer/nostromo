@@ -273,6 +273,30 @@ final class KeepSessionRunningMenuTests: XCTestCase {
         try expectLine("Not started: limit of 12 reached", entry: { AutostartEntry(tag: $0.sessionTag, eligible: true, lastOutcome: .limit) }, max: 12)
     }
 
+    /// The stalled-queue report: a focus the daemon has queued but never attempted has no outcome, so the
+    /// line used to be nil and the row said nothing. It carries its own waiting reason now.
+    func testAQueuedFocusNeverAttemptedShowsWhyItWaitsInItsRow() throws {
+        try expectLine("Waiting for memory") { AutostartEntry(tag: $0.sessionTag, eligible: true, waiting: .lowMemory) }
+        try expectLine("Waiting to start: limit of 12 reached", entry: { AutostartEntry(tag: $0.sessionTag, eligible: true, waiting: .limit) }, max: 12)
+        try expectLine("Waiting to start: next in line") { AutostartEntry(tag: $0.sessionTag, eligible: true, waiting: .staggering) }
+    }
+
+    func testTheWaitingLineHasRealWidthInARowAndIsInTheTooltip() throws {
+        let f = dynamicFocus(); store.add(f)
+        let tabBar = makeTabBar([f])
+        feed(waiting: AutostartWaiting(count: 1, reason: .lowMemory),
+             entries: [AutostartEntry(tag: f.sessionTag, eligible: true, waiting: .lowMemory)])
+        let r = try row(tabBar, f)
+        let text = try XCTUnwrap(r.autostartVisibleText)
+        XCTAssertEqual(text, "Waiting for memory")
+        XCTAssertTrue(r.rowToolTip?.contains(text) == true, "\(String(describing: r.rowToolTip))")
+
+        let laid = laidOutRow(width: 220, line: text, name: "Cody")
+        XCTAssertFalse(laid.autostartLabelForTesting.isHidden)
+        XCTAssertGreaterThan(laid.autostartLabelForTesting.frame.width, 40, "drawn at a real width")
+        XCTAssertEqual(laid.autostartVisibleText, text)
+    }
+
     func testAFailingFocusShowsItInItsRow() throws {
         let expected = SessionAutostartCopy.line(outcome: .failed, failures: 1, attemptedAt: fixedNow, nextAttemptAfter: nil, max: 30, now: fixedNow)
         XCTAssertNotNil(expected)

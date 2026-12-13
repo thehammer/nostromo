@@ -17,7 +17,7 @@ public enum AutostartWaitingReason: String, Equatable, Sendable, CaseIterable {
 
 /// What caused the last attempt (`last_trigger`).
 public enum AutostartTrigger: String, Equatable, Sendable, CaseIterable {
-    case boot, notice, unknown
+    case boot, notice, sweep, unknown
 }
 
 /// What the last attempt came to (`last_outcome`).
@@ -67,10 +67,14 @@ public struct AutostartEntry: Equatable, Sendable {
     public let held: AutostartHold?
     public let failures: Int
     public let nextAttemptAfter: Date?
+    /// Why this focus is queued and has not started yet. Nil when it is not queued, and from an older
+    /// daemon, which only said how many were waiting.
+    public let waiting: AutostartWaitingReason?
 
     public init(tag: String, eligible: Bool, lastAttemptAt: Date? = nil, lastStartedAt: Date? = nil,
                 lastTrigger: AutostartTrigger? = nil, lastOutcome: AutostartOutcome? = nil,
-                held: AutostartHold? = nil, failures: Int = 0, nextAttemptAfter: Date? = nil) {
+                held: AutostartHold? = nil, failures: Int = 0, nextAttemptAfter: Date? = nil,
+                waiting: AutostartWaitingReason? = nil) {
         self.tag = tag
         self.eligible = eligible
         self.lastAttemptAt = lastAttemptAt
@@ -80,6 +84,7 @@ public struct AutostartEntry: Equatable, Sendable {
         self.held = held
         self.failures = failures
         self.nextAttemptAfter = nextAttemptAfter
+        self.waiting = waiting
     }
 }
 
@@ -130,6 +135,7 @@ public struct SessionAutostartState: Equatable, Sendable, Decodable {
         let held: String?
         let failures: Int?
         let next_attempt_after: String?
+        let waiting: String?
 
         var value: AutostartEntry {
             AutostartEntry(
@@ -140,7 +146,8 @@ public struct SessionAutostartState: Equatable, Sendable, Decodable {
                 lastOutcome: last_outcome.map { .word($0, fallback: .unknown) },
                 held: held.map { .word($0, fallback: .unknown) },
                 failures: failures ?? 0,
-                nextAttemptAfter: next_attempt_after.flatMap(Self.date))
+                nextAttemptAfter: next_attempt_after.flatMap(Self.date),
+                waiting: waiting.map { .word($0, fallback: .unknown) })
         }
 
         /// RFC 3339, with or without fractional seconds.

@@ -123,6 +123,10 @@ struct Spec<'a> {
     folder_of: Option<fn(&str) -> String>,
     /// A name per tag for the book's `view_name`.
     view_of: Option<fn(&str) -> String>,
+    /// The periodic sweep runs. Off unless a test is about it: the older
+    /// tests count starts a notice or a floor caused, which the sweep would
+    /// also cause.
+    sweep: bool,
 }
 
 impl Default for Spec<'_> {
@@ -136,6 +140,7 @@ impl Default for Spec<'_> {
             with_engine: false,
             folder_of: None,
             view_of: None,
+            sweep: false,
         }
     }
 }
@@ -254,7 +259,14 @@ impl Rig {
                 *memory.lock().unwrap()
             })
         };
-        spawn_runner(&handle, input, &mgr, Arc::new(clock.clone()), reader);
+        spawn_runner_with_sweep(
+            &handle,
+            input,
+            &mgr,
+            Arc::new(clock.clone()),
+            reader,
+            spec.sweep.then_some(SWEEP_EVERY),
+        );
 
         Rig {
             _env: env,
@@ -2002,4 +2014,178 @@ fn a_skipped_book_entry_is_logged_by_its_reason_alone() {
     assert_eq!(skipped.len(), 1, "{skipped:#?}");
     assert_eq!(field(&skipped[0], "reason"), Some("bad_cwd"));
     assert!(!skipped[0].contains("SECRET"), "{}", skipped[0]);
+}
+
+// ── 9. the queue never strands a focus, and says why each one waits ─────────
+
+fn names(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("f{i:02}")).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn twenty_two_focuses_with_memory_tight_after_some_start_each_wait_with_a_reason_and_start_when_it_clears(
+) {
+    let tags = names(22);
+    let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let rig = Rig::build(Spec {
+        tags: &refs,
+        stagger_secs: 1,
+        ..Spec::default()
+    });
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(13)).await;
+    set_memory(&rig, MemorySignal::Elevated);
+    rig.advance(secs(10)).await;
+    let started = rig.live_tags().len();
+    assert!(
+        (10..22).contains(&started),
+        "some started before the squeeze: {started}"
+    );
+
+    // Minutes later: the rest still wait, and each says why.
+    rig.advance(mins(5)).await;
+    assert_eq!(rig.live_tags().len(), started);
+    for tag in &tags[started..] {
+        let e = rig.entry(tag);
+        assert_eq!(e.waiting, Some(AutostartWaitReason::LowMemory), "{tag}");
+        assert_eq!(e.last_outcome, None, "{tag} was never attempted");
+    }
+    for tag in &tags[..started] {
+        assert_eq!(rig.entry(tag).waiting, None, "{tag} is running");
+    }
+    assert_eq!(rig.waiting().map(|w| w.count), Some((22 - started) as u32));
+
+    // Memory clears: every one starts, and nothing waits any more.
+    set_memory(&rig, MemorySignal::Normal);
+    rig.advance(mins(2)).await;
+    assert_eq!(rig.live_tags(), tags);
+    assert!(rig.waiting().is_none());
+    for tag in &tags {
+        assert_eq!(rig.entry(tag).waiting, None, "{tag}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_queued_behind_the_stagger_says_it_is_staggering() {
+    let tags = names(4);
+    let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let rig = Rig::build(Spec {
+        tags: &refs,
+        stagger_secs: 3,
+        ..Spec::default()
+    });
+    rig.handle.boot();
+    rig.settle().await;
+    assert!(rig.live("f01"));
+    assert_eq!(rig.entry("f01").waiting, None);
+    for tag in &tags[1..] {
+        assert_eq!(
+            rig.entry(tag).waiting,
+            Some(AutostartWaitReason::Staggering),
+            "{tag}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_focuses_refused_for_the_limit_are_shown_as_waiting_for_it() {
+    let tags = names(5);
+    let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+    let rig = Rig::build(Spec {
+        tags: &refs,
+        max: 3,
+        stagger_secs: 1,
+        ..Spec::default()
+    });
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(20)).await;
+    assert_eq!(rig.live_tags(), tags[..3]);
+    for tag in &tags[3..] {
+        assert_eq!(
+            rig.entry(tag).waiting,
+            Some(AutostartWaitReason::Limit),
+            "{tag}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_focus_stranded_without_a_session_or_a_trigger_is_started_by_the_sweep() {
+    let rig = Rig::build(Spec {
+        tags: &["f01", "f02", "f03"],
+        stagger_secs: 3,
+        sweep: true,
+        ..Spec::default()
+    });
+    // The app already had all three open when the daemon booted, so boot
+    // queued nothing to start; then every session ended with no notice.
+    for tag in ["f01", "f02", "f03"] {
+        rig.open_in_app(tag);
+    }
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(10)).await;
+    for tag in ["f01", "f02", "f03"] {
+        assert_eq!(rig.outcome(tag), Some(AutostartOutcome::AlreadyRunning));
+        rig.make_children_exit(tag);
+    }
+    for tag in ["f01", "f02", "f03"] {
+        rig.eventually("exit", || !rig.live(tag)).await;
+    }
+    for tag in ["f01", "f02", "f03"] {
+        rig.let_children_live(tag);
+    }
+    rig.mgr.lock().unwrap().reap_and_recover();
+    rig.settle().await;
+    assert!(rig.live_tags().is_empty(), "nothing has asked for them yet");
+
+    // A minute of quiet, then a sweep queues them: one start per stagger.
+    for _ in 0..120 {
+        if !rig.live_tags().is_empty() {
+            break;
+        }
+        rig.advance(secs(1)).await;
+    }
+    let first = rig.live_tags();
+    assert_eq!(first.len(), 1, "one start, then the stagger: {first:?}");
+    rig.advance(secs(2)).await;
+    assert_eq!(rig.live_tags().len(), 1, "still inside the stagger");
+    rig.advance(secs(1)).await;
+    assert_eq!(rig.live_tags().len(), 2);
+    rig.advance(secs(3)).await;
+    assert_eq!(rig.live_tags().len(), 3);
+    assert_eq!(rig.entry("f01").last_trigger, Some(AutostartTrigger::Sweep));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_leaves_alone_what_the_operator_stopped_and_what_is_held() {
+    let rig = Rig::build(Spec {
+        tags: &["f01", "f02"],
+        sweep: true,
+        ..Spec::default()
+    });
+    rig.handle.boot();
+    rig.settle().await;
+    rig.advance(secs(10)).await;
+    assert_eq!(rig.live_tags().len(), 2);
+
+    rig.mgr.lock().unwrap().stop("f01");
+    rig.eventually("f01 to stop", || !rig.live("f01")).await;
+    rig.settle().await;
+    rig.advance(mins(10)).await;
+    assert!(!rig.live("f01"), "stopped by the operator stays stopped");
+    assert!(rig.live("f02"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sweep_does_nothing_before_the_daemon_is_told_to_boot() {
+    let rig = Rig::build(Spec {
+        tags: &["f01"],
+        sweep: true,
+        ..Spec::default()
+    });
+    rig.advance(mins(3)).await;
+    assert!(rig.live_tags().is_empty());
 }
