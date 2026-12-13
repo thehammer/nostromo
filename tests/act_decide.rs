@@ -222,6 +222,22 @@ async fn a_sensitive_session_is_closed_to_a_device_answer() {
 }
 
 #[tokio::test]
+async fn a_session_kept_on_this_mac_is_closed_to_a_device_answer() {
+    let mut w = World::new().await;
+    w.enable_decisions();
+    w.sat
+        .session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .mark_tag(TAG);
+    let r = w.raise(three());
+    let msg = w.pick(&r, "a");
+    assert_eq!(w.run(&msg).await, vec![refused(ActRefusal::FocusClosed)]);
+    assert!(w.still_open(&r));
+}
+
+#[tokio::test]
 async fn a_protected_repository_is_closed_to_a_device_answer() {
     let mut w = World::new_with(Opts {
         phi_repos: Some(vec!["blog".into()]),

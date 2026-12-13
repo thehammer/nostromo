@@ -4393,6 +4393,10 @@ fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
 mod push_facts_tests;
 
 #[cfg(test)]
+#[path = "uplink_decision_gate_tests.rs"]
+mod decision_gate_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
