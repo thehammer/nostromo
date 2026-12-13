@@ -248,12 +248,13 @@ final class FocusKeepRunningTests: XCTestCase {
         for expected in try XCTUnwrap(golden["focuses"] as? [[String: Any]]) {
             let tag = try XCTUnwrap(expected["tag"] as? String)
             let actual = try XCTUnwrap(sent.first { $0["tag"] as? String == tag }, "\(tag) is in the push")
-            for (key, value) in expected {
+            // `project_path` is the daemon's own field: the Mac sends the folder as `cwd` instead.
+            for (key, value) in expected where key != "project_path" {
                 XCTAssertEqual(actual[key] as? NSObject, value as? NSObject, "\(tag).\(key)")
             }
             // Mac-side keys the daemon's golden does not spell out.
             let extra = Set(actual.keys).subtracting(expected.keys)
-            XCTAssertTrue(extra.isSubset(of: ["org", "project_name"]), "\(tag) sends unexpected keys \(extra)")
+            XCTAssertTrue(extra.isSubset(of: ["org", "project_name", "label"]), "\(tag) sends unexpected keys \(extra)")
         }
     }
 

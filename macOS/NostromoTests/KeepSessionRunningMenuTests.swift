@@ -81,6 +81,12 @@ final class KeepSessionRunningMenuTests: XCTestCase {
     private func feed(waiting: AutostartWaiting?, entries: [AutostartEntry] = [], max: Int = 30) {
         AppStore.shared.applyForTesting(.sessionAutostartState(
             SessionAutostartState(max: max, staggerSecs: 3, waiting: waiting, entries: entries)))
+        settle()
+    }
+
+    /// The tab bar follows `AppStore.autostart` on the next main-queue turn (a `@Published` sink fires before the value is set).
+    private func settle() {
+        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     }
 
     private func texts(in tabBar: TabBarView) -> [String] {
@@ -198,6 +204,7 @@ final class KeepSessionRunningMenuTests: XCTestCase {
 
         feed(waiting: AutostartWaiting(count: 3, reason: .lowMemory))
         AppStore.shared.daemonDisconnectedForTesting()
+        settle()
         XCTAssertFalse(texts(in: tabBar).contains { $0.contains("waiting to start") })
     }
 
