@@ -137,6 +137,7 @@ enum DeviceAdminCopy {
         case "answered_question": return "Answered a question"
         case "approved_request": return "Approved a request"
         case "denied_request": return "Denied a request"
+        case "answered_decision": return "Answered a decision"
         case "stopped_turn": return "Stopped a turn"
         case "refused_action": return "Refused an action"
         case "status": return "Checked status"
@@ -184,6 +185,7 @@ enum DeviceAdminCopy {
         "may_have_reached": "the text may have gone in",
         "malformed": "not a valid request",
         "approvals_off": "Approvals from devices are turned off on this Mac",
+        "decisions_off": "Decisions from devices are turned off on this Mac",
         "request_changed": "The request changed before it was answered",
         "timed_out": "The answer came too late",
         "deny_only": "This kind of request can only be denied from a device",
