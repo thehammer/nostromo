@@ -398,6 +398,7 @@ impl Draft {
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
+            ActKind::Decide => unreachable!("decides are drafted in their own tests"),
         };
         let bytes = canonical(
             kind,
@@ -453,6 +454,7 @@ impl Draft {
                     proof,
                 }
             }
+            ActKind::Decide => unreachable!("decides are drafted in their own tests"),
         }
     }
 }

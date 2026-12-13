@@ -1750,8 +1750,7 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        }
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,}
     }
 
     /// The text kept for a decision goes with the decision: not only at the next plan, but at once,
@@ -1782,8 +1781,7 @@ mod tests {
                 request_id: "r1".into(),
                 resolution: crate::ipc::protocol::DecisionResolution::Answered,
                 choice_id: None,
-                host: None,
-            },
+                host: None, by_device: None,},
             Utc::now(),
         );
         assert!(engine.state.lock().unwrap().texts.is_empty());

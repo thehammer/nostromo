@@ -696,6 +696,9 @@ fn full_decision() -> ServerMsg {
         operator_presence: Some(Presence::Away),
         repo: Some("MARKER-repo".into()),
         repo_owner: Some("MARKER-owner".into()),
+        devices_may_answer: false,
+        stays_on_host: None,
+        you_may_answer: false,
     }
 }
 
@@ -720,8 +723,7 @@ fn the_work_metadata_arm_keeps_deadline_agent_class_and_presence_and_drops_every
             agent_class,
             operator_presence,
             repo,
-            repo_owner,
-        } => {
+            repo_owner, ..} => {
             assert_eq!(
                 *deadline,
                 Some(Utc.with_ymd_and_hms(2026, 11, 26, 10, 5, 0).unwrap())

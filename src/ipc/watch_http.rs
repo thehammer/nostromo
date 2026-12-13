@@ -1362,6 +1362,7 @@ impl Awaiting {
     fn of(msg: &ClientMsg) -> Self {
         match msg {
             ClientMsg::DeviceActApprove { proof, .. }
+            | ClientMsg::DeviceActDecide { proof, .. }
             | ClientMsg::DeviceActAnswer { proof, .. } => Self::Final(proof.action_id.clone()),
             ClientMsg::DeviceActStatus { action_ids, .. } => Self::Each(action_ids.clone()),
             _ => Self::Nothing,
@@ -1430,6 +1431,7 @@ async fn act(
             m @ (ClientMsg::DeviceActConfirm { .. }
             | ClientMsg::DeviceActStatus { .. }
             | ClientMsg::DeviceActApprove { .. }
+            | ClientMsg::DeviceActDecide { .. }
             | ClientMsg::DeviceActAnswer { .. }),
         ) => m,
         Ok(_) => return Reply::error(400, "not_allowed"),

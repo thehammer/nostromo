@@ -83,6 +83,20 @@ pub fn set_approvals_from_devices(config_path: &Path, enabled: bool) -> Result<(
     })
 }
 
+/// Set `[devices] decisions_from_devices`, keeping comments and everything
+/// else. A file that does not parse is refused and left as it is.
+pub fn set_decisions_from_devices(config_path: &Path, enabled: bool) -> Result<()> {
+    edit_locked(config_path, |doc| {
+        let item = doc
+            .as_table_mut()
+            .entry("devices")
+            .or_insert_with(|| Item::Table(Table::new()));
+        let table = item.as_table_mut().context("[devices] is not a table")?;
+        table["decisions_from_devices"] = value(enabled);
+        Ok(())
+    })
+}
+
 /// Set `[device_sharing] share_sessions_with_devices` and
 /// `also_share_remote_shell_sessions`, leaving every other key (and the third
 /// sharing key) as it is. Same rules as [`set_keep_awake_enabled`].

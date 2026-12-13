@@ -1295,6 +1295,11 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// this is present; an older daemon would not know the frames.
 pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 
+/// The daemon takes `device_decisions_get` / `device_decisions_set` and sends
+/// `device_decisions_state`: the Mac's "Decisions from devices" switch (verified
+/// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
+pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
+
 /// The primary relays a paired Act device's pictures (`device_act_send.images`).
 /// The phone offers picture controls only against a primary that lists this AND
 /// a chat whose `session_device_gate` carries `images`.
@@ -2057,6 +2062,51 @@ impl DeviceApproveAnswer {
             Self::Unknown => "unknown",
         }
     }
+}
+
+/// What a device answers an open decision: one of its offered choices, or
+/// Dismiss. Anything else decodes `unknown`, which every check refuses
+/// `malformed` before the signature is looked at.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceDecisionAnswer {
+    Choice { choice_id: String },
+    Dismiss,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DeviceDecisionAnswer {
+    /// The answer as it is in the signed body: `choice:{choice_id}` or `dismiss`.
+    pub fn signed_form(&self) -> Option<String> {
+        match self {
+            Self::Choice { choice_id } => Some(format!("choice:{choice_id}")),
+            Self::Dismiss => Some("dismiss".to_string()),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Why a decision stays on the Mac that raised it, whatever the switch says:
+/// the card cannot be shown whole and checked on a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStay {
+    TooManyChoices,
+    TooLong,
+    HiddenCharacters,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why `device_decisions_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceDecisionsError {
+    NotOperatorApp,
+    SaveFailed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why `device_approvals_state` carries no new state.
@@ -3346,6 +3396,21 @@ pub enum ClientMsg {
         answer: DeviceApproveAnswer,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act device's answer to an open decision on `host` (kind `decide`;
+    /// body = `"{request_id}\n{card_digest}\n{answer}"`, where the answer is
+    /// `choice:{choice_id}` or `dismiss`). Handled by the act pre-dispatch hook
+    /// for a `Paired` peer only; checked on the primary, then again by the
+    /// satellite (`docs/device-decisions.md`).
+    DeviceActDecide {
+        host: String,
+        tag: String,
+        /// The decision's request id (a UUID).
+        request_id: String,
+        /// The card digest (43 characters), as the device computed it.
+        card_digest: String,
+        answer: DeviceDecisionAnswer,
+        proof: crate::ipc::act::ActProof,
+    },
     /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
     /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
     /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
@@ -3365,6 +3430,18 @@ pub enum ClientMsg {
     },
     /// Ask for the switch's state (operator app only). Answered `DeviceApprovalsState`.
     DeviceApprovalsGet {
+        request_id: String,
+    },
+    /// The Mac's "Decisions from devices" switch (operator app only, with the
+    /// connection's nonce). Answered `DeviceDecisionsState`.
+    DeviceDecisionsSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the decisions switch's state (operator app only). Answered `DeviceDecisionsState`.
+    DeviceDecisionsGet {
         request_id: String,
     },
     /// The Mac switches device messages on or off for focus `tag` (operator
@@ -4288,6 +4365,22 @@ pub enum ServerMsg {
         repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_owner: Option<String>,
+        /// A device this Mac accepts could answer this decision now: the
+        /// switch is on, the focus is not sensitive or protected, and the card
+        /// can be shown whole. Host-side fact: never on a frame to any peer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        devices_may_answer: bool,
+        /// Why this decision stays on the Mac, from its content alone.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        stays_on_host: Option<DecisionStay>,
+        /// Whether the connection this frame goes to may answer it. Declared
+        /// here, stamped by the primary only; never sent by a host.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        you_may_answer: bool,
     },
 
     /// A `DecisionRequest` has been resolved — answered, dismissed, timed
@@ -4307,6 +4400,10 @@ pub enum ServerMsg {
         /// The satellite this frame came from; `None` is the daemon's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The device that answered, by name; absent when the Mac itself did
+        /// (or the request timed out or was cancelled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_device: Option<String>,
     },
 
     // ── permission approvals (AP0b) ──────────────────────────────────────────
@@ -5354,6 +5451,17 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceApprovalsError>,
+    },
+    /// The Mac's "Decisions from devices" switch, to the operator app: in reply
+    /// to `device_decisions_get` / `_set` and broadcast on a change. `LocalOnly`.
+    DeviceDecisionsState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// The switch. Omitted on a refusal (`not_operator_app`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DeviceDecisionsError>,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
@@ -7639,8 +7747,7 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        });
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,});
     }
 
     #[test]
@@ -7657,8 +7764,7 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        })
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,})
         .unwrap();
         let obj = v.as_object().unwrap();
         assert!(
@@ -7683,8 +7789,7 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        });
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,});
     }
 
     #[test]
@@ -7761,8 +7866,7 @@ mod tests {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        })
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,})
         .unwrap();
         assert_eq!(v["type"], "decision_request");
     }
@@ -7885,8 +7989,7 @@ mod tests {
             request_id: "req-6".into(),
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
-            host: None,
-        });
+            host: None, by_device: None,});
     }
 
     #[test]
@@ -7896,8 +7999,7 @@ mod tests {
             request_id: "req-7".into(),
             resolution: DecisionResolution::Dismissed,
             choice_id: None,
-            host: None,
-        });
+            host: None, by_device: None,});
     }
 
     /// `choice_id: None` must be indistinguishable on the wire from a message
@@ -7910,8 +8012,7 @@ mod tests {
             request_id: "req-8".into(),
             resolution: DecisionResolution::Timeout,
             choice_id: None,
-            host: None,
-        })
+            host: None, by_device: None,})
         .unwrap();
         let obj = v.as_object().unwrap();
         assert!(
@@ -7925,8 +8026,7 @@ mod tests {
             request_id: "req-8".into(),
             resolution: DecisionResolution::Timeout,
             choice_id: None,
-            host: None,
-        });
+            host: None, by_device: None,});
     }
 
     #[test]
@@ -7936,8 +8036,7 @@ mod tests {
             request_id: "req-8b".into(),
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
-            host: None,
-        })
+            host: None, by_device: None,})
         .unwrap();
         assert_eq!(v["choice_id"], "approve");
     }
@@ -7949,8 +8048,7 @@ mod tests {
             request_id: "req-9".into(),
             resolution: DecisionResolution::Cancelled,
             choice_id: None,
-            host: None,
-        })
+            host: None, by_device: None,})
         .unwrap();
         assert_eq!(v["type"], "decision_resolved");
     }
@@ -12841,6 +12939,148 @@ mod act_send_wire_tests {
         assert_eq!(state["type"], "device_approvals_state");
         assert_eq!(state["error"], "save_failed");
         assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn the_decide_verb_and_the_decisions_switch_frames_round_trip_under_their_wire_names() {
+        let decide = round_trip_client(ClientMsg::DeviceActDecide {
+            host: "studio".into(),
+            tag: "cody-1".into(),
+            request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+            card_digest: "d".repeat(43),
+            answer: DeviceDecisionAnswer::Choice {
+                choice_id: "yes".into(),
+            },
+            proof: proof(),
+        });
+        assert_eq!(decide["type"], "device_act_decide");
+        assert_eq!(decide["answer"], serde_json::json!({"kind": "choice", "choice_id": "yes"}));
+        let dismiss = round_trip_client(ClientMsg::DeviceActDecide {
+            host: "studio".into(),
+            tag: "cody-1".into(),
+            request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+            card_digest: "d".repeat(43),
+            answer: DeviceDecisionAnswer::Dismiss,
+            proof: proof(),
+        });
+        assert_eq!(dismiss["answer"], serde_json::json!({"kind": "dismiss"}));
+        // An answer from the future (or one that must not exist) decodes `unknown`.
+        for wire in [
+            serde_json::json!({"kind": "free_text", "text": "x"}),
+            serde_json::json!({"kind": "other"}),
+        ] {
+            let mut v = decide.clone();
+            v["answer"] = wire;
+            let msg: ClientMsg = serde_json::from_value(v).unwrap();
+            assert!(matches!(
+                msg,
+                ClientMsg::DeviceActDecide {
+                    answer: DeviceDecisionAnswer::Unknown,
+                    ..
+                }
+            ));
+        }
+        let set = round_trip_client(ClientMsg::DeviceDecisionsSet {
+            request_id: "r".into(),
+            enabled: true,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(set["type"], "device_decisions_set");
+        let get = round_trip_client(ClientMsg::DeviceDecisionsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(get["type"], "device_decisions_get");
+        let state = round_trip_server(ServerMsg::DeviceDecisionsState {
+            request_id: None,
+            enabled: None,
+            error: Some(DeviceDecisionsError::NotOperatorApp),
+        });
+        assert_eq!(state["type"], "device_decisions_state");
+        assert_eq!(state["error"], "not_operator_app");
+        assert!(state.get("enabled").is_none(), "hidden from a refused peer");
+        assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn the_new_decision_facts_are_omitted_when_unset_and_named_when_set() {
+        let frame = |devices_may_answer, stays_on_host, you_may_answer| {
+            serde_json::to_value(ServerMsg::DecisionRequest {
+                tag: "t".into(),
+                request_id: "r".into(),
+                prompt: "p".into(),
+                detail: None,
+                choices: vec![],
+                context_pane_id: None,
+                host: None,
+                deadline: None,
+                agent_class: None,
+                operator_presence: None,
+                repo: None,
+                repo_owner: None,
+                devices_may_answer,
+                stays_on_host,
+                you_may_answer,
+            })
+            .unwrap()
+        };
+        let plain = frame(false, None, false);
+        for key in ["devices_may_answer", "stays_on_host", "you_may_answer"] {
+            assert!(plain.get(key).is_none(), "{key} is omitted when unset");
+        }
+        let set = frame(true, Some(DecisionStay::TooManyChoices), true);
+        assert_eq!(set["devices_may_answer"], true);
+        assert_eq!(set["stays_on_host"], "too_many_choices");
+        assert_eq!(set["you_may_answer"], true);
+        for (stay, name) in [
+            (DecisionStay::TooLong, "too_long"),
+            (DecisionStay::HiddenCharacters, "hidden_characters"),
+        ] {
+            assert_eq!(frame(false, Some(stay), false)["stays_on_host"], name);
+        }
+        let resolved = |by: Option<&str>| {
+            serde_json::to_value(ServerMsg::DecisionResolved {
+                tag: "t".into(),
+                request_id: "r".into(),
+                resolution: DecisionResolution::Answered,
+                choice_id: Some("a".into()),
+                host: None,
+                by_device: by.map(str::to_string),
+            })
+            .unwrap()
+        };
+        assert!(resolved(None).get("by_device").is_none());
+        assert_eq!(resolved(Some("Sample iPhone"))["by_device"], "Sample iPhone");
+    }
+
+    #[test]
+    fn an_older_frame_without_the_facts_decodes_with_them_unset() {
+        let old: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "decision_request", "tag": "t", "request_id": "r", "prompt": "p",
+            "choices": [{"id": "a", "label": "A"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            ServerMsg::DecisionRequest {
+                devices_may_answer: false,
+                stays_on_host: None,
+                you_may_answer: false,
+                ..
+            }
+        ));
+        // A reason a newer daemon adds reads `unknown`, and does not fail the frame.
+        let newer: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "decision_request", "tag": "t", "request_id": "r", "prompt": "p",
+            "choices": [], "stays_on_host": "a_reason_from_the_future"
+        }))
+        .unwrap();
+        assert!(matches!(
+            newer,
+            ServerMsg::DecisionRequest {
+                stays_on_host: Some(DecisionStay::Unknown),
+                ..
+            }
+        ));
     }
 
     #[test]

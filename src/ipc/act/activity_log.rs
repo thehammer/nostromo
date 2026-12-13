@@ -46,6 +46,7 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
         | ActivityKind::AnsweredQuestion
         | ActivityKind::ApprovedRequest
         | ActivityKind::DeniedRequest
+        | ActivityKind::AnsweredDecision
         | ActivityKind::AddedWatch => true,
     }
 }

@@ -11,11 +11,14 @@ pub mod acceptances;
 pub mod activity_log;
 pub mod attach_view;
 pub mod clock;
+pub mod decide;
 pub mod executor;
 #[cfg(test)]
 mod executor_answer_tests;
 #[cfg(test)]
 mod executor_approve_tests;
+#[cfg(test)]
+mod executor_decide_tests;
 #[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
@@ -266,6 +269,8 @@ pub enum ActRefusal {
     Malformed,
     /// The Mac's "Approvals from devices" switch is off.
     ApprovalsOff,
+    /// The Mac's "Decisions from devices" switch is off.
+    DecisionsOff,
     /// The card id is held but its nonce or digest differ, or it was re-issued.
     RequestChanged,
     /// The request ended by the Mac's 15-minute timeout.
@@ -306,6 +311,7 @@ impl ActRefusal {
             ActRefusal::MayHaveReached => "may_have_reached",
             ActRefusal::Malformed => "malformed",
             ActRefusal::ApprovalsOff => "approvals_off",
+            ActRefusal::DecisionsOff => "decisions_off",
             ActRefusal::RequestChanged => "request_changed",
             ActRefusal::TimedOut => "timed_out",
             ActRefusal::DenyOnly => "deny_only",
@@ -332,6 +338,7 @@ pub enum ActKind {
     Stop,
     Answer,
     Approve,
+    Decide,
 }
 
 impl ActKind {
@@ -341,6 +348,7 @@ impl ActKind {
             ActKind::Stop => "stop",
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
+            ActKind::Decide => "decide",
         }
     }
 }
@@ -356,6 +364,8 @@ pub enum ActivityKind {
     ApprovedRequest,
     /// A held tool-permission prompt a device denied.
     DeniedRequest,
+    /// An open decision a device answered (a choice or Dismiss). Never which.
+    AnsweredDecision,
     RefusedAction,
     Status,
     /// A phone that holds Act added an Apple Watch (the watch redeemed the code

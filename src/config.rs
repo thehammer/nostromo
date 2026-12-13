@@ -516,6 +516,13 @@ pub struct DevicesConfig {
     /// switch is the person-only way to change it while the daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub approvals_from_devices: bool,
+    /// `decisions_from_devices`: an accepted Act device may answer a decision a
+    /// session asked (`nostromo.ask_decision`) with one of its choices or
+    /// Dismiss. Off unless it is exactly `true`; any other value warns and stays
+    /// off. The Mac app's switch is the person-only way to change it while the
+    /// daemon runs.
+    #[serde(deserialize_with = "lenient_false")]
+    pub decisions_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
     /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
     /// other value is **on** with a startup error (a security switch fails

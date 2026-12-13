@@ -9,6 +9,9 @@ Daemon only (slice 1a). The Mac app's switch and "Allowed from <device>" text ar
 signing are slice 1c. The operator-facing parts of Act (grant, accept, activity) are in the
 [README](../README.md#act-tier-letting-a-phone-send-to-sessions-grant-only) and [device-activity.md](device-activity.md).
 
+Answering a decision a session asked (`nostromo.ask_decision`) from a device is the sibling feature, with its own
+switch: see [device-decisions.md](device-decisions.md).
+
 ## The rule
 
 * **Which prompts.** Only in a focus the device can already send to: Act tier, accepted on that Mac under its

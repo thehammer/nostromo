@@ -1,0 +1,171 @@
+# Decisions from devices
+
+An accepted **Act** iPhone or iPad can answer a decision a session on a personal Mac is asking
+(`nostromo.ask_decision`) with **one of its choices, or Dismiss**, signed on the device and proved with Face ID.
+This page is the contract: the rule, the wire, the gate order, the card digest, the `stays_on_host` table, the
+refusals, how a decision ends and the threats. It is the decision-shaped twin of [device-approvals.md](device-approvals.md);
+read that first for the parts the two share (the signed-action envelope, refusal finality, the activity log).
+
+This is the **host side** (the Mac running the session). The primary's routing of the verb and its own sessions, the push
+facts, work hosts, the Mac app's switch and the phone's card are later slices; their decoders ignore the new fields until
+then.
+
+## The rule
+
+* **Which decisions.** Only on a focus the device can already reach: personal egress, accepted on that Mac under its
+  current key, not **sensitive** (`SensitiveTags::tag_is_sensitive`) and not **protected on that Mac** after
+  `phi_repos_exempt` (`PhiScope::tag_is_shareable`). On top of that the Mac's **"Decisions from devices"** switch must be
+  on: `[devices] decisions_from_devices = true` in `config.toml`, **off by default**. Only a human at that Mac turns it
+  on: the Mac app's click (the operator nonce) or a hand edit (which applies on the next start, like every config key).
+* **Answers.** One of the choices the request offered, or Dismiss. An answer that is neither decodes `unknown` and is
+  refused `malformed` before the signature is looked at. A choice the request did not offer is `malformed` and the
+  request stays open.
+* **Binding.** The signature covers the request id, a digest of the exact card the device drew, and the answer. A
+  changed, replaced or re-raised decision cannot be answered with an old signature. An answer not delivered within
+  **60 s** of signing expires.
+* **First answer wins** between the Mac, any number of devices and the timeout. The loser is told who answered.
+* **Audit with closed facts.** No prompt, detail, label or choice id in Device activity, in the approvals audit or in any
+  log line. Decode errors are logged by class only.
+
+## The wire
+
+Every new enum has `#[serde(other)] Unknown`. Fixtures are `tests/fixtures/act/` (built by `tests/act_decide_golden.rs`
+from the real serialiser).
+
+* **Answer:** `device_act_decide { host, tag, request_id, card_digest, answer, proof }`, signed with kind `"decide"` over
+  the usual canonical bytes; the body hash is over `"{request_id}\n{card_digest}\n{answer}"` where `answer` is
+  `choice:{choice_id}` or `dismiss`. `answer` on the wire is `{"kind":"choice","choice_id":"…"}` or `{"kind":"dismiss"}`.
+  The result is the existing `device_act_result`: `answered` (`by` the device, `choice` its choice id), `answered_elsewhere`
+  (`by` is the Mac's host name or the other device's name; `choice` is what they chose, absent for Dismiss) or `refused`
+  with a closed `reason`.
+* **Request frame:** `decision_request` gains, each omitted when false or none (so an older Mac or phone sees
+  byte-identical frames): `devices_may_answer`, `stays_on_host` and `you_may_answer`.
+  `devices_may_answer` and `you_may_answer` are **host and primary facts and never reach a peer** from the host, at any
+  trust (`without_push_facts`; the personal satellite's uplink copy is stamped with `devices_may_answer` after shaping, as
+  `approval_pending` is). `you_may_answer` is declared here and stamped by the primary only. `stays_on_host` reaches
+  peers.
+* **Resolved frame:** `decision_resolved` gains `by_device` (the device's name), omitted when the Mac answered, the request
+  timed out or it was cancelled. A personal host's uplink copy keeps it; a work host's drops it.
+* **Switch (operator app only):** `device_decisions_set { request_id, enabled, operator_nonce }`,
+  `device_decisions_get { request_id }`, answered and broadcast to the operator app's connections as
+  `device_decisions_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted** on a
+  `not_operator_app` refusal. Feature flag `device_decisions_v1`, advertised to local peers only. The switch is written to
+  the file **first**; a failed save applies nothing. A change is audited as `device_decisions_switched { enabled, by:
+  operator_app | config }` in the approvals audit, and every open decision is stamped again and re-broadcast.
+* **Device activity:** kind `answered_decision`, with a result and a reason, nothing else. A refused decide is recorded
+  under that kind too, which is how a restart knows it is final.
+
+## Gate order
+
+One function, `decision_gate` in `src/ipc/uplink.rs`, used for the facts and by the executor:
+
+1. this satellite is personal and the switch is on, else `decisions_off`;
+2. the device is accepted here now under its current key, else `not_accepted` (skipped for the facts stamp);
+3. the tag is not sensitive, else `focus_closed`;
+4. the tag is shareable after `phi_repos_exempt`, else `focus_closed`.
+
+`devices_may_answer` is steps 1, 3 and 4 holding **and** `stays_on_host` being none. The single rule
+`device_may_answer_decision(facts, holds_act_now, accepted_by_host, kind)` in `src/ipc/act/decide.rs` is false for a watch
+(and for any kind that is not an iPhone or iPad), and is the one function the host, the primary and the push engine call.
+
+## Checks on an answer, in order
+
+Satellite (`act/executor.rs`), on its own clock and record: personal; shape (`malformed`: `request_id` a UUID,
+`card_digest` 43 base64url characters, a choice id of 1 to 200 bytes with no control character, a known answer);
+a **watch** device (`not_answerable`); standing (`not_accepted`, `revoked`); the signature over **this satellite's own host
+name** (`bad_proof`); an action id already seen answers its recorded state; freshness at 60 s (`expired`, 10 s ahead is
+`clock_skew`); the hourly allowance (`rate_limited`: a decide spends the hourly allowance, not the 2 s message bucket);
+the decision gate; a durable `received` record; then `DecisionRegistry::answer_from_device`, which decides the rest
+atomically under the registry's lock, from the stored request itself:
+
+1. no open request with that id: the endings ring says `answered_elsewhere` (with who), `timed_out`, or `not_pending`;
+2. open, but for another focus than the one signed: `focus_closed`;
+3. the digest of the **stored** request differs from the signed one: `request_changed`;
+4. the content keeps it on the Mac (`stays_on_host`): `not_answerable`;
+5. a choice id that was not offered: `malformed`, and the request stays open;
+6. the signature is dated more than 10 s before the request was shown: `clock_skew`;
+7. otherwise the registry resolves it through the same path as the Mac's own answer (so a queued request is promoted and
+   broadcast as usual), with `by_device` set.
+
+**A refusal is final**, exactly as for approvals: every refusal after the signature is known to be the accepted device's
+is recorded under that (device id, action id) and a repeat of the same frame is told that refusal and never decided,
+after the gate opens again or the acceptance is restored. The record is kept 10 minutes (`ACT_DEDUPE_TTL`) while a proof
+is valid 60 s, and is reloaded from the activity log after a restart. A watch's refusal and a frame whose signature does
+not verify for a device this Mac knows are told but not remembered.
+
+## The card digest
+
+`card_digest` is the base64url (no padding) of SHA-256 of these UTF-8 bytes, where `byte_len` is the length in bytes:
+
+```
+nostromo-decision-card/1\n
+{request_id}\n
+{deadline_ms or empty}\n
+{byte_len(prompt)}:{prompt}\n
+{byte_len(detail)}:{detail}\n          (detail "" and 0 when absent)
+{choice_count}\n
+then, for each choice in offered order:
+{byte_len(id)}:{id}\t{byte_len(label)}:{label}\t{byte_len(detail)}:{detail}\n
+```
+
+`deadline_ms` is the deadline in milliseconds since the epoch. The device hashes what it drew and never echoes a digest
+the daemon sent. The vectors are `tests/fixtures/act/decision-card-digest-*.json`; both the Mac and Kit decode them.
+
+## `stays_on_host`
+
+A decision whose card cannot be drawn whole and checked on a phone stays on the Mac, whatever the switch says. Precedence:
+
+| Value | When |
+|---|---|
+| `too_many_choices` | more than 4 choices |
+| `hidden_characters` | a hidden character (the approvals rule, `is_hidden_char`: control characters other than newline and tab, direction controls, zero-width and format characters, unusual spaces) in the prompt, the detail, a label or a choice detail |
+| `too_long` | more than 4,000 Unicode scalars (newlines not counted) or 80 lines, over the prompt, detail, every label and every choice detail together |
+
+An unknown value from a newer daemon decodes `unknown` and is treated as staying on the host.
+
+## Refusals
+
+| Reason | Cause |
+|---|---|
+| `decisions_off` | the Mac's switch is off |
+| `not_accepted` / `revoked` | the device is not (or no longer) accepted on this Mac |
+| `focus_closed` | the focus is sensitive or protected, or the request belongs to another focus |
+| `not_answerable` | a watch, or the content keeps it on the Mac |
+| `request_changed` | the digest does not match the open request |
+| `timed_out` | the request ended by its own timeout |
+| `not_pending` | no such request is open or recently ended (also a cancelled one) |
+| `malformed` | shape, an unknown answer, or a choice that was not offered |
+| `bad_proof`, `expired`, `clock_skew`, `rate_limited` | as for every signed action |
+
+In every case the decision is unchanged and still open, unless the reason says it had already ended.
+
+## How a decision ends
+
+The registry keeps an **endings ring**: request id to (how it ended, the device name or "this Mac", when). It is kept 10
+minutes and capped at 256 entries. The Mac's own answer, a timeout, a withdrawal and a cancelled session record into it
+too. A late device is told:
+
+* the Mac or another device answered first: `answered_elsewhere`, naming the winner (and the choice, absent for Dismiss);
+* the request timed out: `timed_out`;
+* anything else, including a request that was raised again under a new id: `not_pending`.
+
+A device answer then the Mac's own gets the existing "already answered" from the Mac; the broadcast `decision_resolved`
+names the device.
+
+## Threats
+
+* **A signature replayed for another decision.** The request id and the digest are in the signed body; a new request has a
+  new id.
+* **A signature for an open focus used on a sensitive one.** The registry checks the request's own tag against the signed
+  tag before anything else.
+* **A card the phone drew differently from what the Mac holds.** The digest is of the stored request, computed on the Mac;
+  any difference is `request_changed`. A decision with text a person cannot see for what it is never leaves the Mac.
+* **A free-text channel.** The only things a device can supply are a choice id the request offered, or Dismiss.
+* **A phone with a slow clock.** A signature dated more than 10 s before the request was shown is `clock_skew`.
+* **Leakage.** No log, activity or audit line holds a prompt, detail, label or choice id.
+
+## Install order and mixed versions
+
+Install the Mac (satellite) first. An older Mac does not know `device_act_decide`: it refuses it, and the phone is told
+nothing is answerable. A newer Mac with an older phone or app is unchanged: every new field is omitted unless set, and
+the switch is off. The Swift decoders ignore the new fields until the Mac app's switch and the phone's card ship.

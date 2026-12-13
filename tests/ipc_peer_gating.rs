@@ -2459,15 +2459,13 @@ fn focus_scoped_frames(tag: &str) -> Vec<ServerMsg> {
             agent_class: None,
             operator_presence: None,
             repo: None,
-            repo_owner: None,
-        },
+            repo_owner: None, devices_may_answer: false, stays_on_host: None, you_may_answer: false,},
         ServerMsg::DecisionResolved {
             tag: tag.into(),
             request_id: format!("req-{tag}"),
             resolution: DecisionResolution::Answered,
             choice_id: None,
-            host: None,
-        },
+            host: None, by_device: None,},
         ServerMsg::Activity(activity_event(&format!("ACT-SUMMARY-{tag}"), Some(tag))),
         ServerMsg::ActivitySnapshot {
             tag: tag.into(),
@@ -14605,6 +14603,67 @@ async fn a_paired_device_s_approval_verbs_are_refused() {
             "{what}: the answer reached the broker's path: {frames:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_decisions_switch_is_the_verified_operator_apps_alone() {
+    let h = spawn_paired_server().await;
+    let (mut ws, _) = h.paired(vec![]).await;
+    let (mut local, _) = h.unix(vec![]).await;
+    assert!(!h.server.device_decisions().enabled(), "off by default");
+
+    // A local peer that is not the verified operator app is told `not_operator_app`
+    // and not whether the switch is on; nothing changes.
+    for msg in [
+        ClientMsg::DeviceDecisionsGet {
+            request_id: "r-get".into(),
+        },
+        ClientMsg::DeviceDecisionsSet {
+            request_id: "r-set".into(),
+            enabled: true,
+            operator_nonce: Some("guess".into()),
+        },
+    ] {
+        let frames = attack(&mut local, msg).await;
+        let state = frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::DeviceDecisionsState { enabled, error, .. } => Some((*enabled, *error)),
+                _ => None,
+            })
+            .expect("a refusal is answered");
+        assert_eq!(
+            state,
+            (
+                None,
+                Some(nostromo::ipc::protocol::DeviceDecisionsError::NotOperatorApp)
+            ),
+            "a local peer is refused and not told the switch"
+        );
+    }
+    assert!(!h.server.device_decisions().enabled());
+
+    // A paired device's switch verbs are refused before any dispatch.
+    for frame in [
+        json!({"type": "device_decisions_set", "request_id": "r", "enabled": true,
+               "operator_nonce": "guess"}),
+        json!({"type": "device_decisions_get", "request_id": "r"}),
+    ] {
+        send_json(&mut ws, &frame).await;
+        let frames = raw_sync(&mut ws).await.expect("still served");
+        assert!(
+            frames.iter().any(|f| f["type"] == "error"
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("requires_secure_connection"))),
+            "{frame}: {frames:?}"
+        );
+        assert!(
+            !types(&frames).iter().any(|t| t == "device_decisions_state"),
+            "{frame}: the switch answered a device: {frames:?}"
+        );
+    }
+    assert!(!h.server.device_decisions().enabled());
 }
 
 #[tokio::test]
