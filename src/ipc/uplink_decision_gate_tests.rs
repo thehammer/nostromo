@@ -184,7 +184,13 @@ fn the_gate_is_the_focus_gate_with_the_device_step_in_its_place() {
     let (rig, f) = Rig::open();
     rig.roster(false);
     rig.tags.mark_tag(TAG);
-    add("not accepted and sensitive", rig, f, FocusClosed, NotAccepted);
+    add(
+        "not accepted and sensitive",
+        rig,
+        f,
+        FocusClosed,
+        NotAccepted,
+    );
 
     for c in cases {
         assert_eq!(
@@ -214,7 +220,11 @@ fn an_unknown_focus_is_closed() {
 #[test]
 fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits() {
     let (rig, f) = Rig::open();
-    let (may, stays, you) = facts_of(&stamp_decision_request(&rig.relay, &f, request(None, false)));
+    let (may, stays, you) = facts_of(&stamp_decision_request(
+        &rig.relay,
+        &f,
+        request(None, false),
+    ));
     assert!(may && stays.is_none() && !you);
 
     // A card that stays on the Mac is never answerable, and the reason is kept.
@@ -236,7 +246,14 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
     assert!(may && !you, "a claimed you_may_answer is not kept");
 
     rig.tags.mark_tag(TAG);
-    assert!(!facts_of(&stamp_decision_request(&rig.relay, &f, request(None, false))).0);
+    assert!(
+        !facts_of(&stamp_decision_request(
+            &rig.relay,
+            &f,
+            request(None, false)
+        ))
+        .0
+    );
 }
 
 #[test]
