@@ -581,6 +581,7 @@ class TabBarView: NSView {
             let keep = focusStore.focuses.first { $0.id == focus.id }?.keepRunning ?? focus.keepRunning
             let entry = state?.entry(tag: focus.sessionTag)
             let line = SessionAutostartCopy.line(keepRunning: keep, entry: entry, max: state?.max ?? 0, now: at)
+            items[focus.id]?.autostartLine = line
             items[focus.id]?.autostartNote = line.map { line in
                 [line, keep ? entry.flatMap { SessionAutostartCopy.detail($0, now: at) } : nil]
                     .compactMap { $0 }.joined(separator: "\n")

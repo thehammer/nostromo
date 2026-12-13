@@ -168,6 +168,7 @@ _FIXTURE_READERS = {
     "push-detail": frozenset(("kit",)),
     "push-vocab": frozenset(("kit",)),
     "run_command": frozenset(("mac",)),
+    "session_autostart": frozenset(("mac", "kit")),
     "session_queue": frozenset(("mac",)),
     "standup": frozenset(("mac",)),
     "terminal_staging": frozenset(("mac", "kit")),

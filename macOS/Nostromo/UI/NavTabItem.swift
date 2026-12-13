@@ -99,6 +99,22 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private(set) var blocking = 0
     /// "iPhone can send here", in the tooltip only (the row draws nothing for it).
     private var devicePresenceText: String?
+    /// The one-line start-problem text drawn beside a regular row's name (opted out, deferred, failing, held).
+    /// Nil, and nothing drawn, in the normal case. The same words as the head of `autostartNote`.
+    var autostartLine: String? {
+        didSet {
+            guard autostartLine != oldValue else { return }
+            autostartLabel.stringValue = autostartLine ?? ""
+            autostartLabel.isHidden = autostartLine == nil
+            labelClearsAutostart?.isActive = autostartLine != nil
+            needsLayout = true
+        }
+    }
+    /// What the status label shows. Exposed for tests.
+    var autostartVisibleText: String? { autostartLabel.isHidden ? nil : autostartLabel.stringValue }
+    var autostartLabelForTesting: NSTextField { autostartLabel }
+    private let autostartLabel = NSTextField(labelWithString: "")
+    private var labelClearsAutostart: NSLayoutConstraint?
     /// The quiet start-problem line (opted out, deferred, failing, held), in the tooltip and help. Nil in the normal case.
     var autostartNote: String? {
         didSet {
@@ -408,6 +424,27 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
                 label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: leadingInset),
                 label.trailingAnchor.constraint(lessThanOrEqualTo: dot.leadingAnchor, constant: -4),
                 label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
+
+        // A regular row's start-problem text: one muted line after the name, same line, so the row's height
+        // never changes. It gives way first (low compression resistance) and truncates with an ellipsis.
+        if !focus.isBuiltIn {
+            autostartLabel.font = Theme.navSubFont
+            autostartLabel.textColor = Theme.fgMuted
+            autostartLabel.lineBreakMode = .byTruncatingTail
+            autostartLabel.maximumNumberOfLines = 1
+            autostartLabel.isHidden = true
+            autostartLabel.translatesAutoresizingMaskIntoConstraints = false
+            autostartLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            autostartLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            addSubview(autostartLabel)
+            let clears = label.trailingAnchor.constraint(lessThanOrEqualTo: autostartLabel.leadingAnchor, constant: -6)
+            labelClearsAutostart = clears
+            NSLayoutConstraint.activate([
+                autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: dot.leadingAnchor, constant: -4),
+                autostartLabel.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+                autostartLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
             ])
         }
 
