@@ -86,7 +86,9 @@ final class KeepSessionRunningMenuTests: XCTestCase {
 
     /// The tab bar follows `AppStore.autostart` on the next main-queue turn (a `@Published` sink fires before the value is set).
     private func settle() {
-        RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+        // One `run(mode:before:)` can return after a single queued block, so pump until the deadline.
+        let deadline = Date().addingTimeInterval(0.3)
+        while Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
     }
 
     private func texts(in tabBar: TabBarView) -> [String] {
