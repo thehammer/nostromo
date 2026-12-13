@@ -32,7 +32,7 @@ enum SessionAutostartCopy {
         if !keepRunning { return "Not kept running" }
         guard let entry else { return nil }
         if entry.held == .crashLoop { return crashLoop }
-        if let waiting = entry.waiting { return waiting(waiting, max: max) }
+        if let reason = entry.waiting { return waiting(reason, max: max) }
         return line(outcome: entry.lastOutcome, failures: entry.failures, attemptedAt: entry.lastAttemptAt,
                     nextAttemptAfter: entry.nextAttemptAfter, max: max, now: now, calendar: calendar)
     }
