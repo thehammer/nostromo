@@ -283,7 +283,7 @@ pub fn test_line(msg: &ServerMsg) -> (String, bool) {
     };
     if let Some(refused) = refused {
         let line = match refused.strip_prefix("off:") {
-            Some(word) => format!("off: {word}"),
+            Some(word) => off_text(word),
             None if refused == "rate_limited" => {
                 "rate limited: one test a minute for each device".to_string()
             }

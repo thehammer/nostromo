@@ -40,14 +40,11 @@ pub fn handle(
     // The only gate: the server's network refusal comes after this hook.
     if !matches!(trust, PeerTrust::OperatorApp | PeerTrust::LocalOther) {
         debug!(?trust, "push admin verb refused: not a local peer");
-        let (ClientMsg::PushAdminStatus { request_id }
-        | ClientMsg::PushAdminTest { request_id, .. }) = msg
-        else {
-            return true;
-        };
-        let _ = reply.send(ServerMsg::DeviceAdminError {
-            request_id: request_id.clone(),
-            reason: "requires_secure_connection".to_string(),
+        // The frame the server's network refusal uses: the outbound gate
+        // lets it through to every peer, and it says nothing new.
+        let refusal = crate::data::work::model::WorkError::requires_secure_connection();
+        let _ = reply.send(ServerMsg::Error {
+            message: format!("{}: {}", refusal.code, refusal.message),
         });
         return true;
     }
@@ -199,6 +196,8 @@ impl PushEngine {
         // A test is never enriched on the phone.
         send.request.mutable_content = false;
         let result = {
+            // Queues behind a delivery holding the gate, so in a rare slow-Apple
+            // case the 50 s ceiling can be exceeded.
             let _gate = self.gate.lock().await;
             self.deliver_one(send, now).await
         };

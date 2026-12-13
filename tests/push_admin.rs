@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use nostromo::config::{Config, PushConfig};
 use nostromo::ipc::device_hub::HubCell;
 use nostromo::ipc::devices::SatelliteAdmin;
-use nostromo::ipc::peer::PeerTrust;
+use nostromo::ipc::peer::{may_receive, outbound, PeerTrust, SensitiveTags};
 use nostromo::ipc::protocol::{ClientMsg, ServerMsg};
 use nostromo::push::apns::{ApnsEndpoints, ApnsSender, Jitter};
 use nostromo::push::apns_jwt::ManualClock;
@@ -119,13 +119,6 @@ impl Rig {
         let mut rig = rig;
         while rig.rx.try_recv().is_ok() {}
         rig
-    }
-
-    /// A peer the handler refuses: it answers the refusal at once, nothing else.
-    fn ask_refused(&self, msg: ClientMsg, trust: PeerTrust) -> Option<ServerMsg> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(admin::handle(&self.hub, &msg, trust, &tx), "{msg:?}");
-        rx.try_recv().ok()
     }
 
     /// Send `msg` as `trust` through the daemon's handler; the reply, if any.
@@ -368,6 +361,8 @@ async fn the_verbs_are_served_for_the_operator_app_and_other_local_peers_only() 
             Some(ServerMsg::PushAdminTestResult { .. })
         ));
     }
+    // Through the real outbound gate: the refused peer receives the refusal
+    // frame the server's network refusal uses, and nothing else.
     for trust in [
         PeerTrust::Tcp,
         PeerTrust::Paired,
@@ -377,15 +372,34 @@ async fn the_verbs_are_served_for_the_operator_app_and_other_local_peers_only() 
         PeerTrust::Routed,
     ] {
         let rig = Rig::new().await;
-        for (msg, id) in [(status_msg(), "s"), (test_msg("phone"), "t")] {
-            let reply = rig.ask_refused(msg, trust);
+        let tags = SensitiveTags::default();
+        for msg in [status_msg(), test_msg("phone")] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            assert!(admin::handle(&rig.hub, &msg, trust, &tx));
+            let frames: Vec<ServerMsg> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|m| outbound(trust, m, &tags))
+                .collect();
             assert!(
-                matches!(&reply, Some(ServerMsg::DeviceAdminError { request_id, reason })
-                    if request_id == id && reason == "requires_secure_connection"),
-                "{trust:?}: the refusal and no admin reply, got {reply:?}"
+                matches!(frames.as_slice(), [ServerMsg::Error { message }]
+                    if message.starts_with("requires_secure_connection: ")),
+                "{trust:?}: the refusal and nothing else reaches the peer, got {frames:?}"
             );
         }
         assert_eq!(rig.fake.request_count(), 0, "{trust:?}: no send");
+    }
+}
+
+/// The gate stays as it was: the admin-error frame with this code is for a
+/// satellite only, which is why the refusal goes out as a plain `Error`.
+#[test]
+fn the_gate_is_not_widened_for_the_admin_error_refusal_code() {
+    let frame = ServerMsg::DeviceAdminError {
+        request_id: "s".to_string(),
+        reason: "requires_secure_connection".to_string(),
+    };
+    let tags = SensitiveTags::default();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+        assert!(!may_receive(trust, &frame, &tags), "{trust:?}");
     }
 }
 
@@ -427,7 +441,7 @@ async fn with_the_engine_off_both_verbs_answer_with_its_reason() {
     ));
     let reply = rx.recv().await;
     let (line, ok) = nostromo::push::cli::test_line(reply.as_ref().unwrap());
-    assert_eq!((line.as_str(), ok), ("off: permissions", false));
+    assert_eq!((line.as_str(), ok), (KeyProblem::Permissions.line(), false));
 
     // No table at all reads as not configured.
     let bare = HubCell::default();

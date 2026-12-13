@@ -5,7 +5,7 @@ stopped to ask, a decision, a review, an approval request. It sends each one **d
 (APNs)**, signed with your own APNs key. There is no relay and no cloud account.
 
 What a notification may contain is fixed (see [`docs/prds/push-relay.md`](prds/push-relay.md), "What a notification
-says"): the kind of item, the host's name, a short random reference and fixed phrases (and, for a host marked personal, a non-work repository's name). First lines of items reach the
+says"): the kind of item, the host's name, a short reference (a random job reference or a PR number), counts and ages and fixed phrases (and, for a host marked personal, a non-work repository's name). First lines of items reach the
 phone another way, only for hosts you mark personal: [`docs/push-enrichment.md`](push-enrichment.md).
 
 ## Privacy note
@@ -14,7 +14,8 @@ phone another way, only for hosts you mark personal: [`docs/push-enrichment.md`]
 > Apple's push service; there is no relay and no cloud account. Apple holds a
 > notification it could not deliver until it expires: four hours, or the
 > decision's deadline, or the approval's timeout. A notification carries only
-> the kind of item, the host's name, a short random reference and fixed
+> the kind of item, the host's name, a short reference (a random job
+> reference or a PR number), counts and ages and fixed
 > phrases and, for a host marked personal, a non-work repository's name;
 > never a question, a title, a name, a command or a work repository's name.
 > The record of what was sent is kept on the primary for seven days.

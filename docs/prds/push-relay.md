@@ -398,7 +398,7 @@ tap-through is the experience.
 The app has a **Sent notifications** screen listing every notification
 attempted for this device in the last 7 days: time, kind, host, the exact
 title and body as sent, and the outcome — *delivered to Apple*, *rejected by
-Apple*, *relay unreachable*, *held for quiet hours*, *coalesced into a
+Apple*, *Apple unreachable*, *held for quiet hours*, *coalesced into a
 summary*, *withdrawn* (the "no longer needs you" replacement was sent), *skipped:
 resolved during grace delay*. This record is
 kept on the operator's own machines, not in the relay, and is deleted after 7
@@ -416,7 +416,8 @@ screen says so and links to iOS Settings.
 > Apple's push service; there is no relay and no cloud account. Apple holds a
 > notification it could not deliver until it expires: four hours, or the
 > decision's deadline, or the approval's timeout. A notification carries only
-> the kind of item, the host's name, a short random reference and fixed
+> the kind of item, the host's name, a short reference (a random job
+> reference or a PR number), counts and ages and fixed
 > phrases and, for a host marked personal, a non-work repository's name;
 > never a question, a title, a name, a command or a work repository's name.
 > The record of what was sent is kept on the primary for seven days.
