@@ -3930,7 +3930,11 @@ pub(crate) fn focus_decisions_gate(
     if !relay.decisions_enabled() {
         return DecisionsGate::SwitchedOff;
     }
-    if forwarder.tags().tag_is_sensitive(tag) || !forwarder.phi().tag_is_shareable(tag) {
+    // A session a network peer drove is closed too, as it is to approval cards.
+    if forwarder.tags().tag_is_sensitive(tag)
+        || forwarder.is_network_driven(tag)
+        || !forwarder.phi().tag_is_shareable(tag)
+    {
         return DecisionsGate::FocusClosed;
     }
     DecisionsGate::Open
