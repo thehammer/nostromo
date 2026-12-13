@@ -1094,8 +1094,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // never published), then `session_autostart_state` (which focuses the
         // daemon keeps a session for: LocalOnly, dropped too), then the two
         // operator push replies (`push_admin`, `push_admin_test_result`: a
-        // local shell's, never published)
-        146,
+        // local shell's, never published), then `device_decisions_state` (the
+        // decisions switch's state: never published)
+        147,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

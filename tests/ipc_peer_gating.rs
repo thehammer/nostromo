@@ -14618,36 +14618,51 @@ async fn the_decisions_switch_is_the_verified_operator_apps_alone() {
     let (mut local, _) = h.unix(vec![]).await;
     assert!(!h.server.device_decisions().enabled(), "off by default");
 
-    // A local peer that is not the verified operator app is told `not_operator_app`
-    // and not whether the switch is on; nothing changes.
-    for msg in [
-        ClientMsg::DeviceDecisionsGet {
-            request_id: "r-get".into(),
-        },
-        ClientMsg::DeviceDecisionsSet {
-            request_id: "r-set".into(),
-            enabled: true,
-            operator_nonce: Some("guess".into()),
-        },
-    ] {
-        let frames = attack(&mut local, msg).await;
-        let state = frames
+    fn state_of(
+        frames: &[ServerMsg],
+    ) -> (
+        Option<bool>,
+        Option<nostromo::ipc::protocol::DeviceDecisionsError>,
+    ) {
+        frames
             .iter()
             .find_map(|m| match m {
                 ServerMsg::DeviceDecisionsState { enabled, error, .. } => Some((*enabled, *error)),
                 _ => None,
             })
-            .expect("a refusal is answered");
-        assert_eq!(
-            state,
-            (
-                None,
-                Some(nostromo::ipc::protocol::DeviceDecisionsError::NotOperatorApp)
-            ),
-            "a local peer is refused and not told the switch"
-        );
+            .expect("a verb is answered")
     }
+
+    // A change without the connection's own nonce is refused and nothing changes;
+    // the refusal does not say whether the switch is on.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DeviceDecisionsSet {
+            request_id: "r-set".into(),
+            enabled: true,
+            operator_nonce: Some("guess".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        state_of(&frames),
+        (
+            None,
+            Some(nostromo::ipc::protocol::DeviceDecisionsError::NotOperatorApp)
+        ),
+        "a change without the nonce is refused and not told the switch"
+    );
     assert!(!h.server.device_decisions().enabled());
+
+    // The verified operator app may read it.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DeviceDecisionsGet {
+            request_id: "r-get".into(),
+        },
+    )
+    .await;
+    assert_eq!(state_of(&frames), (Some(false), None));
 
     // A paired device's switch verbs are refused before any dispatch.
     for frame in [

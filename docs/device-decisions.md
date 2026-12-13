@@ -61,7 +61,7 @@ One function, `decision_gate` in `src/ipc/uplink.rs`, used for the facts and by 
 
 1. this satellite is personal and the switch is on, else `decisions_off`;
 2. the device is accepted here now under its current key, else `not_accepted` (skipped for the facts stamp);
-3. the tag is not sensitive, else `focus_closed`;
+3. the tag is not sensitive (nor driven by a network peer, as for approval cards), else `focus_closed`;
 4. the tag is shareable after `phi_repos_exempt`, else `focus_closed`.
 
 `devices_may_answer` is steps 1, 3 and 4 holding **and** `stays_on_host` being none. The single rule
