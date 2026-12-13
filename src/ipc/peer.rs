@@ -4535,7 +4535,6 @@ mod tests {
         "DeviceActAnswer",
         "DeviceActApprove",
         "DeviceActConfirm",
-        "DeviceActDecide",
         "DeviceActSend",
         "DeviceActStatus",
         "DeviceActStop",
@@ -4543,7 +4542,7 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActDecide", "DeviceActPairWatch"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {
