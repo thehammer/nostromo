@@ -81,6 +81,9 @@ struct Focus: Codable, Hashable, Identifiable {
     var noCodebase: Bool = false
     /// The private folder a no-codebase focus runs in. Only meaningful with `noCodebase`.
     var workingDirectory: String? = nil
+    /// "Keep Session Running": the daemon keeps a session up for this focus. On unless the operator opts out.
+    /// A `focuses.json` written before this existed decodes as `true`.
+    var keepRunning: Bool = true
 
     /// Where this focus's session, and a new Terminal, run: the repo, or a no-codebase focus's folder.
     /// Nil makes the daemon use the home folder. Never use this for "the repo": that is `projectPath`.
@@ -241,6 +244,8 @@ extension Focus {
         // Additive: absent in every `focuses.json` written before No codebase.
         noCodebase       = try c.decodeIfPresent(Bool.self, forKey: .noCodebase) ?? false
         workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        // Additive: absent in every `focuses.json` written before Keep Session Running (= kept running).
+        keepRunning      = try c.decodeIfPresent(Bool.self, forKey: .keepRunning) ?? true
 
         // Self-heal a daemon-created focus persisted before `daemonTag` existed.
         //

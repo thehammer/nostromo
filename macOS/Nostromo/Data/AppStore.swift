@@ -43,6 +43,9 @@ class AppStore: ObservableObject {
     /// `mother_notice_state` frame; published only when it changes. The UI reflects this alone: a
     /// switch is never shown as changed before the daemon says so.
     @Published private(set) var motherNoticeState: MotherNoticeStateWire?
+    /// The daemon's `session_autostart_state`: which focus sessions it keeps running and which are waiting.
+    /// Nil until its first frame and after a disconnect; published only when it changes.
+    @Published private(set) var autostart: SessionAutostartState?
     /// The daemon's keep-awake state; nil until its first `keep_awake_state` frame and after a disconnect.
     /// The Settings switch reflects this alone.
     @Published private(set) var keepAwakeState: KeepAwakeState?
@@ -1753,6 +1756,7 @@ class AppStore: ObservableObject {
         if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
         keepAwakeFailedFrom = nil
         if motherNoticeState != nil { motherNoticeState = nil }
+        if autostart != nil { autostart = nil }
         if motherNoticeRefusal != nil { motherNoticeRefusal = nil }
     }
 
@@ -1792,6 +1796,9 @@ class AppStore: ObservableObject {
                 keepAwakeSaveFailed = false
                 keepAwakeFailedFrom = nil
             }
+
+        case .sessionAutostartState(let state):
+            if state != autostart { autostart = state }
 
         case .motherNoticeState(let state):
             if state != motherNoticeState { motherNoticeState = state }

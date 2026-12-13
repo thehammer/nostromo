@@ -99,6 +99,17 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private(set) var blocking = 0
     /// "iPhone can send here", in the tooltip only (the row draws nothing for it).
     private var devicePresenceText: String?
+    /// The quiet start-problem line (opted out, deferred, failing, held), in the tooltip and help. Nil in the normal case.
+    var autostartNote: String? {
+        didSet {
+            guard autostartNote != oldValue else { return }
+            updateToolTip()
+            if !focus.isBuiltIn {
+                setAccessibilityHelp([baseSecondary.flatMap { $0.isEmpty ? nil : $0 }, autostartNote]
+                    .compactMap { $0 }.joined(separator: "\n"))
+            }
+        }
+    }
     private(set) var waiting = 0
     var blockingPillText: String? { blocking > 0 ? Self.countText(blocking) : nil }
     var waitingPillText: String? { waiting > 0 ? Self.countText(waiting) : nil }
@@ -615,7 +626,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private func updateToolTip() {
         let counts = FocusBadge.needsYouPhrase(blocking: blocking, waiting: waiting)
         let secondary = focus.isBuiltIn ? nil : baseSecondary.flatMap { $0.isEmpty ? nil : $0 }
-        let text = [counts, activityState.toolTip, devicePresenceText, secondary].compactMap { $0 }.joined(separator: "\n")
+        let text = [counts, activityState.toolTip, devicePresenceText, autostartNote, secondary].compactMap { $0 }.joined(separator: "\n")
         toolTip = text.isEmpty ? nil : text
     }
 

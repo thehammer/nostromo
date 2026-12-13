@@ -82,6 +82,14 @@ class TabBarView: NSView {
     ]
     static let noticeMenuId = NSUserInterfaceItemIdentifier("mother-notices")
     static let deviceSendMenuId = NSUserInterfaceItemIdentifier("device-send-gate")
+    static let keepRunningMenuId = NSUserInterfaceItemIdentifier("keep-session-running")
+
+    /// "Keep Session Running" persists through this store; tests replace it.
+    var focusStore: FocusStore = .shared
+    /// Whether the daemon advertised `session_autostart_v1`. Read when the menu opens.
+    var daemonAdvertisesAutostart: () -> Bool = { AppStore.shared.client.daemonAdvertisesSessionAutostart }
+    /// The clock for the status line's times; tests replace it.
+    var now: () -> Date = { Date() }
 
     /// When false the owner (the sidebar container) draws the background and trailing border.
     var drawsChrome: Bool = true {
@@ -100,6 +108,8 @@ class TabBarView: NSView {
     private var borderView: NSView?
     private var listTopConstraint: NSLayoutConstraint?
     private var addButton: NSView?
+    private let autostartFooter = NSTextField(labelWithString: "")
+    private var autostartFooterHeight: NSLayoutConstraint?
     private var documentView: FlippedView!
 
     // MARK: - Init
@@ -145,6 +155,23 @@ class TabBarView: NSView {
         ])
         addButton = btn
 
+        // One quiet line above "+", shown only while the daemon has starts waiting.
+        autostartFooter.font = Theme.navSubFont
+        autostartFooter.textColor = Theme.fgMuted
+        autostartFooter.lineBreakMode = .byTruncatingTail
+        autostartFooter.maximumNumberOfLines = 1
+        autostartFooter.isHidden = true
+        autostartFooter.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(autostartFooter)
+        let footerHeight = autostartFooter.heightAnchor.constraint(equalToConstant: 0)
+        autostartFooterHeight = footerHeight
+        NSLayoutConstraint.activate([
+            autostartFooter.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            autostartFooter.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            autostartFooter.bottomAnchor.constraint(equalTo: btn.topAnchor),
+            footerHeight,
+        ])
+
         // Scroll view — occupies the space between the top edge and the "+" button
         let sv = NSScrollView()
         sv.drawsBackground    = false
@@ -161,7 +188,7 @@ class TabBarView: NSView {
             listTop,
             sv.leadingAnchor.constraint(equalTo: leadingAnchor),
             sv.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
-            sv.bottomAnchor.constraint(equalTo: btn.topAnchor),
+            sv.bottomAnchor.constraint(equalTo: autostartFooter.topAnchor),
         ])
 
         // Document view — flipped so the top-anchor chain runs top-to-bottom
@@ -176,6 +203,12 @@ class TabBarView: NSView {
         AppStore.shared.$motherJobs
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateSweaters() }
+            .store(in: &cancellables)
+
+        // Waiting starts and each focus's start problems come from the daemon alone.
+        AppStore.shared.$autostart
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshAutostart() }
             .store(in: &cancellables)
 
         // "<device> can send here": a device attached to a focus changes its badge.
@@ -423,6 +456,7 @@ class TabBarView: NSView {
                     showJobsItem.representedObject = focus
                     menu.addItem(showJobsItem)
 
+                    menu.addItem(makeKeepRunningItem(for: focus))
                     menu.addItem(makeNoticeItem(for: focus))
                     menu.addItem(makeDeviceSendItem(for: focus))
                     menu.delegate = self
@@ -486,6 +520,7 @@ class TabBarView: NSView {
 
         updateStates()
         updateSweaters()
+        refreshAutostart()
         updateBadges()
         updateEnvironmentBadges()
         refreshActivity()
@@ -500,6 +535,57 @@ class TabBarView: NSView {
     @objc private func showJobsTapped(_ sender: NSMenuItem) {
         guard let focus = sender.representedObject as? Focus else { return }
         onShowJobs?(focus)
+    }
+
+    /// "Keep Session Running": checked unless the operator opted this focus out. Needs a daemon that knows the opt-out.
+    private func makeKeepRunningItem(for focus: Focus) -> NSMenuItem {
+        let item = NSMenuItem(title: SessionAutostartCopy.keepRunningTitle,
+                              action: #selector(keepRunningTapped(_:)), keyEquivalent: "")
+        item.identifier = Self.keepRunningMenuId
+        item.target = self
+        item.representedObject = focus
+        configureKeepRunning(item, focus: focus)
+        return item
+    }
+
+    private func configureKeepRunning(_ item: NSMenuItem, focus: Focus) {
+        let current = focusStore.focuses.first { $0.id == focus.id } ?? focus
+        item.state = current.keepRunning ? .on : .off
+        let supported = daemonAdvertisesAutostart()
+        item.isEnabled = supported
+        item.toolTip = supported ? nil : SessionAutostartCopy.needsNewerDaemon
+    }
+
+    @objc private func keepRunningTapped(_ sender: NSMenuItem) {
+        guard let focus = sender.representedObject as? Focus else { return }
+        let current = focusStore.focuses.first { $0.id == focus.id } ?? focus
+        focusStore.setKeepRunning(!current.keepRunning, for: focus.id)
+        refreshAutostart()
+    }
+
+    /// The footer and every row's status line, from the daemon's latest state and each focus's own opt-out.
+    func refreshAutostart() {
+        let state = AppStore.shared.autostart
+        if let state, let waiting = state.waiting, waiting.count > 0 {
+            autostartFooter.stringValue = SessionAutostartCopy.footer(waiting, max: state.max, staggerSecs: state.staggerSecs)
+            autostartFooter.toolTip = autostartFooter.stringValue
+            autostartFooter.isHidden = false
+            autostartFooterHeight?.constant = 20
+        } else {
+            autostartFooter.isHidden = true
+            autostartFooterHeight?.constant = 0
+        }
+        let at = now()
+        for row in currentRows {
+            guard case .focus(let focus, _, _, _) = row, !focus.isBuiltIn else { continue }
+            let keep = focusStore.focuses.first { $0.id == focus.id }?.keepRunning ?? focus.keepRunning
+            let entry = state?.entry(tag: focus.sessionTag)
+            let line = SessionAutostartCopy.line(keepRunning: keep, entry: entry, max: state?.max ?? 0, now: at)
+            items[focus.id]?.autostartNote = line.map { line in
+                [line, keep ? entry.flatMap { SessionAutostartCopy.detail($0, now: at) } : nil]
+                    .compactMap { $0 }.joined(separator: "\n")
+            }
+        }
     }
 
     private func makeNoticeItem(for focus: Focus) -> NSMenuItem {
@@ -772,6 +858,10 @@ enum DeviceSendMenu {
 extension TabBarView: NSMenuDelegate {
     /// Refresh the Mother Notices checkmarks from the daemon's state each time a focus menu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if let keepItem = menu.items.first(where: { $0.identifier == Self.keepRunningMenuId }),
+           let focus = keepItem.representedObject as? Focus {
+            configureKeepRunning(keepItem, focus: focus)
+        }
         if let deviceItem = menu.items.first(where: { $0.identifier == Self.deviceSendMenuId }),
            let focus = deviceItem.representedObject as? Focus {
             DeviceSendMenu.configure(deviceItem, tag: focus.sessionTag, model: AppStore.shared.deviceAdmin)

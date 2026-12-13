@@ -77,6 +77,8 @@ public enum MotherNoticeText {
             return "Mother notices held: 3 automatic wakes in a row. Your next message here releases them."
         case .cap:
             return "Mother notices held: 6 wakes this hour. They resume when the hour rolls or after your next message."
+        case .sessionNotRunning(let count):
+            return "\(count) \(count == 1 ? "notice" : "notices") waiting \u{00B7} session not running"
         }
     }
 
