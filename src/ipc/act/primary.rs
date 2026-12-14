@@ -1038,6 +1038,53 @@ mod refused_cap_tests {
         );
     }
 
+    /// The router never forwards anything but a decide to a work host, so an
+    /// outstanding action of another kind for one cannot arise; but the reply
+    /// judge holds that line itself, whatever the table says.
+    #[test]
+    fn a_work_hosts_result_counts_only_for_an_outstanding_decide() {
+        let (r, _dir) = router();
+        let open = |kind, id: &str| {
+            r.state.lock().unwrap().out.insert(
+                id.to_string(),
+                ActOutstanding {
+                    device_id: "d".into(),
+                    host: "w".into(),
+                    kind,
+                    expires: r.clock.mono() + std::time::Duration::from_secs(60),
+                    last: None,
+                    resends: 0,
+                },
+            );
+        };
+        let result = |id: &str| ServerMsg::DeviceActResult {
+            action_id: id.into(),
+            host: "w".into(),
+            state: ActState::Delivered,
+            reason: None,
+            at_ms: 1,
+            server_time_ms: 2,
+            by: None,
+            choice: None,
+        };
+        let work = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Work,
+        };
+        let personal = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Personal,
+        };
+        open(ActKind::Send, "send-1");
+        open(ActKind::Decide, "decide-1");
+        assert_eq!(
+            r.judge_reply(&work, result("send-1")).unwrap_err(),
+            ActReplyDrop::WorkHost
+        );
+        assert!(r.judge_reply(&personal, result("send-1")).is_ok());
+        assert!(r.judge_reply(&work, result("decide-1")).is_ok());
+    }
+
     /// A send with pictures is never remembered as a refused approve, whatever
     /// it was refused for.
     #[test]
