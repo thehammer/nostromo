@@ -85,7 +85,7 @@ public final class DecisionActions: ObservableObject {
 
     // MARK: - What the card needs to know
 
-    public static func key(host: String?, requestId: String) -> String { "\(host ?? "")|\(requestId)" }
+    public nonisolated static func key(host: String?, requestId: String) -> String { "\(host ?? "")|\(requestId)" }
 
     /// The primary's time now, in ms (what a decision's deadline is measured on).
     public var primaryNowMs: UInt64 { clock.createdAtMs() }
