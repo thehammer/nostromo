@@ -238,16 +238,25 @@ satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its liv
   and `stays_on_host`, stamped after the shaping. The push engine reads them as for a personal host. The primary stamps
   `you_may_answer` per connection, and for a work host it is true only if that device's connection was written the card.
 * The text leaves only as `device_decision_card { host, tag, request_id, prompt, detail, choices, deadline, agent_class,
-  stays_on_host }`, on the uplink's `act_reply` frame (an older primary drops it as a work host's reply), only while the
-  gate allows (switch on, tag not sensitive, shareable after exemptions, content not staying on the Mac), and only for a
-  decision whose shell was published. It is sent before its shell.
+  stays_on_host }`, on the uplink's `act_reply` frame, only while the gate allows (switch on, tag not sensitive,
+  shareable after exemptions, content not staying on the Mac), **a device is accepted on that Mac** (with nobody to
+  give it to, the text does not cross), and only for a decision whose shell was published. It is sent before its shell.
+  The work host judges its open decisions again, on the real tag as the daemon broadcast them, when the switch, an
+  acceptance or its registry changes and when the uplink reconnects (it retains an open decision until it resolves or
+  its deadline passes), so a decision opened before a device was accepted becomes answerable, and one that turned
+  protected is told to the primary as closed.
 * `ServerClass::ActCard`, with `may_receive` false for every trust: no broadcast, subscription, replay, snapshot, push
   engine or uplink metadata path carries it.
 
 **Where it is held.** The primary keeps the latest card per (host, request id) **in memory only**, at most 64 per host.
 It is dropped when the decision resolves (`decision_resolved` from that host), when the host stamps the request again
-with `devices_may_answer` false (the switch went off), at its deadline, when the host's uplink
-ends or is replaced, and past the cap oldest first. It is written only to `Paired` connections of an Act iPhone or iPad
+with `devices_may_answer` false (the switch went off, or the repository became protected), **when the host's published
+registry stops listing the card's session** (it was marked sensitive: its shell is never published, so the registry is
+the primary's only word), when the host reports that no device is accepted, at its deadline, when the host's uplink
+ends or is replaced, and past the cap oldest first. The registry check is the primary's own and does not depend on any
+withdraw frame arriving: a card is written, and a shell's `you_may_answer` judged, only while the registry lists its
+session (a card that arrives first waits for the registry). A re-broadcast of an unchanged decision keeps the list of
+devices already written the card; a changed one writes every eligible device again. It is written only to `Paired` connections of an Act iPhone or iPad
 that holds Act now and that host's last report accepts: when it arrives, when the host reports acceptances, and when
 such a device (re)connects. It is never on the broadcast channel, so the push engine never sees it. It is never
 logged and never in diagnostics, except as a count.
@@ -256,11 +265,14 @@ logged and never in diagnostics, except as a count.
 decision text never reaches a TCP peer, a routed peer, the operator app, a watch, the push engine, a log or the
 activity log. `decision_resolved` from it never names the device.
 
-**Answer race.** The executor checks the gate, writes the activity record, and the registry re-checks the gate under
-its own lock just before the answer applies (a closed gate is `focus_closed`, the request stays open). This holds for
+**Answer race.** The executor checks the gate, writes the activity record, and the registry re-checks the gate **and that
+the device is still accepted** under its own lock just before the answer applies (either failing is `focus_closed`, the
+request stays open). This holds for
 the primary's own decisions, a personal satellite's and a work satellite's.
 
 **Mixed versions.** An older work daemon never sends a card and drops a decide (the primary times the action out as
 before): the phone shows "Answer it on <host>", since `you_may_answer` is false without a card. An older primary never
-forwards a decide to a work host. A newer work daemon under an older primary sends a card the primary drops.
+forwards a decide to a work host. A newer work daemon under an older primary sends a card the older
+primary cannot decode: `ServerMsg` has no catch-all variant there, so the whole uplink frame fails to parse and is
+counted as junk against the publish bucket (still dropped, and nothing is held or shown).
 

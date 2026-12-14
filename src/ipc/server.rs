@@ -9437,6 +9437,31 @@ mod decide_gate_tests {
     }
 
     #[test]
+    fn an_answer_from_a_device_no_longer_accepted_is_not_applied() {
+        let mut open = open_decision();
+        open.dispatch.install_decision_gate(Arc::new(|_| true));
+        let req = |open: &Open, accepted: bool| {
+            open.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag: TAG,
+                    request_id: &open.request_id,
+                    card_digest: &open.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
+                },
+                &|| accepted,
+            )
+        };
+        // Withdrawn between the executor's look and the apply: refused, open.
+        assert_eq!(req(&open, false), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+        assert_eq!(req(&open, true), DeviceDecideResult::Applied);
+    }
+
+    #[test]
     fn an_answer_is_never_applied_where_no_gate_was_installed() {
         let mut open = open_decision();
         assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);

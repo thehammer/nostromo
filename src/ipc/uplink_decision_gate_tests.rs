@@ -637,3 +637,113 @@ fn the_shared_state_stamps_after_shaping_and_never_without_a_relay() {
     let out = orphan.on_broadcast(request(None, true)).expect("published");
     assert_eq!(facts_of(&out), (false, None, false));
 }
+
+// ── no card without an accepted device; the replay after a reconnect ───────
+
+#[test]
+fn a_work_satellite_sends_no_card_while_no_device_is_accepted_here() {
+    let (rig, _) = Rig::open();
+    let sh = work_shared(&rig, &["admin-portal"]);
+    assert!(
+        sh.decision_card(&raw_decision(2, None)).is_some(),
+        "a device is accepted: the card is built"
+    );
+    rig.relay
+        .accept_device(DEVICE, &key_id(&rig.key), false)
+        .unwrap();
+    assert!(!rig.relay.any_device_accepted());
+    assert!(
+        sh.decision_card(&raw_decision(2, None)).is_none(),
+        "nobody accepted: the text stays on this Mac"
+    );
+}
+
+/// The frames of a reconnect: each shell with the card sent ahead of it.
+fn reconnect(sh: &mut Shared) -> Vec<(Option<ServerMsg>, ServerMsg)> {
+    sh.replay_with_cards(false)
+}
+
+#[test]
+fn a_work_satellites_open_decision_is_answerable_again_after_a_reconnect() {
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    let first = sh.on_broadcast(raw_decision(2, None)).expect("published");
+    let again = reconnect(&mut sh);
+    assert_eq!(again.len(), 1, "the open decision is sent again");
+    let (card, shell) = &again[0];
+    // The shell is judged by the tag as the daemon broadcast it, not by the
+    // pseudonymous one the shaping left on it, and says what it said before.
+    assert_eq!(facts_of(shell), facts_of(&first));
+    assert_eq!(facts_of(shell), (true, None, false));
+    let Some(ServerMsg::DeviceDecisionCard { tag, prompt, .. }) = card else {
+        panic!("the card goes with it: {card:?}");
+    };
+    assert_eq!(tag, &pseudonymous_tag(&[7u8; 32], TAG));
+    assert_eq!(prompt, "p");
+}
+
+#[test]
+fn a_replayed_decision_keeps_why_it_stays_on_the_mac() {
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    sh.on_broadcast(raw_decision(5, Some(DecisionStay::TooManyChoices)))
+        .expect("published");
+    let again = reconnect(&mut sh);
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        facts_of(&again[0].1),
+        (false, Some(DecisionStay::TooManyChoices), false)
+    );
+    assert!(again[0].0.is_none(), "no card for a decision that stays");
+}
+
+#[test]
+fn a_sensitive_or_resolved_or_expired_decision_is_not_sent_again() {
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    sh.on_broadcast(raw_decision(2, None)).expect("published");
+    rig.tags.mark_tag(TAG);
+    assert!(reconnect(&mut sh).is_empty(), "sensitive: nothing, no card");
+    assert!(reconnect(&mut sh).is_empty(), "and it was forgotten");
+
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    sh.on_broadcast(raw_decision(2, None)).expect("published");
+    let _ = sh.on_broadcast(ServerMsg::DecisionResolved {
+        tag: TAG.into(),
+        request_id: "req-1".into(),
+        resolution: crate::ipc::protocol::DecisionResolution::Answered,
+        choice_id: None,
+        host: Some(HOST.into()),
+        by_device: None,
+    });
+    assert!(reconnect(&mut sh).is_empty(), "resolved");
+
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    let mut late = raw_decision(2, None);
+    if let ServerMsg::DecisionRequest { deadline, .. } = &mut late {
+        *deadline = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+    }
+    sh.on_broadcast(late);
+    assert!(reconnect(&mut sh).is_empty(), "past its deadline");
+}
+
+#[test]
+fn a_registry_change_judges_the_open_decisions_again_and_withdraws_a_closed_one() {
+    // The repository turns protected: the same decision, judged again, is told
+    // to the primary as closed and with no card (which takes the held one back).
+    let (rig, _) = Rig::open();
+    let mut sh = work_shared(&rig, &["admin-portal"]);
+    sh.on_broadcast(raw_decision(2, None)).expect("published");
+    sh.forwarder
+        .refresh_registry(&[focus(TAG, "/code/admin-portal")]);
+    sh.on_broadcast(ServerMsg::FocusRegistryUpdated {
+        focuses: vec![focus(TAG, "/code/admin-portal")],
+        host: Some(HOST.into()),
+    });
+    let again = sh.replay_with_cards(true);
+    assert_eq!(again.len(), 1);
+    assert_eq!(facts_of(&again[0].1), (false, None, false));
+    assert!(again[0].0.is_none());
+}

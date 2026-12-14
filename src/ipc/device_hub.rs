@@ -2455,6 +2455,82 @@ mod tests {
     }
 
     #[test]
+    fn a_card_is_written_only_while_the_host_lists_its_session() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let mut line = connect(&hub, &phone);
+
+        // The registry does not list the session yet: the card is held, unwritten.
+        list_tags(&hub, &[]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(line.cards().is_empty(), "not listed");
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        assert_eq!(hub.work_cards_held(), 1);
+
+        // Listed: written. Not listed any more (sensitive or protected): gone,
+        // and a reconnect or a device accepted later is written nothing.
+        list_tags(&hub, &[]);
+        assert_eq!(hub.work_cards_held(), 0, "a registry without it drops it");
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        list_tags(&hub, &[CARD_TAG]);
+        assert_eq!(line.cards().len(), 1, "written once the host lists it");
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        list_tags(&hub, &["f-0a1b2c3e"]);
+        assert_eq!(hub.work_cards_held(), 0);
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.deliver_work_cards(None, Some((&phone, &tx)));
+        assert!(rx.try_recv().is_err(), "a reconnect: nothing");
+        let (other, other_key) = act_device(&hub, "Other", DeviceKind::Iphone);
+        let mut other_line = connect(&hub, &other);
+        host_accepts_report(
+            &hub,
+            WORK,
+            Egress::Work,
+            &[(&phone, &key), (&other, &other_key)],
+        );
+        assert!(
+            other_line.cards().is_empty(),
+            "accepted afterwards: nothing"
+        );
+    }
+
+    #[test]
+    fn a_card_listed_by_the_registry_but_unlisted_by_unpublishing_is_not_answerable() {
+        // The primary-side check holds even if the registry frame that would
+        // have dropped the card was lost: the router's own view is consulted
+        // when a card is written and when `you_may_answer` is judged.
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let _line = connect(&hub, &phone);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+        // Only the router hears of it (the hub's drop did not run).
+        hub.router().observe_published(
+            WORK,
+            &ServerMsg::FocusRegistryUpdated {
+                focuses: vec![],
+                host: Some(WORK.into()),
+            },
+        );
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+    }
+
+    #[test]
+    fn the_last_acceptance_withdrawn_takes_the_held_cards() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert_eq!(hub.work_cards_held(), 1);
+        host_accepts_report(&hub, WORK, Egress::Work, &[]);
+        assert_eq!(hub.work_cards_held(), 0);
+    }
+
+    #[test]
     fn a_withdrawn_acceptance_is_no_longer_an_acceptance_for_decisions() {
         let (_d, hub, _up) = hub_with_work();
         let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
