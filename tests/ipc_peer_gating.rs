@@ -15432,3 +15432,135 @@ mod you_may_answer {
         assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
     }
 }
+
+/// A work satellite's decision in full (`device_decision_card`, D4) has one way
+/// out: a write to one paired Act iPhone or iPad, made by the primary after its own
+/// checks. It is `ServerClass::ActCard`, which no trust may receive, so no
+/// broadcast, subscription, replay or push path carries it.
+mod device_decision_card {
+    use super::*;
+    use nostromo::ipc::devices::SatelliteAdmin;
+    use nostromo::ipc::peer::{
+        classify_server_msg, may_receive, outbound, redact_for_network, redact_for_uplink_metadata,
+        PeerTrust, SensitiveTags, ServerClass,
+    };
+    use nostromo::ipc::protocol::DecisionChoice;
+
+    const PROMPT: &str = "Which datastore should the quarterly migration target?";
+
+    fn card(tag: &str) -> ServerMsg {
+        ServerMsg::DeviceDecisionCard {
+            tag: tag.into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: PROMPT.into(),
+            detail: Some("It cannot be undone.".into()),
+            choices: vec![DecisionChoice {
+                id: "a".into(),
+                label: "Alpha datastore".into(),
+                detail: None,
+                is_default: false,
+            }],
+            host: Some("tokyo-work".into()),
+            deadline: None,
+            agent_class: None,
+            stays_on_host: None,
+        }
+    }
+
+    fn every_trust() -> Vec<PeerTrust> {
+        vec![
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+            PeerTrust::Routed,
+            PeerTrust::Paired,
+            PeerTrust::Tcp,
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Off,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::ReadOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::RevokeOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Full,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_device_decision_card_is_an_act_card_that_no_trust_may_receive_or_be_sent() {
+        let tags = SensitiveTags::in_memory();
+        for tag in ["f-0a1b2c3d", "cody-1", ""] {
+            let msg = card(tag);
+            assert!(
+                matches!(classify_server_msg(&msg), ServerClass::ActCard(t) if t == tag),
+                "{tag:?}"
+            );
+            for trust in every_trust() {
+                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {tag:?}");
+                assert!(
+                    outbound(trust, msg.clone(), &tags).is_none(),
+                    "{trust:?} {tag:?}: outbound"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_withheld_whatever_the_sensitive_tags_say() {
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("f-0a1b2c3d");
+        let open = SensitiveTags::in_memory();
+        for t in [&tags, &open] {
+            for trust in every_trust() {
+                assert!(!may_receive(trust, &card("f-0a1b2c3d"), t), "{trust:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_work_metadata_path_never_holds_a_card_and_a_network_redaction_does_not_pass_it() {
+        let tags = SensitiveTags::in_memory();
+        assert!(redact_for_uplink_metadata(card("f-0a1b2c3d"), &[7u8; 32], &tags).is_none());
+        assert!(!nostromo::ipc::peer::is_uplink_metadata_shape(&card(
+            "f-0a1b2c3d"
+        )));
+        let redacted = redact_for_network(card("f-0a1b2c3d"), &tags);
+        // Whatever a network redaction makes of it, no network peer is sent it.
+        for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+            assert!(!may_receive(trust, &redacted, &tags), "{trust:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_put_on_the_broadcast_channel_reaches_no_connection_not_even_the_app() {
+        let h = spawn_server().await;
+        let (mut tcp, mut seen_tcp) = h.tcp(vec![]).await;
+        let (mut app, mut seen_app) = h.unix(vec![]).await;
+        let (mut decisions, mut seen_decisions) = h.tcp(vec![Topic::Decision]).await;
+
+        h.broadcast(card("f-0a1b2c3d"));
+        h.broadcast(card("cody-1"));
+        h.broadcast(ServerMsg::Pong);
+        seen_tcp.extend(recv_until(&mut tcp, |m| matches!(m, ServerMsg::Pong)).await);
+        seen_app.extend(recv_until(&mut app, |m| matches!(m, ServerMsg::Pong)).await);
+        seen_decisions.extend(recv_until(&mut decisions, |m| matches!(m, ServerMsg::Pong)).await);
+
+        for (who, seen) in [
+            ("a TCP peer", &seen_tcp),
+            ("the operator app", &seen_app),
+            ("a decisions subscriber", &seen_decisions),
+        ] {
+            assert!(
+                !seen
+                    .iter()
+                    .any(|m| matches!(m, ServerMsg::DeviceDecisionCard { .. })),
+                "{who} was sent a card"
+            );
+            let wire = serde_json::to_string(seen).unwrap();
+            assert!(!wire.contains(PROMPT), "{who}: card text on the wire");
+        }
+    }
+}

@@ -38,6 +38,7 @@ const FILES: &[&str] = &[
     "server-decision-request-device-facts.json",
     "server-decision-request-you-may-answer.json",
     "server-decision-resolved-by-device.json",
+    "server-device-decision-card.json",
     "server-device-decisions-state.json",
     "client-device-decisions-set.json",
     "server-device-act-result-decide.json",
@@ -564,4 +565,66 @@ fn the_request_a_paired_device_is_sent_is_committed_with_you_may_answer() {
             ..
         }
     ));
+}
+
+/// A work satellite's decision in full, as the primary writes it to an accepted
+/// Act phone (`docs/device-decisions.md`, "Work hosts"): the pseudonymous tag the
+/// phone signs, the request id, the text, the choices with their real ids and the
+/// host it lives on. Never on any other path.
+#[test]
+fn the_device_decision_card_a_work_host_sends_is_committed() {
+    let full = ServerMsg::DeviceDecisionCard {
+        tag: "f-0a1b2c3d".into(),
+        request_id: REQUEST_ID.into(),
+        prompt: "Which database should the migration target?".into(),
+        detail: Some("It is irreversible once run.".into()),
+        choices: vec![
+            choice("alpha", "Alpha store", Some("The older one")),
+            choice("beta", "Beta store", None),
+        ],
+        host: Some("sample-work".into()),
+        deadline: chrono::DateTime::from_timestamp_millis(DEADLINE),
+        agent_class: Some(nostromo::push::wire::AgentClass::Mother),
+        stays_on_host: None,
+    };
+    // Only what is needed: no detail, no deadline, no agent, one choice.
+    let minimal = ServerMsg::DeviceDecisionCard {
+        tag: "f-0a1b2c3d".into(),
+        request_id: REQUEST_ID.into(),
+        prompt: "Ship it?".into(),
+        detail: None,
+        choices: vec![choice("yes", "Yes", None)],
+        host: None,
+        deadline: None,
+        agent_class: None,
+        stays_on_host: None,
+    };
+    let frames = json!({ "full": full, "minimal": minimal });
+    check("server-device-decision-card.json", &frames);
+
+    // The wire contract, written out here and not asked of the daemon.
+    let full = &frames["full"];
+    assert_eq!(full["type"], "device_decision_card");
+    assert_eq!(full["tag"], "f-0a1b2c3d");
+    assert_eq!(full["host"], "sample-work");
+    assert_eq!(full["deadline"], "2024-12-05T12:15:00Z");
+    assert_eq!(full["choices"][0]["id"], "alpha");
+    for key in ["devices_may_answer", "you_may_answer", "by_device"] {
+        assert!(full.get(key).is_none(), "{key} is not a card's field");
+    }
+    // Absent fields are omitted, not null.
+    let minimal = &frames["minimal"];
+    for key in ["detail", "host", "deadline", "agent_class", "stays_on_host"] {
+        assert!(minimal.get(key).is_none(), "{key} on a minimal card");
+    }
+
+    // And both decode back to what was written.
+    for name in ["full", "minimal"] {
+        let back: ServerMsg = serde_json::from_value(frames[name].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), frames[name], "{name}");
+    }
+    // A card a phone has no field for yet decodes (unknown keys are ignored).
+    let mut future = frames["full"].clone();
+    future["a_field_from_the_future"] = json!(true);
+    assert!(serde_json::from_value::<ServerMsg>(future).is_ok());
 }

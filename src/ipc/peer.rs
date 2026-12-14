@@ -1139,6 +1139,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // first). It moves only on the routed-attach reply path to the one
         // device that asked, which makes its own Act checks.
         ServerMsg::SessionApprovalCard { tag, .. } => ServerClass::ActCard(tag),
+        // A work satellite's decision in full: the same class, the same
+        // answer (`may_receive` is false for every trust). It moves only as a
+        // targeted write to one paired Act device, after the primary's checks.
+        ServerMsg::DeviceDecisionCard { tag, .. } => ServerClass::ActCard(tag),
         // The Mac's "Approvals from devices" switch: the operator app's alone.
         ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
             ServerClass::LocalOnly

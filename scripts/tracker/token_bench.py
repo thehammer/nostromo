@@ -15,7 +15,9 @@ PRD 30 targets. The hermetic test asserts the same targets against
 
 Environment:
   ANTHROPIC_API_KEY     required
-  TRACKER_BENCH_MODEL   model whose tokenizer to use (default claude-sonnet-4-5)
+  TRACKER_BENCH_MODEL   model whose tokenizer to use. Unset: the latest Sonnet,
+                        resolved once via the Models API and printed. An explicit
+                        value is used as is. Resolution failure is an error.
 """
 import json
 import os
@@ -25,7 +27,34 @@ import urllib.request
 from pathlib import Path
 
 URL = "https://api.anthropic.com/v1/messages/count_tokens"
-MODEL = os.environ.get("TRACKER_BENCH_MODEL", "claude-sonnet-4-5")
+MODELS_URL = "https://api.anthropic.com/v1/models"
+FAMILY = "sonnet"
+MODEL = os.environ.get("TRACKER_BENCH_MODEL")
+
+
+def resolve_latest(family: str, key: str) -> str:
+    """Newest `claude-{family}-*` model id by created_at, from the Models API."""
+    headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    best = None  # (created_at, id)
+    after = None
+    while True:
+        url = MODELS_URL + "?limit=1000" + (f"&after_id={after}" if after else "")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+                page = json.load(resp)
+        except Exception as err:
+            raise RuntimeError(f"could not list models to resolve latest {family}: {err}") from err
+        for m in page.get("data", []):
+            if m["id"].startswith(f"claude-{family}-") and (best is None or m["created_at"] > best[0]):
+                best = (m["created_at"], m["id"])
+        if not page.get("has_more"):
+            break
+        after = page.get("last_id")
+        if not after:
+            break
+    if best is None:
+        raise RuntimeError(f"no model id starting with claude-{family}- found")
+    return best[1]
 
 
 def count(text: str, key: str) -> int:
@@ -48,6 +77,14 @@ def main() -> int:
     if not key:
         print("ANTHROPIC_API_KEY is not set", file=sys.stderr)
         return 2
+    global MODEL
+    if not MODEL:
+        try:
+            MODEL = resolve_latest(FAMILY, key)
+        except RuntimeError as err:
+            print(err, file=sys.stderr)
+            return 2
+        print(f"resolved latest {FAMILY}: {MODEL}", file=sys.stderr)
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("target/tracker-bench")
     files = sorted(root.glob("*.json"))
     if not files:

@@ -260,8 +260,14 @@ impl ActTarget for LocalTarget {
     fn decision_gate(&self, tag: &str, _device_id: &str) -> DecisionsGate {
         (self.gate)(tag)
     }
-    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
-        self.registry.lock().unwrap().answer_from_device(req)
+    fn decide(&self, req: &DeviceDecide<'_>, _device_id: &str) -> DeviceDecideResult {
+        // The gate is judged again under the registry's lock, just before the
+        // answer applies (it reads a registry snapshot, never the session
+        // manager's lock).
+        self.registry
+            .lock()
+            .unwrap()
+            .answer_from_device_if(req, &|tag| (self.gate)(tag) == DecisionsGate::Open)
     }
     fn send(
         &self,
@@ -490,8 +496,11 @@ impl ActRouter {
         let key = hub.act_key(device_id).ok_or(ActRefusal::NotAct)?;
         match hub.router().host_egress(action.host) {
             None => return Err(ActRefusal::HostUnreachable),
-            Some(Egress::Work) => return Err(ActRefusal::EgressMetadata),
-            Some(Egress::Personal) => {}
+            // A work host takes a decision's answer and nothing else.
+            Some(Egress::Work) if action.kind != ActKind::Decide => {
+                return Err(ActRefusal::EgressMetadata)
+            }
+            Some(Egress::Work | Egress::Personal) => {}
         }
         if !hub.host_accepts(action.host, device_id) {
             return Err(ActRefusal::NotAccepted);
@@ -801,8 +810,9 @@ impl ActRouter {
 
     /// A satellite's `act_reply`. Delivered to every live connection of the
     /// device only when it is a `DeviceActResult` for an action outstanding
-    /// (or asked about) for **that** host, from a personal record, naming the
-    /// record's own host; otherwise dropped and counted.
+    /// (or asked about) for **that** host, naming the record's own host, and from a
+    /// work record only when it is for an outstanding `decide`; otherwise dropped
+    /// and counted.
     pub fn accept_act_reply(
         &self,
         hub: &dyn ActHub,
@@ -827,7 +837,9 @@ impl ActRouter {
         record: &SatelliteRecord,
         msg: ServerMsg,
     ) -> Result<(String, ServerMsg), ActReplyDrop> {
-        if record.egress != Egress::Personal {
+        // A work host's reply counts only as a decide's result, below.
+        let work = record.egress != Egress::Personal;
+        if work && !matches!(msg, ServerMsg::DeviceActResult { .. }) {
             return Err(ActReplyDrop::WorkHost);
         }
         let ServerMsg::DeviceActResult {
@@ -851,7 +863,11 @@ impl ActRouter {
         st.out.retain(|_, o| o.is_open(now));
         st.status.retain(|_, (_, due)| *due > now);
         let device_id = match st.out.get_mut(&action_id) {
-            Some(o) if o.host == record.name && state != ActState::Unknown => {
+            Some(o)
+                if o.host == record.name
+                    && state != ActState::Unknown
+                    && (!work || o.kind == ActKind::Decide) =>
+            {
                 // Not forwarded again after its last word: kept 10 minutes to
                 // answer a re-send.
                 o.last = Some(state);
@@ -860,6 +876,9 @@ impl ActRouter {
                 }
                 o.device_id.clone()
             }
+            // A work host is never asked where an action stands, and its word
+            // on anything but an outstanding decide is dropped.
+            _ if work => return Err(ActReplyDrop::WorkHost),
             found => {
                 // Another host's id; an `unknown` from the right host for an
                 // id nobody asked about is just unknown.
@@ -1017,6 +1036,53 @@ mod refused_cap_tests {
             "{} bytes",
             std::mem::size_of::<ActOutstanding>()
         );
+    }
+
+    /// The router never forwards anything but a decide to a work host, so an
+    /// outstanding action of another kind for one cannot arise; but the reply
+    /// judge holds that line itself, whatever the table says.
+    #[test]
+    fn a_work_hosts_result_counts_only_for_an_outstanding_decide() {
+        let (r, _dir) = router();
+        let open = |kind, id: &str| {
+            r.state.lock().unwrap().out.insert(
+                id.to_string(),
+                ActOutstanding {
+                    device_id: "d".into(),
+                    host: "w".into(),
+                    kind,
+                    expires: r.clock.mono() + std::time::Duration::from_secs(60),
+                    last: None,
+                    resends: 0,
+                },
+            );
+        };
+        let result = |id: &str| ServerMsg::DeviceActResult {
+            action_id: id.into(),
+            host: "w".into(),
+            state: ActState::Delivered,
+            reason: None,
+            at_ms: 1,
+            server_time_ms: 2,
+            by: None,
+            choice: None,
+        };
+        let work = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Work,
+        };
+        let personal = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Personal,
+        };
+        open(ActKind::Send, "send-1");
+        open(ActKind::Decide, "decide-1");
+        assert_eq!(
+            r.judge_reply(&work, result("send-1")).unwrap_err(),
+            ActReplyDrop::WorkHost
+        );
+        assert!(r.judge_reply(&personal, result("send-1")).is_ok());
+        assert!(r.judge_reply(&work, result("decide-1")).is_ok());
     }
 
     /// A send with pictures is never remembered as a refused approve, whatever

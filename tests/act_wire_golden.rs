@@ -967,6 +967,7 @@ const DECIDE_FIXTURES: &[&str] = &[
     "server-decision-request-device-facts.json",
     "server-decision-request-you-may-answer.json",
     "server-decision-resolved-by-device.json",
+    "server-device-decision-card.json",
     "server-device-decisions-state.json",
     "client-device-decisions-set.json",
     "server-device-act-result-decide.json",

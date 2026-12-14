@@ -210,6 +210,10 @@ pub enum DeviceDecideResult {
     ClockSkew,
     /// The request belongs to another focus than the one signed for.
     WrongTag,
+    /// The gate closed between the executor's check and the answer (the
+    /// switch turned off, the focus marked or protected): nothing was applied
+    /// and the request stays open.
+    FocusClosed,
 }
 
 #[cfg(test)]

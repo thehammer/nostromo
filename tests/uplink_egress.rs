@@ -560,7 +560,9 @@ fn work_egress_refuses_a_decision_with_a_request_id_that_could_carry_text() {
 }
 
 #[test]
-fn work_egress_publishes_nothing_about_who_may_answer_a_decision() {
+fn work_egress_redaction_leaves_the_who_may_answer_facts_off_for_the_uplink_to_stamp() {
+    // D4-5: `redact_for_uplink_metadata` is unchanged. The two closed facts are
+    // stamped after it, by the uplink, once its gate has been asked.
     let request = frame(json!({
         "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
         "prompt": "MARKER-prompt", "choices": [{"id": "a", "label": "MARKER-label"}],
@@ -571,20 +573,91 @@ fn work_egress_publishes_nothing_about_who_may_answer_a_decision() {
     for key in ["devices_may_answer", "stays_on_host", "you_may_answer"] {
         assert!(v.get(key).is_none(), "{key} left a work host: {v}");
     }
+    assert!(!json_of(&out).contains("MARKER"));
     assert!(nostromo::ipc::peer::is_uplink_metadata_shape(&out));
-    // A frame that still carries one is not metadata.
-    for (key, value) in [
-        ("devices_may_answer", json!(true)),
-        ("stays_on_host", json!("too_long")),
-        ("you_may_answer", json!(true)),
+}
+
+#[test]
+fn the_work_metadata_shape_allows_exactly_the_two_closed_facts_on_a_decision_and_nothing_else() {
+    let shell = |extra: Value| {
+        let mut v = serde_json::to_value(
+            redact_for_uplink_metadata(
+                frame(json!({
+                    "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+                    "prompt": "MARKER-prompt",
+                    "choices": [{"id": "a", "label": "MARKER-label"}, {"id": "b", "label": "x"}]
+                })),
+                &KEY,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        frame(v)
+    };
+    let shape = |extra: Value| is_uplink_metadata_shape(&shell(extra));
+
+    // The two facts, each alone and together, in every value of the vocabulary.
+    assert!(shape(json!({})));
+    assert!(shape(json!({"devices_may_answer": true})));
+    assert!(shape(json!({"devices_may_answer": false})));
+    for stay in ["too_many_choices", "hidden_characters", "too_long"] {
+        assert!(shape(json!({"stays_on_host": stay})), "{stay}");
+    }
+    // The shape check does not judge consistency (the primary's ingest does).
+    assert!(shape(
+        json!({"devices_may_answer": true, "stays_on_host": "too_long"})
+    ));
+
+    // `you_may_answer` is the primary's alone.
+    assert!(!shape(json!({"you_may_answer": true})));
+    assert!(!shape(
+        json!({"devices_may_answer": true, "you_may_answer": true})
+    ));
+
+    // And no other field is let through: no text, no repository, no pane.
+    for (what, extra) in [
+        ("prompt", json!({"prompt": "MARKER-prompt"})),
+        ("detail", json!({"detail": "MARKER-detail"})),
+        ("repo", json!({"repo": "MARKER-repo"})),
+        ("repo_owner", json!({"repo_owner": "MARKER-owner"})),
+        ("context_pane_id", json!({"context_pane_id": "MARKER-pane"})),
+        (
+            "a choice label",
+            json!({"choices": [{"id": "c0", "label": "MARKER-label"}]}),
+        ),
+        (
+            "a real choice id",
+            json!({"choices": [{"id": "ship-it", "label": ""}]}),
+        ),
+        (
+            "a choice detail",
+            json!({"choices": [{"id": "c0", "label": "", "detail": "MARKER-d"}]}),
+        ),
+        ("a real tag", json!({"tag": "cody-1"})),
+        (
+            "a request id that could carry text",
+            json!({"request_id": "has spaces and text"}),
+        ),
     ] {
-        let mut v = serde_json::to_value(&out).unwrap();
-        v[key] = value;
         assert!(
-            !nostromo::ipc::peer::is_uplink_metadata_shape(&frame(v)),
-            "{key} passes the work shape check"
+            !shape(extra.clone()),
+            "{what} passes the work shape check: {extra}"
+        );
+        // Not even beside the two facts.
+        let mut with_facts = extra.clone();
+        with_facts["devices_may_answer"] = json!(true);
+        assert!(
+            !shape(with_facts),
+            "{what} passes the work shape check beside the facts"
         );
     }
+}
+
+#[test]
+fn a_work_hosts_resolved_decision_still_names_no_device_and_no_choice() {
     let resolved = frame(json!({
         "type": "decision_resolved", "tag": "cody-1", "request_id": "req-1",
         "resolution": "answered", "choice_id": "a", "by_device": "MARKER-device"
@@ -595,8 +668,12 @@ fn work_egress_publishes_nothing_about_who_may_answer_a_decision() {
         "by_device left a work host"
     );
     let mut v = serde_json::to_value(&out).unwrap();
+    assert!(is_uplink_metadata_shape(&frame(v.clone())));
     v["by_device"] = json!("Sample iPhone");
-    assert!(!nostromo::ipc::peer::is_uplink_metadata_shape(&frame(v)));
+    assert!(!is_uplink_metadata_shape(&frame(v.clone())));
+    v["by_device"] = Value::Null;
+    v["choice_id"] = json!("a");
+    assert!(!is_uplink_metadata_shape(&frame(v)));
 }
 
 #[test]
@@ -1095,8 +1172,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // daemon keeps a session for: LocalOnly, dropped too), then the two
         // operator push replies (`push_admin`, `push_admin_test_result`: a
         // local shell's, never published), then `device_decisions_state` (the
-        // decisions switch's state: never published)
-        147,
+        // decisions switch's state: never published), then
+        // `device_decision_card` (a work host's decision in full: its own
+        // carrier, never published)
+        148,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
