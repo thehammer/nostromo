@@ -713,18 +713,25 @@ async fn the_gate_follows_a_registry_update_without_asking_the_session_manager()
     let card = p.phone_card().await;
     assert!(card.you_may_answer, "an ordinary focus is open");
 
-    // The focus now lives in a protected repository. The session manager's lock
-    // is held by this thread the whole time: a gate that asked it would hang.
+    // The focus now lives in a protected repository. Another thread holds the
+    // session manager's lock the whole time: a gate that asked it would hang.
     let mgr = Arc::clone(&p.rig.session_mgr);
-    let mut guard = mgr.lock().unwrap();
-    guard.set_focus_registry(vec![focus_json(TAG, "/code/referral-monitor")]);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let mut guard = mgr.lock().unwrap();
+        guard.set_focus_registry(vec![focus_json(TAG, "/code/referral-monitor")]);
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+    });
+    held_rx.recv().unwrap();
     let msg = p.pick(&card, "a");
     let id = action_id_of(&msg);
     p.phone.conn.send(&msg).await;
-    let story = tokio::time::timeout(Duration::from_secs(10), p.phone.story(&id))
-        .await
-        .expect("the gate answers from its snapshot, not from the session manager");
-    drop(guard);
+    let story = tokio::time::timeout(Duration::from_secs(10), p.phone.story(&id)).await;
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let story = story.expect("the gate answers from its snapshot, not from the session manager");
     assert_eq!(story, vec![refused(ActRefusal::FocusClosed)]);
     assert!(p.still_open(&card));
 
