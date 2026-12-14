@@ -780,9 +780,12 @@ fn a_decision_raised_while_a_session_stops_does_not_deadlock_the_daemon() {
         })
     };
     for _ in 0..2 {
-        done_rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("the daemon deadlocked: the decision gate waits on the session manager");
+        if done_rx.recv_timeout(Duration::from_secs(20)).is_err() {
+            // The rig's drop would take the very lock the threads deadlocked on.
+            std::mem::forget(p);
+            std::mem::forget(rt);
+            panic!("the daemon deadlocked: the decision gate waits on the session manager");
+        }
     }
     stopper.join().unwrap();
     asker.join().unwrap();
