@@ -697,9 +697,6 @@ public final class DaemonStore: ObservableObject {
                     // frame says it is (still) there.
                     self?.hostedDecisions = [:]
                     self?.resolvedHostedDecisions = []
-                    // ...and the same on disk: one answered at the Mac while the phone was away
-                    // never sends its `decision_resolved`, so the cached copy would outlive it.
-                    self?.cache?.forgetHostedDecisions()
                     // Request the current session lists (the primary's, and each connected personal satellite's).
                     self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(true)

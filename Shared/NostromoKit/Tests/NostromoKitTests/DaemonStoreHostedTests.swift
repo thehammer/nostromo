@@ -373,46 +373,35 @@ final class DaemonStoreHostedTests: XCTestCase {
                        "A live frame that says it is still there brings it back")
     }
 
-    func testConnectingForgetsCachedHostedDecisionsFromDiskSoALateRelaunchDoesNotShowThem() async throws {
+    func testNoDecisionTextIsWrittenToDiskWhateverTheHost() async throws {
         let cacheA = makeCache()
         let (storeA, transportA) = await makeStore(cache: cacheA)
         try await populateHosts(via: transportA)
+        await deliver(decisionFrame(host: "kobe", id: "req-1", prompt: "WORK-PROMPT-MARKER"), via: transportA)
+        XCTAssertEqual(storeA.hostedDecisions["kobe"]?.count, 2, "Precondition: the phone holds them in memory")
         withExtendedLifetime(storeA) { cacheA.flush() }
-        XCTAssertTrue(try String(contentsOf: cacheURL, encoding: .utf8).contains("decision_request"),
-                      "Precondition: the held decisions are on disk")
 
-        // Relaunch, connect (the primary retains none of them, and the Mac answered them while the
-        // phone was away, so no `decision_resolved` ever arrives), and let the cache write.
-        let cacheB = makeCache()
-        let (storeB, transportB) = await makeStore(cache: cacheB, connect: false)
-        XCTAssertEqual(storeB.hostedDecisions.keys.sorted(), ["kobe", "studio"])
-        await setLink(true, transportB)
-        XCTAssertTrue(storeB.hostedDecisions.isEmpty)
-        withExtendedLifetime(storeB) { cacheB.flush() }
-
-        // A second relaunch that never connects: no decision in memory, none in the file.
-        let (storeC, _) = await makeStore(cache: makeCache(), connect: false)
-        XCTAssertTrue(storeC.hostedDecisions.isEmpty, "A decision answered while away must not come back")
-        XCTAssertFalse(storeC.mergedQueue(primaryName: primaryName).contains { $0.kind == .decision })
         let onDisk = try String(contentsOf: cacheURL, encoding: .utf8)
-        XCTAssertFalse(onDisk.contains("decision_request"), "Nor may its question text stay on disk")
+        XCTAssertFalse(onDisk.contains("decision_request"))
+        XCTAssertFalse(onDisk.contains("WORK-PROMPT-MARKER"))
+        XCTAssertFalse(onDisk.contains("Ship the export behind a flag?"))
         XCTAssertFalse(onDisk.contains("req-0a1b2c3d"))
-        XCTAssertEqual(storeC.hostedPerri["kobe"]?.queue.count, 3, "The rest of the last-known content stays")
-        XCTAssertEqual(storeC.approvalCounts["kobe"], ["f-48a0007a": 2], "Approval counts are not decisions")
+        XCTAssertTrue(onDisk.contains("perri_state"), "The rest of the last-known content is written")
+        XCTAssertEqual(storeA.approvalCounts["kobe"], ["f-48a0007a": 2], "Approval counts are not decisions")
     }
 
-    func testConnectingDeletesTheCacheFileWhenHeldDecisionsWereAllItHeld() async throws {
-        let cacheA = makeCache()
-        let (storeA, transportA) = await makeStore(cache: cacheA)
-        await deliver(decisionFrame(host: "kobe", id: "req-1", prompt: "Deploy the personal thing?"), via: transportA)
-        withExtendedLifetime(storeA) { cacheA.flush() }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+    func testAnOlderBuildsCachedDecisionsAreDroppedWhenTheStoreStartsAndFromDisk() async throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacy = #"""
+        {"savedAt":"2027-01-15T08:00:00Z","frames":[
+         {"type":"decision_request","host":"kobe","key":"req-1","json":"{\"type\":\"decision_request\",\"host\":\"kobe\",\"tag\":\"f-1\",\"request_id\":\"req-1\",\"prompt\":\"LEGACY-MARKER\",\"choices\":[]}"}]}
+        """#
+        try Data(legacy.utf8).write(to: cacheURL)
 
-        let (storeB, transportB) = await makeStore(cache: makeCache(), connect: false)
-        XCTAssertEqual(storeB.hostedDecisions["kobe"]?.map(\.requestId), ["req-1"])
-        await setLink(true, transportB)
+        let (store, _) = await makeStore(cache: makeCache(), connect: false)
 
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+        XCTAssertTrue(store.hostedDecisions.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheURL.path), "Nothing else was held, so the file goes")
     }
 
     func testASatelliteNamedLikeThePrimaryDoesNotMergeWithIt() async throws {
@@ -765,30 +754,27 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertFalse(storeB.hostedPerri.isEmpty)
         XCTAssertEqual(storeB.hostedPerri, storeA.hostedPerri)
         XCTAssertEqual(storeB.hostedFocuses, storeA.hostedFocuses)
-        XCTAssertEqual(storeB.hostedDecisions, storeA.hostedDecisions)
+        XCTAssertTrue(storeB.hostedDecisions.isEmpty, "Decision text is memory only: a relaunch holds none")
         XCTAssertEqual(storeB.approvalCounts, storeA.approvalCounts)
         XCTAssertEqual(storeB.approvalCounts["kobe"], ["f-48a0007a": 2])
         XCTAssertEqual(storeB.approvalCounts["studio"], ["cody-1a2b3c4d": 2])
-        XCTAssertNil(storeB.hostedDecisions["studio"], "A decision resolved before the relaunch is absent after it")
-        XCTAssertEqual(storeB.hostedDecisions["kobe"]?.map(\.requestId), ["req-0a1b2c3d"])
         XCTAssertTrue(storeB.hasLastKnownContent)
 
         let perri = storeB.perriSections(primaryName: primaryName)
         XCTAssertEqual(perri.map(\.host.name), ["kobe", "studio"])
         XCTAssertTrue(perri.allSatisfy { $0.isLastKnown }, "Relaunched content is last-known")
-        XCTAssertEqual(storeB.mergedQueue(primaryName: primaryName).filter { $0.kind == .decision }.compactMap(\.host),
-                       ["kobe"])
+        XCTAssertTrue(storeB.mergedQueue(primaryName: primaryName).filter { $0.kind == .decision }.isEmpty)
         XCTAssertTrue(storeB.mergedQueue(primaryName: primaryName).allSatisfy { $0.isLastKnown })
     }
 
-    func testARelaunchedPhoneDropsHeldDecisionsOnceItIsConnectedButKeepsLastKnownPerri() async throws {
+    func testARelaunchedPhoneKeepsLastKnownPerriOnceItIsConnectedAndHoldsNoDecision() async throws {
         let cacheA = makeCache()
         let (storeA, transportA) = await makeStore(cache: cacheA)
         try await populateHosts(via: transportA)
         // The store must outlive its frames: it is what writes them to the cache (its sinks are weak).
         withExtendedLifetime(storeA) { cacheA.flush() }
         let (storeB, transportB) = await makeStore(cache: makeCache(), connect: false)
-        XCTAssertEqual(storeB.hostedDecisions.keys.sorted(), ["kobe", "studio"])
+        XCTAssertTrue(storeB.hostedDecisions.isEmpty)
 
         await setLink(true, transportB)
 
