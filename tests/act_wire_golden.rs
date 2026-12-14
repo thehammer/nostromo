@@ -961,6 +961,7 @@ const DECIDE_FIXTURES: &[&str] = &[
     "decision-card-digest-basic.json",
     "decision-card-digest-detail-and-choice-detail.json",
     "decision-card-digest-unicode.json",
+    "decision-card-digest-combining-marks.json",
     "decision-card-digest-no-deadline.json",
     "decision-card-digest-subsecond-deadline.json",
     "server-decision-request-device-facts.json",

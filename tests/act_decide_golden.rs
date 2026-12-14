@@ -32,6 +32,7 @@ const FILES: &[&str] = &[
     "decision-card-digest-basic.json",
     "decision-card-digest-detail-and-choice-detail.json",
     "decision-card-digest-unicode.json",
+    "decision-card-digest-combining-marks.json",
     "decision-card-digest-no-deadline.json",
     "decision-card-digest-subsecond-deadline.json",
     "server-decision-request-device-facts.json",
@@ -186,6 +187,18 @@ fn the_card_digest_vectors_are_committed() {
         Some("日本語の説明"),
         vec![
             choice("oui", "Oui ✅", Some("é")),
+            choice("non", "Non", None),
+        ],
+    );
+    // Combining marks and a variation selector: the UTF-8 length (what the digest counts) differs from
+    // the number of characters a Swift `String` reports.
+    vector(
+        "decision-card-digest-combining-marks.json",
+        Some(DEADLINE),
+        "Re\u{301}sume\u{301} \u{2764}\u{fe0f} ready?",
+        Some("e\u{301}"),
+        vec![
+            choice("oui", "Oui e\u{301}", Some("\u{2714}\u{fe0f}")),
             choice("non", "Non", None),
         ],
     );

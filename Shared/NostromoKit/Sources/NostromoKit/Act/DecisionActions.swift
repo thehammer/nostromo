@@ -111,7 +111,7 @@ public final class DecisionActions: ObservableObject {
     /// The operator confirmed `choice` on `card`.
     @discardableResult
     public func answer(card: DecisionCardModel, choice: DecisionChoice) -> Start {
-        guard card.card.choices.contains(where: { $0.id == choice.id }) else { return .unavailable }
+        guard card.card.choice(withId: choice.id) != nil else { return .unavailable }
         return begin(card: card, answer: .choice(choice.id))
     }
 
@@ -124,7 +124,7 @@ public final class DecisionActions: ObservableObject {
     private func begin(card: DecisionCardModel, answer: DeviceDecideAnswer) -> Start {
         let host = card.card.host
         let key = Self.key(host: host, requestId: card.card.requestId)
-        guard !retired, host != nil, card.isAnswerable, canSendAnswers else { return .unavailable }
+        guard !retired, host != nil, card.canTap, canSendAnswers else { return .unavailable }
         guard progress[key]?.isInFlight != true else { return .busy }
         progress[key] = .authenticating
         Task { @MainActor [weak self] in await self?.run(card: card, answer: answer, key: key) }
@@ -164,9 +164,10 @@ public final class DecisionActions: ObservableObject {
         if let end = endingSource?(host, id) {
             switch end.kind {
             case .timedOut:            return .refused(.timedOut)
-            case .answered(let by?),
-                 .dismissed(let by?):  return .answeredElsewhere(by: by, atMs: nil)
-            case .answered, .dismissed: return .answeredElsewhere(by: host ?? "", atMs: nil)
+            case .answered(let by?):   return .answeredElsewhere(by: by, atMs: nil)
+            case .dismissed(let by?):  return .answeredElsewhere(by: by, atMs: nil, dismissed: true)
+            case .answered:            return .answeredElsewhere(by: host ?? "", atMs: nil)
+            case .dismissed:           return .answeredElsewhere(by: host ?? "", atMs: nil, dismissed: true)
             case .cancelled:           return .refused(.notPending)
             }
         }
@@ -216,7 +217,8 @@ public final class DecisionActions: ObservableObject {
         let state: DecisionProgress
         switch result.state {
         case .answered:           state = .answered(send.answer, atMs: result.atMs)
-        case .answeredElsewhere:  state = .answeredElsewhere(by: result.by ?? send.host, atMs: result.atMs)
+        case .answeredElsewhere:  state = .answeredElsewhere(by: result.by ?? send.host, atMs: result.atMs,
+                                                              dismissed: result.choice == nil)
         case .refused:            state = .refused(result.reason)
         case .lost:               state = .notSent(result.reason == .mayHaveReached ? .mayHaveReached : .couldNotDeliver)
         case .neverReceived:

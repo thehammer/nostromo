@@ -26,6 +26,11 @@ public struct DecisionCard: Equatable {
     public let youMayAnswer: Bool
     public let staysOnHost: DecisionStaysOnHost?
 
+    /// The choice whose id is `id`, compared byte for byte (Swift's `==` treats "é" and "e" + accent as equal).
+    public func choice(withId id: String) -> DecisionChoice? {
+        choices.first { $0.id.utf8.elementsEqual(id.utf8) }
+    }
+
     public init(host: String?, tag: String, requestId: String, prompt: String, detail: String?,
                 choices: [DecisionChoice], deadlineMs: UInt64? = nil, youMayAnswer: Bool = false,
                 staysOnHost: DecisionStaysOnHost? = nil) {
@@ -75,8 +80,9 @@ public enum DecisionProgress: Equatable {
     case sent(DeviceDecideAnswer)
     /// The host applied it (`atMs` on the primary's clock).
     case answered(DeviceDecideAnswer, atMs: UInt64)
-    /// Someone else answered first (`by`: a device's name or the host's; `atMs` on the primary's clock).
-    case answeredElsewhere(by: String, atMs: UInt64?)
+    /// Someone else answered first (`by`: a device's name or the host's; `atMs` on the primary's clock;
+    /// `dismissed`: they dismissed it rather than chose).
+    case answeredElsewhere(by: String, atMs: UInt64?, dismissed: Bool = false)
     /// The host (or this phone) refused it, with the daemon's word.
     case refused(ActRefusalReason?)
     /// Not sent within a minute of the signature.
@@ -127,13 +133,19 @@ public struct DecisionCardModel {
         case sending(DecisionSelection?)
         /// This device's answer was applied; the line reads "Answered from <this device> · <time>".
         case answered(DeviceDecideAnswer, at: Date?)
-        case answeredElsewhere(by: String, at: Date?)
+        case answeredElsewhere(by: String, at: Date?, dismissed: Bool)
         /// The host or this phone refused it; the phrase says why. Final for this answer.
         case refused(String)
         /// Nothing was sent (no link, no Act); the phrase says why. The card may be answered again.
         case notSent(String)
         case ended(DecisionEndingRecord)
     }
+
+    /// More text than this (scalars, or lines) and the end of it must have been on screen before an answer.
+    public static let longTextScalars = 280
+    public static let longTextLines = 8
+    /// The most choices this phone answers; more stay on the host (the daemon's own limit, checked again here).
+    public static let maxChoices = 4
 
     /// Why the card cannot be answered here.
     public enum ReadOnlyReason: Equatable {
@@ -151,8 +163,12 @@ public struct DecisionCardModel {
     public let readOnlyReason: ReadOnlyReason?
     /// The primary's time now, in ms; the base of the time left.
     public let nowMs: UInt64
+    /// Whether the card has been on screen long enough (and, for a long text, its end seen): set by the
+    /// view from its `ReadToEndGate` through `gated(_:)`. Until then nothing can be tapped.
+    public private(set) var gateOpen: Bool = true
     /// `ReasonPhrases`' clock text (default: the short time of day in the user's locale and zone).
     private let timeText: (Date) -> String
+    private var notSentPhrase: String?
 
     /// - Parameters:
     ///   - canSendAnswers: this device holds Act and the primary takes decisions from devices.
@@ -165,7 +181,7 @@ public struct DecisionCardModel {
         self.deviceName = deviceName
         self.nowMs = nowMs
         self.timeText = timeText
-        if let why = card.staysOnHost {
+        if let why = card.staysOnHost ?? Self.phoneSideStay(card) {
             readOnlyReason = .staysOnHost(why)
         } else if !card.youMayAnswer {
             readOnlyReason = .notOffered
@@ -175,6 +191,29 @@ public struct DecisionCardModel {
             readOnlyReason = nil
         }
         state = Self.state(progress: progress, ending: ending, confirming: confirming, host: card.host)
+        if case .notSent(let reason)? = progress { notSentPhrase = ReasonPhrases.decisionNotSent(reason, host: card.host) }
+    }
+
+    /// This card with the on-screen gate open or shut.
+    public func gated(_ open: Bool) -> DecisionCardModel {
+        var copy = self
+        copy.gateOpen = open
+        return copy
+    }
+
+    /// Whether the card's text is long enough that its end must have been seen before it can be answered.
+    public var requiresEndSeen: Bool {
+        let texts = Self.texts(of: card)
+        let scalars = texts.reduce(0) { $0 + $1.unicodeScalars.filter { $0 != "\n" }.count }
+        let lines = texts.reduce(0) { $0 + $1.split(separator: "\n", omittingEmptySubsequences: false).count }
+        return scalars > Self.longTextScalars || lines > Self.longTextLines
+    }
+
+    /// Whether the gate is open for this card at `now`: shown for a moment, and for a long text its end seen.
+    /// A different card (digest) starts again.
+    public func isGateOpen(in gate: ReadToEndGate, at now: ContinuousClock.Instant) -> Bool {
+        gate.hasBeenShownLongEnough(digest: localDigest, at: now)
+            && (!requiresEndSeen || gate.isRead(digest: localDigest, at: now))
     }
 
     public static func defaultTimeText(_ date: Date) -> String {
@@ -244,12 +283,26 @@ public struct DecisionCardModel {
         }
     }
 
-    /// Whether a choice (or Dismiss) may be tapped now.
+    /// Whether the card could be answered from this phone now: not read-only, not past its deadline (the
+    /// primary's clock as `nowMs` carries it), and in a state that takes an answer.
     public var isAnswerable: Bool {
         guard readOnlyReason == nil else { return false }
+        if let deadline = card.deadlineMs, nowMs >= deadline { return false }
         switch state {
         case .open, .confirming, .notSent: return true
         default: return false
+        }
+    }
+
+    /// Whether a row or Send may be tapped now: answerable, and the on-screen gate open.
+    public var canTap: Bool { isAnswerable && gateOpen }
+
+    /// Why the last send did not go out, while the card can be tried again (a new tap on a choice clears it).
+    public var failureLine: String? {
+        switch state {
+        case .notSent(let phrase): return phrase
+        case .confirming:          return notSentPhrase
+        default:                   return nil
         }
     }
 
@@ -259,7 +312,7 @@ public struct DecisionCardModel {
         case .dismiss:
             return ReasonPhrases.decisionConfirmDismiss(host: card.host)
         case .choice(let id):
-            guard let choice = card.choices.first(where: { $0.id == id }) else { return nil }
+            guard let choice = card.choice(withId: id) else { return nil }
             return ReasonPhrases.decisionConfirm(label: choice.label, host: card.host)
         }
     }
@@ -270,7 +323,7 @@ public struct DecisionCardModel {
         case .dismiss:
             return ReasonPhrases.decisionFaceID(label: nil, host: card.host)
         case .choice(let id):
-            guard let choice = card.choices.first(where: { $0.id == id }) else { return nil }
+            guard let choice = card.choice(withId: id) else { return nil }
             return ReasonPhrases.decisionFaceID(label: choice.label, host: card.host)
         }
     }
@@ -282,9 +335,11 @@ public struct DecisionCardModel {
         case .sending:                  return ReasonPhrases.decisionSending
         case .answered(let answer, let at):
             return Self.fromLine(answer, device: deviceName, at: at, timeText: timeText)
-        case .answeredElsewhere(let by, let at):
-            if by == card.host { return ReasonPhrases.answeredOnHost(card.host) }
-            return Self.fromLine(.choice(""), device: by, at: at, timeText: timeText)
+        case .answeredElsewhere(let by, let at, let dismissed):
+            if by == card.host {
+                return dismissed ? ReasonPhrases.dismissedOnHost(card.host) : ReasonPhrases.answeredOnHost(card.host)
+            }
+            return Self.fromLine(dismissed ? .dismiss : .choice(""), device: by, at: at, timeText: timeText)
         case .refused(let phrase), .notSent(let phrase):
             return phrase
         case .ended(let record):        return endedLine(record)
@@ -315,15 +370,43 @@ public struct DecisionCardModel {
             return .sending(answer.selection)
         case .answered?:
             return .open
-        case .answeredElsewhere(let by, let ms)?:
-            return .answeredElsewhere(by: by, at: date(ms))
+        case .answeredElsewhere(let by, let ms, let dismissed)?:
+            return .answeredElsewhere(by: by, at: date(ms), dismissed: dismissed)
         case .refused(let reason)?:
             return .refused(ReasonPhrases.decisionRefusal(reason, host: host))
         case .expired?:
             return .refused(ReasonPhrases.decisionExpired)
         case .notSent(let reason)?:
-            return .notSent(ReasonPhrases.decisionNotSent(reason, host: host))
+            // Nothing is final here: "No connection" and "may have reached" both leave the card answerable.
+            // A new tap on a choice (or Dismiss) goes to confirming, the failure line stays as a note, and a
+            // send goes out again. Sending again is safe even when the first may have arrived: the host's
+            // replay returns the first result, it never applies a second answer.
+            return confirming.map(State.confirming) ?? .notSent(ReasonPhrases.decisionNotSent(reason, host: host))
         }
+    }
+
+    private static func texts(of card: DecisionCard) -> [String] {
+        [card.prompt] + (card.detail.map { [$0] } ?? [])
+            + card.choices.flatMap { [$0.label] + ($0.detail.map { [$0] } ?? []) }
+    }
+
+    /// Reasons the phone finds on its own for keeping a card on the host, as a second line of defence behind
+    /// the daemon's `stays_on_host`: more than 4 choices; a hidden or control character in any text (the
+    /// approval card's scan; a tab is allowed, as there); a choice id with a control character; two choices
+    /// whose ids are the same text up to canonical equivalence (a tap could not say which one was meant).
+    private static func phoneSideStay(_ card: DecisionCard) -> DecisionStaysOnHost? {
+        if card.choices.count > maxChoices { return .tooManyChoices }
+        let hidden = texts(of: card).contains { text in
+            ApprovalDisplayModel.contextRuns(for: text).contains {
+                $0.kind == .invisible && !($0.codePoint.map(ApprovalCardModel.uncountedCodePoints.contains) ?? false)
+            }
+        }
+        if hidden || card.choices.contains(where: { $0.id.unicodeScalars.contains { $0.properties.generalCategory == .control } }) {
+            return .hiddenCharacters
+        }
+        let ids = card.choices.map(\.id)
+        for (i, a) in ids.enumerated() where ids[(i + 1)...].contains(where: { $0 == a }) { return .unknown }
+        return nil
     }
 
     private static func date(_ ms: UInt64?) -> Date? {

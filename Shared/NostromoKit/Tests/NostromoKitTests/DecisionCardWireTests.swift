@@ -37,6 +37,7 @@ final class DecisionCardWireTests: XCTestCase {
         "decision-card-digest-basic.json",
         "decision-card-digest-detail-and-choice-detail.json",
         "decision-card-digest-unicode.json",
+        "decision-card-digest-combining-marks.json",
         "decision-card-digest-no-deadline.json",
         "decision-card-digest-subsecond-deadline.json",
     ]
@@ -54,6 +55,80 @@ final class DecisionCardWireTests: XCTestCase {
                                                  detail: vector["detail"] as? String, choices: choices)
             XCTAssertEqual(bytes, actBase64urlDecode(try XCTUnwrap(vector["bytes_b64"] as? String)), name)
             XCTAssertEqual(DecisionCardDigest.digest(of: bytes), vector["digest"] as? String, name)
+        }
+    }
+
+    func testTheCombiningMarksVectorCountsUTF8BytesNotCharacters() throws {
+        let vector = try fixtureObject("decision-card-digest-combining-marks.json")
+        let prompt = try XCTUnwrap(vector["prompt"] as? String)
+        // The point of the vector: the byte length the digest writes is not Swift's `count`.
+        XCTAssertNotEqual(prompt.utf8.count, prompt.count)
+        XCTAssertTrue(prompt.unicodeScalars.contains("\u{0301}"))
+        XCTAssertTrue(prompt.unicodeScalars.contains("\u{FE0F}"))
+        let detail = try XCTUnwrap(vector["detail"] as? String)
+        XCTAssertEqual(detail.count, 1)
+        XCTAssertEqual(detail.utf8.count, 3)
+    }
+
+    // MARK: - The deadline from the wire to the digest
+
+    /// The sub-second vector as a frame: a primary's own, or relayed from a satellite (it names its host).
+    private func subSecondFrame(host: String?) throws -> (data: Data, vector: [String: Any]) {
+        let vector = try fixtureObject("decision-card-digest-subsecond-deadline.json")
+        var frame: [String: Any] = [
+            "type": "decision_request", "tag": "cody-1",
+            "request_id": try XCTUnwrap(vector["request_id"]),
+            "prompt": try XCTUnwrap(vector["prompt"]),
+            "choices": try XCTUnwrap(vector["choices"]),
+            "deadline": try XCTUnwrap(vector["deadline"] as? String),
+            "you_may_answer": true,
+        ]
+        if let host { frame["host"] = host }
+        return (try JSONSerialization.data(withJSONObject: frame), vector)
+    }
+
+    private func assertCardHasVectorsDigest(_ data: Data, _ vector: [String: Any], host: String?, line: UInt = #line) throws {
+        let hosted = ServerMsg.decodeHosted(from: data)
+        XCTAssertEqual(hosted.host, host, line: line)
+        guard case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _, let deadline, _, _) = hosted.msg
+        else { return XCTFail("not a decision request", line: line) }
+        XCTAssertEqual(deadline, (vector["deadline_ms"] as? NSNumber)?.uint64Value,
+                       "the frame's deadline string reads to the vector's milliseconds", line: line)
+        let card = DecisionCard(host: host ?? "studio", tag: tag, requestId: requestId, prompt: prompt, detail: detail,
+                                choices: choices, deadlineMs: deadline, youMayAnswer: true)
+        let model = DecisionCardModel(card: card, agent: nil, deviceName: "d", canSendAnswers: true, progress: nil,
+                                      ending: nil, confirming: nil, nowMs: 0)
+        XCTAssertEqual(model.localDigest, vector["digest"] as? String, "the card built from the frame hashes to the vector's digest",
+                       line: line)
+    }
+
+    func testAPrimarysDecisionRequestFrameCarriesTheSubSecondDeadlineToTheDigest() throws {
+        let (data, vector) = try subSecondFrame(host: nil)
+        try assertCardHasVectorsDigest(data, vector, host: nil)
+    }
+
+    func testASatelliteRelayedDecisionRequestFrameCarriesTheSubSecondDeadlineToTheDigest() throws {
+        let (data, vector) = try subSecondFrame(host: "studio")
+        try assertCardHasVectorsDigest(data, vector, host: "studio")
+    }
+
+    @MainActor
+    func testTheSubSecondDeadlineSurvivesTheStoreOnBothPathsAndHashesToTheVectorsDigest() async throws {
+        let transport = ActFakeTransport()
+        let suite = "DecisionCardWireTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let store = DaemonStore(client: transport, cache: nil, chatCache: nil, scopeDefaults: defaults)
+        for host in [nil, "studio"] as [String?] {
+            let (data, vector) = try subSecondFrame(host: host)
+            transport.frames.send(ServerMsg.decodeHosted(from: data))
+            await actPump()
+            let requestId = try XCTUnwrap(vector["request_id"] as? String)
+            let card = try XCTUnwrap(store.decisionCard(host: host, requestId: requestId))
+            XCTAssertEqual(card.deadlineMs, (vector["deadline_ms"] as? NSNumber)?.uint64Value, "host \(host ?? "primary")")
+            XCTAssertEqual(DecisionCardDigest.digest(requestId: card.requestId, deadlineMs: card.deadlineMs,
+                                                     prompt: card.prompt, detail: card.detail, choices: card.choices),
+                           vector["digest"] as? String, "host \(host ?? "primary")")
         }
     }
 
