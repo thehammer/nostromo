@@ -2,8 +2,6 @@
 //! limits, error classes, scope check and what never reaches a log.
 
 use std::collections::BTreeSet;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nostromo::data::slack::client::{check_s1_scopes, SlackClient, SlackMethod, SlackOptions};
@@ -25,15 +23,14 @@ fn creds(user: &str) -> SlackCredentials {
     }
 }
 
+fn opts(fake: &FakeSlack, clock: Clock) -> SlackOptions {
+    SlackOptions::for_tests(&fake.base_url())
+        .expect("the fake is on loopback")
+        .with_clock(clock)
+}
+
 fn client_for(fake: &FakeSlack, clock: Clock) -> SlackClient {
-    SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock,
-            ..SlackOptions::default()
-        },
-        creds(USER_TOKEN),
-    )
+    SlackClient::new(opts(fake, clock), creds(USER_TOKEN))
 }
 
 fn s(v: &str) -> String {
@@ -145,14 +142,7 @@ async fn app_method_without_an_app_token_is_not_authed_and_sends_nothing() {
     let fake = seeded().await;
     let mut cr = creds(USER_TOKEN);
     cr.app_token = None;
-    let c = SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock: Clock::manual(),
-            ..Default::default()
-        },
-        cr,
-    );
+    let c = SlackClient::new(opts(&fake, Clock::manual()), cr);
     assert_eq!(
         c.call::<Value>(SlackMethod::AppsConnectionsOpen, &[]).await,
         Err(SlackError::Auth(AuthFailure::NotAuthed))
@@ -261,6 +251,24 @@ async fn slack_errors_map_to_classes() {
 
 // ── 2. the source scan ──────────────────────────────────────────────────────
 
+/// The twelve methods S1 may call, pinned HERE and independent of the enum: adding a method
+/// to `SlackMethod` (even a harmless-looking one such as `conversations.unarchive`) fails this
+/// file until a reviewer edits this list too.
+const ALLOWED_METHODS: [&str; 12] = [
+    "auth.test",
+    "auth.revoke",
+    "users.conversations",
+    "conversations.info",
+    "conversations.history",
+    "conversations.replies",
+    "conversations.mark",
+    "users.info",
+    "usergroups.list",
+    "team.info",
+    "emoji.list",
+    "apps.connections.open",
+];
+
 /// Non-method literals that look like `a.b`.
 const NOT_METHODS: &[&str] = &["dev.nostromo.fred.slack"];
 const FILE_EXTS: &[&str] = &["rs", "md", "json", "toml", "txt"];
@@ -290,7 +298,7 @@ const FORBIDDEN: &[&str] = &[
 /// Problems in one source text: method-looking literals not in the table,
 /// and forbidden fragments anywhere (comments included).
 fn scan_source(text: &str) -> Vec<String> {
-    let allowed: BTreeSet<&str> = SlackMethod::ALL.iter().map(|m| m.name()).collect();
+    let allowed: BTreeSet<&str> = ALLOWED_METHODS.into_iter().collect();
     let looks_like_method = regex::Regex::new(r"^[a-z]+\.[a-zA-Z.]+$").unwrap();
     let literal = regex::Regex::new(r#""([^"\\\n]*)""#).unwrap();
     let mut bad = vec![];
@@ -346,13 +354,22 @@ fn the_scanner_catches_posting_and_other_writes() {
     ] {
         assert!(!scan_source(planted).is_empty(), "{planted}");
     }
-    // Every table entry is fine, and so are file names.
-    let table: String = SlackMethod::ALL
+    // A write method nobody forbade by name is still caught, because it is not pinned.
+    assert!(!scan_source(r#"x("conversations.unarchive")"#).is_empty());
+    // Every pinned entry is fine, and so are file names.
+    let table: String = ALLOWED_METHODS
         .iter()
-        .map(|m| format!("\"{}\"\n", m.name()))
+        .map(|m| format!("\"{m}\"\n"))
         .collect();
     assert_eq!(scan_source(&table), Vec::<String>::new());
     assert!(scan_source(r#"x("client.rs")"#).is_empty());
+}
+
+#[test]
+fn the_enum_is_exactly_the_pinned_twelve() {
+    let names: BTreeSet<&str> = SlackMethod::ALL.iter().map(|m| m.name()).collect();
+    assert_eq!(SlackMethod::ALL.len(), ALLOWED_METHODS.len());
+    assert_eq!(names, ALLOWED_METHODS.into_iter().collect::<BTreeSet<_>>());
 }
 
 /// The Keychain module only compiles on macOS, so its one rule that no Linux test can
@@ -435,7 +452,7 @@ async fn a_garbage_or_missing_retry_after_blocks_thirty_seconds() {
         let c = client_for(&fake, clock.clone());
         fake.rate_limit_header("conversations.info", header);
         let before = clock.to_utc(clock.now_ms());
-        let Err(SlackError::RateLimited { until }) = info(&c, "D1").await else {
+        let Err(SlackError::RateLimited { until, .. }) = info(&c, "D1").await else {
             panic!("expected RateLimited")
         };
         assert_eq!((until - before).num_seconds(), 30);
@@ -452,7 +469,7 @@ async fn a_huge_retry_after_is_capped_at_fifteen_minutes() {
     let clock = Clock::manual();
     let c = client_for(&fake, clock.clone());
     fake.rate_limit("conversations.info", 86_400);
-    let Err(SlackError::RateLimited { until }) = info(&c, "D1").await else {
+    let Err(SlackError::RateLimited { until, .. }) = info(&c, "D1").await else {
         panic!("expected RateLimited")
     };
     assert_eq!((until - clock.to_utc(0)).num_seconds(), 900);
@@ -465,12 +482,7 @@ async fn fifty_calls_in_a_minute_send_at_most_forty_five() {
     let fake = seeded().await;
     let clock = Clock::manual();
     let c = SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock: clock.clone(),
-            max_budget_wait: Duration::from_secs(5),
-            ..SlackOptions::default()
-        },
+        opts(&fake, clock.clone()).with_max_budget_wait(Duration::from_secs(5)),
         creds(USER_TOKEN),
     );
     let mut budget_errors = 0;
@@ -507,12 +519,7 @@ async fn with_the_default_wait_the_extra_calls_wait_for_the_window() {
 async fn a_stalled_method_times_out_and_the_next_call_works() {
     let fake = seeded().await;
     let c = SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock: Clock::manual(),
-            request_timeout: Duration::from_millis(300),
-            ..SlackOptions::default()
-        },
+        opts(&fake, Clock::manual()).with_request_timeout(Duration::from_millis(300)),
         creds(USER_TOKEN),
     );
     fake.stall("conversations.info");
@@ -539,14 +546,7 @@ async fn a_revoked_token_is_an_auth_failure() {
     );
     // A token the fake does not know.
     let fake = seeded().await;
-    let bad = SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock: Clock::manual(),
-            ..Default::default()
-        },
-        creds("xoxp-wrong"),
-    );
+    let bad = SlackClient::new(opts(&fake, Clock::manual()), creds("xoxp-wrong"));
     assert_eq!(
         info(&bad, "D1").await,
         Err(SlackError::Auth(AuthFailure::InvalidAuth))
@@ -556,11 +556,9 @@ async fn a_revoked_token_is_an_auth_failure() {
 #[tokio::test]
 async fn an_unreachable_slack_is_a_network_error() {
     let c = SlackClient::new(
-        SlackOptions {
-            base_url: "http://127.0.0.1:1/".into(),
-            clock: Clock::manual(),
-            ..Default::default()
-        },
+        SlackOptions::for_tests("http://127.0.0.1:1/")
+            .unwrap()
+            .with_clock(Clock::manual()),
         creds(USER_TOKEN),
     );
     assert!(matches!(info(&c, "D1").await, Err(SlackError::Network(_))));
@@ -573,101 +571,234 @@ async fn the_scope_check_reads_the_granted_header() {
     let fake = seeded().await;
     let c = client_for(&fake, Clock::manual());
     let ok = check_s1_scopes(&c.auth_test().await.unwrap().scopes);
-    assert!(ok.missing.is_empty() && ok.unexpected_write.is_empty());
+    assert!(ok.missing.is_empty() && ok.unexpected.is_empty());
+    assert!(ok.mark_read_available);
+
+    // The real app is read-only: accepted, with Mark read unavailable.
+    fake.with(|w| w.scopes.retain(|s| !s.ends_with(":write")));
+    let ro = check_s1_scopes(&c.auth_test().await.unwrap().scopes);
+    assert!(ro.missing.is_empty() && ro.unexpected.is_empty());
+    assert!(!ro.mark_read_available);
 
     fake.with(|w| {
         w.scopes.retain(|s| s != "mpim:history");
         w.scopes.push("chat:write".into());
+        w.scopes.push("admin".into());
     });
     let bad = check_s1_scopes(&c.auth_test().await.unwrap().scopes);
     assert_eq!(bad.missing, vec!["mpim:history"]);
-    assert_eq!(bad.unexpected_write, vec![s("chat:write")]);
+    assert_eq!(bad.unexpected, vec![s("admin"), s("chat:write")]);
 }
 
-// ── 8. nothing sensitive in a TRACE log ─────────────────────────────────────
+// ── 8. the base URL, redirects, the token's only road ───────────────────────
 
-#[derive(Clone, Default)]
-struct LogBuf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for LogBuf {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
-    type Writer = LogBuf;
-    fn make_writer(&'a self) -> LogBuf {
-        self.clone()
+#[test]
+fn a_base_url_that_is_not_loopback_cannot_be_built() {
+    // `SlackOptions` has no public base-URL field and `for_tests` takes loopback only; the
+    // production base is the pinned constant. (The base is also private, so a struct literal
+    // does not compile outside the crate.)
+    assert_eq!(SlackOptions::default().base_url(), "https://slack.com/api/");
+    for refused in [
+        "https://slack.com/api/chat.postMessage?x=",
+        "https://slack.com/api/",
+        "http://slack.com/api/",
+        "http://127.0.0.1:1234/?channel=C1&text=x&y=",
+        "http://example.com/",
+    ] {
+        assert!(SlackOptions::for_tests(refused).is_err(), "{refused}");
     }
 }
 
 #[tokio::test]
-async fn a_trace_log_of_the_whole_flow_holds_no_secret() {
-    const TOKEN: &str = "xoxp-SECRET-TOKEN-1";
-    let buf = LogBuf::default();
-    let sub = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(buf.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(sub);
-
-    let fake = FakeSlack::start().await;
-    fake.with(|w| {
-        w.user_token = TOKEN.into();
-        w.team_name = "SECRET-TEAM-NAME".into();
-    });
-    let mut ch = conversation("C1", ConvKind::Public, "SECRET-CHANNEL-NAME");
-    ch.messages
-        .push(FakeMessage::new("100.0", "U0PEER", "SECRET message text"));
-    fake.add_conversation(ch);
-
+async fn an_https_only_client_never_sends_plain_http() {
+    let fake = seeded().await;
     let c = SlackClient::new(
-        SlackOptions {
-            base_url: fake.base_url(),
-            clock: Clock::manual(),
-            request_timeout: Duration::from_millis(300),
-            ..Default::default()
-        },
-        creds(TOKEN),
+        opts(&fake, Clock::manual()).with_https_enforced(),
+        creds(USER_TOKEN),
     );
+    assert!(matches!(info(&c, "D1").await, Err(SlackError::Network(_))));
+    assert_eq!(fake.requests("conversations.info"), 0);
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_the_token_goes_nowhere_else() {
+    let fake = seeded().await;
+    let elsewhere = seeded().await;
+    fake.redirect(
+        "conversations.info",
+        &format!("{}conversations.info", elsewhere.base_url()),
+    );
+    let c = client_for(&fake, Clock::manual());
+    assert_eq!(info(&c, "D1").await, Err(SlackError::Http(302)));
+    assert_eq!(fake.requests("conversations.info"), 1);
+    assert_eq!(
+        elsewhere.requests("conversations.info"),
+        0,
+        "the redirect target was never called"
+    );
+}
+
+#[tokio::test]
+async fn the_token_travels_only_in_the_bearer_header() {
+    let fake = seeded().await;
+    let c = client_for(&fake, Clock::manual());
+    // A GET and a POST (form body) method of each token kind.
     c.auth_test().await.unwrap();
-    let _: Value = c.call(SlackMethod::TeamInfo, &[]).await.unwrap();
+    info(&c, "D1").await.unwrap();
     let _: Value = c
-        .call(SlackMethod::ConversationsHistory, &[("channel", s("C1"))])
+        .call(
+            SlackMethod::ConversationsMark,
+            &[("channel", s("D1")), ("ts", s("100.0"))],
+        )
         .await
         .unwrap();
-    let _ = info(&c, "SECRET-PARAM-VALUE").await;
-    fake.fail_with("emoji.list", "SECRET-MARKER-x");
-    let e = c
+    let _: Value = c.call(SlackMethod::AppsConnectionsOpen, &[]).await.unwrap();
+    assert_eq!(fake.violations(), Vec::<String>::new());
+    assert_eq!(fake.requests("conversations.mark"), 1);
+}
+
+#[tokio::test]
+async fn the_fake_refuses_a_token_in_the_url_or_form_and_the_wrong_verb() {
+    // Proves the fake would catch the client's breach (so the test above means something).
+    let fake = seeded().await;
+    let http = reqwest::Client::new();
+    let base = fake.base_url();
+    let bearer = format!("Bearer {USER_TOKEN}");
+
+    let r = http
+        .get(format!(
+            "{base}conversations.info?channel=D1&token={USER_TOKEN}"
+        ))
+        .header("Authorization", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = http
+        .get(format!(
+            "{base}conversations.info?channel=D1&x={USER_TOKEN}"
+        ))
+        .header("Authorization", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = http
+        .post(format!("{base}conversations.mark"))
+        .header("Authorization", &bearer)
+        .form(&[("channel", "D1"), ("ts", "1.0"), ("token", USER_TOKEN)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    // POST to a read method, GET to a write method.
+    let r = http
+        .post(format!("{base}conversations.info"))
+        .header("Authorization", &bearer)
+        .form(&[("channel", "D1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    let r = http
+        .get(format!("{base}conversations.mark?channel=D1&ts=1.0"))
+        .header("Authorization", &bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    assert_eq!(fake.violations().len(), 5);
+    assert_eq!(fake.marks(), vec![]);
+}
+
+// ── 9. response size ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_oversize_body_is_a_closed_error_and_a_normal_one_still_reads() {
+    let fake = seeded().await;
+    fake.with(|w| {
+        w.emoji = (0..200)
+            .map(|i| (format!("e{i}"), format!("https://emoji.invalid/{i}.png")))
+            .collect()
+    });
+    let small = SlackClient::new(
+        opts(&fake, Clock::manual()).with_max_response_bytes(1024),
+        creds(USER_TOKEN),
+    );
+    assert_eq!(
+        small.call::<Value>(SlackMethod::EmojiList, &[]).await,
+        Err(SlackError::TooLarge)
+    );
+    small
+        .call::<Value>(SlackMethod::TeamInfo, &[])
+        .await
+        .unwrap();
+    client_for(&fake, Clock::manual())
         .call::<Value>(SlackMethod::EmojiList, &[])
         .await
-        .unwrap_err();
-    assert_eq!(e, SlackError::Other);
-    let shown = format!("{e} {e:?} {c:?}");
-    fake.rate_limit("usergroups.list", 3);
-    let _ = c.call::<Value>(SlackMethod::UsergroupsList, &[]).await;
-    fake.stall("users.info");
-    let _ = c
-        .call::<Value>(SlackMethod::UsersInfo, &[("user", s("SECRET-USER"))])
-        .await;
-    let decode: Result<Vec<u8>, _> = c.call(SlackMethod::TeamInfo, &[]).await;
-    assert_eq!(decode, Err(SlackError::Decode));
-    fake.revoke();
-    let _ = info(&c, "C1").await;
+        .unwrap();
+}
 
-    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        !log.is_empty(),
-        "the capture saw nothing; the test proves nothing"
+/// A server that never ends its chunked answer (no `Content-Length`): the read must stop at the cap.
+#[tokio::test]
+async fn an_endless_chunked_body_stops_at_the_cap() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        if sock.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let chunk = format!("400\r\n{}\r\n", "x".repeat(0x400));
+        while sock.write_all(chunk.as_bytes()).await.is_ok() {}
+    });
+    let c = SlackClient::new(
+        SlackOptions::for_tests(&format!("http://{addr}/"))
+            .unwrap()
+            .with_clock(Clock::manual())
+            .with_max_response_bytes(8 * 1024)
+            .with_request_timeout(Duration::from_secs(5)),
+        creds(USER_TOKEN),
     );
-    for needle in ["xoxp-", "SECRET", USER_TOKEN] {
-        assert!(!log.contains(needle), "log leaked {needle:?}:\n{log}");
-        assert!(!shown.contains(needle));
+    assert_eq!(
+        c.call::<Value>(SlackMethod::TeamInfo, &[]).await,
+        Err(SlackError::TooLarge)
+    );
+    server.abort();
+}
+
+// ── 10. the Keychain item's name ────────────────────────────────────────────
+
+fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// `keychain.rs` only compiles on macOS, so the name of the item is held by reading the source.
+#[test]
+fn the_keychain_item_has_the_production_name_and_the_probe_name_is_nowhere_in_src() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let keychain = std::fs::read_to_string(root.join("src/data/slack/keychain.rs")).unwrap();
+    assert!(
+        keychain.contains("pub const SERVICE: &str = \"dev.nostromo.fred.slack\";"),
+        "SERVICE must be the production item name"
+    );
+    assert!(keychain.contains("pub const ACCOUNT: &str = \"default\";"));
+    let mut files = vec![];
+    rust_files(&root.join("src"), &mut files);
+    assert!(files.len() > 50, "scanned only {} files", files.len());
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(!text.contains("nostromo-slack-probe"), "{}", f.display());
     }
 }

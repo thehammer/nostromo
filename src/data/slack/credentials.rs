@@ -5,9 +5,18 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use zeroize::Zeroize;
+
 /// A token. `Debug` is redacted; there is no `Display` and no `Serialize`.
+/// The memory is zeroed on drop.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SlackSecret(String);
+
+impl Drop for SlackSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl SlackSecret {
     /// Only the credential store and a sign-in request build one.
@@ -27,13 +36,23 @@ impl fmt::Debug for SlackSecret {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlackCredentials {
     pub user_token: SlackSecret,
     /// `xapp-` token for Socket Mode (S1c).
     pub app_token: Option<SlackSecret>,
     pub team_id: String,
     pub user_id: String,
+}
+
+/// Prints only whether each token is present: not the tokens, not the ids.
+impl fmt::Debug for SlackCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackCredentials")
+            .field("user_token", &"<redacted>")
+            .field("app_token", &self.app_token.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +195,19 @@ mod tests {
             assert!(!text.contains("SECRET"), "{text}");
         }
         assert_eq!(format!("{:?}", c.user_token), "SlackSecret(<redacted>)");
+    }
+
+    #[test]
+    fn credentials_debug_shows_presence_only_and_no_ids() {
+        let mut c = creds();
+        c.team_id = "T-IDENTITY".into();
+        c.user_id = "U-IDENTITY".into();
+        let text = format!("{c:?} {c:#?}");
+        assert!(!text.contains("IDENTITY"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("user_token"), "{text}");
+        c.app_token = None;
+        assert!(format!("{c:?}").contains("app_token: None"));
     }
 
     #[test]

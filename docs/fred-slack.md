@@ -5,7 +5,18 @@ and mark read, a place for the tokens, and a fake Slack for tests. There is no s
 message yet. Nothing here calls the real Slack in a test.
 
 Code: `src/data/slack/` (`client.rs`, `limiter.rs`, `error.rs`, `credentials.rs`, `keychain.rs`).
-Fake: `tests/support/fake_slack.rs`. Tests: `tests/slack_client.rs`.
+Fake: `tests/support/fake_slack.rs`. Tests: `tests/slack_client.rs` and, for the log guard,
+`tests/slack_log_guard.rs` (its own binary with a process-wide subscriber, so a parallel test can never
+hide a log line from it).
+
+## Where the client can connect
+
+`SlackOptions` has no public base URL. Production is pinned to `https://slack.com/api/`; the only other
+base is a loopback one from `SlackOptions::for_tests` (the `test-support` feature), which refuses any
+other host, a query, a fragment, credentials or a path. The HTTP client follows no redirects and is
+`https`-only (the loopback test base is the one documented exception). The token goes in the
+`Authorization` header and nowhere else; the fake Slack refuses a token in the URL or form body and the
+wrong HTTP verb for a method. A response is read in chunks and stops at 16 MiB (`SlackError::TooLarge`).
 
 ## Methods the client can call
 
@@ -33,25 +44,31 @@ open / close anywhere in them (comments included).
 The write scopes Mark read needs (`channels:write` and friends) also permit archiving, renaming and
 inviting. The client's allow-list is what confines it.
 
+`ConversationsMark` stays in the allow-list, but the real Slack app may have a read-only manifest, so
+the write scopes are optional (see Scopes). **The caller must check `ScopeCheck::mark_read_available`
+before it offers or calls Mark read** (S1b and S1d must).
+
 ## Rate limits
 
 Per method, a sliding one-minute window at a budget below Slack's floor: Tier 1 → 1, Tier 2 → 18,
 Tier 3 → 45, Tier 4 → 90. A call over budget waits; if the wait would be longer than 60 seconds it
 returns `SlackError::Budget` instead. On a 429 or an HTTP 200 with `"error": "ratelimited"` the method
 is blocked until `now + Retry-After` (missing or unreadable header: 30 s; never more than 15 minutes);
-calls during the block return `SlackError::RateLimited { until }` without sending anything.
+calls during the block return `SlackError::RateLimited { until, retry_in }` without sending anything. One call never waits more than the 60 seconds in total.
 `Limiter::blocked_until()` feeds the source's "Paused by Slack until" state.
 
 ## Scopes
 
 `auth.test`'s `X-OAuth-Scopes` header is checked by `check_s1_scopes`:
 
-- read: `channels:history channels:read groups:history groups:read im:history im:read mpim:history
-  mpim:read users:read usergroups:read team:read emoji:read`
-- write (Mark read only): `channels:write groups:write im:write mpim:write`
+- read (required): `channels:history channels:read groups:history groups:read im:history im:read
+  mpim:history mpim:read users:read usergroups:read team:read emoji:read`
+- write (optional, Mark read only): `channels:write groups:write im:write mpim:write`
 
-Any other scope containing `write` (for example `chat:write`) is reported as `unexpected_write`; S1
-refuses such a sign-in.
+`ScopeCheck.missing` lists only read scopes. `mark_read_available` is true only when all four write
+scopes are granted: a read-only sign-in is accepted with it false. Any scope outside those sixteen
+(`chat:write`, and also legacy scopes that grant writes without the word, such as `client`, `post` or
+`admin`) is listed in `unexpected`; S1 refuses such a sign-in.
 
 ## Where the tokens live
 
@@ -61,6 +78,9 @@ Tokens live only in a `SlackCredentialStore`.
   `default`, value `{"v":1,"user_token":…,"app_token":…|null,"team_id":…,"user_id":…}`. `nostromd`
   reads and writes it itself.
 - Elsewhere: `StoreError::Unsupported`. Slack is not offered on the Linux primary.
+
+The item uses the login keychain's default accessibility (readable while that keychain is unlocked,
+not synced). Token strings, the stored struct and the Keychain bytes are zeroed on drop.
 
 `StoreError` is `Denied`, `Unsupported`, `Corrupt` or `Other(code)`. A missing item is `Ok(None)`, not
 an error. The item is never deleted because a read was denied; only an explicit sign-out deletes it.

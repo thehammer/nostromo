@@ -27,6 +27,8 @@ pub enum SlackError {
     /// The method is blocked until `until` (Slack said so, or we remember it).
     RateLimited {
         until: DateTime<Utc>,
+        /// How long that is from when we learned of it (for display).
+        retry_in: Duration,
     },
     /// Our own per-minute budget for the method is spent and the wait is too long.
     Budget {
@@ -35,10 +37,16 @@ pub enum SlackError {
     NotInChannel,
     ChannelNotFound,
     ThreadNotFound,
+    UserNotFound,
+    InvalidCursor,
+    /// The call needs another kind of token (user vs app) than the one used.
+    NotAllowedTokenType,
     Http(u16),
     Network(std::io::ErrorKind),
     Timeout,
     Decode,
+    /// The answer was bigger than the client reads.
+    TooLarge,
     Other,
 }
 
@@ -58,6 +66,9 @@ impl SlackError {
             "not_in_channel" => Self::NotInChannel,
             "channel_not_found" => Self::ChannelNotFound,
             "thread_not_found" => Self::ThreadNotFound,
+            "user_not_found" => Self::UserNotFound,
+            "invalid_cursor" => Self::InvalidCursor,
+            "not_allowed_token_type" => Self::NotAllowedTokenType,
             _ => Self::Other,
         }
     }
@@ -81,13 +92,11 @@ impl fmt::Display for SlackError {
         match self {
             Self::Auth(a) => a.fmt(f),
             Self::MissingScope => f.write_str("the Slack sign-in is missing a permission"),
-            Self::RateLimited { until } => {
-                write!(
-                    f,
-                    "Slack asked us to wait until {}",
-                    until.format("%H:%M:%S UTC")
-                )
-            }
+            Self::RateLimited { retry_in, .. } => write!(
+                f,
+                "Slack asked us to wait; try again in {} seconds",
+                retry_in.as_secs()
+            ),
             Self::Budget { retry_in } => write!(
                 f,
                 "too many Slack requests for now; try again in {} seconds",
@@ -96,6 +105,12 @@ impl fmt::Display for SlackError {
             Self::NotInChannel => f.write_str("not a member of that Slack conversation"),
             Self::ChannelNotFound => f.write_str("that Slack conversation was not found"),
             Self::ThreadNotFound => f.write_str("that Slack thread was not found"),
+            Self::UserNotFound => f.write_str("that Slack user was not found"),
+            Self::InvalidCursor => f.write_str("Slack did not accept the page cursor"),
+            Self::NotAllowedTokenType => {
+                f.write_str("that Slack call does not work with this kind of sign-in")
+            }
+            Self::TooLarge => f.write_str("Slack's answer was larger than we accept"),
             Self::Http(code) => write!(f, "Slack answered with HTTP {code}"),
             Self::Network(kind) => write!(f, "could not reach Slack ({kind})"),
             Self::Timeout => f.write_str("Slack did not answer in time"),
@@ -125,10 +140,24 @@ mod tests {
             ("not_in_channel", SlackError::NotInChannel),
             ("channel_not_found", SlackError::ChannelNotFound),
             ("thread_not_found", SlackError::ThreadNotFound),
+            ("user_not_found", SlackError::UserNotFound),
+            ("invalid_cursor", SlackError::InvalidCursor),
+            ("not_allowed_token_type", SlackError::NotAllowedTokenType),
         ];
         for (code, want) in table {
             assert_eq!(SlackError::from_slack_code(code), want, "{code}");
         }
+    }
+
+    #[test]
+    fn rate_limited_shows_a_relative_wait_not_a_clock_time() {
+        let e = SlackError::RateLimited {
+            until: Utc::now(),
+            retry_in: Duration::from_secs(42),
+        };
+        let text = e.to_string();
+        assert!(text.contains("42 seconds"), "{text}");
+        assert!(!text.contains("UTC"), "{text}");
     }
 
     #[test]

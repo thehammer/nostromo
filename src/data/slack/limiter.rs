@@ -117,6 +117,7 @@ impl Limiter {
     /// Admit one request for `m`, waiting for budget if that is short enough.
     /// The admitted request is counted.
     pub async fn acquire(&self, m: SlackMethod) -> Result<(), SlackError> {
+        let mut waited = Duration::ZERO;
         loop {
             let wait_ms = {
                 let mut all = self.state.lock().unwrap();
@@ -126,6 +127,7 @@ impl Limiter {
                     if until > now {
                         return Err(SlackError::RateLimited {
                             until: self.clock.to_utc(until),
+                            retry_in: Duration::from_millis(until - now),
                         });
                     }
                     st.blocked_until = None;
@@ -141,10 +143,13 @@ impl Limiter {
                 st.sent.front().map(|t| t + WINDOW_MS - now).unwrap_or(0)
             };
             let wait = Duration::from_millis(wait_ms.max(1));
-            if wait > self.max_wait {
+            // One call never waits more than `max_wait` in total, however
+            // many times the window slides under it.
+            if waited + wait > self.max_wait {
                 return Err(SlackError::Budget { retry_in: wait });
             }
             self.clock.sleep(wait).await;
+            waited += wait;
         }
     }
 

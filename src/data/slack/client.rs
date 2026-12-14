@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -130,35 +131,126 @@ impl SlackMethod {
     }
 }
 
+/// Why a test base URL was refused.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BaseUrlRefused;
+
+/// Largest response body the client reads. `emoji.list` on a big workspace is
+/// the largest honest answer (a few MiB).
+pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How the client reaches Slack. The base URL is not a field anyone can set:
+/// production is pinned to [`DEFAULT_BASE_URL`], and the only other base is a
+/// loopback one, from the `test-support` constructor [`SlackOptions::for_tests`].
+/// A free base would let a caller point the bearer token at any host or turn
+/// an allowed call into a different method (a base ending in a method name and `?x=`).
 #[derive(Clone)]
 pub struct SlackOptions {
-    /// Base for method names (tests point it at the fake). Ends with `/`.
-    pub base_url: String,
-    pub connect_timeout: Duration,
-    pub request_timeout: Duration,
-    pub clock: Clock,
-    pub max_budget_wait: Duration,
+    base_url: String,
+    /// True for a loopback test base: plain `http` is then allowed. Production
+    /// is `https` only.
+    plain_http_for_tests: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    clock: Clock,
+    max_budget_wait: Duration,
+    max_response_bytes: usize,
 }
 
 impl Default for SlackOptions {
     fn default() -> Self {
         Self {
             base_url: DEFAULT_BASE_URL.to_owned(),
+            plain_http_for_tests: false,
             connect_timeout: CONNECT_TIMEOUT,
             request_timeout: REQUEST_TIMEOUT,
             clock: Clock::system(),
             max_budget_wait: MAX_BUDGET_WAIT,
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
     }
 }
 
+impl SlackOptions {
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    pub fn with_max_budget_wait(mut self, wait: Duration) -> Self {
+        self.max_budget_wait = wait;
+        self
+    }
+
+    /// A loopback test server as the base. Anything else (another host, a
+    /// query, a fragment, credentials, a path) is refused.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(base: &str) -> Result<Self, BaseUrlRefused> {
+        use url::{Host, Url};
+        let url = Url::parse(base).map_err(|_| BaseUrlRefused)?;
+        let loopback = match url.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(Host::Domain(d)) => d == "localhost",
+            None => false,
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !loopback
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+        {
+            return Err(BaseUrlRefused);
+        }
+        Ok(Self {
+            base_url: url.to_string(),
+            plain_http_for_tests: true,
+            ..Self::default()
+        })
+    }
+
+    /// Enforce `https` even on a loopback base (to test that it is).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_https_enforced(mut self) -> Self {
+        self.plain_http_for_tests = false;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max;
+        self
+    }
+}
+
 /// What `auth.test` tells us about the sign-in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthTestInfo {
     pub team_id: String,
     pub user_id: String,
     /// From the `X-OAuth-Scopes` response header.
     pub scopes: BTreeSet<String>,
+}
+
+/// Prints no ids: only how many scopes came back.
+impl std::fmt::Debug for AuthTestInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthTestInfo")
+            .field("scopes", &self.scopes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]
@@ -185,27 +277,36 @@ const S1_WRITE_SCOPES: [&str; 4] = ["channels:write", "groups:write", "im:write"
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeCheck {
-    /// S1 scopes the sign-in lacks.
+    /// Read scopes the sign-in lacks. S1 refuses a sign-in with any missing.
     pub missing: Vec<&'static str>,
-    /// Write scopes beyond Mark read's four (S1 refuses such a sign-in).
-    pub unexpected_write: Vec<String>,
+    /// Scopes outside the S1 set (the read scopes and the four optional write
+    /// scopes). This includes legacy scopes that grant write access without
+    /// the word "write" (`client`, `post`, `admin`). S1 refuses such a sign-in.
+    pub unexpected: Vec<String>,
+    /// True only when all four write scopes are granted. The real app may be
+    /// read-only, so they are optional; without them `conversations.mark` is
+    /// unavailable. `SlackMethod::ConversationsMark` stays in the allow-list
+    /// but the CALLER MUST CHECK THIS FLAG first (S1b and S1d must: Mark read
+    /// is offered only when it is true).
+    pub mark_read_available: bool,
 }
 
 pub fn check_s1_scopes(granted: &BTreeSet<String>) -> ScopeCheck {
     let missing = S1_READ_SCOPES
         .iter()
-        .chain(S1_WRITE_SCOPES.iter())
         .copied()
         .filter(|s| !granted.contains(*s))
         .collect();
-    let unexpected_write = granted
+    let unexpected = granted
         .iter()
-        .filter(|s| s.contains("write") && !S1_WRITE_SCOPES.contains(&s.as_str()))
+        .filter(|s| !S1_READ_SCOPES.contains(&s.as_str()) && !S1_WRITE_SCOPES.contains(&s.as_str()))
         .cloned()
         .collect();
+    let mark_read_available = S1_WRITE_SCOPES.iter().all(|s| granted.contains(*s));
     ScopeCheck {
         missing,
-        unexpected_write,
+        unexpected,
+        mark_read_available,
     }
 }
 
@@ -221,6 +322,7 @@ pub fn parse_scopes_header(value: &str) -> BTreeSet<String> {
 pub struct SlackClient {
     http: reqwest::Client,
     base_url: String,
+    max_response_bytes: usize,
     creds: SlackCredentials,
     limiter: Limiter,
 }
@@ -233,18 +335,19 @@ impl std::fmt::Debug for SlackClient {
 
 impl SlackClient {
     pub fn new(opts: SlackOptions, creds: SlackCredentials) -> Self {
+        // The token must never follow a redirect, and never travel in clear
+        // text: no redirects, and `https` only (but for a loopback test base).
         let http = reqwest::Client::builder()
             .connect_timeout(opts.connect_timeout)
             .timeout(opts.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(!opts.plain_http_for_tests)
             .build()
             .expect("reqwest client builds with static options");
-        let mut base_url = opts.base_url;
-        if !base_url.ends_with('/') {
-            base_url.push('/');
-        }
         Self {
             http,
-            base_url,
+            base_url: opts.base_url,
+            max_response_bytes: opts.max_response_bytes,
             creds,
             limiter: Limiter::new(opts.clock, opts.max_budget_wait),
         }
@@ -323,7 +426,7 @@ impl SlackClient {
             );
             return Err(SlackError::Http(status.as_u16()));
         }
-        let bytes = resp.bytes().await.map_err(map_transport_error)?;
+        let bytes = self.read_capped(resp).await?;
         let body: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| SlackError::Decode)?;
         match body.get("ok").and_then(|v| v.as_bool()) {
@@ -341,10 +444,29 @@ impl SlackClient {
         }
     }
 
+    /// Read the body in chunks, stopping at the cap.
+    async fn read_capped(&self, resp: reqwest::Response) -> Result<Vec<u8>, SlackError> {
+        let max = self.max_response_bytes;
+        if resp.content_length().is_some_and(|n| n > max as u64) {
+            return Err(SlackError::TooLarge);
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(map_transport_error)?;
+            if buf.len() + chunk.len() > max {
+                return Err(SlackError::TooLarge);
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+
     fn rate_limited(&self, m: SlackMethod, retry_after: Option<&str>) -> SlackError {
-        let until = self.limiter.block(m, retry_after_or_default(retry_after));
+        let retry_in = retry_after_or_default(retry_after);
+        let until = self.limiter.block(m, retry_in);
         tracing::trace!(method = m.name(), "slack rate limited");
-        SlackError::RateLimited { until }
+        SlackError::RateLimited { until, retry_in }
     }
 }
 
@@ -448,11 +570,35 @@ mod tests {
         }
     }
 
+    fn read_only() -> BTreeSet<String> {
+        S1_READ_SCOPES.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn full_s1_scopes_pass() {
+    fn full_s1_scopes_pass_and_allow_mark_read() {
         let c = check_s1_scopes(&full());
         assert!(c.missing.is_empty());
-        assert!(c.unexpected_write.is_empty());
+        assert!(c.unexpected.is_empty());
+        assert!(c.mark_read_available);
+    }
+
+    #[test]
+    fn a_read_only_token_is_accepted_without_mark_read() {
+        let c = check_s1_scopes(&read_only());
+        assert!(c.missing.is_empty());
+        assert!(c.unexpected.is_empty());
+        assert!(!c.mark_read_available);
+    }
+
+    #[test]
+    fn mark_read_needs_all_four_write_scopes() {
+        for dropped in S1_WRITE_SCOPES {
+            let mut g = full();
+            g.remove(dropped);
+            let c = check_s1_scopes(&g);
+            assert!(!c.mark_read_available, "without {dropped}");
+            assert!(c.missing.is_empty(), "write scopes are never 'missing'");
+        }
     }
 
     #[test]
@@ -463,13 +609,77 @@ mod tests {
     }
 
     #[test]
-    fn other_write_scopes_are_unexpected() {
+    fn anything_outside_the_s1_set_is_unexpected() {
         let mut g = full();
-        g.insert("chat:write".into());
-        g.insert("reactions:write".into());
+        for extra in [
+            "chat:write",
+            "reactions:write",
+            // legacy scopes that grant write access without saying "write"
+            "client",
+            "post",
+            "admin",
+            // not a write scope, but not in the S1 set either
+            "reactions:read",
+        ] {
+            g.insert(extra.into());
+        }
         let c = check_s1_scopes(&g);
-        assert_eq!(c.unexpected_write, vec!["chat:write", "reactions:write"]);
+        assert_eq!(
+            c.unexpected,
+            vec![
+                "admin",
+                "chat:write",
+                "client",
+                "post",
+                "reactions:read",
+                "reactions:write"
+            ]
+        );
         assert!(c.missing.is_empty());
+    }
+
+    #[test]
+    fn production_options_are_pinned_and_a_test_base_must_be_loopback() {
+        assert_eq!(SlackOptions::default().base_url(), "https://slack.com/api/");
+        for refused in [
+            "https://slack.com/api/team.info?x=",
+            "https://slack.com/api/",
+            "http://slack.com/api/",
+            "http://example.com/",
+            "http://127.0.0.1.example.com/",
+            "http://localhost@example.com/",
+            "http://127.0.0.1:9/?x=",
+            "http://127.0.0.1:9/#f",
+            "http://127.0.0.1:9/api/",
+            "http://user:pw@127.0.0.1:9/",
+            "ftp://127.0.0.1/",
+            "not a url",
+        ] {
+            assert_eq!(
+                SlackOptions::for_tests(refused).err(),
+                Some(BaseUrlRefused),
+                "{refused}"
+            );
+        }
+        for ok in [
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9/",
+            "http://localhost:9/",
+            "http://[::1]:9/",
+        ] {
+            let o = SlackOptions::for_tests(ok).unwrap();
+            assert!(o.base_url().ends_with('/'), "{ok}");
+        }
+    }
+
+    #[test]
+    fn debug_prints_no_ids() {
+        let info = AuthTestInfo {
+            team_id: "T-SECRET".into(),
+            user_id: "U-SECRET".into(),
+            scopes: set(&["a"]),
+        };
+        assert!(!format!("{info:?} {info:#?}").contains("SECRET"));
     }
 
     #[test]

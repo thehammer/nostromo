@@ -4,11 +4,18 @@
 //! `default`. The calls block, and the first read after an update of
 //! `nostromd` may show a macOS prompt, so callers use
 //! `credentials::run_blocking`. A denial never deletes the item.
+//!
+//! Accessibility: the item goes in the user's login keychain with
+//! `set_generic_password`'s default class, so it is readable while the login
+//! keychain is unlocked (after the person's first login) and is not synced to
+//! iCloud. The token JSON, the stored struct and the token strings are zeroed
+//! when dropped.
 
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::credentials::{
     classify_os_status, OsStatusClass, SlackCredentialStore, SlackCredentials, SlackSecret,
@@ -25,6 +32,13 @@ struct StoredV1 {
     app_token: Option<String>,
     team_id: String,
     user_id: String,
+}
+
+impl Drop for StoredV1 {
+    fn drop(&mut self) {
+        self.user_token.zeroize();
+        self.app_token.zeroize();
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +61,7 @@ fn map_err(e: security_framework::base::Error) -> Result<(), StoreError> {
 impl SlackCredentialStore for KeychainStore {
     fn load(&self) -> Result<Option<SlackCredentials>, StoreError> {
         let bytes = match get_generic_password(SERVICE, ACCOUNT) {
-            Ok(b) => b,
+            Ok(b) => Zeroizing::new(b),
             Err(e) => {
                 return match classify_os_status(e.code()) {
                     OsStatusClass::NotFound => Ok(None),
@@ -56,15 +70,16 @@ impl SlackCredentialStore for KeychainStore {
                 };
             }
         };
-        let stored: StoredV1 = serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
+        let mut stored: StoredV1 =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::Corrupt)?;
         if stored.v != 1 {
             return Err(StoreError::Corrupt);
         }
         Ok(Some(SlackCredentials {
-            user_token: SlackSecret::new(stored.user_token),
-            app_token: stored.app_token.map(SlackSecret::new),
-            team_id: stored.team_id,
-            user_id: stored.user_id,
+            user_token: SlackSecret::new(std::mem::take(&mut stored.user_token)),
+            app_token: stored.app_token.take().map(SlackSecret::new),
+            team_id: std::mem::take(&mut stored.team_id),
+            user_id: std::mem::take(&mut stored.user_id),
         }))
     }
 
@@ -76,6 +91,7 @@ impl SlackCredentialStore for KeychainStore {
             team_id: creds.team_id.clone(),
             user_id: creds.user_id.clone(),
         })
+        .map(Zeroizing::new)
         .map_err(|_| StoreError::Corrupt)?;
         set_generic_password(SERVICE, ACCOUNT, &json).map_err(|e| {
             match classify_os_status(e.code()) {

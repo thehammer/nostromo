@@ -101,6 +101,11 @@ pub struct FakeWorkspace {
     stalled: HashSet<String>,
     /// One-shot: next call answers 200 `{"ok":false,"error":<code>}`.
     forced_error: HashMap<String, String>,
+    /// One-shot: next call answers a 302 to this location.
+    redirects: HashMap<String, String>,
+    /// What the fake refused as a protocol breach (wrong verb, token in the
+    /// URL or form body), one line each. Never holds a token or a value.
+    violations: Vec<String>,
     // --- Socket Mode (S1c) extends this struct and `FakeResponder::handle` here. ---
 }
 
@@ -148,6 +153,8 @@ impl FakeWorkspace {
             ratelimited_body: HashMap::new(),
             stalled: HashSet::new(),
             forced_error: HashMap::new(),
+            redirects: HashMap::new(),
+            violations: vec![],
         }
     }
 
@@ -317,6 +324,18 @@ impl FakeSlack {
         self.with(|w| w.forced_error.insert(method.into(), code.into()));
     }
 
+    /// Next call to `method` answers `302 Location: <location>`.
+    pub fn redirect(&self, method: &str, location: &str) {
+        self.with(|w| w.redirects.insert(method.into(), location.into()));
+    }
+
+    /// Protocol breaches the fake saw (and answered with an error): a wrong
+    /// HTTP verb, or a token anywhere but the bearer header. Empty when the
+    /// client behaved.
+    pub fn violations(&self) -> Vec<String> {
+        self.with(|w| w.violations.clone())
+    }
+
     /// Calls to `method` never answer (until `unstall`).
     pub fn stall(&self, method: &str) {
         self.with(|w| w.stalled.insert(method.into()));
@@ -423,8 +442,34 @@ impl Respond for FakeResponder {
         let mut w = self.state.lock().unwrap();
         *w.requests.entry(method.clone()).or_default() += 1;
 
+        // The verb per method, pinned here and independent of the client's table.
+        let want_post = matches!(
+            method.as_str(),
+            "auth.revoke" | "conversations.mark" | "apps.connections.open"
+        );
+        let is_post = req.method == wiremock::http::Method::POST;
+        if is_post != want_post {
+            w.violations.push(format!("wrong verb for {method}"));
+            return ResponseTemplate::new(405).set_body_string("method not allowed");
+        }
+        // A token only ever travels in the bearer header.
+        let raw = format!("{}\n{}", req.url, String::from_utf8_lossy(&req.body));
+        if params.contains_key("token")
+            || [&w.user_token, &w.app_token]
+                .iter()
+                .any(|t| raw.contains(t.as_str()))
+        {
+            w.violations
+                .push(format!("token outside the header for {method}"));
+            return ResponseTemplate::new(400)
+                .set_body_json(json!({"ok": false, "error": "token_in_url"}));
+        }
+
         if w.stalled.contains(&method) {
             return ResponseTemplate::new(200).set_delay(Duration::from_secs(3600));
+        }
+        if let Some(to) = w.redirects.remove(&method) {
+            return ResponseTemplate::new(302).insert_header("Location", to.as_str());
         }
         if let Some(h) = w.http_429.remove(&method) {
             let mut r = ResponseTemplate::new(429).set_body_string("rate limited");
