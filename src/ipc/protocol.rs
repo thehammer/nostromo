@@ -5472,6 +5472,41 @@ pub enum ServerMsg {
         host: Option<String>,
         card: crate::approvals::device::DeviceApprovalCardWire,
     },
+    /// A work satellite's open decision in full, for the accepted Act devices
+    /// of that host to answer with a signed `device_act_decide`. The one way
+    /// decision text leaves a work host (`docs/device-decisions.md`, "Work
+    /// hosts"): `tag` is the pseudonymous tag the host publishes, and the card
+    /// is held in memory by the primary and written only to a paired Act
+    /// iPhone or iPad. Never broadcast, subscribed to, replayed, published or
+    /// logged (`ServerClass::ActCard`).
+    DeviceDecisionCard {
+        tag: String,
+        request_id: String,
+        prompt: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        detail: Option<String>,
+        choices: Vec<DecisionChoice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        agent_class: Option<crate::push::wire::AgentClass>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        stays_on_host: Option<DecisionStay>,
+    },
     /// The Mac's "Approvals from devices" switch, to the operator app: in reply
     /// to `device_approvals_get` / `_set` (with its `request_id`) and
     /// broadcast to the operator app's connections on a change. `LocalOnly`.

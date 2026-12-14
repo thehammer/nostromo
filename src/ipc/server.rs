@@ -662,8 +662,9 @@ impl Server {
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
-        // Only a personal satellite takes acceptances (a work one ignores the roster).
-        if setup.uplink.egress == super::devices::Egress::Personal {
+        // Every satellite takes acceptances: a work one only ever acts on a
+        // decide (`act::executor`), but a device must be accepted on it first.
+        {
             let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
             match super::act::acceptances::AcceptanceStore::load(&path) {
                 Ok(store) => relay.enable_acceptances(store),
@@ -851,7 +852,12 @@ impl LocalDispatch {
         &self,
         req: &super::act::decide::DeviceDecide<'_>,
     ) -> super::act::decide::DeviceDecideResult {
-        self.decisions.lock().unwrap().answer_from_device(req)
+        // The gate is judged again under the registry's lock, with the one the
+        // registry stamps its facts with (lock order: decisions, then the
+        // uplink's shared state, as when it stamps).
+        let mut registry = self.decisions.lock().unwrap();
+        let gate = registry.device_gate();
+        registry.answer_from_device_if(req, &|tag| gate.as_ref().is_some_and(|g| g(tag)))
     }
 
     /// Install the gate the decision registry stamps its facts with.
@@ -3338,8 +3344,11 @@ pub(super) fn targeted_outbound(
     msg: ServerMsg,
     sensitive: &SensitiveTags,
 ) -> Option<ServerMsg> {
-    let is_card_for_device =
-        trust == PeerTrust::Paired && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+    let is_card_for_device = trust == PeerTrust::Paired
+        && matches!(
+            msg,
+            ServerMsg::SessionApprovalCard { .. } | ServerMsg::DeviceDecisionCard { .. }
+        );
     let is_watch_pair_outcome =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
     if is_card_for_device || is_watch_pair_outcome {
@@ -6499,10 +6508,16 @@ fn with_you_may_answer(
     let (Some(device_id), Some(hub)) = (viewer.device, viewer.hub) else {
         return msg;
     };
-    stamp_you_may_answer(msg, facts, trust, |host| {
+    stamp_you_may_answer(msg, facts, trust, |host, request_id| {
         let holds_act = hub.act_key(device_id).is_some();
         let accepted = match host {
             None => holds_act,
+            // A work host's decision is answerable from here only once its card
+            // was written to this device: the shell alone carries no text.
+            Some(h) if hub.router().host_egress(h) == Some(super::devices::Egress::Work) => {
+                hub.host_accepts_decisions(h, device_id)
+                    && hub.work_card_delivered(h, request_id, device_id)
+            }
             Some(h) => hub.host_accepts(h, device_id),
         };
         hub.device_kind(device_id)
@@ -6511,26 +6526,28 @@ fn with_you_may_answer(
 }
 
 /// [`with_you_may_answer`] once the device's standing is known: `standing` is
-/// asked for the frame's host and answers (holds Act now, host accepts, kind).
+/// asked for the frame's host and request id and answers (holds Act now, host accepts, kind).
 /// Only a `Paired` peer is ever stamped.
 fn stamp_you_may_answer(
     mut msg: ServerMsg,
     facts: Option<super::act::decide::DecisionFacts>,
     trust: PeerTrust,
-    standing: impl FnOnce(Option<&str>) -> Option<(bool, bool, super::devices::DeviceKind)>,
+    standing: impl FnOnce(Option<&str>, &str) -> Option<(bool, bool, super::devices::DeviceKind)>,
 ) -> ServerMsg {
     let (PeerTrust::Paired, Some(facts)) = (trust, facts) else {
         return msg;
     };
     if let ServerMsg::DecisionRequest {
         host,
+        request_id,
         you_may_answer,
         ..
     } = &mut msg
     {
-        *you_may_answer = standing(host.as_deref()).is_some_and(|(holds, accepted, kind)| {
-            super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
-        });
+        *you_may_answer =
+            standing(host.as_deref(), request_id).is_some_and(|(holds, accepted, kind)| {
+                super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
+            });
     }
     msg
 }
@@ -7908,7 +7925,7 @@ mod tests {
             may_answer: true,
             stays_on_host: None,
         });
-        let yes = |_: Option<&str>| Some((true, true, DeviceKind::Iphone));
+        let yes = |_: Option<&str>, _: &str| Some((true, true, DeviceKind::Iphone));
         let stamped = |trust, facts| match stamp_you_may_answer(
             decision_with_push_facts(),
             facts,

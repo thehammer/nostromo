@@ -141,8 +141,14 @@ pub struct DeviceHub {
     /// What each connected **personal** satellite last reported accepting:
     /// `(device_id, key_id)` pairs, replaced per report.
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// Acceptance reports dropped because the record is a `work` satellite.
+    /// Acceptance reports dropped (none is, now that a work satellite takes
+    /// acceptances for decisions; kept for the diagnostics' counter).
     report_drops: AtomicU64,
+    /// A work host's open decisions in full, in memory only (`work_cards`).
+    work_cards: Mutex<super::work_cards::WorkCards>,
+    /// Cards from a host that were not held (not a work host, a wrong name,
+    /// not in shape). Counted, never described.
+    card_drops: AtomicU64,
     /// Names this run of the primary. A satellite's rosters carry this and
     /// its uplink connection's id (see `DeviceHub::send_roster_to`).
     roster_boot: String,
@@ -344,6 +350,8 @@ impl DeviceHub {
             sender_ids: AtomicU64::new(1),
             accepted_by_host: Mutex::new(HashMap::new()),
             report_drops: AtomicU64::new(0),
+            work_cards: Mutex::new(super::work_cards::WorkCards::default()),
+            card_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
             bound: OnceLock::new(),
@@ -1243,6 +1251,9 @@ impl DeviceHub {
         if let Some(offer) = self.act_offer_for(device_id) {
             let _ = tx.send(offer);
         }
+        // The cards of the work hosts that accept this device, on the new
+        // connection alone.
+        self.deliver_work_cards(None, Some((device_id, &tx)));
         guard
     }
 
@@ -1336,7 +1347,7 @@ impl DeviceHub {
     /// lock, so a roster can never reach a newer connection under an older
     /// connection's boot. Lock order: the router's host table, then the sequence.
     fn send_roster_to(&self, host: &str) {
-        self.router.send_server_to_personal_host_with(host, |conn| {
+        self.router.send_server_to_host_with(host, |conn| {
             self.roster_with_boot(format!("{}.{conn}", self.roster_boot))
         });
     }
@@ -1351,22 +1362,26 @@ impl DeviceHub {
         }
     }
 
-    /// Send every connected personal satellite its roster.
+    /// Send every connected satellite its roster (a work one too: it takes a
+    /// device's decision answer, and only that).
     fn send_rosters(&self) {
-        for host in self.router.personal_hosts() {
+        for host in self.router.connected_hosts() {
             self.send_roster_to(&host);
         }
     }
 
-    /// A personal satellite just connected: tell it the roster, and forget any
-    /// report left by an earlier connection of the same host.
+    /// A satellite just connected: tell it the roster, and forget any report
+    /// and any decision card left by an earlier connection of the same host.
     pub fn host_connected(&self, host: &str) {
         self.accepted_by_host.lock().unwrap().remove(host);
+        self.work_cards.lock().unwrap().forget_host(host);
         self.send_roster_to(host);
     }
 
-    /// A satellite's uplink ended: what it accepted counts for nothing now.
+    /// A satellite's uplink ended: what it accepted counts for nothing now,
+    /// and no decision card of it is held.
     pub fn host_disconnected(&self, host: &str) {
+        self.work_cards.lock().unwrap().forget_host(host);
         let had = self.accepted_by_host.lock().unwrap().remove(host).is_some();
         if had {
             self.push_act_state_to_all();
@@ -1438,13 +1453,160 @@ impl DeviceHub {
         &self.act
     }
 
-    /// Did `host`'s last report accept `device_id` under its current key?
+    /// Did the **personal** satellite `host`'s last report accept `device_id`
+    /// under its current key? (Approvals, cards and sends: never a work host.)
     pub fn host_accepts(&self, host: &str, device_id: &str) -> bool {
+        self.host_accepts_among(host, device_id, &self.router.personal_hosts())
+    }
+
+    /// A work satellite's decision card, from its `act_reply` frame: checked,
+    /// held in memory and written to the Act devices that host accepts. `false`
+    /// (counted, never described) for a record that is not a work host, a card
+    /// naming another host, a tag or request id out of shape, content that
+    /// stays on the Mac, or an ended deadline. The card is never logged.
+    pub(super) fn accept_decision_card(
+        &self,
+        record: &super::router::SatelliteRecord,
+        msg: ServerMsg,
+    ) -> bool {
+        use super::act::decide::{stays_on_host, MAX_CHOICE_ID_BYTES};
+        let now = Utc::now();
+        let ServerMsg::DeviceDecisionCard {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            host,
+            deadline,
+            stays_on_host: stay,
+            ..
+        } = &msg
+        else {
+            return false;
+        };
+        let ok = record.egress == Egress::Work
+            && host.as_deref() == Some(record.name.as_str())
+            && super::uplink_redact::is_focus_tag(tag)
+            && super::uplink_redact::tag_ok_request_id(request_id)
+            && stay.is_none()
+            && stays_on_host(prompt, detail.as_deref(), choices).is_none()
+            && !choices.is_empty()
+            && choices.iter().all(|c| {
+                !c.id.is_empty()
+                    && c.id.len() <= MAX_CHOICE_ID_BYTES
+                    && !c.id.chars().any(char::is_control)
+            })
+            && deadline.is_none_or(|d| d > now);
+        if !ok {
+            self.card_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let (rid, deadline) = (request_id.clone(), *deadline);
+        self.work_cards
+            .lock()
+            .unwrap()
+            .put(&record.name, &rid, msg, deadline, now);
+        self.deliver_work_cards(Some(&record.name), None);
+        true
+    }
+
+    /// May a decision card of work host `host` be written to `device_id`?
+    /// The device holds Act now, is an iPhone or iPad, and the host's last
+    /// report accepts it.
+    fn card_eligible(&self, host: &str, device_id: &str) -> bool {
+        self.registry.act_key(device_id).is_some()
+            && self.host_accepts_decisions(host, device_id)
+            && self
+                .registry
+                .kind_of(device_id)
+                .is_some_and(|k| matches!(k, DeviceKind::Iphone | DeviceKind::Ipad))
+    }
+
+    /// Write the cards held (`host`'s alone when given) to the Act devices they
+    /// may go to, and only to those: with `to`, to that device's new connection
+    /// (a reconnect) whether or not it was sent before; without, to every live
+    /// connection of each eligible device not yet written the card. Never the
+    /// broadcast channel.
+    pub(super) fn deliver_work_cards(
+        &self,
+        host: Option<&str>,
+        to: Option<(&str, &mpsc::UnboundedSender<ServerMsg>)>,
+    ) {
+        let now = Utc::now();
+        let live = self.work_cards.lock().unwrap().live(host, now);
+        if live.is_empty() {
+            return;
+        }
+        let devices: Vec<String> = match to {
+            Some((device, _)) => vec![device.to_string()],
+            None => self.senders.lock().unwrap().keys().cloned().collect(),
+        };
+        for (h, rid, card) in live {
+            for device in &devices {
+                if !self.card_eligible(&h, device) {
+                    continue;
+                }
+                match to {
+                    Some((_, tx)) => {
+                        let _ = tx.send(card.clone());
+                    }
+                    None => {
+                        let mut cards = self.work_cards.lock().unwrap();
+                        if cards.delivered(&h, &rid, device, now) {
+                            continue;
+                        }
+                        drop(cards);
+                        self.send_to_device(device, card.clone());
+                    }
+                }
+                self.work_cards
+                    .lock()
+                    .unwrap()
+                    .mark_delivered(&h, &rid, device);
+            }
+        }
+    }
+
+    /// Was `host`'s card for `request_id` written to `device_id`, and is it
+    /// still held? (What the shell's `you_may_answer` is judged by.)
+    pub fn work_card_delivered(&self, host: &str, request_id: &str, device_id: &str) -> bool {
+        self.work_cards
+            .lock()
+            .unwrap()
+            .delivered(host, request_id, device_id, Utc::now())
+    }
+
+    /// The decision resolved on `host`: its card is dropped.
+    pub(super) fn forget_work_card(&self, host: &str, request_id: &str) {
+        self.work_cards.lock().unwrap().forget(host, request_id);
+    }
+
+    /// How many work decision cards are held. The only thing a diagnostic says
+    /// of them.
+    pub fn work_cards_held(&self) -> usize {
+        let mut cards = self.work_cards.lock().unwrap();
+        cards.prune(Utc::now());
+        cards.len()
+    }
+
+    /// Cards from a satellite that were not held.
+    pub fn card_drops(&self) -> u64 {
+        self.card_drops.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::host_accepts`] for any connected satellite, work included: the
+    /// one verb a work host takes is a decision's answer.
+    pub fn host_accepts_decisions(&self, host: &str, device_id: &str) -> bool {
+        self.host_accepts_among(host, device_id, &self.router.connected_hosts())
+    }
+
+    fn host_accepts_among(&self, host: &str, device_id: &str, connected: &[String]) -> bool {
         let Some(key) = self.registry.act_key(device_id) else {
             return false;
         };
         let key_id = super::act::proof::key_id(&key);
-        self.router.personal_hosts().iter().any(|h| h == host)
+        connected.iter().any(|h| h == host)
             && self
                 .accepted_by_host
                 .lock()
@@ -1718,9 +1880,9 @@ impl DeviceHub {
         }
     }
 
-    /// A satellite's report of the devices it accepted. Only a **personal**
-    /// satellite's is kept (a `work` one is dropped and counted); it replaces
-    /// that host's earlier report.
+    /// A satellite's report of the devices it accepted (personal or work: a
+    /// work satellite's is what lets a device answer its decisions); it
+    /// replaces that host's earlier report.
     fn accept_report(&self, ws_device: Option<&str>, accepted: &[super::act::AcceptedDevice]) {
         let Some(info) = ws_device.and_then(|id| self.registry.satellite_info(id)) else {
             return;
@@ -1740,11 +1902,7 @@ impl DeviceHub {
         self.apply_report(&satellite.name, satellite.egress, accepted);
     }
 
-    fn apply_report(&self, name: &str, egress: Egress, accepted: &[super::act::AcceptedDevice]) {
-        if egress != Egress::Personal {
-            self.report_drops.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    fn apply_report(&self, name: &str, _egress: Egress, accepted: &[super::act::AcceptedDevice]) {
         // Bounded: a satellite cannot make the table grow without end.
         let set: HashSet<(String, String)> = accepted
             .iter()
@@ -1759,6 +1917,8 @@ impl DeviceHub {
             reports.insert(name.to_string(), set);
         }
         self.push_act_state_to_all();
+        // A device newly accepted by a work host is given the cards it holds.
+        self.deliver_work_cards(Some(name), None);
     }
 
     /// Acceptance reports dropped from `work` satellites (never content).
@@ -1830,8 +1990,10 @@ impl super::act::primary::ActHub for DeviceHub {
         self.registry.kind_of(device_id)
     }
 
+    // For the checks a decide is held to, any connected satellite counts: the
+    // egress arms of the primary's routing keep a work host to a decide.
     fn host_accepts(&self, host: &str, device_id: &str) -> bool {
-        DeviceHub::host_accepts(self, host, device_id)
+        DeviceHub::host_accepts_decisions(self, host, device_id)
     }
 
     fn router(&self) -> &Router {

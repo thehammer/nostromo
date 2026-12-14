@@ -45,13 +45,15 @@ use crate::ipc::peer::{
     SensitiveTags,
 };
 use crate::ipc::protocol::{
-    AttachRefusal, ClientMsg, HelloRole, ServerMsg, Topic, UplinkSecurity, PROTOCOL_VERSION,
+    AttachRefusal, ClientMsg, DecisionStay, HelloRole, ServerMsg, Topic, UplinkSecurity,
+    PROTOCOL_VERSION,
 };
 use crate::ipc::router::{
     ingest_from_satellite, server_msg_host, server_msg_tag, MsgTag, SatelliteRecord,
 };
 use crate::ipc::server::{message_matches_topics, LocalDispatch};
 use crate::ipc::stream_json::TurnBlock;
+use crate::ipc::uplink_redact::{pseudonymous_tag, tag_ok_request_id};
 use crate::ipc::uplink_wire::UplinkFrame;
 use crate::push::wire::AgentClass;
 
@@ -670,6 +672,23 @@ impl Forwarder {
             reason,
             kept,
         })
+    }
+
+    /// The real tag whose published form is `requested`. A personal host
+    /// publishes its tags as they are; a work host publishes
+    /// [`pseudonymous_tag`]s, which a device signs, so the real tag is the
+    /// live one (of `live`) that hashes to it. `None`: no live tag does.
+    pub(crate) fn real_tag_of<'a>(
+        &self,
+        requested: &str,
+        mut live: impl Iterator<Item = &'a str>,
+    ) -> Option<String> {
+        match self.egress {
+            Egress::Personal => Some(requested.to_string()),
+            Egress::Work => live
+                .find(|t| pseudonymous_tag(&self.host_key, t) == requested)
+                .map(str::to_string),
+        }
     }
 
     /// Is this a `personal` host (the only kind that answers a routed read or
@@ -2160,10 +2179,12 @@ impl Shared {
 
     /// The push facts stamped on a shaped frame (see [`stamp_approval_pending`])
     /// and remembered as sent. Any other frame is returned as it is.
-    fn stamp(&mut self, msg: ServerMsg) -> ServerMsg {
+    fn stamp(&mut self, msg: ServerMsg, raw_stays_on_host: Option<DecisionStay>) -> ServerMsg {
         if matches!(msg, ServerMsg::DecisionRequest { .. }) {
             return match self.relay.upgrade() {
-                Some(relay) => stamp_decision_request(&relay, &self.forwarder, msg),
+                Some(relay) => {
+                    stamp_decision_request(&relay, &self.forwarder, msg, raw_stays_on_host)
+                }
                 None => crate::ipc::peer::without_push_facts(msg),
             };
         }
@@ -2182,6 +2203,50 @@ impl Shared {
         stamped
     }
 
+    /// The open decision's text as a card for the primary, from a work host's
+    /// `decision_request` **as the daemon broadcast it**: only while the one
+    /// decision gate is open for its focus (the switch is on, not sensitive, not
+    /// network-driven, shareable after exemptions) and the content does not stay
+    /// on the Mac. The tag is the pseudonymous one the shell carries. A personal
+    /// host sends no card (its decisions travel whole), and any other frame is
+    /// none.
+    fn decision_card(&self, raw: &ServerMsg) -> Option<ServerMsg> {
+        if self.forwarder.is_personal() {
+            return None;
+        }
+        let ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            deadline,
+            agent_class,
+            ..
+        } = raw
+        else {
+            return None;
+        };
+        let relay = self.relay.upgrade()?;
+        if focus_decisions_gate(&relay, &self.forwarder, tag) != DecisionsGate::Open
+            || crate::ipc::act::decide::stays_on_host(prompt, detail.as_deref(), choices).is_some()
+            || !tag_ok_request_id(request_id)
+        {
+            return None;
+        }
+        Some(ServerMsg::DeviceDecisionCard {
+            tag: pseudonymous_tag(&self.forwarder.host_key, tag),
+            request_id: request_id.clone(),
+            prompt: prompt.clone(),
+            detail: detail.clone(),
+            choices: choices.clone(),
+            host: Some(self.forwarder.host.clone()),
+            deadline: *deadline,
+            agent_class: *agent_class,
+            stays_on_host: None,
+        })
+    }
+
     /// What `filter_task` does with one broadcast: the frame to publish, or
     /// `None` to keep it home. A state frame is retained (as broadcast, so it is
     /// judged again when replayed) while it may be published, and forgotten once
@@ -2189,6 +2254,10 @@ impl Shared {
     fn on_broadcast(&mut self, msg: ServerMsg) -> Option<ServerMsg> {
         let key = cache_key(&msg);
         let raw = key.is_some().then(|| msg.clone());
+        let raw_stays_on_host = match &msg {
+            ServerMsg::DecisionRequest { stays_on_host, .. } => *stays_on_host,
+            _ => None,
+        };
         let out = self.forwarder.publish(msg);
         self.evict_dead_tags();
         if let (Some(k), Some(raw)) = (key, raw) {
@@ -2199,7 +2268,7 @@ impl Shared {
                 self.cache.remove(&k);
             }
         }
-        out.map(|m| self.stamp(m))
+        out.map(|m| self.stamp(m, raw_stays_on_host))
     }
 
     /// The `approval_pending` frames whose push facts the gate now changes:
@@ -2231,7 +2300,7 @@ impl Shared {
                 .approval_sent
                 .get(tag)
                 .and_then(|m| serde_json::to_value(m).ok());
-            let stamped = self.stamp(shaped);
+            let stamped = self.stamp(shaped, None);
             if before != serde_json::to_value(&stamped).ok() {
                 out.push(stamped);
             }
@@ -2271,7 +2340,7 @@ impl Shared {
                 repo_owner: None,
             };
             if let Some(shaped) = self.forwarder.republish(none_held) {
-                out.push(self.stamp(shaped));
+                out.push(self.stamp(shaped, None));
             }
         }
         out
@@ -2302,7 +2371,7 @@ impl Shared {
                 None => false,
             });
         // The push facts are judged against the gate as it is now.
-        out.into_iter().map(|m| self.stamp(m)).collect()
+        out.into_iter().map(|m| self.stamp(m, None)).collect()
     }
 }
 
@@ -2595,11 +2664,20 @@ async fn filter_task(
                     panic!("injected panic under the shared lock");
                 }
                 sh.forwarder.refresh_registry(&registry);
+                let card = sh.decision_card(&msg);
                 // The replay keeps the frame as it was broadcast, not as it was
                 // filtered: it is judged again when it is replayed, against the
                 // registry and the sensitive tags of that moment.
                 let out = sh.on_broadcast(msg);
                 if let (Some(out), Some(p)) = (out, &sh.publish) {
+                    // A work host's card goes first, so the primary holds it
+                    // before the shell is shown (the shell's `you_may_answer`
+                    // is judged by it). Only with a shell that was published.
+                    if let Some(card) = card {
+                        if p.try_send(UplinkFrame::ActReply { msg: card }).is_err() {
+                            note_dropped("a decision card (the uplink's queue is full)");
+                        }
+                    }
                     if p.try_send(UplinkFrame::Publish { msg: out }).is_err() {
                         note_dropped("a published frame (the uplink's queue is full)");
                     }
@@ -3391,11 +3469,31 @@ impl ActTarget for SatelliteTarget {
         let registry = self.dispatch.focus_registry();
         let mut sh = self.shared.lock().unwrap();
         sh.forwarder.refresh_registry(&registry);
-        decision_gate(&relay, &sh.forwarder, tag, device_id)
+        // A work host's device signed the pseudonymous tag; the gate is asked
+        // of the live tag it stands for (none: the focus is closed).
+        let Some(real) = sh
+            .forwarder
+            .real_tag_of(tag, registry.iter().map(|f| f.tag.as_str()))
+        else {
+            return DecisionsGate::FocusClosed;
+        };
+        decision_gate(&relay, &sh.forwarder, &real, device_id)
     }
 
     fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
-        self.dispatch.decide_from_device(req)
+        // The registry holds the real tag.
+        let registry = self.dispatch.focus_registry();
+        let real = self
+            .shared
+            .lock()
+            .unwrap()
+            .forwarder
+            .real_tag_of(req.tag, registry.iter().map(|f| f.tag.as_str()));
+        let Some(real) = real else {
+            return DeviceDecideResult::FocusClosed;
+        };
+        self.dispatch
+            .decide_from_device(&DeviceDecide { tag: &real, ..*req })
     }
 
     fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64> {
@@ -3889,8 +3987,9 @@ pub(crate) fn focus_approvals_open(
 /// order. The **one** function both the facts stamped on a decision and the
 /// executor's decide use, so a decision is called answerable exactly when an
 /// answer would be taken:
-/// 1. this satellite is personal, and the "Decisions from devices" switch is on
-///    (else `switched_off`);
+/// 1. the "Decisions from devices" switch is on (else `switched_off`); a work
+///    satellite is held to the same gate as a personal one (`docs/device-decisions.md`,
+///    "Work hosts");
 /// 2. the device is accepted here now under its current key (else `not_accepted`);
 /// 3. the focus is not sensitive (`SensitiveTags::tag_is_sensitive`);
 /// 4. the focus is shareable after `phi_repos_exempt`
@@ -3905,7 +4004,7 @@ pub(crate) fn decision_gate(
     device_id: &str,
 ) -> DecisionsGate {
     let focus = focus_decisions_gate(relay, forwarder, tag);
-    if !forwarder.is_personal() || focus == DecisionsGate::SwitchedOff {
+    if focus == DecisionsGate::SwitchedOff {
         return focus;
     }
     if !matches!(
@@ -3924,9 +4023,6 @@ pub(crate) fn focus_decisions_gate(
     forwarder: &Forwarder,
     tag: &str,
 ) -> DecisionsGate {
-    if !forwarder.is_personal() {
-        return DecisionsGate::FocusClosed;
-    }
     if !relay.decisions_enabled() {
         return DecisionsGate::SwitchedOff;
     }
@@ -3940,15 +4036,18 @@ pub(crate) fn focus_decisions_gate(
     DecisionsGate::Open
 }
 
-/// Stamp `devices_may_answer` on the uplink copy of a `decision_request`, after
-/// the forwarder shaped it (which clears it for every trust): true only for a
-/// personal satellite whose gate is open and whose content does not keep the
-/// decision on the Mac. `stays_on_host` was stamped from the content; it stays.
+/// Stamp `devices_may_answer` and `stays_on_host` on the uplink copy of a
+/// `decision_request`, after the forwarder shaped it (which clears them for
+/// every trust, and blanks a work host's): `devices_may_answer` is true only
+/// for a satellite whose gate is open and whose content does not keep the
+/// decision on the Mac. `stays_on_host` is the content's (`raw_stays_on_host`
+/// is the daemon's own stamp, which a work host's shaping dropped).
 /// Any other frame is returned unchanged.
 pub(crate) fn stamp_decision_request(
     relay: &UplinkRelay,
     forwarder: &Forwarder,
     msg: ServerMsg,
+    raw_stays_on_host: Option<DecisionStay>,
 ) -> ServerMsg {
     let ServerMsg::DecisionRequest {
         tag,
@@ -3969,8 +4068,10 @@ pub(crate) fn stamp_decision_request(
     else {
         return msg;
     };
-    let open = forwarder.is_personal()
-        && stays_on_host.is_none()
+    // A work host's shell was blanked by the metadata shaping, `stays_on_host`
+    // included: it is read from the frame as the daemon broadcast it.
+    let stays_on_host = stays_on_host.or(raw_stays_on_host);
+    let open = stays_on_host.is_none()
         && focus_decisions_gate(relay, forwarder, &tag) == DecisionsGate::Open;
     ServerMsg::DecisionRequest {
         tag,

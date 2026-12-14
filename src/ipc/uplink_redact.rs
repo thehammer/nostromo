@@ -179,7 +179,7 @@ fn is_pseudonymous_repo(s: &str) -> bool {
     s.is_empty() || s.strip_prefix("r-").is_some_and(is_hex8)
 }
 
-fn is_focus_tag(s: &str) -> bool {
+pub(crate) fn is_focus_tag(s: &str) -> bool {
     s.strip_prefix("f-").is_some_and(is_hex8)
 }
 
@@ -239,7 +239,7 @@ fn cap64(n: Option<u64>) -> Option<u64> {
     n.map(|n| n.min(MAX_COUNT))
 }
 
-fn tag_ok_request_id(id: &str) -> bool {
+pub(crate) fn tag_ok_request_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -612,8 +612,9 @@ pub fn redact_for_uplink_metadata(
                 operator_presence,
                 repo: None,
                 repo_owner: None,
-                // Nothing about who may answer leaves a work host: its decisions
-                // are answered there.
+                // The two closed facts about who may answer are stamped after
+                // this, by the uplink (`stamp_decision_request`), once its gate
+                // has been asked; this function leaves them off.
                 devices_may_answer: false,
                 stays_on_host: None,
                 you_may_answer: false,
@@ -785,6 +786,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SessionDeviceGate { .. }
         // A card and the approvals switch never go to the work path.
         | ServerMsg::SessionApprovalCard { .. }
+        // A work host's decision text has its own carrier and gate
+        // (`device_decision_card`); the metadata path never holds it.
+        | ServerMsg::DeviceDecisionCard { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::FocusDevicePresence { .. }
@@ -877,15 +881,15 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             context_pane_id,
             repo,
             repo_owner,
-            devices_may_answer,
-            stays_on_host,
             you_may_answer,
             ..
         } => {
+            // `devices_may_answer` and `stays_on_host` are closed facts (a
+            // flag and an enum from a fixed set) and are the only ones a work
+            // host's metadata shell may carry; `you_may_answer` is the
+            // primary's alone.
             is_focus_tag(tag)
                 && tag_ok_request_id(request_id)
-                && !devices_may_answer
-                && stays_on_host.is_none()
                 && !you_may_answer
                 && repo.is_none()
                 && repo_owner.is_none()

@@ -175,6 +175,7 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::FocusRegistryUpdated { host, .. }
         | ServerMsg::FocusCreated { host, .. }
         | ServerMsg::DecisionRequest { host, .. }
+        | ServerMsg::DeviceDecisionCard { host, .. }
         | ServerMsg::DecisionResolved { host, .. }
         | ServerMsg::ApprovalPending { host, .. }
         | ServerMsg::TrackerSummary { host, .. } => host.as_deref(),
@@ -225,6 +226,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::FocusLayout { tag, .. }
         | ServerMsg::PaneContent { tag, .. }
         | ServerMsg::DecisionRequest { tag, .. }
+        | ServerMsg::DeviceDecisionCard { tag, .. }
         | ServerMsg::DecisionResolved { tag, .. }
         | ServerMsg::ApprovalRequest { tag, .. }
         | ServerMsg::ApprovalPreview { tag, .. }
@@ -404,6 +406,9 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     // A held tool-permission prompt in full: a reply to one routed attach, to
     // one Act device; never state a satellite publishes.
     "session_approval_card",
+    // A work satellite's decision in full: its own carrier (`act_reply`), to
+    // the primary's memory and to Act devices only.
+    "device_decision_card",
 ];
 
 /// The administrative classes and the named list. Applied to what a satellite
@@ -453,7 +458,8 @@ pub enum IngestDrop {
     ApprovalFacts,
     /// A `decision_request`'s facts are inconsistent: `devices_may_answer`
     /// together with `stays_on_host`, or `you_may_answer` (the primary's alone),
-    /// or `devices_may_answer` from a work host.
+    /// (a work host's `devices_may_answer` is allowed: it carries only the two
+    /// closed facts, and the text travels as `device_decision_card`).
     DecisionFacts,
 }
 
@@ -686,15 +692,16 @@ pub fn ingest_from_satellite(
     // Step 4: the shape the record's egress allows.
     match record.egress {
         Egress::Work => {
-            // A work host's decision stays on it, whatever it stamped.
-            if decision.is_some_and(|d| d.devices_may_answer) {
-                return Err(IngestDrop::DecisionFacts);
-            }
             if !is_uplink_metadata_shape(&msg) {
                 return Err(IngestDrop::Shape);
             }
-            // A work host's push facts are never kept: it publishes metadata only.
-            Ok(msg)
+            // A work host's push facts are never kept: it publishes metadata
+            // only. Its decision's two closed facts are (`devices_may_answer`
+            // and `stays_on_host`); the text is the card's, never this frame's.
+            Ok(match decision {
+                Some(d) if d.devices_may_answer => with_devices_may_answer(msg),
+                _ => msg,
+            })
         }
         Egress::Personal => {
             if !unchanged_by_tcp_outbound(&msg, tags) {
@@ -1032,6 +1039,14 @@ impl Router {
         self.inner.lock().unwrap().hosts.contains_key(name)
     }
 
+    /// Names of every connected satellite, whatever its egress.
+    pub fn connected_hosts(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let mut hosts: Vec<String> = inner.hosts.keys().cloned().collect();
+        hosts.sort();
+        hosts
+    }
+
     /// Names of the connected satellites whose egress is `personal`.
     pub fn personal_hosts(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
@@ -1070,15 +1085,16 @@ impl Router {
     /// under the host table's lock: `build` is given that connection's id, so
     /// what it puts in the frame (a roster's boot id) always matches the
     /// connection the frame goes down. `false` when the host is not connected
-    /// or is a `work` host (`build` is not called then).
-    pub fn send_server_to_personal_host_with(
+    /// (`build` is not called then). Any egress: a work satellite is told who
+    /// holds Act too, since it takes a device's decision answer.
+    pub fn send_server_to_host_with(
         &self,
         name: &str,
         build: impl FnOnce(u64) -> ServerMsg,
     ) -> bool {
         let inner = self.inner.lock().unwrap();
         match inner.hosts.get(name) {
-            Some(up) if up.egress == Egress::Personal => up
+            Some(up) => up
                 .tx
                 .send(UplinkFrame::Server {
                     msg: build(up.conn_id),
@@ -1093,9 +1109,9 @@ impl Router {
         self.inner.lock().unwrap().hosts.get(name).map(|u| u.egress)
     }
 
-    /// Send a device's action to connected **personal** host `name`. A `work`
-    /// host is never sent one (`EgressMetadata`); an absent host is
-    /// `NotConnected`.
+    /// Send a device's action to connected host `name`. A `work` host is sent
+    /// a `device_act_decide` and nothing else (`EgressMetadata`); an absent
+    /// host is `NotConnected`.
     pub fn send_act(
         &self,
         name: &str,
@@ -1121,7 +1137,8 @@ impl Router {
             .hosts
             .get(name)
             .ok_or(HostUnavailableReason::NotConnected)?;
-        if up.egress != Egress::Personal {
+        // The one verb a work host is sent: a decision's answer.
+        if up.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
             return Err(HostUnavailableReason::EgressMetadata);
         }
         up.tx

@@ -224,6 +224,7 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
         &rig.relay,
         &f,
         request(None, false),
+        None,
     ));
     assert!(may && stays.is_none() && !you);
 
@@ -232,6 +233,7 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
         &rig.relay,
         &f,
         request(Some(DecisionStay::TooLong), false),
+        None,
     ));
     assert!(!may);
     assert_eq!(stays, Some(DecisionStay::TooLong));
@@ -239,10 +241,20 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
     // A stale or forged claim is cleared when the gate is closed, and
     // `you_may_answer` is never the host's to say.
     rig.switch.configure(false, None);
-    let (may, _, you) = facts_of(&stamp_decision_request(&rig.relay, &f, request(None, true)));
+    let (may, _, you) = facts_of(&stamp_decision_request(
+        &rig.relay,
+        &f,
+        request(None, true),
+        None,
+    ));
     assert!(!may && !you);
     rig.switch.configure(true, None);
-    let (may, _, you) = facts_of(&stamp_decision_request(&rig.relay, &f, request(None, true)));
+    let (may, _, you) = facts_of(&stamp_decision_request(
+        &rig.relay,
+        &f,
+        request(None, true),
+        None,
+    ));
     assert!(may && !you, "a claimed you_may_answer is not kept");
 
     rig.tags.mark_tag(TAG);
@@ -250,7 +262,8 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
         !facts_of(&stamp_decision_request(
             &rig.relay,
             &f,
-            request(None, false)
+            request(None, false),
+            None
         ))
         .0
     );
@@ -260,7 +273,12 @@ fn the_stamp_says_devices_may_answer_only_for_an_open_gate_and_a_card_that_fits(
 fn a_work_satellite_stamps_nothing() {
     let (rig, _) = Rig::open();
     let f = Rig::forwarder(Egress::Work, &["admin-portal"], &rig.tags);
-    let (may, _, you) = facts_of(&stamp_decision_request(&rig.relay, &f, request(None, true)));
+    let (may, _, you) = facts_of(&stamp_decision_request(
+        &rig.relay,
+        &f,
+        request(None, true),
+        None,
+    ));
     assert!(!may && !you);
 }
 
@@ -271,7 +289,7 @@ fn another_frame_is_returned_as_it_is() {
         message: "x".into(),
     };
     assert_eq!(
-        serde_json::to_value(stamp_decision_request(&rig.relay, &f, other.clone())).unwrap(),
+        serde_json::to_value(stamp_decision_request(&rig.relay, &f, other.clone(), None)).unwrap(),
         serde_json::to_value(other).unwrap()
     );
 }

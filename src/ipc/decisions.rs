@@ -186,6 +186,13 @@ impl DecisionRegistry {
         self.device_gate = Some(gate);
     }
 
+    /// The installed gate, if any (a handle to call after the lock is released
+    /// is not safe: callers use it under the registry's lock, see
+    /// [`Self::answer_from_device_if`]).
+    pub fn device_gate(&self) -> Option<DeviceGate> {
+        self.device_gate.clone()
+    }
+
     /// Use these clocks (tests inject theirs): monotonic, and wall-clock ms.
     pub fn configure_clocks(
         &mut self,
@@ -357,6 +364,20 @@ impl DecisionRegistry {
     /// before the request was shown; then the existing answer path resolves it,
     /// so promotion and broadcast behave as for the Mac's own answer.
     pub fn answer_from_device(&mut self, d: &DeviceDecide<'_>) -> DeviceDecideResult {
+        self.answer_from_device_if(d, &|_| true)
+    }
+
+    /// [`Self::answer_from_device`] that asks `still_open` (with the request's
+    /// own focus) once more under this registry's lock, just before it applies
+    /// the answer: the gate the executor judged a moment ago may have closed
+    /// since (the switch turned off, the focus marked). `false` is
+    /// `FocusClosed` and the request stays open. `still_open` must never take
+    /// the session manager's lock.
+    pub fn answer_from_device_if(
+        &mut self,
+        d: &DeviceDecide<'_>,
+        still_open: &dyn Fn(&str) -> bool,
+    ) -> DeviceDecideResult {
         let Some(stored) = self.asks.open_request_mut(d.request_id).cloned() else {
             return self.ended(d.tag, d.request_id);
         };
@@ -401,6 +422,9 @@ impl DecisionRegistry {
         let shown = self.shown_ms.get(d.request_id).copied().unwrap_or(0).max(0) as u64;
         if d.signed_at_ms.saturating_add(SIGNED_BEFORE_SHOWN_SKEW_MS) < shown {
             return DeviceDecideResult::ClockSkew;
+        }
+        if !still_open(tag) {
+            return DeviceDecideResult::FocusClosed;
         }
         use hudson_core::ask::Answered;
         match self.asks.answer(d.request_id, choice) {

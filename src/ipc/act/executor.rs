@@ -252,7 +252,8 @@ pub struct ActExecutor {
     run_lock: Mutex<()>,
     reply: Mutex<Option<ReplyFn>>,
     outcomes: mpsc::UnboundedSender<OutcomeMsg>,
-    /// `act` frames dropped because this satellite is a `work` one.
+    /// `act` frames dropped because this satellite is a `work` one and they
+    /// were not a decide.
     work_drops: AtomicU64,
     /// The build the primary named for the device whose frame is being run
     /// (set and cleared inside `run_with_build`, under `run_lock`).
@@ -456,8 +457,10 @@ impl ActExecutor {
     }
 
     fn run_locked(&self, device_id: &str, msg: &ClientMsg) {
-        // 1. A work satellite is never sent one; if it is, it does nothing.
-        if self.egress != Egress::Personal {
+        // 1. A work satellite takes a decision's answer (`device_act_decide`) and
+        // nothing else: any other act (a status read included) is dropped and
+        // counted, as it always was.
+        if self.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
             self.work_drops.fetch_add(1, Ordering::Relaxed);
             warn!("a work satellite dropped a device action");
             return;
@@ -804,7 +807,9 @@ impl ActExecutor {
             DeviceDecideResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
             DeviceDecideResult::Malformed => refused(ActRefusal::Malformed),
             DeviceDecideResult::ClockSkew => refused(ActRefusal::ClockSkew),
-            DeviceDecideResult::WrongTag => refused(ActRefusal::FocusClosed),
+            DeviceDecideResult::WrongTag | DeviceDecideResult::FocusClosed => {
+                refused(ActRefusal::FocusClosed)
+            }
         }
     }
 
