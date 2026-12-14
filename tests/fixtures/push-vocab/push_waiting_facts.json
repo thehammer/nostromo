@@ -1,0 +1,33 @@
+{
+  "badge": 3,
+  "items": [
+    {
+      "agent_class": "claudia",
+      "deadline": "2026-12-14T10:05:00Z",
+      "host": "tokyo",
+      "item_ref": "0123456789abcdef",
+      "kind": "decision",
+      "may_answer": true,
+      "request_id": "00000000-0000-4000-8000-000000000001",
+      "since": "2026-12-14T10:00:00Z"
+    },
+    {
+      "agent_class": "perri",
+      "host": "tokyo",
+      "item_ref": "0123456789abcdef",
+      "kind": "decision",
+      "request_id": "00000000-0000-4000-8000-000000000002",
+      "since": "2026-12-14T10:00:00Z"
+    },
+    {
+      "agent_class": "fred",
+      "host": "sendai",
+      "item_ref": "0123456789abcdef",
+      "kind": "approval",
+      "may_answer": true,
+      "since": "2026-12-14T10:00:00Z",
+      "tag": "claudia-7f3a9c"
+    }
+  ],
+  "type": "push_waiting"
+}

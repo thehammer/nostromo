@@ -267,6 +267,56 @@ pub struct PushWaitingItem {
     /// `Job 3f9a1c2e`, `PR #4821`; absent for a decision.
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub ref_: Option<String>,
+    /// This device may answer the item itself (a decision under the D1/D2 rule,
+    /// an approval it is eligible for). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_answer: bool,
+    /// The asking agent, from the fixed set (a decision or an approval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_class: Option<AgentClass>,
+    /// When the item started waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+    /// When the asker stops waiting (a decision with a timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    /// A decision's request id: the handle a device answers by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// An approval's session tag, only to a device that may answer it (the
+    /// same rule as `push_detail`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// How an item that is no longer waiting ended, as `push_detail` tells a device
+/// for a short while afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushEndedHow {
+    Answered,
+    Dismissed,
+    TimedOut,
+    Cancelled,
+    /// It ended and nothing more is known (an approval).
+    Ended,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What `push_detail` says about an item that ended within the last ten minutes.
+/// Closed facts only: never a prompt, a label or a choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEnded {
+    pub how: PushEndedHow,
+    /// The device that answered, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_device: Option<String>,
+    /// The host's label, when the host itself answered (or, for an approval,
+    /// where it ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_host: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 /// The reply to `RegisterPush` and `SetPushPrefs`.

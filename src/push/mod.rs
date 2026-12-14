@@ -36,9 +36,10 @@ use tracing::{debug, info, warn};
 
 use crate::config::PushConfig;
 use crate::data::perri_queue::PrQueueItem;
-use crate::ipc::devices::{DeviceRegistry, DeviceStanding};
+use crate::ipc::act::decide::{device_may_answer_decision, DecisionFacts as AnswerFacts};
+use crate::ipc::devices::{DeviceKind, DeviceRegistry, DeviceStanding};
 use crate::ipc::peer::{PeerTrust, SensitiveTags};
-use crate::ipc::protocol::{ClientMsg, ServerMsg};
+use crate::ipc::protocol::{ClientMsg, DecisionResolution, ServerMsg};
 use crate::mother::MotherJob;
 use detail::{Capture, ItemText};
 use devices::{sanitize_prefs, valid_apns_token, DeviceStore, PushDevice};
@@ -52,8 +53,8 @@ use sent_log::{SentLine, SentLog};
 use transport::PushTransport;
 use vocab::{render_alert, render_summary, render_withdrawal, RenderContext, Rendered};
 use wire::{
-    HostClass, PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs,
-    PushResultClass, PushStatusBody, PushWaitingItem,
+    HostClass, PushCapabilities, PushEnded, PushEndedHow, PushEnvironment, PushKind, PushOutcome,
+    PushPrefs, PushResultClass, PushStatusBody, PushWaitingItem,
 };
 
 /// Advertised in `Welcome.features` by a primary that runs the engine.
@@ -83,7 +84,16 @@ pub const APPROVAL_SEED_WINDOW: ChronoDuration = ChronoDuration::seconds(10);
 /// An approval session keeps its collapse id this long after its item ended, so
 /// a re-ask replaces its own notification in place instead of stacking.
 const APPROVAL_REF_KEEP: ChronoDuration = ChronoDuration::minutes(10);
+/// How long `push_detail` still says how an item ended.
+const ENDING_KEEP: ChronoDuration = ChronoDuration::minutes(10);
+/// A ceiling on remembered endings; past it the oldest is dropped.
+const MAX_ENDINGS: usize = 256;
+/// A device's open connections are sent a changed `push_waiting` at most this often.
+const LIVE_MIN_GAP: ChronoDuration = ChronoDuration::seconds(1);
 
+/// Where the engine sends a frame to every open connection of one device
+/// (the device hub's `send_to_device`). Unset: no live updates.
+pub type DeviceSink = Arc<dyn Fn(&str, ServerMsg) + Send + Sync>;
 /// Who may be told about a satellite session's held approval requests (device
 /// approvals slice 2): the router's own card rule, asked by the engine.
 pub trait ApprovalEligibility: Send + Sync {
@@ -120,6 +130,9 @@ struct Eligible {
     /// Hosts of held sessions that are not settled (see
     /// [`ApprovalEligibility::host_settled`]).
     unsettled: BTreeSet<String>,
+    /// Devices that hold Act now, and what each is (from the registry).
+    acts: BTreeSet<String>,
+    kinds: BTreeMap<String, DeviceKind>,
 }
 
 impl Eligible {
@@ -148,6 +161,23 @@ impl Eligible {
     fn may_see_tag(&self, host: &str, tag: &str, device_id: &str) -> bool {
         self.may_answer(host, device_id)
             && self.shared.contains(&(host.to_string(), tag.to_string()))
+    }
+
+    /// May `device_id` answer the open decision `d` itself: the one D1 rule over
+    /// the host's facts. On the primary holding Act is being accepted; on a
+    /// satellite, `may` already says Act held and the host accepts.
+    fn may_answer_decision(&self, d: &DecisionEntry, device_id: &str) -> bool {
+        let Some(kind) = self.kinds.get(device_id).copied() else {
+            return false;
+        };
+        let (holds, accepted) = if d.local {
+            let holds = self.acts.contains(device_id);
+            (holds, holds)
+        } else {
+            let may = self.may_answer(&d.host, device_id);
+            (may, may)
+        };
+        device_may_answer_decision(d.answer, holds, accepted, kind)
     }
 
     /// May `device_id`, with `caps`, be told about `w` at all? Every item but an
@@ -214,6 +244,16 @@ struct DecisionEntry {
     host: String,
     facts: DecisionFacts,
     raised: DateTime<Utc>,
+    /// The frame came from the daemon itself (the primary's own session).
+    local: bool,
+    /// The host's facts on whether devices may answer it.
+    answer: AnswerFacts,
+}
+
+/// What a device was last given as its waiting list, and when.
+struct Live {
+    last: String,
+    at: DateTime<Utc>,
 }
 
 struct ApprovalEntry {
@@ -230,6 +270,10 @@ struct State {
     mother: BTreeMap<String, Vec<Waiting>>,
     reviews: BTreeMap<String, Vec<Waiting>>,
     decisions: BTreeMap<(String, String), DecisionEntry>,
+    /// How items ended, by `item_ref`: the endings ring.
+    endings: BTreeMap<String, PushEnded>,
+    /// What each device was last given as its waiting list.
+    live: BTreeMap<String, Live>,
     /// Satellite sessions with approval requests a device may answer, by
     /// `(host, tag)`. Never any text of a request.
     approvals: BTreeMap<(String, String), ApprovalEntry>,
@@ -278,6 +322,8 @@ pub struct PushEngine {
     sensitive: Mutex<SensitiveTags>,
     /// Who may answer an approval (device approvals slice 2). Unset: nobody.
     eligibility: Mutex<Option<Arc<dyn ApprovalEligibility>>>,
+    /// Where a changed `push_waiting` is sent to a device's open connections.
+    sink: Mutex<Option<DeviceSink>>,
     state: Mutex<State>,
     /// Serialises sends, so a notification and its replacement reach Apple
     /// in the order they were decided.
@@ -439,6 +485,7 @@ impl PushEngine {
             local_host,
             sensitive: Mutex::new(SensitiveTags::in_memory()),
             eligibility: Mutex::new(None),
+            sink: Mutex::new(None),
             state: Mutex::new(State {
                 devices: DeviceStore::load(state_dir.join("devices.json")),
                 sent: SentLog::load(state_dir.join("sent.jsonl"), now),
@@ -446,6 +493,8 @@ impl PushEngine {
                 mother: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 decisions: BTreeMap::new(),
+                endings: BTreeMap::new(),
+                live: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 withheld: BTreeMap::new(),
                 texts: BTreeMap::new(),
@@ -483,17 +532,35 @@ impl PushEngine {
     /// Ask the eligibility about every registered device and every held
     /// approval session, with no engine lock held while it answers.
     fn eligible_now(&self) -> Eligible {
-        let Some(eligibility) = self.eligibility.lock().unwrap().clone() else {
-            return Eligible::default();
-        };
-        let (devices, sessions) = {
+        let (devices, sessions, decision_hosts) = {
             let st = self.state.lock().unwrap();
             let sessions: Vec<(String, String)> = st.approvals.keys().cloned().collect();
-            (st.devices.ids(), sessions)
+            let decision_hosts: BTreeSet<String> = st
+                .decisions
+                .values()
+                .filter(|d| !d.local)
+                .map(|d| d.host.clone())
+                .collect();
+            (st.devices.ids(), sessions, decision_hosts)
         };
         let mut out = Eligible::default();
-        let hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
-        for host in &hosts {
+        if let Some(registry) = &self.registry {
+            for device in &devices {
+                if let Some(kind) = registry.kind_of(device) {
+                    out.kinds.insert(device.clone(), kind);
+                }
+                if registry.act_key(device).is_some() {
+                    out.acts.insert(device.clone());
+                }
+            }
+        }
+        let Some(eligibility) = self.eligibility.lock().unwrap().clone() else {
+            return out;
+        };
+        let approval_hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
+        let mut hosts = approval_hosts.clone();
+        hosts.extend(decision_hosts.iter());
+        for host in &approval_hosts {
             if !eligibility.host_settled(host) {
                 out.unsettled.insert((*host).clone());
             }
@@ -667,92 +734,126 @@ impl PushEngine {
             .collect()
     }
 
+    /// What `PushWaiting` answers `device_id` at `now`.
+    pub fn waiting_at(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
+        self.waiting_for(device_id, now)
+    }
+
+    /// What `PushDetail` answers `device_id` at `now`.
+    pub fn detail_at(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
+        self.detail_for(device_id, item_ref, now)
+    }
+
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
         let eligible = self.eligible_now();
         let mut st = self.state.lock().unwrap();
-        let (prefs, caps) = st
-            .devices
-            .get(device_id)
-            .map(|d| (d.prefs.clone(), d.capabilities))
-            .unwrap_or_default();
         let waiting = self.waiting(&mut st, now);
-        let reachable = device_waiting(
-            &waiting,
-            caps,
-            device_id,
-            &eligible,
-            st.schedules.get(device_id),
-        );
-        let enabled = enabled_waiting(&reachable, &prefs, now);
-        let items = enabled
-            .iter()
-            .map(|w| PushWaitingItem {
-                item_ref: w.item_ref.clone(),
-                kind: w.kind(),
-                host: vocab::host_label(&w.host).to_string(),
-                ref_: ref_of(w),
-            })
-            .collect();
-        ServerMsg::PushWaiting {
-            items,
-            badge: enabled.len() as u32,
+        let msg = waiting_msg(&st, &waiting, device_id, &eligible, now);
+        // What the device was just given is what a later change is measured from.
+        if let Some(last) = live_key(&msg) {
+            st.live
+                .insert(device_id.to_string(), Live { last, at: now });
         }
+        msg
     }
 
     /// The answer to `PushDetail` from `device_id`: whether the item still waits
     /// and, only when [`detail::text_for`] allows it, its first line. For an
     /// approval item, never text, and its session's tag only to a device that
-    /// may answer it. The config is read, and the eligibility asked, with no
-    /// state lock held.
+    /// may answer it. An item that ended within [`ENDING_KEEP`] says how. The
+    /// config is read, and the eligibility asked, with no state lock held.
     fn detail_for(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
         let cfg = (self.config)();
         let sensitive = self.sensitive.lock().unwrap().clone();
         let eligible = self.eligible_now();
-        let found = {
-            let mut st = self.state.lock().unwrap();
-            let caps = st
-                .devices
-                .get(device_id)
-                .map(|d| d.capabilities)
-                .unwrap_or_default();
-            let waiting = self.waiting(&mut st, now);
-            let schedule = st.schedules.get(device_id);
-            // The same per-device filter as `push_waiting`: an item this device
-            // may not be told about answers like a stale reference.
-            let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
-            reachable.iter().find(|w| w.item_ref == item_ref).map(|w| {
-                let session = match &w.key {
-                    ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
-                    _ => None,
-                };
-                (
-                    w.item_ref.clone(),
-                    vocab::host_label(&w.host).to_string(),
-                    detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
-                    session,
-                )
-            })
-        };
-        match found {
-            Some((item_ref, host, text, session)) => ServerMsg::PushDetail {
-                item_ref,
+        let mut st = self.state.lock().unwrap();
+        let caps = st
+            .devices
+            .get(device_id)
+            .map(|d| d.capabilities)
+            .unwrap_or_default();
+        let waiting = self.waiting(&mut st, now);
+        let schedule = st.schedules.get(device_id);
+        // The same per-device filter as `push_waiting`: an item this device
+        // may not be told about answers like a stale reference.
+        let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
+        if let Some(w) = reachable.iter().find(|w| w.item_ref == item_ref) {
+            let facts = item_facts(&st, w, device_id, &eligible);
+            return ServerMsg::PushDetail {
+                item_ref: w.item_ref.clone(),
                 waiting: true,
-                text,
-                host: Some(host),
-                tag: session
-                    .filter(|(host, tag)| eligible.may_see_tag(host, tag, device_id))
-                    .map(|(_, tag)| tag),
-            },
-            None => ServerMsg::PushDetail {
-                item_ref: item_ref
-                    .chars()
-                    .take(detail::MAX_ITEM_REF_CHARS)
-                    .collect::<String>(),
-                waiting: false,
-                text: None,
-                host: None,
-                tag: None,
-            },
+                text: detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
+                host: Some(vocab::host_label(&w.host).to_string()),
+                tag: facts.tag,
+                may_answer: facts.may_answer,
+                request_id: facts.request_id,
+                ended: None,
+            };
+        }
+        prune_endings(&mut st, now);
+        let ended = st.endings.get(item_ref).cloned();
+        ServerMsg::PushDetail {
+            item_ref: item_ref
+                .chars()
+                .take(detail::MAX_ITEM_REF_CHARS)
+                .collect::<String>(),
+            waiting: false,
+            text: None,
+            host: None,
+            tag: None,
+            may_answer: false,
+            request_id: None,
+            ended,
+        }
+    }
+
+    // ── live updates ─────────────────────────────────────────────────────────
+
+    /// Where to send a device's open connections a changed `PushWaiting`.
+    pub fn set_device_sink(&self, sink: DeviceSink) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+
+    /// The waiting list of every device whose list or badge changed since it was
+    /// last given one, at most one a second per device. A device with no list
+    /// yet is only baselined: the phone asks on connect.
+    fn live_updates(
+        &self,
+        st: &mut State,
+        now: DateTime<Utc>,
+        eligible: &Eligible,
+    ) -> Vec<(String, ServerMsg)> {
+        let waiting = self.waiting(st, now);
+        let mut out = Vec::new();
+        for id in st.devices.ids() {
+            let msg = waiting_msg(st, &waiting, &id, eligible, now);
+            let Some(key) = live_key(&msg) else { continue };
+            match st.live.get(&id) {
+                None => {
+                    st.live.insert(id, Live { last: key, at: now });
+                }
+                Some(live) if live.last == key => {}
+                Some(live) if now - live.at < LIVE_MIN_GAP => {}
+                Some(_) => {
+                    st.live.insert(id.clone(), Live { last: key, at: now });
+                    out.push((id, msg));
+                }
+            }
+        }
+        let known: BTreeSet<String> = st.devices.ids().into_iter().collect();
+        st.live.retain(|id, _| known.contains(id));
+        out
+    }
+
+    fn send_live(&self, updates: Vec<(String, ServerMsg)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let Some(sink) = self.sink.lock().unwrap().clone() else {
+            return;
+        };
+        for (id, msg) in updates {
+            sink(&id, msg);
         }
     }
 
@@ -808,8 +909,11 @@ impl PushEngine {
                 operator_presence,
                 repo,
                 repo_owner,
+                devices_may_answer,
+                stays_on_host,
                 ..
             } => {
+                let local = host.is_none();
                 let host = self.label(host);
                 let key = (host.clone(), request_id.clone());
                 if !st.decisions.contains_key(&key) {
@@ -854,18 +958,43 @@ impl PushEngine {
                             owner: repo_owner,
                         },
                         raised,
+                        local,
+                        answer: AnswerFacts {
+                            may_answer: devices_may_answer,
+                            stays_on_host,
+                        },
                     },
                 );
                 true
             }
             ServerMsg::DecisionResolved {
-                request_id, host, ..
+                request_id,
+                host,
+                resolution,
+                by_device,
+                ..
             } => {
                 let host = self.label(host);
-                st.texts.remove(&ItemKey::Decision {
+                let item = ItemKey::Decision {
                     host: host.clone(),
                     request_id: request_id.clone(),
-                });
+                };
+                st.texts.remove(&item);
+                let (how, by_host) = match resolution {
+                    DecisionResolution::Answered => (PushEndedHow::Answered, true),
+                    DecisionResolution::Dismissed => (PushEndedHow::Dismissed, true),
+                    DecisionResolution::Timeout => (PushEndedHow::TimedOut, false),
+                    DecisionResolution::Cancelled => (PushEndedHow::Cancelled, false),
+                };
+                let by_host =
+                    (by_host && by_device.is_none()).then(|| vocab::host_label(&host).to_string());
+                let ended = PushEnded {
+                    how,
+                    by_device,
+                    by_host,
+                    at: now,
+                };
+                record_ending(&mut st, &item, ended);
                 st.decisions.remove(&(host, request_id)).is_some()
             }
             ServerMsg::ApprovalPending { .. } => put_approval(&mut st, msg, now),
@@ -961,8 +1090,23 @@ impl PushEngine {
         st.withheld
             .retain(|_, (_, since)| now - *since < schedule::APPROVAL_AWAY_LIMIT);
         // A decision past its deadline is no longer waiting (its asker gave up).
-        st.decisions
-            .retain(|_, d| d.facts.deadline.is_none_or(|deadline| deadline > now));
+        let timed_out: Vec<(String, String)> = st
+            .decisions
+            .iter()
+            .filter(|(_, d)| d.facts.deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (host, request_id) in timed_out {
+            st.decisions.remove(&(host.clone(), request_id.clone()));
+            let item = ItemKey::Decision { host, request_id };
+            let already_ended = st
+                .refs
+                .get(&item)
+                .is_some_and(|item_ref| st.endings.contains_key(item_ref));
+            if !already_ended {
+                record_ending(&mut st, &item, bare_ending(PushEndedHow::TimedOut, now));
+            }
+        }
         if now - st.last_prune >= ChronoDuration::hours(1) {
             st.last_prune = now;
             st.sent.prune(now);
@@ -1047,10 +1191,13 @@ impl PushEngine {
         // The eligibility is asked before it too: it takes the hub's locks.
         let cfg = (self.config)();
         let eligible = self.eligible_now();
-        let sends = {
+        let (sends, live) = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg, &eligible)
+            let sends = self.plan(&mut st, now, &cfg, &eligible);
+            let live = self.live_if_enabled(&mut st, now, &cfg, &eligible);
+            (sends, live)
         };
+        self.send_live(live);
         self.deliver(sends, now).await;
     }
 
@@ -1058,15 +1205,33 @@ impl PushEngine {
     fn run(self: &Arc<Self>, now: DateTime<Utc>) {
         let cfg = (self.config)();
         let eligible = self.eligible_now();
-        let sends = {
+        let (sends, live) = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg, &eligible)
+            let sends = self.plan(&mut st, now, &cfg, &eligible);
+            let live = self.live_if_enabled(&mut st, now, &cfg, &eligible);
+            (sends, live)
         };
+        self.send_live(live);
         if sends.is_empty() {
             return;
         }
         let engine = Arc::clone(self);
         tokio::spawn(async move { engine.deliver(sends, now).await });
+    }
+
+    /// The live updates due now; none while `[push]` is disabled.
+    fn live_if_enabled(
+        &self,
+        st: &mut State,
+        now: DateTime<Utc>,
+        cfg: &PushConfig,
+        eligible: &Eligible,
+    ) -> Vec<(String, ServerMsg)> {
+        if cfg.enabled {
+            self.live_updates(st, now, eligible)
+        } else {
+            Vec::new()
+        }
     }
 
     fn plan(
@@ -1336,7 +1501,19 @@ fn put_approval(st: &mut State, msg: ServerMsg, now: DateTime<Utc>) -> bool {
     let key = (host.clone(), tag.clone());
     if count == 0 {
         st.withheld.remove(&key);
-        return st.approvals.remove(&key).is_some();
+        let removed = st.approvals.remove(&key).is_some();
+        if removed {
+            let item = ItemKey::Approval {
+                host: host.clone(),
+                tag: tag.clone(),
+            };
+            let ended = PushEnded {
+                by_host: Some(vocab::host_label(&host).to_string()),
+                ..bare_ending(PushEndedHow::Ended, now)
+            };
+            record_ending(st, &item, ended);
+        }
+        return removed;
     }
     if !devices_may_answer {
         // Still held, but no device may answer: the item leaves the waiting set,
@@ -1427,6 +1604,133 @@ fn put_review_texts(st: &mut State, host: &str, queue: &[PrQueueItem]) {
             Capture::review(pr),
         );
     }
+}
+
+/// What a device may do with one item it is told about.
+#[derive(Default)]
+struct ItemFacts {
+    may_answer: bool,
+    agent: Option<wire::AgentClass>,
+    request_id: Option<String>,
+    deadline: Option<DateTime<Utc>>,
+    tag: Option<String>,
+}
+
+/// The closed facts the app is told about `w`, for `device_id`. Never text.
+fn item_facts(st: &State, w: &Waiting, device_id: &str, eligible: &Eligible) -> ItemFacts {
+    match &w.key {
+        ItemKey::Decision { host, request_id } => {
+            let Some(d) = st.decisions.get(&(host.clone(), request_id.clone())) else {
+                return ItemFacts::default();
+            };
+            ItemFacts {
+                may_answer: eligible.may_answer_decision(d, device_id),
+                agent: d.facts.agent,
+                request_id: Some(request_id.clone()),
+                deadline: d.facts.deadline,
+                tag: None,
+            }
+        }
+        ItemKey::Approval { host, tag } => {
+            let may = eligible.may_see_tag(host, tag, device_id);
+            ItemFacts {
+                may_answer: may,
+                agent: st
+                    .approvals
+                    .get(&(host.clone(), tag.clone()))
+                    .and_then(|a| a.facts.agent),
+                tag: may.then(|| tag.clone()),
+                ..ItemFacts::default()
+            }
+        }
+        _ => ItemFacts::default(),
+    }
+}
+
+/// `push_waiting` for one device. The single filter ([`device_waiting`] then
+/// [`enabled_waiting`]) feeds the list and the badge, as it feeds the pushes.
+fn waiting_msg(
+    st: &State,
+    waiting: &[Waiting],
+    device_id: &str,
+    eligible: &Eligible,
+    now: DateTime<Utc>,
+) -> ServerMsg {
+    let (prefs, caps) = st
+        .devices
+        .get(device_id)
+        .map(|d| (d.prefs.clone(), d.capabilities))
+        .unwrap_or_default();
+    let reachable = device_waiting(
+        waiting,
+        caps,
+        device_id,
+        eligible,
+        st.schedules.get(device_id),
+    );
+    let enabled = enabled_waiting(&reachable, &prefs, now);
+    let items = enabled
+        .iter()
+        .map(|w| {
+            let facts = item_facts(st, w, device_id, eligible);
+            PushWaitingItem {
+                item_ref: w.item_ref.clone(),
+                kind: w.kind(),
+                host: vocab::host_label(&w.host).to_string(),
+                ref_: ref_of(w),
+                may_answer: facts.may_answer,
+                agent_class: facts.agent,
+                since: w.start,
+                deadline: facts.deadline,
+                request_id: facts.request_id,
+                tag: facts.tag,
+            }
+        })
+        .collect();
+    ServerMsg::PushWaiting {
+        items,
+        badge: enabled.len() as u32,
+    }
+}
+
+/// A comparable form of a `PushWaiting`, to tell whether a device's list changed.
+fn live_key(msg: &ServerMsg) -> Option<String> {
+    serde_json::to_string(msg).ok()
+}
+
+/// Forget endings older than [`ENDING_KEEP`].
+fn prune_endings(st: &mut State, now: DateTime<Utc>) {
+    st.endings.retain(|_, e| now - e.at < ENDING_KEEP);
+}
+
+/// An ending nobody is credited with.
+fn bare_ending(how: PushEndedHow, at: DateTime<Utc>) -> PushEnded {
+    PushEnded {
+        how,
+        by_device: None,
+        by_host: None,
+        at,
+    }
+}
+
+/// Remember how `item` ended, if it has a reference; the oldest ending goes
+/// past [`MAX_ENDINGS`].
+fn record_ending(st: &mut State, item: &ItemKey, ended: PushEnded) {
+    let Some(item_ref) = st.refs.get(item).cloned() else {
+        return;
+    };
+    prune_endings(st, ended.at);
+    if st.endings.len() >= MAX_ENDINGS && !st.endings.contains_key(&item_ref) {
+        let oldest = st
+            .endings
+            .iter()
+            .min_by_key(|(_, e)| e.at)
+            .map(|(r, _)| r.clone());
+        if let Some(r) = oldest {
+            st.endings.remove(&r);
+        }
+    }
+    st.endings.insert(item_ref, ended);
 }
 
 // ── building a request ───────────────────────────────────────────────────────
