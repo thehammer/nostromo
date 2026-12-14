@@ -6468,15 +6468,36 @@ fn decision_facts_of(msg: &ServerMsg) -> Option<super::act::decide::DecisionFact
 /// refusal with its reason when the device answers, never in an action; the
 /// gates are judged again on the answer.
 fn with_you_may_answer(
-    mut msg: ServerMsg,
+    msg: ServerMsg,
     facts: Option<super::act::decide::DecisionFacts>,
     trust: PeerTrust,
     viewer: Viewer<'_>,
 ) -> ServerMsg {
     use super::act::primary::ActHub;
-    let (PeerTrust::Paired, Some(facts), Some(device_id), Some(hub)) =
-        (trust, facts, viewer.device, viewer.hub)
-    else {
+    let (Some(device_id), Some(hub)) = (viewer.device, viewer.hub) else {
+        return msg;
+    };
+    stamp_you_may_answer(msg, facts, trust, |host| {
+        let holds_act = hub.act_key(device_id).is_some();
+        let accepted = match host {
+            None => holds_act,
+            Some(h) => hub.host_accepts(h, device_id),
+        };
+        hub.device_kind(device_id)
+            .map(|kind| (holds_act, accepted, kind))
+    })
+}
+
+/// [`with_you_may_answer`] once the device's standing is known: `standing` is
+/// asked for the frame's host and answers (holds Act now, host accepts, kind).
+/// Only a `Paired` peer is ever stamped.
+fn stamp_you_may_answer(
+    mut msg: ServerMsg,
+    facts: Option<super::act::decide::DecisionFacts>,
+    trust: PeerTrust,
+    standing: impl FnOnce(Option<&str>) -> Option<(bool, bool, super::devices::DeviceKind)>,
+) -> ServerMsg {
+    let (PeerTrust::Paired, Some(facts)) = (trust, facts) else {
         return msg;
     };
     if let ServerMsg::DecisionRequest {
@@ -6485,13 +6506,8 @@ fn with_you_may_answer(
         ..
     } = &mut msg
     {
-        let holds_act = hub.act_key(device_id).is_some();
-        let accepted = match host.as_deref() {
-            None => holds_act,
-            Some(h) => hub.host_accepts(h, device_id),
-        };
-        *you_may_answer = hub.device_kind(device_id).is_some_and(|kind| {
-            super::act::decide::device_may_answer_decision(facts, holds_act, accepted, kind)
+        *you_may_answer = standing(host.as_deref()).is_some_and(|(holds, accepted, kind)| {
+            super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
         });
     }
     msg
@@ -7860,6 +7876,36 @@ mod tests {
             stays_on_host: None,
             you_may_answer: false,
         }
+    }
+
+    #[test]
+    fn you_may_answer_is_stamped_for_a_paired_peer_and_no_other_trust() {
+        use crate::ipc::act::decide::DecisionFacts;
+        use crate::ipc::devices::DeviceKind;
+        let open = Some(DecisionFacts {
+            may_answer: true,
+            stays_on_host: None,
+        });
+        let yes = |_: Option<&str>| Some((true, true, DeviceKind::Iphone));
+        let stamped = |trust, facts| match stamp_you_may_answer(
+            decision_with_push_facts(),
+            facts,
+            trust,
+            yes,
+        ) {
+            ServerMsg::DecisionRequest { you_may_answer, .. } => you_may_answer,
+            other => panic!("{other:?}"),
+        };
+        assert!(stamped(PeerTrust::Paired, open));
+        for trust in [
+            PeerTrust::Tcp,
+            PeerTrust::Routed,
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+        ] {
+            assert!(!stamped(trust, open), "{trust:?}");
+        }
+        assert!(!stamped(PeerTrust::Paired, None), "no facts, no stamp");
     }
 
     #[test]
