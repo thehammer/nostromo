@@ -23,6 +23,33 @@ public struct ClientPushDetail: Encodable, Equatable {
     }
 }
 
+/// How an item that left the waiting list ended, as `push_detail` reports it for 10 minutes.
+public struct PushEndedWire: Equatable, Sendable {
+    public enum How: String, Sendable { case answered, dismissed, timedOut = "timed_out", cancelled, ended }
+
+    public let how: How
+    public let byDevice: String?
+    public let byHost: String?
+    public let at: Date
+
+    public init(how: How, byDevice: String? = nil, byHost: String? = nil, at: Date) {
+        self.how = how
+        self.byDevice = byDevice
+        self.byHost = byHost
+        self.at = at
+    }
+
+    /// `nil` unless `value` is an object with a known `how` and a readable `at`.
+    static func parse(_ value: Any?) -> PushEndedWire? {
+        guard let json = value as? [String: Any],
+              let how = (json["how"] as? String).flatMap(How.init(rawValue:)),
+              let at = (json["at"] as? String).flatMap(PushWireDates.parse)
+        else { return nil }
+        return PushEndedWire(how: how, byDevice: json["by_device"] as? String,
+                             byHost: json["by_host"] as? String, at: at)
+    }
+}
+
 /// The answer to `push_detail`.
 public struct PushDetailWire: Equatable, Sendable {
     /// A reply larger than this is not ours: the real one is a few hundred bytes.
@@ -39,13 +66,23 @@ public struct PushDetailWire: Equatable, Sendable {
     public let host: String?
     /// The focus tag of the session an approval waits in; `nil` for any other item or when withheld.
     public let tag: String?
+    /// This device may answer the item here; absent on the wire means no.
+    public let mayAnswer: Bool
+    /// A decision's request id.
+    public let requestId: String?
+    /// How the item ended, for 10 minutes after; `nil` while it waits or when the primary no longer knows.
+    public let ended: PushEndedWire?
 
-    public init(itemRef: String, waiting: Bool, text: String?, host: String?, tag: String? = nil) {
+    public init(itemRef: String, waiting: Bool, text: String?, host: String?, tag: String? = nil,
+                mayAnswer: Bool = false, requestId: String? = nil, ended: PushEndedWire? = nil) {
         self.itemRef = itemRef
         self.waiting = waiting
         self.text = text
         self.host = host
         self.tag = tag
+        self.mayAnswer = mayAnswer
+        self.requestId = requestId
+        self.ended = ended
     }
 
     /// The `push_detail` frame in `data`, or `nil` if it is oversized, not JSON, not a
@@ -59,6 +96,9 @@ public struct PushDetailWire: Equatable, Sendable {
         else { return nil }
         let text = (json["text"] as? String).map { String($0.prefix(maxTextCharacters)) }
         return PushDetailWire(itemRef: itemRef, waiting: waiting, text: text, host: json["host"] as? String,
-                              tag: (json["tag"] as? String).flatMap { ApprovalLink.isValidTag($0) ? $0 : nil })
+                              tag: (json["tag"] as? String).flatMap { ApprovalLink.isValidTag($0) ? $0 : nil },
+                              mayAnswer: json["may_answer"] as? Bool ?? false,
+                              requestId: json["request_id"] as? String,
+                              ended: PushEndedWire.parse(json["ended"]))
     }
 }

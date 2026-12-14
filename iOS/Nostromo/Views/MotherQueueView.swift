@@ -9,6 +9,7 @@ import NostromoKit
 
 struct MotherQueueView: View {
     @EnvironmentObject var store: DaemonStore
+    @EnvironmentObject var session: AppSession
 
     var body: some View {
         Group {
@@ -16,7 +17,8 @@ struct MotherQueueView: View {
                 disconnectedView
             } else if !store.canMutate {
                 MergedQueueList()
-            } else if store.motherJobs.isEmpty {
+            } else if store.motherJobs.isEmpty && session.push?.waiting.isEmpty != false
+                        && session.push?.departed.isEmpty != false {
                 emptyView
             } else {
                 jobList
@@ -35,6 +37,7 @@ struct MotherQueueView: View {
 
     private var jobList: some View {
         List {
+            if let push = session.push { WaitingOnYouSection(push: push) }
             let running = jobs(for: ["running", "awaiting"])
             let queued  = jobs(for: ["queued", "ready"])
             let done    = jobs(for: ["succeeded", "failed", "cancelled"])
@@ -159,5 +162,6 @@ struct MotherQueueView: View {
                 let store  = DaemonStore(client: client)
                 return store
             }())
+            .environmentObject(AppSession())
     }
 }

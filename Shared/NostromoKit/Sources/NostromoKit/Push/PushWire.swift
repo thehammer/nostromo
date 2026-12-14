@@ -270,14 +270,33 @@ public struct PushWaitingItemWire: Equatable, Identifiable, Sendable {
     public let host: String
     /// `Job 3f9a1c2e`, `PR #4821`; absent for a decision.
     public let ref: String?
+    /// This device may answer the item here (a decision or an approval); absent on the wire means no.
+    public let mayAnswer: Bool
+    /// The agent class that asks (`claudia`); absent for a Mother job or a review.
+    public let agentClass: String?
+    /// When the item began to wait, and when it times out.
+    public let since: Date?
+    public let deadline: Date?
+    /// A decision's request id, and an approval's focus tag.
+    public let requestId: String?
+    public let tag: String?
 
-    public var id: String { itemRef }
+    /// `item_ref` alone is not unique across kinds in every fixture, so the row key adds the item's own id.
+    public var id: String { "\(itemRef)|\(requestId ?? tag ?? "")" }
 
-    public init(itemRef: String, kind: PushKindWire, host: String, ref: String?) {
+    public init(itemRef: String, kind: PushKindWire, host: String, ref: String?, mayAnswer: Bool = false,
+                agentClass: String? = nil, since: Date? = nil, deadline: Date? = nil,
+                requestId: String? = nil, tag: String? = nil) {
         self.itemRef = itemRef
         self.kind = kind
         self.host = host
         self.ref = ref
+        self.mayAnswer = mayAnswer
+        self.agentClass = agentClass
+        self.since = since
+        self.deadline = deadline
+        self.requestId = requestId
+        self.tag = tag
     }
 }
 
@@ -333,7 +352,13 @@ extension ServerMsg {
                       let kind = (row["kind"] as? String).flatMap(PushKindWire.init(rawValue:)),
                       let host = row["host"] as? String
                 else { return nil }
-                return PushWaitingItemWire(itemRef: ref, kind: kind, host: host, ref: row["ref"] as? String)
+                func date(_ key: String) -> Date? { (row[key] as? String).flatMap(PushWireDates.parse) }
+                return PushWaitingItemWire(
+                    itemRef: ref, kind: kind, host: host, ref: row["ref"] as? String,
+                    mayAnswer: row["may_answer"] as? Bool ?? false,
+                    agentClass: row["agent_class"] as? String,
+                    since: date("since"), deadline: date("deadline"),
+                    requestId: row["request_id"] as? String, tag: row["tag"] as? String)
             }
             return .pushWaiting(items: items, badge: (json["badge"] as? NSNumber)?.intValue ?? items.count)
         default:

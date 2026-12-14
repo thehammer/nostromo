@@ -26,6 +26,21 @@ public final class PushModel: ObservableObject {
     @Published public private(set) var status: PushStatusWire?
     @Published public private(set) var waiting: [PushWaitingItemWire] = []
     @Published public private(set) var badge = 0
+    /// True once a `push_waiting` has arrived on this link: `waiting` is then the primary's own answer, and
+    /// a notification naming an item not in it is stale.
+    @Published public private(set) var hasWaiting = false
+    /// Items that left `push_waiting` in the last 10 minutes, and how they ended when known: the
+    /// "Just answered" entries of the Waiting on you list.
+    @Published public private(set) var departed: [PushDepartedItem] = []
+    /// The item a tap on a stale notification asked the list to highlight.
+    @Published public var highlighted: String?
+    /// A decision notification tapped while the decision still waits, until the app has opened its card.
+    @Published public var decisionTapped: DecisionTap?
+    /// The Waiting on you list asked for (a Summary, or a stale or withdrawn notification), until the app
+    /// has shown it.
+    @Published public var listRequested = false
+    /// A stale or withdrawn notification tapped, until the app has asked the primary how its item ended.
+    @Published public var staleTapped: PushPayload?
     @Published public private(set) var sentLog: [PushSentEntryWire] = []
     /// Set once the first `push_waiting` answer after a (re)connect arrived or the wait gave up.
     @Published public private(set) var reconciled = false
@@ -38,6 +53,24 @@ public final class PushModel: ObservableObject {
     /// one the primary did not keep) stays on screen as typed, marked `pending` or `failed`, and is
     /// sent again on the next connect; it never silently reverts.
     @Published public private(set) var prefsSave = PrefsSave.saved
+
+    /// Where a decision notification opens: its card.
+    public struct DecisionTap: Equatable, Sendable {
+        public let host: String
+        public let requestId: String
+    }
+
+    /// Where a tapped notification goes.
+    public enum TapRoute: Equatable, Sendable {
+        /// The decision's card.
+        case decision(host: String, requestId: String)
+        /// The session's approval card, through the app's approval route.
+        case approval
+        /// The Waiting on you list, with `highlight` (an `item_ref`) marked in "Just answered".
+        case list(highlight: String?)
+        /// The item's own screen (a Mother job, a review, or any item while the primary is unreachable).
+        case itemSheet
+    }
 
     public enum PrefsSave: Equatable, Sendable {
         /// The primary has what the screen shows.
@@ -68,6 +101,7 @@ public final class PushModel: ObservableObject {
     // MARK: - Wiring
 
     private let transport: DaemonTransport
+    private let now: () -> Date
     /// What the extension reads (W16): the host classes and the switches. Never a token.
     private let shared: SharedPushState?
     private var bag = Set<AnyCancellable>()
@@ -82,8 +116,10 @@ public final class PushModel: ObservableObject {
     public init(transport: DaemonTransport, environment: PushEnvironmentWire = .production,
                 reconcileTimeout: TimeInterval = 2,
                 capabilities: PushCapabilitiesWire = PushCapabilitiesWire(),
-                shared: SharedPushState? = nil) {
+                shared: SharedPushState? = nil,
+                now: @escaping () -> Date = Date.init) {
         self.transport = transport
+        self.now = now
         self.environment = environment
         self.reconcileTimeout = reconcileTimeout
         self.capabilities = capabilities
@@ -119,9 +155,36 @@ public final class PushModel: ObservableObject {
         shared?.enrichment = next
     }
 
-    /// The operator tapped a notification: an Approval is routed to its chat, anything else opens its sheet.
+    /// The operator tapped a notification. A decision opens its card, an Approval its session's card, a
+    /// Summary or a stale or withdrawn item the Waiting on you list; Mother and review open their screens.
     public func tap(_ payload: PushPayload) {
-        if payload.kind == .approval { approvalTapped = payload } else { tapped = payload }
+        switch Self.route(for: payload, waiting: waiting, hasWaiting: hasWaiting) {
+        case .decision(let host, let requestId):
+            decisionTapped = DecisionTap(host: host, requestId: requestId)
+        case .approval:
+            approvalTapped = payload
+        case .list(let highlight):
+            if let highlight { noteEnded(payload: payload, detail: nil) ; highlighted = highlight }
+            listRequested = true
+        case .itemSheet:
+            tapped = payload
+        }
+    }
+
+    /// A stale item the operator tapped is shown under "Just answered" even if this phone never saw it
+    /// wait, with `detail.ended` (from `push_detail`) saying how it ended when the primary still knows.
+    public func noteEnded(payload: PushPayload, detail: PushDetailWire?) {
+        guard !waiting.contains(where: { $0.itemRef == payload.item }),
+              let kind = PushKindWire(rawValue: payload.kind.rawValue) else { return }
+        let ended = detail?.ended.flatMap { now().timeIntervalSince($0.at) < WaitingList.endedRetention ? $0 : nil }
+        let item = PushWaitingItemWire(itemRef: payload.item, kind: kind, host: payload.host, ref: payload.ref,
+                                       requestId: detail?.requestId, tag: detail?.tag)
+        let kept = departed.first { $0.item.itemRef == payload.item }
+        // Keep what the list already knew of it (its text lookups key on `requestId` and `tag`).
+        let known = kept?.item ?? item
+        departed.removeAll { $0.item.itemRef == payload.item }
+        departed.append(PushDepartedItem(item: known, at: kept?.at ?? now(), ended: ended ?? kept?.ended))
+        prune()
     }
 
     /// Ask what waits on the operator now.
@@ -194,7 +257,9 @@ public final class PushModel: ObservableObject {
             shared?.hostClasses = status.hostClasses
             acknowledge(status.prefs)
         case .pushWaiting(let items, let badge):
+            noteDeparted(from: waiting, to: items)
             waiting = items
+            hasWaiting = true
             self.badge = badge
             reconcileDeadline?.cancel()
             releaseFirstScreen()
@@ -203,6 +268,23 @@ public final class PushModel: ObservableObject {
         default:
             break
         }
+    }
+
+    /// Items in `old` that `new` no longer holds are "Just answered" for 10 minutes. The first frame on a
+    /// link has nothing to compare with, so it records nothing.
+    private func noteDeparted(from old: [PushWaitingItemWire], to new: [PushWaitingItemWire]) {
+        let live = Set(new.map(\.id))
+        let at = now()
+        for item in old where !live.contains(item.id) && !departed.contains(where: { $0.item.id == item.id }) {
+            departed.append(PushDepartedItem(item: item, at: at))
+        }
+        departed.removeAll { live.contains($0.item.id) }
+        prune()
+    }
+
+    private func prune() {
+        let cutoff = now()
+        departed.removeAll { cutoff.timeIntervalSince($0.ended?.at ?? $0.at) >= WaitingList.endedRetention }
     }
 
     /// The primary's current settings arrived. They replace the screen's only when nothing of ours is
@@ -222,6 +304,27 @@ public final class PushModel: ObservableObject {
     }
 
     // MARK: - Pure helpers
+
+    /// Where a tap goes. A payload is stale when it says it withdraws its item, or when the primary has
+    /// answered `push_waiting` and the item is not in it. Before that answer (the primary is out of reach)
+    /// nothing is known to be stale: an approval keeps its own route and the rest open their screens.
+    nonisolated public static func route(for payload: PushPayload, waiting: [PushWaitingItemWire],
+                                         hasWaiting: Bool) -> TapRoute {
+        let item = waiting.first { $0.itemRef == payload.item }
+        let stale = payload.resolved || (hasWaiting && item == nil)
+        switch payload.kind {
+        case .summary:
+            return .list(highlight: nil)
+        case .mother, .review:
+            return .itemSheet
+        case .approval:
+            return stale && (payload.resolved || hasWaiting) ? .list(highlight: payload.item) : .approval
+        case .decision:
+            if stale { return .list(highlight: payload.item) }
+            if let item, let requestId = item.requestId { return .decision(host: item.host, requestId: requestId) }
+            return item == nil ? .itemSheet : .list(highlight: nil)
+        }
+    }
 
     /// The delivered notifications to remove: those naming an item that is no longer waiting. A
     /// summary stays (it is not one item). `delivered` is each delivered notification's payload.

@@ -1,7 +1,8 @@
 // Nostromo iOS — PushItemView.swift
 //
-// What a tapped notification opens (W13). It looks the item up over the VPN (`push_waiting`) and shows
-// the Mother job, the decision or the PR it was about. Read-only: a decision says "Answer it on your
+// What a tapped Mother or review notification opens (W13), and any item's while the primary is out of
+// reach. A decision, an approval and a Summary open the Waiting on you list instead (`PushModel.tap`);
+// a stale one lands there under "Just answered", never on a bare "no longer needs you" screen. Read-only: a decision says "Answer it on your
 // Mac" (the phone answers nothing, B10, Q4, Q7). When the primary cannot be reached it still shows
 // the kind, host and reference from the notification and says the machines are unreachable. It is
 // never empty.
@@ -49,7 +50,7 @@ struct PushItemView: View {
         case .mother: return "Mother"
         case .decision: return "Decision"
         case .review: return "Review"
-        case .summary: return "Waiting for you"
+        case .summary: return "Waiting on you"
         case .approval: return "Approval"
         }
     }
@@ -81,24 +82,10 @@ struct PushItemView: View {
                 Text("Open this session's chat from the Queue tab.")
             }
         case .summary:
-            Section("Waiting for you") {
-                ForEach(push.waiting) { item in
-                    HStack {
-                        Text(item.ref ?? kindLabel(item.kind))
-                        Spacer()
-                        Text(item.host).foregroundStyle(.secondary)
-                    }
-                }
+            // A Summary opens the Waiting on you list, not this sheet; this is only a fallback.
+            Section("Waiting on you") {
+                Text("Open the Queue tab to see what is waiting.")
             }
-        }
-    }
-
-    private func kindLabel(_ kind: PushKindWire) -> String {
-        switch kind {
-        case .mother: return "Mother"
-        case .decision: return "Decision"
-        case .review: return "Review"
-        case .approval: return "Approval"
         }
     }
 
