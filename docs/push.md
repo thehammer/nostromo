@@ -73,7 +73,9 @@ label, a choice or any text an agent wrote.
 * **`push_detail`** adds `may_answer`, `request_id` (a decision) and `ended` for an item that stopped waiting within
   the last ten minutes: `{ how: answered | dismissed | timed_out | cancelled | ended, by_device?, by_host?, at }`. After
   ten minutes it is plain stale (`waiting: false`). The primary does not learn who answered an approval, so an
-  approval's ending is `ended` with `by_host`.
+  approval's ending is `ended` with `by_host`. An approval's ending is told only to a device that could still answer
+  on its host (the same rule as while it waited). `by_device` is the one free-text field: the answering device's own
+  name, with control characters stripped and dropped when empty or longer than 64 characters.
 * None of these fields reaches Apple, the sent log or `devices.json`.
 
 ## Check it

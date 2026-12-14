@@ -41,8 +41,8 @@ use nostromo::ipc::uplink_wire::UplinkFrame;
 use nostromo::ipc::SessionManager;
 use nostromo::push::transport::RecordingTransport;
 use nostromo::push::wire::{
-    AgentClass, PushKind, HostClass, Presence, PushCapabilities, PushEnvironment, PushKinds, PushPrefs,
-    QuietHours,
+    AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKind, PushKinds,
+    PushPrefs, QuietHours,
 };
 use nostromo::push::SenderInfo;
 use nostromo::push::{ConfigSource, PushEngine};

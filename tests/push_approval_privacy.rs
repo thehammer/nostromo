@@ -947,6 +947,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             matches!(m, ServerMsg::FocusListResp { .. })
         })
         .await;
+    // Everything the device is told from here on, live updates the engine sends on its own
+    // included, is read below: the index is taken as soon as the keep has been republished,
+    // before the relay wait and the quiet second.
+    let after_keep = b.conn.raw.len();
 
     // The control's alert arrives (so a push is possible at all) ...
     let alert = relay_gets(&relay, Duration::from_secs(20), |p| {
@@ -972,8 +976,8 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     let mut frames = Vec::new();
     // The engine also tells a connected device its list as it changes, so the session
     // was listed (and its tag given) until it was kept: what must hold is what the
-    // device is told once it is kept.
-    let after_keep = b.conn.raw.len();
+    // device is told once the keep has been republished. Read what is still in flight first.
+    b.conn.sync().await;
     for item_ref in [open_item.clone()] {
         b.conn.send(&ClientMsg::PushWaiting).await;
         b.conn
@@ -991,6 +995,15 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             frames.push(raw.clone());
         }
     }
+    // No frame of any kind after the keep names the kept session, whether the device asked
+    // for it or the engine sent it unasked.
+    assert!(
+        b.conn.raw[after_keep..]
+            .iter()
+            .all(|raw| !raw.contains(&kept_tag)),
+        "a frame after the keep carries the kept session's tag: {:#?}",
+        &b.conn.raw[after_keep..]
+    );
     let received = apns_received(&relay);
     let bodies: Vec<String> = received
         .iter()

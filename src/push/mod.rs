@@ -558,6 +558,8 @@ impl PushEngine {
             return out;
         };
         let approval_hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
+        // Decision hosts are deliberately not in the unsettled-host loop below: a
+        // decision is never held back while its host is away (only an approval is).
         let mut hosts = approval_hosts.clone();
         hosts.extend(decision_hosts.iter());
         for host in &approval_hosts {
@@ -791,7 +793,23 @@ impl PushEngine {
             };
         }
         prune_endings(&mut st, now);
-        let ended = st.endings.get(item_ref).cloned();
+        let mut ended = st.endings.get(item_ref).cloned();
+        // An approval that ended is told only to a device that could still answer
+        // on its host, like the waiting branch above: who closed it, and where, is
+        // the same fact it would not be given while the item waited.
+        let approval_host = ended.as_ref().and_then(|_| {
+            st.refs.iter().find_map(|(key, r)| match key {
+                ItemKey::Approval { host, .. } if r == item_ref => Some(host.clone()),
+                _ => None,
+            })
+        });
+        drop(st);
+        if let Some(host) = approval_host {
+            let eligibility = self.eligibility.lock().unwrap().clone();
+            if !(caps.approvals && eligibility.is_some_and(|e| e.may_answer(&host, device_id))) {
+                ended = None;
+            }
+        }
         ServerMsg::PushDetail {
             item_ref: item_ref
                 .chars()
@@ -986,6 +1004,11 @@ impl PushEngine {
                     DecisionResolution::Timeout => (PushEndedHow::TimedOut, false),
                     DecisionResolution::Cancelled => (PushEndedHow::Cancelled, false),
                 };
+                // The one free-text field of an ending: the primary's own decisions
+                // reach here unchecked, so cap it the way a satellite's is.
+                let by_device = by_device
+                    .as_deref()
+                    .and_then(crate::ipc::router::redact_by_device);
                 let by_host =
                     (by_host && by_device.is_none()).then(|| vocab::host_label(&host).to_string());
                 let ended = PushEnded {

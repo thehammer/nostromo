@@ -827,6 +827,76 @@ async fn an_approval_session_whose_requests_are_all_answered_ends_as_ended_at_it
 }
 
 #[tokio::test]
+async fn an_approval_ending_is_not_told_to_a_device_that_may_no_longer_answer_on_its_host() {
+    let mut rig = FactsRig::new();
+    let ada = rig.iphone("Ada's iPhone", true);
+    let bob = rig.iphone("Bob's iPhone", true);
+    rig.elig.allow(PERSONAL, &ada);
+    rig.elig.allow(PERSONAL, &bob);
+    let t0 = base();
+    rig.start(t0).await;
+    rig.engine.ingest(
+        approval_frame(PERSONAL, "claudia-a", 1, AgentClass::Perri),
+        t0 + secs(15),
+    );
+    let item = rig.approval_item(&ada, t0 + secs(16)).expect("listed");
+    assert!(rig.approval_item(&bob, t0 + secs(16)).is_some());
+
+    // Bob's Act grant is withdrawn before the session ends.
+    rig.elig.revoke(PERSONAL, &bob);
+    rig.engine.ingest(
+        approval_frame(PERSONAL, "claudia-a", 0, AgentClass::Perri),
+        t0 + secs(60),
+    );
+
+    let told = rig.detail(&ada, &item.item_ref, t0 + secs(61));
+    assert!(told.ended.is_some(), "a device that may answer is told");
+    let refused = rig.detail(&bob, &item.item_ref, t0 + secs(61));
+    assert!(!refused.waiting);
+    assert_eq!(
+        refused.ended, None,
+        "who ended it, and where, is not told to a device that may no longer answer there: {}",
+        refused.json
+    );
+}
+
+#[tokio::test]
+async fn by_device_is_capped_and_stripped_like_a_satellites() {
+    for (name, given, want) in [
+        (
+            "a plain name",
+            "Ada's iPhone".to_string(),
+            Some("Ada's iPhone".to_string()),
+        ),
+        (
+            "control characters go",
+            "Ada\u{7}\n's phone".to_string(),
+            Some("Ada's phone".to_string()),
+        ),
+        ("64 characters stay", "x".repeat(64), Some("x".repeat(64))),
+        ("65 characters are dropped", "x".repeat(65), None),
+        ("empty is dropped", String::new(), None),
+    ] {
+        let mut rig = FactsRig::new();
+        let ada = rig.iphone("Ada's iPhone", true);
+        let t0 = base();
+        rig.start(t0).await;
+        rig.engine
+            .ingest(Ask::new(None, &req(1)).frame(), t0 + secs(1));
+        let item_ref = refs_by_request(&rig, &ada, t0 + secs(2))[&req(1)].clone();
+        rig.engine.ingest(
+            resolved(None, &req(1), DecisionResolution::Answered, Some(&given)),
+            t0 + secs(10),
+        );
+        let ended = rig
+            .detail(&ada, &item_ref, t0 + secs(11))
+            .ended
+            .expect("an ending");
+        assert_eq!(ended.by_device, want, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn an_item_that_never_waited_has_no_ending_to_tell() {
     let mut rig = FactsRig::new();
     let ada = rig.iphone("Ada's iPhone", true);
