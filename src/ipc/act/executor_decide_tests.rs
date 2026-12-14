@@ -570,13 +570,130 @@ fn a_choice_id_of_one_byte_and_of_two_hundred_bytes_is_taken() {
 }
 
 #[test]
-fn a_work_satellite_drops_a_decide_without_answering_or_asking() {
+fn a_work_satellite_takes_a_decide_as_a_personal_one_does() {
     let r = rig(Egress::Work);
-    r.run(&r.draft(5, choice("a")));
-    assert!(r.answers().is_empty());
-    assert!(r.undecided());
+    r.run(&r.draft(5, choice(CHOICE)));
+    assert_eq!(r.answers(), vec![received(), answered(Some(CHOICE))]);
+    assert_eq!(r.decided(), 1, "the registry was asked once");
     assert!(r.sessions_untouched());
-    assert_eq!(r.exec.work_drops(), 1);
+    assert_eq!(r.exec.work_drops(), 0, "a decide is not a drop");
+    // Still no choice and no digest in the log.
+    let raw = r.raw_log();
+    assert!(raw.contains("answered_decision"), "{raw}");
+    assert!(!raw.contains(CHOICE) && !raw.contains(DIGEST), "{raw}");
+}
+
+#[test]
+fn a_work_satellite_holds_a_decide_to_the_same_gate() {
+    for (gate, reason) in [
+        (DecisionsGate::SwitchedOff, ActRefusal::DecisionsOff),
+        (DecisionsGate::NotAccepted, ActRefusal::NotAccepted),
+        (DecisionsGate::FocusClosed, ActRefusal::FocusClosed),
+    ] {
+        let r = rig(Egress::Work);
+        r.set_gate(gate);
+        r.run(&r.draft(5, choice("a")));
+        assert_eq!(r.answers(), vec![refused(reason)], "{gate:?}");
+        assert!(r.undecided(), "{gate:?}");
+    }
+}
+
+/// A frame of every kind but the decide, as a work satellite may be sent one
+/// (the primary never does): the satellite looks at the kind first, so these
+/// need no valid proof to be dropped.
+fn every_kind_but_a_decide(r: &Rig) -> Vec<(&'static str, ClientMsg)> {
+    let proof = |n: u32| ActProof {
+        action_id: id(n),
+        created_at_ms: r.clock.wall_ms(),
+        sig: "x".into(),
+    };
+    vec![
+        ("send", signed_send(&r.key, r.clock.wall_ms(), 20, "hello")),
+        (
+            "stop",
+            ClientMsg::DeviceActStop {
+                host: HOST.into(),
+                tag: TAG.into(),
+                turn_id: None,
+                proof: proof(21),
+            },
+        ),
+        (
+            "answer",
+            ClientMsg::DeviceActAnswer {
+                host: HOST.into(),
+                tag: TAG.into(),
+                tool_use_id: None,
+                turn_id: "turn-1".into(),
+                block_index: 0,
+                option_index: 1,
+                option_label: "SQLite".into(),
+                proof: proof(22),
+            },
+        ),
+        (
+            "approve",
+            ClientMsg::DeviceActApprove {
+                host: HOST.into(),
+                tag: TAG.into(),
+                card_id: "c".repeat(43),
+                card_digest: DIGEST.into(),
+                nonce: "n".repeat(22),
+                answer: crate::ipc::protocol::DeviceApproveAnswer::AllowOnce,
+                proof: proof(23),
+            },
+        ),
+        (
+            "status",
+            ClientMsg::DeviceActStatus {
+                host: HOST.into(),
+                action_ids: vec![id(24)],
+            },
+        ),
+    ]
+}
+
+#[test]
+fn a_work_satellite_drops_every_other_kind_counted_and_does_nothing_for_it() {
+    let r = rig(Egress::Work);
+    let kinds = every_kind_but_a_decide(&r);
+    let n = kinds.len() as u64;
+    for (what, msg) in &kinds {
+        r.exec.run(DEVICE, msg);
+        assert!(
+            r.answers().is_empty(),
+            "{what}: no reply, not even a refusal"
+        );
+        assert!(r.undecided(), "{what}");
+        assert!(r.sessions_untouched(), "{what}");
+        assert_eq!(
+            r.target.sent.load(Ordering::SeqCst),
+            0,
+            "{what}: nothing handed to a session"
+        );
+    }
+    assert_eq!(r.exec.work_drops(), n, "each one is counted");
+    assert!(r.lines().is_empty(), "nothing is logged either");
+}
+
+#[test]
+fn a_work_satellite_between_drops_still_runs_its_decide() {
+    let r = rig(Egress::Work);
+    for (_, msg) in every_kind_but_a_decide(&r) {
+        r.exec.run(DEVICE, &msg);
+    }
+    r.run(&r.draft(6, choice("a")));
+    assert_eq!(r.answers(), vec![received(), answered(Some("a"))]);
+    assert_eq!(r.exec.work_drops(), 5);
+}
+
+#[test]
+fn a_personal_satellite_counts_no_drop_for_any_kind() {
+    let r = rig(Egress::Personal);
+    for (_, msg) in every_kind_but_a_decide(&r) {
+        r.exec.run(DEVICE, &msg);
+    }
+    assert_eq!(r.exec.work_drops(), 0);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

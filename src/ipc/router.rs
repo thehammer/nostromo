@@ -4208,12 +4208,151 @@ mod decision_ingest_tests {
         }
     }
 
+    /// A work host's decision as it publishes it: the metadata shell (a
+    /// pseudonymous tag, no text, choices `c0..`), with the two closed facts.
+    fn shell(
+        host: &str,
+        devices_may_answer: bool,
+        stays_on_host: Option<DecisionStay>,
+        you_may_answer: bool,
+    ) -> ServerMsg {
+        let mut msg = request(host, devices_may_answer, stays_on_host, you_may_answer);
+        if let ServerMsg::DecisionRequest {
+            tag,
+            prompt,
+            choices,
+            ..
+        } = &mut msg
+        {
+            *tag = "f-0a1b2c3d".into();
+            prompt.clear();
+            for (i, c) in choices.iter_mut().enumerate() {
+                c.id = format!("c{i}");
+                c.label.clear();
+            }
+        }
+        msg
+    }
+
     #[test]
-    fn a_work_hosts_decision_that_its_devices_may_answer_is_refused() {
+    fn a_work_hosts_decision_that_its_devices_may_answer_is_admitted_and_keeps_the_fact() {
+        let admitted = ingest(Egress::Work, shell("kobe", true, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (true, None, false));
+    }
+
+    #[test]
+    fn a_work_hosts_decision_with_no_facts_is_admitted_with_none() {
+        let admitted = ingest(Egress::Work, shell("kobe", false, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (false, None, false));
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_stays_on_the_host_is_admitted_and_still_says_so() {
+        let admitted = ingest(
+            Egress::Work,
+            shell("kobe", false, Some(DecisionStay::HiddenCharacters), false),
+        )
+        .unwrap();
         assert_eq!(
-            ingest(Egress::Work, request("kobe", true, None, false)).unwrap_err(),
-            IngestDrop::DecisionFacts
+            flags(&admitted),
+            (false, Some(DecisionStay::HiddenCharacters), false)
         );
+    }
+
+    #[test]
+    fn a_work_hosts_inconsistent_or_forged_facts_are_still_refused_whole() {
+        // Both facts together.
+        for stay in [
+            DecisionStay::TooManyChoices,
+            DecisionStay::HiddenCharacters,
+            DecisionStay::TooLong,
+        ] {
+            assert_eq!(
+                ingest(Egress::Work, shell("kobe", true, Some(stay), false)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "{stay:?}"
+            );
+        }
+        // `you_may_answer` is the primary's alone.
+        for may in [false, true] {
+            assert_eq!(
+                ingest(Egress::Work, shell("kobe", may, None, true)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "devices_may_answer={may}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_carries_any_text_is_still_refused_whatever_its_facts() {
+        for may in [false, true] {
+            assert_eq!(
+                ingest(Egress::Work, request("kobe", may, None, false)).unwrap_err(),
+                IngestDrop::Shape,
+                "a decision with its text, devices_may_answer={may}"
+            );
+            let mut with_prompt = shell("kobe", may, None, false);
+            if let ServerMsg::DecisionRequest { prompt, .. } = &mut with_prompt {
+                *prompt = "Ship it?".into();
+            }
+            assert_eq!(
+                ingest(Egress::Work, with_prompt).unwrap_err(),
+                IngestDrop::Shape,
+                "a prompt on the shell, devices_may_answer={may}"
+            );
+            let mut with_label = shell("kobe", may, None, false);
+            if let ServerMsg::DecisionRequest { choices, .. } = &mut with_label {
+                choices[0].label = "Yes".into();
+            }
+            assert_eq!(
+                ingest(Egress::Work, with_label).unwrap_err(),
+                IngestDrop::Shape,
+                "a label on the shell, devices_may_answer={may}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_resolved_decision_never_names_a_device() {
+        let mut ok = resolved("kobe", None);
+        if let ServerMsg::DecisionResolved { tag, choice_id, .. } = &mut ok {
+            *tag = "f-0a1b2c3d".into();
+            *choice_id = None;
+        }
+        let admitted = ingest(Egress::Work, ok.clone()).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+
+        let mut names = ok;
+        if let ServerMsg::DecisionResolved { by_device, .. } = &mut names {
+            *by_device = Some("Rivera iPhone".into());
+        }
+        assert_eq!(
+            ingest(Egress::Work, names).unwrap_err(),
+            IngestDrop::Shape,
+            "a device's name on a work host's resolved decision is refused"
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_device_decision_card_cannot_be_published() {
+        let card = ServerMsg::DeviceDecisionCard {
+            tag: "f-0a1b2c3d".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![],
+            host: Some("kobe".into()),
+            deadline: None,
+            agent_class: None,
+            stays_on_host: None,
+        };
+        for egress in [Egress::Work, Egress::Personal] {
+            assert_eq!(
+                ingest(egress, card.clone()).unwrap_err(),
+                IngestDrop::NeverFromSatellite,
+                "{egress:?}"
+            );
+        }
     }
 
     #[test]
@@ -4295,5 +4434,58 @@ mod decision_ingest_tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod work_host_table_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn router_with_both() -> (
+        Router,
+        mpsc::UnboundedReceiver<UplinkFrame>,
+        mpsc::UnboundedReceiver<UplinkFrame>,
+    ) {
+        let router = Router::new();
+        let (work_tx, work_rx) = mpsc::unbounded_channel();
+        let (personal_tx, personal_rx) = mpsc::unbounded_channel();
+        router.register("tokyo-work", Egress::Work, work_tx);
+        router.register("kobe", Egress::Personal, personal_tx);
+        (router, work_rx, personal_rx)
+    }
+
+    #[test]
+    fn connected_hosts_names_every_satellite_and_personal_hosts_only_the_personal_ones() {
+        let (router, _w, _p) = router_with_both();
+        assert_eq!(router.connected_hosts(), vec!["kobe", "tokyo-work"]);
+        assert_eq!(router.personal_hosts(), vec!["kobe"]);
+    }
+
+    #[test]
+    fn a_server_frame_built_for_the_connection_goes_to_a_work_host_too() {
+        let (router, mut work, mut personal) = router_with_both();
+        for host in ["tokyo-work", "kobe"] {
+            assert!(
+                router.send_server_to_host_with(host, |conn| ServerMsg::DeviceActRoster {
+                    boot: format!("boot.{conn}"),
+                    seq: 1,
+                    devices: vec![],
+                }),
+                "{host}"
+            );
+        }
+        for rx in [&mut work, &mut personal] {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UplinkFrame::Server {
+                    msg: ServerMsg::DeviceActRoster { .. }
+                })
+            ));
+        }
+        assert!(
+            !router.send_server_to_host_with("nowhere", |_| panic!("never built")),
+            "an absent host is not built for"
+        );
     }
 }

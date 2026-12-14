@@ -245,7 +245,8 @@ satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its liv
   engine or uplink metadata path carries it.
 
 **Where it is held.** The primary keeps the latest card per (host, request id) **in memory only**, at most 64 per host.
-It is dropped when the decision resolves (`decision_resolved` from that host), at its deadline, when the host's uplink
+It is dropped when the decision resolves (`decision_resolved` from that host), when the host stamps the request again
+with `devices_may_answer` false (the switch went off), at its deadline, when the host's uplink
 ends or is replaced, and past the cap oldest first. It is written only to `Paired` connections of an Act iPhone or iPad
 that holds Act now and that host's last report accepts: when it arrives, when the host reports acceptances, and when
 such a device (re)connects. It is never on the broadcast channel, so the push engine never sees it. It is never

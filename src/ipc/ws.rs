@@ -861,9 +861,17 @@ impl UplinkSession {
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
                         router.observe_published(&name, &admitted);
-                        // The decision resolved: a work host's card of it is gone.
-                        if let ServerMsg::DecisionResolved { request_id, .. } = &admitted {
-                            hub.forget_work_card(&name, request_id);
+                        // The decision resolved, or its gate closed (the host stamped
+                        // it again, `devices_may_answer` now false: the switch went
+                        // off): a work host's card of it is gone.
+                        match &admitted {
+                            ServerMsg::DecisionResolved { request_id, .. }
+                            | ServerMsg::DecisionRequest {
+                                request_id,
+                                devices_may_answer: false,
+                                ..
+                            } => hub.forget_work_card(&name, request_id),
+                            _ => {}
                         }
                         let _ = shared.tx.send(admitted);
                     }

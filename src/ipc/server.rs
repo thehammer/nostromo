@@ -9316,3 +9316,210 @@ mod forwarder_tests {
         the_gap_for_lost_frames_reaches_the_slow_client(true).await;
     }
 }
+
+/// The satellite's answer to a decision is judged by the decision gate once
+/// more under the registry's own lock, just before it applies (D4): the gate
+/// the executor looked at may have closed since.
+#[cfg(test)]
+mod decide_gate_tests {
+    use super::*;
+    use crate::ipc::act::decide::{decision_card_digest, DeviceDecide, DeviceDecideResult};
+    use crate::ipc::protocol::{DecisionChoice, DeviceDecisionAnswer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TAG: &str = "cody-a";
+
+    fn choices() -> Vec<DecisionChoice> {
+        ["yes", "no"]
+            .into_iter()
+            .map(|id| DecisionChoice {
+                id: id.into(),
+                label: format!("Label {id}"),
+                detail: None,
+                is_default: false,
+            })
+            .collect()
+    }
+
+    struct Open {
+        dispatch: LocalDispatch,
+        request_id: String,
+        digest: String,
+        rx: tokio::sync::oneshot::Receiver<crate::ipc::decisions::DecisionOutcome>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn open_decision() -> Open {
+        let dir = tempfile::tempdir().unwrap();
+        let dispatch = LocalDispatch::for_test(
+            Arc::new(Mutex::new(SessionManager::with_store_path(
+                dir.path().join("ids.json"),
+            ))),
+            dir.path().join("perri"),
+        );
+        let (request_id, rx, shown) = dispatch.decisions.lock().unwrap().submit(
+            TAG.into(),
+            "Ship it?".into(),
+            None,
+            choices(),
+            None,
+        );
+        assert!(shown.is_some());
+        let digest = decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+        Open {
+            dispatch,
+            request_id,
+            digest,
+            rx,
+            _dir: dir,
+        }
+    }
+
+    impl Open {
+        fn decide(&self, tag: &str) -> DeviceDecideResult {
+            self.dispatch.decide_from_device(&DeviceDecide {
+                tag,
+                request_id: &self.request_id,
+                card_digest: &self.digest,
+                answer: &DeviceDecisionAnswer::Choice {
+                    choice_id: "yes".into(),
+                },
+                signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                device_name: "Sample iPhone",
+            })
+        }
+
+        fn is_open(&mut self) -> bool {
+            matches!(
+                self.rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        }
+    }
+
+    #[test]
+    fn an_answer_is_applied_while_the_installed_gate_is_open_and_is_focus_closed_after_it_closes() {
+        let mut open = open_decision();
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&gate_open);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| flag.load(Ordering::SeqCst)));
+
+        // The executor's own gate was open a moment ago; now it is closed.
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open(), "the request stays open");
+
+        gate_open.store(true, Ordering::SeqCst);
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn an_answer_is_never_applied_where_no_gate_was_installed() {
+        let mut open = open_decision();
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+    }
+
+    #[test]
+    fn the_gate_is_asked_for_the_decisions_own_focus() {
+        let open = open_decision();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        open.dispatch.install_decision_gate(Arc::new(move |tag| {
+            log.lock().unwrap().push(tag.to_string());
+            true
+        }));
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert_eq!(*asked.lock().unwrap(), vec![TAG.to_string()]);
+    }
+
+    /// The registry's lock is taken, then the gate runs (which may take other
+    /// locks); neither a decide racing the gate's own state changing nor a new
+    /// request being raised under the same registry can deadlock.
+    #[test]
+    fn a_decide_racing_the_gate_changing_and_new_requests_never_deadlocks() {
+        let open = open_decision();
+        let gate_state = Arc::new(Mutex::new(true));
+        let g = Arc::clone(&gate_state);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| *g.lock().unwrap()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let flipper = {
+            let (g, stop, done) = (Arc::clone(&gate_state), Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut on = g.lock().unwrap();
+                    *on = !*on;
+                }
+                let _ = done.send(());
+            })
+        };
+        let raiser = {
+            let d = open.dispatch.clone();
+            let (stop, done) = (Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut r = d.decisions.lock().unwrap();
+                    let _ = r.submit("cody-z".into(), "x".into(), None, choices(), None);
+                    r.cancel_tag("cody-z");
+                }
+                let _ = done.send(());
+            })
+        };
+        let decider = {
+            let d = open.dispatch.clone();
+            let done = done_tx.clone();
+            std::thread::spawn(move || {
+                d.decisions.lock().unwrap().cancel_tag(TAG);
+                for _ in 0..2_000 {
+                    // A fresh request each round, answered with a valid choice:
+                    // the gate is asked under the registry's lock whenever the
+                    // other checks pass.
+                    let (request_id, _rx, _shown) = d.decisions.lock().unwrap().submit(
+                        TAG.into(),
+                        "Ship it?".into(),
+                        None,
+                        choices(),
+                        None,
+                    );
+                    let digest =
+                        decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+                    let got = d.decide_from_device(&DeviceDecide {
+                        tag: TAG,
+                        request_id: &request_id,
+                        card_digest: &digest,
+                        answer: &DeviceDecisionAnswer::Choice {
+                            choice_id: "yes".into(),
+                        },
+                        signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                        device_name: "Sample iPhone",
+                    });
+                    assert!(
+                        matches!(
+                            got,
+                            DeviceDecideResult::Applied | DeviceDecideResult::FocusClosed
+                        ),
+                        "{got:?}"
+                    );
+                    d.decisions.lock().unwrap().cancel_tag(TAG);
+                }
+                let _ = done.send(());
+            })
+        };
+        // The decider finishes its rounds; the others then stop. A deadlock is
+        // a failure here, not a hang.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "a decide, the gate changing and a new request deadlocked"
+        );
+        stop.store(true, Ordering::SeqCst);
+        for t in [flipper, raiser, decider] {
+            t.join().unwrap();
+        }
+    }
+}

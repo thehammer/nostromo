@@ -2269,15 +2269,352 @@ mod decide_tests {
     }
 
     #[test]
-    fn a_decide_for_a_work_host_is_refused_egress_metadata_and_the_host_hears_nothing() {
+    fn a_decide_for_a_work_host_is_forwarded_to_it_as_it_came() {
         let mut r = rig();
         let d = decide(&r, 1).addressed_to(WORK);
         r.go(&d);
-        assert_eq!(r.results(), vec![refused(&d, ActRefusal::EgressMetadata)]);
+        assert_eq!(r.results(), vec![], "the device is told nothing yet");
+        let [a, b, work] = r.drain_all();
+        assert_eq!(work.acts.len(), 1, "forwarded to the work host it names");
+        assert_eq!(work.acts[0].0, DEVICE);
+        assert!(matches!(work.acts[0].1, ClientMsg::DeviceActDecide { .. }));
+        assert_eq!(a.acts.len() + b.acts.len(), 0, "and to nobody else");
+        assert!(work.servers.is_empty() && work.other == 0);
+    }
+
+    #[test]
+    fn a_decide_for_a_work_host_that_has_not_accepted_the_device_is_refused_not_accepted() {
+        let mut r = rig();
+        r.hub
+            .accepts
+            .lock()
+            .unwrap()
+            .remove(&(WORK.to_string(), DEVICE.to_string()));
+        let d = decide(&r, 1).addressed_to(WORK);
+        r.go(&d);
+        assert_eq!(r.results(), vec![refused(&d, ActRefusal::NotAccepted)]);
         let [_, _, work] = r.drain_all();
-        assert!(work.acts.is_empty(), "no action");
-        assert!(work.servers.is_empty(), "no audit notice either");
-        assert_eq!(work.other, 0);
+        assert!(work.acts.is_empty() && work.servers.is_empty() && work.other == 0);
+    }
+
+    #[test]
+    fn a_decide_for_an_absent_host_is_still_refused_host_unreachable() {
+        let mut r = rig();
+        let d = decide(&r, 1).addressed_to("mac-nowhere");
+        r.go(&d);
+        assert_refused(&mut r, &d, ActRefusal::HostUnreachable);
+    }
+
+    /// A decide for the work host, forwarded and drained: its id is outstanding.
+    fn forwarded_to_work(r: &mut Rig, n: u32) -> Draft {
+        let d = decide(r, n).addressed_to(WORK);
+        r.go(&d);
+        r.drain_all();
+        d
+    }
+
+    fn told_of(r: &Rig) -> Vec<(ActState, Option<String>, Option<String>)> {
+        r.hub
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, m)| match m {
+                ServerMsg::DeviceActResult {
+                    state, by, choice, ..
+                } => Some((*state, by.clone(), choice.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_work_hosts_result_for_its_outstanding_decide_reaches_the_device_with_by_and_choice_redacted(
+    ) {
+        let mut r = rig();
+        let d = forwarded_to_work(&mut r, 1);
+
+        let got = r.reply(
+            WORK,
+            Egress::Work,
+            answer_result(
+                WORK,
+                &d.id,
+                ActState::Answered,
+                &format!("Phone {GH}"),
+                &format!("{GH} {}", "x".repeat(600)),
+            ),
+        );
+
+        assert_eq!(got, Ok(()));
+        let told = told_of(&r);
+        assert_eq!(told.len(), 1);
+        let (state, by, choice) = told[0].clone();
+        assert_eq!(state, ActState::Answered);
+        let (by, choice) = (by.unwrap(), choice.unwrap());
+        assert!(!by.contains(GH), "{by}");
+        assert!(!choice.contains(GH), "{choice}");
+        assert!(by.starts_with("Phone "), "the rest of the name stays: {by}");
+        assert!(choice.len() <= 200, "capped, {}", choice.len());
+        assert_eq!(r.router.drops.get(ActReplyDrop::WorkHost), 0);
+    }
+
+    #[test]
+    fn a_work_hosts_progress_and_refusals_for_its_decide_reach_the_device_without_who_or_what() {
+        let mut r = rig();
+        let d = forwarded_to_work(&mut r, 1);
+        for state in [ActState::Received, ActState::Refused] {
+            let got = r.reply(
+                WORK,
+                Egress::Work,
+                answer_result(WORK, &d.id, state, "Rivera iPhone", "a"),
+            );
+            assert_eq!(got, Ok(()), "{state:?}");
+        }
+        assert_eq!(
+            told_of(&r),
+            vec![
+                (ActState::Received, None, None),
+                (ActState::Refused, None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_word_on_anything_but_its_own_outstanding_decide_is_dropped() {
+        let mut r = rig();
+        // A send forwarded to a personal host, a status read asked of one, and a
+        // decide forwarded to another personal host: none is the work host's.
+        r.clock.advance(Duration::from_millis(2_100));
+        let sent = r.send(1, "hello");
+        r.go(&sent);
+        r.status(MAC_B, vec![id(9)]);
+        let decided = decide(&r, 2);
+        r.go(&decided);
+        r.drain_all();
+
+        for (what, ask) in [
+            ("a send's id", sent.id.clone()),
+            ("a status read's id", id(9)),
+            ("a decide forwarded to another host", decided.id.clone()),
+            ("an id nobody asked about", id(77)),
+        ] {
+            let got = r.reply(
+                WORK,
+                Egress::Work,
+                answer_result(WORK, &ask, ActState::Answered, "Rivera iPhone", "a"),
+            );
+            assert_eq!(got, Err(ActReplyDrop::WorkHost), "{what}");
+        }
+        assert!(told_of(&r).is_empty(), "nothing reached the device");
+        assert_eq!(r.router.drops.get(ActReplyDrop::WorkHost), 4);
+
+        // The personal hosts' own outstanding actions were left as they were.
+        assert_eq!(
+            r.reply(
+                MAC_A,
+                Egress::Personal,
+                result_msg(MAC_A, &sent.id, ActState::Delivered)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            r.reply(
+                MAC_B,
+                Egress::Personal,
+                result_msg(MAC_B, &id(9), ActState::Unknown)
+            ),
+            Ok(()),
+            "the status read is still answered by the host it was asked of"
+        );
+        assert_eq!(
+            r.reply(
+                MAC_A,
+                Egress::Personal,
+                result_msg(MAC_A, &decided.id, ActState::Received)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_non_result_and_unknown_state_and_wrong_host_field_are_dropped() {
+        let mut r = rig();
+        let d = forwarded_to_work(&mut r, 1);
+
+        let audit = ServerMsg::DeviceActAudit {
+            device_id: DEVICE.into(),
+            tag: TAG.into(),
+            kind: ActKind::Decide,
+            action_id: d.id.clone(),
+            reason: ActRefusal::DecisionsOff,
+            at_ms: 1,
+        };
+        assert_eq!(
+            r.reply(WORK, Egress::Work, audit),
+            Err(ActReplyDrop::WorkHost)
+        );
+        assert_eq!(
+            r.reply(WORK, Egress::Work, ServerMsg::Pong),
+            Err(ActReplyDrop::WorkHost)
+        );
+        assert_eq!(
+            r.reply(
+                WORK,
+                Egress::Work,
+                result_msg(WORK, &d.id, ActState::Unknown)
+            ),
+            Err(ActReplyDrop::WorkHost),
+            "a work host is never asked where an action stands"
+        );
+        assert_eq!(
+            r.reply(
+                WORK,
+                Egress::Work,
+                result_msg(MAC_A, &d.id, ActState::Answered)
+            ),
+            Err(ActReplyDrop::WrongHostField)
+        );
+        assert!(told_of(&r).is_empty());
+        // The real word still gets through afterwards.
+        assert_eq!(
+            r.reply(
+                WORK,
+                Egress::Work,
+                result_msg(WORK, &d.id, ActState::Received)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_result_goes_only_to_the_device_that_asked() {
+        let mut r = rig();
+        let d = forwarded_to_work(&mut r, 1);
+        r.reply(
+            WORK,
+            Egress::Work,
+            result_msg(WORK, &d.id, ActState::Received),
+        )
+        .unwrap();
+        let sent = r.hub.sent.lock().unwrap();
+        assert!(sent.iter().all(|(dev, _)| dev == DEVICE));
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// The other kinds, for a work host: refused `egress_metadata` (the same
+    /// reason as before, so the phone's story for them is unchanged) and the
+    /// host is sent nothing.
+    #[test]
+    fn every_other_kind_for_a_work_host_is_still_refused_egress_metadata_and_the_host_hears_nothing(
+    ) {
+        for name in ["send", "stop", "answer", "approve"] {
+            let mut r = rig();
+            let now = r.clock.wall_ms();
+            let d = match name {
+                "send" => r.send(1, "hello"),
+                "stop" => r.stop(2),
+                "answer" => r.answer(3, Some("toolu_1"), "turn-1"),
+                _ => Draft::approve(now, 4, "card-1", DIGEST, DeviceApproveAnswer::AllowOnce),
+            }
+            .addressed_to(WORK);
+            r.go(&d);
+            assert_eq!(
+                r.results(),
+                vec![refused(&d, ActRefusal::EgressMetadata)],
+                "{name}"
+            );
+            let [a, b, work] = r.drain_all();
+            assert!(
+                a.acts.is_empty() && b.acts.is_empty(),
+                "{name}: nobody else was asked"
+            );
+            assert!(
+                work.acts.is_empty() && work.servers.is_empty() && work.other == 0,
+                "{name}: no action and no audit notice reached the work host"
+            );
+        }
+    }
+
+    #[test]
+    fn the_router_sends_a_work_host_a_decide_and_nothing_else() {
+        let mut r = rig();
+        let build = crate::ipc::client_build::ClientBuild {
+            commit: "abc1234".into(),
+            date: "2026-12-10".into(),
+            dirty: false,
+        };
+        let now = r.clock.wall_ms();
+        let for_work = |r: &Rig, d: Draft| d.addressed_to(WORK).sign(&r.key);
+        let others = [
+            ("send", for_work(&r, r.send(1, "hello"))),
+            ("stop", for_work(&r, r.stop(2))),
+            (
+                "answer",
+                for_work(&r, r.answer(3, Some("toolu_1"), "turn-1")),
+            ),
+            (
+                "approve",
+                for_work(
+                    &r,
+                    Draft::approve(now, 4, "card-1", DIGEST, DeviceApproveAnswer::AllowOnce),
+                ),
+            ),
+            (
+                "status",
+                ClientMsg::DeviceActStatus {
+                    host: WORK.into(),
+                    action_ids: vec![id(5)],
+                },
+            ),
+        ];
+        let decide_msg = for_work(&r, decide(&r, 6));
+        for (name, msg) in others {
+            assert_eq!(
+                r.hub.router().send_act_with_build(
+                    WORK,
+                    "r".into(),
+                    DEVICE,
+                    msg,
+                    Some(build.clone())
+                ),
+                Err(HostUnavailableReason::EgressMetadata),
+                "{name}"
+            );
+        }
+        let [_, _, work] = r.drain_all();
+        assert!(
+            work.acts.is_empty() && work.servers.is_empty() && work.other == 0,
+            "nothing reached the work host's channel"
+        );
+
+        assert_eq!(
+            r.hub.router().send_act_with_build(
+                WORK,
+                "r".into(),
+                DEVICE,
+                decide_msg,
+                Some(build.clone())
+            ),
+            Ok(())
+        );
+        let [_, _, work] = r.drain_all();
+        assert_eq!(work.acts.len(), 1, "a decide is sent");
+        assert!(matches!(work.acts[0].1, ClientMsg::DeviceActDecide { .. }));
+    }
+
+    #[test]
+    fn a_status_read_for_a_work_host_is_still_refused_with_the_host_unasked() {
+        let mut r = rig();
+        for _ in 0..3 {
+            r.status(WORK, vec![id(1)]);
+        }
+        assert_eq!(
+            unavailable_to_device(&r),
+            vec![(WORK.to_string(), HostUnavailableReason::EgressMetadata); 3]
+        );
+        let [_, _, work] = r.drain_all();
+        assert!(work.acts.is_empty() && work.servers.is_empty() && work.other == 0);
     }
 
     #[test]
@@ -3028,7 +3365,8 @@ mod primary_decide_tests {
     }
 
     #[test]
-    fn a_decide_for_a_personal_satellite_is_still_forwarded_and_a_work_host_refused() {
+    fn a_decide_for_a_personal_satellite_or_a_work_host_is_forwarded_and_another_kind_for_a_work_host_refused(
+    ) {
         let mut l = local();
         let open = l.open();
         let d = Draft::decide(l.r.clock.wall_ms(), 1, &open.id, &open.digest, pick(PICK));
@@ -3037,9 +3375,18 @@ mod primary_decide_tests {
         assert_eq!(a.acts.len(), 1, "forwarded to the satellite it names");
         assert!(l.replies().is_empty());
 
+        // A work host is forwarded a decide too (and no other kind).
         let w = Draft::decide(l.r.clock.wall_ms(), 2, &open.id, &open.digest, pick(PICK))
             .addressed_to(WORK);
         l.r.go(&w);
+        assert!(
+            l.replies().is_empty(),
+            "nothing is refused or answered here"
+        );
+        let [_, _, work] = l.r.drain_all();
+        assert_eq!(work.acts.len(), 1, "forwarded to the work host it names");
+        let s = l.r.send(3, "hello").addressed_to(WORK);
+        l.r.go(&s);
         assert_eq!(l.replies(), vec![refused_with(ActRefusal::EgressMetadata)]);
         let mut open = open;
         assert!(

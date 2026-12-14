@@ -1554,6 +1554,7 @@ fn a_work_satellite_drops_an_answer_without_a_word() {
 
     assert!(r.told().is_empty());
     assert!(r.target.calls().is_empty());
+    assert_eq!(r.exec.work_drops(), 1, "counted as a drop");
 }
 
 // ── the log ───────────────────────────────────────────────────────────────────

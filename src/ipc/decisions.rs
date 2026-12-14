@@ -2428,6 +2428,135 @@ mod device_answer_tests {
         );
     }
 
+    // ── the gate, judged again under the lock (`answer_from_device_if`) ──────
+
+    /// `answer_from_device_if` for `req` with `gate`, signed now.
+    fn answer_if(
+        r: &mut DecisionRegistry,
+        c: &Clocks,
+        req: &Raised,
+        answer_: &DeviceDecisionAnswer,
+        gate: &dyn Fn(&str) -> bool,
+    ) -> DeviceDecideResult {
+        r.answer_from_device_if(
+            &DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &digest_of(&req.msg),
+                answer: answer_,
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            },
+            gate,
+        )
+    }
+
+    #[test]
+    fn a_gate_that_has_closed_is_focus_closed_nothing_applies_and_the_request_stays_open() {
+        for answer_ in [pick("approve"), DeviceDecisionAnswer::Dismiss] {
+            let (mut r, c) = registry();
+            let (tx, mut events) = broadcast::channel(16);
+            r.configure_broadcast(tx);
+            let mut req = raise(&mut r, TAG, two());
+            assert_eq!(
+                answer_if(&mut r, &c, &req, &answer_, &|_| false),
+                DeviceDecideResult::FocusClosed,
+                "{answer_:?}"
+            );
+            assert!(still_open(&mut req), "{answer_:?}: the asker was not told");
+            assert_eq!(r.active_request_id(TAG), Some(req.id.clone()));
+            assert!(
+                drain(&mut events).is_empty(),
+                "{answer_:?}: nothing was announced"
+            );
+
+            // The gate opens again: the same request is answered, as if nothing happened.
+            assert_eq!(
+                answer_if(&mut r, &c, &req, &answer_, &|_| true),
+                DeviceDecideResult::Applied,
+                "{answer_:?}"
+            );
+            assert!(!still_open(&mut req));
+        }
+    }
+
+    #[test]
+    fn the_gate_is_asked_with_the_requests_own_focus() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        let asked = Mutex::new(Vec::new());
+        let got = answer_if(&mut r, &c, &req, &pick("approve"), &|tag| {
+            asked.lock().unwrap().push(tag.to_string());
+            true
+        });
+        assert_eq!(got, DeviceDecideResult::Applied);
+        assert_eq!(asked.into_inner().unwrap(), vec![TAG.to_string()]);
+    }
+
+    #[test]
+    fn every_other_check_comes_before_the_gate_which_is_asked_only_to_apply() {
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, TAG, two());
+        let never =
+            |_: &str| -> bool { panic!("the gate was asked for a request that is refused") };
+        // A choice that was not offered; another focus; another card.
+        assert_eq!(
+            answer_if(&mut r, &c, &req, &pick("nope"), &never),
+            DeviceDecideResult::Malformed
+        );
+        assert_eq!(
+            r.answer_from_device_if(
+                &DeviceDecide {
+                    tag: "focus-b",
+                    request_id: &req.id,
+                    card_digest: &digest_of(&req.msg),
+                    answer: &pick("approve"),
+                    signed_at_ms: c.wall_ms(),
+                    device_name: PHONE,
+                },
+                &never
+            ),
+            DeviceDecideResult::WrongTag
+        );
+        assert_eq!(
+            r.answer_from_device_if(
+                &DeviceDecide {
+                    tag: TAG,
+                    request_id: &req.id,
+                    card_digest: &"A".repeat(43),
+                    answer: &pick("approve"),
+                    signed_at_ms: c.wall_ms(),
+                    device_name: PHONE,
+                },
+                &never
+            ),
+            DeviceDecideResult::RequestChanged
+        );
+        // No request open under that id: the ending's own word.
+        let unknown = Raised {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            msg: req.msg.clone(),
+            rx: oneshot::channel().1,
+        };
+        assert_eq!(
+            answer_if(&mut r, &c, &unknown, &pick("approve"), &never),
+            DeviceDecideResult::NotPending
+        );
+        assert!(still_open(&mut req));
+    }
+
+    #[test]
+    fn answer_from_device_without_a_gate_is_always_open() {
+        // The Mac's own path and the tests that have no gate: unchanged.
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert!(!still_open(&mut req));
+    }
+
     #[test]
     fn a_digest_that_is_not_the_open_requests_is_request_changed_and_it_stays_open() {
         let (mut r, c) = registry();

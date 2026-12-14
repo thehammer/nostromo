@@ -2179,12 +2179,19 @@ impl Shared {
 
     /// The push facts stamped on a shaped frame (see [`stamp_approval_pending`])
     /// and remembered as sent. Any other frame is returned as it is.
-    fn stamp(&mut self, msg: ServerMsg, raw_stays_on_host: Option<DecisionStay>) -> ServerMsg {
+    fn stamp(&mut self, msg: ServerMsg, raw: Option<&RawDecision>) -> ServerMsg {
         if matches!(msg, ServerMsg::DecisionRequest { .. }) {
             return match self.relay.upgrade() {
-                Some(relay) => {
-                    stamp_decision_request(&relay, &self.forwarder, msg, raw_stays_on_host)
-                }
+                Some(relay) => match raw {
+                    Some(r) => stamp_decision_request_for(
+                        &relay,
+                        &self.forwarder,
+                        msg,
+                        &r.tag,
+                        r.stays_on_host,
+                    ),
+                    None => stamp_decision_request(&relay, &self.forwarder, msg, None),
+                },
                 None => crate::ipc::peer::without_push_facts(msg),
             };
         }
@@ -2254,8 +2261,13 @@ impl Shared {
     fn on_broadcast(&mut self, msg: ServerMsg) -> Option<ServerMsg> {
         let key = cache_key(&msg);
         let raw = key.is_some().then(|| msg.clone());
-        let raw_stays_on_host = match &msg {
-            ServerMsg::DecisionRequest { stays_on_host, .. } => *stays_on_host,
+        let raw_decision = match &msg {
+            ServerMsg::DecisionRequest {
+                tag, stays_on_host, ..
+            } => Some(RawDecision {
+                tag: tag.clone(),
+                stays_on_host: *stays_on_host,
+            }),
             _ => None,
         };
         let out = self.forwarder.publish(msg);
@@ -2268,7 +2280,7 @@ impl Shared {
                 self.cache.remove(&k);
             }
         }
-        out.map(|m| self.stamp(m, raw_stays_on_host))
+        out.map(|m| self.stamp(m, raw_decision.as_ref()))
     }
 
     /// The `approval_pending` frames whose push facts the gate now changes:
@@ -4036,6 +4048,13 @@ pub(crate) fn focus_decisions_gate(
     DecisionsGate::Open
 }
 
+/// A `decision_request` as the daemon broadcast it: the facts a work host's
+/// shaping blanks, kept for the stamp.
+struct RawDecision {
+    tag: String,
+    stays_on_host: Option<DecisionStay>,
+}
+
 /// Stamp `devices_may_answer` and `stays_on_host` on the uplink copy of a
 /// `decision_request`, after the forwarder shaped it (which clears them for
 /// every trust, and blanks a work host's): `devices_may_answer` is true only
@@ -4047,6 +4066,23 @@ pub(crate) fn stamp_decision_request(
     relay: &UplinkRelay,
     forwarder: &Forwarder,
     msg: ServerMsg,
+    raw_stays_on_host: Option<DecisionStay>,
+) -> ServerMsg {
+    let own_tag = match &msg {
+        ServerMsg::DecisionRequest { tag, .. } => tag.clone(),
+        _ => return msg,
+    };
+    stamp_decision_request_for(relay, forwarder, msg, &own_tag, raw_stays_on_host)
+}
+
+/// [`stamp_decision_request`] judging the gate on `gate_tag`: the focus's real
+/// tag. A work host's shaped frame carries the pseudonymous tag, which no focus
+/// registry knows, so the gate must be asked of the tag as the daemon broadcast it.
+pub(crate) fn stamp_decision_request_for(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    msg: ServerMsg,
+    gate_tag: &str,
     raw_stays_on_host: Option<DecisionStay>,
 ) -> ServerMsg {
     let ServerMsg::DecisionRequest {
@@ -4072,7 +4108,7 @@ pub(crate) fn stamp_decision_request(
     // included: it is read from the frame as the daemon broadcast it.
     let stays_on_host = stays_on_host.or(raw_stays_on_host);
     let open = stays_on_host.is_none()
-        && focus_decisions_gate(relay, forwarder, &tag) == DecisionsGate::Open;
+        && focus_decisions_gate(relay, forwarder, gate_tag) == DecisionsGate::Open;
     ServerMsg::DecisionRequest {
         tag,
         request_id,
