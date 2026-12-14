@@ -239,9 +239,8 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertEqual(store.hostedPerri["studio"]?.queue.map(\.title),
                        ["Add referral export", "Fix refund rounding", "Bump axios"])
         XCTAssertEqual(store.hostedFocuses["studio"]?.map(\.tag), ["perri", "cody-1a2b3c4d", "claudia-9e8d7c6b"])
-        XCTAssertEqual(store.hostedDecisions["studio"],
-                       [HostedDecision(host: "studio", tag: "cody-1a2b3c4d", requestId: "req-0a1b2c3d",
-                                       prompt: "Ship the export behind a flag?")])
+        XCTAssertEqual(store.hostedDecisions["studio"]?.map { [$0.host, $0.tag, $0.requestId, $0.prompt] },
+                       [["studio", "cody-1a2b3c4d", "req-0a1b2c3d", "Ship the export behind a flag?"]])
         XCTAssertEqual(store.approvalCounts["studio"], ["cody-1a2b3c4d": 2])
     }
 

@@ -50,6 +50,7 @@ final class DecisionCardStoreTests: XCTestCase {
     }
 
     private func putAtAct(_ rig: Rig) async {
+        rig.store.actSession.scenePhaseChanged(to: .active)
         let keyId = ActFingerprint.keyId(rig.privateKey.publicKey.x963Representation)
         rig.store.deviceActStore.handle(HostedServerMsg(host: nil, msg: .deviceActState(
             DeviceActStateWire(tier: .act, keyId: keyId, hostsAccepted: ["studio"],

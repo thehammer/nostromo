@@ -717,16 +717,16 @@ final class WebSocketClientTests: XCTestCase {
 
     // MARK: - The Act verbs (slice 4)
 
-    /// The six verbs a paired device holding Act may send. Not network verbs: they are not in
+    /// The seven verbs a paired device holding Act may send. Not network verbs: they are not in
     /// `allowedTypes`, which stays the daemon's thirteen.
     private let actWireTypes = [
-        "device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", "device_act_stop",
-        "device_act_status",
+        "device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", "device_act_decide",
+        "device_act_stop", "device_act_status",
     ]
 
-    func testTheActVerbsAreExactlyTheSixTheDaemonHandlesForAPairedDevice() {
+    func testTheActVerbsAreExactlyTheSevenTheDaemonHandlesForAPairedDevice() {
         XCTAssertEqual(OutboundPolicy.actDeviceTypes, Set(actWireTypes))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 6)
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 7)
     }
 
     func testTheActVerbsAreApartFromTheNetworkVerbsAndThePushVerbs() {

@@ -191,6 +191,7 @@ final class DecisionActionsTests: XCTestCase {
         let drawn = model(setup, card)
 
         XCTAssertEqual(setup.actions.answer(card: drawn, choice: card.choices[0]), .started)
+        await actEventually("Face ID is up") { setup.rig.authenticator.pendingCount == 1 }
         XCTAssertEqual(setup.actions.answer(card: drawn, choice: card.choices[1]), .busy)
         XCTAssertEqual(setup.actions.dismiss(card: drawn), .busy)
         setup.rig.authenticator.resumePending(with: nil)
@@ -356,15 +357,16 @@ final class DecisionActionsTests: XCTestCase {
                               timeText: { _ in "2:47 pm" }).statusLine
         }
         let at: UInt64 = 1_733_400_002_000
+        let host = ApprovalBidi.forced("studio")
         XCTAssertEqual(line(.answered(.choice("yes"), atMs: at)), "Answered from Sample iPhone · 2:47 pm")
         XCTAssertEqual(line(.answered(.dismiss, atMs: at)), "Dismissed from Sample iPhone · 2:47 pm")
-        XCTAssertEqual(line(.answeredElsewhere(by: "studio", atMs: at)), "Answered on studio")
+        XCTAssertEqual(line(.answeredElsewhere(by: "studio", atMs: at)), "Answered on \(host)")
         XCTAssertEqual(line(.answeredElsewhere(by: "Sample iPad", atMs: at)), "Answered from Sample iPad · 2:47 pm")
         XCTAssertEqual(line(.refused(.requestChanged)), "This decision changed: look again")
-        XCTAssertEqual(line(.refused(.timedOut)), "Timed out on studio")
+        XCTAssertEqual(line(.refused(.timedOut)), "Timed out on \(host)")
         XCTAssertEqual(line(.refused(.expired)), "Expired: not sent within 1 minute")
         XCTAssertEqual(line(.expired), "Expired: not sent within 1 minute")
-        XCTAssertEqual(line(.refused(.decisionsOff)), "Answers from devices are off on studio")
+        XCTAssertEqual(line(.refused(.decisionsOff)), "Answers from devices are off on \(host)")
         XCTAssertEqual(line(.refused(.notPending)), "This decision is no longer waiting")
         for reason in [ActRefusalReason.unknown, .malformed, .decisionsOff, .notAnswerable, .clockSkew, .rateLimited] {
             let text = line(.refused(reason)) ?? ""

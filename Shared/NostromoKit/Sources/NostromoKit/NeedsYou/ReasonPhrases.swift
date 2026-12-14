@@ -111,11 +111,16 @@ public enum ReasonPhrases {
     /// (bidi marks and overrides among them) dropped so a name cannot close the override it is wrapped
     /// in. nil for no name, an empty one or one over `maxHostNameLength`.
     public static func hostText(_ host: String?) -> String? {
+        plainHostName(host).map(ApprovalBidi.forced)
+    }
+
+    /// `hostText` without the override marks, for a system prompt that draws plain text.
+    static func plainHostName(_ host: String?) -> String? {
         guard let host, host.count <= maxHostNameLength else { return nil }
         let name = String(String.UnicodeScalarView(host.unicodeScalars.filter {
             $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
         }))
-        return name.isEmpty ? nil : ApprovalBidi.forced(name)
+        return name.isEmpty ? nil : name
     }
 
     /// `answerOn(host:)` for an item whose `host` is the machine's own name (a push, a Mother job): the
@@ -169,8 +174,9 @@ extension ReasonPhrases {
     }
     /// The system prompt of the Face ID sheet: the same words as the confirm line, with no override marks.
     public static func decisionFaceID(label: String?, host: String?) -> String {
-        guard let label else { return "Dismiss a decision for the session on \(decisionHost(host))" }
-        return "Send '\(label)' to the session on \(decisionHost(host))"
+        let place = plainHostName(host) ?? "your Mac"
+        guard let label else { return "Send Dismiss to the session on \(place)" }
+        return "Send '\(label)' to the session on \(place)"
     }
 
     public static let decisionSending = "Sending…"
