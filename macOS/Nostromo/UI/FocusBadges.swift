@@ -227,7 +227,7 @@ enum BadgeProviders {
         }
         guard !loading, queueCount > 0 else { return nil }
         return FocusBadge(pill: "\(queueCount)",
-                          accessibilityLabel: "Perri, \(queueCount) \(queueCount == 1 ? "PR" : "PRs") waiting")
+                          accessibilityLabel: "Perri, \(queueCount) \(queueCount == 1 ? "PR" : "PRs") to review")
     }
 
     // MARK: Teri
