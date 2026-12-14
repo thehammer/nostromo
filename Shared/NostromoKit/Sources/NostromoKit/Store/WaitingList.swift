@@ -104,15 +104,16 @@ public struct WaitingList: Equatable {
 
     public static func make(waiting: [PushWaitingItemWire], departed: [PushDepartedItem],
                             display: Display = Display(), now: Date) -> WaitingList {
-        let rows = waiting.map { row(for: $0, display: display) }.sorted(by: newestFirst)
+        let rows: [Row] = waiting.map { row(for: $0, display: display) }.sorted(by: newestFirst)
         let live = Set(waiting.map(\.id))
+        var entries: [Ended] = []
+        for gone in departed where !live.contains(gone.item.id) {
+            let entry = ended(for: gone, display: display)
+            if now.timeIntervalSince(entry.at) < endedRetention { entries.append(entry) }
+        }
+        entries.sort { (a: Ended, b: Ended) -> Bool in a.at != b.at ? a.at > b.at : a.id < b.id }
         var seen = Set<String>()
-        let ended = departed
-            .filter { !live.contains($0.item.id) }
-            .map { ended(for: $0, display: display) }
-            .filter { now.timeIntervalSince($0.at) < endedRetention }
-            .sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
-            .filter { seen.insert($0.id).inserted }
+        let ended = entries.filter { seen.insert($0.id).inserted }
         return WaitingList(answerHere: rows.filter { $0.footnote == nil },
                            needsMac: rows.filter { $0.footnote != nil }, ended: ended)
     }
@@ -229,7 +230,7 @@ extension DaemonStore {
     /// ended), an approval's focus label, how a decision ended. `primaryName` is the merged queue's label.
     public func waitingDisplay(primaryName: String, primaryAddress: String?) -> WaitingList.Display {
         let approvals = mergedQueue(primaryName: primaryName).filter { $0.kind == .approval }
-        let own = deviceActClient.primaryHostName
+        let own = decisionActions.primaryHostName
         return WaitingList.Display(
             decisionPrompt: { [self] host, requestId in decisionCard(host: host, requestId: requestId)?.prompt },
             approvalLabel: { host, tag in

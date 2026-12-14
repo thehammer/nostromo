@@ -1,3 +1,4 @@
+// L5: the Waiting on you section and banner drawn in a real window with the environment the app gives them (a view that reads an environment object nobody injected traps at draw time).
 // "Waiting on you" in the real app: the banner on the other tabs shows only while something waits, and
 // the section that heads the Queue tab's list draws every kind of item (and an ended one) in a real
 // `List` with the environment the app gives it. SwiftUI traps at draw time when a view reads an
