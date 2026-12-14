@@ -37,6 +37,7 @@ pub mod perri_suppress;
 pub mod rate_limits;
 pub mod relay_client;
 pub mod relay_source;
+pub mod slack;
 pub mod standup;
 pub mod teri_todos;
 pub mod ticket_keys;
