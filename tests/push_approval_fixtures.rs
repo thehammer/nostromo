@@ -534,14 +534,36 @@ fn user_info(post: &Value) -> Value {
     data
 }
 
+/// The instants of every fixture: what the engine stamps (an item's start, when it ended) follows
+/// the run's clock, so the files hold these instead.
+const FIXED_TIME: &str = "2026-12-14T10:00:00Z";
+const FIXED_DEADLINE: &str = "2026-12-14T10:05:00Z";
+
+fn fixed(text: &str) -> DateTime<Utc> {
+    text.parse().unwrap()
+}
+
 fn with_fixed_item(mut msg: ServerMsg) -> ServerMsg {
     match &mut msg {
-        ServerMsg::PushDetail { item_ref, .. } if item_ref.as_str() != UNKNOWN_ITEM => {
-            *item_ref = FIXED_ITEM.into()
+        ServerMsg::PushDetail {
+            item_ref, ended, ..
+        } => {
+            if item_ref.as_str() != UNKNOWN_ITEM {
+                *item_ref = FIXED_ITEM.into()
+            }
+            if let Some(e) = ended {
+                e.at = fixed(FIXED_TIME);
+            }
         }
         ServerMsg::PushWaiting { items, .. } => {
             for item in items.iter_mut() {
                 item.item_ref = FIXED_ITEM.into();
+                if item.since.is_some() {
+                    item.since = Some(fixed(FIXED_TIME));
+                }
+                if item.deadline.is_some() {
+                    item.deadline = Some(fixed(FIXED_DEADLINE));
+                }
             }
         }
         _ => {}
@@ -873,4 +895,298 @@ async fn the_approval_wire_fixture_is_pinned_and_decodes() {
         other => panic!("{other:?}"),
     }
     assert_eq!(file["push_status"]["prefs"]["kinds"]["approval"], false);
+}
+
+// ── P1: the answer facts, from a real engine over a registry ──────────────────
+//
+// Four more files, for the phone's decision card (job A1), made the same way:
+//
+// * `tests/fixtures/push-detail/decision_detail_may_answer.json`: the `push_detail` of an open
+//   decision a device may answer (`may_answer`, `request_id`) and of one it may not;
+// * `tests/fixtures/push-detail/decision_detail_ended_by_device.json`: what `push_detail` says of a
+//   decision that ended in the last ten minutes, by how it ended;
+// * `tests/fixtures/push-detail/approval_detail_ended.json`: the same for an approval session;
+// * `tests/fixtures/push-vocab/push_waiting_facts.json`: a `push_waiting` reply whose items carry
+//   `may_answer`, `agent_class`, `since`, `deadline`, `request_id` and `tag`.
+//
+// The item id, the instants and nothing else are replaced (see `with_fixed_item`).
+
+#[path = "support/push_facts_rig.rs"]
+mod facts_rig;
+
+const REQ_OPEN: &str = "00000000-0000-4000-8000-000000000001";
+const REQ_STAYS: &str = "00000000-0000-4000-8000-000000000002";
+
+struct FactsProduced {
+    may_answer: Value,
+    ended: Value,
+    approval_ended: Value,
+    waiting: Value,
+}
+
+async fn produce_facts() -> FactsProduced {
+    use facts_rig::{approval_frame, resolved, Ask, FactsRig, LOCAL, PERSONAL};
+    use nostromo::ipc::protocol::{DecisionResolution, DecisionStay};
+
+    let mut rig = FactsRig::new();
+    let phone = rig.iphone("Ada's iPhone", true);
+    rig.elig.allow(PERSONAL, &phone);
+    let t0 = facts_rig::base();
+    rig.start(t0).await;
+
+    let t1 = t0 + secs(15);
+    rig.engine.ingest(
+        Ask::new(None, REQ_OPEN)
+            .agent(AgentClass::Claudia)
+            .deadline(t0 + secs(300))
+            .frame(),
+        t1,
+    );
+    rig.engine.ingest(
+        Ask::new(None, REQ_STAYS)
+            .agent(AgentClass::Perri)
+            .stays(DecisionStay::TooLong)
+            .frame(),
+        t1,
+    );
+    rig.engine.ingest(
+        approval_frame(PERSONAL, SESSION_TAG, 2, AgentClass::Fred),
+        t1,
+    );
+    let now = t0 + secs(20);
+
+    let (items, badge) = rig.waiting(&phone, now);
+    assert_eq!((items.len(), badge), (3, 3), "{items:?}");
+    let waiting = with_fixed_item(rig.engine.waiting_at(&phone, now));
+    let ref_of = |request_id: &str| {
+        items
+            .iter()
+            .find(|i| i.request_id.as_deref() == Some(request_id))
+            .unwrap_or_else(|| panic!("{request_id} is listed"))
+            .item_ref
+            .clone()
+    };
+    let detail_of = |item_ref: &str, at: DateTime<Utc>| {
+        serde_json::to_value(with_fixed_item(rig.engine.detail_at(&phone, item_ref, at))).unwrap()
+    };
+    let may_answer = json!({
+        "may_answer": detail_of(&ref_of(REQ_OPEN), now),
+        "stays_on_host": detail_of(&ref_of(REQ_STAYS), now),
+    });
+
+    // Decisions that end in each way, each told to the device first.
+    let endings: [(&str, Option<&str>, DecisionResolution, Option<&str>); 5] = [
+        (
+            "answered_by_device",
+            Some(PERSONAL),
+            DecisionResolution::Answered,
+            Some("Ada's iPad"),
+        ),
+        (
+            "answered_at_the_mac",
+            None,
+            DecisionResolution::Answered,
+            None,
+        ),
+        (
+            "dismissed_at_the_mac",
+            Some(PERSONAL),
+            DecisionResolution::Dismissed,
+            None,
+        ),
+        ("timed_out", None, DecisionResolution::Timeout, None),
+        (
+            "cancelled",
+            Some(PERSONAL),
+            DecisionResolution::Cancelled,
+            None,
+        ),
+    ];
+    for (n, (_, host, _, _)) in endings.iter().enumerate() {
+        rig.engine
+            .ingest(Ask::new(*host, &facts_rig::req(10 + n as u32)).frame(), t1);
+    }
+    let (items, _) = rig.waiting(&phone, now);
+    let mut ended = serde_json::Map::new();
+    for (n, (name, host, resolution, by_device)) in endings.iter().enumerate() {
+        let id = facts_rig::req(10 + n as u32);
+        let item_ref = items
+            .iter()
+            .find(|i| i.request_id.as_deref() == Some(id.as_str()))
+            .expect("listed")
+            .item_ref
+            .clone();
+        rig.engine
+            .ingest(resolved(*host, &id, *resolution, *by_device), t0 + secs(60));
+        let v = detail_of(&item_ref, t0 + secs(61));
+        assert_eq!(v["waiting"], false, "{name}: {v}");
+        ended.insert(name.to_string(), v);
+    }
+
+    // The approval session is answered.
+    let approval_ref = rig
+        .approval_item(&phone, now)
+        .expect("the approval is listed")
+        .item_ref;
+    rig.engine.ingest(
+        approval_frame(PERSONAL, SESSION_TAG, 0, AgentClass::Fred),
+        t0 + secs(60),
+    );
+    let approval_ended = json!({ "session_answered": detail_of(&approval_ref, t0 + secs(61)) });
+    let _ = LOCAL;
+
+    FactsProduced {
+        may_answer,
+        ended: Value::Object(ended),
+        approval_ended,
+        waiting: serde_json::to_value(waiting).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn the_decision_detail_fixture_with_may_answer_is_pinned_and_decodes() {
+    let produced = produce_facts().await;
+    pin(
+        "push-detail/decision_detail_may_answer.json",
+        &produced.may_answer,
+    );
+    let text =
+        std::fs::read_to_string(fixtures_dir().join("push-detail/decision_detail_may_answer.json"))
+            .unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    for (key, may_answer) in [("may_answer", true), ("stays_on_host", false)] {
+        let msg: ServerMsg = serde_json::from_value(file[key].clone())
+            .unwrap_or_else(|e| panic!("{key} is not a push_detail the daemon decodes: {e}"));
+        match msg {
+            ServerMsg::PushDetail {
+                waiting,
+                may_answer: m,
+                request_id,
+                ended,
+                ..
+            } => {
+                assert!(waiting, "{key}");
+                assert_eq!(m, may_answer, "{key}");
+                assert!(
+                    request_id.is_some(),
+                    "{key}: a waiting decision names its request"
+                );
+                assert!(ended.is_none(), "{key}");
+            }
+            other => panic!("{key}: {other:?}"),
+        }
+        // Absent from the wire when false, not written as `false`.
+        assert_eq!(file[key].get("may_answer").is_some(), may_answer, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn the_decision_ended_fixture_is_pinned_and_decodes() {
+    use nostromo::push::wire::PushEndedHow;
+    let produced = produce_facts().await;
+    pin(
+        "push-detail/decision_detail_ended_by_device.json",
+        &produced.ended,
+    );
+    let text = std::fs::read_to_string(
+        fixtures_dir().join("push-detail/decision_detail_ended_by_device.json"),
+    )
+    .unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    for (key, how, by_device, by_host) in [
+        (
+            "answered_by_device",
+            PushEndedHow::Answered,
+            Some("Ada's iPad"),
+            None,
+        ),
+        (
+            "answered_at_the_mac",
+            PushEndedHow::Answered,
+            None,
+            Some("tokyo"),
+        ),
+        (
+            "dismissed_at_the_mac",
+            PushEndedHow::Dismissed,
+            None,
+            Some("sendai"),
+        ),
+        ("timed_out", PushEndedHow::TimedOut, None, None),
+        ("cancelled", PushEndedHow::Cancelled, None, None),
+    ] {
+        let msg: ServerMsg = serde_json::from_value(file[key].clone())
+            .unwrap_or_else(|e| panic!("{key} is not a push_detail the daemon decodes: {e}"));
+        match msg {
+            ServerMsg::PushDetail {
+                waiting,
+                ended: Some(e),
+                text,
+                ..
+            } => {
+                assert!(!waiting, "{key}");
+                assert!(text.is_none(), "{key}");
+                assert_eq!(e.how, how, "{key}");
+                assert_eq!(e.by_device.as_deref(), by_device, "{key}");
+                assert_eq!(e.by_host.as_deref(), by_host, "{key}");
+            }
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_approval_ended_fixture_is_pinned_and_decodes() {
+    use nostromo::push::wire::PushEndedHow;
+    let produced = produce_facts().await;
+    pin(
+        "push-detail/approval_detail_ended.json",
+        &produced.approval_ended,
+    );
+    let text =
+        std::fs::read_to_string(fixtures_dir().join("push-detail/approval_detail_ended.json"))
+            .unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    match serde_json::from_value::<ServerMsg>(file["session_answered"].clone()).unwrap() {
+        ServerMsg::PushDetail {
+            waiting,
+            ended: Some(e),
+            tag,
+            text,
+            ..
+        } => {
+            assert!(!waiting);
+            assert!(
+                tag.is_none() && text.is_none(),
+                "an ended approval names nothing"
+            );
+            assert_eq!(e.how, PushEndedHow::Ended);
+            assert_eq!(e.by_host.as_deref(), Some("sendai"));
+            assert_eq!(e.by_device, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_push_waiting_facts_fixture_is_pinned_and_decodes() {
+    let produced = produce_facts().await;
+    pin("push-vocab/push_waiting_facts.json", &produced.waiting);
+    let text =
+        std::fs::read_to_string(fixtures_dir().join("push-vocab/push_waiting_facts.json")).unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    match serde_json::from_value::<ServerMsg>(file.clone()).unwrap() {
+        ServerMsg::PushWaiting { items, badge } => {
+            assert_eq!((items.len(), badge), (3, 3));
+            assert_eq!(items[0].request_id.as_deref(), Some(REQ_OPEN));
+            assert!(items[0].may_answer && items[0].deadline.is_some());
+            assert!(!items[1].may_answer, "it stays on the Mac");
+            assert_eq!(items[2].tag.as_deref(), Some(SESSION_TAG));
+            assert!(items[2].may_answer && items[2].request_id.is_none());
+            for item in &items {
+                assert!(item.agent_class.is_some() && item.since.is_some());
+            }
+        }
+        other => panic!("{other:?}"),
+    }
 }

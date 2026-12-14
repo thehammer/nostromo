@@ -208,6 +208,14 @@ only this one.
   redacted again by the primary (control and format characters stripped; dropped when empty or over 64 characters).
   A work host's inconsistent frame (`stays_on_host` with `devices_may_answer`, or any `you_may_answer`) is refused whole too.
 
+## Push
+
+The push engine reads the same facts off the primary's broadcast (`devices_may_answer`, `stays_on_host`, and `by_device`
+on the resolution) and applies `device_may_answer_decision` per device, so `push_waiting` tells each phone which
+decisions it `may_answer` and which need the Mac, keeps that list live while connected, and `push_detail` says how a
+decision ended (answered on a host or from a device, dismissed, timed out, cancelled) for ten minutes. What a
+notification says is unchanged. See [push.md](push.md#what-the-app-is-told).
+
 ## Install order and mixed versions
 
 Install the Mac (satellite) first. An older Mac does not know `device_act_decide`: it refuses it, and the phone is told

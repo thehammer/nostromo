@@ -25,8 +25,8 @@ use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg};
 use nostromo::ipc::uplink_redact::{is_uplink_metadata_shape, redact_for_uplink_metadata};
 use nostromo::push::wire::{
     AgentClass, HostClass, Presence, PushAdminBody, PushAdminCooldown, PushAdminDevice,
-    PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs, PushResultClass,
-    PushSentEntry, PushStatusBody, PushWaitingItem,
+    PushCapabilities, PushEnded, PushEndedHow, PushEnvironment, PushKind, PushOutcome, PushPrefs,
+    PushResultClass, PushSentEntry, PushStatusBody, PushWaitingItem,
 };
 use serde_json::{json, Value};
 
@@ -290,12 +290,24 @@ fn push_waiting_lists_items_with_a_ref_only_when_there_is_one() {
                 kind: PushKind::Mother,
                 host: "kobe".into(),
                 ref_: Some("Job 3f9a1c2e".into()),
+                may_answer: false,
+                agent_class: None,
+                since: None,
+                deadline: None,
+                request_id: None,
+                tag: None,
             },
             PushWaitingItem {
                 item_ref: "fedcba9876543210".into(),
                 kind: PushKind::Decision,
                 host: "kobe".into(),
                 ref_: None,
+                may_answer: false,
+                agent_class: None,
+                since: None,
+                deadline: None,
+                request_id: None,
+                tag: None,
             },
         ],
         badge: 2,
@@ -1165,6 +1177,9 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         text: Some("Should I split the uploader module?".into()),
         host: Some("sendai".into()),
         tag: None,
+        may_answer: false,
+        request_id: None,
+        ended: None,
     };
     assert_eq!(
         serde_json::to_value(&with_text).unwrap(),
@@ -1185,6 +1200,9 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         text: None,
         host: None,
         tag: None,
+        may_answer: false,
+        request_id: None,
+        ended: None,
     };
     let v = serde_json::to_value(&bare).unwrap();
     assert_eq!(
@@ -1200,6 +1218,9 @@ fn a_push_detail_reply_names_its_fields_and_omits_text_and_host_when_absent() {
         text: None,
         host: Some("kobe".into()),
         tag: None,
+        may_answer: false,
+        request_id: None,
+        ended: None,
     };
     let v = serde_json::to_value(&no_text).unwrap();
     assert_eq!(
@@ -1231,6 +1252,7 @@ fn a_push_detail_reply_round_trips_and_tolerates_unknown_fields_and_absent_optio
             text,
             host,
             tag,
+            ..
         } => {
             assert_eq!(tag, None);
             assert_eq!(item_ref, "0123456789abcdef");
@@ -1375,6 +1397,12 @@ fn a_push_waiting_item_of_the_approval_kind_names_it_and_has_no_ref() {
             kind: PushKind::Approval,
             host: "sendai".into(),
             ref_: None,
+            may_answer: false,
+            agent_class: None,
+            since: None,
+            deadline: None,
+            request_id: None,
+            tag: None,
         }],
         badge: 1,
     };
@@ -1393,6 +1421,9 @@ fn a_push_detail_reply_carries_a_tag_only_when_there_is_one() {
         text: None,
         host: Some("sendai".into()),
         tag: Some("claudia-1".into()),
+        may_answer: false,
+        request_id: None,
+        ended: None,
     };
     assert_eq!(
         serde_json::to_value(&with_tag).unwrap(),
@@ -1533,4 +1564,226 @@ fn a_push_admin_reply_is_never_delivered_to_a_network_or_paired_peer() {
         assert!(outbound(trust, reply.clone(), &tags).is_none(), "{trust:?}");
     }
     assert!(outbound(PeerTrust::LocalOther, reply, &tags).is_some());
+}
+
+// ── P1: the facts a waiting item and a push_detail carry ─────────────────────
+
+fn bare_item(kind: PushKind) -> PushWaitingItem {
+    PushWaitingItem {
+        item_ref: "0123456789abcdef".into(),
+        kind,
+        host: "sendai".into(),
+        ref_: None,
+        may_answer: false,
+        agent_class: None,
+        since: None,
+        deadline: None,
+        request_id: None,
+        tag: None,
+    }
+}
+
+#[test]
+fn a_waiting_item_with_no_facts_is_byte_identical_to_before() {
+    let v = serde_json::to_value(bare_item(PushKind::Decision)).unwrap();
+    assert_eq!(
+        v,
+        json!({"item_ref": "0123456789abcdef", "kind": "decision", "host": "sendai"})
+    );
+}
+
+#[test]
+fn a_waiting_item_names_each_fact_it_has_and_omits_the_rest() {
+    let since = Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
+    let deadline = Utc.with_ymd_and_hms(2026, 12, 14, 10, 5, 0).unwrap();
+    let mut decision = bare_item(PushKind::Decision);
+    decision.may_answer = true;
+    decision.agent_class = Some(AgentClass::Claudia);
+    decision.since = Some(since);
+    decision.deadline = Some(deadline);
+    decision.request_id = Some("5b0c1f0e-8a5e-4a43-9d58-9a3c1c6b2f11".into());
+    let v = serde_json::to_value(&decision).unwrap();
+    assert_eq!(v["may_answer"], true, "{v}");
+    assert_eq!(v["agent_class"], "claudia", "{v}");
+    assert_eq!(v["since"], "2026-12-14T10:00:00Z", "{v}");
+    assert_eq!(v["deadline"], "2026-12-14T10:05:00Z", "{v}");
+    assert_eq!(
+        v["request_id"], "5b0c1f0e-8a5e-4a43-9d58-9a3c1c6b2f11",
+        "{v}"
+    );
+    assert!(v.get("tag").is_none(), "{v}");
+
+    let mut approval = bare_item(PushKind::Approval);
+    approval.may_answer = true;
+    approval.agent_class = Some(AgentClass::Fred);
+    approval.since = Some(since);
+    approval.tag = Some("claudia-1".into());
+    let v = serde_json::to_value(&approval).unwrap();
+    assert_eq!(v["tag"], "claudia-1", "{v}");
+    assert!(
+        v.get("deadline").is_none() && v.get("request_id").is_none(),
+        "{v}"
+    );
+
+    // `may_answer: false` is never written.
+    let v = serde_json::to_value(bare_item(PushKind::Review)).unwrap();
+    assert!(v.get("may_answer").is_none(), "{v}");
+}
+
+#[test]
+fn a_push_waiting_with_facts_round_trips_and_an_older_item_decodes_with_none() {
+    let mut decision = bare_item(PushKind::Decision);
+    decision.may_answer = true;
+    decision.agent_class = Some(AgentClass::Perri);
+    decision.since = Some(Utc.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap());
+    decision.request_id = Some("5b0c1f0e-8a5e-4a43-9d58-9a3c1c6b2f11".into());
+    let msg = ServerMsg::PushWaiting {
+        items: vec![decision.clone()],
+        badge: 1,
+    };
+    let v = serde_json::to_value(&msg).unwrap();
+    let back: ServerMsg = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&back).unwrap(), v);
+    match back {
+        ServerMsg::PushWaiting { items, .. } => assert_eq!(items, vec![decision]),
+        other => panic!("{other:?}"),
+    }
+
+    let older: ServerMsg = serde_json::from_value(json!({
+        "type": "push_waiting",
+        "items": [{"item_ref": "0123456789abcdef", "kind": "decision", "host": "sendai"}],
+        "badge": 1
+    }))
+    .unwrap();
+    match older {
+        ServerMsg::PushWaiting { items, .. } => {
+            assert_eq!(items, vec![bare_item(PushKind::Decision)])
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_push_detail_names_may_answer_request_id_and_ended_only_when_present() {
+    let at = Utc.with_ymd_and_hms(2026, 12, 14, 10, 2, 0).unwrap();
+    let open = ServerMsg::PushDetail {
+        item_ref: "0123456789abcdef".into(),
+        waiting: true,
+        text: None,
+        host: Some("sendai".into()),
+        tag: None,
+        may_answer: true,
+        request_id: Some("5b0c1f0e-8a5e-4a43-9d58-9a3c1c6b2f11".into()),
+        ended: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&open).unwrap(),
+        json!({
+            "type": "push_detail",
+            "item_ref": "0123456789abcdef",
+            "waiting": true,
+            "host": "sendai",
+            "may_answer": true,
+            "request_id": "5b0c1f0e-8a5e-4a43-9d58-9a3c1c6b2f11",
+        })
+    );
+
+    let ended = ServerMsg::PushDetail {
+        item_ref: "0123456789abcdef".into(),
+        waiting: false,
+        text: None,
+        host: None,
+        tag: None,
+        may_answer: false,
+        request_id: None,
+        ended: Some(PushEnded {
+            how: PushEndedHow::Answered,
+            by_device: Some("Ada's iPad".into()),
+            by_host: None,
+            at,
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(&ended).unwrap(),
+        json!({
+            "type": "push_detail",
+            "item_ref": "0123456789abcdef",
+            "waiting": false,
+            "ended": {"how": "answered", "by_device": "Ada's iPad", "at": "2026-12-14T10:02:00Z"},
+        })
+    );
+    for msg in [open, ended] {
+        let v = serde_json::to_value(&msg).unwrap();
+        let back: ServerMsg = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), v);
+    }
+}
+
+#[test]
+fn an_ended_item_omits_the_who_it_does_not_have() {
+    let at = Utc.with_ymd_and_hms(2026, 12, 14, 10, 2, 0).unwrap();
+    let by_host = serde_json::to_value(PushEnded {
+        how: PushEndedHow::Dismissed,
+        by_device: None,
+        by_host: Some("sendai".into()),
+        at,
+    })
+    .unwrap();
+    assert_eq!(
+        by_host,
+        json!({"how": "dismissed", "by_host": "sendai", "at": "2026-12-14T10:02:00Z"})
+    );
+    let nobody = serde_json::to_value(PushEnded {
+        how: PushEndedHow::TimedOut,
+        by_device: None,
+        by_host: None,
+        at,
+    })
+    .unwrap();
+    assert_eq!(
+        nobody,
+        json!({"how": "timed_out", "at": "2026-12-14T10:02:00Z"})
+    );
+}
+
+#[test]
+fn every_ended_how_has_its_word_and_an_unknown_one_decodes_unknown() {
+    for (how, word) in [
+        (PushEndedHow::Answered, "answered"),
+        (PushEndedHow::Dismissed, "dismissed"),
+        (PushEndedHow::TimedOut, "timed_out"),
+        (PushEndedHow::Cancelled, "cancelled"),
+        (PushEndedHow::Ended, "ended"),
+    ] {
+        assert_eq!(serde_json::to_value(how).unwrap(), json!(word));
+        assert_eq!(
+            serde_json::from_value::<PushEndedHow>(json!(word)).unwrap(),
+            how
+        );
+    }
+    assert_eq!(
+        serde_json::from_value::<PushEndedHow>(json!("withdrawn_by_aliens")).unwrap(),
+        PushEndedHow::Unknown
+    );
+    // A later daemon's `how` inside a whole reply still decodes.
+    let msg: ServerMsg = serde_json::from_value(json!({
+        "type": "push_detail", "item_ref": "0123456789abcdef", "waiting": false,
+        "ended": {"how": "teleported", "at": "2026-12-14T10:02:00Z", "future": 1}
+    }))
+    .unwrap();
+    match msg {
+        ServerMsg::PushDetail { ended: Some(e), .. } => assert_eq!(e.how, PushEndedHow::Unknown),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_waiting_item_with_an_unknown_agent_class_still_decodes() {
+    let item: PushWaitingItem = serde_json::from_value(json!({
+        "item_ref": "0123456789abcdef", "kind": "decision", "host": "sendai",
+        "agent_class": "somebody_new", "may_answer": true, "future": [1]
+    }))
+    .unwrap();
+    assert_eq!(item.agent_class, Some(AgentClass::Other));
+    assert!(item.may_answer);
 }

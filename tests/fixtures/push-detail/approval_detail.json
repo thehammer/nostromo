@@ -7,6 +7,7 @@
   "waiting_with_tag": {
     "host": "sendai",
     "item_ref": "0123456789abcdef",
+    "may_answer": true,
     "tag": "claudia-7f3a9c",
     "type": "push_detail",
     "waiting": true

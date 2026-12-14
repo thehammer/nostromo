@@ -5272,6 +5272,15 @@ pub enum ServerMsg {
         /// it (holds Act and is accepted by the host). Never sent to the relay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+        /// This device may answer the item itself. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+        /// A decision's request id, to a device the item may be told to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// How an item that is no longer waiting ended, for ten minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<crate::push::wire::PushEnded>,
     },
     /// This device's settings, the read-only host classes and work owners, and
     /// whether notifications are getting through.

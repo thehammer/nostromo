@@ -1,0 +1,50 @@
+{
+  "answered_at_the_mac": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "by_host": "tokyo",
+      "how": "answered"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  },
+  "answered_by_device": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "by_device": "Ada's iPad",
+      "how": "answered"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  },
+  "cancelled": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "how": "cancelled"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  },
+  "dismissed_at_the_mac": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "by_host": "sendai",
+      "how": "dismissed"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  },
+  "timed_out": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "how": "timed_out"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  }
+}

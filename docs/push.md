@@ -55,6 +55,29 @@ has them loads. With `relay_url` and no `[push.apns]`, push is off and the log s
 (`push: relay mode was removed; configure [push.apns]`); with both, the daemon sends direct and logs that
 `relay_url` is ignored.
 
+## What the app is told
+
+The paired phone reads what is waiting with `push_waiting` and `push_detail`. Both are closed facts: never a prompt, a
+label, a choice or any text an agent wrote.
+
+* **`push_waiting` items** carry `item_ref`, `kind`, `host` and `ref`, and now, each omitted when false or none:
+  `may_answer` (this device may answer the item itself), `agent_class`, `since` (when it started waiting), and for a
+  decision `deadline` and `request_id`; for an approval, `tag`, and only to a device that may answer it. The list and
+  the badge come from one filter, so `items.len()` always equals `badge`, and the pushes use the same filter.
+* **`may_answer`** is the D1/D2 rule for a decision (the host's facts, the device holds Act and is accepted, an iPhone
+  or iPad; on the primary, holding Act is being accepted), the existing eligibility for an approval, and never true for
+  a Mother job or a review.
+* **Live updates.** When a device's list or badge changes, the primary sends `push_waiting` to that device's open
+  connections, at most once a second per device and within a few seconds of the change. Badge-only pushes to Apple are
+  unchanged.
+* **`push_detail`** adds `may_answer`, `request_id` (a decision) and `ended` for an item that stopped waiting within
+  the last ten minutes: `{ how: answered | dismissed | timed_out | cancelled | ended, by_device?, by_host?, at }`. After
+  ten minutes it is plain stale (`waiting: false`). The primary does not learn who answered an approval, so an
+  approval's ending is `ended` with `by_host`. An approval's ending is told only to a device that could still answer
+  on its host (the same rule as while it waited). `by_device` is the one free-text field: the answering device's own
+  name, with control characters stripped and dropped when empty or longer than 64 characters.
+* None of these fields reaches Apple, the sent log or `devices.json`.
+
 ## Check it
 
 ```bash
