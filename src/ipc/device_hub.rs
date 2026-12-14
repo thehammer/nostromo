@@ -1543,38 +1543,77 @@ impl DeviceHub {
             None => self.senders.lock().unwrap().keys().cloned().collect(),
         };
         for (h, rid, card) in live {
+            // A session the host stopped listing (it turned sensitive, or its
+            // repository protected) is no one's card.
+            if !self.work_card_listed(&h, &card) {
+                continue;
+            }
             for device in &devices {
                 if !self.card_eligible(&h, device) {
+                    continue;
+                }
+                // Claimed under the cards' lock: a card forgotten since the
+                // snapshot is not written, and a device is written it once.
+                let claimed =
+                    self.work_cards
+                        .lock()
+                        .unwrap()
+                        .claim(&h, &rid, device, to.is_some(), now);
+                if !claimed {
                     continue;
                 }
                 match to {
                     Some((_, tx)) => {
                         let _ = tx.send(card.clone());
                     }
-                    None => {
-                        let mut cards = self.work_cards.lock().unwrap();
-                        if cards.delivered(&h, &rid, device, now) {
-                            continue;
-                        }
-                        drop(cards);
-                        self.send_to_device(device, card.clone());
-                    }
+                    None => self.send_to_device(device, card.clone()),
                 }
-                self.work_cards
-                    .lock()
-                    .unwrap()
-                    .mark_delivered(&h, &rid, device);
             }
         }
     }
 
+    /// Does `host`'s published registry still list the card's tag?
+    fn work_card_listed(&self, host: &str, card: &ServerMsg) -> bool {
+        matches!(card, ServerMsg::DeviceDecisionCard { tag, .. } if self.router.lists(host, tag))
+    }
+
+    /// `host` published its registry (or a focus list): a card whose session it
+    /// no longer lists is dropped, and the ones it lists go to the devices
+    /// that may have them.
+    pub(super) fn registry_published(&self, host: &str, msg: &ServerMsg) {
+        if !matches!(
+            msg,
+            ServerMsg::FocusRegistryUpdated { .. }
+                | ServerMsg::FocusListResp { .. }
+                | ServerMsg::FocusCreated { .. }
+        ) {
+            return;
+        }
+        if !matches!(msg, ServerMsg::FocusCreated { .. }) {
+            self.work_cards
+                .lock()
+                .unwrap()
+                .retain_tags(host, |tag| self.router.lists(host, tag));
+        }
+        self.deliver_work_cards(Some(host), None);
+    }
+
     /// Was `host`'s card for `request_id` written to `device_id`, and is it
-    /// still held? (What the shell's `you_may_answer` is judged by.)
+    /// still held and its session still listed? (What the shell's
+    /// `you_may_answer` is judged by.)
     pub fn work_card_delivered(&self, host: &str, request_id: &str, device_id: &str) -> bool {
-        self.work_cards
-            .lock()
-            .unwrap()
-            .delivered(host, request_id, device_id, Utc::now())
+        let listed = {
+            let live = self.work_cards.lock().unwrap().live(Some(host), Utc::now());
+            live.iter()
+                .find(|(_, rid, _)| rid == request_id)
+                .is_some_and(|(_, _, card)| self.work_card_listed(host, card))
+        };
+        listed
+            && self
+                .work_cards
+                .lock()
+                .unwrap()
+                .delivered(host, request_id, device_id, Utc::now())
     }
 
     /// The decision resolved on `host`: its card is dropped.
@@ -1917,6 +1956,11 @@ impl DeviceHub {
             reports.insert(name.to_string(), set);
         }
         self.push_act_state_to_all();
+        // With nobody accepted on a work host its cards go to no one: they are
+        // dropped (the host sends them again once a device is accepted).
+        if accepted.is_empty() {
+            self.work_cards.lock().unwrap().forget_host(name);
+        }
         // A device newly accepted by a work host is given the cards it holds.
         self.deliver_work_cards(Some(name), None);
     }
@@ -2260,7 +2304,27 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         hub.router().register(WORK, Egress::Work, tx);
         hub.host_connected(WORK);
+        list_tags(&hub, &[CARD_TAG]);
         (dir, hub, rx)
+    }
+
+    /// The work host publishes its registry listing `tags`, and nothing else.
+    fn list_tags(hub: &DeviceHub, tags: &[&str]) {
+        let focuses = tags
+            .iter()
+            .map(|tag| {
+                serde_json::from_value(serde_json::json!({
+                    "tag": tag, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let msg = ServerMsg::FocusRegistryUpdated {
+            focuses,
+            host: Some(WORK.into()),
+        };
+        hub.router().observe_published(WORK, &msg);
+        hub.registry_published(WORK, &msg);
     }
 
     #[test]

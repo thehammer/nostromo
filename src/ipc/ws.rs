@@ -861,6 +861,7 @@ impl UplinkSession {
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
                         router.observe_published(&name, &admitted);
+                        hub.registry_published(&name, &admitted);
                         // The decision resolved, or its gate closed (the host stamped
                         // it again, `devices_may_answer` now false: the switch went
                         // off): a work host's card of it is gone.

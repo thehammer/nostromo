@@ -332,23 +332,39 @@ impl WorkWorld {
             move || hub.host_accepts_decisions(HOST, &id),
         )
         .await;
-        open_registry(
-            &sat,
-            &[
-                (TAG, "/code/blog"),
-                // A focus of a protected repository (the world's list names this one).
-                ("cody-2", "/code/admin-portal"),
-            ],
-        );
         sat.server.device_decisions().configure(true, None);
-        WorkWorld {
+        let mut world = WorkWorld {
             phone,
             key,
             app,
             admin,
             sat,
             primary,
-        }
+        };
+        world
+            .publish_registry(&[
+                (TAG, "/code/blog"),
+                // A focus of a protected repository (the world's list names this one).
+                ("cody-2", "/code/admin-portal"),
+            ])
+            .await;
+        world
+    }
+
+    /// The daemon's idea of which focuses exist changes and it announces it, as
+    /// it does when a session is created, marked or removed: the primary learns
+    /// which sessions the host publishes from this frame alone.
+    async fn publish_registry(&mut self, focuses: &[(&str, &str)]) {
+        open_registry(&self.sat, focuses);
+        self.sat.server.broadcast(ServerMsg::FocusRegistryUpdated {
+            focuses: focuses.iter().map(|(t, p)| focus_json(t, p)).collect(),
+            host: None,
+        });
+        let hub = Arc::clone(&self.primary.hub);
+        Rig::wait_until("the primary to have the host's registry", move || {
+            hub.router().has_published(HOST)
+        })
+        .await;
     }
 
     fn signer(&self) -> Signer<'_> {
@@ -1019,10 +1035,11 @@ async fn a_decide_racing_a_switch_off_and_a_registry_update_never_deadlocks() {
     };
     let outcome = tokio::time::timeout(Duration::from_secs(120), rounds).await;
     stop.store(true, Ordering::SeqCst);
-    flipper.join().unwrap();
-    registrar.join().unwrap();
+    // The outcome first: a deadlock fails here, where a join would hang on it.
     let (answered, refused_open) =
         outcome.expect("a decide racing a switch-off and a registry update deadlocked");
+    flipper.join().unwrap();
+    registrar.join().unwrap();
     assert_eq!(answered + refused_open, 40);
 
     // Once the switch is off and stays off, an answer never applies.
@@ -1097,9 +1114,167 @@ async fn new_decisions_the_switch_and_an_answer_at_once_never_deadlock_the_satel
     };
     let outcome = tokio::time::timeout(Duration::from_secs(120), rounds).await;
     stop.store(true, Ordering::SeqCst);
+    // The outcome first: a deadlock fails here, where a join would hang on it.
+    outcome.expect("decisions raised, the switch and an answer at once deadlocked");
     raiser.join().unwrap();
     flipper.join().unwrap();
-    outcome.expect("decisions raised, the switch and an answer at once deadlocked");
+}
+
+// ── the card's life after the host's facts change (Perri round 1) ───────────
+
+impl WorkWorld {
+    /// A second phone on Act, accepted on the work host, with its own key.
+    async fn accept_another_phone(&mut self, name: &str) -> Phone {
+        let mut phone = Phone::new(&self.primary, name).await;
+        let key = DeviceKey::new();
+        grant_act(&mut self.admin, &mut phone, &key).await;
+        self.app.accept_and_check(&phone.id, &key, true).await;
+        let (hub, id) = (Arc::clone(&self.primary.hub), phone.id.clone());
+        Rig::wait_until(
+            "the second phone's acceptance to reach the primary",
+            move || hub.host_accepts_decisions(HOST, &id),
+        )
+        .await;
+        phone
+    }
+
+    /// Everything that could still hand the text out is looked at: a phone that
+    /// reconnects, a phone accepted afterwards, and a late answer.
+    async fn assert_card_is_nobodys_now(&mut self, request_id: &str, card: &Card, what: &str) {
+        assert_eq!(self.cards_held(), 0, "{what}: held by the primary");
+        let mut later = self.phone.second_connection(&self.primary).await;
+        assert_eq!(cards_on(&mut later.conn).await, 0, "{what}: a reconnect");
+        assert_no_text(what, &later.conn);
+        let mut fresh = self.accept_another_phone(&format!("After {what}")).await;
+        assert_eq!(cards_on(&mut fresh.conn).await, 0, "{what}: newly accepted");
+        assert_no_text(what, &fresh.conn);
+        assert_eq!(self.cards_held(), 0, "{what}: held after an acceptance");
+        let msg = self.decide_msg(&card.tag, request_id, &card.digest, "a");
+        assert_eq!(
+            self.run(&msg).await,
+            vec![refused(ActRefusal::FocusClosed)],
+            "{what}: a late answer"
+        );
+        assert!(
+            self.is_open(TAG, request_id),
+            "{what}: the decision stays open"
+        );
+        assert_no_text_in_logs();
+    }
+}
+
+#[tokio::test]
+async fn a_card_is_taken_back_when_its_session_turns_sensitive_after_it_was_delivered() {
+    let mut w = WorkWorld::new().await;
+    let (request_id, _rx) = w.raise(three());
+    let card = w.phone_card().await;
+    w.wait_held(1, "the card to be held").await;
+
+    // The Mac marks the session sensitive: its registry no longer lists it, and
+    // its shell is never published again.
+    w.sat
+        .session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .mark_tag(TAG);
+    w.publish_registry(&[("cody-2", "/code/admin-portal"), (TAG, "/code/blog")])
+        .await;
+    w.wait_held(0, "the card to go when the registry stops listing it")
+        .await;
+
+    w.assert_card_is_nobodys_now(&request_id, &card, "a sensitive mark")
+        .await;
+}
+
+#[tokio::test]
+async fn a_card_is_taken_back_when_its_repository_becomes_protected_after_it_was_delivered() {
+    let mut w = WorkWorld::new().await;
+    let (request_id, _rx) = w.raise(three());
+    let card = w.phone_card().await;
+    w.wait_held(1, "the card to be held").await;
+
+    // The session's project is now a protected repository: the host judges its
+    // open decision again and tells the primary the gate is closed.
+    w.publish_registry(&[
+        (TAG, "/code/admin-portal"),
+        ("cody-2", "/code/admin-portal"),
+    ])
+    .await;
+    w.wait_held(0, "the card to go when the host stamps it closed")
+        .await;
+
+    w.assert_card_is_nobodys_now(&request_id, &card, "a protected repository")
+        .await;
+}
+
+#[tokio::test]
+async fn no_text_crosses_to_the_primary_while_no_device_is_accepted_and_it_does_once_one_is() {
+    let mut w = WorkWorld::new().await;
+    // The only acceptance is withdrawn.
+    w.app.accept_and_check(&w.phone.id, &w.key, false).await;
+    let (hub, id) = (Arc::clone(&w.primary.hub), w.phone.id.clone());
+    Rig::wait_until("the withdrawal to reach the primary", move || {
+        !hub.host_accepts_decisions(HOST, &id)
+    })
+    .await;
+
+    let (request_id, _rx) = w.raise(three());
+    let shell = w.phone_shell().await;
+    assert!(!shell.you_may_answer, "no card, no answer");
+    assert_eq!(w.cards_held(), 0, "the text did not leave the work host");
+    w.assert_no_card_for_phone("nobody accepted").await;
+
+    // A device is accepted afterwards: the open decision becomes answerable.
+    w.app.accept_and_check(&w.phone.id, &w.key, true).await;
+    let card = w.phone_card().await;
+    assert_eq!(card.request_id, request_id);
+    w.wait_held(1, "the card to cross once a device is accepted")
+        .await;
+    let shell = w.phone_shell().await;
+    assert!(shell.you_may_answer);
+    let msg = w.decide_msg(&card.tag, &request_id, &card.digest, "b");
+    assert_eq!(w.run(&msg).await, vec![received(), answered(PHONE, "b")]);
+}
+
+#[tokio::test]
+async fn withdrawing_the_last_acceptance_takes_the_held_cards_back() {
+    let mut w = WorkWorld::new().await;
+    let (request_id, _rx) = w.raise(three());
+    let card = w.phone_card().await;
+    w.wait_held(1, "the card to be held").await;
+
+    w.app.accept_and_check(&w.phone.id, &w.key, false).await;
+    w.wait_held(0, "the card to go with the last acceptance")
+        .await;
+
+    // Accepted again: the decision is still open, so the card is sent again.
+    w.app.accept_and_check(&w.phone.id, &w.key, true).await;
+    let again = w.phone_card().await;
+    assert_eq!(again.request_id, request_id);
+    assert_eq!(again.tag, card.tag);
+    w.wait_held(1, "the card to be held again").await;
+}
+
+#[tokio::test]
+async fn a_rebroadcast_of_an_unchanged_decision_does_not_write_the_phone_the_card_again() {
+    let mut w = WorkWorld::new().await;
+    let (_request_id, _rx) = w.raise(three());
+    let _ = w.phone_card().await;
+    w.wait_held(1, "the card to be held").await;
+
+    // The Mac's switch is turned off and on again: the decision is restamped
+    // twice and sent twice, its text the same.
+    let _ = w.app.set_decisions(false).await;
+    w.wait_held(0, "the card to go").await;
+    let _ = w.app.set_decisions(true).await;
+    let _ = w.phone_card().await;
+    w.wait_held(1, "the card to come back").await;
+    // A registry update restamps it again, unchanged: nothing is re-sent.
+    w.publish_registry(&[(TAG, "/code/blog"), ("cody-2", "/code/admin-portal")])
+        .await;
+    assert_eq!(cards_on(&mut w.phone.conn).await, 0, "written once");
+    assert_eq!(w.cards_held(), 1);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1138,13 +1313,35 @@ impl RawWorld {
             hub.host_accepts_decisions(RAW, &id)
         })
         .await;
-        RawWorld {
+        let mut world = RawWorld {
             primary,
             admin,
             phone,
             key,
             sat,
-        }
+        };
+        world.list(&[RAW_TAG]).await;
+        world
+    }
+
+    /// The host publishes its registry listing exactly `tags`, and the primary
+    /// has taken it.
+    async fn list(&mut self, tags: &[&str]) {
+        let focuses = tags
+            .iter()
+            .map(|tag| {
+                serde_json::from_value(serde_json::json!({
+                    "tag": tag, "display_name": "cody", "agent_name": "cody", "is_built_in": false,
+                }))
+                .unwrap()
+            })
+            .collect();
+        self.publish(ServerMsg::FocusRegistryUpdated {
+            focuses,
+            host: Some(RAW.into()),
+        })
+        .await;
+        self.sat.settle().await;
     }
 
     fn card(&self, request_id: &str, deadline: Option<chrono::DateTime<chrono::Utc>>) -> ServerMsg {

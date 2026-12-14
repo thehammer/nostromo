@@ -3614,7 +3614,7 @@ mod primary_decide_tests {
         fn decision_gate(&self, _tag: &str, _device_id: &str) -> DecisionsGate {
             self.gate
         }
-        fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
+        fn decide(&self, req: &DeviceDecide<'_>, _device_id: &str) -> DeviceDecideResult {
             self.registry.lock().unwrap().answer_from_device(req)
         }
         fn send(

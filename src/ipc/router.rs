@@ -1655,6 +1655,19 @@ impl Router {
                 .is_some_and(|tags| tags.contains(tag))
     }
 
+    /// Does `host`'s published registry list `tag` right now, whatever its
+    /// shape? A work host lists its sessions under pseudonymous tags, and drops
+    /// one that turned sensitive or protected: the rule a work decision card is
+    /// kept and written by.
+    pub fn lists(&self, host: &str, tag: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .published
+            .get(host)
+            .is_some_and(|tags| tags.contains(tag))
+    }
+
     /// Does `device_id` hold a live routed attach to `tag` on `host` that asked
     /// for approval cards? (The push engine sends no approval alert to it.)
     pub fn attached_with_cards(&self, device_id: &str, host: &str, tag: &str) -> bool {

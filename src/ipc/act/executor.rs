@@ -173,8 +173,10 @@ pub trait ActTarget: Send + Sync {
     }
     /// The registry's decision on a device's signed answer
     /// (`DecisionRegistry::answer_from_device`).
-    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
-        let _ = req;
+    /// `device_id` is the device answering: it is still accepted when the
+    /// answer applies, judged again under the registry's lock.
+    fn decide(&self, req: &DeviceDecide<'_>, device_id: &str) -> DeviceDecideResult {
+        let _ = (req, device_id);
         DeviceDecideResult::NotPending
     }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
@@ -772,14 +774,17 @@ impl ActExecutor {
                 Some(ActRefusal::Malformed),
             );
         };
-        let result = self.target.decide(&DeviceDecide {
-            tag: action.tag,
-            request_id: d.request_id,
-            card_digest: d.card_digest,
-            answer: d.answer,
-            signed_at_ms: action.proof.created_at_ms,
-            device_name: name,
-        });
+        let result = self.target.decide(
+            &DeviceDecide {
+                tag: action.tag,
+                request_id: d.request_id,
+                card_digest: d.card_digest,
+                answer: d.answer,
+                signed_at_ms: action.proof.created_at_ms,
+                device_name: name,
+            },
+            device_id,
+        );
         let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
         match result {
             DeviceDecideResult::Applied => self.settle_with(

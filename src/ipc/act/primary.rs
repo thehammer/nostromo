@@ -260,7 +260,7 @@ impl ActTarget for LocalTarget {
     fn decision_gate(&self, tag: &str, _device_id: &str) -> DecisionsGate {
         (self.gate)(tag)
     }
-    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
+    fn decide(&self, req: &DeviceDecide<'_>, _device_id: &str) -> DeviceDecideResult {
         // The gate is judged again under the registry's lock, just before the
         // answer applies (it reads a registry snapshot, never the session
         // manager's lock).

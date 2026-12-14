@@ -131,7 +131,7 @@ impl ActTarget for Target {
     fn decision_gate(&self, _tag: &str, _device_id: &str) -> DecisionsGate {
         *self.gate.lock().unwrap()
     }
-    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
+    fn decide(&self, req: &DeviceDecide<'_>, _device_id: &str) -> DeviceDecideResult {
         self.log_at_decide.lock().unwrap().push(self.log.load());
         self.asked.lock().unwrap().push(Asked {
             tag: req.tag.to_string(),

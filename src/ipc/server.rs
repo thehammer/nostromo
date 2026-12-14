@@ -851,13 +851,17 @@ impl LocalDispatch {
     pub(super) fn decide_from_device(
         &self,
         req: &super::act::decide::DeviceDecide<'_>,
+        device_accepted: &dyn Fn() -> bool,
     ) -> super::act::decide::DeviceDecideResult {
-        // The gate is judged again under the registry's lock, with the one the
-        // registry stamps its facts with (lock order: decisions, then the
-        // uplink's shared state, as when it stamps).
+        // The gate, and that the device is still accepted, are judged again
+        // under the registry's lock, with the gate the registry stamps its
+        // facts with (lock order: decisions, then the uplink's shared state or
+        // the acceptances, as when it stamps).
         let mut registry = self.decisions.lock().unwrap();
         let gate = registry.device_gate();
-        registry.answer_from_device_if(req, &|tag| gate.as_ref().is_some_and(|g| g(tag)))
+        registry.answer_from_device_if(req, &|tag| {
+            device_accepted() && gate.as_ref().is_some_and(|g| g(tag))
+        })
     }
 
     /// Install the gate the decision registry stamps its facts with.
@@ -2681,6 +2685,21 @@ where
                             ) = (&msg, &reply)
                             {
                                 session_mgr.lock().unwrap().drop_queued_device_messages(tag);
+                            }
+                            // An acceptance changed: the open decisions are
+                            // stamped and broadcast again, so a work host sends
+                            // (or stops sending) their cards to match.
+                            if matches!(
+                                (&msg, &reply),
+                                (
+                                    ClientMsg::DeviceActAccept { .. },
+                                    ServerMsg::DeviceActAcceptances { .. }
+                                )
+                            ) {
+                                let restamped = decisions.lock().unwrap().restamp_active();
+                                for frame in restamped {
+                                    let _ = broadcast_tx.send(frame);
+                                }
                             }
                             let _ = targeted_tx.send(reply);
                             continue;
@@ -9377,16 +9396,19 @@ mod decide_gate_tests {
 
     impl Open {
         fn decide(&self, tag: &str) -> DeviceDecideResult {
-            self.dispatch.decide_from_device(&DeviceDecide {
-                tag,
-                request_id: &self.request_id,
-                card_digest: &self.digest,
-                answer: &DeviceDecisionAnswer::Choice {
-                    choice_id: "yes".into(),
+            self.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag,
+                    request_id: &self.request_id,
+                    card_digest: &self.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
                 },
-                signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
-                device_name: "Sample iPhone",
-            })
+                &|| true,
+            )
         }
 
         fn is_open(&mut self) -> bool {
@@ -9487,16 +9509,19 @@ mod decide_gate_tests {
                     );
                     let digest =
                         decision_card_digest(&request_id, None, "Ship it?", None, &choices());
-                    let got = d.decide_from_device(&DeviceDecide {
-                        tag: TAG,
-                        request_id: &request_id,
-                        card_digest: &digest,
-                        answer: &DeviceDecisionAnswer::Choice {
-                            choice_id: "yes".into(),
+                    let got = d.decide_from_device(
+                        &DeviceDecide {
+                            tag: TAG,
+                            request_id: &request_id,
+                            card_digest: &digest,
+                            answer: &DeviceDecisionAnswer::Choice {
+                                choice_id: "yes".into(),
+                            },
+                            signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                            device_name: "Sample iPhone",
                         },
-                        signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
-                        device_name: "Sample iPhone",
-                    });
+                        &|| true,
+                    );
                     assert!(
                         matches!(
                             got,

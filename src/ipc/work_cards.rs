@@ -27,6 +27,14 @@ struct Held {
     delivered: HashSet<String>,
 }
 
+/// Do two cards say the same thing (to the same decision)?
+fn same_card(a: &ServerMsg, b: &ServerMsg) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The cards of every work host, oldest first within a host.
 #[derive(Default)]
 pub struct WorkCards {
@@ -35,8 +43,10 @@ pub struct WorkCards {
 
 impl WorkCards {
     /// Hold `card` for `host`'s request `request_id`, replacing an earlier
-    /// card for the same request (the latest wins, and it has been delivered
-    /// to nobody yet). Expired cards go first; past the cap the oldest goes.
+    /// card for the same request (the latest wins). The devices it was written
+    /// to are remembered only when the replacement says the same thing: a
+    /// re-broadcast of an unchanged decision writes nobody again. Expired cards
+    /// go first; past the cap the oldest goes.
     pub fn put(
         &mut self,
         host: &str,
@@ -47,6 +57,11 @@ impl WorkCards {
     ) {
         self.prune(now);
         let held = self.by_host.entry(host.to_string()).or_default();
+        let delivered = held
+            .iter()
+            .find(|h| h.request_id == request_id && same_card(&h.card, &card))
+            .map(|h| h.delivered.clone())
+            .unwrap_or_default();
         held.retain(|h| h.request_id != request_id);
         while held.len() >= MAX_CARDS_PER_HOST {
             held.remove(0);
@@ -55,8 +70,47 @@ impl WorkCards {
             request_id: request_id.to_string(),
             card,
             deadline,
-            delivered: HashSet::new(),
+            delivered,
         });
+    }
+
+    /// Drop `host`'s cards whose pseudonymous tag `keep` refuses (the host's
+    /// published registry no longer lists it). Answers how many went.
+    pub fn retain_tags(&mut self, host: &str, keep: impl Fn(&str) -> bool) -> usize {
+        let Some(held) = self.by_host.get_mut(host) else {
+            return 0;
+        };
+        let before = held.len();
+        held.retain(|h| matches!(&h.card, ServerMsg::DeviceDecisionCard { tag, .. } if keep(tag)));
+        let gone = before - held.len();
+        if held.is_empty() {
+            self.by_host.remove(host);
+        }
+        gone
+    }
+
+    /// Claim the write of a card to `device_id`: `true` (and the device is
+    /// noted as written) only while the card is still held and, unless
+    /// `again`, not yet written to that device. Judged under one lock hold, so
+    /// a card forgotten meanwhile is not written.
+    pub fn claim(
+        &mut self,
+        host: &str,
+        request_id: &str,
+        device_id: &str,
+        again: bool,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.prune(now);
+        let Some(h) = self
+            .by_host
+            .get_mut(host)
+            .and_then(|held| held.iter_mut().find(|h| h.request_id == request_id))
+        else {
+            return false;
+        };
+        let first = h.delivered.insert(device_id.to_string());
+        first || again
     }
 
     /// The decision resolved: its card is gone.
@@ -101,6 +155,7 @@ impl WorkCards {
     }
 
     /// Note that `device_id` was written this card.
+    #[cfg(test)]
     pub fn mark_delivered(&mut self, host: &str, request_id: &str, device_id: &str) {
         if let Some(h) = self
             .by_host
@@ -195,13 +250,45 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_card_for_the_same_request_replaces_the_old_and_is_delivered_to_nobody() {
+    fn a_card_that_changed_is_delivered_to_nobody_and_one_that_did_not_keeps_its_devices() {
         let now = Utc::now();
         let mut c = WorkCards::default();
         c.put("h", "a", card("a"), None, now);
         c.mark_delivered("h", "a", "dev");
         c.put("h", "a", card("a"), None, now);
         assert_eq!(c.len(), 1);
-        assert!(!c.delivered("h", "a", "dev", now));
+        assert!(c.delivered("h", "a", "dev", now), "the same text: kept");
+        let mut changed = card("a");
+        if let ServerMsg::DeviceDecisionCard { prompt, .. } = &mut changed {
+            *prompt = "other".into();
+        }
+        c.put("h", "a", changed, None, now);
+        assert!(
+            !c.delivered("h", "a", "dev", now),
+            "new text: written again"
+        );
+    }
+
+    #[test]
+    fn a_claim_is_made_once_per_device_and_never_for_a_card_that_is_gone() {
+        let now = Utc::now();
+        let mut c = WorkCards::default();
+        c.put("h", "a", card("a"), None, now);
+        assert!(c.claim("h", "a", "dev", false, now));
+        assert!(!c.claim("h", "a", "dev", false, now), "once");
+        assert!(c.claim("h", "a", "dev", true, now), "a reconnect: again");
+        c.forget("h", "a");
+        assert!(!c.claim("h", "a", "dev", true, now), "forgotten: never");
+    }
+
+    #[test]
+    fn cards_of_a_tag_the_host_stopped_listing_are_dropped() {
+        let now = Utc::now();
+        let mut c = WorkCards::default();
+        c.put("h", "a", card("a"), None, now);
+        assert_eq!(c.retain_tags("h", |t| t == "f-00000000"), 0);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.retain_tags("h", |_| false), 1);
+        assert!(c.is_empty());
     }
 }
