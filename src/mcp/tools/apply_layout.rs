@@ -2205,6 +2205,9 @@ mod tests {
         // real `claude` binary (mirrors `session_manager.rs`'s own
         // `after_spawn_session_tag_for_session_id_resolves` fixture) — the
         // child's behavior is irrelevant here, only the recorded cwd matters.
+        let claude_env = crate::ipc::session_manager::CLAUDE_BIN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_var(crate::ipc::session_manager::CLAUDE_BIN_ENV, "/bin/sh");
         {
             let daemon = state.daemon.as_ref().unwrap();
@@ -2220,6 +2223,7 @@ mod tests {
             .expect("spawn stub session");
         }
         std::env::remove_var(crate::ipc::session_manager::CLAUDE_BIN_ENV);
+        drop(claude_env);
 
         // 2. Seed perri_pr_rx with a PrSnapshot pinned to a DIFFERENT repo, at
         // a plausible-but-nonexistent head sha (so a local git resolution

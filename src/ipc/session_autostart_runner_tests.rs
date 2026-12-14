@@ -64,8 +64,9 @@ me=$$
 exec cat 3>&1 >> "$here/.stdin"
 "#;
 
-/// `NOSTROMO_CLAUDE_BIN` is process-wide: tests that start sessions take this.
-static CLAUDE_ENV: Mutex<()> = Mutex::new(());
+/// `NOSTROMO_CLAUDE_BIN` is process-wide: tests that start sessions take the
+/// lock every test that sets it takes (`session_manager::CLAUDE_BIN_ENV_LOCK`).
+use crate::ipc::session_manager::CLAUDE_BIN_ENV_LOCK as CLAUDE_ENV;
 static FAKE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn fake_script() -> PathBuf {
