@@ -42,6 +42,9 @@ final class DecisionSheet: NSWindowController, NSWindowDelegate {
     private var resolved = false
 
     private var choiceButtons: [(id: String, button: NSButton)] = []
+    private var dismissButton: NSButton?
+    /// Shown in place of the buttons when a device answered.
+    private(set) var answeredFromDeviceLabel: NSTextField?
 
     /// The event behind a button's action. A seam for tests; the app reads
     /// `NSApp.currentEvent`.
@@ -165,6 +168,7 @@ final class DecisionSheet: NSWindowController, NSWindowDelegate {
         dismissBtn.action = #selector(dismissTapped(_:))
         dismissBtn.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(dismissBtn)
+        dismissButton = dismissBtn
 
         NSLayoutConstraint.activate([
             promptLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
@@ -259,10 +263,32 @@ final class DecisionSheet: NSWindowController, NSWindowDelegate {
     /// `resolved` is already `true` by then, that call is a guaranteed no-op,
     /// so this path can NEVER put a `decision_answer` frame on the wire.
     func closeWithoutAnswering(reason: DecisionCloseReason) {
-        guard !resolved else { return }
+        // After "Answered from <device>" the sheet is already `resolved`, but still up: this ends it.
+        guard !resolved || answeredFromDeviceLabel != nil else { return }
         resolved = true
         disableAllButtons()
         endSheetIfPresented()
+    }
+
+    /// A device answered: the buttons give way to "Answered from <device> · <time>". The coordinator closes the
+    /// sheet a moment later; nothing is sent from here, and the buttons can no longer answer.
+    func showAnsweredFromDevice(_ text: String) {
+        guard !resolved, let contentView = window?.contentView else { return }
+        resolved = true
+        for (_, btn) in choiceButtons { btn.isHidden = true }
+        dismissButton?.isHidden = true
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = Theme.sage
+        label.lineBreakMode = .byTruncatingMiddle
+        label.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: dismissButton?.topAnchor ?? contentView.topAnchor),
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+        ])
+        answeredFromDeviceLabel = label
     }
 
     private func endSheetIfPresented() {

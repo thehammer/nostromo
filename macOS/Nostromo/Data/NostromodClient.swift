@@ -1505,6 +1505,29 @@ class NostromodClient {
         return sendOperatorNonceVerb("device_approvals_get") { _ in ClientDeviceApprovalsGet(requestId: requestId) }
     }
 
+    /// "Decisions from devices" (`device_decisions_v1`): same rule as approvals.
+    @discardableResult
+    func deviceDecisionsSet(requestId: String, enabled: Bool) -> Bool {
+        guard supportsDeviceDecisions else { return false }
+        return sendOperatorNonceVerb("device_decisions_set") {
+            ClientDeviceDecisionsSet(requestId: requestId, enabled: enabled, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceDecisionsGet(requestId: String) -> Bool {
+        guard supportsDeviceDecisions else { return false }
+        return sendOperatorNonceVerb("device_decisions_get") { _ in ClientDeviceDecisionsGet(requestId: requestId) }
+    }
+
+    static let deviceDecisionsFeature = "device_decisions_v1"
+
+    /// Whether the current connection's daemon advertised `device_decisions_v1`.
+    var supportsDeviceDecisions: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.deviceDecisionsFeature)
+    }
+
     /// The `welcome.features` entry that says the daemon lets an accepted device answer a held request.
     static let deviceApprovalsFeature = "device_approvals_v1"
 
@@ -2589,6 +2612,8 @@ class NostromodClient {
 
         case "decision_resolved":
             if let m = try? decoder.decode(DecisionResolvedResp.self, from: raw) {
+                // `by_device` (absent from an older daemon): note who answered, for the decision coordinator.
+                if let device = m.by_device, !device.isEmpty { DecisionDeviceAnswers.shared.record(m.request_id, device: device) }
                 return .decisionResolved(tag: m.tag, requestId: m.request_id,
                                          resolution: m.resolution, choiceId: m.choice_id)
             }
@@ -2929,6 +2954,14 @@ class NostromodClient {
             if let m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) { return .deviceApprovalsState(m) }
             log.error("failed to decode device_approvals_state")
 
+        case "device_decisions_state":
+            // Rides the approvals case: `AppStore` routes that one to the device model, which splits on the flag.
+            if var m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) {
+                m.forDecisions = true
+                return .deviceApprovalsState(m)
+            }
+            log.error("failed to decode device_decisions_state")
+
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {
                 return .authoredPrs(m.snapshot)
@@ -3150,6 +3183,7 @@ private struct DecisionResolvedResp: Decodable {
     let request_id: String
     let resolution: String
     let choice_id: String?
+    let by_device: String?
 }
 
 /// Mirrors `ServerMsg::Notification` in `src/ipc/protocol.rs` (W5 —

@@ -20,6 +20,7 @@ final class DeviceActivityViewModelTests: XCTestCase {
     func testEachKindIsNamedInWords() {
         XCTAssertEqual(DeviceAdminCopy.activityKind("sent_message"), "Sent a message")
         XCTAssertEqual(DeviceAdminCopy.activityKind("answered_question"), "Answered a question")
+        XCTAssertEqual(DeviceAdminCopy.activityKind("answered_decision"), "Answered a decision")
         XCTAssertEqual(DeviceAdminCopy.activityKind("stopped_turn"), "Stopped a turn")
         XCTAssertEqual(DeviceAdminCopy.activityKind("refused_action"), "Refused an action")
     }
@@ -218,6 +219,16 @@ final class DeviceActivityDaemonEnumTests: XCTestCase {
         XCTAssertTrue(refusals.contains("may_have_reached"))
         XCTAssertTrue(states.contains("answered_elsewhere"))
         XCTAssertTrue(states.contains("taken_back"))
+    }
+
+    func testTheDecisionsWordsAreInTheDaemonsVocabularyAndReadInWords() throws {
+        let url = repoRoot().appendingPathComponent("tests/fixtures/act/activity-vocabulary.json")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String]])
+        XCTAssertTrue(try XCTUnwrap(json["kinds"]).contains("answered_decision"))
+        XCTAssertTrue(try daemonRefusals().contains("decisions_off"))
+        XCTAssertEqual(DeviceAdminCopy.activityKind("answered_decision"), "Answered a decision")
+        XCTAssertEqual(DeviceAdminCopy.activityResult(entry(result: nil, reason: "decisions_off")),
+                       "Refused: Decisions from devices are turned off on this Mac")
     }
 
     func testEveryReasonTheDaemonCanWriteHasWordsHere() throws {
