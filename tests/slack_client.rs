@@ -603,6 +603,7 @@ fn a_base_url_that_is_not_loopback_cannot_be_built() {
         "https://slack.com/api/",
         "http://slack.com/api/",
         "http://127.0.0.1:1234/?channel=C1&text=x&y=",
+        "http://127.0.0.1:1234/team.info/",
         "http://example.com/",
     ] {
         assert!(SlackOptions::for_tests(refused).is_err(), "{refused}");
