@@ -410,6 +410,19 @@ impl ActRouter {
             self.remember_refused_approve(device_id, action, ActRefusal::NotAct);
             return self.refuse(hub, device_id, action, ActRefusal::NotAct);
         };
+        self.run_local_frame(hub, local, device_id, key, msg);
+    }
+
+    /// Run `msg` in the primary's executor as the device holding `key`, and
+    /// send the device what it answered.
+    fn run_local_frame(
+        &self,
+        hub: &dyn ActHub,
+        local: &LocalDecide,
+        device_id: &str,
+        key: proof::PublicKey,
+        msg: &ClientMsg,
+    ) {
         let name = hub
             .device_name(device_id)
             .unwrap_or_else(|| device_id.to_string());
@@ -718,8 +731,13 @@ impl ActRouter {
         action_ids: &[String],
         msg: &ClientMsg,
     ) {
-        if hub.act_key(device_id).is_none() {
+        let Some(key) = hub.act_key(device_id) else {
             return;
+        };
+        // A read of the decides the primary ran itself is the executor's own
+        // record of them (it counts and limits status reads as a satellite does).
+        if let Some(local) = self.local.get().filter(|l| l.host == host) {
+            return self.run_local_frame(hub, local, device_id, key, msg);
         }
         // A status read is a read of a personal host's records: a work host
         // is never asked, and a host that is not connected cannot answer.

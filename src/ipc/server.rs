@@ -465,20 +465,24 @@ impl Server {
             });
         let switch = Arc::clone(self.hub.decisions());
         let sensitive = self.sensitive.clone();
-        let scope = super::uplink::PhiScope::new(phi_repos);
-        let mgr = Arc::downgrade(session_mgr);
+        // The gate runs under the decision registry's lock, and the session
+        // manager takes that lock while it holds its own: the gate must never
+        // take the manager's. It reads a snapshot the manager refreshes on
+        // every registry change (the satellite's gate reads its forwarder's).
+        let snapshot = Arc::new(Mutex::new(super::uplink::PhiScope::new(phi_repos)));
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_registry_observer(Arc::new({
+                let snapshot = Arc::clone(&snapshot);
+                move |focuses| snapshot.lock().unwrap().refresh(focuses)
+            }));
         let gate: super::act::primary::FocusDecisionsGate = Arc::new(move |tag: &str| {
             if !switch.enabled() {
                 return DecisionsGate::SwitchedOff;
             }
-            let Some(mgr) = mgr.upgrade() else {
-                return DecisionsGate::FocusClosed;
-            };
-            let focuses = mgr.lock().unwrap().focus_registry();
-            let mut phi = scope.clone();
-            phi.refresh(&focuses);
             // A tag the registry does not hold cannot be classified: closed.
-            if sensitive.tag_is_sensitive(tag) || !phi.tag_is_shareable(tag) {
+            if sensitive.tag_is_sensitive(tag) || !snapshot.lock().unwrap().tag_is_shareable(tag) {
                 return DecisionsGate::FocusClosed;
             }
             DecisionsGate::Open
@@ -1747,6 +1751,23 @@ where
     };
     if let (PeerTrust::Satellite { admin }, Some(h)) = (trust, hub.get()) {
         if let Some((info, req_tx)) = origin.take_uplink() {
+            // A satellite answering to the primary's own name could never be
+            // told apart from the primary in a signed decision's `host`: a
+            // decide meant for it would run here. Refused, closed.
+            if h.act_router().local_host() == Some(info.name.as_str()) {
+                if let PeerOrigin::Ws { role_refused, .. } = &origin {
+                    role_refused.store(true, Ordering::SeqCst);
+                }
+                let refusal = ServerMsg::Unauthorized {
+                    reason: "host_name_is_the_primarys".to_string(),
+                };
+                let _ = write_frame(&mut writer, &serde_json::to_vec(&refusal)?).await;
+                warn!(
+                    conn_key,
+                    "a satellite's record is named like this primary: refused"
+                );
+                return Ok(());
+            }
             let conn_id = h.router().register(&info.name, info.egress, req_tx);
             if let PeerOrigin::Ws { admitted, .. } = &origin {
                 admitted.admit();

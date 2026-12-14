@@ -9,8 +9,8 @@ read that first for the parts the two share (the signed-action envelope, refusal
 This is the **host side** (the Mac running the session) and the **primary's side** (routing, and answering for its
 own sessions: see "On the primary" below). The primary forwards a decide to a personal satellite through the generic act
 path and with its own checks (the Act key, accepted, shape, signature, the 60 s window and the allowance); a refused
-decide is final there, like a refused approve. The push facts, the Mac app's switch and the phone's card are later slices;
-their decoders ignore the new fields until then.
+decide is final there, like a refused approve. The Mac app's switch shipped with the Mac app; the push facts and the phone's card are later slices (A1), and the
+Swift decoders ignore the new fields until the phone's card ships.
 
 ## The rule
 
@@ -177,12 +177,18 @@ only this one.
   when it holds Act now, that is its pinned key and the Act tier the primary's human raised. Revoking or lowering the
   tier ends it at once.
 * **Where it runs.** `device_act_decide` whose `host` is the primary's own name (`Welcome.host`, sent to network peers by
-  a primary that lists `act_decide_v1`) runs on the primary through the **same executor** a satellite runs, over a target
+  a primary that lists `act_decide_v1`; the feature is also listed to a local peer, which is told no name) runs on the primary through the **same executor** a satellite runs, over a target
   whose standing is "holds Act now". The checks, their order and the refusal words are therefore the satellite's, as
   listed in "Checks on an answer" (a decide the executor refuses is final and written to the primary's Device activity as
   `answered_decision`, with the device's name and ids only). The gate is the primary's own: its "Decisions from devices"
   switch, its sensitive tags and its `phi_repos` after `phi_repos_exempt` (`[push]`; the built-in list without a `[push]`
   table). The allowance is the primary executor's own, counted apart from each satellite's.
+* **Reading the state.** A `device_act_status` whose `host` is the primary's own name is answered by the same executor,
+  from its record of the decides it ran (counted and limited as a satellite's are): the state only, as any status read
+  gives it.
+* **A satellite cannot take the primary's name.** A satellite whose record is named like the primary is refused at
+  admission (`unauthorized`, reason `host_name_is_the_primarys`, close 4001) and never entered in the host table: a
+  signed decide for that name would otherwise be the primary's. Re-pair it under another name.
 * **What stays refused.** Send, stop, answer and approve for the primary's own sessions are still refused
   `host_unreachable`: the primary has no host record for itself, and nothing else was agreed. A decide for a **work**
   host is still `egress_metadata`; a decide for a **personal satellite** is forwarded as before.
@@ -203,4 +209,4 @@ only this one.
 
 Install the Mac (satellite) first. An older Mac does not know `device_act_decide`: it refuses it, and the phone is told
 nothing is answerable. A newer Mac with an older phone or app is unchanged: every new field is omitted unless set, and
-the switch is off. The Swift decoders ignore the new fields until the Mac app's switch and the phone's card ship.
+the switch is off. The Mac app's switch has shipped; the Swift decoders still ignore the new fields until the phone's card (A1) ships.

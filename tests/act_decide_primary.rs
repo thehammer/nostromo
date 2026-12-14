@@ -652,6 +652,252 @@ async fn a_decide_for_a_host_name_the_primary_does_not_answer_to_is_host_unreach
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// the primary's own gate, the real one: sensitive and protected focuses
+// ═════════════════════════════════════════════════════════════════════════════
+
+impl Primary {
+    /// The phone is not offered the answer, and a signed answer forced anyway is
+    /// refused `focus_closed` with the decision left open.
+    async fn assert_closed_to_the_phone(&mut self, pending: tokio::task::JoinHandle<Value>) {
+        // The phone may not be sent the card at all (a sensitive focus is
+        // withheld from devices); the Mac app has it, and a phone that knew the
+        // card could still sign for it.
+        let on_app = self
+            .app
+            .next_matching("the decision on the app", is_request)
+            .await;
+        let card = card_of(&on_app).unwrap();
+        assert!(!card.you_may_answer, "the phone is not offered the answer");
+        assert!(!card.devices_may_answer);
+        let msg = self.pick(&card, "a");
+        assert_eq!(self.run(&msg).await, vec![refused(ActRefusal::FocusClosed)]);
+        assert!(self.still_open(&card), "the decision stays open");
+        self.rig
+            .decisions
+            .lock()
+            .unwrap()
+            .answer(&card.request_id, None);
+        Primary::agent_told(pending).await;
+    }
+}
+
+#[tokio::test]
+async fn a_sensitive_focus_is_not_offered_to_the_phone_and_a_forced_answer_is_focus_closed() {
+    let mut p = Primary::new().await;
+    p.rig
+        .session_mgr
+        .lock()
+        .unwrap()
+        .sensitive_tags()
+        .mark_tag(TAG);
+    let pending = p.ask(three());
+    p.assert_closed_to_the_phone(pending).await;
+}
+
+#[tokio::test]
+async fn a_focus_in_a_protected_repository_is_not_offered_and_a_forced_answer_is_focus_closed() {
+    let mut p = Primary::new().await;
+    p.rig
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![focus_json(TAG, "/code/admin-portal")]);
+    let pending = p.ask(three());
+    p.assert_closed_to_the_phone(pending).await;
+}
+
+#[tokio::test]
+async fn the_gate_follows_a_registry_update_without_asking_the_session_manager() {
+    let mut p = Primary::new().await;
+    let pending = p.ask(three());
+    let card = p.phone_card().await;
+    assert!(card.you_may_answer, "an ordinary focus is open");
+
+    // The focus now lives in a protected repository. The session manager's lock
+    // is held by this thread the whole time: a gate that asked it would hang.
+    let mgr = Arc::clone(&p.rig.session_mgr);
+    let mut guard = mgr.lock().unwrap();
+    guard.set_focus_registry(vec![focus_json(TAG, "/code/referral-monitor")]);
+    let msg = p.pick(&card, "a");
+    let id = action_id_of(&msg);
+    p.phone.conn.send(&msg).await;
+    let story = tokio::time::timeout(Duration::from_secs(10), p.phone.story(&id))
+        .await
+        .expect("the gate answers from its snapshot, not from the session manager");
+    drop(guard);
+    assert_eq!(story, vec![refused(ActRefusal::FocusClosed)]);
+    assert!(p.still_open(&card));
+
+    // And back: the focus moves out of it, and the same decision is answerable.
+    p.rig
+        .session_mgr
+        .lock()
+        .unwrap()
+        .set_focus_registry(vec![focus_json(TAG, "/code/blog")]);
+    let msg = p.pick(&card, "b");
+    assert_eq!(p.run(&msg).await, vec![received(), answered(PHONE, "b")]);
+    Primary::agent_told(pending).await;
+}
+
+#[test]
+fn a_decision_raised_while_a_session_stops_does_not_deadlock_the_daemon() {
+    // The session manager takes the decisions lock while it holds its own (a
+    // stopping session cancels its decisions); the registry runs the gate under
+    // its own lock. The gate must therefore never take the manager's.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let p = rt.block_on(Primary::new());
+    let mgr = Arc::clone(&p.rig.session_mgr);
+    let decisions = Arc::clone(&p.rig.decisions);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<&'static str>();
+
+    let stopper = {
+        let (mgr, decisions, done) = (Arc::clone(&mgr), Arc::clone(&decisions), done_tx.clone());
+        std::thread::spawn(move || {
+            for round in 0..20 {
+                let mut m = mgr.lock().unwrap();
+                if round == 0 {
+                    held_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                m.set_focus_registry(vec![focus_json(TAG, "/code/blog")]);
+                decisions.lock().unwrap().cancel_tag(TAG);
+            }
+            done.send("stop").unwrap();
+        })
+    };
+    let asker = {
+        let decisions = Arc::clone(&decisions);
+        std::thread::spawn(move || {
+            held_rx.recv().unwrap();
+            for _ in 0..20 {
+                let mut d = decisions.lock().unwrap();
+                let (id, _rx, _shown) = d.submit(TAG.into(), PROMPT.into(), None, three(), None);
+                d.restamp_active();
+                d.answer(&id, Some("a".into()));
+            }
+            done_tx.send("decide").unwrap();
+        })
+    };
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the daemon deadlocked: the decision gate waits on the session manager");
+    }
+    stopper.join().unwrap();
+    asker.join().unwrap();
+    drop(rt);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// reading the state of the primary's own decides
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn a_status_read_for_the_primarys_own_name_answers_from_its_record() {
+    let mut p = Primary::new().await;
+    let pending = p.ask(three());
+    let card = p.phone_card().await;
+    let msg = p.pick(&card, "b");
+    let id = action_id_of(&msg);
+    assert_eq!(p.run(&msg).await, vec![received(), answered(PHONE, "b")]);
+    Primary::agent_told(pending).await;
+
+    let unknown = fresh_action_id();
+    p.phone
+        .conn
+        .send(&ClientMsg::DeviceActStatus {
+            host: p.host.clone(),
+            action_ids: vec![id.clone(), unknown.clone()],
+        })
+        .await;
+    // The record keeps the state, not who answered or what.
+    assert_eq!(
+        p.phone.story(&id).await,
+        vec![(ActState::Answered, None, None, None)]
+    );
+    assert_eq!(
+        p.phone.until(&unknown, ActState::Unknown).await,
+        vec![(ActState::Unknown, None, None, None)]
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// a satellite cannot take the primary's name
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[tokio::test]
+async fn a_satellite_named_like_the_primary_is_refused_at_admission() {
+    let p = Primary::new().await;
+    let r = p
+        .rig
+        .registry
+        .redeem_with_egress(
+            &p.host,
+            DeviceKind::Satellite,
+            Some(SatelliteAdmin::RevokeOnly),
+            Some(Egress::Personal),
+            None,
+        )
+        .expect("a satellite record");
+    let mut req = format!("ws://127.0.0.1:{}", p.rig.ws_port)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_str(&format!("Bearer {}", r.token)).unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("the upgrade");
+    ws.send(Message::Text(
+        serde_json::to_string(&UplinkFrame::Client {
+            msg: ClientMsg::Hello {
+                capabilities: vec![],
+                client_id: "raw-same-name".into(),
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: None,
+                client_build: None,
+                role: Some(HelloRole::Satellite {
+                    host: p.host.clone(),
+                    egress: Egress::Personal,
+                }),
+            },
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Text(
+        serde_json::to_string(&UplinkFrame::Client {
+            msg: Conn::subscribe(vec![Topic::Devices]),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    let mut refused_with = None;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Text(t) = m {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                let m = if v["msg"].is_object() { &v["msg"] } else { &v };
+                if m["type"] == "unauthorized" {
+                    refused_with = m["reason"].as_str().map(str::to_string);
+                    break;
+                }
+            }
+        }
+    })
+    .await;
+    assert_eq!(refused_with.as_deref(), Some("host_name_is_the_primarys"));
+    assert!(
+        !p.rig.hub.router().is_connected(&p.host),
+        "the satellite is not entered in the host table"
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // Welcome
 // ═════════════════════════════════════════════════════════════════════════════
 
