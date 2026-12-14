@@ -1310,6 +1310,13 @@ pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 /// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
 pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 
+/// The primary answers a decision of its own sessions for an accepted Act
+/// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
+/// each device whether it may (`decision_request.you_may_answer`). The phone
+/// offers answering only against a primary that lists this
+/// (`docs/device-decisions.md`, "On the primary").
+pub const FEATURE_ACT_DECIDE: &str = "act_decide_v1";
+
 /// The primary relays a paired Act device's pictures (`device_act_send.images`).
 /// The phone offers picture controls only against a primary that lists this AND
 /// a chat whose `session_device_gate` carries `images`.
@@ -4052,6 +4059,12 @@ pub enum ServerMsg {
         /// absent from a daemon without `"seq"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq_epoch: Option<u64>,
+        /// The name this primary answers to in a device's signed action (the
+        /// `host` a phone signs a decision of one of this Mac's own sessions
+        /// for). Sent to network peers by a primary that answers such decisions
+        /// (`act_decide_v1`); absent otherwise. Additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Activity(ActivityEvent),
     MotherJobs {
@@ -7730,6 +7743,7 @@ mod tests {
             enabled_agents: None,
             disabled_agents: None,
             seq_epoch: None,
+            host: None,
         };
         let v = serde_json::to_value(&plain).unwrap();
         assert!(
@@ -7745,6 +7759,7 @@ mod tests {
             enabled_agents: None,
             disabled_agents: None,
             seq_epoch: None,
+            host: None,
         };
         round_trip_server(operator.clone());
         assert_eq!(
@@ -10703,6 +10718,7 @@ mod work_wire_tests {
                 enabled_agents: None,
                 disabled_agents: None,
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"features":["work","approvals_v1"],"operator_nonce":"cd34"}"#,
         );
@@ -10719,6 +10735,7 @@ mod work_wire_tests {
                 enabled_agents: Some(vec!["mother".into(), "teri".into()]),
                 disabled_agents: Some(vec!["fred".into(), "perri".into()]),
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"enabled_agents":["mother","teri"],"disabled_agents":["fred","perri"]}"#,
         );
@@ -10735,6 +10752,7 @@ mod work_wire_tests {
                 enabled_agents: None,
                 disabled_agents: Some(vec![]),
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"disabled_agents":[]}"#,
         );

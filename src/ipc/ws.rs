@@ -684,6 +684,7 @@ fn pairing_welcome(hub: &DeviceHub) -> ServerMsg {
         enabled_agents: None,
         disabled_agents: None,
         seq_epoch: None,
+        host: None,
     }
 }
 

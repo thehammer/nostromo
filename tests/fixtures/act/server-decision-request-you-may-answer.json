@@ -1,0 +1,74 @@
+{
+  "may_not_answer": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request"
+  },
+  "own_session": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request",
+    "you_may_answer": true
+  },
+  "satellite_session": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "host": "sample-mac",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "cody-1",
+    "type": "decision_request",
+    "you_may_answer": true
+  },
+  "stays_on_host": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      },
+      {
+        "id": "no",
+        "label": "No"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "stays_on_host": "too_long",
+    "tag": "cody-1",
+    "type": "decision_request"
+  }
+}

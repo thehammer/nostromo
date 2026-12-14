@@ -191,6 +191,8 @@ pub struct Rig {
     pub registry: Arc<DeviceRegistry>,
     pub registry_path: PathBuf,
     pub session_mgr: Arc<Mutex<SessionManager>>,
+    /// The daemon's open decisions, shared with whatever raises them.
+    pub decisions: Arc<Mutex<DecisionRegistry>>,
     pub tmp: TempDir,
     /// What a sessions rig replaced in the process environment, put back when
     /// it drops (while its exclusive lock is still held): `HOME` and the rest
@@ -316,7 +318,7 @@ impl Rig {
             Arc::clone(&hub),
             Arc::clone(&session_mgr),
             perri,
-            decisions,
+            Arc::clone(&decisions),
             limits,
         );
 
@@ -329,6 +331,7 @@ impl Rig {
             registry,
             registry_path,
             session_mgr,
+            decisions,
             tmp,
             saved_env,
             _env: env,

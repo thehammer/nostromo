@@ -6,10 +6,10 @@ This page is the contract: the rule, the wire, the gate order, the card digest, 
 refusals, how a decision ends and the threats. It is the decision-shaped twin of [device-approvals.md](device-approvals.md);
 read that first for the parts the two share (the signed-action envelope, refusal finality, the activity log).
 
-This is the **host side** (the Mac running the session). The primary already forwards a decide to a personal satellite
-today, through the generic act path and with its own checks (the Act key, accepted, shape, signature, the 60 s window and
-the allowance); a refused decide is final there, like a refused approve. Only the primary's own sessions and the primary's
-`you_may_answer` stamp are a later slice (D2), together with the push facts, the Mac app's switch and the phone's card;
+This is the **host side** (the Mac running the session) and the **primary's side** (routing, and answering for its
+own sessions: see "On the primary" below). The primary forwards a decide to a personal satellite through the generic act
+path and with its own checks (the Act key, accepted, shape, signature, the 60 s window and the allowance); a refused
+decide is final there, like a refused approve. The push facts, the Mac app's switch and the phone's card are later slices;
 their decoders ignore the new fields until then.
 
 ## The rule
@@ -167,6 +167,37 @@ names the device.
 * **A free-text channel.** The only things a device can supply are a choice id the request offered, or Dismiss.
 * **A phone with a slow clock.** A signature dated more than 10 s before the request was shown is `clock_skew`.
 * **Leakage.** No log, activity or audit line holds a prompt, detail, label or choice id.
+
+## On the primary
+
+A session on the **primary itself** raises decisions like any other. The primary is a host for this one verb, and
+only this one.
+
+* **Accepted means "holds Act now".** The primary has no acceptance store of its own: a device is accepted on the primary
+  when it holds Act now, that is its pinned key and the Act tier the primary's human raised. Revoking or lowering the
+  tier ends it at once.
+* **Where it runs.** `device_act_decide` whose `host` is the primary's own name (`Welcome.host`, sent to network peers by
+  a primary that lists `act_decide_v1`) runs on the primary through the **same executor** a satellite runs, over a target
+  whose standing is "holds Act now". The checks, their order and the refusal words are therefore the satellite's, as
+  listed in "Checks on an answer" (a decide the executor refuses is final and written to the primary's Device activity as
+  `answered_decision`, with the device's name and ids only). The gate is the primary's own: its "Decisions from devices"
+  switch, its sensitive tags and its `phi_repos` after `phi_repos_exempt` (`[push]`; the built-in list without a `[push]`
+  table). The allowance is the primary executor's own, counted apart from each satellite's.
+* **What stays refused.** Send, stop, answer and approve for the primary's own sessions are still refused
+  `host_unreachable`: the primary has no host record for itself, and nothing else was agreed. A decide for a **work**
+  host is still `egress_metadata`; a decide for a **personal satellite** is forwarded as before.
+* **`you_may_answer`.** In each connection's write step the primary stamps `you_may_answer` on a `decision_request`,
+  for a `Paired` peer only: `device_may_answer_decision(facts, holds_act_now, accepted_by_host, kind)` with the facts on
+  the frame, the device's kind, and the host's acceptance (for a session on the primary: holding Act; for a personal
+  satellite's: that host's last acceptance report). `devices_may_answer` is then cleared. Every other trust (the Mac
+  app, another local process, TCP and routed peers) is sent neither fact.
+* **Staleness.** The stamp is made when the frame is written, and acceptance can change while the request is open
+  (the tier lowered, the host's report replaced, the switch turned off). A stale `true` only ever produces a refusal with
+  its reason when the device answers, never an action: every gate is judged again on the answer.
+* **From a personal satellite.** A satellite's `decision_request` is admitted with `devices_may_answer` only when
+  consistent: never with `stays_on_host`, never from a work host, and never with `you_may_answer` (the primary's alone).
+  An inconsistent frame is refused whole, as the approval facts are. A satellite's `decision_resolved.by_device` is
+  redacted again by the primary (control and format characters stripped; dropped when empty or over 64 characters).
 
 ## Install order and mixed versions
 
