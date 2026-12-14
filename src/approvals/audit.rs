@@ -211,6 +211,11 @@ pub enum Event {
         enabled: bool,
         by: String,
     },
+    /// The "Decisions from devices" switch changed (`by`: `operator_app` or `config`).
+    DeviceDecisionsSwitched {
+        enabled: bool,
+        by: String,
+    },
 }
 
 impl Event {
@@ -232,6 +237,7 @@ impl Event {
             Event::Preview { .. } => "preview",
             Event::DeviceApprovalRefused { .. } => "device_approval_refused",
             Event::DeviceApprovalsSwitched { .. } => "device_approvals_switched",
+            Event::DeviceDecisionsSwitched { .. } => "device_decisions_switched",
         }
     }
 }

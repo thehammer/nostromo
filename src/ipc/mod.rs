@@ -32,6 +32,7 @@ pub mod codec;
 mod control_scan;
 pub mod decisions;
 pub mod device_approvals;
+pub mod device_decisions;
 pub mod device_hub;
 pub mod device_read;
 pub mod device_sharing;

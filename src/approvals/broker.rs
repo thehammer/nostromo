@@ -1939,6 +1939,17 @@ impl ApprovalBroker {
         self.inner.append(e);
     }
 
+    /// Record a change of the "Decisions from devices" switch.
+    pub fn record_device_decisions_switched(&self, enabled: bool, by: &str) {
+        self.inner.append(Entry::new(
+            Event::DeviceDecisionsSwitched {
+                enabled,
+                by: by.to_owned(),
+            },
+            Utc::now(),
+        ));
+    }
+
     /// Record a change of the "Approvals from devices" switch.
     pub fn record_device_approvals_switched(&self, enabled: bool, by: &str) {
         self.inner.append(Entry::new(

@@ -33,6 +33,7 @@ use crate::config::{SatelliteSetup, UplinkTransport};
 use crate::ipc::act::acceptances::{self, AcceptError, AcceptanceStore};
 use crate::ipc::act::activity_log::ActivityLog;
 use crate::ipc::act::attach_view::{self, AttachView, ViewInput};
+use crate::ipc::act::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use crate::ipc::act::executor::{
     ActExecutor, ActTarget, CardView, HeldQuestion, LaterTurn, StopResult,
 };
@@ -923,6 +924,8 @@ pub struct UplinkRelay {
     executor: std::sync::OnceLock<Arc<ActExecutor>>,
     /// The "Approvals from devices" switch (off until the daemon configures it).
     approvals: Mutex<Arc<super::device_approvals::DeviceApprovalsSwitch>>,
+    /// The "Decisions from devices" switch (off until the daemon configures it).
+    decisions: Mutex<Arc<super::device_decisions::DeviceDecisionsSwitch>>,
     /// What the uplink publishes under, for the operator's sharing state.
     facts: std::sync::OnceLock<UplinkFacts>,
     /// Which approval cards each device's attach holds, and since when (see
@@ -1144,6 +1147,7 @@ impl UplinkRelay {
             acceptances: Mutex::new(Acceptances::default()),
             executor: std::sync::OnceLock::new(),
             approvals: Mutex::new(Arc::default()),
+            decisions: Mutex::new(Arc::default()),
             offers: Mutex::new(HashMap::new()),
             attach_seq: std::sync::atomic::AtomicU64::new(0),
             cards_withheld: std::sync::atomic::AtomicU64::new(0),
@@ -1337,6 +1341,19 @@ impl UplinkRelay {
     /// Is the "Approvals from devices" switch on?
     pub fn approvals_enabled(&self) -> bool {
         self.approvals.lock().unwrap().enabled()
+    }
+
+    /// Use the daemon's own "Decisions from devices" switch.
+    pub fn use_decisions_switch(
+        &self,
+        switch: Arc<super::device_decisions::DeviceDecisionsSwitch>,
+    ) {
+        *self.decisions.lock().unwrap() = switch;
+    }
+
+    /// Is the "Decisions from devices" switch on?
+    pub fn decisions_enabled(&self) -> bool {
+        self.decisions.lock().unwrap().enabled()
     }
 
     /// Give a `personal` satellite its acceptance store. A `work` satellite
@@ -2144,6 +2161,12 @@ impl Shared {
     /// The push facts stamped on a shaped frame (see [`stamp_approval_pending`])
     /// and remembered as sent. Any other frame is returned as it is.
     fn stamp(&mut self, msg: ServerMsg) -> ServerMsg {
+        if matches!(msg, ServerMsg::DecisionRequest { .. }) {
+            return match self.relay.upgrade() {
+                Some(relay) => stamp_decision_request(&relay, &self.forwarder, msg),
+                None => crate::ipc::peer::without_push_facts(msg),
+            };
+        }
         let ServerMsg::ApprovalPending { tag, .. } = &msg else {
             return msg;
         };
@@ -2372,6 +2395,20 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         crate::ipc::act::image_staging::SWEEP_EVERY,
         SystemTime::now,
     ));
+    // The decision registry judges "may a device answer this focus" with the same
+    // gate the executor uses (without a device: that is the executor's step).
+    // Weak, so the registry keeps neither the uplink's state nor its relay alive.
+    env.dispatch.install_decision_gate({
+        let shared = Arc::downgrade(&shared);
+        let relay = Arc::downgrade(&env.relay);
+        Arc::new(move |tag: &str| {
+            let (Some(shared), Some(relay)) = (shared.upgrade(), relay.upgrade()) else {
+                return false;
+            };
+            let sh = lock_shared(&shared);
+            focus_decisions_gate(&relay, &sh.forwarder, tag) == DecisionsGate::Open
+        })
+    });
     let target = Arc::new(SatelliteTarget {
         relay: Arc::downgrade(&env.relay),
         shared: Arc::clone(&shared),
@@ -3346,6 +3383,21 @@ impl ActTarget for SatelliteTarget {
         gate
     }
 
+    fn decision_gate(&self, tag: &str, device_id: &str) -> DecisionsGate {
+        let Some(relay) = self.relay.upgrade() else {
+            return DecisionsGate::FocusClosed;
+        };
+        // The registry is read before the lock, as everywhere else.
+        let registry = self.dispatch.focus_registry();
+        let mut sh = self.shared.lock().unwrap();
+        sh.forwarder.refresh_registry(&registry);
+        decision_gate(&relay, &sh.forwarder, tag, device_id)
+    }
+
+    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
+        self.dispatch.decide_from_device(req)
+    }
+
     fn offered_since(&self, tag: &str, device_id: &str, card_id: &str) -> Option<u64> {
         self.relay
             .upgrade()?
@@ -3833,6 +3885,112 @@ pub(crate) fn focus_approvals_open(
     ApprovalsGate::Open
 }
 
+/// Where `tag`'s open decisions stand for device `device_id` on this Mac, in
+/// order. The **one** function both the facts stamped on a decision and the
+/// executor's decide use, so a decision is called answerable exactly when an
+/// answer would be taken:
+/// 1. this satellite is personal, and the "Decisions from devices" switch is on
+///    (else `switched_off`);
+/// 2. the device is accepted here now under its current key (else `not_accepted`);
+/// 3. the focus is not sensitive (`SensitiveTags::tag_is_sensitive`);
+/// 4. the focus is shareable after `phi_repos_exempt`
+///    (`PhiScope::tag_is_shareable`).
+///
+/// Steps 3 and 4 failing is `focus_closed`. Steps 1, 3 and 4 are
+/// [`focus_decisions_gate`]; this function is that one with step 2 in its place.
+pub(crate) fn decision_gate(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    tag: &str,
+    device_id: &str,
+) -> DecisionsGate {
+    let focus = focus_decisions_gate(relay, forwarder, tag);
+    if !forwarder.is_personal() || focus == DecisionsGate::SwitchedOff {
+        return focus;
+    }
+    if !matches!(
+        relay.standing(device_id),
+        acceptances::Standing::Accepted { .. }
+    ) {
+        return DecisionsGate::NotAccepted;
+    }
+    focus
+}
+
+/// The part of [`decision_gate`] that does not depend on the device (steps 1, 3
+/// and 4): `open` when a device this Mac accepts could answer `tag`'s decisions.
+pub(crate) fn focus_decisions_gate(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    tag: &str,
+) -> DecisionsGate {
+    if !forwarder.is_personal() {
+        return DecisionsGate::FocusClosed;
+    }
+    if !relay.decisions_enabled() {
+        return DecisionsGate::SwitchedOff;
+    }
+    // A session a network peer drove is closed too, as it is to approval cards.
+    if forwarder.tags().tag_is_sensitive(tag)
+        || forwarder.is_network_driven(tag)
+        || !forwarder.phi().tag_is_shareable(tag)
+    {
+        return DecisionsGate::FocusClosed;
+    }
+    DecisionsGate::Open
+}
+
+/// Stamp `devices_may_answer` on the uplink copy of a `decision_request`, after
+/// the forwarder shaped it (which clears it for every trust): true only for a
+/// personal satellite whose gate is open and whose content does not keep the
+/// decision on the Mac. `stays_on_host` was stamped from the content; it stays.
+/// Any other frame is returned unchanged.
+pub(crate) fn stamp_decision_request(
+    relay: &UplinkRelay,
+    forwarder: &Forwarder,
+    msg: ServerMsg,
+) -> ServerMsg {
+    let ServerMsg::DecisionRequest {
+        tag,
+        request_id,
+        prompt,
+        detail,
+        choices,
+        context_pane_id,
+        host,
+        deadline,
+        agent_class,
+        operator_presence,
+        repo,
+        repo_owner,
+        stays_on_host,
+        ..
+    } = msg
+    else {
+        return msg;
+    };
+    let open = forwarder.is_personal()
+        && stays_on_host.is_none()
+        && focus_decisions_gate(relay, forwarder, &tag) == DecisionsGate::Open;
+    ServerMsg::DecisionRequest {
+        tag,
+        request_id,
+        prompt,
+        detail,
+        choices,
+        context_pane_id,
+        host,
+        deadline,
+        agent_class,
+        operator_presence,
+        repo,
+        repo_owner,
+        devices_may_answer: open,
+        stays_on_host,
+        you_may_answer: false,
+    }
+}
+
 /// The closed facts a personal satellite stamps on the uplink copy of
 /// `approval_pending` besides `devices_may_answer`: the asking agent from the
 /// fixed set and the focus's GitHub repository, read locally (never the
@@ -4233,6 +4391,10 @@ fn after(msg: &ServerMsg, delivery: Delivery) -> AfterDelivery {
 #[cfg(test)]
 #[path = "uplink_push_facts_tests.rs"]
 mod push_facts_tests;
+
+#[cfg(test)]
+#[path = "uplink_decision_gate_tests.rs"]
+mod decision_gate_tests;
 
 #[cfg(test)]
 mod tests {

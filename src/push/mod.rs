@@ -1751,6 +1751,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
     }
 
@@ -1783,6 +1786,7 @@ mod tests {
                 resolution: crate::ipc::protocol::DecisionResolution::Answered,
                 choice_id: None,
                 host: None,
+                by_device: None,
             },
             Utc::now(),
         );

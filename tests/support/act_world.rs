@@ -99,6 +99,8 @@ struct Sat {
     session_mgr: Arc<Mutex<SessionManager>>,
     /// The satellite's approval broker: what a held request is, as the Mac sees it.
     broker: ApprovalBroker,
+    /// The satellite's open decisions (`nostromo.ask_decision`).
+    decisions: Arc<Mutex<DecisionRegistry>>,
     tmp: TempDir,
 }
 
@@ -201,13 +203,14 @@ fn start_with(
         tmp.path().join("tag-key"),
         Arc::clone(&session_mgr),
         perri,
-        decisions,
+        Arc::clone(&decisions),
     );
     Sat {
         server,
         socket,
         session_mgr,
         broker,
+        decisions,
         tmp,
     }
 }
@@ -1071,7 +1074,8 @@ fn action_id_of(msg: &ClientMsg) -> String {
         ClientMsg::DeviceActSend { proof, .. }
         | ClientMsg::DeviceActStop { proof, .. }
         | ClientMsg::DeviceActAnswer { proof, .. }
-        | ClientMsg::DeviceActApprove { proof, .. } => proof.action_id.clone(),
+        | ClientMsg::DeviceActApprove { proof, .. }
+        | ClientMsg::DeviceActDecide { proof, .. } => proof.action_id.clone(),
         other => panic!("not an action: {other:?}"),
     }
 }

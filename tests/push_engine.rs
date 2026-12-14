@@ -463,6 +463,9 @@ fn decision_frame_for(
         operator_presence: presence,
         repo: Some(repo.into()),
         repo_owner: Some(owner.into()),
+        devices_may_answer: false,
+        stays_on_host: None,
+        you_may_answer: false,
     }
 }
 
@@ -473,6 +476,7 @@ fn resolved_frame(host: Option<&str>, id: &str) -> ServerMsg {
         resolution: DecisionResolution::Answered,
         choice_id: Some("c0".into()),
         host: host.map(str::to_string),
+        by_device: None,
     }
 }
 

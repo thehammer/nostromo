@@ -1140,7 +1140,9 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // device that asked, which makes its own Act checks.
         ServerMsg::SessionApprovalCard { tag, .. } => ServerClass::ActCard(tag),
         // The Mac's "Approvals from devices" switch: the operator app's alone.
-        ServerMsg::DeviceApprovalsState { .. } => ServerClass::LocalOnly,
+        ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
+            ServerClass::LocalOnly
+        }
         // How many permission requests a focus has held for a human: the count
         // and nothing else. A network peer gets it for a non-sensitive focus only.
         ServerMsg::ApprovalPending { tag, .. } => ServerClass::Focus(tag),
@@ -1573,7 +1575,8 @@ pub fn without_run_facts(msg: ServerMsg) -> ServerMsg {
 
 /// An `approval_pending` without the four facts a personal satellite stamps for
 /// the primary's push engine (device approvals slice 2): rebuilt with them
-/// `false`/`None`. Every other frame is returned as it is. Only the in-process
+/// `false`/`None`; a `decision_request` without `devices_may_answer` and
+/// `you_may_answer`. Every other frame is returned as it is. Only the in-process
 /// push engine, which reads the broadcast channel, ever sees the facts.
 pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
     match msg {
@@ -1587,6 +1590,40 @@ pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
             agent_class: None,
             repo: None,
             repo_owner: None,
+        },
+        // A decision's host-side facts: only the in-process push engine and the
+        // primary's own routing read them, never a peer.
+        ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            stays_on_host,
+            ..
+        } => ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            devices_may_answer: false,
+            stays_on_host,
+            you_may_answer: false,
         },
         other => other,
     }
@@ -1869,6 +1906,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An Allow once / Deny of a held tool-permission prompt is a signed
         // action too: checked on the primary, then by the satellite.
         | ClientMsg::DeviceActApprove { .. }
+        // A device's answer to an open decision: signed, checked on the primary
+        // and again by the satellite.
+        | ClientMsg::DeviceActDecide { .. }
         // A phone's signed request for a watch pairing code: the same hook, for
         // a `Paired` peer that holds Act only.
         | ClientMsg::DeviceActPairWatch { .. }
@@ -1877,6 +1917,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // The "Approvals from devices" switch: the same.
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        // The "Decisions from devices" switch: the same.
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         // Device sharing: the operator app's alone; no network peer may ask or change it.
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
@@ -1973,10 +2016,13 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -2231,7 +2277,9 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
         // The approval count carries a tag and a number (only a non-sensitive
         // focus's reaches here; see `classify_server_msg`); the push facts a
         // satellite stamped for the primary's engine are removed.
-        ServerMsg::ApprovalPending { .. } => without_push_facts(msg),
+        ServerMsg::ApprovalPending { .. } | ServerMsg::DecisionRequest { .. } => {
+            without_push_facts(msg)
+        }
         // What a model state says beyond the model itself is not for the LAN:
         // Bishop's budget posture, and who asked for the last change.
         ServerMsg::SessionModelState(mut state) => {
@@ -2582,6 +2630,85 @@ mod tests {
             Peer::OperatorApp => outbound(PeerTrust::OperatorApp, msg, tags),
             Peer::LocalOther => outbound(PeerTrust::LocalOther, msg, tags),
         }
+    }
+
+    fn decision_with_facts() -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: "cody-1".into(),
+            request_id: "r".into(),
+            prompt: "p".into(),
+            detail: None,
+            choices: vec![],
+            context_pane_id: None,
+            host: None,
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer: true,
+            stays_on_host: Some(crate::ipc::protocol::DecisionStay::TooLong),
+            you_may_answer: true,
+        }
+    }
+
+    #[test]
+    fn who_may_answer_a_decision_reaches_no_peer_at_any_trust() {
+        let tags = SensitiveTags::in_memory();
+        for peer in [
+            Peer::PairedDevice,
+            Peer::RoutedReadOnSatellite,
+            Peer::PersonalSatellitePublish,
+            Peer::WorkSatellitePublish,
+            Peer::SatelliteUplinkReceiver,
+            Peer::UnauthenticatedTcp,
+            Peer::OperatorApp,
+            Peer::LocalOther,
+        ] {
+            let Some(shown) = shown_to(peer, decision_with_facts(), &tags) else {
+                continue;
+            };
+            let ServerMsg::DecisionRequest {
+                devices_may_answer,
+                you_may_answer,
+                stays_on_host,
+                ..
+            } = shown
+            else {
+                panic!("{peer:?}: not a decision request");
+            };
+            assert!(!devices_may_answer, "{peer:?} was told devices_may_answer");
+            assert!(!you_may_answer, "{peer:?} was told you_may_answer");
+            // The reason the card stays on the Mac is for every peer that is shown the
+            // card (a work host's metadata frame has no card, so says nothing).
+            if !matches!(peer, Peer::WorkSatellitePublish) {
+                assert_eq!(
+                    stays_on_host,
+                    Some(crate::ipc::protocol::DecisionStay::TooLong),
+                    "{peer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_push_facts_clears_the_decision_facts_and_keeps_the_rest() {
+        let ServerMsg::DecisionRequest {
+            devices_may_answer,
+            you_may_answer,
+            stays_on_host,
+            prompt,
+            ..
+        } = without_push_facts(decision_with_facts())
+        else {
+            panic!("a decision request");
+        };
+        assert!(!devices_may_answer && !you_may_answer);
+        assert_eq!(
+            stays_on_host,
+            Some(crate::ipc::protocol::DecisionStay::TooLong)
+        );
+        assert_eq!(prompt, "p");
     }
 
     #[test]
@@ -3802,6 +3929,26 @@ mod tests {
             ClientMsg::DeviceApprovalsGet {
                 request_id: "r".into(),
             },
+            ClientMsg::DeviceActDecide {
+                host: "h".into(),
+                tag: "t".into(),
+                request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+                card_digest: "d".repeat(43),
+                answer: crate::ipc::protocol::DeviceDecisionAnswer::Dismiss,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceDecisionsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceDecisionsGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -4091,7 +4238,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 139;
+    const CLIENT_MSG_VARIANTS: usize = 142;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4232,6 +4379,9 @@ mod tests {
             ClientMsg::KeepAwakeGet { .. } => 130,
             ClientMsg::KeepAwakeSet { .. } => 131,
             ClientMsg::DeviceActApprove { .. } => 132,
+            ClientMsg::DeviceActDecide { .. } => 139,
+            ClientMsg::DeviceDecisionsSet { .. } => 140,
+            ClientMsg::DeviceDecisionsGet { .. } => 141,
             ClientMsg::DeviceApprovalsSet { .. } => 133,
             ClientMsg::DeviceApprovalsGet { .. } => 134,
             ClientMsg::DeviceActPairWatch { .. } => 135,
@@ -4299,8 +4449,9 @@ mod tests {
         // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
         // 137 with `DeviceRotateToken` (TLS token rotation).
         // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
-        assert_eq!(CLIENT_MSG_VARIANTS, 139);
-        assert_eq!(every_client_msg().len(), 139);
+        // 142 with `DeviceActDecide` and the decisions switch's two verbs.
+        assert_eq!(CLIENT_MSG_VARIANTS, 142);
+        assert_eq!(every_client_msg().len(), 142);
     }
 
     #[test]
@@ -4391,7 +4542,7 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActDecide", "DeviceActPairWatch"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

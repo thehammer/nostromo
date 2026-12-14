@@ -120,6 +120,9 @@ impl Env {
             operator_presence: Some(Presence::Active),
             repo: Some(repo.into()),
             repo_owner: Some(owner.into()),
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         });
         // The engine ingests the broadcast on its own task: wait until the phone lists it.
         for _ in 0..200 {

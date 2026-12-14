@@ -33,15 +33,45 @@
 //! resolution, and holds what Hudson has no part in: which connections are
 //! operators, and their presence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, oneshot};
 use uuid::Uuid;
 
 use chrono::{DateTime, Utc};
 
-use crate::ipc::protocol::{DecisionChoice, DecisionResolution, ServerMsg};
+use crate::ipc::act::decide::{
+    decision_card_digest, stays_on_host, DecisionFacts, DeviceDecide, DeviceDecideResult,
+};
+use crate::ipc::protocol::{DecisionChoice, DecisionResolution, DeviceDecisionAnswer, ServerMsg};
 use crate::push::wire::{AgentClass, Presence};
+
+/// How long a decision's ending is remembered, to tell a late device who won.
+pub const ENDINGS_TTL: Duration = Duration::from_secs(10 * 60);
+/// The most endings remembered.
+pub const ENDINGS_CAP: usize = 256;
+/// How far before a decision was shown a device's signature may be dated.
+pub const SIGNED_BEFORE_SHOWN_SKEW_MS: u64 = 10_000;
+
+/// Whether devices on this Mac may answer decisions on a focus: the switch is on,
+/// and the focus is neither sensitive nor protected. Installed by the daemon that
+/// has the rest of the gate.
+pub type DeviceGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type MonoClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// How one decision ended, and who ended it.
+#[derive(Debug, Clone)]
+struct Ending {
+    tag: String,
+    resolution: DecisionResolution,
+    choice: Option<String>,
+    /// The device's name; `None`: the Mac itself, or nobody (a timeout).
+    by: Option<String>,
+    at: Instant,
+}
 
 /// What the originating daemon knows about a decision besides its prompt (W13):
 /// closed-vocabulary facts for the push engine. Never the agent's own name.
@@ -125,6 +155,16 @@ pub struct DecisionRegistry {
     /// done. `None` in tests / any context that never wires a sender; every
     /// notification method below treats that as a pure no-op, never a panic.
     broadcast: Option<broadcast::Sender<ServerMsg>>,
+    /// Whether devices may answer on a focus (see [`DeviceGate`]); `None`: no.
+    device_gate: Option<DeviceGate>,
+    /// How each recent decision ended, by request id (kept [`ENDINGS_TTL`],
+    /// at most [`ENDINGS_CAP`]), oldest first in `ending_order`.
+    endings: HashMap<String, Ending>,
+    ending_order: VecDeque<String>,
+    /// When (wall-clock ms) each active request was shown, by request id.
+    shown_ms: HashMap<String, i64>,
+    mono: Option<MonoClock>,
+    wall: Option<WallClock>,
 }
 
 impl DecisionRegistry {
@@ -139,6 +179,31 @@ impl DecisionRegistry {
     /// first), not a constructor argument.
     pub fn configure_broadcast(&mut self, tx: broadcast::Sender<ServerMsg>) {
         self.broadcast = Some(tx);
+    }
+
+    /// Install the gate devices' answers and the facts stamped on a decision use.
+    pub fn configure_device_gate(&mut self, gate: DeviceGate) {
+        self.device_gate = Some(gate);
+    }
+
+    /// Use these clocks (tests inject theirs): monotonic, and wall-clock ms.
+    pub fn configure_clocks(
+        &mut self,
+        mono: Arc<dyn Fn() -> Instant + Send + Sync>,
+        wall_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) {
+        self.mono = Some(mono);
+        self.wall = Some(wall_ms);
+    }
+
+    fn now(&self) -> Instant {
+        self.mono.as_ref().map_or_else(Instant::now, |f| f())
+    }
+
+    fn wall_ms(&self) -> i64 {
+        self.wall
+            .as_ref()
+            .map_or_else(|| Utc::now().timestamp_millis(), |f| f())
     }
 
     /// Whether this is the first refused answer for `request_id` while it is
@@ -205,17 +270,23 @@ impl DecisionRegistry {
             choices,
             context_pane_id,
             host: None,
-            deadline: meta.deadline,
+            deadline: meta.deadline.map(to_whole_millis),
             agent_class: meta.agent_class,
             operator_presence: None,
             repo: meta.repo,
             repo_owner: meta.repo_owner,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         };
 
         // A request that waits is held as built and stamped when it is
         // promoted; one that is active at once is stamped now.
         let active_now = self.asks.open_id(&tag).is_none();
         let msg = if active_now { self.stamped(msg) } else { msg };
+        if active_now {
+            self.shown_ms.insert(request_id.clone(), self.wall_ms());
+        }
         self.replies.insert(request_id.clone(), reply);
         self.asks.submit(&request_id, &tag, choice_ids, msg.clone());
         (request_id, rx, active_now.then_some(msg))
@@ -232,7 +303,7 @@ impl DecisionRegistry {
         use hudson_core::ask::Answered;
         match self.asks.answer(request_id, choice_id.as_deref()) {
             Answered::Resolved { resolution, next } => {
-                self.deliver(resolution);
+                self.deliver(resolution, None);
                 AnswerOutcome::Answered {
                     promoted: self.promoted(next).map(Box::new),
                 }
@@ -251,7 +322,7 @@ impl DecisionRegistry {
     /// arrived in the small window between the timeout firing and this call.
     pub fn timeout_request(&mut self, request_id: &str) -> Option<ServerMsg> {
         let (resolution, next) = self.asks.time_out(request_id)?;
-        self.deliver(resolution);
+        self.deliver(resolution, None);
         self.promoted(next)
     }
 
@@ -263,7 +334,7 @@ impl DecisionRegistry {
     /// broadcast it. A no-op (`None`) if `request_id` is already resolved.
     pub fn withdraw(&mut self, request_id: &str) -> Option<ServerMsg> {
         let (resolution, next) = self.asks.withdraw(request_id)?;
-        self.deliver(resolution);
+        self.deliver(resolution, None);
         self.promoted(next)
     }
 
@@ -273,15 +344,168 @@ impl DecisionRegistry {
     /// tag's queue is drained entirely, not advanced.
     pub fn cancel_tag(&mut self, tag: &str) {
         for resolution in self.asks.cancel_surface(tag) {
-            self.deliver(resolution);
+            self.deliver(resolution, None);
         }
+    }
+
+    /// A device's signed answer to the open request `d.request_id`. Decided
+    /// atomically, under the lock the caller holds, from the stored request
+    /// itself, in order: no open request (the endings ring says who won, or that
+    /// it timed out, else `NotPending`); a request of another focus; a digest that
+    /// differs from the stored request's; a request that stays on the Mac; a
+    /// choice that was not offered (the request stays open); a signature dated
+    /// before the request was shown; then the existing answer path resolves it,
+    /// so promotion and broadcast behave as for the Mac's own answer.
+    pub fn answer_from_device(&mut self, d: &DeviceDecide<'_>) -> DeviceDecideResult {
+        let Some(stored) = self.asks.open_request_mut(d.request_id).cloned() else {
+            return self.ended(d.tag, d.request_id);
+        };
+        let ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            deadline,
+            ..
+        } = &stored
+        else {
+            return DeviceDecideResult::NotPending;
+        };
+        if tag != d.tag {
+            return DeviceDecideResult::WrongTag;
+        }
+        let digest = decision_card_digest(
+            request_id,
+            deadline.map(|t| t.timestamp_millis()),
+            prompt,
+            detail.as_deref(),
+            choices,
+        );
+        if digest != d.card_digest {
+            return DeviceDecideResult::RequestChanged;
+        }
+        if stays_on_host(prompt, detail.as_deref(), choices).is_some() {
+            return DeviceDecideResult::NotAnswerable;
+        }
+        let choice = match d.answer {
+            DeviceDecisionAnswer::Choice { choice_id } => {
+                if !choices.iter().any(|c| &c.id == choice_id) {
+                    return DeviceDecideResult::Malformed;
+                }
+                Some(choice_id.as_str())
+            }
+            DeviceDecisionAnswer::Dismiss => None,
+            DeviceDecisionAnswer::Unknown => return DeviceDecideResult::Malformed,
+        };
+        let shown = self.shown_ms.get(d.request_id).copied().unwrap_or(0).max(0) as u64;
+        if d.signed_at_ms.saturating_add(SIGNED_BEFORE_SHOWN_SKEW_MS) < shown {
+            return DeviceDecideResult::ClockSkew;
+        }
+        use hudson_core::ask::Answered;
+        match self.asks.answer(d.request_id, choice) {
+            Answered::Resolved { resolution, next } => {
+                self.deliver(resolution, Some(d.device_name.to_string()));
+                // The next queued request is shown now, as it would be after
+                // the Mac's own answer; nobody is waiting to broadcast it.
+                if let (Some(msg), Some(tx)) = (self.promoted(next), &self.broadcast) {
+                    let _ = tx.send(msg);
+                }
+                DeviceDecideResult::Applied
+            }
+            Answered::UnknownChoice => DeviceDecideResult::Malformed,
+            Answered::AlreadyResolved | Answered::Unknown => self.ended(d.tag, d.request_id),
+        }
+    }
+
+    /// What the endings ring says of a request that is not open.
+    fn ended(&mut self, tag: &str, request_id: &str) -> DeviceDecideResult {
+        self.prune_endings();
+        match self.endings.get(request_id).filter(|e| e.tag == tag) {
+            Some(e) => match e.resolution {
+                DecisionResolution::Answered | DecisionResolution::Dismissed => {
+                    DeviceDecideResult::AnsweredElsewhere {
+                        by: e.by.clone(),
+                        choice: e.choice.clone(),
+                    }
+                }
+                DecisionResolution::Timeout => DeviceDecideResult::TimedOut,
+                DecisionResolution::Cancelled => DeviceDecideResult::NotPending,
+            },
+            None => DeviceDecideResult::NotPending,
+        }
+    }
+
+    fn prune_endings(&mut self) {
+        let now = self.now();
+        while let Some(id) = self.ending_order.front() {
+            let expired = self
+                .endings
+                .get(id)
+                .is_none_or(|e| now.saturating_duration_since(e.at) >= ENDINGS_TTL);
+            if !expired && self.ending_order.len() <= ENDINGS_CAP {
+                break;
+            }
+            if let Some(id) = self.ending_order.pop_front() {
+                self.endings.remove(&id);
+            }
+        }
+    }
+
+    fn record_ending(&mut self, resolution: &hudson_core::ask::Resolution, by: Option<String>) {
+        let (how, choice) = outcome_parts(&resolution.outcome);
+        let at = self.now();
+        self.endings.insert(
+            resolution.id.clone(),
+            Ending {
+                tag: resolution.surface.clone(),
+                resolution: how,
+                choice,
+                by,
+                at,
+            },
+        );
+        self.ending_order.push_back(resolution.id.clone());
+        self.prune_endings();
+    }
+
+    /// What the host knows of `tag`'s open decision for the one rule on who may
+    /// answer it ([`crate::ipc::act::decide::device_may_answer_decision`]): the
+    /// gate's word on the focus and the content's, from the stored request.
+    pub fn facts_for(&mut self, tag: &str) -> DecisionFacts {
+        let may_answer = self.device_gate.as_ref().is_some_and(|g| g(tag));
+        let stays = self
+            .asks
+            .open_id(tag)
+            .map(str::to_string)
+            .and_then(|id| self.asks.open_request_mut(&id).map(|m| content_stay(m)))
+            .flatten();
+        DecisionFacts {
+            may_answer,
+            stays_on_host: stays,
+        }
+    }
+
+    /// Every active request with its facts judged again (the switch changed):
+    /// the frames to broadcast.
+    pub fn restamp_active(&mut self) -> Vec<ServerMsg> {
+        let gate = self.device_gate.clone();
+        self.asks
+            .open_requests_mut()
+            .map(|msg| {
+                stamp_facts(msg, gate.as_ref());
+                msg.clone()
+            })
+            .collect()
     }
 
     /// One request's end: announce it, then tell whoever was waiting. The
     /// announcement goes first so a client never learns the answer after the
     /// agent has already acted on it.
-    fn deliver(&mut self, resolution: hudson_core::ask::Resolution) {
-        self.notify_resolved(&resolution.surface, &resolution.id, &resolution.outcome);
+    fn deliver(&mut self, resolution: hudson_core::ask::Resolution, by: Option<String>) {
+        self.shown_ms.remove(&resolution.id);
+        self.record_ending(&resolution, by.clone());
+        self.notify_resolved(&resolution.surface, &resolution.id, &resolution.outcome, by);
         if let Some(reply) = self.replies.remove(&resolution.id) {
             let _ = reply.send(resolution.outcome);
         }
@@ -292,6 +516,7 @@ impl DecisionRegistry {
     fn promoted(&mut self, next: Option<hudson_core::ask::Opened<ServerMsg>>) -> Option<ServerMsg> {
         let next = next?;
         let msg = self.stamped(next.request);
+        self.shown_ms.insert(next.id.clone(), self.wall_ms());
         if let Some(held) = self.asks.open_request_mut(&next.id) {
             *held = msg.clone();
         }
@@ -305,20 +530,22 @@ impl DecisionRegistry {
     /// working exactly as before. `choice_id` is populated only for
     /// `DecisionOutcome::Answered`, matching `DecisionResolved`'s wire
     /// convention.
-    fn notify_resolved(&self, tag: &str, request_id: &str, outcome: &DecisionOutcome) {
+    fn notify_resolved(
+        &self,
+        tag: &str,
+        request_id: &str,
+        outcome: &DecisionOutcome,
+        by_device: Option<String>,
+    ) {
         let Some(tx) = &self.broadcast else { return };
-        let (resolution, choice_id) = match outcome {
-            DecisionOutcome::Answered(id) => (DecisionResolution::Answered, Some(id.clone())),
-            DecisionOutcome::Dismissed => (DecisionResolution::Dismissed, None),
-            DecisionOutcome::TimedOut => (DecisionResolution::Timeout, None),
-            DecisionOutcome::Cancelled => (DecisionResolution::Cancelled, None),
-        };
+        let (resolution, choice_id) = outcome_parts(outcome);
         let _ = tx.send(ServerMsg::DecisionResolved {
             tag: tag.to_string(),
             request_id: request_id.to_string(),
             resolution,
             choice_id,
             host: None,
+            by_device,
         });
     }
 
@@ -404,7 +631,9 @@ impl DecisionRegistry {
 
     /// A request about to be broadcast, with the presence as it stands.
     fn stamped(&self, msg: ServerMsg) -> ServerMsg {
-        stamp_presence(msg, self.combined_presence())
+        let mut msg = stamp_presence(msg, self.combined_presence());
+        stamp_facts(&mut msg, self.device_gate.as_ref());
+        msg
     }
 
     // ── test/diagnostic visibility ────────────────────────────────────────────
@@ -422,6 +651,56 @@ impl DecisionRegistry {
     /// How many requests are currently queued (not yet broadcast) for `tag`.
     pub fn queued_count(&self, tag: &str) -> usize {
         self.asks.waiting_count(tag)
+    }
+}
+
+/// How an outcome is told on the wire, and the choice id an answer carries.
+/// A deadline cut to whole milliseconds. The wire carries exactly `.mmmZ` and the
+/// card digest hashes the same millisecond value, so a phone that reads the
+/// string back derives the digest the host holds.
+fn to_whole_millis(t: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(t.timestamp_millis()).unwrap_or(t)
+}
+
+fn outcome_parts(outcome: &DecisionOutcome) -> (DecisionResolution, Option<String>) {
+    match outcome {
+        DecisionOutcome::Answered(id) => (DecisionResolution::Answered, Some(id.clone())),
+        DecisionOutcome::Dismissed => (DecisionResolution::Dismissed, None),
+        DecisionOutcome::TimedOut => (DecisionResolution::Timeout, None),
+        DecisionOutcome::Cancelled => (DecisionResolution::Cancelled, None),
+    }
+}
+
+/// Why the content of a `DecisionRequest` keeps it on the Mac, if it does.
+fn content_stay(msg: &ServerMsg) -> Option<crate::ipc::protocol::DecisionStay> {
+    let ServerMsg::DecisionRequest {
+        prompt,
+        detail,
+        choices,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    stays_on_host(prompt, detail.as_deref(), choices)
+}
+
+/// Stamp the host's facts on a `DecisionRequest`: why it stays on the Mac, and
+/// whether devices may answer it (the gate allows the focus and nothing in the
+/// content keeps it). `you_may_answer` is the primary's alone: cleared here.
+fn stamp_facts(msg: &mut ServerMsg, gate: Option<&DeviceGate>) {
+    let stays = content_stay(msg);
+    if let ServerMsg::DecisionRequest {
+        tag,
+        devices_may_answer,
+        stays_on_host,
+        you_may_answer,
+        ..
+    } = msg
+    {
+        *stays_on_host = stays;
+        *devices_may_answer = stays.is_none() && gate.is_some_and(|g| g(tag));
+        *you_may_answer = false;
     }
 }
 
@@ -1723,5 +2002,1196 @@ mod push_tests {
         r.remove_operator("app");
         r.drop_presence("app");
         assert!(!r.has_operator_for(false) && !r.has_operator_for(true));
+    }
+}
+
+/// A device's signed answer to an open decision (`answer_from_device`): the
+/// ordered checks, who wins a race, how a decision's ending is remembered, and the
+/// facts the registry stamps on what it shows (`docs/device-decisions.md`).
+#[cfg(test)]
+mod device_answer_tests {
+    use super::*;
+    use crate::ipc::act::decide::device_may_answer_decision;
+    use crate::ipc::devices::DeviceKind;
+    use crate::ipc::protocol::DecisionStay;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Mutex;
+
+    const TAG: &str = "focus-a";
+    const PHONE: &str = "Rivera iPhone";
+    const IPAD: &str = "Rivera iPad";
+    /// When the first request is shown, in wall-clock ms.
+    const T0: i64 = 1_800_000_000_000;
+
+    fn choice(id: &str, label: &str) -> DecisionChoice {
+        DecisionChoice {
+            id: id.into(),
+            label: label.into(),
+            detail: None,
+            is_default: false,
+        }
+    }
+
+    fn two() -> Vec<DecisionChoice> {
+        vec![choice("approve", "Approve"), choice("reject", "Reject")]
+    }
+
+    fn many(n: usize) -> Vec<DecisionChoice> {
+        (0..n).map(|i| choice(&format!("c{i}"), "Option")).collect()
+    }
+
+    fn pick(id: &str) -> DeviceDecisionAnswer {
+        DeviceDecisionAnswer::Choice {
+            choice_id: id.into(),
+        }
+    }
+
+    /// Wall-clock and monotonic clocks a test moves by hand.
+    #[derive(Clone)]
+    struct Clocks {
+        wall: Arc<AtomicI64>,
+        base: Instant,
+        ahead: Arc<Mutex<Duration>>,
+    }
+
+    impl Clocks {
+        fn advance(&self, by: Duration) {
+            *self.ahead.lock().unwrap() += by;
+            self.wall.fetch_add(by.as_millis() as i64, Ordering::SeqCst);
+        }
+
+        fn wall_ms(&self) -> u64 {
+            self.wall.load(Ordering::SeqCst) as u64
+        }
+    }
+
+    fn registry() -> (DecisionRegistry, Clocks) {
+        let clocks = Clocks {
+            wall: Arc::new(AtomicI64::new(T0)),
+            base: Instant::now(),
+            ahead: Arc::new(Mutex::new(Duration::ZERO)),
+        };
+        let mut r = DecisionRegistry::new();
+        let c = clocks.clone();
+        let w = clocks.clone();
+        r.configure_clocks(
+            Arc::new(move || c.base + *c.ahead.lock().unwrap()),
+            Arc::new(move || w.wall.load(Ordering::SeqCst)),
+        );
+        (r, clocks)
+    }
+
+    /// A raised, shown request: its id, the frame as shown, and the asker's end.
+    struct Raised {
+        id: String,
+        msg: ServerMsg,
+        rx: oneshot::Receiver<DecisionOutcome>,
+    }
+
+    fn raise_with(
+        r: &mut DecisionRegistry,
+        tag: &str,
+        prompt: &str,
+        detail: Option<&str>,
+        choices: Vec<DecisionChoice>,
+        meta: DecisionMeta,
+    ) -> Raised {
+        let (id, rx, shown) = r.submit_with(
+            tag.into(),
+            prompt.into(),
+            detail.map(str::to_string),
+            choices,
+            None,
+            meta,
+        );
+        Raised {
+            id,
+            msg: shown.expect("the request is shown at once"),
+            rx,
+        }
+    }
+
+    fn raise(r: &mut DecisionRegistry, tag: &str, choices: Vec<DecisionChoice>) -> Raised {
+        raise_with(r, tag, "Which one?", None, choices, DecisionMeta::default())
+    }
+
+    /// The digest of the card as the request frame shows it.
+    fn digest_of(msg: &ServerMsg) -> String {
+        match msg {
+            ServerMsg::DecisionRequest {
+                request_id,
+                deadline,
+                prompt,
+                detail,
+                choices,
+                ..
+            } => decision_card_digest(
+                request_id,
+                deadline.map(|d| d.timestamp_millis()),
+                prompt,
+                detail.as_deref(),
+                choices,
+            ),
+            other => panic!("not a decision request: {other:?}"),
+        }
+    }
+
+    /// A device's answer to `req`, signed `signed_at_ms`, naming the card it drew.
+    fn answer(
+        r: &mut DecisionRegistry,
+        tag: &str,
+        req: &Raised,
+        answer: &DeviceDecisionAnswer,
+        signed_at_ms: u64,
+        device: &str,
+    ) -> DeviceDecideResult {
+        r.answer_from_device(&DeviceDecide {
+            tag,
+            request_id: &req.id,
+            card_digest: &digest_of(&req.msg),
+            answer,
+            signed_at_ms,
+            device_name: device,
+        })
+    }
+
+    /// A device answers `req` now, the way a phone does.
+    fn device_answers(
+        r: &mut DecisionRegistry,
+        clocks: &Clocks,
+        req: &Raised,
+        answer_: &DeviceDecisionAnswer,
+        device: &str,
+    ) -> DeviceDecideResult {
+        answer(r, TAG, req, answer_, clocks.wall_ms(), device)
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<ServerMsg>) -> Vec<ServerMsg> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            out.push(m);
+        }
+        out
+    }
+
+    /// `(request id, how it ended, the choice, the device)` of a resolved notice.
+    fn resolved(m: &ServerMsg) -> (String, DecisionResolution, Option<String>, Option<String>) {
+        match m {
+            ServerMsg::DecisionResolved {
+                request_id,
+                resolution,
+                choice_id,
+                by_device,
+                ..
+            } => (
+                request_id.clone(),
+                *resolution,
+                choice_id.clone(),
+                by_device.clone(),
+            ),
+            other => panic!("not a resolved notice: {other:?}"),
+        }
+    }
+
+    fn facts_of(m: &ServerMsg) -> (bool, Option<DecisionStay>, bool) {
+        match m {
+            ServerMsg::DecisionRequest {
+                devices_may_answer,
+                stays_on_host,
+                you_may_answer,
+                ..
+            } => (*devices_may_answer, *stays_on_host, *you_may_answer),
+            other => panic!("not a decision request: {other:?}"),
+        }
+    }
+
+    fn still_open(req: &mut Raised) -> bool {
+        matches!(req.rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    }
+
+    fn elsewhere(by: Option<&str>, choice: Option<&str>) -> DeviceDecideResult {
+        DeviceDecideResult::AnsweredElsewhere {
+            by: by.map(str::to_string),
+            choice: choice.map(str::to_string),
+        }
+    }
+
+    // ── a request that is not open: the endings ring ─────────────────────────
+
+    #[test]
+    fn a_request_that_never_existed_is_not_pending() {
+        let (mut r, c) = registry();
+        let ghost = Raised {
+            id: Uuid::new_v4().to_string(),
+            msg: raise(&mut r, "other", two()).msg,
+            rx: oneshot::channel().1,
+        };
+        assert_eq!(
+            answer(&mut r, TAG, &ghost, &pick("approve"), c.wall_ms(), PHONE),
+            DeviceDecideResult::NotPending
+        );
+    }
+
+    #[test]
+    fn after_the_mac_answers_a_device_is_told_the_mac_won_and_what_it_chose() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let req = raise(&mut r, TAG, two());
+        assert!(matches!(
+            r.answer(&req.id, Some("reject".into())),
+            AnswerOutcome::Answered { .. }
+        ));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            elsewhere(None, Some("reject"))
+        );
+        // The Mac's own answer names no device.
+        let notices = drain(&mut rx);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            resolved(&notices[0]),
+            (
+                req.id.clone(),
+                DecisionResolution::Answered,
+                Some("reject".into()),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn after_the_mac_dismisses_a_device_is_told_the_mac_won_with_no_choice() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        r.answer(&req.id, None);
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            elsewhere(None, None)
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &DeviceDecisionAnswer::Dismiss, PHONE),
+            elsewhere(None, None)
+        );
+    }
+
+    #[test]
+    fn after_a_request_times_out_or_is_withdrawn_a_device_is_told_it_timed_out() {
+        let (mut r, c) = registry();
+        let mut a = raise(&mut r, TAG, two());
+        r.timeout_request(&a.id);
+        assert!(matches!(a.rx.try_recv(), Ok(DecisionOutcome::TimedOut)));
+        assert_eq!(
+            device_answers(&mut r, &c, &a, &pick("approve"), PHONE),
+            DeviceDecideResult::TimedOut
+        );
+        let b = raise(&mut r, TAG, two());
+        r.withdraw(&b.id);
+        assert_eq!(
+            device_answers(&mut r, &c, &b, &DeviceDecisionAnswer::Dismiss, PHONE),
+            DeviceDecideResult::TimedOut
+        );
+    }
+
+    #[test]
+    fn a_request_cancelled_with_its_session_is_not_pending_to_a_device() {
+        let (mut r, c) = registry();
+        let active = raise(&mut r, TAG, two());
+        let (queued_id, _rx, _) = r.submit(TAG.into(), "Later?".into(), None, two(), None);
+        r.cancel_tag(TAG);
+        assert_eq!(
+            device_answers(&mut r, &c, &active, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending
+        );
+        let queued = Raised {
+            id: queued_id,
+            msg: active.msg.clone(),
+            rx: oneshot::channel().1,
+        };
+        assert_eq!(
+            device_answers(&mut r, &c, &queued, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending
+        );
+    }
+
+    #[test]
+    fn the_ring_is_for_the_focus_the_request_was_raised_on() {
+        // An ended request of another focus is not told to a device that names this one.
+        let (mut r, c) = registry();
+        let req = raise(&mut r, "focus-b", two());
+        r.answer(&req.id, Some("approve".into()));
+        assert_eq!(
+            answer(&mut r, TAG, &req, &pick("approve"), c.wall_ms(), PHONE),
+            DeviceDecideResult::NotPending
+        );
+        assert_eq!(
+            answer(
+                &mut r,
+                "focus-b",
+                &req,
+                &pick("approve"),
+                c.wall_ms(),
+                PHONE
+            ),
+            elsewhere(None, Some("approve"))
+        );
+    }
+
+    #[test]
+    fn a_request_raised_again_under_a_new_id_leaves_the_old_id_not_pending() {
+        // The session was cancelled (as when it ends) and the agent asks again:
+        // the new request is answerable and the old id is not.
+        let (mut r, c) = registry();
+        let old = raise(&mut r, TAG, two());
+        r.cancel_tag(TAG);
+        let new = raise(&mut r, TAG, two());
+        assert_ne!(old.id, new.id);
+        assert_eq!(
+            device_answers(&mut r, &c, &old, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &new, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn a_request_still_waiting_in_the_queue_cannot_be_answered_from_a_device() {
+        let (mut r, c) = registry();
+        let first = raise(&mut r, TAG, two());
+        let (id, mut rx, shown) = r.submit(TAG.into(), "Second?".into(), None, two(), None);
+        assert!(shown.is_none());
+        let queued = Raised {
+            id,
+            msg: first.msg.clone(),
+            rx: oneshot::channel().1,
+        };
+        assert_eq!(
+            device_answers(&mut r, &c, &queued, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    // ── an open request: the checks, in order ────────────────────────────────
+
+    #[test]
+    fn a_request_of_another_focus_is_wrong_tag_and_stays_open() {
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, "focus-b", two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::WrongTag
+        );
+        assert!(still_open(&mut req));
+        assert_eq!(r.active_request_id("focus-b"), Some(req.id.clone()));
+        // The focus is judged before the digest: a wrong digest on the wrong focus
+        // is still the wrong focus.
+        assert_eq!(
+            r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &"A".repeat(43),
+                answer: &pick("approve"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            }),
+            DeviceDecideResult::WrongTag
+        );
+    }
+
+    #[test]
+    fn a_digest_that_is_not_the_open_requests_is_request_changed_and_it_stays_open() {
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, TAG, two());
+        // Every way the card can differ from what the Mac holds.
+        let other = |prompt: &str, detail: Option<&str>, choices: Vec<DecisionChoice>| {
+            decision_card_digest(&req.id, None, prompt, detail, &choices)
+        };
+        for (what, digest) in [
+            ("a digest of nothing", "A".repeat(43)),
+            ("another prompt", other("Something else?", None, two())),
+            ("a detail added", other("Which one?", Some("more"), two())),
+            (
+                "a choice dropped",
+                other("Which one?", None, two()[..1].to_vec()),
+            ),
+            (
+                "the choices reordered",
+                other("Which one?", None, vec![two()[1].clone(), two()[0].clone()]),
+            ),
+            (
+                "another request id",
+                decision_card_digest("other-id", None, "Which one?", None, &two()),
+            ),
+        ] {
+            let got = r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &digest,
+                answer: &pick("approve"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            });
+            assert_eq!(got, DeviceDecideResult::RequestChanged, "{what}");
+        }
+        assert!(still_open(&mut req));
+        // And the genuine card is still taken.
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn a_digest_made_with_the_deadline_the_phone_was_shown_is_taken_and_another_is_not() {
+        let (mut r, c) = registry();
+        let deadline = chrono::DateTime::from_timestamp_millis(T0 + 300_000).unwrap();
+        let req = raise_with(
+            &mut r,
+            TAG,
+            "Which one?",
+            None,
+            two(),
+            DecisionMeta {
+                deadline: Some(deadline),
+                ..DecisionMeta::default()
+            },
+        );
+        let without = decision_card_digest(&req.id, None, "Which one?", None, &two());
+        let later = decision_card_digest(&req.id, Some(T0 + 300_001), "Which one?", None, &two());
+        for digest in [without, later] {
+            assert_eq!(
+                r.answer_from_device(&DeviceDecide {
+                    tag: TAG,
+                    request_id: &req.id,
+                    card_digest: &digest,
+                    answer: &pick("approve"),
+                    signed_at_ms: c.wall_ms(),
+                    device_name: PHONE,
+                }),
+                DeviceDecideResult::RequestChanged
+            );
+        }
+        let right = decision_card_digest(&req.id, Some(T0 + 300_000), "Which one?", None, &two());
+        assert_eq!(
+            r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &right,
+                answer: &pick("approve"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            }),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    /// A deadline taken from the clock has nanoseconds. What goes on the wire must
+    /// be exactly `.mmmZ`, and the digest a phone derives from that string must be
+    /// the one the host holds.
+    #[test]
+    fn a_nanosecond_deadline_reaches_the_wire_cut_to_the_millisecond() {
+        let (mut r, c) = registry();
+        let nanos = chrono::DateTime::from_timestamp((T0 + 300_000) / 1000, 841_941_001).unwrap();
+        let req = raise_with(
+            &mut r,
+            TAG,
+            "Which one?",
+            None,
+            two(),
+            DecisionMeta {
+                deadline: Some(nanos),
+                ..DecisionMeta::default()
+            },
+        );
+        let wire = serde_json::to_value(&req.msg).unwrap();
+        let text = wire["deadline"].as_str().unwrap().to_string();
+        let fraction = text.split('.').nth(1).expect("a fractional part");
+        assert_eq!(fraction.len(), 4, "exactly .mmmZ on the wire: {text}");
+        assert!(text.ends_with(".841Z"), "{text}");
+        // The phone parses the string to milliseconds and hashes them.
+        let ms = chrono::DateTime::parse_from_rfc3339(&text)
+            .unwrap()
+            .timestamp_millis();
+        let phone = decision_card_digest(&req.id, Some(ms), "Which one?", None, &two());
+        assert_eq!(
+            r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &phone,
+                answer: &pick("approve"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            }),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn a_decision_that_stays_on_the_host_is_not_answerable_and_stays_open() {
+        let (mut r, c) = registry();
+        let five = raise(&mut r, TAG, many(5));
+        let hidden = raise_with(
+            &mut r,
+            "focus-b",
+            "Is this \u{202E}safe?",
+            None,
+            two(),
+            DecisionMeta::default(),
+        );
+        let long = raise_with(
+            &mut r,
+            "focus-c",
+            &"x".repeat(4_001),
+            None,
+            two(),
+            DecisionMeta::default(),
+        );
+        for (mut req, tag) in [(five, TAG), (hidden, "focus-b"), (long, "focus-c")] {
+            assert_eq!(
+                answer(&mut r, tag, &req, &pick("approve"), c.wall_ms(), PHONE),
+                DeviceDecideResult::NotAnswerable,
+                "{tag}: content is judged before the choice"
+            );
+            assert_eq!(
+                answer(
+                    &mut r,
+                    tag,
+                    &req,
+                    &DeviceDecisionAnswer::Dismiss,
+                    c.wall_ms(),
+                    PHONE
+                ),
+                DeviceDecideResult::NotAnswerable,
+                "{tag}: even a Dismiss"
+            );
+            assert!(still_open(&mut req), "{tag}");
+            // The Mac still answers it.
+            let first_choice = match &req.msg {
+                ServerMsg::DecisionRequest { choices, .. } => choices[0].id.clone(),
+                _ => unreachable!(),
+            };
+            assert!(matches!(
+                r.answer(&req.id, Some(first_choice)),
+                AnswerOutcome::Answered { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn the_digest_is_judged_before_the_content_rule() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, many(5));
+        assert_eq!(
+            r.answer_from_device(&DeviceDecide {
+                tag: TAG,
+                request_id: &req.id,
+                card_digest: &"A".repeat(43),
+                answer: &pick("c0"),
+                signed_at_ms: c.wall_ms(),
+                device_name: PHONE,
+            }),
+            DeviceDecideResult::RequestChanged
+        );
+    }
+
+    #[test]
+    fn a_choice_that_was_not_offered_is_malformed_and_the_request_stays_open() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let mut req = raise(&mut r, TAG, two());
+        for bad in [
+            "",
+            "Approve",
+            "approve ",
+            "APPROVE",
+            "approve\n",
+            "free text",
+        ] {
+            assert_eq!(
+                device_answers(&mut r, &c, &req, &pick(bad), PHONE),
+                DeviceDecideResult::Malformed,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &DeviceDecisionAnswer::Unknown, PHONE),
+            DeviceDecideResult::Malformed
+        );
+        assert!(still_open(&mut req));
+        assert!(drain(&mut rx).is_empty(), "nothing was announced");
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("reject"), PHONE),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn the_content_rule_is_judged_before_the_choice() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, many(5));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("not-offered"), PHONE),
+            DeviceDecideResult::NotAnswerable
+        );
+    }
+
+    #[test]
+    fn a_signature_dated_more_than_ten_seconds_before_the_request_was_shown_is_clock_skew() {
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, TAG, two());
+        let shown = c.wall_ms();
+        // 1 ms over the allowance: refused, and the request stays open.
+        assert_eq!(
+            answer(&mut r, TAG, &req, &pick("approve"), shown - 10_001, PHONE),
+            DeviceDecideResult::ClockSkew
+        );
+        assert!(still_open(&mut req));
+        // Exactly 10 s before is taken.
+        assert_eq!(
+            answer(&mut r, TAG, &req, &pick("approve"), shown - 10_000, PHONE),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn the_skew_is_from_when_the_request_was_shown_not_when_it_was_asked_for() {
+        // A request queued behind another is shown when it is promoted: a signature
+        // from before that is a clock that is behind.
+        let (mut r, c) = registry();
+        let first = raise(&mut r, TAG, two());
+        let (id, _rx, shown) = r.submit(TAG.into(), "Second?".into(), None, two(), None);
+        assert!(shown.is_none());
+        c.advance(Duration::from_secs(120));
+        let promoted = match r.answer(&first.id, Some("approve".into())) {
+            AnswerOutcome::Answered { promoted } => *promoted.expect("the next is promoted"),
+            other => panic!("{other:?}"),
+        };
+        let second = Raised {
+            id: id.clone(),
+            msg: promoted,
+            rx: oneshot::channel().1,
+        };
+        let promoted_at = c.wall_ms();
+        assert_eq!(
+            answer(
+                &mut r,
+                TAG,
+                &second,
+                &pick("approve"),
+                promoted_at - 60_000,
+                PHONE
+            ),
+            DeviceDecideResult::ClockSkew
+        );
+        assert_eq!(
+            answer(
+                &mut r,
+                TAG,
+                &second,
+                &pick("approve"),
+                promoted_at - 10_000,
+                PHONE
+            ),
+            DeviceDecideResult::Applied
+        );
+    }
+
+    #[test]
+    fn a_choice_not_offered_is_judged_before_the_clock() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        assert_eq!(
+            answer(
+                &mut r,
+                TAG,
+                &req,
+                &pick("not-offered"),
+                c.wall_ms() - 60_000,
+                PHONE
+            ),
+            DeviceDecideResult::Malformed
+        );
+    }
+
+    // ── an answer that takes ─────────────────────────────────────────────────
+
+    #[test]
+    fn a_device_choice_resolves_the_asker_and_is_announced_with_the_device_name() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let mut req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("reject"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert!(matches!(
+            req.rx.try_recv(),
+            Ok(DecisionOutcome::Answered(id)) if id == "reject"
+        ));
+        let notices = drain(&mut rx);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            resolved(&notices[0]),
+            (
+                req.id.clone(),
+                DecisionResolution::Answered,
+                Some("reject".into()),
+                Some(PHONE.into())
+            )
+        );
+        assert_eq!(r.active_request_id(TAG), None);
+    }
+
+    #[test]
+    fn a_device_dismiss_resolves_the_asker_as_dismissed_and_names_the_device() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let mut req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &DeviceDecisionAnswer::Dismiss, PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert!(matches!(req.rx.try_recv(), Ok(DecisionOutcome::Dismissed)));
+        let notices = drain(&mut rx);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            resolved(&notices[0]),
+            (
+                req.id.clone(),
+                DecisionResolution::Dismissed,
+                None,
+                Some(PHONE.into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_device_answer_then_the_macs_gets_already_answered_and_changes_nothing() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let mut req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert!(matches!(
+            r.answer(&req.id, Some("reject".into())),
+            AnswerOutcome::AlreadyAnswered
+        ));
+        assert!(matches!(
+            req.rx.try_recv(),
+            Ok(DecisionOutcome::Answered(id)) if id == "approve"
+        ));
+        // One notice, the device's: the Mac's late answer announced nothing.
+        let notices = drain(&mut rx);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(resolved(&notices[0]).3, Some(PHONE.into()));
+    }
+
+    #[test]
+    fn of_two_devices_exactly_one_is_applied_and_the_other_is_told_who_won() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let mut req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("reject"), IPAD),
+            elsewhere(Some(PHONE), Some("approve"))
+        );
+        // The first stands: the asker has it, and there is one notice.
+        assert!(matches!(
+            req.rx.try_recv(),
+            Ok(DecisionOutcome::Answered(id)) if id == "approve"
+        ));
+        assert_eq!(drain(&mut rx).len(), 1);
+
+        // The same when the first one dismissed.
+        let req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &DeviceDecisionAnswer::Dismiss, IPAD),
+            DeviceDecideResult::Applied
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            elsewhere(Some(IPAD), None)
+        );
+    }
+
+    #[test]
+    fn the_same_device_answering_twice_is_told_it_answered_first() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            elsewhere(Some(PHONE), Some("approve"))
+        );
+    }
+
+    #[test]
+    fn a_timeout_then_a_device_answer_is_timed_out_and_the_asker_keeps_its_timeout() {
+        let (mut r, c) = registry();
+        let mut req = raise(&mut r, TAG, two());
+        r.timeout_request(&req.id);
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::TimedOut
+        );
+        assert!(matches!(req.rx.try_recv(), Ok(DecisionOutcome::TimedOut)));
+    }
+
+    #[test]
+    fn a_device_answer_promotes_the_next_queued_request_and_broadcasts_it_after_the_notice() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let first = raise(&mut r, TAG, two());
+        let (second_id, mut second_rx, shown) =
+            r.submit(TAG.into(), "Second?".into(), None, two(), None);
+        assert!(shown.is_none(), "queued behind the first");
+        assert_eq!(
+            device_answers(&mut r, &c, &first, &pick("approve"), PHONE),
+            DeviceDecideResult::Applied
+        );
+        let frames = drain(&mut rx);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(resolved(&frames[0]).0, first.id);
+        match &frames[1] {
+            ServerMsg::DecisionRequest {
+                request_id, prompt, ..
+            } => {
+                assert_eq!(request_id, &second_id);
+                assert_eq!(prompt, "Second?");
+            }
+            other => panic!("the promoted request was not broadcast: {other:?}"),
+        }
+        assert_eq!(r.active_request_id(TAG), Some(second_id.clone()));
+        // And a device can answer it, from the frame it was shown.
+        let second = Raised {
+            id: second_id,
+            msg: frames[1].clone(),
+            rx: oneshot::channel().1,
+        };
+        assert!(matches!(
+            second_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            device_answers(&mut r, &c, &second, &pick("reject"), IPAD),
+            DeviceDecideResult::Applied
+        );
+        assert!(matches!(
+            second_rx.try_recv(),
+            Ok(DecisionOutcome::Answered(id)) if id == "reject"
+        ));
+    }
+
+    #[test]
+    fn a_refused_answer_promotes_nothing_and_announces_nothing() {
+        let (mut r, c) = registry();
+        let (tx, mut rx) = broadcast::channel(16);
+        r.configure_broadcast(tx);
+        let first = raise(&mut r, TAG, two());
+        let _queued = r.submit(TAG.into(), "Second?".into(), None, two(), None);
+        assert_eq!(
+            device_answers(&mut r, &c, &first, &pick("nope"), PHONE),
+            DeviceDecideResult::Malformed
+        );
+        assert!(drain(&mut rx).is_empty());
+        assert_eq!(r.active_request_id(TAG), Some(first.id.clone()));
+        assert_eq!(r.queued_count(TAG), 1);
+    }
+
+    // ── the endings ring ─────────────────────────────────────────────────────
+
+    #[test]
+    fn an_ending_is_remembered_for_ten_minutes_and_then_forgotten() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        r.answer(&req.id, Some("approve".into()));
+        c.advance(Duration::from_secs(9 * 60 + 59));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            elsewhere(None, Some("approve")),
+            "still told at 9 min 59 s"
+        );
+        c.advance(Duration::from_secs(2));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending,
+            "gone after 10 minutes"
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_forgotten_after_ten_minutes_too() {
+        let (mut r, c) = registry();
+        let req = raise(&mut r, TAG, two());
+        r.timeout_request(&req.id);
+        c.advance(Duration::from_secs(9 * 60));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::TimedOut
+        );
+        c.advance(Duration::from_secs(61));
+        assert_eq!(
+            device_answers(&mut r, &c, &req, &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending
+        );
+    }
+
+    #[test]
+    fn the_ring_keeps_256_endings_and_evicts_the_oldest_first() {
+        let (mut r, c) = registry();
+        let mut ended = Vec::new();
+        for _ in 0..ENDINGS_CAP {
+            let req = raise(&mut r, TAG, two());
+            r.answer(&req.id, Some("approve".into()));
+            ended.push(req);
+        }
+        // 256 endings: every one is still told, the oldest included.
+        assert_eq!(
+            device_answers(&mut r, &c, &ended[0], &pick("approve"), PHONE),
+            elsewhere(None, Some("approve")),
+            "the oldest of 256 is kept"
+        );
+        // A 257th evicts the oldest only.
+        let req = raise(&mut r, TAG, two());
+        r.answer(&req.id, Some("reject".into()));
+        ended.push(req);
+        assert_eq!(
+            device_answers(&mut r, &c, &ended[0], &pick("approve"), PHONE),
+            DeviceDecideResult::NotPending,
+            "the oldest is evicted by the 257th"
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, &ended[1], &pick("approve"), PHONE),
+            elsewhere(None, Some("approve")),
+            "the next oldest is kept"
+        );
+        assert_eq!(
+            device_answers(&mut r, &c, ended.last().unwrap(), &pick("approve"), PHONE),
+            elsewhere(None, Some("reject")),
+            "the newest is kept"
+        );
+    }
+
+    // ── what the registry stamps on what it shows ────────────────────────────
+
+    fn gate_on() -> (Arc<AtomicBool>, DeviceGate) {
+        let on = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&on);
+        // The switch is on, except for a focus the gate keeps closed.
+        let gate: DeviceGate =
+            Arc::new(move |tag: &str| tag != "sensitive-focus" && seen.load(Ordering::SeqCst));
+        (on, gate)
+    }
+
+    #[test]
+    fn with_no_gate_installed_nothing_is_open_to_devices() {
+        let (mut r, _c) = registry();
+        let req = raise(&mut r, TAG, two());
+        assert_eq!(facts_of(&req.msg), (false, None, false));
+        assert_eq!(
+            r.facts_for(TAG),
+            DecisionFacts {
+                may_answer: false,
+                stays_on_host: None
+            }
+        );
+        assert!(r.restamp_active().iter().all(|m| !facts_of(m).0));
+    }
+
+    #[test]
+    fn a_request_is_stamped_open_when_the_gate_allows_its_focus_and_its_content_fits() {
+        let (mut r, _c) = registry();
+        let (_on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        let req = raise(&mut r, TAG, two());
+        assert_eq!(facts_of(&req.msg), (true, None, false));
+        assert_eq!(
+            r.facts_for(TAG),
+            DecisionFacts {
+                may_answer: true,
+                stays_on_host: None
+            }
+        );
+        // Four choices fit; the gate's word is per focus.
+        let four = raise(&mut r, "focus-b", many(4));
+        assert_eq!(facts_of(&four.msg), (true, None, false));
+        let closed = raise(&mut r, "sensitive-focus", two());
+        assert_eq!(facts_of(&closed.msg), (false, None, false));
+        assert!(!r.facts_for("sensitive-focus").may_answer);
+    }
+
+    #[test]
+    fn a_request_whose_content_keeps_it_on_the_host_says_why_and_is_never_open() {
+        let (mut r, _c) = registry();
+        let (_on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        let five = raise(&mut r, "focus-1", many(5));
+        let hidden = raise_with(
+            &mut r,
+            "focus-2",
+            "Is this \u{200B}fine?",
+            None,
+            two(),
+            DecisionMeta::default(),
+        );
+        let long = raise_with(
+            &mut r,
+            "focus-3",
+            "p",
+            Some(&"x".repeat(4_001)),
+            two(),
+            DecisionMeta::default(),
+        );
+        for (req, tag, why) in [
+            (five, "focus-1", DecisionStay::TooManyChoices),
+            (hidden, "focus-2", DecisionStay::HiddenCharacters),
+            (long, "focus-3", DecisionStay::TooLong),
+        ] {
+            assert_eq!(facts_of(&req.msg), (false, Some(why), false), "{why:?}");
+            // The gate allows the focus; the content is what keeps it.
+            let facts = r.facts_for(tag);
+            assert_eq!(
+                facts,
+                DecisionFacts {
+                    may_answer: true,
+                    stays_on_host: Some(why)
+                },
+                "{why:?}"
+            );
+            assert!(
+                !device_may_answer_decision(facts, true, true, DeviceKind::Iphone),
+                "{why:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_facts_follow_the_open_request_and_end_with_it() {
+        let (mut r, _c) = registry();
+        let (_on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        let req = raise(&mut r, TAG, many(5));
+        assert_eq!(
+            r.facts_for(TAG).stays_on_host,
+            Some(DecisionStay::TooManyChoices)
+        );
+        r.answer(&req.id, Some("c0".into()));
+        // Nothing open on the focus: only the gate speaks.
+        assert_eq!(
+            r.facts_for(TAG),
+            DecisionFacts {
+                may_answer: true,
+                stays_on_host: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_change_of_the_switch_restamps_every_open_request_and_only_those() {
+        let (mut r, _c) = registry();
+        let (on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        let a = raise(&mut r, "focus-a", two());
+        let b = raise(&mut r, "focus-b", many(5));
+        let (_queued_id, _rx, shown) =
+            r.submit("focus-a".into(), "Later?".into(), None, two(), None);
+        assert!(shown.is_none());
+        assert!(facts_of(&a.msg).0);
+
+        on.store(false, Ordering::SeqCst);
+        let mut frames = r.restamp_active();
+        frames.sort_by_key(|m| match m {
+            ServerMsg::DecisionRequest { tag, .. } => tag.clone(),
+            _ => String::new(),
+        });
+        assert_eq!(frames.len(), 2, "the two open requests, not the queued one");
+        assert_eq!(facts_of(&frames[0]), (false, None, false), "focus-a");
+        assert_eq!(
+            facts_of(&frames[1]),
+            (false, Some(DecisionStay::TooManyChoices), false),
+            "focus-b"
+        );
+
+        on.store(true, Ordering::SeqCst);
+        let mut frames = r.restamp_active();
+        frames.sort_by_key(|m| match m {
+            ServerMsg::DecisionRequest { tag, .. } => tag.clone(),
+            _ => String::new(),
+        });
+        assert_eq!(facts_of(&frames[0]), (true, None, false), "focus-a");
+        assert_eq!(
+            facts_of(&frames[1]),
+            (false, Some(DecisionStay::TooManyChoices), false),
+            "focus-b: the content still keeps it"
+        );
+        // The frames are the same requests (same ids), nothing else changed.
+        let ids: Vec<_> = frames
+            .iter()
+            .map(|m| match m {
+                ServerMsg::DecisionRequest { request_id, .. } => request_id.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert!(ids.contains(&a.id) && ids.contains(&b.id));
+    }
+
+    #[test]
+    fn a_request_promoted_from_the_queue_is_stamped_by_the_gate_as_it_stands_then() {
+        let (mut r, _c) = registry();
+        let (on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        on.store(false, Ordering::SeqCst);
+        let first = raise(&mut r, TAG, two());
+        assert!(!facts_of(&first.msg).0);
+        let (_id, _rx, shown) = r.submit(TAG.into(), "Second?".into(), None, two(), None);
+        assert!(shown.is_none());
+        on.store(true, Ordering::SeqCst);
+        let promoted = match r.answer(&first.id, Some("approve".into())) {
+            AnswerOutcome::Answered { promoted } => *promoted.expect("promoted"),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(facts_of(&promoted), (true, None, false));
+    }
+
+    #[test]
+    fn what_a_re_broadcast_of_presence_carries_keeps_the_facts() {
+        // A change of presence re-sends each open request: the facts stamped on it stay.
+        let (mut r, _c) = registry();
+        let (_on, gate) = gate_on();
+        r.configure_device_gate(gate);
+        let req = raise(&mut r, TAG, two());
+        r.add_operator("app");
+        let frames = r.set_presence("app", Presence::Away);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(facts_of(&frames[0]), (true, None, false));
+        assert_eq!(request_id_of(&frames[0]), req.id);
+    }
+
+    fn request_id_of(m: &ServerMsg) -> String {
+        match m {
+            ServerMsg::DecisionRequest { request_id, .. } => request_id.clone(),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -498,6 +498,11 @@ impl Server {
         self.hub.approvals()
     }
 
+    /// The Mac's "Decisions from devices" switch (off until configured).
+    pub fn device_decisions(&self) -> &Arc<super::device_decisions::DeviceDecisionsSwitch> {
+        self.hub.decisions()
+    }
+
     /// The device-admin slot, so the daemon's diagnostics can read the relay's
     /// counters once it is wired.
     pub fn hub_slot(&self) -> HubSlot {
@@ -582,6 +587,7 @@ impl Server {
         };
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
+        relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
         // Only a personal satellite takes acceptances (a work one ignores the roster).
         if setup.uplink.egress == super::devices::Egress::Personal {
             let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
@@ -763,6 +769,20 @@ impl LocalDispatch {
             Some(b) => b.answer_from_device(req),
             None => DeviceApproveResult::NotPending,
         }
+    }
+
+    /// A device's signed answer to an open decision
+    /// (`DecisionRegistry::answer_from_device`).
+    pub(super) fn decide_from_device(
+        &self,
+        req: &super::act::decide::DeviceDecide<'_>,
+    ) -> super::act::decide::DeviceDecideResult {
+        self.decisions.lock().unwrap().answer_from_device(req)
+    }
+
+    /// Install the gate the decision registry stamps its facts with.
+    pub(super) fn install_decision_gate(&self, gate: super::decisions::DeviceGate) {
+        self.decisions.lock().unwrap().configure_device_gate(gate);
     }
 
     /// Record a refused approve in the approvals audit (closed facts only).
@@ -1410,6 +1430,7 @@ where
     if let ServerMsg::Welcome { features, .. } = &mut welcome {
         if !trust.is_network() {
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
+            features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
         }
     }
     // The verified operator app is told it may manage device sharing.
@@ -2427,6 +2448,7 @@ where
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
@@ -2503,6 +2525,20 @@ where
                             answer_check.clone(),
                             &hub,
                             &session_mgr,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = decisions_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
+                            &decisions,
+                            &broadcast_tx,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -5320,6 +5356,8 @@ fn handle_client_msg(
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -5336,6 +5374,7 @@ fn handle_client_msg(
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -6134,6 +6173,77 @@ fn approvals_switch_reply(
             broker.record_device_approvals_switched(enabled, "operator_app");
         }
         switch.announce();
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
+}
+
+/// The answer to `DeviceDecisionsGet` / `DeviceDecisionsSet`, or `None` for any
+/// other message: [`approvals_switch_reply`] for the "Decisions from devices"
+/// switch. A change is audited (`device_decisions_switched`), announced to the
+/// operator-app connections that follow the switch, and every active decision is
+/// stamped again and broadcast, so what is said of who may answer follows it.
+#[allow(clippy::too_many_arguments)]
+fn decisions_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    decisions: &Arc<Mutex<DecisionRegistry>>,
+    broadcast_tx: &broadcast::Sender<ServerMsg>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DeviceDecisionsError;
+    let (request_id, set) = match msg {
+        ClientMsg::DeviceDecisionsGet { request_id } => (request_id, None),
+        ClientMsg::DeviceDecisionsSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.decisions();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "a decisions switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DeviceDecisionsError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the decisions switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(
+            enabled,
+            "decisions from devices switched by the operator app"
+        );
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_decisions_switched(enabled, "operator_app");
+        }
+        switch.announce();
+        let restamped = decisions.lock().unwrap().restamp_active();
+        for frame in restamped {
+            let _ = broadcast_tx.send(frame);
+        }
     }
     switch.follow(conn_key, tx);
     Some(switch.state(Some(request_id.clone()), None))
@@ -7287,6 +7397,7 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::DeviceApprovalsState { .. }
+        | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }
@@ -7590,6 +7701,9 @@ mod tests {
             operator_presence: Some(crate::push::wire::Presence::Away),
             repo: Some("admin-portal".into()),
             repo_owner: Some("Carefeed".into()),
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
     }
 
@@ -7959,6 +8073,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
     }
 
@@ -7996,6 +8113,7 @@ mod tests {
             resolution: crate::ipc::protocol::DecisionResolution::Answered,
             choice_id: Some("approve".into()),
             host: None,
+            by_device: None,
         }
     }
 

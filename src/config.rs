@@ -516,6 +516,13 @@ pub struct DevicesConfig {
     /// switch is the person-only way to change it while the daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub approvals_from_devices: bool,
+    /// `decisions_from_devices`: an accepted Act device may answer a decision a
+    /// session asked (`nostromo.ask_decision`) with one of its choices or
+    /// Dismiss. Off unless it is exactly `true`; any other value warns and stays
+    /// off. The Mac app's switch is the person-only way to change it while the
+    /// daemon runs.
+    #[serde(deserialize_with = "lenient_false")]
+    pub decisions_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
     /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
     /// other value is **on** with a startup error (a security switch fails
@@ -2659,6 +2666,31 @@ mod devices_tests {
                 toml::from_str::<Config>(&format!("[devices]\napprovals_from_devices = {bad}\n"));
             assert!(
                 cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn decisions_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().decisions_from_devices);
+        assert!(!devices("").decisions_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").decisions_from_devices);
+        assert!(
+            !devices("[devices]\napprovals_from_devices = true\n").decisions_from_devices,
+            "the approvals switch does not turn it on"
+        );
+        assert!(devices("[devices]\ndecisions_from_devices = true\n").decisions_from_devices);
+        assert!(!devices("[devices]\ndecisions_from_devices = false\n").decisions_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\ndecisions_from_devices = {bad}\napprovals_from_devices = true\n"
+            ));
+            assert!(
+                cfg.is_ok_and(
+                    |c| !c.devices.decisions_from_devices && c.devices.approvals_from_devices
+                ),
                 "{bad}"
             );
         }

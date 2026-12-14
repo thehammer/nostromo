@@ -559,6 +559,68 @@ fn work_egress_refuses_a_decision_with_a_request_id_that_could_carry_text() {
     assert!(redact_for_uplink_metadata(m, &KEY).is_none());
 }
 
+#[test]
+fn work_egress_publishes_nothing_about_who_may_answer_a_decision() {
+    let request = frame(json!({
+        "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+        "prompt": "MARKER-prompt", "choices": [{"id": "a", "label": "MARKER-label"}],
+        "devices_may_answer": true, "stays_on_host": "too_long", "you_may_answer": true
+    }));
+    let out = redact_for_uplink_metadata(request, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    for key in ["devices_may_answer", "stays_on_host", "you_may_answer"] {
+        assert!(v.get(key).is_none(), "{key} left a work host: {v}");
+    }
+    assert!(nostromo::ipc::peer::is_uplink_metadata_shape(&out));
+    // A frame that still carries one is not metadata.
+    for (key, value) in [
+        ("devices_may_answer", json!(true)),
+        ("stays_on_host", json!("too_long")),
+        ("you_may_answer", json!(true)),
+    ] {
+        let mut v = serde_json::to_value(&out).unwrap();
+        v[key] = value;
+        assert!(
+            !nostromo::ipc::peer::is_uplink_metadata_shape(&frame(v)),
+            "{key} passes the work shape check"
+        );
+    }
+    let resolved = frame(json!({
+        "type": "decision_resolved", "tag": "cody-1", "request_id": "req-1",
+        "resolution": "answered", "choice_id": "a", "by_device": "MARKER-device"
+    }));
+    let out = redact_for_uplink_metadata(resolved, &KEY).unwrap();
+    assert!(
+        !json_of(&out).contains("MARKER"),
+        "by_device left a work host"
+    );
+    let mut v = serde_json::to_value(&out).unwrap();
+    v["by_device"] = json!("Sample iPhone");
+    assert!(!nostromo::ipc::peer::is_uplink_metadata_shape(&frame(v)));
+}
+
+#[test]
+fn personal_egress_keeps_the_device_name_and_the_reason_but_never_who_may_answer() {
+    let tags = SensitiveTags::in_memory();
+    let request = frame(json!({
+        "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+        "prompt": "p", "choices": [],
+        "devices_may_answer": true, "stays_on_host": "too_many_choices", "you_may_answer": true
+    }));
+    for trust in [PeerTrust::Paired, PeerTrust::Tcp, PeerTrust::OperatorApp] {
+        let v = serde_json::to_value(outbound(trust, request.clone(), &tags).unwrap()).unwrap();
+        assert!(v.get("devices_may_answer").is_none(), "{trust:?}: {v}");
+        assert!(v.get("you_may_answer").is_none(), "{trust:?}: {v}");
+        assert_eq!(v["stays_on_host"], "too_many_choices", "{trust:?}");
+    }
+    let resolved = frame(json!({
+        "type": "decision_resolved", "tag": "cody-1", "request_id": "req-1",
+        "resolution": "answered", "choice_id": "a", "by_device": "Sample iPhone"
+    }));
+    let v = serde_json::to_value(outbound(PeerTrust::Paired, resolved, &tags).unwrap()).unwrap();
+    assert_eq!(v["by_device"], "Sample iPhone");
+}
+
 // ── frames that never leave a work host ──────────────────────────────────────
 
 fn source_status() -> SourceStatus {
@@ -1032,8 +1094,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // never published), then `session_autostart_state` (which focuses the
         // daemon keeps a session for: LocalOnly, dropped too), then the two
         // operator push replies (`push_admin`, `push_admin_test_result`: a
-        // local shell's, never published)
-        146,
+        // local shell's, never published), then `device_decisions_state` (the
+        // decisions switch's state: never published)
+        147,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

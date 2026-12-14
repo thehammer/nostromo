@@ -43,6 +43,8 @@ pub struct HubCell {
     push_off: OnceLock<crate::push::PushOff>,
     /// The Mac's "Approvals from devices" switch (off until configured on).
     approvals: Arc<super::device_approvals::DeviceApprovalsSwitch>,
+    /// The Mac's "Decisions from devices" switch (off until configured on).
+    decisions: Arc<super::device_decisions::DeviceDecisionsSwitch>,
     /// The Mac app's device-sharing verbs and state (see `sharing_hub`).
     sharing: OnceLock<Arc<super::sharing_hub::SharingHub>>,
 }
@@ -51,6 +53,11 @@ impl HubCell {
     /// The "Approvals from devices" switch.
     pub fn approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
         &self.approvals
+    }
+
+    /// The "Decisions from devices" switch.
+    pub fn decisions(&self) -> &Arc<super::device_decisions::DeviceDecisionsSwitch> {
+        &self.decisions
     }
 
     pub fn sharing(&self) -> Option<&Arc<super::sharing_hub::SharingHub>> {
@@ -1471,6 +1478,7 @@ impl DeviceHub {
                 | ClientMsg::DeviceActStop { .. }
                 | ClientMsg::DeviceActAnswer { .. }
                 | ClientMsg::DeviceActApprove { .. }
+                | ClientMsg::DeviceActDecide { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(&**self, device_id, msg);

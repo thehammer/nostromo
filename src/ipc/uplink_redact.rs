@@ -612,6 +612,11 @@ pub fn redact_for_uplink_metadata(
                 operator_presence,
                 repo: None,
                 repo_owner: None,
+                // Nothing about who may answer leaves a work host: its decisions
+                // are answered there.
+                devices_may_answer: false,
+                stays_on_host: None,
+                you_may_answer: false,
             })
         }
         ServerMsg::DecisionResolved {
@@ -630,6 +635,7 @@ pub fn redact_for_uplink_metadata(
                 resolution,
                 choice_id: None,
                 host,
+                by_device: None,
             })
         }
         ServerMsg::TrackerSummary {
@@ -780,6 +786,7 @@ pub fn redact_for_uplink_metadata(
         // A card and the approvals switch never go to the work path.
         | ServerMsg::SessionApprovalCard { .. }
         | ServerMsg::DeviceApprovalsState { .. }
+        | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }
@@ -870,10 +877,16 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             context_pane_id,
             repo,
             repo_owner,
+            devices_may_answer,
+            stays_on_host,
+            you_may_answer,
             ..
         } => {
             is_focus_tag(tag)
                 && tag_ok_request_id(request_id)
+                && !devices_may_answer
+                && stays_on_host.is_none()
+                && !you_may_answer
                 && repo.is_none()
                 && repo_owner.is_none()
                 && prompt.is_empty()
@@ -891,8 +904,14 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             tag,
             request_id,
             choice_id,
+            by_device,
             ..
-        } => is_focus_tag(tag) && tag_ok_request_id(request_id) && choice_id.is_none(),
+        } => {
+            is_focus_tag(tag)
+                && tag_ok_request_id(request_id)
+                && choice_id.is_none()
+                && by_device.is_none()
+        }
         ServerMsg::TrackerSummary { tag, counts, .. } => {
             is_focus_tag(tag)
                 && [

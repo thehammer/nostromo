@@ -94,6 +94,9 @@ fn decision_frame(
         operator_presence: presence,
         repo: repo.map(|(r, _)| r.to_string()),
         repo_owner: repo.map(|(_, o)| o.to_string()),
+        devices_may_answer: false,
+        stays_on_host: None,
+        you_may_answer: false,
     }
 }
 
