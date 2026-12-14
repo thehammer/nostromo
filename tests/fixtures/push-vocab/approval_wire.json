@@ -27,9 +27,13 @@
     "badge": 1,
     "items": [
       {
+        "agent_class": "perri",
         "host": "sendai",
         "item_ref": "0123456789abcdef",
-        "kind": "approval"
+        "kind": "approval",
+        "may_answer": true,
+        "since": "2026-12-14T10:00:00Z",
+        "tag": "claudia-7f3a9c"
       }
     ],
     "type": "push_waiting"

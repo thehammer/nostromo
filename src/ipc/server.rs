@@ -559,6 +559,13 @@ impl Server {
         engine.set_approval_eligibility(Arc::new(super::device_hub::HubApprovalEligibility(
             Arc::downgrade(hub),
         )));
+        // A changed waiting list reaches the device's open connections at once.
+        let live = Arc::downgrade(hub);
+        engine.set_device_sink(Arc::new(move |device_id, msg| {
+            if let Some(hub) = live.upgrade() {
+                hub.send_to_device(device_id, msg);
+            }
+        }));
         let retained = Arc::clone(&self.retained);
         let source: crate::push::RetainedSource =
             Arc::new(move || retained.lock().unwrap().values().cloned().collect());

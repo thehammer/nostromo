@@ -1,0 +1,12 @@
+{
+  "session_answered": {
+    "ended": {
+      "at": "2026-12-14T10:00:00Z",
+      "by_host": "sendai",
+      "how": "ended"
+    },
+    "item_ref": "0123456789abcdef",
+    "type": "push_detail",
+    "waiting": false
+  }
+}

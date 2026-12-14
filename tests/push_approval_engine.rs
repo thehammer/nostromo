@@ -359,6 +359,7 @@ impl Rig {
                 text,
                 host,
                 tag,
+                ..
             } => Detail {
                 item_ref,
                 waiting,

@@ -4321,3 +4321,182 @@ async fn refused_credentials_and_a_cooldown_log_relay_unreachable_with_no_reques
         );
     }
 }
+
+// ── P1: the primary's own decisions, endings, and withdrawal at once ─────────
+
+fn waiting_now(rig: &Rig, device: &str, now: DateTime<Utc>) -> (Vec<PushWaitingItem>, u32) {
+    match rig.engine.waiting_at(device, now) {
+        ServerMsg::PushWaiting { items, badge } => (items, badge),
+        other => panic!("expected PushWaiting, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_decision_on_the_primary_itself_is_listed_and_counted_like_a_satellites() {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine.ingest(
+        decision_frame(None, "req-own", None, Some(AgentClass::Fred), None),
+        t0 + secs(1),
+    );
+    rig.engine.ingest(
+        decision_frame(Some("kobe"), "req-sat", None, Some(AgentClass::Perri), None),
+        t0 + secs(1),
+    );
+
+    let (items, badge) = waiting_now(&rig, "dev-1", t0 + secs(2));
+    assert_eq!((items.len(), badge), (2, 2), "{items:?}");
+    let own = items
+        .iter()
+        .find(|i| i.request_id.as_deref() == Some("req-own"))
+        .expect("the primary's own decision is listed");
+    assert_eq!(own.kind, PushKind::Decision);
+    assert_eq!(own.host, "tokyo", "labelled with the primary's own name");
+    assert_eq!(own.agent_class, Some(AgentClass::Fred));
+    assert!(items
+        .iter()
+        .any(|i| i.request_id.as_deref() == Some("req-sat") && i.host == "kobe"));
+}
+
+#[tokio::test]
+async fn an_ending_is_told_for_ten_minutes_and_then_the_item_is_plain_stale() {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    rig.engine.ingest(
+        decision_frame(Some("kobe"), "req-1", None, Some(AgentClass::Claudia), None),
+        t0 + secs(1),
+    );
+    let (items, _) = waiting_now(&rig, "dev-1", t0 + secs(2));
+    let item_ref = items[0].item_ref.clone();
+
+    let ended_at = t0 + secs(60);
+    rig.engine
+        .ingest(resolved_frame(Some("kobe"), "req-1"), ended_at);
+
+    let detail = |now: DateTime<Utc>| -> Value {
+        serde_json::to_value(rig.engine.detail_at("dev-1", &item_ref, now)).unwrap()
+    };
+    for (label, now) in [
+        ("at once", ended_at),
+        ("after nine minutes", ended_at + secs(9 * 60 + 59)),
+    ] {
+        let v = detail(now);
+        assert_eq!(v["waiting"], false, "{label}: {v}");
+        assert_eq!(v["ended"]["how"], "answered", "{label}: {v}");
+        assert_eq!(v["ended"]["by_host"], "kobe", "{label}: {v}");
+    }
+    for (label, now) in [
+        ("after ten minutes", ended_at + secs(10 * 60 + 1)),
+        ("after an hour", ended_at + secs(3600)),
+    ] {
+        let v = detail(now);
+        assert_eq!(v["waiting"], false, "{label}: {v}");
+        assert!(v.get("ended").is_none(), "{label}: plain stale: {v}");
+        assert!(
+            v.get("host").is_none() && v.get("request_id").is_none(),
+            "{label}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_resolved_decision_is_withdrawn_at_once_for_a_device_told_of_it_and_only_the_badge_is_corrected_for_one_never_told(
+) {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&["kobe"], t0).await;
+    // The Mac is away, so the decision is posted at once: dev-1 is told.
+    rig.engine.ingest(
+        decision_frame(
+            Some("kobe"),
+            "req-1",
+            None,
+            Some(AgentClass::Claudia),
+            Some(Presence::Away),
+        ),
+        t0,
+    );
+    rig.engine.step_at(t0).await;
+    assert_eq!(rig.posts_to(&token_a()).await.len(), 1, "dev-1 was told");
+
+    // dev-2 pairs while it waits: it counts the decision but is never sent it.
+    rig.register("dev-2", &token_b());
+    rig.engine.step_at(t0 + secs(5)).await;
+    assert!(rig.posts_to(&token_b()).await.is_empty());
+    assert_eq!(rig.waiting("dev-2").1, 1);
+
+    // A device answers; in the very step the resolution arrives, both are corrected.
+    let mut resolved = resolved_frame(Some("kobe"), "req-1");
+    if let ServerMsg::DecisionResolved { by_device, .. } = &mut resolved {
+        *by_device = Some("Ada's iPad".into());
+    }
+    rig.engine.ingest(resolved, t0 + secs(20));
+    rig.engine.step_at(t0 + secs(20)).await;
+
+    let told = rig.posts_to(&token_a()).await;
+    assert_eq!(told.len(), 2, "{told:#?}");
+    let (alert, replacement) = (&told[0], &told[1]);
+    assert_eq!(
+        replacement["collapse_id"], alert["collapse_id"],
+        "replaced in place"
+    );
+    assert_eq!(replacement["interruption_level"], "passive");
+    assert_eq!(replacement["title"], "Decision · kobe");
+    assert_eq!(replacement["body"], "Claudia no longer needs you");
+    assert_eq!(replacement["badge"], 0);
+    assert_eq!(replacement["data"]["resolved"], true);
+
+    let never = rig.posts_to(&token_b()).await;
+    assert_eq!(never.len(), 1, "{never:#?}");
+    assert!(
+        never[0].get("title").is_none() && never[0].get("body").is_none(),
+        "a badge-only correction says nothing: {}",
+        never[0]
+    );
+    assert_eq!(never[0]["badge"], 0);
+    assert_eq!(never[0]["data"]["resolved"], true);
+
+    // Who answered is never part of what Apple is handed.
+    for p in told.iter().chain(never.iter()) {
+        assert!(!p.to_string().contains("Ada's iPad"), "{p}");
+    }
+}
+
+#[tokio::test]
+async fn a_decision_resolved_in_the_same_step_it_started_is_withdrawn_without_waiting_for_a_later_one(
+) {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+    rig.engine.ingest(
+        decision_frame(
+            None,
+            "req-1",
+            None,
+            Some(AgentClass::Fred),
+            Some(Presence::Away),
+        ),
+        t0,
+    );
+    rig.engine.step_at(t0).await;
+    assert_eq!(rig.posts().await.len(), 1);
+
+    rig.engine
+        .ingest(resolved_frame(None, "req-1"), t0 + secs(1));
+    rig.engine.step_at(t0 + secs(1)).await;
+    let posts = rig.posts().await;
+    assert_eq!(
+        posts.len(),
+        2,
+        "withdrawn in the step that saw the resolution: {posts:#?}"
+    );
+    assert_eq!(posts[1]["collapse_id"], posts[0]["collapse_id"]);
+    assert_eq!(posts[1]["body"], "Fred no longer needs you");
+    assert_eq!(posts[1]["badge"], 0);
+}

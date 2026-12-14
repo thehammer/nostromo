@@ -155,6 +155,13 @@ pub use turn_note::{TurnNote, TurnNoteProvider};
 /// operators with a non-standard install).
 pub const CLAUDE_BIN_ENV: &str = "NOSTROMO_CLAUDE_BIN";
 
+/// The tests that point `CLAUDE_BIN_ENV` somewhere take this, in every module
+/// that does (this one, the autostart runner's, the MCP layout tool's): the
+/// variable is process-wide, and one test removing it while another is about
+/// to spawn made that spawn start the real `claude`, or none.
+#[cfg(test)]
+pub(crate) static CLAUDE_BIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Crash-loop guard: at most this many auto-restarts within the sliding window.
 const MAX_RESTARTS: u32 = 3;
 /// Sliding-window span. A crash older than this falls off the back of the
@@ -5507,10 +5514,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The tests that point `CLAUDE_BIN_ENV` somewhere take this: the
-    /// variable is process-wide, and one test removing it while another is
-    /// about to spawn made that spawn start the real `claude`.
-    pub(super) static CLAUDE_BIN_ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) use super::CLAUDE_BIN_ENV_LOCK;
 
     #[test]
     fn resolve_claude_honours_env_override() {
