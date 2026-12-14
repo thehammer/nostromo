@@ -481,6 +481,22 @@ def check_decision_sheet_constructed_only_from_app_root(files):
     return violations
 
 
+def check_decision_sheet_rechecks_end_on_foreground(files):
+    """`DecisionSheetView` re-evaluates end-of-text visibility when the scene
+    returns to `.active` (mirrors `ApprovalCardView`): an `onChange(of: scenePhase)`
+    whose `.active` branch calls `endMoved(`, so a long card whose end was already
+    on screen does not stay locked until the operator scrolls.
+    """
+    violations = []
+    for path, source in files:
+        if os.path.basename(path) != "DecisionSheetView.swift":
+            continue
+        stripped = _strip_line_comments(source)
+        if not re.search(r"onChange\(of:\s*scenePhase\)[^}]*?phase\s*==\s*\.active\s*\{\s*endMoved\(", stripped, re.DOTALL):
+            violations.append((path, "scenePhase .active does not re-check end visibility via endMoved("))
+    return violations
+
+
 def check_no_hardcoded_nil_resolution(files):
     """No construction site passes a hard-coded `resolution: nil`.
 
@@ -1813,6 +1829,7 @@ CHECKS = (
     check_streams_sheet_presented_from_focus_view,
     check_no_answered_state_in_decision_views,
     check_decision_sheet_constructed_only_from_app_root,
+    check_decision_sheet_rechecks_end_on_foreground,
     check_no_hardcoded_nil_resolution,
     check_claim_answer_precedes_answer_decision,
     check_superseded_close_sends_nothing,
@@ -2257,6 +2274,16 @@ class DecisionSheetConstructedOnlyFromAppRootTests(unittest.TestCase):
             ("DynamicFocusView.swift", "// no mention"),
         ]
         self.assertEqual(check_decision_sheet_constructed_only_from_app_root(files), [])
+
+
+class DecisionSheetForegroundRecheckTests(unittest.TestCase):
+    def test_bites_when_active_does_not_recheck(self):
+        files = [("DecisionSheetView.swift", ".onChange(of: scenePhase) { _, phase in\n if phase != .active { gate.visibilityInterrupted(at: .now) }\n }")]
+        self.assertEqual(len(check_decision_sheet_rechecks_end_on_foreground(files)), 1)
+
+    def test_passes_when_active_rechecks(self):
+        files = [("DecisionSheetView.swift", ".onChange(of: scenePhase) { _, phase in\n if phase == .active { endMoved(model) } else { gate.visibilityInterrupted(at: .now) }\n }")]
+        self.assertEqual(check_decision_sheet_rechecks_end_on_foreground(files), [])
 
 
 class NoHardcodedNilResolutionTests(unittest.TestCase):
@@ -3639,6 +3666,10 @@ class RealIOSTreeTests(unittest.TestCase):
 
     def test_decision_sheet_constructed_only_from_app_root(self):
         violations = check_decision_sheet_constructed_only_from_app_root(self.files)
+        self.assertEqual(violations, [], violations)
+
+    def test_decision_sheet_rechecks_end_on_foreground(self):
+        violations = check_decision_sheet_rechecks_end_on_foreground(self.files)
         self.assertEqual(violations, [], violations)
 
     def test_no_hardcoded_nil_resolution(self):

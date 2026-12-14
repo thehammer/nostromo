@@ -109,7 +109,7 @@ struct DecisionSheetView: View {
         .onAppear { gate.cardAppeared(digest: model.localDigest, at: .now) }
         .onChange(of: model.localDigest) { _, digest in gate.cardAppeared(digest: digest, at: .now) }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { gate.visibilityInterrupted(at: .now) }
+            if phase == .active { endMoved(model) } else { gate.visibilityInterrupted(at: .now) }
         }
         .onDisappear { gate.visibilityInterrupted(at: .now) }
     }

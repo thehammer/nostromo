@@ -178,7 +178,7 @@ final class DecisionCardStoreTests: XCTestCase {
         await putAtAct(rig)
         await feed(rig, request())
         let ref = DecisionRef(host: nil, requestId: "req-1")
-        let drawn = try XCTUnwrap(rig.store.decisionCardModel(ref: ref, confirming: .choice("yes")))
+        let drawn = try XCTUnwrap(rig.store.decisionCardModel(ref: ref, confirming: .choice("yes"), gateOpen: true))
         XCTAssertNil(drawn.readOnlyReason)
 
         rig.store.decisionActions.answer(card: drawn, choice: drawn.card.choices[0])
