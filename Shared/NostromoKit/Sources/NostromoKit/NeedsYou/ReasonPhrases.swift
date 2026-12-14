@@ -185,6 +185,10 @@ extension ReasonPhrases {
     public static let decisionNoLongerWaiting = "This decision is no longer waiting"
     public static let decisionRevoked = "Revoked on this device"
     public static let decisionNoConnection = "No connection"
+    /// Shown while the card's answers are held back for a moment after it appears.
+    public static let decisionReadFirst = "Answers unlock in a moment"
+    /// The same for a long text: its end has to be on screen first.
+    public static let decisionReadToEnd = "Scroll to the end to answer"
 
     public static func answeredFrom(device: String, time: String) -> String {
         "Answered from \(device) · \(time)"

@@ -12,6 +12,10 @@
 // that is waiting for its confirmation. The same layout serves iPhone and iPad (it scrolls and is
 // width-limited), with no device-specific branch.
 //
+// Nothing can be tapped until the card has been on screen for a moment (`ReadToEndGate`, keyed on the card's
+// digest, so a changed decision starts again) and, for a long text, until its end has been on screen too: the
+// approval card's rule, so a card that pops up on its own cannot be answered by two quick taps.
+//
 // Presented from exactly one place, `NostromoApp.swift`'s `ContentView`, above the root TabView, so it is
 // never inside a lazy container and never recycled across requests. Closing the sheet sends nothing.
 
@@ -29,6 +33,11 @@ struct DecisionSheetView: View {
     @ObservedObject private var actions: DecisionActions
     /// The tap waiting for Send or Cancel.
     @State private var confirming: DecisionSelection?
+    /// How long this card has been shown and whether its end has been seen.
+    @State private var gate = ReadToEndGate()
+    @State private var boxFrame: CGRect = .zero
+    @State private var markerFrame: CGRect = .zero
+    @Environment(\.scenePhase) private var scenePhase
 
     init(ref: DecisionRef, actions: DecisionActions, legacyAnswer: ((DecisionSelection) -> Void)? = nil,
          onClose: @escaping () -> Void) {
@@ -41,9 +50,9 @@ struct DecisionSheetView: View {
     var body: some View {
         // The time left follows the primary's clock: redrawn every second.
         TimelineView(.periodic(from: .now, by: 1)) { _ in
-            if let model = store.decisionCardModel(ref: ref, confirming: confirming,
+            if let drawn = store.decisionCardModel(ref: ref, confirming: confirming,
                                                    legacyAnswers: legacyAnswer != nil) {
-                card(model)
+                card(drawn.gated(drawn.isGateOpen(in: gate, at: .now)))
             } else {
                 gone
             }
@@ -81,10 +90,39 @@ struct DecisionSheetView: View {
                     confirmBox(line, selection: selection, model: model)
                 }
                 footer(model)
+                // The end of the text, for the gate.
+                Color.clear
+                    .frame(height: 0)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        markerFrame = frame
+                        endMoved(model)
+                    }
             }
             .padding()
             .frame(maxWidth: 560, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+            boxFrame = frame
+            endMoved(model)
+        }
+        .onAppear { gate.cardAppeared(digest: model.localDigest, at: .now) }
+        .onChange(of: model.localDigest) { _, digest in gate.cardAppeared(digest: digest, at: .now) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { gate.visibilityInterrupted(at: .now) }
+        }
+        .onDisappear { gate.visibilityInterrupted(at: .now) }
+    }
+
+    /// A geometry event arrived: the end can be observed. It counts as seen while its marker is inside the
+    /// scroll area; a full second there continuously opens the gate of a long text.
+    private func endMoved(_ model: DecisionCardModel) {
+        let digest = model.localDigest
+        gate.geometryReported(digest: digest)
+        if ApprovalEndVisibility.endIsVisible(marker: markerFrame, textBox: boxFrame, visibleArea: boxFrame) {
+            gate.endBecameVisible(digest: digest, at: .now)
+        } else {
+            gate.endLeftScreen(digest: digest, at: .now)
         }
     }
 
@@ -123,18 +161,21 @@ struct DecisionSheetView: View {
             .background(Color.accentColor.opacity(confirming == .choice(choice.id) ? 0.28 : 0.12))
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
-        .disabled(!model.isAnswerable)
+        .disabled(!model.canTap)
+        .accessibilityAddTraits(confirming == .choice(choice.id) ? .isSelected : [])
     }
 
     private func dismissRow(_ model: DecisionCardModel) -> some View {
         Button("Dismiss", role: .cancel) { confirming = .dismiss }
             .frame(maxWidth: .infinity)
-            .disabled(!model.isAnswerable)
+            .disabled(!model.canTap)
+            .accessibilityAddTraits(confirming == .dismiss ? .isSelected : [])
     }
 
-    /// The tap to confirm: only while the card is still answerable (it may have ended since the tap).
+    /// The tap to confirm: only while the card is still answerable (it may have ended, or run out of time,
+    /// since the tap).
     private func confirmingSelection(_ model: DecisionCardModel) -> DecisionSelection? {
-        if case .confirming(let selection) = model.state { return selection }
+        if model.isAnswerable, case .confirming(let selection) = model.state { return selection }
         return nil
     }
 
@@ -147,6 +188,8 @@ struct DecisionSheetView: View {
                 Spacer()
                 Button("Send") { send(selection, model: model) }
                     .buttonStyle(.borderedProminent)
+                    .disabled(!model.canTap)
+                    .accessibilityHint("Face ID follows")
             }
         }
         .padding(12)
@@ -156,9 +199,14 @@ struct DecisionSheetView: View {
 
     @ViewBuilder
     private func footer(_ model: DecisionCardModel) -> some View {
-        if let status = model.statusLine {
+        if let status = model.statusLine ?? model.failureLine {
             Text(status)
                 .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        if model.isAnswerable, !model.gateOpen {
+            Text(model.requiresEndSeen ? ReasonPhrases.decisionReadToEnd : ReasonPhrases.decisionReadFirst)
+                .font(.caption)
                 .foregroundStyle(.secondary)
         }
         if !model.isResolved, let answerOn = model.answerOnLine {
@@ -196,7 +244,7 @@ struct DecisionSheetView: View {
         }
         switch selection {
         case .choice(let id):
-            guard let choice = model.card.choices.first(where: { $0.id == id }) else { return }
+            guard let choice = model.card.choice(withId: id) else { return }
             actions.answer(card: model, choice: choice)
         case .dismiss:
             actions.dismiss(card: model)

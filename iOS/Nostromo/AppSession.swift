@@ -397,8 +397,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     func openConnectionSettings() { connectionSettingsRequested = true }
 
     /// Shows the decision card for `requestId` on `host` (nil or empty: the primary's own). The one entry
-    /// point for a row, a notification or a link that opens a decision; the card says by itself when the
-    /// decision is no longer waiting.
+    /// point for a row, a notification or a link that opens a decision. An id this phone does not know shows
+    /// nothing (the app presents a card only for a decision it holds or one that just ended).
     func openDecision(host: String?, requestId: String) {
         decisionRequested = DecisionRef(host: host, requestId: requestId)
     }
