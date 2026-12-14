@@ -45,9 +45,10 @@ from the real serialiser).
   `devices_may_answer` and `you_may_answer` are **host and primary facts and never reach a peer** from the host, at any
   trust (`without_push_facts`; the personal satellite's uplink copy is stamped with `devices_may_answer` after shaping, as
   `approval_pending` is). `you_may_answer` is declared here and stamped by the primary only. `stays_on_host` reaches
-  peers.
+  peers. A work host's metadata copy carries exactly these two closed facts too (see "Work hosts").
 * **Resolved frame:** `decision_resolved` gains `by_device` (the device's name), omitted when the Mac answered, the request
-  timed out or it was cancelled. A personal host's uplink copy keeps it; a work host's drops it.
+  timed out or it was cancelled. A personal host's uplink copy keeps it; a work host's drops it (the device's name
+  travels only in the act reply's `by`, redacted again by the primary).
 * **Switch (operator app only):** `device_decisions_set { request_id, enabled, operator_nonce }`,
   `device_decisions_get { request_id }`, answered and broadcast to the operator app's connections as
   `device_decisions_state { request_id, enabled?, error }` (`not_operator_app`, `save_failed`); `enabled` is **omitted** on a
@@ -190,8 +191,9 @@ only this one.
   admission (`unauthorized`, reason `host_name_is_the_primarys`, close 4001) and never entered in the host table: a
   signed decide for that name would otherwise be the primary's. Re-pair it under another name.
 * **What stays refused.** Send, stop, answer and approve for the primary's own sessions are still refused
-  `host_unreachable`: the primary has no host record for itself, and nothing else was agreed. A decide for a **work**
-  host is still `egress_metadata`; a decide for a **personal satellite** is forwarded as before.
+  `host_unreachable`: the primary has no host record for itself, and nothing else was agreed. A decide for a **personal
+  satellite** is forwarded as before, and so is one for a **work** host (see "Work hosts"); every other act kind for a
+  work host is still `egress_metadata`.
 * **`you_may_answer`.** In each connection's write step the primary stamps `you_may_answer` on a `decision_request`,
   for a `Paired` peer only: `device_may_answer_decision(facts, holds_act_now, accepted_by_host, kind)` with the facts on
   the frame, the device's kind, and the host's acceptance (for a session on the primary: holding Act; for a personal
@@ -204,6 +206,7 @@ only this one.
   consistent: never with `stays_on_host`, never from a work host, and never with `you_may_answer` (the primary's alone).
   An inconsistent frame is refused whole, as the approval facts are. A satellite's `decision_resolved.by_device` is
   redacted again by the primary (control and format characters stripped; dropped when empty or over 64 characters).
+  A work host's inconsistent frame (`stays_on_host` with `devices_may_answer`, or any `you_may_answer`) is refused whole too.
 
 ## Push
 
@@ -218,3 +221,66 @@ notification says is unchanged. See [push.md](push.md#what-the-app-is-told).
 Install the Mac (satellite) first. An older Mac does not know `device_act_decide`: it refuses it, and the phone is told
 nothing is answerable. A newer Mac with an older phone or app is unchanged: every new field is omitted unless set, and
 the switch is off. The Mac app's switch has shipped; the Swift decoders still ignore the new fields until the phone's card (A1) ships.
+
+## Work hosts
+
+A **work** satellite (`[uplink] egress = "work"`) publishes metadata only. Decisions are the one thing a device may
+answer there, and the first content that leaves such a Mac, so this section is its whole contract.
+
+**Who may answer.** The same rule as everywhere: the Mac's "Decisions from devices" switch is on, the focus is not
+sensitive and not protected on that Mac (after `phi_repos_exempt`), the content does not stay on the Mac, and the device
+is accepted on that Mac. A work satellite therefore **takes acceptances** (it loads its acceptance store, is sent the
+roster and reports acceptances like a personal one; the Devices pane shows them unchanged) and nothing else changes for it.
+
+**What a work host executes.** `device_act_decide` and nothing else. Every other act kind (send, stop, answer, approve,
+a status read) is still refused by the primary (`egress_metadata`) and, if one arrives anyway, dropped by the satellite
+and counted (`work_drops`). A work host's `act_reply` is taken only as the `device_act_result` of an
+outstanding **decide** for that host (`by` redacted again), or as a decision card (below); anything else is dropped.
+
+**The tag.** The device sees, and signs, the **pseudonymous** tag the host publishes (`f-` and eight hex). The
+satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its live focus tags; no match is `focus_closed`.
+
+**What leaves, to whom.**
+
+* The metadata shell (`decision_request`, no text, choices `c0..cN`) gains exactly two closed facts: `devices_may_answer`
+  and `stays_on_host`, stamped after the shaping. The push engine reads them as for a personal host. The primary stamps
+  `you_may_answer` per connection, and for a work host it is true only if that device's connection was written the card.
+* The text leaves only as `device_decision_card { host, tag, request_id, prompt, detail, choices, deadline, agent_class,
+  stays_on_host }`, on the uplink's `act_reply` frame, only while the gate allows (switch on, tag not sensitive,
+  shareable after exemptions, content not staying on the Mac), **a device is accepted on that Mac** (with nobody to
+  give it to, the text does not cross), and only for a decision whose shell was published. It is sent before its shell.
+  The work host judges its open decisions again, on the real tag as the daemon broadcast them, when the switch, an
+  acceptance or its registry changes and when the uplink reconnects (it retains an open decision until it resolves or
+  its deadline passes), so a decision opened before a device was accepted becomes answerable, and one that turned
+  protected is told to the primary as closed.
+* `ServerClass::ActCard`, with `may_receive` false for every trust: no broadcast, subscription, replay, snapshot, push
+  engine or uplink metadata path carries it.
+
+**Where it is held.** The primary keeps the latest card per (host, request id) **in memory only**, at most 64 per host.
+It is dropped when the decision resolves (`decision_resolved` from that host), when the host stamps the request again
+with `devices_may_answer` false (the switch went off, or the repository became protected), **when the host's published
+registry stops listing the card's session** (it was marked sensitive: its shell is never published, so the registry is
+the primary's only word), when the host reports that no device is accepted, at its deadline, when the host's uplink
+ends or is replaced, and past the cap oldest first. The registry check is the primary's own and does not depend on any
+withdraw frame arriving: a card is written, and a shell's `you_may_answer` judged, only while the registry lists its
+session (a card that arrives first waits for the registry). A re-broadcast of an unchanged decision keeps the list of
+devices already written the card; a changed one writes every eligible device again. It is written only to `Paired` connections of an Act iPhone or iPad
+that holds Act now and that host's last report accepts: when it arrives, when the host reports acceptances, and when
+such a device (re)connects. It is never on the broadcast channel, so the push engine never sees it. It is never
+logged and never in diagnostics, except as a count.
+
+**What never happens.** A work host never sends or approves from a device, is never asked where an action stands, and its
+decision text never reaches a TCP peer, a routed peer, the operator app, a watch, the push engine, a log or the
+activity log. `decision_resolved` from it never names the device.
+
+**Answer race.** The executor checks the gate, writes the activity record, and the registry re-checks the gate **and that
+the device is still accepted** under its own lock just before the answer applies (either failing is `focus_closed`, the
+request stays open). This holds for
+the primary's own decisions, a personal satellite's and a work satellite's.
+
+**Mixed versions.** An older work daemon never sends a card and drops a decide (the primary times the action out as
+before): the phone shows "Answer it on <host>", since `you_may_answer` is false without a card. An older primary never
+forwards a decide to a work host. A newer work daemon under an older primary sends a card the older
+primary cannot decode: `ServerMsg` has no catch-all variant there, so the whole uplink frame fails to parse and is
+counted as junk against the publish bucket (still dropped, and nothing is held or shown).
+

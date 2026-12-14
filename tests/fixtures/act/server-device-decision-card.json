@@ -1,0 +1,35 @@
+{
+  "full": {
+    "agent_class": "mother",
+    "choices": [
+      {
+        "detail": "The older one",
+        "id": "alpha",
+        "label": "Alpha store"
+      },
+      {
+        "id": "beta",
+        "label": "Beta store"
+      }
+    ],
+    "deadline": "2024-12-05T12:15:00Z",
+    "detail": "It is irreversible once run.",
+    "host": "sample-work",
+    "prompt": "Which database should the migration target?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "f-0a1b2c3d",
+    "type": "device_decision_card"
+  },
+  "minimal": {
+    "choices": [
+      {
+        "id": "yes",
+        "label": "Yes"
+      }
+    ],
+    "prompt": "Ship it?",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "tag": "f-0a1b2c3d",
+    "type": "device_decision_card"
+  }
+}

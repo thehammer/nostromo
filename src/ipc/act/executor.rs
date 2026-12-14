@@ -173,8 +173,10 @@ pub trait ActTarget: Send + Sync {
     }
     /// The registry's decision on a device's signed answer
     /// (`DecisionRegistry::answer_from_device`).
-    fn decide(&self, req: &DeviceDecide<'_>) -> DeviceDecideResult {
-        let _ = req;
+    /// `device_id` is the device answering: it is still accepted when the
+    /// answer applies, judged again under the registry's lock.
+    fn decide(&self, req: &DeviceDecide<'_>, device_id: &str) -> DeviceDecideResult {
+        let _ = (req, device_id);
         DeviceDecideResult::NotPending
     }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
@@ -252,7 +254,8 @@ pub struct ActExecutor {
     run_lock: Mutex<()>,
     reply: Mutex<Option<ReplyFn>>,
     outcomes: mpsc::UnboundedSender<OutcomeMsg>,
-    /// `act` frames dropped because this satellite is a `work` one.
+    /// `act` frames dropped because this satellite is a `work` one and they
+    /// were not a decide.
     work_drops: AtomicU64,
     /// The build the primary named for the device whose frame is being run
     /// (set and cleared inside `run_with_build`, under `run_lock`).
@@ -456,8 +459,10 @@ impl ActExecutor {
     }
 
     fn run_locked(&self, device_id: &str, msg: &ClientMsg) {
-        // 1. A work satellite is never sent one; if it is, it does nothing.
-        if self.egress != Egress::Personal {
+        // 1. A work satellite takes a decision's answer (`device_act_decide`) and
+        // nothing else: any other act (a status read included) is dropped and
+        // counted, as it always was.
+        if self.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
             self.work_drops.fetch_add(1, Ordering::Relaxed);
             warn!("a work satellite dropped a device action");
             return;
@@ -769,14 +774,17 @@ impl ActExecutor {
                 Some(ActRefusal::Malformed),
             );
         };
-        let result = self.target.decide(&DeviceDecide {
-            tag: action.tag,
-            request_id: d.request_id,
-            card_digest: d.card_digest,
-            answer: d.answer,
-            signed_at_ms: action.proof.created_at_ms,
-            device_name: name,
-        });
+        let result = self.target.decide(
+            &DeviceDecide {
+                tag: action.tag,
+                request_id: d.request_id,
+                card_digest: d.card_digest,
+                answer: d.answer,
+                signed_at_ms: action.proof.created_at_ms,
+                device_name: name,
+            },
+            device_id,
+        );
         let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
         match result {
             DeviceDecideResult::Applied => self.settle_with(
@@ -804,7 +812,9 @@ impl ActExecutor {
             DeviceDecideResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
             DeviceDecideResult::Malformed => refused(ActRefusal::Malformed),
             DeviceDecideResult::ClockSkew => refused(ActRefusal::ClockSkew),
-            DeviceDecideResult::WrongTag => refused(ActRefusal::FocusClosed),
+            DeviceDecideResult::WrongTag | DeviceDecideResult::FocusClosed => {
+                refused(ActRefusal::FocusClosed)
+            }
         }
     }
 

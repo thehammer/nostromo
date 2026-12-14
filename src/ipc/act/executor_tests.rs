@@ -590,6 +590,19 @@ fn a_work_satellite_drops_an_action_without_answering_or_acting() {
 }
 
 #[test]
+fn a_work_satellite_drops_a_stop_without_answering_or_acting() {
+    let r = build(Egress::Work, false);
+    let d = r.stop(1, None);
+
+    r.go(&d);
+
+    assert!(r.answers().is_empty(), "no reply at all");
+    assert!(r.target.calls().is_empty(), "no session was stopped");
+    assert_eq!(r.exec.work_drops(), 1);
+    assert!(r.lines_of_log().is_empty(), "nothing logged either");
+}
+
+#[test]
 fn a_work_satellite_answers_no_status_read_either() {
     let r = build(Egress::Work, false);
 

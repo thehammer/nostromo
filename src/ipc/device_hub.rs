@@ -141,8 +141,14 @@ pub struct DeviceHub {
     /// What each connected **personal** satellite last reported accepting:
     /// `(device_id, key_id)` pairs, replaced per report.
     accepted_by_host: Mutex<HashMap<String, HashSet<(String, String)>>>,
-    /// Acceptance reports dropped because the record is a `work` satellite.
+    /// Acceptance reports dropped (none is, now that a work satellite takes
+    /// acceptances for decisions; kept for the diagnostics' counter).
     report_drops: AtomicU64,
+    /// A work host's open decisions in full, in memory only (`work_cards`).
+    work_cards: Mutex<super::work_cards::WorkCards>,
+    /// Cards from a host that were not held (not a work host, a wrong name,
+    /// not in shape). Counted, never described.
+    card_drops: AtomicU64,
     /// Names this run of the primary. A satellite's rosters carry this and
     /// its uplink connection's id (see `DeviceHub::send_roster_to`).
     roster_boot: String,
@@ -344,6 +350,8 @@ impl DeviceHub {
             sender_ids: AtomicU64::new(1),
             accepted_by_host: Mutex::new(HashMap::new()),
             report_drops: AtomicU64::new(0),
+            work_cards: Mutex::new(super::work_cards::WorkCards::default()),
+            card_drops: AtomicU64::new(0),
             roster_boot: super::devices::random_token()[..16].to_string(),
             roster_seq: Mutex::new(Utc::now().timestamp_millis().max(0) as u64),
             bound: OnceLock::new(),
@@ -1243,6 +1251,9 @@ impl DeviceHub {
         if let Some(offer) = self.act_offer_for(device_id) {
             let _ = tx.send(offer);
         }
+        // The cards of the work hosts that accept this device, on the new
+        // connection alone.
+        self.deliver_work_cards(None, Some((device_id, &tx)));
         guard
     }
 
@@ -1336,7 +1347,7 @@ impl DeviceHub {
     /// lock, so a roster can never reach a newer connection under an older
     /// connection's boot. Lock order: the router's host table, then the sequence.
     fn send_roster_to(&self, host: &str) {
-        self.router.send_server_to_personal_host_with(host, |conn| {
+        self.router.send_server_to_host_with(host, |conn| {
             self.roster_with_boot(format!("{}.{conn}", self.roster_boot))
         });
     }
@@ -1351,22 +1362,26 @@ impl DeviceHub {
         }
     }
 
-    /// Send every connected personal satellite its roster.
+    /// Send every connected satellite its roster (a work one too: it takes a
+    /// device's decision answer, and only that).
     fn send_rosters(&self) {
-        for host in self.router.personal_hosts() {
+        for host in self.router.connected_hosts() {
             self.send_roster_to(&host);
         }
     }
 
-    /// A personal satellite just connected: tell it the roster, and forget any
-    /// report left by an earlier connection of the same host.
+    /// A satellite just connected: tell it the roster, and forget any report
+    /// and any decision card left by an earlier connection of the same host.
     pub fn host_connected(&self, host: &str) {
         self.accepted_by_host.lock().unwrap().remove(host);
+        self.work_cards.lock().unwrap().forget_host(host);
         self.send_roster_to(host);
     }
 
-    /// A satellite's uplink ended: what it accepted counts for nothing now.
+    /// A satellite's uplink ended: what it accepted counts for nothing now,
+    /// and no decision card of it is held.
     pub fn host_disconnected(&self, host: &str) {
+        self.work_cards.lock().unwrap().forget_host(host);
         let had = self.accepted_by_host.lock().unwrap().remove(host).is_some();
         if had {
             self.push_act_state_to_all();
@@ -1438,13 +1453,199 @@ impl DeviceHub {
         &self.act
     }
 
-    /// Did `host`'s last report accept `device_id` under its current key?
+    /// Did the **personal** satellite `host`'s last report accept `device_id`
+    /// under its current key? (Approvals, cards and sends: never a work host.)
     pub fn host_accepts(&self, host: &str, device_id: &str) -> bool {
+        self.host_accepts_among(host, device_id, &self.router.personal_hosts())
+    }
+
+    /// A work satellite's decision card, from its `act_reply` frame: checked,
+    /// held in memory and written to the Act devices that host accepts. `false`
+    /// (counted, never described) for a record that is not a work host, a card
+    /// naming another host, a tag or request id out of shape, content that
+    /// stays on the Mac, or an ended deadline. The card is never logged.
+    pub(super) fn accept_decision_card(
+        &self,
+        record: &super::router::SatelliteRecord,
+        msg: ServerMsg,
+    ) -> bool {
+        use super::act::decide::{stays_on_host, MAX_CHOICE_ID_BYTES};
+        let now = Utc::now();
+        let ServerMsg::DeviceDecisionCard {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            host,
+            deadline,
+            stays_on_host: stay,
+            ..
+        } = &msg
+        else {
+            return false;
+        };
+        let ok = record.egress == Egress::Work
+            && host.as_deref() == Some(record.name.as_str())
+            && super::uplink_redact::is_focus_tag(tag)
+            && super::uplink_redact::tag_ok_request_id(request_id)
+            && stay.is_none()
+            && stays_on_host(prompt, detail.as_deref(), choices).is_none()
+            && !choices.is_empty()
+            && choices.iter().all(|c| {
+                !c.id.is_empty()
+                    && c.id.len() <= MAX_CHOICE_ID_BYTES
+                    && !c.id.chars().any(char::is_control)
+            })
+            && deadline.is_none_or(|d| d > now);
+        if !ok {
+            self.card_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let (rid, deadline) = (request_id.clone(), *deadline);
+        self.work_cards
+            .lock()
+            .unwrap()
+            .put(&record.name, &rid, msg, deadline, now);
+        self.deliver_work_cards(Some(&record.name), None);
+        true
+    }
+
+    /// May a decision card of work host `host` be written to `device_id`?
+    /// The device holds Act now, is an iPhone or iPad, and the host's last
+    /// report accepts it.
+    fn card_eligible(&self, host: &str, device_id: &str) -> bool {
+        self.registry.act_key(device_id).is_some()
+            && self.host_accepts_decisions(host, device_id)
+            && self
+                .registry
+                .kind_of(device_id)
+                .is_some_and(|k| matches!(k, DeviceKind::Iphone | DeviceKind::Ipad))
+    }
+
+    /// Write the cards held (`host`'s alone when given) to the Act devices they
+    /// may go to, and only to those: with `to`, to that device's new connection
+    /// (a reconnect) whether or not it was sent before; without, to every live
+    /// connection of each eligible device not yet written the card. Never the
+    /// broadcast channel.
+    pub(super) fn deliver_work_cards(
+        &self,
+        host: Option<&str>,
+        to: Option<(&str, &mpsc::UnboundedSender<ServerMsg>)>,
+    ) {
+        let now = Utc::now();
+        let live = self.work_cards.lock().unwrap().live(host, now);
+        if live.is_empty() {
+            return;
+        }
+        let devices: Vec<String> = match to {
+            Some((device, _)) => vec![device.to_string()],
+            None => self.senders.lock().unwrap().keys().cloned().collect(),
+        };
+        for (h, rid, card) in live {
+            // A session the host stopped listing (it turned sensitive, or its
+            // repository protected) is no one's card.
+            if !self.work_card_listed(&h, &card) {
+                continue;
+            }
+            for device in &devices {
+                if !self.card_eligible(&h, device) {
+                    continue;
+                }
+                // Claimed under the cards' lock: a card forgotten since the
+                // snapshot is not written, and a device is written it once.
+                let claimed =
+                    self.work_cards
+                        .lock()
+                        .unwrap()
+                        .claim(&h, &rid, device, to.is_some(), now);
+                if !claimed {
+                    continue;
+                }
+                match to {
+                    Some((_, tx)) => {
+                        let _ = tx.send(card.clone());
+                    }
+                    None => self.send_to_device(device, card.clone()),
+                }
+            }
+        }
+    }
+
+    /// Does `host`'s published registry still list the card's tag?
+    fn work_card_listed(&self, host: &str, card: &ServerMsg) -> bool {
+        matches!(card, ServerMsg::DeviceDecisionCard { tag, .. } if self.router.lists(host, tag))
+    }
+
+    /// `host` published its registry (or a focus list): a card whose session it
+    /// no longer lists is dropped, and the ones it lists go to the devices
+    /// that may have them.
+    pub(super) fn registry_published(&self, host: &str, msg: &ServerMsg) {
+        if !matches!(
+            msg,
+            ServerMsg::FocusRegistryUpdated { .. }
+                | ServerMsg::FocusListResp { .. }
+                | ServerMsg::FocusCreated { .. }
+        ) {
+            return;
+        }
+        if !matches!(msg, ServerMsg::FocusCreated { .. }) {
+            self.work_cards
+                .lock()
+                .unwrap()
+                .retain_tags(host, |tag| self.router.lists(host, tag));
+        }
+        self.deliver_work_cards(Some(host), None);
+    }
+
+    /// Was `host`'s card for `request_id` written to `device_id`, and is it
+    /// still held and its session still listed? (What the shell's
+    /// `you_may_answer` is judged by.)
+    pub fn work_card_delivered(&self, host: &str, request_id: &str, device_id: &str) -> bool {
+        let listed = {
+            let live = self.work_cards.lock().unwrap().live(Some(host), Utc::now());
+            live.iter()
+                .find(|(_, rid, _)| rid == request_id)
+                .is_some_and(|(_, _, card)| self.work_card_listed(host, card))
+        };
+        listed
+            && self
+                .work_cards
+                .lock()
+                .unwrap()
+                .delivered(host, request_id, device_id, Utc::now())
+    }
+
+    /// The decision resolved on `host`: its card is dropped.
+    pub(super) fn forget_work_card(&self, host: &str, request_id: &str) {
+        self.work_cards.lock().unwrap().forget(host, request_id);
+    }
+
+    /// How many work decision cards are held. The only thing a diagnostic says
+    /// of them.
+    pub fn work_cards_held(&self) -> usize {
+        let mut cards = self.work_cards.lock().unwrap();
+        cards.prune(Utc::now());
+        cards.len()
+    }
+
+    /// Cards from a satellite that were not held.
+    pub fn card_drops(&self) -> u64 {
+        self.card_drops.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::host_accepts`] for any connected satellite, work included: the
+    /// one verb a work host takes is a decision's answer.
+    pub fn host_accepts_decisions(&self, host: &str, device_id: &str) -> bool {
+        self.host_accepts_among(host, device_id, &self.router.connected_hosts())
+    }
+
+    fn host_accepts_among(&self, host: &str, device_id: &str, connected: &[String]) -> bool {
         let Some(key) = self.registry.act_key(device_id) else {
             return false;
         };
         let key_id = super::act::proof::key_id(&key);
-        self.router.personal_hosts().iter().any(|h| h == host)
+        connected.iter().any(|h| h == host)
             && self
                 .accepted_by_host
                 .lock()
@@ -1718,9 +1919,9 @@ impl DeviceHub {
         }
     }
 
-    /// A satellite's report of the devices it accepted. Only a **personal**
-    /// satellite's is kept (a `work` one is dropped and counted); it replaces
-    /// that host's earlier report.
+    /// A satellite's report of the devices it accepted (personal or work: a
+    /// work satellite's is what lets a device answer its decisions); it
+    /// replaces that host's earlier report.
     fn accept_report(&self, ws_device: Option<&str>, accepted: &[super::act::AcceptedDevice]) {
         let Some(info) = ws_device.and_then(|id| self.registry.satellite_info(id)) else {
             return;
@@ -1740,11 +1941,7 @@ impl DeviceHub {
         self.apply_report(&satellite.name, satellite.egress, accepted);
     }
 
-    fn apply_report(&self, name: &str, egress: Egress, accepted: &[super::act::AcceptedDevice]) {
-        if egress != Egress::Personal {
-            self.report_drops.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    fn apply_report(&self, name: &str, _egress: Egress, accepted: &[super::act::AcceptedDevice]) {
         // Bounded: a satellite cannot make the table grow without end.
         let set: HashSet<(String, String)> = accepted
             .iter()
@@ -1759,6 +1956,13 @@ impl DeviceHub {
             reports.insert(name.to_string(), set);
         }
         self.push_act_state_to_all();
+        // With nobody accepted on a work host its cards go to no one: they are
+        // dropped (the host sends them again once a device is accepted).
+        if accepted.is_empty() {
+            self.work_cards.lock().unwrap().forget_host(name);
+        }
+        // A device newly accepted by a work host is given the cards it holds.
+        self.deliver_work_cards(Some(name), None);
     }
 
     /// Acceptance reports dropped from `work` satellites (never content).
@@ -1830,8 +2034,10 @@ impl super::act::primary::ActHub for DeviceHub {
         self.registry.kind_of(device_id)
     }
 
+    // For the checks a decide is held to, any connected satellite counts: the
+    // egress arms of the primary's routing keep a work host to a decide.
     fn host_accepts(&self, host: &str, device_id: &str) -> bool {
-        DeviceHub::host_accepts(self, host, device_id)
+        DeviceHub::host_accepts_decisions(self, host, device_id)
     }
 
     fn router(&self) -> &Router {
@@ -1950,12 +2156,678 @@ mod tests {
             "nothing more on the old connection"
         );
 
-        // A work host is never sent one.
+        // A work host is sent one too: it takes a device's answer to a decision,
+        // and a device must be accepted on it first. Under its own connection's
+        // boot, in the same sequence order.
         let (work_tx, mut work_rx) = mpsc::unbounded_channel();
         hub.router().register("tokyo-work", Egress::Work, work_tx);
         hub.host_connected("tokyo-work");
         hub.send_rosters();
-        assert!(work_rx.try_recv().is_err());
+        let on_connect = roster_stamp(work_rx.try_recv().unwrap());
+        let after = roster_stamp(work_rx.try_recv().unwrap());
+        assert_eq!(on_connect.0, after.0, "one boot per connection");
+        assert_ne!(on_connect.0, connected.0, "not another connection's boot");
+        assert!(on_connect.1 < after.1);
+        assert!(work_rx.try_recv().is_err(), "one roster per send");
+    }
+
+    // ── a work host's decision cards ─────────────────────────────────────────
+
+    use crate::ipc::act::proof::testing::TestKey;
+    use crate::ipc::act::AcceptedDevice;
+    use crate::ipc::protocol::{DecisionChoice, DecisionStay};
+    use crate::ipc::router::SatelliteRecord;
+
+    const WORK: &str = "tokyo-work";
+    const REQUEST: &str = "11111111-1111-4111-8111-111111111111";
+    const CARD_TAG: &str = "f-0a1b2c3d";
+    const PROMPT: &str = "Which database should the migration target?";
+
+    fn work_record() -> SatelliteRecord {
+        SatelliteRecord {
+            name: WORK.into(),
+            egress: Egress::Work,
+        }
+    }
+
+    fn choice(id: &str) -> DecisionChoice {
+        DecisionChoice {
+            id: id.into(),
+            label: format!("Label {id}"),
+            detail: None,
+            is_default: false,
+        }
+    }
+
+    fn card_with(
+        edit: impl FnOnce(&mut Vec<DecisionChoice>, &mut String, &mut Option<DateTime<Utc>>),
+    ) -> ServerMsg {
+        let mut choices = vec![choice("a"), choice("b")];
+        let mut prompt = PROMPT.to_string();
+        let mut deadline = Some(Utc::now() + chrono::Duration::seconds(300));
+        edit(&mut choices, &mut prompt, &mut deadline);
+        ServerMsg::DeviceDecisionCard {
+            tag: CARD_TAG.into(),
+            request_id: REQUEST.into(),
+            prompt,
+            detail: None,
+            choices,
+            host: Some(WORK.into()),
+            deadline,
+            agent_class: None,
+            stays_on_host: None,
+        }
+    }
+
+    fn card() -> ServerMsg {
+        card_with(|_, _, _| {})
+    }
+
+    fn card_where(edit: impl FnOnce(&mut ServerMsg)) -> ServerMsg {
+        let mut msg = card();
+        edit(&mut msg);
+        msg
+    }
+
+    /// A paired device of `kind`, raised to Act under a fresh key: its id and key id.
+    fn act_device(hub: &DeviceHub, name: &str, kind: DeviceKind) -> (String, String) {
+        let id = hub
+            .registry()
+            .redeem(name, kind, None, None)
+            .unwrap()
+            .device_id;
+        let (_, raise) = hub.registry().raise_act(&id, Instant::now()).unwrap();
+        let key = TestKey::new();
+        let public = key.public();
+        let key_id = super::super::act::proof::key_id(&public);
+        let signed =
+            super::super::act::proof::grant_bytes(&id, &raise.grant_id, &raise.challenge, &key_id)
+                .unwrap();
+        hub.registry()
+            .confirm_act(
+                &id,
+                &raise.grant_id,
+                &public.to_b64(),
+                &key.sign(&signed),
+                Instant::now(),
+            )
+            .unwrap();
+        (id, key_id)
+    }
+
+    /// `host` reports accepting `device_id` under `key_id`.
+    fn host_accepts_report(hub: &DeviceHub, host: &str, egress: Egress, who: &[(&str, &str)]) {
+        let accepted: Vec<AcceptedDevice> = who
+            .iter()
+            .map(|(d, k)| AcceptedDevice {
+                device_id: (*d).into(),
+                key_id: (*k).into(),
+            })
+            .collect();
+        hub.apply_report(host, egress, &accepted);
+    }
+
+    /// A device connection: what it is written, and the guard that keeps it.
+    struct Line {
+        rx: mpsc::UnboundedReceiver<ServerMsg>,
+        _guard: SenderGuard,
+    }
+
+    fn connect(hub: &Arc<DeviceHub>, device_id: &str) -> Line {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Line {
+            rx,
+            _guard: hub.attach_quiet_sender(device_id, tx),
+        }
+    }
+
+    impl Line {
+        /// The decision cards this connection was written so far.
+        fn cards(&mut self) -> Vec<ServerMsg> {
+            let mut out = Vec::new();
+            while let Ok(m) = self.rx.try_recv() {
+                if matches!(m, ServerMsg::DeviceDecisionCard { .. }) {
+                    out.push(m);
+                }
+            }
+            out
+        }
+    }
+
+    /// A hub with the work host connected (its uplink's channel is returned too).
+    fn hub_with_work() -> (
+        tempfile::TempDir,
+        Arc<DeviceHub>,
+        mpsc::UnboundedReceiver<crate::ipc::uplink_wire::UplinkFrame>,
+    ) {
+        let (dir, hub) = hub();
+        let (tx, rx) = mpsc::unbounded_channel();
+        hub.router().register(WORK, Egress::Work, tx);
+        hub.host_connected(WORK);
+        list_tags(&hub, &[CARD_TAG]);
+        (dir, hub, rx)
+    }
+
+    /// The work host publishes its registry listing `tags`, and nothing else.
+    fn list_tags(hub: &DeviceHub, tags: &[&str]) {
+        let focuses = tags
+            .iter()
+            .map(|tag| {
+                serde_json::from_value(serde_json::json!({
+                    "tag": tag, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let msg = ServerMsg::FocusRegistryUpdated {
+            focuses,
+            host: Some(WORK.into()),
+        };
+        hub.router().observe_published(WORK, &msg);
+        hub.registry_published(WORK, &msg);
+    }
+
+    #[test]
+    fn a_work_hosts_card_is_written_only_to_accepted_act_iphones_and_ipads() {
+        let (_d, hub, _up) = hub_with_work();
+        let (tx, mut broadcast_rx) = broadcast::channel(64);
+        hub.set_broadcast(tx);
+        let (phone, phone_key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let (pad, pad_key) = act_device(&hub, "Pad", DeviceKind::Ipad);
+        let (unaccepted, _) = act_device(&hub, "Unaccepted", DeviceKind::Iphone);
+        let (elsewhere, elsewhere_key) = act_device(&hub, "Elsewhere", DeviceKind::Iphone);
+        let (stale, _) = act_device(&hub, "Stale", DeviceKind::Iphone);
+        let no_act = hub
+            .registry()
+            .redeem("No Act", DeviceKind::Iphone, None, None)
+            .unwrap()
+            .device_id;
+        let mut lines: Vec<(&str, Line)> = [
+            ("phone", &phone),
+            ("pad", &pad),
+            ("unaccepted", &unaccepted),
+            ("elsewhere", &elsewhere),
+            ("stale", &stale),
+            ("no act", &no_act),
+        ]
+        .into_iter()
+        .map(|(n, id)| (n, connect(&hub, id)))
+        .collect();
+
+        // The work host accepts the phone and the pad (and reports a key the
+        // stale one no longer holds, and a device that holds no Act at all).
+        host_accepts_report(
+            &hub,
+            WORK,
+            Egress::Work,
+            &[
+                (&phone, &phone_key),
+                (&pad, &pad_key),
+                (&stale, "AAAAAAAAAAAAAAAA"),
+                (&no_act, "BBBBBBBBBBBBBBBB"),
+            ],
+        );
+        // A personal host accepting another device is not this host's acceptance.
+        let (personal_tx, _personal_rx) = mpsc::unbounded_channel();
+        hub.router().register("kobe", Egress::Personal, personal_tx);
+        host_accepts_report(
+            &hub,
+            "kobe",
+            Egress::Personal,
+            &[(&elsewhere, &elsewhere_key)],
+        );
+
+        assert!(hub.accept_decision_card(&work_record(), card()));
+
+        assert_eq!(hub.work_cards_held(), 1);
+        for (name, line) in &mut lines {
+            let wanted = matches!(*name, "phone" | "pad");
+            let got = line.cards();
+            assert_eq!(got.len(), usize::from(wanted), "{name}: {got:?}");
+            if wanted {
+                assert!(
+                    matches!(&got[0], ServerMsg::DeviceDecisionCard { request_id, prompt, .. }
+                        if request_id == REQUEST && prompt == PROMPT)
+                );
+            }
+        }
+        for (device, wanted) in [
+            (&phone, true),
+            (&pad, true),
+            (&unaccepted, false),
+            (&elsewhere, false),
+            (&stale, false),
+            (&no_act, false),
+        ] {
+            assert_eq!(
+                hub.work_card_delivered(WORK, REQUEST, device),
+                wanted,
+                "{device}"
+            );
+        }
+        // Another request id was never written to anyone.
+        assert!(!hub.work_card_delivered(WORK, "22222222-2222-4222-8222-222222222222", &phone));
+        // The broadcast channel (the push engine's feed) never carried it.
+        while let Ok(m) = broadcast_rx.try_recv() {
+            assert!(
+                !matches!(m, ServerMsg::DeviceDecisionCard { .. }),
+                "a card on the broadcast channel: {m:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watch_holding_act_is_never_written_a_work_hosts_card() {
+        let (_d, hub, _up) = hub_with_work();
+        let (watch, key) = act_device(&hub, "Watch", DeviceKind::Watch);
+        let mut line = connect(&hub, &watch);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&watch, &key)]);
+        assert!(hub.host_accepts_decisions(WORK, &watch));
+
+        assert!(hub.accept_decision_card(&work_record(), card()));
+
+        assert!(line.cards().is_empty(), "a watch is never written a card");
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &watch));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = hub.attach_sender(&watch, tx);
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, ServerMsg::DeviceDecisionCard { .. }), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_arrives_before_the_acceptance_is_written_when_the_host_reports_it() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let mut line = connect(&hub, &phone);
+
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(line.cards().is_empty(), "not accepted yet");
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert_eq!(line.cards().len(), 1, "written when the host accepts it");
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        // A report that changes nothing does not write it again.
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(line.cards().is_empty());
+    }
+
+    #[test]
+    fn a_card_is_written_only_while_the_host_lists_its_session() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let mut line = connect(&hub, &phone);
+
+        // The registry does not list the session yet: the card is held, unwritten.
+        list_tags(&hub, &[]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(line.cards().is_empty(), "not listed");
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        assert_eq!(hub.work_cards_held(), 1);
+
+        // Listed: written. Not listed any more (sensitive or protected): gone,
+        // and a reconnect or a device accepted later is written nothing.
+        list_tags(&hub, &[]);
+        assert_eq!(hub.work_cards_held(), 0, "a registry without it drops it");
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        list_tags(&hub, &[CARD_TAG]);
+        assert_eq!(line.cards().len(), 1, "written once the host lists it");
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        list_tags(&hub, &["f-0a1b2c3e"]);
+        assert_eq!(hub.work_cards_held(), 0);
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.deliver_work_cards(None, Some((&phone, &tx)));
+        assert!(rx.try_recv().is_err(), "a reconnect: nothing");
+        let (other, other_key) = act_device(&hub, "Other", DeviceKind::Iphone);
+        let mut other_line = connect(&hub, &other);
+        host_accepts_report(
+            &hub,
+            WORK,
+            Egress::Work,
+            &[(&phone, &key), (&other, &other_key)],
+        );
+        assert!(
+            other_line.cards().is_empty(),
+            "accepted afterwards: nothing"
+        );
+    }
+
+    #[test]
+    fn a_card_listed_by_the_registry_but_unlisted_by_unpublishing_is_not_answerable() {
+        // The primary-side check holds even if the registry frame that would
+        // have dropped the card was lost: the router's own view is consulted
+        // when a card is written and when `you_may_answer` is judged.
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let _line = connect(&hub, &phone);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+        // Only the router hears of it (the hub's drop did not run).
+        hub.router().observe_published(
+            WORK,
+            &ServerMsg::FocusRegistryUpdated {
+                focuses: vec![],
+                host: Some(WORK.into()),
+            },
+        );
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+    }
+
+    #[test]
+    fn the_last_acceptance_withdrawn_takes_the_held_cards() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert_eq!(hub.work_cards_held(), 1);
+        host_accepts_report(&hub, WORK, Egress::Work, &[]);
+        assert_eq!(hub.work_cards_held(), 0);
+    }
+
+    #[test]
+    fn a_withdrawn_acceptance_is_no_longer_an_acceptance_for_decisions() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let _line = connect(&hub, &phone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert!(hub.host_accepts_decisions(WORK, &phone));
+
+        host_accepts_report(&hub, WORK, Egress::Work, &[]);
+        assert!(!hub.host_accepts_decisions(WORK, &phone));
+    }
+
+    #[test]
+    fn a_newer_card_for_the_same_request_is_the_one_held_and_written() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let mut line = connect(&hub, &phone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        let newer = card_where(|m| {
+            if let ServerMsg::DeviceDecisionCard { prompt, .. } = m {
+                *prompt = "Which cache should it target?".into();
+            }
+        });
+        assert!(hub.accept_decision_card(&work_record(), newer));
+
+        assert_eq!(hub.work_cards_held(), 1, "one per request");
+        let got = line.cards();
+        assert_eq!(got.len(), 2, "each version was written once: {got:?}");
+        assert!(
+            matches!(&got[1], ServerMsg::DeviceDecisionCard { prompt, .. }
+            if prompt == "Which cache should it target?")
+        );
+    }
+
+    #[test]
+    fn a_device_that_connects_later_is_written_the_cards_it_may_have_and_a_stranger_none() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let (stranger, _) = act_device(&hub, "Stranger", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+
+        // A connection made after the card arrived, through the real attach.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = hub.attach_sender(&phone, tx);
+        let mut got = vec![];
+        while let Ok(m) = rx.try_recv() {
+            got.push(m);
+        }
+        assert_eq!(
+            got.iter()
+                .filter(|m| matches!(m, ServerMsg::DeviceDecisionCard { .. }))
+                .count(),
+            1,
+            "{got:?}"
+        );
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard2 = hub.attach_sender(&stranger, tx);
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, ServerMsg::DeviceDecisionCard { .. }), "{m:?}");
+        }
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &stranger));
+    }
+
+    #[test]
+    fn a_resolved_decision_drops_its_card_and_it_is_not_replayed_to_a_reconnect() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let mut line = connect(&hub, &phone);
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert_eq!(line.cards().len(), 1);
+
+        hub.forget_work_card(WORK, REQUEST);
+
+        assert_eq!(hub.work_cards_held(), 0);
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _guard = hub.attach_sender(&phone, tx);
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, ServerMsg::DeviceDecisionCard { .. }), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_card_is_dropped_at_its_deadline_and_never_written_after_it() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        let (laggard, laggard_key) = act_device(&hub, "Laggard", DeviceKind::Iphone);
+        let _phone_line = connect(&hub, &phone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let soon = card_with(|_, _, d| *d = Some(Utc::now() + chrono::Duration::milliseconds(300)));
+        assert!(hub.accept_decision_card(&work_record(), soon));
+        assert_eq!(hub.work_cards_held(), 1);
+        assert!(hub.work_card_delivered(WORK, REQUEST, &phone));
+
+        std::thread::sleep(Duration::from_millis(450));
+
+        assert_eq!(hub.work_cards_held(), 0, "gone at its deadline");
+        assert!(!hub.work_card_delivered(WORK, REQUEST, &phone));
+        // A device accepted only now is not written a card that has ended.
+        let mut line = connect(&hub, &laggard);
+        host_accepts_report(
+            &hub,
+            WORK,
+            Egress::Work,
+            &[(&phone, &key), (&laggard, &laggard_key)],
+        );
+        assert!(line.cards().is_empty());
+    }
+
+    #[test]
+    fn a_lost_uplink_and_a_new_connection_of_the_host_each_drop_its_cards() {
+        for how in ["the uplink ended", "the host connected again"] {
+            let (_d, hub, _up) = hub_with_work();
+            let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+            host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+            assert!(hub.accept_decision_card(&work_record(), card()));
+            assert_eq!(hub.work_cards_held(), 1, "{how}");
+
+            if how == "the uplink ended" {
+                hub.host_disconnected(WORK);
+            } else {
+                hub.host_connected(WORK);
+            }
+
+            assert_eq!(hub.work_cards_held(), 0, "{how}");
+            assert!(!hub.work_card_delivered(WORK, REQUEST, &phone), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_is_not_in_shape_is_held_by_nobody_and_counted() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        let mut line = connect(&hub, &phone);
+        let set = |f: fn(&mut ServerMsg)| card_where(f);
+        let long_prompt = "p".repeat(4_001);
+        let cases: Vec<(&str, ServerMsg)> = vec![
+            (
+                "another host's name",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { host, .. } = m {
+                        *host = Some("kobe".into());
+                    }
+                }),
+            ),
+            (
+                "no host",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { host, .. } = m {
+                        *host = None;
+                    }
+                }),
+            ),
+            (
+                "a real (not pseudonymous) tag",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { tag, .. } = m {
+                        *tag = "cody-1".into();
+                    }
+                }),
+            ),
+            (
+                "a short pseudonymous tag",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { tag, .. } = m {
+                        *tag = "f-0a1b2c".into();
+                    }
+                }),
+            ),
+            (
+                "an empty request id",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { request_id, .. } = m {
+                        request_id.clear();
+                    }
+                }),
+            ),
+            (
+                "a request id with spaces",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { request_id, .. } = m {
+                        *request_id = "has spaces and text".into();
+                    }
+                }),
+            ),
+            (
+                "a request id over 64 bytes",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { request_id, .. } = m {
+                        *request_id = "r".repeat(65);
+                    }
+                }),
+            ),
+            (
+                "stays_on_host claimed",
+                set(|m| {
+                    if let ServerMsg::DeviceDecisionCard { stays_on_host, .. } = m {
+                        *stays_on_host = Some(DecisionStay::TooLong);
+                    }
+                }),
+            ),
+            (
+                "five choices (stays on the host)",
+                card_with(|c, _, _| {
+                    *c = ["a", "b", "c", "d", "e"].into_iter().map(choice).collect();
+                }),
+            ),
+            (
+                "a hidden character in the prompt",
+                card_with(|_, p, _| p.push('\u{200b}')),
+            ),
+            (
+                "a prompt that is too long",
+                card_with(|_, p, _| *p = long_prompt),
+            ),
+            ("no choices", card_with(|c, _, _| c.clear())),
+            ("an empty choice id", card_with(|c, _, _| c[0].id.clear())),
+            (
+                "a choice id over 200 bytes",
+                card_with(|c, _, _| c[0].id = "x".repeat(201)),
+            ),
+            (
+                "a control character in a choice id",
+                card_with(|c, _, _| c[0].id = "a\nb".into()),
+            ),
+            (
+                "a deadline already past",
+                card_with(|_, _, d| *d = Some(Utc::now() - chrono::Duration::seconds(1))),
+            ),
+        ];
+        // Anything that is not a card is not held, though it is no card to count.
+        assert!(!hub.accept_decision_card(&work_record(), ServerMsg::Pong));
+        assert_eq!(hub.work_cards_held(), 0);
+        let mut dropped = 0;
+        for (what, msg) in cases {
+            assert!(!hub.accept_decision_card(&work_record(), msg), "{what}");
+            dropped += 1;
+            assert_eq!(hub.card_drops(), dropped, "{what}: counted");
+            assert_eq!(hub.work_cards_held(), 0, "{what}: held by nobody");
+        }
+        assert!(line.cards().is_empty(), "no device was written any of them");
+
+        // A satellite that is not a work host cannot have a card held either.
+        let personal = SatelliteRecord {
+            name: WORK.into(),
+            egress: Egress::Personal,
+        };
+        assert!(!hub.accept_decision_card(&personal, card()));
+        assert_eq!(hub.card_drops(), dropped + 1);
+        assert_eq!(hub.work_cards_held(), 0);
+
+        // And the good one is taken afterwards: none of the above poisoned it.
+        assert!(hub.accept_decision_card(&work_record(), card()));
+        assert_eq!(line.cards().len(), 1);
+    }
+
+    #[test]
+    fn a_card_with_no_deadline_and_with_exactly_four_choices_is_taken() {
+        let (_d, hub, _up) = hub_with_work();
+        let four = card_with(|c, _, d| {
+            *c = ["a", "b", "c", "d"].into_iter().map(choice).collect();
+            *d = None;
+        });
+        assert!(hub.accept_decision_card(&work_record(), four));
+        assert_eq!(hub.work_cards_held(), 1);
+    }
+
+    #[test]
+    fn a_work_host_accepts_a_device_for_decisions_and_for_nothing_else() {
+        let (_d, hub, _up) = hub_with_work();
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        assert!(!hub.host_accepts_decisions(WORK, &phone));
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.host_accepts_decisions(WORK, &phone));
+        assert!(
+            !hub.host_accepts(WORK, &phone),
+            "sends, approvals and answers are never offered by a work host"
+        );
+    }
+
+    #[test]
+    fn a_host_that_is_not_connected_accepts_nobody_whatever_it_last_said() {
+        let (_d, hub) = hub();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = hub.router().register(WORK, Egress::Work, tx);
+        let (phone, key) = act_device(&hub, "Phone", DeviceKind::Iphone);
+        host_accepts_report(&hub, WORK, Egress::Work, &[(&phone, &key)]);
+        assert!(hub.host_accepts_decisions(WORK, &phone));
+        hub.router().unregister(WORK, conn);
+        assert!(!hub.host_accepts_decisions(WORK, &phone));
     }
 
     // ── the build a device reported in its Hello ─────────────────────────────

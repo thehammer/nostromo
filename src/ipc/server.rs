@@ -669,8 +669,9 @@ impl Server {
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
         relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
-        // Only a personal satellite takes acceptances (a work one ignores the roster).
-        if setup.uplink.egress == super::devices::Egress::Personal {
+        // Every satellite takes acceptances: a work one only ever acts on a
+        // decide (`act::executor`), but a device must be accepted on it first.
+        {
             let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
             match super::act::acceptances::AcceptanceStore::load(&path) {
                 Ok(store) => relay.enable_acceptances(store),
@@ -857,8 +858,17 @@ impl LocalDispatch {
     pub(super) fn decide_from_device(
         &self,
         req: &super::act::decide::DeviceDecide<'_>,
+        device_accepted: &dyn Fn() -> bool,
     ) -> super::act::decide::DeviceDecideResult {
-        self.decisions.lock().unwrap().answer_from_device(req)
+        // The gate, and that the device is still accepted, are judged again
+        // under the registry's lock, with the gate the registry stamps its
+        // facts with (lock order: decisions, then the uplink's shared state or
+        // the acceptances, as when it stamps).
+        let mut registry = self.decisions.lock().unwrap();
+        let gate = registry.device_gate();
+        registry.answer_from_device_if(req, &|tag| {
+            device_accepted() && gate.as_ref().is_some_and(|g| g(tag))
+        })
     }
 
     /// Install the gate the decision registry stamps its facts with.
@@ -2683,6 +2693,21 @@ where
                             {
                                 session_mgr.lock().unwrap().drop_queued_device_messages(tag);
                             }
+                            // An acceptance changed: the open decisions are
+                            // stamped and broadcast again, so a work host sends
+                            // (or stops sending) their cards to match.
+                            if matches!(
+                                (&msg, &reply),
+                                (
+                                    ClientMsg::DeviceActAccept { .. },
+                                    ServerMsg::DeviceActAcceptances { .. }
+                                )
+                            ) {
+                                let restamped = decisions.lock().unwrap().restamp_active();
+                                for frame in restamped {
+                                    let _ = broadcast_tx.send(frame);
+                                }
+                            }
                             let _ = targeted_tx.send(reply);
                             continue;
                         }
@@ -3345,8 +3370,11 @@ pub(super) fn targeted_outbound(
     msg: ServerMsg,
     sensitive: &SensitiveTags,
 ) -> Option<ServerMsg> {
-    let is_card_for_device =
-        trust == PeerTrust::Paired && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+    let is_card_for_device = trust == PeerTrust::Paired
+        && matches!(
+            msg,
+            ServerMsg::SessionApprovalCard { .. } | ServerMsg::DeviceDecisionCard { .. }
+        );
     let is_watch_pair_outcome =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
     if is_card_for_device || is_watch_pair_outcome {
@@ -6506,10 +6534,16 @@ fn with_you_may_answer(
     let (Some(device_id), Some(hub)) = (viewer.device, viewer.hub) else {
         return msg;
     };
-    stamp_you_may_answer(msg, facts, trust, |host| {
+    stamp_you_may_answer(msg, facts, trust, |host, request_id| {
         let holds_act = hub.act_key(device_id).is_some();
         let accepted = match host {
             None => holds_act,
+            // A work host's decision is answerable from here only once its card
+            // was written to this device: the shell alone carries no text.
+            Some(h) if hub.router().host_egress(h) == Some(super::devices::Egress::Work) => {
+                hub.host_accepts_decisions(h, device_id)
+                    && hub.work_card_delivered(h, request_id, device_id)
+            }
             Some(h) => hub.host_accepts(h, device_id),
         };
         hub.device_kind(device_id)
@@ -6518,26 +6552,28 @@ fn with_you_may_answer(
 }
 
 /// [`with_you_may_answer`] once the device's standing is known: `standing` is
-/// asked for the frame's host and answers (holds Act now, host accepts, kind).
+/// asked for the frame's host and request id and answers (holds Act now, host accepts, kind).
 /// Only a `Paired` peer is ever stamped.
 fn stamp_you_may_answer(
     mut msg: ServerMsg,
     facts: Option<super::act::decide::DecisionFacts>,
     trust: PeerTrust,
-    standing: impl FnOnce(Option<&str>) -> Option<(bool, bool, super::devices::DeviceKind)>,
+    standing: impl FnOnce(Option<&str>, &str) -> Option<(bool, bool, super::devices::DeviceKind)>,
 ) -> ServerMsg {
     let (PeerTrust::Paired, Some(facts)) = (trust, facts) else {
         return msg;
     };
     if let ServerMsg::DecisionRequest {
         host,
+        request_id,
         you_may_answer,
         ..
     } = &mut msg
     {
-        *you_may_answer = standing(host.as_deref()).is_some_and(|(holds, accepted, kind)| {
-            super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
-        });
+        *you_may_answer =
+            standing(host.as_deref(), request_id).is_some_and(|(holds, accepted, kind)| {
+                super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
+            });
     }
     msg
 }
@@ -7915,7 +7951,7 @@ mod tests {
             may_answer: true,
             stays_on_host: None,
         });
-        let yes = |_: Option<&str>| Some((true, true, DeviceKind::Iphone));
+        let yes = |_: Option<&str>, _: &str| Some((true, true, DeviceKind::Iphone));
         let stamped = |trust, facts| match stamp_you_may_answer(
             decision_with_push_facts(),
             facts,
@@ -9304,5 +9340,243 @@ mod forwarder_tests {
     #[tokio::test]
     async fn a_local_client_with_a_full_queue_is_told_the_same_and_not_closed() {
         the_gap_for_lost_frames_reaches_the_slow_client(true).await;
+    }
+}
+
+/// The satellite's answer to a decision is judged by the decision gate once
+/// more under the registry's own lock, just before it applies (D4): the gate
+/// the executor looked at may have closed since.
+#[cfg(test)]
+mod decide_gate_tests {
+    use super::*;
+    use crate::ipc::act::decide::{decision_card_digest, DeviceDecide, DeviceDecideResult};
+    use crate::ipc::protocol::{DecisionChoice, DeviceDecisionAnswer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TAG: &str = "cody-a";
+
+    fn choices() -> Vec<DecisionChoice> {
+        ["yes", "no"]
+            .into_iter()
+            .map(|id| DecisionChoice {
+                id: id.into(),
+                label: format!("Label {id}"),
+                detail: None,
+                is_default: false,
+            })
+            .collect()
+    }
+
+    struct Open {
+        dispatch: LocalDispatch,
+        request_id: String,
+        digest: String,
+        rx: tokio::sync::oneshot::Receiver<crate::ipc::decisions::DecisionOutcome>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn open_decision() -> Open {
+        let dir = tempfile::tempdir().unwrap();
+        let dispatch = LocalDispatch::for_test(
+            Arc::new(Mutex::new(SessionManager::with_store_path(
+                dir.path().join("ids.json"),
+            ))),
+            dir.path().join("perri"),
+        );
+        let (request_id, rx, shown) = dispatch.decisions.lock().unwrap().submit(
+            TAG.into(),
+            "Ship it?".into(),
+            None,
+            choices(),
+            None,
+        );
+        assert!(shown.is_some());
+        let digest = decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+        Open {
+            dispatch,
+            request_id,
+            digest,
+            rx,
+            _dir: dir,
+        }
+    }
+
+    impl Open {
+        fn decide(&self, tag: &str) -> DeviceDecideResult {
+            self.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag,
+                    request_id: &self.request_id,
+                    card_digest: &self.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
+                },
+                &|| true,
+            )
+        }
+
+        fn is_open(&mut self) -> bool {
+            matches!(
+                self.rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        }
+    }
+
+    #[test]
+    fn an_answer_is_applied_while_the_installed_gate_is_open_and_is_focus_closed_after_it_closes() {
+        let mut open = open_decision();
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&gate_open);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| flag.load(Ordering::SeqCst)));
+
+        // The executor's own gate was open a moment ago; now it is closed.
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open(), "the request stays open");
+
+        gate_open.store(true, Ordering::SeqCst);
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn an_answer_from_a_device_no_longer_accepted_is_not_applied() {
+        let mut open = open_decision();
+        open.dispatch.install_decision_gate(Arc::new(|_| true));
+        let req = |open: &Open, accepted: bool| {
+            open.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag: TAG,
+                    request_id: &open.request_id,
+                    card_digest: &open.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
+                },
+                &|| accepted,
+            )
+        };
+        // Withdrawn between the executor's look and the apply: refused, open.
+        assert_eq!(req(&open, false), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+        assert_eq!(req(&open, true), DeviceDecideResult::Applied);
+    }
+
+    #[test]
+    fn an_answer_is_never_applied_where_no_gate_was_installed() {
+        let mut open = open_decision();
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+    }
+
+    #[test]
+    fn the_gate_is_asked_for_the_decisions_own_focus() {
+        let open = open_decision();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        open.dispatch.install_decision_gate(Arc::new(move |tag| {
+            log.lock().unwrap().push(tag.to_string());
+            true
+        }));
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert_eq!(*asked.lock().unwrap(), vec![TAG.to_string()]);
+    }
+
+    /// The registry's lock is taken, then the gate runs (which may take other
+    /// locks); neither a decide racing the gate's own state changing nor a new
+    /// request being raised under the same registry can deadlock.
+    #[test]
+    fn a_decide_racing_the_gate_changing_and_new_requests_never_deadlocks() {
+        let open = open_decision();
+        let gate_state = Arc::new(Mutex::new(true));
+        let g = Arc::clone(&gate_state);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| *g.lock().unwrap()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let flipper = {
+            let (g, stop, done) = (Arc::clone(&gate_state), Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut on = g.lock().unwrap();
+                    *on = !*on;
+                }
+                let _ = done.send(());
+            })
+        };
+        let raiser = {
+            let d = open.dispatch.clone();
+            let (stop, done) = (Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut r = d.decisions.lock().unwrap();
+                    let _ = r.submit("cody-z".into(), "x".into(), None, choices(), None);
+                    r.cancel_tag("cody-z");
+                }
+                let _ = done.send(());
+            })
+        };
+        let decider = {
+            let d = open.dispatch.clone();
+            let done = done_tx.clone();
+            std::thread::spawn(move || {
+                d.decisions.lock().unwrap().cancel_tag(TAG);
+                for _ in 0..2_000 {
+                    // A fresh request each round, answered with a valid choice:
+                    // the gate is asked under the registry's lock whenever the
+                    // other checks pass.
+                    let (request_id, _rx, _shown) = d.decisions.lock().unwrap().submit(
+                        TAG.into(),
+                        "Ship it?".into(),
+                        None,
+                        choices(),
+                        None,
+                    );
+                    let digest =
+                        decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+                    let got = d.decide_from_device(
+                        &DeviceDecide {
+                            tag: TAG,
+                            request_id: &request_id,
+                            card_digest: &digest,
+                            answer: &DeviceDecisionAnswer::Choice {
+                                choice_id: "yes".into(),
+                            },
+                            signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                            device_name: "Sample iPhone",
+                        },
+                        &|| true,
+                    );
+                    assert!(
+                        matches!(
+                            got,
+                            DeviceDecideResult::Applied | DeviceDecideResult::FocusClosed
+                        ),
+                        "{got:?}"
+                    );
+                    d.decisions.lock().unwrap().cancel_tag(TAG);
+                }
+                let _ = done.send(());
+            })
+        };
+        // The decider finishes its rounds; the others then stop. A deadlock is
+        // a failure here, not a hang.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "a decide, the gate changing and a new request deadlocked"
+        );
+        stop.store(true, Ordering::SeqCst);
+        for t in [flipper, raiser, decider] {
+            t.join().unwrap();
+        }
     }
 }

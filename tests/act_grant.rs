@@ -1632,7 +1632,7 @@ async fn withdrawing_on_the_satellite_is_immediate() {
 // ── what the primary tells whom ───────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_work_satellite_never_gets_the_roster_and_its_report_is_dropped() {
+async fn a_work_satellite_is_sent_the_roster_and_its_report_counts_for_decisions_only() {
     let primary = Rig::new().await;
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
     let mut work = raw_sat(&primary, "kobe", Egress::Work, SatelliteAdmin::RevokeOnly).await;
@@ -1649,28 +1649,25 @@ async fn a_work_satellite_never_gets_the_roster_and_its_report_is_dropped() {
 
     grant_act(&mut admin, &mut phone, &key).await;
 
-    // The personal satellite is sent the roster, with the key it will pin ...
-    let roster = personal
-        .next("the roster", |f| {
-            f["uplink"] == "server"
-                && f["msg"]["type"] == "device_act_roster"
-                && f["msg"]["devices"]
-                    .as_array()
-                    .is_some_and(|d| d.iter().any(|e| e["device_id"] == phone.id.as_str()))
-        })
-        .await;
-    let entry = &roster["msg"]["devices"][0];
-    assert_eq!(entry["public_key"], key.public_b64().as_str());
-    assert_eq!(entry["key_id"], key.key_id().as_str());
-    // ... and the work one is sent none, neither when it connected nor now.
-    work.settle().await;
-    assert!(
-        work.roster_frames().is_empty(),
-        "a work satellite was sent the roster: {:#?}",
-        work.roster_frames()
-    );
+    // Both satellites are sent the roster, with the key each will pin (a work
+    // satellite takes a device's answer to a decision, and needs it).
+    for (name, sat) in [("the personal", &mut personal), ("the work", &mut work)] {
+        let roster = sat
+            .next(&format!("the roster for {name} satellite"), |f| {
+                f["uplink"] == "server"
+                    && f["msg"]["type"] == "device_act_roster"
+                    && f["msg"]["devices"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|e| e["device_id"] == phone.id.as_str()))
+            })
+            .await;
+        let entry = &roster["msg"]["devices"][0];
+        assert_eq!(entry["public_key"], key.public_b64().as_str(), "{name}");
+        assert_eq!(entry["key_id"], key.key_id().as_str(), "{name}");
+    }
 
-    // A report from the work satellite is dropped and counted, whatever it says.
+    // A work satellite's report for the device's current key is applied: the
+    // device is accepted there for a decision's answer and for nothing else.
     phone.forget();
     let phone_id = phone.id.clone();
     let report = |key_id: &str| UplinkFrame::Client {
@@ -1681,11 +1678,22 @@ async fn a_work_satellite_never_gets_the_roster_and_its_report_is_dropped() {
             }],
         },
     };
+    // A report for a key the device no longer holds counts for nothing.
+    work.send(&report("AAAAAAAAAAAAAAAA")).await;
+    work.settle().await;
+    assert!(!primary.hub.host_accepts_decisions("kobe", &phone.id));
     work.send(&report(&key.key_id())).await;
-    Rig::wait_until("the work report to be dropped", || {
-        primary.hub.report_drops() == 1
+    Rig::wait_until("the work report to be applied", || {
+        primary.hub.host_accepts_decisions("kobe", &phone.id)
     })
     .await;
+    assert!(
+        !primary.hub.host_accepts("kobe", &phone.id),
+        "a work host is not an accepting host for sends, approvals or answers"
+    );
+    assert_eq!(primary.hub.report_drops(), 0, "nothing is dropped now");
+
+    // What the device is told is unchanged: the work host is not listed to it.
     phone.conn.sync().await;
     let states: Vec<State> = phone.conn.take_all().iter().filter_map(as_state).collect();
     assert!(
@@ -1708,11 +1716,7 @@ async fn a_work_satellite_never_gets_the_roster_and_its_report_is_dropped() {
         (state.tier, state.key_id),
         (ActTier::Act, Some(key.key_id()))
     );
-    assert_eq!(
-        primary.hub.report_drops(),
-        1,
-        "only the work report was dropped"
-    );
+    assert!(primary.hub.host_accepts("sat2", &phone.id));
 }
 
 #[tokio::test]
