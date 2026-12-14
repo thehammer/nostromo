@@ -465,6 +465,7 @@ impl Server {
             });
         let switch = Arc::clone(self.hub.decisions());
         let sensitive = self.sensitive.clone();
+        let scope = super::uplink::PhiScope::new(phi_repos);
         let mgr = Arc::downgrade(session_mgr);
         let gate: super::act::primary::FocusDecisionsGate = Arc::new(move |tag: &str| {
             if !switch.enabled() {
@@ -474,7 +475,7 @@ impl Server {
                 return DecisionsGate::FocusClosed;
             };
             let focuses = mgr.lock().unwrap().focus_registry();
-            let mut phi = super::uplink::PhiScope::new(phi_repos.clone());
+            let mut phi = scope.clone();
             phi.refresh(&focuses);
             // A tag the registry does not hold cannot be classified: closed.
             if sensitive.tag_is_sensitive(tag) || !phi.tag_is_shareable(tag) {
