@@ -76,14 +76,15 @@ public enum OutboundPolicy {
     /// The Act verbs (phase 2): a paired device's, handled by the daemon's act pre-dispatch hook
     /// for a paired device only (like `pairedDeviceTypes`), never for a network peer in general. They
     /// are not network verbs, so they stay out of `allowedTypes` (which must equal `NETWORK_ALLOWED`).
-    /// Five are signed with the device's Secure Enclave key and refused by the daemon unless the
-    /// Mac's human granted Act; `device_act_status` is a read. Exactly these six;
+    /// Six are signed with the device's Secure Enclave key and refused by the daemon unless the
+    /// Mac's human granted Act; `device_act_status` is a read. Exactly these seven;
     /// `tests/ios_policy` pins the set against the daemon's `ACT_DEVICE_VERBS`.
     public static let actDeviceTypes: Set<String> = [
         "device_act_confirm",
         "device_act_send",
         "device_act_answer",
         "device_act_approve",
+        "device_act_decide",
         "device_act_stop",
         "device_act_status",
     ]
@@ -106,6 +107,8 @@ public final class WebSocketClient: ObservableObject {
     @Published public private(set) var isReconnectingQuietly: Bool = false
     /// `Welcome.features` from the server: `"ws"`, `"pair"`, `"hosts"`, ...
     @Published public private(set) var serverFeatures: Set<String> = []
+    /// `Welcome.host` from the server: the name it answers to in a signed decision. nil when it sends none.
+    @Published public private(set) var welcomeHost: String?
     /// A rotation's new token was refused before it ever worked and the old one was restored: "Securing
     /// didn't finish." Cleared by `acknowledgeSecuringNotice()`.
     @Published public private(set) var securingDidNotFinish = false
@@ -523,6 +526,7 @@ public final class WebSocketClient: ObservableObject {
                 deadline.cancel()
                 settleRotation(credential: credential, wasPrevious: isPrevious)
                 serverFeatures = Set(ServerMsg.welcomeFeatures(from: data))
+                welcomeHost = ServerMsg.welcomeHost(from: data)
                 if !subscribeAtOnce {
                     // A daemon run other than the one the numbers came from (it restarted) numbers
                     // from 1 again: the tracker drops them here, and the Subscribe asks for nothing

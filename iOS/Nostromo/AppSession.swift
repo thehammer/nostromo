@@ -46,6 +46,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
     private(set) var approvalHeld: ApprovalRoute.Held?
     /// True while a tapped approval asks the primary where it waits (up to a few seconds).
     @Published var approvalOpening = false
+    /// A decision asked to be shown (`openDecision`), until the app's sheet has taken it. Carries ids only.
+    @Published var decisionRequested: DecisionRef?
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
     @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?
@@ -393,6 +395,13 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     /// A banner's Settings button.
     func openConnectionSettings() { connectionSettingsRequested = true }
+
+    /// Shows the decision card for `requestId` on `host` (nil or empty: the primary's own). The one entry
+    /// point for a row, a notification or a link that opens a decision; the card says by itself when the
+    /// decision is no longer waiting.
+    func openDecision(host: String?, requestId: String) {
+        decisionRequested = DecisionRef(host: host, requestId: requestId)
+    }
 
     func didPair(_ credential: DeviceCredential, address: String, port: UInt16) {
         client?.stop()

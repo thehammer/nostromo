@@ -26,6 +26,8 @@ public enum ActKind: String, Equatable {
     case answer
     /// Allow once or Deny of a waiting tool-permission prompt.
     case approve
+    /// One of the choices of a decision, or Dismiss.
+    case decide
     /// A send that carries pictures (the text-only send stays `send`).
     case sendImages = "send_images"
 }
@@ -84,6 +86,12 @@ public enum ActProof {
     public static func approveBody(cardId: String, cardDigest: String, answer: ApprovalChoice,
                                    nonce: String) -> Data {
         Data("\(cardId)\n\(cardDigest)\n\(answer.rawValue)\n\(nonce)".utf8)
+    }
+
+    /// `decide`: `"{request_id}\n{card_digest}\n{answer}"`, `answer` being `choice:{id}` or `dismiss`.
+    /// `cardDigest` is the one the phone computed from what it drew, never the frame's.
+    public static func decideBody(requestId: String, cardDigest: String, answer: DeviceDecideAnswer) -> Data {
+        Data("\(requestId)\n\(cardDigest)\n\(answer.bodyText)".utf8)
     }
 
     static func base64url(_ data: Data) -> String {

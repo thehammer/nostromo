@@ -149,6 +149,15 @@ extension ServerMsg {
         return json["features"] as? [String] ?? []
     }
 
+    /// `Welcome.host`: the name this primary answers to in a device's signed action (what a decision of its
+    /// own sessions is signed for). nil when the frame has none or is not a welcome.
+    public static func welcomeHost(from data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["type"] as? String == "welcome",
+              let host = json["host"] as? String, !host.isEmpty else { return nil }
+        return host
+    }
+
     /// The pairing and host frames; `nil` for any other type string.
     static func decodePairingFrame(type_: String, data: Data) -> ServerMsg? {
         let dec = JSONDecoder()

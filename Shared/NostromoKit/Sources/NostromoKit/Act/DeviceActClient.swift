@@ -46,6 +46,7 @@ public struct ActEnvelope: Equatable {
         case stop(ClientDeviceActStop)
         case answer(ClientDeviceActAnswer)
         case approve(ClientDeviceActApprove)
+        case decide(ClientDeviceActDecide)
     }
 }
 
@@ -162,19 +163,41 @@ public final class DeviceActClient {
                            message: .approve(message))
     }
 
+    /// An answer to a decision, or its Dismiss. The body carries the digest the PHONE computed from what
+    /// it drew (`card.localDigest`), never the frame's. `host` is the host that owns the session (for
+    /// the primary's own, its `Welcome.host`). The caller refuses to ask for a choice the card did not offer.
+    func signDecide(card: DecisionCardModel, answer: DeviceDecideAnswer, host: String,
+                    signer: any ActSigner) throws -> ActEnvelope {
+        let digest = card.localDigest
+        let body = ActProof.decideBody(requestId: card.card.requestId, cardDigest: digest, answer: answer)
+        let (id, at, sig) = try sign(.decide, host: host, tag: card.card.tag, body: body, signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        let message = ClientDeviceActDecide(host: host, tag: card.card.tag, requestId: card.card.requestId,
+                                            cardDigest: digest, answer: answer, proof: proof)
+        return ActEnvelope(kind: .decide, host: host, tag: card.card.tag, actionId: id, createdAtMs: at,
+                           message: .decide(message))
+    }
+
+    /// Whether the primary takes a decision answer (`Welcome.features` lists `act_decide_v1`).
+    public var primaryServesDecisions: Bool { transport.features.contains(ActClient.decideFeature) }
+
+    /// The name the primary answers to in a signed decision of its own sessions (`Welcome.host`).
+    public var primaryHostName: String? { transport.primaryHostName }
+
     // MARK: - Sending
 
     /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
     @discardableResult
     func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
-        // An Allow is proven by its own fresh Face ID, not by the Act session, so it needs only the
-        // guards of a read; every other verb needs the session unlocked.
-        if let refusal = envelope.kind == .approve ? readRefusal : refusal { return refusal }
+        // An Allow or a decision answer is proven by its own fresh Face ID, not by the Act session, so it
+        // needs only the guards of a read; every other verb needs the session unlocked.
+        if let refusal = envelope.kind == .approve || envelope.kind == .decide ? readRefusal : refusal { return refusal }
         switch envelope.message {
         case .send(let message):     transport.send(message)
         case .stop(let message):     transport.send(message)
         case .answer(let message):   transport.send(message)
         case .approve(let message):  transport.send(message)
+        case .decide(let message):   transport.send(message)
         }
         return nil
     }
@@ -219,6 +242,8 @@ enum ActClient {
     static let feature = "act"
     /// `Welcome.features` entry of a primary that takes pictures in a send.
     static let imagesFeature = "device_act_images_v1"
+    /// `Welcome.features` entry of a primary that answers a decision for an accepted device.
+    static let decideFeature = "act_decide_v1"
     /// The daemon answers at most this many ids in one status read.
     static let statusBatch = 20
 }
