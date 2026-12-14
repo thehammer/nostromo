@@ -319,6 +319,21 @@ impl Rig {
         }
     }
 
+    /// Advance the paused clock a second at a time, giving the real session
+    /// processes a moment of real time between steps, until exactly `tags` are
+    /// live. A start is a real process spawn: a fixed number of virtual seconds
+    /// races it on a loaded machine.
+    async fn advance_until_live(&self, tags: &[&str]) {
+        for _ in 0..600 {
+            self.advance(secs(1)).await;
+            if self.live_tags() == tags {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.live_tags(), tags, "the sessions never all came up");
+    }
+
     /// Wait (real time) for `probe`, giving the runner its turns meanwhile.
     async fn eventually(&self, what: &str, mut probe: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + secs(30);
@@ -1559,8 +1574,7 @@ async fn one_truncated_push_does_not_empty_the_book() {
     rig.push_registry(&["one", "two", "three"]);
     rig.handle.boot();
     rig.settle().await;
-    rig.advance(secs(10)).await;
-    assert_eq!(rig.live_tags(), ["one", "two", "three"]);
+    rig.advance_until_live(&["one", "two", "three"]).await;
 }
 
 // ── 8, 9, 10, 12. notices and sessions ──────────────────────────────────────
