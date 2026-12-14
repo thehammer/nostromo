@@ -599,7 +599,7 @@ final class DeviceAdminModel: ObservableObject {
                 approvalsReadId = readId
                 transport?.deviceApprovalsGet(requestId: readId)
             }
-            if decisionsSupported {
+            if self.decisionsSupported {
                 let readId = makeId()
                 decisionsReadId = readId
                 transport?.deviceDecisionsGet(requestId: readId)
