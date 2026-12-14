@@ -58,6 +58,7 @@ final class DecisionActionsTests: XCTestCase {
                                  canSendAnswers: setup.actions.canSendAnswers,
                                  progress: setup.actions.progress(host: card.host, requestId: card.requestId),
                                  ending: nil, confirming: confirming, nowMs: setup.actions.primaryNowMs)
+            .gated(true)
     }
 
     private func frames(_ setup: Setup) -> [[String: Any]] { setup.rig.transport.sends("device_act_decide") }
@@ -142,7 +143,7 @@ final class DecisionActionsTests: XCTestCase {
                                  detail: nil, choices: card.choices, deadlineMs: nil, youMayAnswer: true)
         setup.source.card = other
         let drawnOther = DecisionCardModel(card: other, agent: nil, deviceName: "x", canSendAnswers: true,
-                                           progress: nil, ending: nil, confirming: nil, nowMs: 0)
+                                           progress: nil, ending: nil, confirming: nil, nowMs: 0).gated(true)
         setup.actions.answer(card: drawnOther, choice: card.choices[1])
         await actEventually("the second answer is sent") { self.frames(setup).count == 2 }
 
@@ -333,7 +334,7 @@ final class DecisionActionsTests: XCTestCase {
 
     func testEachRefusalAndTheElsewhereResultBecomesItsState() async throws {
         let cases: [(ActResultState, ActRefusalReason?, String?, DecisionProgress)] = [
-            (.answeredElsewhere, nil, "Sample iPad", .answeredElsewhere(by: "Sample iPad", atMs: 0)),
+            (.answeredElsewhere, nil, "Sample iPad", .answeredElsewhere(by: "Sample iPad", atMs: 0, dismissed: true)),
             (.refused, .timedOut, nil, .refused(.timedOut)),
             (.refused, .requestChanged, nil, .refused(.requestChanged)),
             (.refused, .expired, nil, .refused(.expired)),
@@ -441,6 +442,93 @@ final class DecisionActionsTests: XCTestCase {
         setup.actions.answer(card: model(setup, card), choice: card.choices[0])
         await actEventually("not sent") { self.progress(setup, card) == .notSent(.noConnection) }
 
+        XCTAssertTrue(frames(setup).isEmpty)
+    }
+
+    // MARK: - A failed send never locks the card
+
+    func testAfterNoConnectionANewTapLeadsToConfirmingAndASendGoesOut() async throws {
+        let setup = makeSetup()
+        let card = makeCard()
+        await setup.rig.setConnected(false)
+        setup.actions.answer(card: model(setup, card), choice: card.choices[0])
+        await actEventually("not sent") { self.progress(setup, card) == .notSent(.noConnection) }
+        XCTAssertTrue(frames(setup).isEmpty)
+
+        await setup.rig.setConnected(true)
+        // The sheet is closed and opened again: nothing was tapped yet, the card still takes a tap.
+        let reopened = model(setup, card)
+        XCTAssertTrue(reopened.isAnswerable)
+        XCTAssertEqual(reopened.state, .notSent("No connection"))
+        // A tap on the other choice leads to the confirm box, with the failure kept as a note.
+        let tapped = model(setup, card, confirming: .choice("no"))
+        XCTAssertEqual(tapped.state, .confirming(.choice("no")))
+        XCTAssertEqual(tapped.failureLine, "No connection")
+
+        XCTAssertEqual(setup.actions.answer(card: tapped, choice: card.choices[1]), .started)
+        await waitUntilSent(setup, card)
+        XCTAssertEqual(frames(setup).count, 1, "the retry went out")
+        XCTAssertEqual(frames(setup).first?["answer"] as? [String: String], ["kind": "choice", "choice_id": "no"])
+        XCTAssertEqual(model(setup, card).failureLine, nil, "the failure was cleared by the new attempt")
+    }
+
+    func testAfterNoConnectionDismissCanBeSentToo() async throws {
+        let setup = makeSetup()
+        let card = makeCard()
+        await setup.rig.setConnected(false)
+        setup.actions.dismiss(card: model(setup, card))
+        await actEventually("not sent") { self.progress(setup, card) == .notSent(.noConnection) }
+        await setup.rig.setConnected(true)
+
+        XCTAssertEqual(setup.actions.dismiss(card: model(setup, card, confirming: .dismiss)), .started)
+        await waitUntilSent(setup, card)
+        XCTAssertEqual(frames(setup).count, 1)
+    }
+
+    func testAfterMayHaveReachedTheCardCanBeAnsweredAgainAndTheHostsReplayIsTheFirstResult() async throws {
+        let setup = makeSetup()
+        let card = makeCard()
+        let id = try await sendAndGetId(setup, card)
+        setup.rig.transport.frames.send(actResultFrame(id, .lost, reason: .mayHaveReached))
+        await actEventually("may have reached") { self.progress(setup, card) == .notSent(.mayHaveReached) }
+
+        let retry = model(setup, card, confirming: .choice("yes"))
+        XCTAssertEqual(retry.state, .confirming(.choice("yes")))
+        XCTAssertEqual(setup.actions.answer(card: retry, choice: card.choices[0]), .started)
+        await waitUntilSent(setup, card)
+        XCTAssertEqual(frames(setup).count, 2, "sent again: safe, the host answers a replay with the first result")
+    }
+
+    // MARK: - Not before the card has been shown, not past its deadline
+
+    func testNothingIsSignedWhileTheOnScreenGateIsShut() async {
+        let setup = makeSetup()
+        let card = makeCard()
+        setup.source.card = card
+        let shut = DecisionCardModel(card: card, agent: nil, deviceName: "d", canSendAnswers: setup.actions.canSendAnswers,
+                                     progress: nil, ending: nil, confirming: .choice("yes"),
+                                     nowMs: setup.actions.primaryNowMs)
+
+        XCTAssertEqual(setup.actions.answer(card: shut, choice: card.choices[0]), .unavailable)
+        XCTAssertEqual(setup.actions.dismiss(card: shut), .unavailable)
+        XCTAssertEqual(setup.actions.answer(card: shut.gated(false), choice: card.choices[0]), .unavailable)
+        await actPump()
+
+        XCTAssertEqual(setup.rig.authenticator.callCount, 0, "not even Face ID is asked")
+        XCTAssertTrue(frames(setup).isEmpty)
+        XCTAssertNil(progress(setup, card))
+        XCTAssertEqual(setup.actions.answer(card: shut.gated(true), choice: card.choices[0]), .started)
+    }
+
+    func testACardAlreadyPastItsDeadlineIsNotOfferedToFaceID() async {
+        let setup = makeSetup()
+        let card = makeCard(deadlineMs: ActRig.serverTimeMs - 1_000)
+        setup.source.card = card
+        let late = model(setup, card, confirming: .choice("yes"))
+        XCTAssertFalse(late.isAnswerable)
+
+        XCTAssertEqual(setup.actions.answer(card: late, choice: card.choices[0]), .unavailable)
+        XCTAssertEqual(setup.rig.authenticator.callCount, 0)
         XCTAssertTrue(frames(setup).isEmpty)
     }
 }

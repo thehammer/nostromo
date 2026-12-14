@@ -209,4 +209,213 @@ final class DecisionCardModelTests: XCTestCase {
         XCTAssertNil(ReasonPhrases.hostText(String(repeating: "a", count: ReasonPhrases.maxHostNameLength + 1)))
         XCTAssertEqual(ReasonPhrases.answerOn(host: nil), "Answer it on your Mac")
     }
+
+    // MARK: - A failed send never locks the card
+
+    func testAFailedSendLeavesTheCardAnswerableAndANewTapReachesConfirming() {
+        for reason in [NotSentReason.noConnection, .mayHaveReached, .couldNotDeliver, .hostUnreachable] {
+            let c = card()
+            let idle = model(c, progress: .notSent(reason))
+            XCTAssertTrue(idle.isAnswerable, "\(reason)")
+            guard case .notSent(let phrase) = idle.state else { XCTFail("\(reason): \(idle.state)"); continue }
+            XCTAssertEqual(idle.failureLine, phrase)
+
+            for tap in [DecisionSelection.choice("pg"), .choice("my"), .dismiss] {
+                let tapped = model(c, progress: .notSent(reason), confirming: tap)
+                XCTAssertEqual(tapped.state, .confirming(tap), "\(reason) then \(tap)")
+                XCTAssertTrue(tapped.isAnswerable)
+                XCTAssertEqual(tapped.failureLine, phrase, "the failure stays as a note, it never blocks the retry")
+                XCTAssertNotNil(tapped.confirmLine(for: tap))
+            }
+        }
+    }
+
+    func testTheFailureLineIsOnlyForAFailureTheCardCanStillRetry() {
+        XCTAssertNil(model(card()).failureLine)
+        XCTAssertNil(model(card(), confirming: .choice("pg")).failureLine)
+        XCTAssertNil(model(card(), progress: .refused(.timedOut)).failureLine)
+        let ended = DecisionEndingRecord(kind: .timedOut, at: Date(timeIntervalSince1970: 0))
+        XCTAssertNil(model(card(), progress: .notSent(.noConnection), ending: ended).failureLine)
+    }
+
+    // MARK: - Past its deadline
+
+    func testACardAtOrPastItsDeadlineIsNotAnswerable() {
+        let deadline: UInt64 = 1_733_400_900_000
+        let c = card(deadlineMs: deadline)
+        XCTAssertTrue(model(c, nowMs: deadline - 1).isAnswerable)
+        XCTAssertFalse(model(c, nowMs: deadline).isAnswerable)
+        XCTAssertFalse(model(c, nowMs: deadline + 60_000).isAnswerable)
+        XCTAssertFalse(model(c, confirming: .choice("pg"), nowMs: deadline).isAnswerable)
+        XCTAssertFalse(model(c, nowMs: deadline + 1).gated(true).canTap)
+        XCTAssertEqual(model(c, nowMs: deadline).timeLeft, "Timed out")
+        XCTAssertTrue(model(card(deadlineMs: nil), nowMs: UInt64.max - 1).isAnswerable, "no deadline, no timeout")
+    }
+
+    // MARK: - The phone's own checks
+
+    private func custom(prompt: String = "Which?", detail: String? = nil, choices: [DecisionChoice]? = nil,
+                        staysOnHost: DecisionStaysOnHost? = nil) -> DecisionCard {
+        DecisionCard(host: "studio", tag: "t", requestId: "r", prompt: prompt, detail: detail,
+                     choices: choices ?? [DecisionChoice(id: "a", label: "A", detail: nil)],
+                     deadlineMs: nil, youMayAnswer: true, staysOnHost: staysOnHost)
+    }
+
+    private func choices(_ count: Int) -> [DecisionChoice] {
+        (0..<count).map { DecisionChoice(id: "c\($0)", label: "Choice \($0)", detail: nil) }
+    }
+
+    func testMoreThanFourChoicesIsReadOnlyEvenWhenTheDaemonSaidNothing() {
+        XCTAssertNil(model(custom(choices: choices(4))).readOnlyReason)
+        XCTAssertTrue(model(custom(choices: choices(4))).isAnswerable)
+        let five = model(custom(choices: choices(5)))
+        XCTAssertEqual(five.readOnlyReason, .staysOnHost(.tooManyChoices))
+        XCTAssertFalse(five.isAnswerable)
+        XCTAssertFalse(five.gated(true).canTap)
+        XCTAssertEqual(five.readOnlyReasonLine, "More than 4 choices")
+        XCTAssertEqual(five.answerOnLine, "Answer it on \(ApprovalBidi.forced("studio"))")
+    }
+
+    func testAHiddenOrControlCharacterAnywhereInTheTextIsReadOnlyEvenWhenTheDaemonSaidNothing() {
+        let hidden = ["\u{200B}", "\u{202E}", "\u{2066}", "\u{FEFF}", "\u{FE0F}", "\u{0007}", "\u{000D}", "\u{0000}", "\u{2028}"]
+        for mark in hidden {
+            let name = String(format: "U+%04X", mark.unicodeScalars.first!.value)
+            let places: [(String, DecisionCard)] = [
+                ("prompt", custom(prompt: "Ship\(mark) it?")),
+                ("detail", custom(detail: "Soon\(mark)")),
+                ("label", custom(choices: [DecisionChoice(id: "a", label: "Y\(mark)es", detail: nil)])),
+                ("choice detail", custom(choices: [DecisionChoice(id: "a", label: "Yes", detail: "x\(mark)")])),
+                ("choice id", custom(choices: [DecisionChoice(id: "a\(mark)", label: "Yes", detail: nil)])),
+            ]
+            for (place, c) in places {
+                if place == "choice id", !["\u{0007}", "\u{000D}", "\u{0000}"].contains(mark) { continue }
+                let drawn = model(c)
+                XCTAssertEqual(drawn.readOnlyReason, .staysOnHost(.hiddenCharacters), "\(name) in the \(place)")
+                XCTAssertFalse(drawn.isAnswerable)
+            }
+        }
+    }
+
+    func testATabAndALineFeedInTheTextAreAllowedAsTheApprovalCardAllowsThem() {
+        let drawn = model(custom(prompt: "Line one\nLine two\twith a tab", detail: "More\nlines"))
+        XCTAssertNil(drawn.readOnlyReason)
+        XCTAssertTrue(drawn.isAnswerable)
+    }
+
+    func testTheDaemonsReasonWinsOverThePhonesOwn() {
+        XCTAssertEqual(model(custom(prompt: "a\u{200B}", choices: choices(6), staysOnHost: .tooLong)).readOnlyReason,
+                       .staysOnHost(.tooLong))
+        XCTAssertEqual(model(custom(prompt: "a\u{200B}", choices: choices(6))).readOnlyReason, .staysOnHost(.tooManyChoices))
+    }
+
+    func testChoiceIdsAreMatchedByBytesAndCanonicallyEqualIdsAreReadOnly() {
+        let composed = "\u{00E9}", decomposed = "e\u{0301}"
+        XCTAssertTrue(composed == decomposed, "Swift's == treats them as equal: the premise of the check")
+        let one = custom(choices: [DecisionChoice(id: composed, label: "Composed", detail: nil)])
+        XCTAssertEqual(one.choice(withId: composed)?.label, "Composed")
+        XCTAssertNil(one.choice(withId: decomposed), "not the same bytes, not the same choice")
+        XCTAssertNil(model(one).confirmLine(for: .choice(decomposed)))
+        XCTAssertNil(model(one).faceIDReason(for: .choice(decomposed)))
+        XCTAssertNotNil(model(one).confirmLine(for: .choice(composed)))
+
+        let both = custom(choices: [DecisionChoice(id: composed, label: "One", detail: nil),
+                                    DecisionChoice(id: decomposed, label: "Two", detail: nil)])
+        XCTAssertNotNil(model(both).readOnlyReason, "a tap could not say which was meant")
+        XCTAssertFalse(model(both).isAnswerable)
+        let same = custom(choices: [DecisionChoice(id: "a", label: "One", detail: nil),
+                                    DecisionChoice(id: "a", label: "Two", detail: nil)])
+        XCTAssertNotNil(model(same).readOnlyReason)
+    }
+
+    // MARK: - The minimum time on screen
+
+    func testNothingCanBeTappedUntilTheCardHasBeenShownLongEnough() {
+        let start = ContinuousClock.now
+        let c = card()
+        let drawn = model(c)
+        var gate = ReadToEndGate()
+        XCTAssertFalse(drawn.isGateOpen(in: gate, at: start), "never shown")
+        gate.cardAppeared(digest: drawn.localDigest, at: start)
+
+        XCTAssertFalse(drawn.isGateOpen(in: gate, at: start))
+        XCTAssertFalse(drawn.isGateOpen(in: gate, at: start + ReadToEndGate.readFor - .milliseconds(1)))
+        XCTAssertTrue(drawn.isGateOpen(in: gate, at: start + ReadToEndGate.readFor))
+
+        XCTAssertFalse(drawn.canTap, "a card nobody opened the gate of takes no tap")
+        XCTAssertFalse(drawn.gated(false).canTap)
+        XCTAssertTrue(drawn.gated(true).canTap)
+        XCTAssertTrue(drawn.gated(true).isAnswerable)
+    }
+
+    func testAChangedDecisionStartsTheWaitAgain() {
+        let start = ContinuousClock.now
+        let first = model(card())
+        let changed = model(DecisionCard(host: "studio", tag: "cody-1", requestId: "req-1", prompt: "Which database, really?",
+                                         detail: nil, choices: card().choices, deadlineMs: 1_733_400_900_000,
+                                         youMayAnswer: true))
+        XCTAssertNotEqual(first.localDigest, changed.localDigest)
+        var gate = ReadToEndGate()
+        gate.cardAppeared(digest: first.localDigest, at: start)
+        XCTAssertTrue(first.isGateOpen(in: gate, at: start + .seconds(5)))
+
+        gate.cardAppeared(digest: changed.localDigest, at: start + .seconds(5))
+        XCTAssertFalse(changed.isGateOpen(in: gate, at: start + .seconds(5)))
+        XCTAssertFalse(first.isGateOpen(in: gate, at: start + .seconds(30)), "the old card's moment does not carry over")
+        XCTAssertTrue(changed.isGateOpen(in: gate, at: start + .seconds(5) + ReadToEndGate.readFor))
+    }
+
+    func testALongTextAlsoNeedsItsEndSeenForAFullSecond() {
+        let start = ContinuousClock.now
+        let long = model(custom(prompt: String(repeating: "word ", count: 80)))
+        let short = model(custom())
+        XCTAssertTrue(long.requiresEndSeen)
+        XCTAssertFalse(short.requiresEndSeen)
+        XCTAssertTrue(model(custom(prompt: (1...9).map { "line \($0)" }.joined(separator: "\n"))).requiresEndSeen)
+
+        var gate = ReadToEndGate()
+        gate.cardAppeared(digest: long.localDigest, at: start)
+        XCTAssertFalse(long.isGateOpen(in: gate, at: start + .seconds(10)), "shown, but its end never seen")
+
+        gate.endBecameVisible(digest: long.localDigest, at: start + .seconds(10))
+        XCTAssertFalse(long.isGateOpen(in: gate, at: start + .seconds(10)))
+        XCTAssertTrue(long.isGateOpen(in: gate, at: start + .seconds(10) + ReadToEndGate.readFor))
+    }
+
+    func testTheEndOfALongTextLeavingTheScreenBeforeASecondIsUpStartsItAgain() {
+        let start = ContinuousClock.now
+        let long = model(custom(prompt: String(repeating: "word ", count: 80)))
+        var gate = ReadToEndGate()
+        gate.cardAppeared(digest: long.localDigest, at: start)
+        gate.endBecameVisible(digest: long.localDigest, at: start + .seconds(2))
+        gate.endLeftScreen(digest: long.localDigest, at: start + .seconds(2) + .milliseconds(300))
+        XCTAssertFalse(long.isGateOpen(in: gate, at: start + .seconds(20)))
+    }
+
+    // MARK: - Dismissed elsewhere
+
+    func testADismissalByAnotherDeviceOrTheHostIsSaidAsADismissal() {
+        let at: UInt64 = 1_733_400_002_000
+        let device = model(card(), progress: .answeredElsewhere(by: "Sample iPad", atMs: at, dismissed: true))
+        XCTAssertEqual(device.statusLine, "Dismissed from Sample iPad · 2:47 pm")
+        let chose = model(card(), progress: .answeredElsewhere(by: "Sample iPad", atMs: at, dismissed: false))
+        XCTAssertEqual(chose.statusLine, "Answered from Sample iPad · 2:47 pm")
+        let host = model(card(), progress: .answeredElsewhere(by: "studio", atMs: at, dismissed: true))
+        XCTAssertEqual(host.statusLine, "Dismissed on \(ApprovalBidi.forced("studio"))")
+        let hostChose = model(card(), progress: .answeredElsewhere(by: "studio", atMs: at))
+        XCTAssertEqual(hostChose.statusLine, "Answered on \(ApprovalBidi.forced("studio"))")
+    }
+
+    // MARK: - The confirm line for every row
+
+    func testEveryRowsConfirmLineAndFaceIDReasonNameItsOwnLabelAndTheHost() {
+        let drawn = model(card())
+        let host = ApprovalBidi.forced("studio")
+        XCTAssertEqual(drawn.confirmLine(for: .choice("pg")), "Send '\(ApprovalBidi.forced("Postgres"))' to the session on \(host)?")
+        XCTAssertEqual(drawn.confirmLine(for: .choice("my")), "Send '\(ApprovalBidi.forced("MySQL"))' to the session on \(host)?")
+        XCTAssertEqual(drawn.confirmLine(for: .dismiss), "Send Dismiss to the session on \(host)?")
+        let reasons = [DecisionSelection.choice("pg"), .choice("my"), .dismiss].map { drawn.faceIDReason(for: $0) }
+        XCTAssertEqual(Set(reasons.compactMap { $0 }).count, 3, "three different taps say three different things")
+        XCTAssertTrue(reasons[1]?.contains("MySQL") == true)
+        XCTAssertFalse(reasons[1]?.contains("Postgres") == true)
+    }
 }

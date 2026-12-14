@@ -1371,7 +1371,7 @@ public final class DaemonStore: ObservableObject {
     /// `legacyAnswers`: the link is the legacy transport, whose answer is unsigned and needs no Act, so the
     /// card is answerable whatever the daemon's new facts say.
     public func decisionCardModel(ref: DecisionRef, confirming: DecisionSelection?,
-                                  legacyAnswers: Bool = false) -> DecisionCardModel? {
+                                  legacyAnswers: Bool = false, gateOpen: Bool = false) -> DecisionCardModel? {
         guard var card = decisionCard(host: ref.host, requestId: ref.requestId) else { return nil }
         if legacyAnswers {
             card = DecisionCard(host: card.host ?? "", tag: card.tag, requestId: card.requestId, prompt: card.prompt,
@@ -1383,6 +1383,7 @@ public final class DaemonStore: ObservableObject {
             canSendAnswers: legacyAnswers || decisionActions.canSendAnswers,
             progress: decisionActions.progress(host: card.host, requestId: card.requestId),
             ending: decisionEndings[card.requestId], confirming: confirming, nowMs: decisionActions.primaryNowMs)
+            .gated(gateOpen)
     }
 
     /// The agent class that asks, for the card's header.

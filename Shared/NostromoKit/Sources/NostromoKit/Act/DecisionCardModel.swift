@@ -164,8 +164,9 @@ public struct DecisionCardModel {
     /// The primary's time now, in ms; the base of the time left.
     public let nowMs: UInt64
     /// Whether the card has been on screen long enough (and, for a long text, its end seen): set by the
-    /// view from its `ReadToEndGate` through `gated(_:)`. Until then nothing can be tapped.
-    public private(set) var gateOpen: Bool = true
+    /// view from its `ReadToEndGate` through `gated(_:)`. Shut unless something opens it: nothing can be
+    /// tapped (or signed, see `DecisionActions`) on a card whose gate nobody opened.
+    public private(set) var gateOpen: Bool = false
     /// `ReasonPhrases`' clock text (default: the short time of day in the user's locale and zone).
     private let timeText: (Date) -> String
     private var notSentPhrase: String?
