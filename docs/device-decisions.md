@@ -9,8 +9,7 @@ read that first for the parts the two share (the signed-action envelope, refusal
 This is the **host side** (the Mac running the session) and the **primary's side** (routing, and answering for its
 own sessions: see "On the primary" below). The primary forwards a decide to a personal satellite through the generic act
 path and with its own checks (the Act key, accepted, shape, signature, the 60 s window and the allowance); a refused
-decide is final there, like a refused approve. The Mac app's switch shipped with the Mac app; the push facts and the phone's card are later slices (A1), and the
-Swift decoders ignore the new fields until the phone's card ships.
+decide is final there, like a refused approve. The Mac app's switch shipped with the Mac app; the push facts shipped with P1, and the phone's card (A1) reads the new fields.
 
 ## The rule
 
@@ -113,7 +112,11 @@ then, for each choice in offered order:
 
 `deadline_ms` is the deadline **as it is on the wire**, in milliseconds since the epoch, exact to the millisecond: the host
 cuts the deadline to whole milliseconds when it builds the request, so the frame carries exactly `.mmmZ` and the digest
-hashes that same value. A phone that parses the string reads the same number. The device hashes what it drew and never echoes a digest
+hashes that same value. A phone that parses the string reads the same number **only if it reads the digits or rounds**: it must take the
+whole seconds and the three fractional digits with integer arithmetic (the Kit does), or ROUND a floating-point value, never truncate it.
+`Int(date.timeIntervalSince1970 * 1000)` truncates and is 1 ms off for a few percent of deadlines, and every such decision would answer
+`request_changed`. `decision-card-digest-subsecond-deadline.json` carries the string (`deadline`) beside its `deadline_ms`, with a value
+truncation gets wrong; the Rust test and the Kit test both read it. The device hashes what it drew and never echoes a digest
 the daemon sent. The vectors are `tests/fixtures/act/decision-card-digest-*.json`; both the Mac and Kit decode them.
 
 ## `stays_on_host`
@@ -220,7 +223,7 @@ notification says is unchanged. See [push.md](push.md#what-the-app-is-told).
 
 Install the Mac (satellite) first. An older Mac does not know `device_act_decide`: it refuses it, and the phone is told
 nothing is answerable. A newer Mac with an older phone or app is unchanged: every new field is omitted unless set, and
-the switch is off. The Mac app's switch has shipped; the Swift decoders still ignore the new fields until the phone's card (A1) ships.
+the switch is off. The Mac app's switch and the phone's card have shipped; the card answers only against a primary that lists `act_decide_v1`.
 
 ## Work hosts
 
@@ -255,6 +258,8 @@ satellite maps it back by computing `pseudonymous_tag(host_key, t)` over its liv
   protected is told to the primary as closed.
 * `ServerClass::ActCard`, with `may_receive` false for every trust: no broadcast, subscription, replay, snapshot, push
   engine or uplink metadata path carries it.
+
+**On the phone** a decision's prompt, detail and choice labels are held in memory only: the phone's content cache never writes a `decision_request` or `decision_resolved` frame (by message type, whichever host sent it) and drops any it finds on launch.
 
 **Where it is held.** The primary keeps the latest card per (host, request id) **in memory only**, at most 64 per host.
 It is dropped when the decision resolves (`decision_resolved` from that host), when the host stamps the request again

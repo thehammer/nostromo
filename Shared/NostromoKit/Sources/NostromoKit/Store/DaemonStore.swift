@@ -455,6 +455,15 @@ public final class DaemonStore: ObservableObject {
     /// dismissed, or resolved elsewhere.
     @Published public private(set) var pendingDecisions: [PendingDecision] = []
 
+    /// How each decision ended as the host said it (`decision_resolved`), by request id, newest kept.
+    /// The card reads its resolved line from here; nothing in it holds prompt text.
+    @Published public private(set) var decisionEndings: [String: DecisionEndingRecord] = [:]
+    /// The decisions that ended while this phone knew them, so a card on screen stays on screen with
+    /// its resolved line after the request leaves the queue. Bounded (`maxEndedDecisionCards`).
+    private var endedDecisionCards: [String: DecisionCard] = [:]
+    private var endedDecisionOrder: [String] = []
+    static let maxEndedDecisionCards = 32
+
     // MARK: - Dependencies
 
     public let client: any DaemonTransport
@@ -465,6 +474,8 @@ public final class DaemonStore: ObservableObject {
     public let actSession: ActSession
     /// Where this device's Act grant stands, and the grant's confirmation.
     public let deviceActStore: DeviceActStore
+    /// What this device answers a decision with, and where each answer stands.
+    public let decisionActions: DecisionActions
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -540,9 +551,12 @@ public final class DaemonStore: ObservableObject {
                                         deviceId: { actCredential()?.deviceId })
         self.actSession = session
         self.deviceActClient = actClient
-        self.deviceActStore = DeviceActStore(transport: client, client: actClient, session: session,
-                                             keyStore: actKeyStore, authenticator: actAuthenticator,
-                                             clock: clock, credential: actCredential)
+        let actStore = DeviceActStore(transport: client, client: actClient, session: session,
+                                      keyStore: actKeyStore, authenticator: actAuthenticator,
+                                      clock: clock, credential: actCredential)
+        self.deviceActStore = actStore
+        self.decisionActions = DecisionActions(transport: client, client: actClient, store: actStore,
+                                               session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
@@ -552,6 +566,8 @@ public final class DaemonStore: ObservableObject {
         self.sessionListRequester = requester
         self.sessionListRefresher = SessionListRefresher(requester: requester, schedule: refreshSchedule)
         requester.owner = self
+        decisionActions.cardSource = { [weak self] host, requestId in self?.decisionCard(host: host, requestId: requestId) }
+        decisionActions.endingSource = { [weak self] _, requestId in self?.decisionEndings[requestId] }
         bind()
         hydrateFromCache()
     }
@@ -681,9 +697,6 @@ public final class DaemonStore: ObservableObject {
                     // frame says it is (still) there.
                     self?.hostedDecisions = [:]
                     self?.resolvedHostedDecisions = []
-                    // ...and the same on disk: one answered at the Mac while the phone was away
-                    // never sends its `decision_resolved`, so the cached copy would outlive it.
-                    self?.cache?.forgetHostedDecisions()
                     // Request the current session lists (the primary's, and each connected personal satellite's).
                     self?.listInFlight.removeAll()
                     self?.sessionListRefresher.connectionChanged(true)
@@ -840,7 +853,11 @@ public final class DaemonStore: ObservableObject {
         }
         retainedActions = []
         chatCache?.wipe()
-        // Nothing of Act survives a wipe: the key, the session, the unsent drafts.
+        // Nothing of Act survives a wipe: the key, the session, the unsent drafts, the answers to decisions.
+        decisionActions.wipe()
+        decisionEndings = [:]
+        endedDecisionCards = [:]
+        endedDecisionOrder = []
         deviceActStore.unpaired()
         actDrafts?.wipe()
         clearLastKnownContent()
@@ -909,13 +926,19 @@ public final class DaemonStore: ObservableObject {
             state.queue = queue
             if let current { state.currents[tag] = current } else { state.currents.removeValue(forKey: tag) }
             hostedPerri[host] = state
-        case .decisionRequest(let tag, let requestId, let prompt, _, _, _):
+        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _,
+                              let deadlineMs, let youMayAnswer, let staysOnHost):
             let key = "\(host)|\(requestId)"
             guard !resolvedHostedDecisions.contains(key),
                   !(hostedDecisions[host] ?? []).contains(where: { $0.requestId == requestId }) else { return }
             hostedDecisions[host, default: []].append(
-                HostedDecision(host: host, tag: tag, requestId: requestId, prompt: prompt))
-        case .decisionResolved(_, let requestId, _, _):
+                HostedDecision(host: host, tag: tag, requestId: requestId, prompt: prompt, detail: detail,
+                               choices: choices, deadlineMs: deadlineMs, youMayAnswer: youMayAnswer,
+                               staysOnHost: staysOnHost))
+        case .decisionResolved(_, let requestId, let resolution, _, let byDevice):
+            if let held = hostedDecisions[host]?.first(where: { $0.requestId == requestId }) {
+                recordEnding(card: Self.card(of: held), resolution: resolution, byDevice: byDevice)
+            }
             resolvedHostedDecisions.insert("\(host)|\(requestId)")
             hostedDecisions[host]?.removeAll { $0.requestId == requestId }
             if hostedDecisions[host]?.isEmpty == true { hostedDecisions.removeValue(forKey: host) }
@@ -1250,7 +1273,8 @@ public final class DaemonStore: ObservableObject {
             activityHealth = ActivityHealthState(
                 ingesting: ingesting, reason: reason, lastEventAt: lastEventAt, hookInstalled: hookInstalled)
 
-        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, let contextPaneId):
+        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, let contextPaneId,
+                              let deadlineMs, let youMayAnswer, let staysOnHost):
             // Drop a request whose id this client already has a resolution
             // for — a late `decision_request` replay following a
             // `decision_resolved` for the same id must never reconstruct an
@@ -1260,9 +1284,13 @@ public final class DaemonStore: ObservableObject {
             guard !pendingDecisions.contains(where: { $0.requestId == requestId }) else { return }
             pendingDecisions.append(PendingDecision(
                 tag: tag, requestId: requestId, prompt: prompt, detail: detail,
-                choices: choices, contextPaneId: contextPaneId))
+                choices: choices, contextPaneId: contextPaneId, deadlineMs: deadlineMs,
+                youMayAnswer: youMayAnswer, staysOnHost: staysOnHost))
 
-        case .decisionResolved(_, let requestId, let resolution, let choiceId):
+        case .decisionResolved(_, let requestId, let resolution, let choiceId, let byDevice):
+            if let held = pendingDecisions.first(where: { $0.requestId == requestId }) {
+                recordEnding(card: card(of: held), resolution: resolution, byDevice: byDevice)
+            }
             _ = decisionStore.claimAnswer(
                 requestId: requestId,
                 record: Self.decisionResolutionRecord(resolution: resolution, choiceId: choiceId)
@@ -1322,6 +1350,73 @@ public final class DaemonStore: ObservableObject {
     /// explicitly confirm before anything is posted to GitHub.
     public func perriApprove(number: Int, repo: String) {
         client.send(ClientPerriAction(action: "approve", prNumber: number, repo: repo))
+    }
+
+    // MARK: - The decision card
+
+    /// The decision `requestId` as the card draws it: one of the primary's own (`host` nil, empty or the
+    /// primary's name), a personal satellite's, or one that ended while this phone knew it. nil when
+    /// this phone knows none.
+    public func decisionCard(host: String?, requestId: String) -> DecisionCard? {
+        let primary = deviceActClient.primaryHostName
+        let isPrimary = host == nil || host == "" || host == primary
+        if isPrimary, let own = pendingDecisions.first(where: { $0.requestId == requestId }) { return card(of: own) }
+        if let host, !host.isEmpty, let held = hostedDecisions[host]?.first(where: { $0.requestId == requestId }) {
+            return Self.card(of: held)
+        }
+        return endedDecisionCards[requestId]
+    }
+
+    /// The card for `ref` as it is drawn now, with this phone's answer and how the host said it ended.
+    /// `legacyAnswers`: the link is the legacy transport, whose answer is unsigned and needs no Act, so the
+    /// card is answerable whatever the daemon's new facts say.
+    public func decisionCardModel(ref: DecisionRef, confirming: DecisionSelection?,
+                                  legacyAnswers: Bool = false, gateOpen: Bool = false) -> DecisionCardModel? {
+        guard var card = decisionCard(host: ref.host, requestId: ref.requestId) else { return nil }
+        if legacyAnswers {
+            card = DecisionCard(host: card.host ?? "", tag: card.tag, requestId: card.requestId, prompt: card.prompt,
+                                detail: card.detail, choices: card.choices, deadlineMs: card.deadlineMs,
+                                youMayAnswer: true, staysOnHost: nil)
+        }
+        return DecisionCardModel(
+            card: card, agent: decisionAgentName(host: ref.host, tag: card.tag), deviceName: decisionActions.deviceName,
+            canSendAnswers: legacyAnswers || decisionActions.canSendAnswers,
+            progress: decisionActions.progress(host: card.host, requestId: card.requestId),
+            ending: decisionEndings[card.requestId], confirming: confirming, nowMs: decisionActions.primaryNowMs)
+            .gated(gateOpen)
+    }
+
+    /// The agent class that asks, for the card's header.
+    public func decisionAgentName(host: String?, tag: String) -> String? {
+        if let host, !host.isEmpty, host != deviceActClient.primaryHostName {
+            return hostedFocuses[host]?.first { $0.tag == tag }?.agentName
+        }
+        return focuses[tag]?.agentName
+    }
+
+    private func card(of own: PendingDecision) -> DecisionCard {
+        DecisionCard(host: deviceActClient.primaryHostName, tag: own.tag, requestId: own.requestId,
+                     prompt: own.prompt, detail: own.detail, choices: own.choices, deadlineMs: own.deadlineMs,
+                     youMayAnswer: own.youMayAnswer, staysOnHost: own.staysOnHost)
+    }
+
+    private static func card(of held: HostedDecision) -> DecisionCard {
+        DecisionCard(host: held.host, tag: held.tag, requestId: held.requestId, prompt: held.prompt,
+                     detail: held.detail, choices: held.choices, deadlineMs: held.deadlineMs,
+                     youMayAnswer: held.youMayAnswer, staysOnHost: held.staysOnHost)
+    }
+
+    /// Keeps how `card` ended, and the card itself so a card on screen can still say so.
+    private func recordEnding(card: DecisionCard, resolution: String, byDevice: String?) {
+        let id = card.requestId
+        decisionEndings[id] = DecisionEndingRecord(resolution: resolution, byDevice: byDevice, at: now())
+        if endedDecisionCards[id] == nil { endedDecisionOrder.append(id) }
+        endedDecisionCards[id] = card
+        while endedDecisionOrder.count > Self.maxEndedDecisionCards {
+            let oldest = endedDecisionOrder.removeFirst()
+            endedDecisionCards[oldest] = nil
+            decisionEndings[oldest] = nil
+        }
     }
 
     // MARK: - Decision actions

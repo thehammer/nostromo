@@ -404,11 +404,11 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(act_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
         self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
                          {"device_act_confirm", "device_act_send", "device_act_answer",
-                          "device_act_approve", "device_act_stop", "device_act_status"})
+                          "device_act_approve", "device_act_decide", "device_act_stop", "device_act_status"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
-        self.assertEqual(len(rust), 6, "the six verbs must have been found")
+        self.assertEqual(len(rust), 7, "the seven verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
 

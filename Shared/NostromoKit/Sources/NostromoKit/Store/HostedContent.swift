@@ -31,14 +31,27 @@ public struct HostedDecision: Equatable, Identifiable {
     public let requestId: String
     /// The question, as the frame carried it (empty when the host sends none).
     public let prompt: String
+    /// The rest of the card, as the frame carried it, for the decision card.
+    public let detail: String?
+    public let choices: [DecisionChoice]
+    public let deadlineMs: UInt64?
+    public let youMayAnswer: Bool
+    public let staysOnHost: DecisionStaysOnHost?
 
     public var id: String { "\(host)|\(requestId)" }
 
-    public init(host: String, tag: String, requestId: String, prompt: String) {
+    public init(host: String, tag: String, requestId: String, prompt: String, detail: String? = nil,
+                choices: [DecisionChoice] = [], deadlineMs: UInt64? = nil, youMayAnswer: Bool = false,
+                staysOnHost: DecisionStaysOnHost? = nil) {
         self.host = host
         self.tag = tag
         self.requestId = requestId
         self.prompt = prompt
+        self.detail = detail
+        self.choices = choices
+        self.deadlineMs = deadlineMs
+        self.youMayAnswer = youMayAnswer
+        self.staysOnHost = staysOnHost
     }
 }
 

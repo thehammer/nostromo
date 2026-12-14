@@ -32,7 +32,9 @@ const FILES: &[&str] = &[
     "decision-card-digest-basic.json",
     "decision-card-digest-detail-and-choice-detail.json",
     "decision-card-digest-unicode.json",
+    "decision-card-digest-combining-marks.json",
     "decision-card-digest-no-deadline.json",
+    "decision-card-digest-subsecond-deadline.json",
     "server-decision-request-device-facts.json",
     "server-decision-request-you-may-answer.json",
     "server-decision-resolved-by-device.json",
@@ -125,22 +127,36 @@ fn vector(
     detail: Option<&str>,
     choices: Vec<DecisionChoice>,
 ) {
+    vector_with_wire_deadline(name, deadline_ms, None, prompt, detail, choices);
+}
+
+/// As `vector`, and with the deadline as the frame carries it (`deadline_text`), for a reader that
+/// parses the string: it must arrive at `deadline_ms`.
+fn vector_with_wire_deadline(
+    name: &str,
+    deadline_ms: Option<i64>,
+    deadline_text: Option<&str>,
+    prompt: &str,
+    detail: Option<&str>,
+    choices: Vec<DecisionChoice>,
+) {
     let bytes = contract_bytes(REQUEST_ID, deadline_ms, prompt, detail, &choices);
     let digest = decision_card_digest(REQUEST_ID, deadline_ms, prompt, detail, &choices);
     assert_eq!(digest, URL_SAFE_NO_PAD.encode(Sha256::digest(&bytes)));
     assert_eq!(digest.len(), 43);
-    check(
-        name,
-        &json!({
-            "request_id": REQUEST_ID,
-            "deadline_ms": deadline_ms,
-            "prompt": prompt,
-            "detail": detail,
-            "choices": choices,
-            "bytes_b64": URL_SAFE_NO_PAD.encode(&bytes),
-            "digest": digest,
-        }),
-    );
+    let mut value = json!({
+        "request_id": REQUEST_ID,
+        "deadline_ms": deadline_ms,
+        "prompt": prompt,
+        "detail": detail,
+        "choices": choices,
+        "bytes_b64": URL_SAFE_NO_PAD.encode(&bytes),
+        "digest": digest,
+    });
+    if let Some(text) = deadline_text {
+        value["deadline"] = json!(text);
+    }
+    check(name, &value);
 }
 
 const DEADLINE: i64 = 1_733_400_900_000;
@@ -175,12 +191,42 @@ fn the_card_digest_vectors_are_committed() {
             choice("non", "Non", None),
         ],
     );
+    // Combining marks and a variation selector: the UTF-8 length (what the digest counts) differs from
+    // the number of characters a Swift `String` reports.
+    vector(
+        "decision-card-digest-combining-marks.json",
+        Some(DEADLINE),
+        "Re\u{301}sume\u{301} \u{2764}\u{fe0f} ready?",
+        Some("e\u{301}"),
+        vec![
+            choice("oui", "Oui e\u{301}", Some("\u{2714}\u{fe0f}")),
+            choice("non", "Non", None),
+        ],
+    );
     vector(
         "decision-card-digest-no-deadline.json",
         None,
         "Continue?",
         None,
         vec![choice("go", "Go", None), choice("stop", "Stop", None)],
+    );
+}
+
+/// A deadline whose milliseconds a reader that goes through a floating-point `seconds * 1000` truncates
+/// (`...035` reads as `...034`): the frame carries `.035Z` and the digest hashes `...035`.
+#[test]
+fn a_sub_second_deadline_vector_ties_the_wire_string_to_the_hashed_milliseconds() {
+    const MS: i64 = 1_733_400_900_035;
+    const TEXT: &str = "2024-12-05T12:15:00.035Z";
+    let at = chrono::DateTime::from_timestamp_millis(MS).expect("a valid instant");
+    assert_eq!(serde_json::to_value(at).unwrap(), json!(TEXT));
+    vector_with_wire_deadline(
+        "decision-card-digest-subsecond-deadline.json",
+        Some(MS),
+        Some(TEXT),
+        "Ship it?",
+        None,
+        vec![choice("yes", "Yes", None), choice("no", "No", None)],
     );
 }
 

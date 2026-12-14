@@ -602,6 +602,58 @@ struct ClientDeviceActApprove: Codable, Equatable {
     }
 }
 
+/// What a device answers a decision with: one of the choices it was offered, or Dismiss.
+public enum DeviceDecideAnswer: Equatable {
+    case choice(String)
+    case dismiss
+
+    /// The answer as the signed body spells it: `choice:{id}` or `dismiss`.
+    var bodyText: String {
+        switch self {
+        case .choice(let id): return "choice:\(id)"
+        case .dismiss:        return "dismiss"
+        }
+    }
+}
+
+extension DeviceDecideAnswer: Codable {
+    private enum CodingKeys: String, CodingKey { case kind, choiceId = "choice_id" }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(String.self, forKey: .kind) {
+        case "choice": self = .choice(try c.decode(String.self, forKey: .choiceId))
+        case "dismiss": self = .dismiss
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "answer")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .choice(let id):
+            try c.encode("choice", forKey: .kind)
+            try c.encode(id, forKey: .choiceId)
+        case .dismiss:
+            try c.encode("dismiss", forKey: .kind)
+        }
+    }
+}
+
+struct ClientDeviceActDecide: Codable, Equatable {
+    var type_ = "device_act_decide"
+    let host: String
+    let tag: String
+    let requestId: String
+    let cardDigest: String
+    let answer: DeviceDecideAnswer
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", host, tag, requestId = "request_id", cardDigest = "card_digest", answer, proof
+    }
+}
+
 struct ClientDeviceActStop: Codable, Equatable {
     var type_ = "device_act_stop"
     let host: String

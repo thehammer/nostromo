@@ -1,0 +1,19 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoxNzMzNDAwOTAwMDM1Cjg6U2hpcCBpdD8KMDoKMgozOnllcwkzOlllcwkwOgoyOm5vCTI6Tm8JMDoK",
+  "choices": [
+    {
+      "id": "yes",
+      "label": "Yes"
+    },
+    {
+      "id": "no",
+      "label": "No"
+    }
+  ],
+  "deadline": "2024-12-05T12:15:00.035Z",
+  "deadline_ms": 1733400900035,
+  "detail": null,
+  "digest": "FlCZBA-HSX8eUxQp_3gx3o1vECGzyNcKBoqX7GUNyv8",
+  "prompt": "Ship it?",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

@@ -86,18 +86,22 @@ public enum ServerMsg {
     /// A new daemon-hosted focus was spawned via `create_focus`.
     case focusCreated(meta: FocusCreatedMeta)
 
-    /// A daemon-driven decision-modal request (W6). iOS decodes this so the
-    /// frame doesn't fall through to `.unknown`, but renders nothing for it —
-    /// decision modals are macOS-only in this wedge.
+    /// A daemon-driven decision request (`nostromo.ask_decision`). `deadlineMs` is the host's own whole
+    /// millisecond (read from the wire string's digits); `youMayAnswer` is the primary's per-connection
+    /// stamp (absent means false); `staysOnHost` says why the card cannot be answered on a device.
+    /// A deadline that is present and unreadable decodes as `staysOnHost == .unknown` (the digest could
+    /// not be computed, so nothing is signed for it).
     case decisionRequest(tag: String, requestId: String, prompt: String, detail: String?,
-                         choices: [DecisionChoice], contextPaneId: String?)
+                         choices: [DecisionChoice], contextPaneId: String?,
+                         deadlineMs: UInt64? = nil, youMayAnswer: Bool = false,
+                         staysOnHost: DecisionStaysOnHost? = nil)
 
     /// A decision request was resolved — answered, dismissed, timed out, or
     /// its owning session went away (multi-window decision-sheet fix). Like
     /// `decisionRequest`, iOS decodes this so the frame doesn't fall through
-    /// to `.unknown`, but renders nothing for it — decision modals are
-    /// macOS-only in this wedge.
-    case decisionResolved(tag: String, requestId: String, resolution: String, choiceId: String?)
+    /// to `.unknown`. `byDevice` names the device that answered, when one did.
+    case decisionResolved(tag: String, requestId: String, resolution: String, choiceId: String?,
+                          byDevice: String? = nil)
 
     // ── ambient activity (activity-path wedge) ───────────────────────────────
     // iOS decodes these without throwing but renders nothing — no iOS UI in
@@ -217,6 +221,19 @@ public enum ServerMsg {
     case sessionApprovalCard(tag: String, card: ApprovalCardWire)
 
     case unknown
+}
+
+// MARK: - DecisionStaysOnHost
+
+/// Why a decision cannot be answered on a device (`stays_on_host`). A word this build does not know is
+/// `.unknown`, which is treated as staying on the host.
+public enum DecisionStaysOnHost: String, Equatable {
+    case tooManyChoices = "too_many_choices"
+    case tooLong = "too_long"
+    case hiddenCharacters = "hidden_characters"
+    case unknown
+
+    init(wire: String) { self = DecisionStaysOnHost(rawValue: wire) ?? .unknown }
 }
 
 // MARK: - DecisionChoice
@@ -1166,12 +1183,60 @@ extension ServerMsg {
         let detail: String?
         let choices: [DecisionChoice]
         let context_pane_id: String?
+        let deadlineMs: UInt64?
+        let youMayAnswer: Bool
+        let staysOnHost: DecisionStaysOnHost?
+
+        private enum Keys: String, CodingKey {
+            case tag, request_id, prompt, detail, choices, context_pane_id, deadline, you_may_answer, stays_on_host
+        }
+
+        /// The new fields are read leniently: a value of an unexpected type costs the feature (no answer
+        /// from this phone), never the frame.
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            tag = try c.decode(String.self, forKey: .tag)
+            request_id = try c.decode(String.self, forKey: .request_id)
+            prompt = try c.decode(String.self, forKey: .prompt)
+            detail = try c.decodeIfPresent(String.self, forKey: .detail)
+            choices = try c.decode([DecisionChoice].self, forKey: .choices)
+            context_pane_id = try c.decodeIfPresent(String.self, forKey: .context_pane_id)
+            youMayAnswer = ((try? c.decodeIfPresent(Bool.self, forKey: .you_may_answer)) ?? nil) ?? false
+            var stays: DecisionStaysOnHost?
+            if c.contains(.stays_on_host), (try? c.decodeNil(forKey: .stays_on_host)) != true {
+                stays = ((try? c.decode(String.self, forKey: .stays_on_host)).map(DecisionStaysOnHost.init(wire:))) ?? .unknown
+            }
+            var deadline: UInt64?
+            if c.contains(.deadline), (try? c.decodeNil(forKey: .deadline)) != true {
+                if let text = try? c.decode(String.self, forKey: .deadline),
+                   let ms = DecisionCardDigest.deadlineMs(fromWire: text) {
+                    deadline = ms
+                } else {
+                    // Present and unreadable: the card cannot be hashed, so it cannot be answered here.
+                    stays = stays ?? .unknown
+                }
+            }
+            deadlineMs = deadline
+            staysOnHost = stays
+        }
     }
     private struct DecisionResolvedWrapper:  Decodable {
         let tag: String
         let request_id: String
         let resolution: String
         let choice_id: String?
+        let byDevice: String?
+
+        private enum Keys: String, CodingKey { case tag, request_id, resolution, choice_id, by_device }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            tag = try c.decode(String.self, forKey: .tag)
+            request_id = try c.decode(String.self, forKey: .request_id)
+            resolution = try c.decode(String.self, forKey: .resolution)
+            choice_id = try c.decodeIfPresent(String.self, forKey: .choice_id)
+            byDevice = ((try? c.decodeIfPresent(String.self, forKey: .by_device)) ?? nil)
+        }
     }
     private struct ActivitySnapshotWrapper:  Decodable { let tag: String; let streams: [ActivityStreamWire] }
     private struct ActivityHealthWrapper:    Decodable {
@@ -1336,13 +1401,15 @@ extension ServerMsg {
             if let m = try? dec.decode(DecisionRequestWrapper.self, from: data) {
                 return .decisionRequest(tag: m.tag, requestId: m.request_id, prompt: m.prompt,
                                         detail: m.detail, choices: m.choices,
-                                        contextPaneId: m.context_pane_id)
+                                        contextPaneId: m.context_pane_id, deadlineMs: m.deadlineMs,
+                                        youMayAnswer: m.youMayAnswer, staysOnHost: m.staysOnHost)
             }
 
         case "decision_resolved":
             if let m = try? dec.decode(DecisionResolvedWrapper.self, from: data) {
                 return .decisionResolved(tag: m.tag, requestId: m.request_id,
-                                         resolution: m.resolution, choiceId: m.choice_id)
+                                         resolution: m.resolution, choiceId: m.choice_id,
+                                         byDevice: m.byDevice)
             }
 
         case "activity":

@@ -103,14 +103,24 @@ public enum ReasonPhrases {
     /// (an old cached item, a push naming no host) says "your Mac". Never a guess, never the paired
     /// host by default. The name is drawn as plain text, forced left to right.
     public static func answerOn(host: String?) -> String {
-        guard let host, host.count <= maxHostNameLength else { return answerOnYourMac }
-        // Control and format characters (bidi marks and overrides among them) are dropped, so a name
-        // cannot close the left-to-right override it is wrapped in.
+        guard let name = hostText(host) else { return answerOnYourMac }
+        return "Answer it on \(name)"
+    }
+
+    /// A host name as a sentence carries it: forced left to right, with control and format characters
+    /// (bidi marks and overrides among them) dropped so a name cannot close the override it is wrapped
+    /// in. nil for no name, an empty one or one over `maxHostNameLength`.
+    public static func hostText(_ host: String?) -> String? {
+        plainHostName(host).map(ApprovalBidi.forced)
+    }
+
+    /// `hostText` without the override marks, for a system prompt that draws plain text.
+    static func plainHostName(_ host: String?) -> String? {
+        guard let host, host.count <= maxHostNameLength else { return nil }
         let name = String(String.UnicodeScalarView(host.unicodeScalars.filter {
             $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
         }))
-        guard !name.isEmpty else { return answerOnYourMac }
-        return "Answer it on \(ApprovalBidi.forced(name))"
+        return name.isEmpty ? nil : name
     }
 
     /// `answerOn(host:)` for an item whose `host` is the machine's own name (a push, a Mother job): the
@@ -131,4 +141,104 @@ public enum ReasonPhrases {
 
     /// The card's closing line for a row whose content stays on its host.
     public static func detailsStayOn(_ host: String) -> String { "Details stay on \(host)." }
+}
+
+// MARK: - Decisions answered from the phone
+
+extension ReasonPhrases {
+
+    /// The host in a decision sentence: its name, or "your Mac" when the phone does not know it.
+    private static func decisionHost(_ host: String?) -> String { hostText(host) ?? "your Mac" }
+
+    /// The one line under "Answer it on <host>" for a decision whose content stays on its host.
+    public static func decisionStays(_ why: DecisionStaysOnHost) -> String {
+        switch why {
+        case .tooManyChoices:    return "More than 4 choices"
+        case .hiddenCharacters:  return "Hidden characters in the text"
+        case .tooLong:           return "Too long for this device"
+        case .unknown:           return "This one can't be answered on this device"
+        }
+    }
+
+    /// Read-only because the primary did not say this device may answer (`you_may_answer` is false).
+    public static let decisionNotOffered = "This device can't answer this one"
+    /// Read-only because this device does not hold Act, or the primary does not take decisions from devices.
+    public static let decisionNeedsAct = "This device can't send answers"
+
+    /// The confirm line under a tapped choice: the exact label (forced left to right) and the host.
+    public static func decisionConfirm(label: String, host: String?) -> String {
+        "Send '\(ApprovalBidi.forced(label))' to the session on \(decisionHost(host))?"
+    }
+    public static func decisionConfirmDismiss(host: String?) -> String {
+        "Send Dismiss to the session on \(decisionHost(host))?"
+    }
+    /// The system prompt of the Face ID sheet: the same words as the confirm line, with no override marks.
+    public static func decisionFaceID(label: String?, host: String?) -> String {
+        let place = plainHostName(host) ?? "your Mac"
+        guard let label else { return "Send Dismiss to the session on \(place)" }
+        return "Send '\(label)' to the session on \(place)"
+    }
+
+    public static let decisionSending = "Sending…"
+    public static let decisionChanged = "This decision changed: look again"
+    public static let decisionExpired = "Expired: not sent within 1 minute"
+    public static let decisionNoLongerWaiting = "This decision is no longer waiting"
+    public static let decisionRevoked = "Revoked on this device"
+    public static let decisionNoConnection = "No connection"
+    /// Shown while the card's answers are held back for a moment after it appears.
+    public static let decisionReadFirst = "Answers unlock in a moment"
+    /// The same for a long text: its end has to be on screen first.
+    public static let decisionReadToEnd = "Scroll to the end to answer"
+
+    public static func answeredFrom(device: String, time: String) -> String {
+        "Answered from \(device) · \(time)"
+    }
+    public static func dismissedFrom(device: String, time: String) -> String {
+        "Dismissed from \(device) · \(time)"
+    }
+    public static func answeredOnHost(_ host: String?) -> String { "Answered on \(decisionHost(host))" }
+    public static func dismissedOnHost(_ host: String?) -> String { "Dismissed on \(decisionHost(host))" }
+    public static func decisionTimedOut(host: String?) -> String { "Timed out on \(decisionHost(host))" }
+    public static func decisionCancelled(host: String?) -> String { "Cancelled on \(decisionHost(host))" }
+    public static func decisionsOff(host: String?) -> String { "Answers from devices are off on \(decisionHost(host))" }
+    public static func decisionStaysOn(host: String?) -> String { "Answer it on \(decisionHost(host))" }
+    public static func decisionClockOff(host: String?) -> String {
+        "This device's clock is out of step with \(decisionHost(host)). Check the date and time."
+    }
+    public static func decisionNotAccepted(host: String?) -> String {
+        "This device is not accepted on \(decisionHost(host))"
+    }
+    public static func decisionCouldNotDeliver(host: String?) -> String {
+        "\(decisionHost(host)) could not deliver it"
+    }
+
+    /// Why nothing was sent.
+    public static func decisionNotSent(_ reason: NotSentReason, host: String?) -> String {
+        switch reason {
+        case .noConnection:     return decisionNoConnection
+        case .revoked:          return decisionRevoked
+        case .expired:          return decisionExpired
+        case .hostUnreachable:  return "\(decisionHost(host)) is not reachable"
+        default:                return decisionCouldNotDeliver(host: host)
+        }
+    }
+
+    /// What a refusal of a decision answer says. No raw reason word reaches the screen.
+    public static func decisionRefusal(_ reason: ActRefusalReason?, host: String?) -> String {
+        switch reason {
+        case .decisionsOff:             return decisionsOff(host: host)
+        case .requestChanged:           return decisionChanged
+        case .timedOut:                 return decisionTimedOut(host: host)
+        case .expired:                  return decisionExpired
+        case .clockSkew:                return decisionClockOff(host: host)
+        case .notPending:               return decisionNoLongerWaiting
+        case .notAnswerable, .focusClosed, .egressMetadata:
+            return decisionStaysOn(host: host)
+        case .notAccepted, .badProof:   return decisionNotAccepted(host: host)
+        case .revoked, .notAct:         return decisionRevoked
+        case .hostUnreachable:          return "\(decisionHost(host)) is not reachable"
+        case .rateLimited:              return "Too many answers, wait a moment"
+        default:                        return decisionCouldNotDeliver(host: host)
+        }
+    }
 }

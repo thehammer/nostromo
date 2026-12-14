@@ -222,7 +222,7 @@ final class PairingWireTests: XCTestCase {
         XCTAssertTrue(list.isEmpty)
 
         let decision = decodeHosted(#"{"type":"decision_request","host":"kobe","tag":"fred","request_id":"req-1","prompt":"Deploy?","choices":[{"id":"yes","label":"Yes"}]}"#)
-        guard case let .decisionRequest(tag, requestId, prompt, _, choices, _) = decision.msg else {
+        guard case let .decisionRequest(tag, requestId, prompt, _, choices, _, _, _, _) = decision.msg else {
             return XCTFail("expected decisionRequest, got \(decision.msg)")
         }
         XCTAssertEqual([tag, requestId, prompt], ["fred", "req-1", "Deploy?"])

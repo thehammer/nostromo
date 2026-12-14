@@ -30,6 +30,9 @@ public protocol DaemonTransport: AnyObject {
     /// `Welcome.features` of the primary on the live connection (`"act"`, ...). Empty for a
     /// transport that has none.
     var features: Set<String> { get }
+    /// `Welcome.host` of the primary on the live connection: the host name a device signs a decision of the
+    /// primary's own sessions for. nil when the primary sent none (or the transport has none).
+    var primaryHostName: String? { get }
     /// True while the app remakes a link it ended on purpose (back from the background, Refresh),
     /// so the screen need not look disconnected.
     var quietReconnectPublisher: AnyPublisher<Bool, Never> { get }
@@ -39,6 +42,7 @@ public protocol DaemonTransport: AnyObject {
 
 extension DaemonTransport {
     public var features: Set<String> { [] }
+    public var primaryHostName: String? { nil }
     public func refreshNow() {}
     public func resetResume() {}
     public var quietReconnectPublisher: AnyPublisher<Bool, Never> { Just(false).eraseToAnyPublisher() }
@@ -65,6 +69,7 @@ extension NetworkClient: DaemonTransport {
 extension WebSocketClient: DaemonTransport {
     public var canMutate: Bool { false }
     public var features: Set<String> { serverFeatures }
+    public var primaryHostName: String? { welcomeHost }
 
     public var connectedPublisher: AnyPublisher<Bool, Never> { $connected.eraseToAnyPublisher() }
     public var framePublisher: AnyPublisher<HostedServerMsg, Never> { hostedMessages.eraseToAnyPublisher() }
