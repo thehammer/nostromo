@@ -648,9 +648,10 @@ final class DevicesSettingsSwitchTests: MouseQueueTestCase {
         let vc = DevicesSettingsViewController(sharing: DeviceSharingStore(transport: DSSTransport()),
                                                approvals: model, gate: PersonGate())
         _ = vc.view
-        XCTAssertEqual(vc.sections.count, 2)
+        XCTAssertEqual(vc.sections.count, 3)
         XCTAssertTrue(vc.sections[0] === vc.sharingSection)
         XCTAssertTrue(vc.sections[1] === vc.approvalsSection)
+        XCTAssertTrue(vc.sections[2] === vc.decisionsSection)
     }
 
     func testItShowsWhateverTheDaemonLastSaid() {
