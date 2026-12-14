@@ -355,6 +355,22 @@ fn the_scanner_catches_posting_and_other_writes() {
     assert!(scan_source(r#"x("client.rs")"#).is_empty());
 }
 
+/// The Keychain module only compiles on macOS, so its one rule that no Linux test can
+/// exercise is held by reading the source: the item is deleted in `delete()` and nowhere else
+/// (a denied read must never remove it).
+#[test]
+fn the_keychain_item_is_deleted_only_by_an_explicit_delete() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/data/slack/keychain.rs");
+    let text = std::fs::read_to_string(path).unwrap();
+    let calls: Vec<usize> = text
+        .match_indices("delete_generic_password(")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(calls.len(), 1, "exactly one delete call site");
+    let delete_fn = text.find("fn delete(").expect("fn delete");
+    assert!(calls[0] > delete_fn, "the call is inside fn delete");
+}
+
 // ── 3. Retry-After ──────────────────────────────────────────────────────────
 
 #[tokio::test]
