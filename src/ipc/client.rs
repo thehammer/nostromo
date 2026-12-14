@@ -410,6 +410,7 @@ mod tests {
             enabled_agents: None,
             disabled_agents: None,
             seq_epoch: None,
+            host: None,
         };
         write_frame(&mut writer, &serde_json::to_vec(&welcome).unwrap())
             .await

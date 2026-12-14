@@ -34,6 +34,7 @@ const FILES: &[&str] = &[
     "decision-card-digest-unicode.json",
     "decision-card-digest-no-deadline.json",
     "server-decision-request-device-facts.json",
+    "server-decision-request-you-may-answer.json",
     "server-decision-resolved-by-device.json",
     "server-device-decisions-state.json",
     "client-device-decisions-set.json",
@@ -472,4 +473,49 @@ fn no_fixture_holds_a_secret_or_a_real_name() {
         );
         let _: Value = serde_json::from_str(&text).unwrap();
     }
+}
+
+/// What the primary writes to a paired device (`you_may_answer`, stamped per
+/// connection; `devices_may_answer` is never sent to a peer), as committed frames.
+#[test]
+fn the_request_a_paired_device_is_sent_is_committed_with_you_may_answer() {
+    let at_host = |mut m: ServerMsg, name: &str| {
+        if let ServerMsg::DecisionRequest { host, .. } = &mut m {
+            *host = Some(name.to_string());
+        }
+        m
+    };
+    let frames = json!({
+        // A device that may not answer is sent what it was sent before the field.
+        "may_not_answer": request(false, None, false),
+        "own_session": request(false, None, true),
+        "satellite_session": at_host(request(false, None, true), "sample-mac"),
+        "stays_on_host": request(false, Some(DecisionStay::TooLong), false),
+    });
+    check("server-decision-request-you-may-answer.json", &frames);
+    // The facts a peer is sent omit `devices_may_answer` in every shape.
+    for (name, frame) in frames.as_object().unwrap() {
+        assert!(
+            frame.get("devices_may_answer").is_none(),
+            "{name} carries devices_may_answer"
+        );
+    }
+    // And a frame without the field decodes as "may not answer".
+    let plain: ServerMsg = serde_json::from_value(frames["may_not_answer"].clone()).unwrap();
+    assert!(matches!(
+        plain,
+        ServerMsg::DecisionRequest {
+            you_may_answer: false,
+            ..
+        }
+    ));
+    let yes: ServerMsg = serde_json::from_value(frames["own_session"].clone()).unwrap();
+    assert!(matches!(
+        yes,
+        ServerMsg::DecisionRequest {
+            you_may_answer: true,
+            devices_may_answer: false,
+            ..
+        }
+    ));
 }

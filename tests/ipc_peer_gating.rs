@@ -15080,3 +15080,355 @@ async fn a_label_in_the_apps_registry_push_is_forwarded_to_a_paired_device_but_n
     );
     assert_eq!(label_of(&via_tcp), Some(None), "unauthenticated TCP peer");
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// `you_may_answer`: the primary's per-connection word on who may answer a decision
+// (`docs/device-decisions.md`). Only a paired device's connection is written it, and
+// only true for an Act iPhone or iPad the host accepts; the host's own fact,
+// `devices_may_answer`, is never sent to any peer.
+// ═════════════════════════════════════════════════════════════════════════════
+
+mod you_may_answer {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use sha2::{Digest, Sha256};
+
+    const TAG: &str = "cody-x";
+
+    /// What one connection was sent of a decision request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Told {
+        devices_may_answer: bool,
+        you_may_answer: bool,
+        stays_on_host: bool,
+        host: Option<String>,
+    }
+
+    fn told(frames: &[ServerMsg]) -> Told {
+        match frames.last() {
+            Some(ServerMsg::DecisionRequest {
+                devices_may_answer,
+                you_may_answer,
+                stays_on_host,
+                host,
+                ..
+            }) => Told {
+                devices_may_answer: *devices_may_answer,
+                you_may_answer: *you_may_answer,
+                stays_on_host: stays_on_host.is_some(),
+                host: host.clone(),
+            },
+            other => panic!("expected a DecisionRequest, got {other:?}"),
+        }
+    }
+
+    fn is_request(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::DecisionRequest { .. })
+    }
+
+    /// A device's Act key, written from the contract.
+    struct Key {
+        pair: EcdsaKeyPair,
+        rng: SystemRandom,
+    }
+
+    impl Key {
+        fn new() -> Self {
+            let rng = SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            Self { pair, rng }
+        }
+
+        fn public_b64(&self) -> String {
+            URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref())
+        }
+
+        fn key_id(&self) -> String {
+            URL_SAFE_NO_PAD.encode(Sha256::digest(self.pair.public_key().as_ref()))[..16]
+                .to_string()
+        }
+
+        fn grant_proof(&self, device_id: &str, grant_id: &str, challenge: &str) -> String {
+            let msg = format!(
+                "nostromo-act-grant/1\n{device_id}\n{grant_id}\n{challenge}\n{}",
+                self.key_id()
+            );
+            URL_SAFE_NO_PAD.encode(self.pair.sign(&self.rng, msg.as_bytes()).unwrap().as_ref())
+        }
+    }
+
+    /// A device of `kind` in the registry, its token and id; with Act when `act`.
+    fn device(h: &PairedHarness, name: &str, kind: DeviceKind, act: bool) -> (String, String) {
+        let minted = h
+            .registry
+            .redeem(name, kind, None, None)
+            .expect("a device record");
+        if act {
+            let key = Key::new();
+            let now = std::time::Instant::now();
+            let (id, raise) = h
+                .registry
+                .raise_act(&minted.device_id, now)
+                .expect("an Act raise");
+            h.registry
+                .confirm_act(
+                    &id,
+                    &raise.grant_id,
+                    &key.public_b64(),
+                    &key.grant_proof(&id, &raise.grant_id, &raise.challenge),
+                    now,
+                )
+                .expect("Act confirmed");
+        }
+        (minted.token, minted.device_id)
+    }
+
+    /// The daemon's own sessions are known (an unknown tag is closed to devices),
+    /// and the "Decisions from devices" switch is as given.
+    fn prepare(h: &PairedHarness, switch_on: bool) {
+        let meta: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+            "tag": TAG, "display_name": "x", "agent_name": "cody", "is_built_in": false,
+            "project_path": "/code/blog",
+        }))
+        .unwrap();
+        h.session_mgr.lock().unwrap().set_focus_registry(vec![meta]);
+        h.server.device_decisions().configure(switch_on, None);
+    }
+
+    async fn on_ws(h: &PairedHarness, token: &str) -> DuplexStream {
+        let mut s = ws_as_stream(h.ws_port, token).await;
+        handshake(&mut s, vec![Topic::Decision]).await;
+        s
+    }
+
+    fn five_choices() -> Value {
+        json!([
+            {"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"},
+            {"id": "d", "label": "D"}, {"id": "e", "label": "E"},
+        ])
+    }
+
+    /// A session on the daemon asks (`ask_decision`); the Mac app (a verified local
+    /// peer) is connected, so there is someone who can answer. Returns the asking
+    /// call, which the caller finishes with [`finish`].
+    fn ask(h: &PairedHarness, choices: Option<Value>) -> tokio::task::JoinHandle<Value> {
+        let state = mcp_state(h);
+        let mut args = decision_args(TAG);
+        if let Some(c) = choices {
+            args["choices"] = c;
+        }
+        tokio::spawn(async move { ask_decision::handle(&state, &args, Some(TAG)).await })
+    }
+
+    async fn finish(h: &PairedHarness, request_id: &str, pending: tokio::task::JoinHandle<Value>) {
+        h.decisions.lock().unwrap().answer(request_id, None);
+        let _ = tokio::time::timeout(Duration::from_secs(5), pending).await;
+    }
+
+    fn request_id_of(frames: &[ServerMsg]) -> String {
+        match frames.last() {
+            Some(ServerMsg::DecisionRequest { request_id, .. }) => request_id.clone(),
+            other => panic!("expected a DecisionRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_act_phone_or_ipad_on_a_paired_connection_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (phone_token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let (ipad_token, _) = device(&h, "Sample iPad", DeviceKind::Ipad, true);
+        let (plain_token, _) = device(&h, "View-only iPhone", DeviceKind::Iphone, false);
+        let (app, _) = h.unix(vec![Topic::Decision]).await;
+        let (mut tcp, _) = h.tcp(vec![Topic::Decision]).await;
+        let mut phone = on_ws(&h, &phone_token).await;
+        let mut ipad = on_ws(&h, &ipad_token).await;
+        let mut plain = on_ws(&h, &plain_token).await;
+
+        let pending = ask(&h, None);
+        let on_phone = recv_until(&mut phone, is_request).await;
+        let on_ipad = recv_until(&mut ipad, is_request).await;
+        let on_plain = recv_until(&mut plain, is_request).await;
+        let on_tcp = recv_until(&mut tcp, is_request).await;
+        let mut app = app;
+        let on_app = recv_until(&mut app, is_request).await;
+
+        let yes = |told: Told| told.you_may_answer && !told.devices_may_answer;
+        assert!(yes(told(&on_phone)), "an Act iPhone: {:?}", told(&on_phone));
+        assert!(yes(told(&on_ipad)), "an Act iPad: {:?}", told(&on_ipad));
+        for (who, frames) in [
+            ("a device without Act", &on_plain),
+            ("a TCP peer", &on_tcp),
+            ("the operator app", &on_app),
+        ] {
+            let t = told(frames);
+            assert!(!t.you_may_answer, "{who} was told it may answer: {t:?}");
+            assert!(
+                !t.devices_may_answer,
+                "{who} was sent the host's fact: {t:?}"
+            );
+        }
+        finish(&h, &request_id_of(&on_phone), pending).await;
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_no_one_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, false);
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, None);
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+        finish(&h, &request_id_of(&frames), pending).await;
+    }
+
+    #[tokio::test]
+    async fn a_decision_that_stays_on_the_mac_says_so_and_no_one_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, Some(five_choices()));
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert!(
+            t.stays_on_host,
+            "the phone is told it stays on the Mac: {t:?}"
+        );
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+        finish(&h, &request_id_of(&frames), pending).await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_lost_act_is_no_longer_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (token, id) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, None);
+        let first = recv_until(&mut phone, is_request).await;
+        assert!(told(&first).you_may_answer, "control: it held Act");
+        finish(&h, &request_id_of(&first), pending).await;
+
+        h.registry.withdraw_act(&id).expect("Act withdrawn");
+        let pending = ask(&h, None);
+        let second = recv_until(&mut phone, is_request).await;
+        assert!(!told(&second).you_may_answer, "{:?}", told(&second));
+        finish(&h, &request_id_of(&second), pending).await;
+    }
+
+    /// A decision request as a host's registry stamps it, broadcast as it is.
+    fn stamped(host: Option<&str>, devices_may_answer: bool, you_may_answer: bool) -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: TAG.into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![
+                nostromo::ipc::protocol::DecisionChoice {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    detail: None,
+                    is_default: false,
+                },
+                nostromo::ipc::protocol::DecisionChoice {
+                    id: "no".into(),
+                    label: "No".into(),
+                    detail: None,
+                    is_default: false,
+                },
+            ],
+            context_pane_id: None,
+            host: host.map(str::to_string),
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer,
+            stays_on_host: None,
+            you_may_answer,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hosts_fact_is_the_only_thing_that_lets_the_primary_say_yes() {
+        let h = spawn_paired_server().await;
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+
+        // The host says its devices may answer: the Act phone is told so.
+        h.broadcast(stamped(None, true, false));
+        let yes = recv_until(&mut phone, is_request).await;
+        assert!(told(&yes).you_may_answer);
+        assert!(!told(&yes).devices_may_answer);
+
+        // The host says they may not: it is told no.
+        h.broadcast(stamped(None, false, false));
+        let no = recv_until(&mut phone, is_request).await;
+        assert!(!told(&no).you_may_answer);
+    }
+
+    #[tokio::test]
+    async fn a_satellite_host_that_does_not_accept_the_phone_is_not_offered_to_it() {
+        let h = spawn_paired_server().await;
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        // No satellite named `kobe` is connected and has reported accepting the phone.
+        h.broadcast(stamped(Some("kobe"), true, false));
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert_eq!(t.host.as_deref(), Some("kobe"));
+        assert!(!t.you_may_answer, "{t:?}");
+        assert!(!t.devices_may_answer, "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_claims_you_may_answer_is_never_believed_by_any_peer() {
+        // Something that is not the primary's own word on the matter: the frame
+        // says yes, and no peer that has not earned it is told so. (The primary
+        // stamps it per connection, for a paired Act phone alone.)
+        let h = spawn_paired_server().await;
+        let (plain_token, _) = device(&h, "View-only iPhone", DeviceKind::Iphone, false);
+        let mut plain = on_ws(&h, &plain_token).await;
+        let (mut tcp, _) = h.tcp(vec![Topic::Decision]).await;
+        let (mut app, _) = h.unix(vec![Topic::Decision]).await;
+
+        h.broadcast(stamped(None, true, true));
+        for (who, frames) in [
+            (
+                "a device without Act",
+                recv_until(&mut plain, is_request).await,
+            ),
+            ("a TCP peer", recv_until(&mut tcp, is_request).await),
+            ("the operator app", recv_until(&mut app, is_request).await),
+        ] {
+            let t = told(&frames);
+            assert!(!t.you_may_answer, "{who}: {t:?}");
+            assert!(!t.devices_may_answer, "{who}: {t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_process_that_is_not_the_app_is_never_told_either_fact() {
+        // An ordinary local process: the verifier says it is a script.
+        let h = spawn_server_with_verifier(Arc::new(FakePeerVerifier::always_script())).await;
+        let (mut other, _) = h.unix(vec![Topic::Decision]).await;
+        h.broadcast(stamped(None, true, true));
+        let frames = recv_until(&mut other, is_request).await;
+        let t = told(&frames);
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+    }
+}

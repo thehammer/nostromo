@@ -398,6 +398,10 @@ struct Shared {
 }
 
 /// Where the manager keeps its [`TurnHook`] for every session's reader.
+/// What a reader of the focus registry that cannot take the manager's lock is
+/// told after every change.
+pub type RegistryObserver = Arc<dyn Fn(&[FocusMeta]) + Send + Sync>;
+
 type TurnHookCell = Arc<std::sync::RwLock<Option<TurnHook>>>;
 
 /// Lock `m`, taking the data even if a panicking holder poisoned it. For the
@@ -693,6 +697,9 @@ pub struct SessionManager {
     ledger: Arc<ChildLedger>,
     /// Mac-pushed focus registry; served to all clients and broadcast on change.
     focus_registry: Vec<FocusMeta>,
+    /// Told the registry after every change (see
+    /// [`SessionManager::configure_registry_observer`]).
+    registry_observer: Option<RegistryObserver>,
     /// Live MCP bridge connections per tag; `None` until the daemon wires the
     /// MCP server in (tests, or a daemon without one).
     bridges: Option<Arc<crate::mcp::BridgeRegistry>>,
@@ -920,6 +927,7 @@ impl SessionManager {
             jobs_feed: None,
             store_path,
             focus_registry: Vec::new(),
+            registry_observer: None,
             bridges: None,
             network_clients: HashSet::new(),
             merge_capable: HashSet::new(),
@@ -3228,6 +3236,16 @@ impl SessionManager {
         self.session_history = history;
     }
 
+    /// Tell `observer` the focus registry now and after every change, so a
+    /// reader that must never take this manager's lock (the decision gate runs
+    /// under the decision registry's lock, which this manager takes while it
+    /// holds its own) keeps a snapshot instead. It runs under this manager's
+    /// lock: it must take no lock but its own leaf.
+    pub fn configure_registry_observer(&mut self, observer: RegistryObserver) {
+        observer(&self.focus_registry);
+        self.registry_observer = Some(observer);
+    }
+
     /// Hand the daemon's origin book the focus registry from now on (and now),
     /// and the registry of sensitive tags, which it asks when the poll decides
     /// a job's origin.
@@ -3344,6 +3362,9 @@ impl SessionManager {
     /// Tell the origin book the registry changed; `pushed` when the Mac pushed
     /// it (the only evidence a missing tag is closed).
     fn note_origin_registry(&self, pushed: bool) {
+        if let Some(observer) = &self.registry_observer {
+            observer(&self.focus_registry);
+        }
         if let Some(book) = &self.origin_book {
             if pushed {
                 // A tag one push lacked is not closed until a second push

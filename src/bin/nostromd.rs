@@ -601,6 +601,18 @@ async fn main() -> Result<()> {
                         Some((nostromo::config::StartupLevel::Error, line)) => error!("{line}"),
                         None => {}
                     }
+                    // What the primary answers to, and holds back for PHI, when a
+                    // device answers a decision of one of its own sessions.
+                    server.set_primary_decisions_scope(
+                        nostromo::push::local_host_label(config.host_name.as_deref()),
+                        config
+                            .push
+                            .as_ref()
+                            .map(nostromo::config::PushConfig::resolved_phi_repos)
+                            .unwrap_or_else(|| {
+                                nostromo::config::PushConfig::default().resolved_phi_repos()
+                            }),
+                    );
                     server.bind_ws(
                         setup.listener,
                         setup.hub,

@@ -177,6 +177,9 @@ pub struct Server {
     sensitive: SensitiveTags,
     /// `config.toml`, handed to the uplink (see [`Server::set_uplink_config_path`]).
     uplink_config_path: std::sync::OnceLock<PathBuf>,
+    /// The name and PHI list the primary answers its own sessions' decisions
+    /// under (see [`Server::set_primary_decisions_scope`]).
+    primary_decisions_scope: std::sync::OnceLock<(String, Vec<String>)>,
 }
 
 impl Server {
@@ -313,6 +316,7 @@ impl Server {
             hub,
             sensitive,
             uplink_config_path: std::sync::OnceLock::new(),
+            primary_decisions_scope: std::sync::OnceLock::new(),
         })
     }
 
@@ -407,6 +411,7 @@ impl Server {
         limits: super::ws::WsLimits,
     ) {
         hub.set_broadcast(self.tx.clone());
+        self.install_primary_decisions(&hub, &session_mgr, &decisions);
         let _ = self.hub.set(Arc::clone(&hub));
         let shared = super::ws::WsShared {
             tx: self.tx.clone(),
@@ -428,6 +433,75 @@ impl Server {
 }
 
 impl Server {
+    /// The name this primary answers to in a device's signed decision of its own
+    /// session (what `Welcome.host` says) and the PHI repositories its decisions
+    /// are held back for (`[push] phi_repos` after `phi_repos_exempt`). Call
+    /// before [`Server::bind_ws`]; unset, the machine's host label and the
+    /// built-in PHI list are used.
+    pub fn set_primary_decisions_scope(&self, host: String, phi_repos: Vec<String>) {
+        let _ = self.primary_decisions_scope.set((host, phi_repos));
+    }
+
+    /// Let the primary answer a decision its own sessions raised, for an
+    /// accepted Act device, behind its own "Decisions from devices" switch, its
+    /// sensitive tags and its PHI list. The same gate stamps the facts on the
+    /// decision the registry broadcasts.
+    fn install_primary_decisions(
+        &self,
+        hub: &Arc<DeviceHub>,
+        session_mgr: &Arc<Mutex<SessionManager>>,
+        decisions: &Arc<Mutex<DecisionRegistry>>,
+    ) {
+        use super::act::decide::DecisionsGate;
+        let (host, phi_repos) = self
+            .primary_decisions_scope
+            .get()
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    super::chat_safe::local_host().to_string(),
+                    crate::config::PushConfig::default().resolved_phi_repos(),
+                )
+            });
+        let switch = Arc::clone(self.hub.decisions());
+        let sensitive = self.sensitive.clone();
+        // The gate runs under the decision registry's lock, and the session
+        // manager takes that lock while it holds its own: the gate must never
+        // take the manager's. It reads a snapshot the manager refreshes on
+        // every registry change (the satellite's gate reads its forwarder's).
+        let snapshot = Arc::new(Mutex::new(super::uplink::PhiScope::new(phi_repos)));
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_registry_observer(Arc::new({
+                let snapshot = Arc::clone(&snapshot);
+                move |focuses| snapshot.lock().unwrap().refresh(focuses)
+            }));
+        let gate: super::act::primary::FocusDecisionsGate = Arc::new(move |tag: &str| {
+            if !switch.enabled() {
+                return DecisionsGate::SwitchedOff;
+            }
+            // A tag the registry does not hold cannot be classified: closed.
+            if sensitive.tag_is_sensitive(tag) || !snapshot.lock().unwrap().tag_is_shareable(tag) {
+                return DecisionsGate::FocusClosed;
+            }
+            DecisionsGate::Open
+        });
+        let facts_gate = Arc::clone(&gate);
+        decisions
+            .lock()
+            .unwrap()
+            .configure_device_gate(Arc::new(move |tag: &str| {
+                facts_gate(tag) == DecisionsGate::Open
+            }));
+        hub.act_router()
+            .install_local_decisions(super::act::primary::LocalDecisions {
+                host,
+                registry: Arc::clone(decisions),
+                gate,
+            });
+    }
+
     /// Start the push engine (W13), on a primary that serves device pairing:
     /// it needs the device registry to tell a revoked phone from a live one.
     /// `false` when there is no registry or the engine cannot start (`[push]`
@@ -1270,6 +1344,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         enabled_agents: Some(mgr.enabled_agents().wire_names()),
         disabled_agents: Some(mgr.enabled_agents().disabled_names()),
         seq_epoch: None,
+        host: None,
     }
 }
 
@@ -1415,11 +1490,19 @@ where
 
     let mut welcome = welcome_msg(&session_mgr.lock().unwrap(), operator_nonce.clone());
     // A daemon that serves device pairing is a primary: satellites may uplink.
-    if let (ServerMsg::Welcome { features, .. }, Some(h)) = (&mut welcome, hub.get()) {
+    if let (ServerMsg::Welcome { features, host, .. }, Some(h)) = (&mut welcome, hub.get()) {
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
         features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
+        // A primary that answers a decision of its own sessions says so, and
+        // names itself, to a network peer: the `host` the phone signs for.
+        if let Some(name) = h.act_router().local_host() {
+            features.push(super::protocol::FEATURE_ACT_DECIDE.to_string());
+            if trust.is_network() {
+                *host = Some(name.to_string());
+            }
+        }
         // TLS is served on the device listener (a hint: never a pin).
         if h.tls().is_some() {
             features.push(super::protocol::FEATURE_TLS.to_string());
@@ -1668,6 +1751,23 @@ where
     };
     if let (PeerTrust::Satellite { admin }, Some(h)) = (trust, hub.get()) {
         if let Some((info, req_tx)) = origin.take_uplink() {
+            // A satellite answering to the primary's own name could never be
+            // told apart from the primary in a signed decision's `host`: a
+            // decide meant for it would run here. Refused, closed.
+            if h.act_router().local_host() == Some(info.name.as_str()) {
+                if let PeerOrigin::Ws { role_refused, .. } = &origin {
+                    role_refused.store(true, Ordering::SeqCst);
+                }
+                let refusal = ServerMsg::Unauthorized {
+                    reason: "host_name_is_the_primarys".to_string(),
+                };
+                let _ = write_frame(&mut writer, &serde_json::to_vec(&refusal)?).await;
+                warn!(
+                    conn_key,
+                    "a satellite's record is named like this primary: refused"
+                );
+                return Ok(());
+            }
             let conn_id = h.router().register(&info.name, info.egress, req_tx);
             if let PeerOrigin::Ws { admitted, .. } = &origin {
                 admitted.admit();
@@ -1763,7 +1863,7 @@ where
             presents_approvals,
             trust,
             &sensitive,
-            origin.ws_device(),
+            Viewer::of(&origin, &hub),
         ) {
             if write_outbound(&mut writer, &bytes, &conn_key)
                 .await
@@ -2018,7 +2118,7 @@ where
                 presents_approvals,
                 trust,
                 &sensitive,
-                origin.ws_device(),
+                Viewer::of(&origin, &hub),
             ) {
                 if write_outbound(&mut writer, &bytes, &conn_key)
                     .await
@@ -2151,7 +2251,7 @@ where
                     &mut writer,
                     queued,
                     (&topics, presents_approvals),
-                    (trust, &sensitive, origin.ws_device()),
+                    (trust, &sensitive, Viewer::of(&origin, &hub)),
                     &conn_key,
                 )
                 .await
@@ -2235,7 +2335,7 @@ where
                         &mut writer,
                         queued,
                         (&topics, presents_approvals),
-                        (trust, &sensitive, origin.ws_device()),
+                        (trust, &sensitive, Viewer::of(&origin, &hub)),
                         &conn_key,
                     )
                     .await
@@ -2765,16 +2865,19 @@ fn broadcast_bytes(
     presents_approvals: bool,
     trust: PeerTrust,
     sensitive: &SensitiveTags,
-    device: Option<&str>,
+    viewer: Viewer<'_>,
 ) -> Option<Vec<u8>> {
     let Stamped { seq, msg } = stamped;
     if !deliver_broadcast(&msg, topics, presents_approvals) {
         return None;
     }
     let topic = msg.topic();
+    // The host's facts are read before the trust gate clears them.
+    let facts = decision_facts_of(&msg);
     let msg = outbound(trust, msg, sensitive)?;
-    let msg = for_satellite(msg, trust, device);
+    let msg = for_satellite(msg, trust, viewer.device);
     let msg = without_operator_presence(msg, trust);
+    let msg = with_you_may_answer(msg, facts, trust, viewer);
     // A frame the gate turned into something else is not the numbered one.
     let seq = seq.filter(|_| msg.topic() == topic);
     match encode_with_seq(&msg, seq) {
@@ -2792,7 +2895,7 @@ async fn write_queued<W>(
     writer: &mut W,
     queued: Queued,
     (topics, presents_approvals): (&[Topic], bool),
-    (trust, sensitive, device): (PeerTrust, &SensitiveTags, Option<&str>),
+    (trust, sensitive, viewer): (PeerTrust, &SensitiveTags, Viewer<'_>),
     conn: &str,
 ) -> Result<()>
 where
@@ -2807,7 +2910,7 @@ where
             presents_approvals,
             trust,
             sensitive,
-            device,
+            viewer,
         ),
         Queued::Gap(gap) => {
             outbound(trust, gap, sensitive).and_then(|gap| serde_json::to_vec(&gap).ok())
@@ -6342,6 +6445,96 @@ fn for_satellite(msg: ServerMsg, trust: PeerTrust, device_id: Option<&str>) -> S
     }
 }
 
+/// Who a connection's frames are written to: the paired device behind it (if
+/// any) and the hub that knows what it holds.
+#[derive(Clone, Copy)]
+struct Viewer<'a> {
+    device: Option<&'a str>,
+    hub: Option<&'a DeviceHub>,
+}
+
+impl<'a> Viewer<'a> {
+    fn of(origin: &'a PeerOrigin, hub: &'a HubSlot) -> Self {
+        Viewer {
+            device: origin.ws_device(),
+            hub: hub.get().map(|h| &**h),
+        }
+    }
+}
+
+/// The facts the host stamped on a `DecisionRequest`, read before the trust gate
+/// clears them (no peer is sent `devices_may_answer`).
+fn decision_facts_of(msg: &ServerMsg) -> Option<super::act::decide::DecisionFacts> {
+    match msg {
+        ServerMsg::DecisionRequest {
+            devices_may_answer,
+            stays_on_host,
+            ..
+        } => Some(super::act::decide::DecisionFacts {
+            may_answer: *devices_may_answer,
+            stays_on_host: *stays_on_host,
+        }),
+        _ => None,
+    }
+}
+
+/// Tell a **paired** device whether it may answer a `DecisionRequest`
+/// (`you_may_answer`): the one rule `device_may_answer_decision` over the host's
+/// facts, whether the device holds Act now, whether the host accepts it (for the
+/// primary's own session: holding Act is accepting; for a personal satellite's:
+/// that host's last acceptance report) and the device's kind. Every other trust
+/// gets neither fact.
+///
+/// A stamp is a hint for the card, made when the frame is written: acceptance
+/// can change while the request is open. A stale `true` only ever ends in a
+/// refusal with its reason when the device answers, never in an action; the
+/// gates are judged again on the answer.
+fn with_you_may_answer(
+    msg: ServerMsg,
+    facts: Option<super::act::decide::DecisionFacts>,
+    trust: PeerTrust,
+    viewer: Viewer<'_>,
+) -> ServerMsg {
+    use super::act::primary::ActHub;
+    let (Some(device_id), Some(hub)) = (viewer.device, viewer.hub) else {
+        return msg;
+    };
+    stamp_you_may_answer(msg, facts, trust, |host| {
+        let holds_act = hub.act_key(device_id).is_some();
+        let accepted = match host {
+            None => holds_act,
+            Some(h) => hub.host_accepts(h, device_id),
+        };
+        hub.device_kind(device_id)
+            .map(|kind| (holds_act, accepted, kind))
+    })
+}
+
+/// [`with_you_may_answer`] once the device's standing is known: `standing` is
+/// asked for the frame's host and answers (holds Act now, host accepts, kind).
+/// Only a `Paired` peer is ever stamped.
+fn stamp_you_may_answer(
+    mut msg: ServerMsg,
+    facts: Option<super::act::decide::DecisionFacts>,
+    trust: PeerTrust,
+    standing: impl FnOnce(Option<&str>) -> Option<(bool, bool, super::devices::DeviceKind)>,
+) -> ServerMsg {
+    let (PeerTrust::Paired, Some(facts)) = (trust, facts) else {
+        return msg;
+    };
+    if let ServerMsg::DecisionRequest {
+        host,
+        you_may_answer,
+        ..
+    } = &mut msg
+    {
+        *you_may_answer = standing(host.as_deref()).is_some_and(|(holds, accepted, kind)| {
+            super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
+        });
+    }
+    msg
+}
+
 /// What a `Paired` or `Tcp` peer's connection is written of a `DecisionRequest`:
 /// without `operator_presence` (whether the operator is at the Mac) and without
 /// the repository name and owner (W13). Done here, in the per-connection write
@@ -7705,6 +7898,36 @@ mod tests {
             stays_on_host: None,
             you_may_answer: false,
         }
+    }
+
+    #[test]
+    fn you_may_answer_is_stamped_for_a_paired_peer_and_no_other_trust() {
+        use crate::ipc::act::decide::DecisionFacts;
+        use crate::ipc::devices::DeviceKind;
+        let open = Some(DecisionFacts {
+            may_answer: true,
+            stays_on_host: None,
+        });
+        let yes = |_: Option<&str>| Some((true, true, DeviceKind::Iphone));
+        let stamped = |trust, facts| match stamp_you_may_answer(
+            decision_with_push_facts(),
+            facts,
+            trust,
+            yes,
+        ) {
+            ServerMsg::DecisionRequest { you_may_answer, .. } => you_may_answer,
+            other => panic!("{other:?}"),
+        };
+        assert!(stamped(PeerTrust::Paired, open));
+        for trust in [
+            PeerTrust::Tcp,
+            PeerTrust::Routed,
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+        ] {
+            assert!(!stamped(trust, open), "{trust:?}");
+        }
+        assert!(!stamped(PeerTrust::Paired, None), "no facts, no stamp");
     }
 
     #[test]

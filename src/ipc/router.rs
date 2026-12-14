@@ -451,6 +451,10 @@ pub enum IngestDrop {
     /// `devices_may_answer`, or `devices_may_answer` with nothing held) or a
     /// repository or owner is not in its shape.
     ApprovalFacts,
+    /// A `decision_request`'s facts are inconsistent: `devices_may_answer`
+    /// together with `stays_on_host`, or `you_may_answer` (the primary's alone),
+    /// or `devices_may_answer` from a work host.
+    DecisionFacts,
 }
 
 /// The push facts a satellite may stamp on `approval_pending` (device
@@ -516,6 +520,119 @@ fn split_push_facts(msg: ServerMsg) -> (ServerMsg, Option<(u32, PushFacts)>) {
     }
 }
 
+/// What a satellite may stamp on a `decision_request`: `devices_may_answer`
+/// (split off the frame like the approval facts: no peer is sent it).
+/// `you_may_answer` is the primary's alone, so any a satellite sets is carried
+/// here to be refused.
+struct DecisionFacts {
+    devices_may_answer: bool,
+    stays_on_host: bool,
+    you_may_answer: bool,
+}
+
+impl DecisionFacts {
+    /// Never `you_may_answer`, and never `devices_may_answer` with a content
+    /// that keeps the decision on its Mac.
+    fn consistent(&self) -> bool {
+        !self.you_may_answer && !(self.devices_may_answer && self.stays_on_host)
+    }
+}
+
+/// `msg` without a decision request's `devices_may_answer`, and the facts.
+fn split_decision_facts(msg: ServerMsg) -> (ServerMsg, Option<DecisionFacts>) {
+    match msg {
+        ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            devices_may_answer,
+            stays_on_host,
+            you_may_answer,
+        } => {
+            let facts = DecisionFacts {
+                devices_may_answer,
+                stays_on_host: stays_on_host.is_some(),
+                you_may_answer,
+            };
+            (
+                ServerMsg::DecisionRequest {
+                    tag,
+                    request_id,
+                    prompt,
+                    detail,
+                    choices,
+                    context_pane_id,
+                    host,
+                    deadline,
+                    agent_class,
+                    operator_presence,
+                    repo,
+                    repo_owner,
+                    devices_may_answer: false,
+                    stays_on_host,
+                    you_may_answer: false,
+                },
+                Some(facts),
+            )
+        }
+        other => (other, None),
+    }
+}
+
+/// A device's name as a satellite reports it in `decision_resolved.by_device`,
+/// redacted again here (the primary trusts no satellite's text): control and
+/// format characters stripped, and dropped when empty or longer than 64
+/// characters.
+pub(crate) fn redact_by_device(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !crate::approvals::device::is_hidden_char(*c))
+        .collect();
+    (!clean.is_empty() && clean.chars().count() <= 64).then_some(clean)
+}
+
+/// `msg` with a resolved decision's `by_device` redacted again.
+fn with_redacted_by_device(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::DecisionResolved {
+            tag,
+            request_id,
+            resolution,
+            choice_id,
+            host,
+            by_device,
+        } => ServerMsg::DecisionResolved {
+            tag,
+            request_id,
+            resolution,
+            choice_id,
+            host,
+            by_device: by_device.as_deref().and_then(redact_by_device),
+        },
+        other => other,
+    }
+}
+
+/// An admitted `decision_request` with the host's `devices_may_answer` back on it.
+fn with_devices_may_answer(mut msg: ServerMsg) -> ServerMsg {
+    if let ServerMsg::DecisionRequest {
+        devices_may_answer, ..
+    } = &mut msg
+    {
+        *devices_may_answer = true;
+    }
+    msg
+}
+
 /// Put the push facts back on an admitted `approval_pending`.
 fn with_push_facts(msg: ServerMsg, facts: PushFacts) -> ServerMsg {
     match msg {
@@ -561,9 +678,18 @@ pub fn ingest_from_satellite(
             return Err(IngestDrop::ApprovalFacts);
         }
     }
+    // A decision request's facts likewise: judged apart from the rest.
+    let (msg, decision) = split_decision_facts(msg);
+    if decision.as_ref().is_some_and(|d| !d.consistent()) {
+        return Err(IngestDrop::DecisionFacts);
+    }
     // Step 4: the shape the record's egress allows.
     match record.egress {
         Egress::Work => {
+            // A work host's decision stays on it, whatever it stamped.
+            if decision.is_some_and(|d| d.devices_may_answer) {
+                return Err(IngestDrop::DecisionFacts);
+            }
             if !is_uplink_metadata_shape(&msg) {
                 return Err(IngestDrop::Shape);
             }
@@ -574,9 +700,14 @@ pub fn ingest_from_satellite(
             if !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(IngestDrop::Egress);
             }
-            Ok(match facts {
+            let msg = match facts {
                 Some((_, facts)) => with_push_facts(msg, facts),
                 None => msg,
+            };
+            let msg = with_redacted_by_device(msg);
+            Ok(match decision {
+                Some(d) if d.devices_may_answer => with_devices_may_answer(msg),
+                _ => msg,
             })
         }
     }
@@ -3006,6 +3137,7 @@ mod tests {
                 enabled_agents: None,
                 disabled_agents: None,
                 seq_epoch: None,
+                host: None,
             },
             ServerMsg::Pong,
             ServerMsg::DeviceUnpaired,
@@ -3904,6 +4036,247 @@ mod tests {
                     "from a {egress:?} satellite"
                 );
             }
+        }
+    }
+}
+
+/// What the primary admits of a satellite's decisions: the facts a personal host
+/// stamps on a `decision_request` for its devices, and the device name on a
+/// `decision_resolved` (`docs/device-decisions.md`).
+#[cfg(test)]
+mod decision_ingest_tests {
+    use super::*;
+    use crate::ipc::protocol::{DecisionChoice, DecisionResolution, DecisionStay};
+
+    fn rec(name: &str, egress: Egress) -> SatelliteRecord {
+        SatelliteRecord {
+            name: name.into(),
+            egress,
+        }
+    }
+
+    fn request(
+        host: &str,
+        devices_may_answer: bool,
+        stays_on_host: Option<DecisionStay>,
+        you_may_answer: bool,
+    ) -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: "cody-1".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![
+                DecisionChoice {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    detail: None,
+                    is_default: false,
+                },
+                DecisionChoice {
+                    id: "no".into(),
+                    label: "No".into(),
+                    detail: None,
+                    is_default: false,
+                },
+            ],
+            context_pane_id: None,
+            host: Some(host.into()),
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer,
+            stays_on_host,
+            you_may_answer,
+        }
+    }
+
+    fn resolved(host: &str, by_device: Option<&str>) -> ServerMsg {
+        ServerMsg::DecisionResolved {
+            tag: "cody-1".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            resolution: DecisionResolution::Answered,
+            choice_id: Some("yes".into()),
+            host: Some(host.into()),
+            by_device: by_device.map(str::to_string),
+        }
+    }
+
+    fn flags(msg: &ServerMsg) -> (bool, Option<DecisionStay>, bool) {
+        match msg {
+            ServerMsg::DecisionRequest {
+                devices_may_answer,
+                stays_on_host,
+                you_may_answer,
+                ..
+            } => (*devices_may_answer, *stays_on_host, *you_may_answer),
+            other => panic!("not a decision request: {other:?}"),
+        }
+    }
+
+    fn by_device_of(msg: &ServerMsg) -> Option<String> {
+        match msg {
+            ServerMsg::DecisionResolved { by_device, .. } => by_device.clone(),
+            other => panic!("not a resolved decision: {other:?}"),
+        }
+    }
+
+    fn ingest(egress: Egress, msg: ServerMsg) -> Result<ServerMsg, IngestDrop> {
+        ingest_from_satellite(&rec("kobe", egress), msg, &SensitiveTags::default())
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_that_its_devices_may_answer_is_admitted_and_keeps_the_fact() {
+        let admitted = ingest(Egress::Personal, request("kobe", true, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (true, None, false));
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_with_no_facts_is_admitted_as_it_is() {
+        let admitted = ingest(Egress::Personal, request("kobe", false, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (false, None, false));
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_that_stays_on_the_host_is_admitted_and_still_says_so() {
+        let admitted = ingest(
+            Egress::Personal,
+            request("kobe", false, Some(DecisionStay::TooManyChoices), false),
+        )
+        .unwrap();
+        assert_eq!(
+            flags(&admitted),
+            (false, Some(DecisionStay::TooManyChoices), false)
+        );
+    }
+
+    #[test]
+    fn a_personal_hosts_devices_may_answer_with_stays_on_host_is_refused_decision_facts() {
+        for stay in [
+            DecisionStay::TooManyChoices,
+            DecisionStay::HiddenCharacters,
+            DecisionStay::TooLong,
+        ] {
+            assert_eq!(
+                ingest(Egress::Personal, request("kobe", true, Some(stay), false)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "{stay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_satellite_cannot_say_you_may_answer_the_primary_alone_does() {
+        for devices_may_answer in [false, true] {
+            assert_eq!(
+                ingest(
+                    Egress::Personal,
+                    request("kobe", devices_may_answer, None, true)
+                )
+                .unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "personal, devices_may_answer={devices_may_answer}"
+            );
+            assert_eq!(
+                ingest(
+                    Egress::Work,
+                    request("kobe", devices_may_answer, None, true)
+                )
+                .unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "work, devices_may_answer={devices_may_answer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_its_devices_may_answer_is_refused() {
+        assert_eq!(
+            ingest(Egress::Work, request("kobe", true, None, false)).unwrap_err(),
+            IngestDrop::DecisionFacts
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_decision_never_comes_out_with_the_fact() {
+        // Whatever else the primary does with it, it is never admitted carrying
+        // `devices_may_answer`.
+        if let Ok(admitted) = ingest(Egress::Work, request("kobe", false, None, false)) {
+            assert_eq!(flags(&admitted), (false, None, false));
+        }
+    }
+
+    #[test]
+    fn a_decision_stamped_for_another_host_is_still_a_wrong_host() {
+        assert_eq!(
+            ingest(Egress::Personal, request("sendai", true, None, false)).unwrap_err(),
+            IngestDrop::WrongHost
+        );
+    }
+
+    // ── the device that answered ─────────────────────────────────────────────
+
+    #[test]
+    fn a_device_name_is_kept_when_it_is_clean() {
+        assert_eq!(
+            redact_by_device("Rivera iPhone").as_deref(),
+            Some("Rivera iPhone")
+        );
+        let admitted = ingest(Egress::Personal, resolved("kobe", Some("Rivera iPhone"))).unwrap();
+        assert_eq!(by_device_of(&admitted).as_deref(), Some("Rivera iPhone"));
+    }
+
+    #[test]
+    fn control_and_hidden_characters_are_stripped_from_a_device_name() {
+        for (dirty, clean) in [
+            ("Riv\u{0}era\u{7}iPhone", "RiveraiPhone"),
+            ("Rivera\u{202e}iPhone", "RiveraiPhone"),
+            ("Rivera\u{200b}iPhone", "RiveraiPhone"),
+            ("line\nbreak\tand\rreturn", "linebreakandreturn"),
+            ("Rivera \u{1b}[31mphone", "Rivera [31mphone"),
+        ] {
+            assert_eq!(redact_by_device(dirty).as_deref(), Some(clean), "{dirty:?}");
+            let admitted = ingest(Egress::Personal, resolved("kobe", Some(dirty))).unwrap();
+            assert_eq!(by_device_of(&admitted).as_deref(), Some(clean), "{dirty:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_name_that_is_empty_or_only_hidden_characters_is_dropped() {
+        for name in ["", "\u{0}", "\u{200b}\u{202e}", "\n\t"] {
+            assert_eq!(redact_by_device(name), None, "{name:?}");
+            let admitted = ingest(Egress::Personal, resolved("kobe", Some(name))).unwrap();
+            assert_eq!(by_device_of(&admitted), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_name_over_64_characters_is_dropped_and_64_is_kept() {
+        let ok = "n".repeat(64);
+        let long = "n".repeat(65);
+        assert_eq!(redact_by_device(&ok), Some(ok.clone()));
+        assert_eq!(redact_by_device(&long), None);
+        let admitted = ingest(Egress::Personal, resolved("kobe", Some(&long))).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+        // Characters, not bytes.
+        let wide = "é".repeat(64);
+        assert_eq!(redact_by_device(&wide), Some(wide.clone()));
+    }
+
+    #[test]
+    fn a_resolved_decision_without_a_device_name_is_admitted_unchanged() {
+        let admitted = ingest(Egress::Personal, resolved("kobe", None)).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+        match admitted {
+            ServerMsg::DecisionResolved {
+                choice_id, host, ..
+            } => {
+                assert_eq!(choice_id.as_deref(), Some("yes"));
+                assert_eq!(host.as_deref(), Some("kobe"));
+            }
+            other => panic!("{other:?}"),
         }
     }
 }
