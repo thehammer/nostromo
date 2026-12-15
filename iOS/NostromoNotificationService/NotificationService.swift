@@ -6,7 +6,8 @@
 //
 // All it may do is ENRICH: when the operator allows it and the primary answers in time, the body
 // becomes the first line of the item's question, PR title or decision prompt (a decision's body ends
-// " · answer on your Mac"; there are no choice actions). It cannot hide or remove a notification (that
+// " · answer on your Mac" unless this device may answer it). It adds no actions and no labels: the categories'
+// own actions ("Answer…", "Deny") are registered by the app. It cannot hide or remove a notification (that
 // needs Apple's filtering entitlement, which is not requested), so every other outcome delivers the
 // contract content EXACTLY as the push carried it: no pairing, no token (before first unlock), the VPN
 // down, a slow or hostile answer, a replacement, a work host. The fetch has a hard 4 s budget, well

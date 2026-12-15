@@ -82,8 +82,10 @@ phi_repos_exempt = ["admin-portal", "referral-monitor"]   # off unless set
 The phone enforces the other side. The notification settings list each **personal** host with a **Show full
 details** switch (**on by default**, per the PRD); a work host's row reads "Details stay on kobe" and has no
 switch. The switch is kept on the phone and read by the extension, so turning it off stops enrichment for
-that host on that phone at once. Decisions are enriched read-only: the body ends "· answer on your Mac" and
-the notification offers no choice buttons.
+that host on that phone at once. A decision's body ends "· answer on your Mac" only when this phone may
+not answer it (`may_answer` is false or absent in the `push_detail` answer); when it may, the suffix is dropped, because
+the notification's "Answer…" action opens the decision card here. The extension never adds actions or labels: the
+actions belong to the notification's category, registered by the app (see `docs/push.md`, "Actions").
 
 ## Read this before listing a host as `personal`
 

@@ -237,6 +237,10 @@ public struct WaitingList: Equatable {
         }
     }
 
+    /// The words for how an item ended, as the Waiting on you list says them ("Answered from <device>",
+    /// "Timed out", ...). The Deny screen uses the same ones.
+    public static func endingLine(for wire: PushEndedWire, host: String) -> String { line(for: wire, host: host) }
+
     private static func line(for wire: PushEndedWire, host: String) -> String {
         let place = wire.byHost ?? host
         switch wire.how {
