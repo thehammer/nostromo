@@ -321,6 +321,10 @@ struct ContentView: View {
             // request leaves the queue, and the queue head moving on cannot swap it for another request.
             .onAppear { latchedDecision = ref }
         }
+        // An approval notification's Deny action: the Deny-only confirm. Nothing is signed until its button.
+        .sheet(item: $session.denyRequest) { request in
+            DenyConfirmView(payload: request.payload).environmentObject(session).environmentObject(store)
+        }
         .onChange(of: session.decisionRequested) { _, asked in
             // `openDecision`: show it even if it was closed here before.
             guard let asked else { return }

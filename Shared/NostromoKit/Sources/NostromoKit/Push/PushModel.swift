@@ -49,6 +49,9 @@ public final class PushModel: ObservableObject {
     /// An Approval notification the operator tapped, until the app has routed it. It never opens the
     /// item sheet (`tapped`): the app asks the primary where it waits and opens that chat.
     @Published public var approvalTapped: PushPayload?
+    /// An Approval notification's Deny action was tapped, until the app has presented the Deny-only confirm.
+    /// Setting it signs nothing: only the on-screen button and a fresh Face ID do.
+    @Published public var denyRequested: PushPayload?
     /// Whether the last settings edit reached the primary. An edit made while the link is down (or
     /// one the primary did not keep) stays on screen as typed, marked `pending` or `failed`, and is
     /// sent again on the next connect; it never silently reverts.
@@ -174,6 +177,19 @@ public final class PushModel: ObservableObject {
         next.set(host: host, enabled: enabled)
         enrichment = next
         shared?.enrichment = next
+    }
+
+    /// The operator tapped an action button of a notification. `answer` is a tap on a decision; `deny` on an
+    /// approval only asks the app to present the Deny-only confirm (`denyRequested`) and signs nothing, so a
+    /// tap that came from a paired watch cannot send an answer. Any other action is the default tap.
+    public func tap(_ payload: PushPayload, action: NotificationActions.Kind?) {
+        if action == .deny, payload.kind == .approval, !payload.resolved {
+            clearHighlight()
+            cancelPending(payload.item)
+            denyRequested = payload
+            return
+        }
+        tap(payload)   // `answer`, a stale Deny and every other response take the same route as a tap
     }
 
     /// The operator tapped a notification. A decision opens its card, an Approval its session's card, a

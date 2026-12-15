@@ -78,6 +78,38 @@ label, a choice or any text an agent wrote.
   name, with control characters stripped and dropped when empty or longer than 64 characters.
 * None of these fields reaches Apple, the sent log or `devices.json`.
 
+## Actions
+
+Two notifications carry one action button each. Both open the app (`.foreground`); nothing is answered from the
+banner.
+
+* **Decision: "Answer…".** Opens the decision card, or the Waiting on you list if the decision has ended (the same route
+  as tapping the notification).
+* **Approval: "Deny".** Destructive and needs an unlocked device. It opens the app on a **Deny-only confirm**, which lists
+  every request of that session this phone was offered, read-only, with one button, "Deny N requests". Nothing is signed
+  until that button is pressed and a fresh Face ID is passed; one Face ID then signs one `deny` per request, from this
+  device. The Mac shows "Denied from <device>", and the notification is replaced by a local one saying the same.
+* **There is no Allow action**, on any category or device. Allow stays on the approval card inside the session's chat.
+* **Failures are said at once.** If Deny cannot be delivered (the primary is unreachable, nothing is waiting, it timed
+  out, it was refused) the screen says which and a local notification (no actions) says the same. Nothing is retried in
+  the background; an unreachable primary leaves the request held. A request already answered shows who answered and
+  changes nothing. A cancelled Face ID sends nothing and leaves the screen up.
+
+### Why Deny opens the app
+
+The hope was that Deny would complete from the banner. It cannot:
+
+1. **Face ID cannot run in the background.** An action without `.foreground` runs the app in the background, where
+   LocalAuthentication cannot present its prompt. The Act key requires user presence (`[.privateKeyUsage,
+   .userPresence]`) and the app allows no reuse (`touchIDAuthenticationAllowableReuseDuration = 0`). The only background
+   route would reuse the device-unlock biometric (up to 300 s), which is a policy change and fails after a passcode unlock.
+2. **The watch.** iPhone notification actions are mirrored to a paired Apple Watch, and `UNNotificationResponse` does not
+   say which device the tap came from. A background Deny tapped on the wrist would be signed by the phone. With
+   `.foreground`, a tap on the watch can at most leave the Deny screen waiting on the phone: nothing is sent, and no
+   result is shown that did not happen.
+
+If the operator later prefers the unlock-reuse route, that is a separate change.
+
 ## Check it
 
 ```bash
