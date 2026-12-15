@@ -917,9 +917,19 @@ fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
 /// `openssl enc -d -out x`, `xxd -r in out`, `base64 -d -o x`: the decoder writes its
 /// own output file.
 fn names_output(cmd: &SimpleCommand) -> bool {
-    cmd.words.iter().any(|w| {
+    let named = cmd.words.iter().any(|w| {
         matches!(w.text.as_str(), "-o" | "-out" | "--output") || w.text.starts_with("--output=")
-    })
+    });
+    // `xxd -r in out`: a second operand is the output file.
+    let xxd_out = shell::command_word_index(&cmd.words).is_some_and(|at| {
+        shell::basename(&cmd.words[at].text) == "xxd"
+            && cmd.words[at + 1..]
+                .iter()
+                .filter(|w| !w.text.starts_with('-'))
+                .count()
+                >= 2
+    });
+    named || xxd_out
 }
 
 fn is_uudecode(cmd: &SimpleCommand) -> bool {

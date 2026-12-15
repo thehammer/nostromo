@@ -3609,6 +3609,7 @@ const G1_EVASIONS: &[&str] = &[
     "git commit -m ecs_connect; git log -1 --format=%s > f; ./f",
     // a decoder that names its own output file
     "openssl enc -d -base64 -in f -out x; bash x",
+    "xxd -r -p f x; ./x",
 ];
 
 #[test]
