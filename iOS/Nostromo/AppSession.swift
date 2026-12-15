@@ -51,7 +51,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
     @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?
-    /// An approval notification's Deny action, until the Deny-only confirm is closed. It signs nothing.
+    /// An approval notification's Deny action waiting for its turn (a prompt, another sheet or the app not in
+    /// front; `DenyDelivery`), and the one on screen until its confirm is closed. Neither signs anything.
+    @Published var denyPending: DenyRequest?
     @Published var denyRequest: DenyRequest?
     private var denyWatch: AnyCancellable?
     /// Bumped when a notification asks for the Waiting on you list: the app shows the Queue tab.
@@ -159,7 +161,8 @@ final class AppSession: ObservableObject, PairingSideEffects {
         }
         denyWatch = push.$denyRequested.compactMap { $0 }.sink { [weak self, weak push] payload in
             push?.denyRequested = nil
-            self?.denyRequest = DenyRequest(payload: payload)
+            guard let self, DenyDelivery.accepts(held: self.denyPending != nil, onScreen: self.denyRequest != nil) else { return }
+            self.denyPending = DenyRequest(payload: payload, since: Date())
         }
         tapWatches = [
             push.$decisionTapped.compactMap { $0 }.sink { [weak self, weak push] tap in
@@ -344,6 +347,21 @@ final class AppSession: ObservableObject, PairingSideEffects {
 
     /// Where `payload`'s session is (the primary's answer, with the few seconds a host or session gets to
     /// appear in the store). Opens nothing: `routeApproval` opens it, the Deny-only confirm reads its cards.
+    /// Which session a Deny may open on: only the one the primary named for THIS item (`DenyTarget`), with the
+    /// few seconds a host or session gets to appear in the store. It never guesses and never falls back.
+    func resolveDenyTarget(_ payload: PushPayload) async -> DenyTarget {
+        let detail = payload.resolved ? nil : await fetchPushDetail(itemRef: payload.item)
+        var target = DenyTarget.resolve(payload: payload, detail: detail, context: approvalContext())
+        var waits = 0
+        while store != nil, waits < 12, target == .awaiting, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            target = DenyTarget.resolve(payload: payload, detail: detail, context: approvalContext())
+            waits += 1
+        }
+        if target == .awaiting { return .failed(store?.connectionState == .connected ? .unresolved : .unreachable) }
+        return target
+    }
+
     func resolveApprovalRoute(_ payload: PushPayload) async -> (route: ApprovalRoute, detail: PushDetailWire?) {
         let detail = payload.resolved ? nil : await fetchPushDetail(itemRef: payload.item)
         // The host (and the session the primary named) get a few seconds to appear in the store.
@@ -466,9 +484,10 @@ struct ActRotationSigner: RotationSigner {
     }
 }
 
-/// A Deny action's request, presented as the Deny-only confirm.
+/// A Deny action's request, presented as the Deny-only confirm; `since` is when the operator tapped it.
 struct DenyRequest: Identifiable, Equatable {
     let payload: PushPayload
+    var since = Date()
     var id: String { payload.item }
 }
 

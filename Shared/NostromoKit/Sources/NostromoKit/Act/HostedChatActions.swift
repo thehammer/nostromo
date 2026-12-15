@@ -571,7 +571,7 @@ public final class HostedChatActions: ObservableObject {
     }
 
     /// The operator pressed the Deny-only screen's one button: Deny for every card of `cards` (the cards that
-    /// screen drew), behind ONE authentication (the Act session's, opened here when none is). Each card is
+    /// screen drew), behind ONE fresh authentication (never the open Act session's). Each card is
     /// signed on its own over `localDigest`, the digest of what was drawn, after the card is checked once more
     /// against the store: one that ended, or is gone, is not signed and says why. Deny only: there is no
     /// Allow counterpart, and a card of `cards` that is Deny-only is as deniable as any other.
@@ -583,15 +583,19 @@ public final class HostedChatActions: ObservableObject {
         let batch = open.filter { approvalProgress[$0.card.cardId]?.isInFlight != true }
         guard !batch.isEmpty else { return .busy }
         for card in batch { approvalProgress[card.card.cardId] = .authenticating }
-        let drop: @MainActor () -> Void = { [weak self] in
-            for card in batch { self?.clearAuthenticating(card.card.cardId) }
-        }
-        session.perform({ [weak self] signer in
-            guard let self else { return }
-            guard await self.session.waitUntilActive(), !self.retired else { drop(); return }
-            for card in batch { self.denyAfterAuthentication(card, signer: signer) }
-        }, onDrop: drop)
+        Task { [weak self] in await self?.deny(batch: batch) }
         return .started
+    }
+
+    /// A fresh authentication (never the open Act session's: a Deny from a notification always asks), a
+    /// signer for that context alone, one signature per card, then the context is dropped.
+    private func deny(batch: [ApprovalCardModel]) async {
+        func clearAll() { for card in batch { clearAuthenticating(card.card.cardId) } }
+        guard let context = await session.authenticateForAllow(reason: ActCopy.denyReason(host: host, count: batch.count)) else { clearAll(); return }
+        defer { context.invalidate() }
+        guard await session.waitUntilActive(), !retired else { clearAll(); return }
+        guard let signer = session.signer(with: context) else { clearAll(); return }
+        for card in batch { denyAfterAuthentication(card, signer: signer) }
     }
 
     private func denyAfterAuthentication(_ card: ApprovalCardModel, signer: any ActSigner) {

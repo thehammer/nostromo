@@ -185,6 +185,10 @@ extension ActCopy {
     public static func allowReason(agent: String, tool: String, host: String) -> String {
         "Allow \(agent) to run \(tool) on \(host)"
     }
+    /// The system prompt of the sheet that confirms a Deny from a notification.
+    public static func denyReason(host: String, count: Int) -> String {
+        count == 1 ? "Deny the request on \(host)" : "Deny \(count) requests on \(host)"
+    }
     public static func approvalHeader(agent: String, host: String, tool: String) -> String {
         "\(agent) on \(host) wants to run \(tool)"
     }

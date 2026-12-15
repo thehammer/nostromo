@@ -171,11 +171,15 @@ struct ContentView: View {
         // An Approval notification or link: the Queue tab, with the session's chat open when it is known.
         .onChange(of: session.approvalChat) { _, _ in deliverApprovalRoute() }
         .onChange(of: session.approvalQueueRequested) { _, _ in deliverApprovalRoute() }
-        // A route held for a Face ID prompt or an Act grant opens when that ends.
-        .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+        // A route (or a Deny) held for a Face ID prompt or an Act grant opens when that ends.
+        .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onChange(of: session.pendingLink) { _, _ in deliverPending() }
+        // A notification's Deny action: shown by `deliverDeny` under the same rules, one at a time.
+        .onChange(of: session.denyPending) { _, _ in deliverDeny() }
+        .onChange(of: decisionSheetUp) { _, _ in deliverDeny() }
+        .onChange(of: session.push?.tapped) { _, _ in deliverDeny() }
         // Waiting on you: the same count as the app icon's badge, and the list a notification can ask for.
         .onReceive(session.push?.$waiting.eraseToAnyPublisher() ?? Just([]).eraseToAnyPublisher()) { items in
             waitingCount = TabBadges.queue(waiting: items)
@@ -197,7 +201,10 @@ struct ContentView: View {
         .appCover(session.securingNotice != nil)
         .modifier(ScreenshotOfferPresenter(center: offerCenter, offers: offerCenter.offers, windowBox: windowBox, selection: selection,
                                            promptUp: { screenshotPromptUp }, openChat: openSessionChat))
-        .onChange(of: scenePhase) { _, phase in if phase == .background { offerCenter.appBackgrounded() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { offerCenter.appBackgrounded() }
+            deliverDeny()
+        }
     }
 
     /// A prompt the screen must not be photographed under: Face ID, a grant, the pairing confirmation, or
@@ -206,7 +213,8 @@ struct ContentView: View {
         ScreenCaptureEligibility.promptUp(
             unlocking: store.actSession.state == .unlocking, faceIDPromptUp: store.actSession.allowPromptUp,
             grantOffered: store.deviceActStore.actionableOffer != nil, pairingConfirmation: session.pendingLink != nil,
-            decisionSheet: decisionSheetUp, pushItemTapped: session.push?.tapped != nil)
+            decisionSheet: decisionSheetUp, pushItemTapped: session.push?.tapped != nil,
+            denySheet: session.denyRequest != nil)
     }
 
     /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
@@ -235,6 +243,39 @@ struct ContentView: View {
 
     /// Over the WebSocket transport an answer is signed (`DecisionActions`); only the legacy transport answers unsigned.
     private var readOnlyDecisions: Bool { !store.canMutate }
+
+    private func deliverPending() {
+        deliverApprovalRoute()
+        deliverDeny()
+    }
+
+    /// Puts a waiting Deny-only confirm on screen under the delivery rules (`DenyDelivery`): held while a Face ID
+    /// prompt, a grant or a pairing confirmation is up or the app is not in front; the app's other sheets
+    /// close first (and the check runs again once they are gone); dropped when it waited past its lifetime,
+    /// so it never lists a later state than the tap. Nothing here signs anything.
+    private func deliverDeny() {
+        guard let pending = session.denyPending else { return }
+        switch DenyDelivery.decide(since: pending.since, now: Date(), appActive: scenePhase == .active,
+                                   criticalPromptActive: criticalPromptActive,
+                                   otherSheetUp: decisionSheetUp || session.push?.tapped != nil) {
+        case .expired:
+            session.denyPending = nil
+        case .hold:
+            return
+        case .dismissSheetsFirst:
+            locallyClosedDecisions.formUnion(store.pendingDecisions.map(\.requestId))
+            session.push?.tapped = nil
+            session.dismissSheetsTick += 1
+            // The sheets take a moment to leave; look again after.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                deliverDeny()
+            }
+        case .present:
+            session.denyPending = nil
+            session.denyRequest = pending
+        }
+    }
 
     /// Opens a waiting approval route: held while a critical prompt is up; otherwise the app's own
     /// non-critical sheets (decision, item, settings) close first so the chat is not pushed out of sight.
@@ -325,6 +366,9 @@ struct ContentView: View {
         .sheet(item: $session.denyRequest) { request in
             DenyConfirmView(payload: request.payload).environmentObject(session).environmentObject(store)
         }
+        // The Deny sheet shows approval commands and covers whatever is under it, a chat with a live approval card
+        // included: that card's read-to-the-end gate must not keep counting beneath it.
+        .appCover(session.denyRequest != nil)
         .onChange(of: session.decisionRequested) { _, asked in
             // `openDecision`: show it even if it was closed here before.
             guard let asked else { return }

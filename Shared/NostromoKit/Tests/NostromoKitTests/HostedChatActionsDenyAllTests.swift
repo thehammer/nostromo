@@ -2,7 +2,8 @@
 //
 // "Deny" from an approval notification ends in ONE button on the Deny-only confirm (N1), and that button's
 // verb is `HostedChatActions.denyAll(cards:)`. What these guard:
-//   - every card the screen drew is denied, not just the current one, behind ONE authentication;
+//   - every card the screen drew is denied, not just the current one, behind ONE authentication, which is ALWAYS
+//     a fresh one (its own context, dropped afterwards), even while an Act session is open;
 //   - nothing is signed or sent until that authentication passes;
 //   - Face ID cancelled: nothing leaves the phone and no card is left "authenticating";
 //   - a card whose stall ended (or is gone from the store, or timed out) while Face ID was up is not signed;
@@ -131,20 +132,56 @@ final class HostedChatActionsDenyAllTests: XCTestCase {
         assertOnlyDeniesWereSent(setup)
     }
 
-    func testAnOpenActSessionDeniesBothWithoutAskingAgain() async throws {
+    /// The opposite of "an open session signs on the button alone": a Deny from a notification ALWAYS asks, with
+    /// a context of its own, even while an Act session is open.
+    func testAnOpenActSessionStillAsksFaceIDAndSignsNothingUntilItPasses() async throws {
         let setup = try await makeSetup()
         await setup.rig.unlock()
         let promptsBefore = setup.rig.authenticator.callCount
+        setup.rig.authenticator.mode = .suspend
 
         XCTAssertEqual(setup.actions.denyAll(cards: setup.both), .started)
+        await actEventually("Face ID is asked again") { setup.rig.authenticator.pendingCount == 1 }
+        await actSettle()
+
+        XCTAssertEqual(setup.rig.authenticator.callCount, promptsBefore + 1, "the open session did not stand in")
+        assertNothingTransmitted(setup, "(an open session, Face ID still up)")
+        XCTAssertEqual(setup.actions.approvalProgress["card-1"], .authenticating)
+
+        let context = SpyContext()
+        setup.rig.authenticator.resumePending(with: context)
         await actEventually("both denies are sent") {
             setup.actions.approvalProgress["card-1"] == .sent(.deny)
                 && setup.actions.approvalProgress["card-2"] == .sent(.deny)
         }
-
-        XCTAssertEqual(setup.rig.authenticator.callCount, promptsBefore, "the session was already open")
+        XCTAssertEqual(setup.rig.authenticator.callCount, promptsBefore + 1, "one prompt for the whole batch")
         XCTAssertEqual(approveFrames(setup).count, 2)
         assertOnlyDeniesWereSent(setup)
+        XCTAssertEqual(context.invalidateCount, 1, "the context of this one answer is dropped afterwards")
+    }
+
+    func testAnOpenActSessionCancelledAtFaceIDSendsNothing() async throws {
+        let setup = try await makeSetup()
+        await setup.rig.unlock()
+        setup.rig.authenticator.mode = .fail
+
+        XCTAssertEqual(setup.actions.denyAll(cards: setup.both), .started)
+        await actEventually("the cancel clears both cards") {
+            setup.actions.approvalProgress["card-1"] == nil && setup.actions.approvalProgress["card-2"] == nil
+        }
+        await actSettle()
+
+        assertNothingTransmitted(setup, "(an open session, Face ID cancelled)")
+    }
+
+    func testTheFaceIDSheetOfADenyNamesTheHostAndHowManyRequests() async throws {
+        let setup = try await makeSetup()
+        setup.rig.authenticator.mode = .suspend
+        _ = setup.actions.denyAll(cards: setup.both)
+        await actEventually("prompt") { setup.rig.authenticator.pendingCount == 1 }
+        XCTAssertEqual(setup.rig.authenticator.reasons.last, "Deny 2 requests on kobe")
+        setup.rig.authenticator.resumePending(with: nil)
+        await actSettle()
     }
 
     func testASecondDenyAllWhileTheFirstIsInFlightIsBusyAndAsksNothingMore() async throws {

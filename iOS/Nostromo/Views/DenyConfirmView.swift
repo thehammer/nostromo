@@ -48,38 +48,50 @@ private final class DenyAllHolder: ObservableObject {
     private var chat: HostedChatStore?
     private var feed: AnyCancellable?
     private var forward: AnyCancellable?
+    private var stopped = false
 
     func start(payload: PushPayload, session: AppSession, store: DaemonStore) async {
-        guard model == nil else { return }
+        guard model == nil, !stopped else { return }
         let model = DenyAllModel(payload: payload, deviceName: store.deviceActStore.deviceName,
                                  poster: NotificationCenterDenyPoster(),
                                  isConnected: { [weak store] in store?.connectionState == .connected })
         self.model = model
         forward = model.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        let (route, _) = await session.resolveApprovalRoute(payload)
-        guard case .chat(let host, let tag) = route else {
-            model.routeFailed(reachable: route == .queue)
-            return
+        // Only the session the primary named for THIS item; never the tap's single-session guess.
+        let target = await session.resolveDenyTarget(payload)
+        // The screen went away while this resolved: open nothing (it would never be closed).
+        guard !stopped, !Task.isCancelled else { return }
+        switch target {
+        case .session(let host, let tag):
+            let chat = store.hostedChatStore(host: host, tag: tag)
+            let actions = store.hostedChatActions(host: host, tag: tag)
+            self.chat = chat
+            self.actions = actions
+            chat.open()
+            model.use(backend: actions)
+            feed = Publishers.CombineLatest(chat.$approvalCards, chat.$approvalsGate)
+                .receive(on: RunLoop.main)
+                .sink { [weak chat, weak model] _, gate in
+                    guard let chat, let model else { return }
+                    model.offer(cards: chat.waitingApprovalCards.map {
+                        ApprovalCardModel(card: $0, gate: gate, host: chat.host)
+                    })
+                }
+        case .ended(let ended):
+            model.refuse(ended: ended)
+        case .failed(let failure):
+            model.refuse(failure)
+        case .awaiting:
+            model.refuse(.unresolved)
         }
-        let chat = store.hostedChatStore(host: host, tag: tag)
-        let actions = store.hostedChatActions(host: host, tag: tag)
-        self.chat = chat
-        self.actions = actions
-        chat.open()
-        model.use(backend: actions)
-        feed = Publishers.CombineLatest(chat.$approvalCards, chat.$approvalsGate)
-            .receive(on: RunLoop.main)
-            .sink { [weak chat, weak model] _, gate in
-                guard let chat, let model else { return }
-                model.offer(cards: chat.waitingApprovalCards.map {
-                    ApprovalCardModel(card: $0, gate: gate, host: chat.host)
-                })
-            }
     }
 
     func stop() {
+        stopped = true
         feed?.cancel()
         chat?.close()
+        chat = nil
+        model?.stop()
     }
 }
 

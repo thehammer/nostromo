@@ -9,7 +9,10 @@
 //   - all denied: "Denied from <device>", and the delivered notification is REPLACED by those words;
 //   - Face ID cancelled: back to the cards, nothing posted;
 //   - answered by someone else first: who, and nothing posted (nothing went wrong);
-//   - anything that stops a deny says so on screen and in exactly ONE local notification, never again.
+//   - anything that stops a deny says so on screen and in exactly ONE local notification, never again;
+//   - "nothing was sent" is said only when nothing was transmitted: a deny that may have reached the Mac says so;
+//   - the body of every notice is one of a fixed set of phrases: no word of a request ever reaches one;
+//   - a deny that never gets a result stops waiting at the signed answer's own expiry (injected sleeper).
 
 import XCTest
 import Combine
@@ -49,6 +52,24 @@ private final class RecordingPoster: DenyNoticePoster {
     var noticeCount: Int { posted.count + replacements.count }
 }
 
+/// A clock the test drives: every `sleep` suspends until `fire()` (or never, for one that is not fired).
+@MainActor
+private final class ManualSleeper {
+    private var waiting: [(seconds: TimeInterval, continuation: CheckedContinuation<Void, Never>)] = []
+    var requested: [TimeInterval] { waiting.map(\.seconds) }
+
+    func sleep(_ seconds: TimeInterval) async {
+        await withCheckedContinuation { waiting.append((seconds, $0)) }
+    }
+
+    /// Lets every pending sleep with `seconds` return.
+    func fire(_ seconds: TimeInterval) {
+        let due = waiting.filter { $0.seconds == seconds }
+        waiting.removeAll { $0.seconds == seconds }
+        for entry in due { entry.continuation.resume() }
+    }
+}
+
 private final class ConnectionFlag {
     var connected: Bool
     init(_ connected: Bool) { self.connected = connected }
@@ -67,13 +88,18 @@ final class DenyAllModelTests: XCTestCase {
         let link: ConnectionFlag
     }
 
-    private func makeRig(waitTimeout: TimeInterval = 30, connected: Bool = true) -> Rig {
+    private func makeRig(waitTimeout: TimeInterval = 30, connected: Bool = true,
+                         sleeper: ManualSleeper? = nil, answerBound: TimeInterval = 65) -> Rig {
         let backend = FakeDenyBackend()
         let poster = RecordingPoster()
         let link = ConnectionFlag(connected)
         let payload = PushPayload(item: "approval-item-1", kind: .approval, host: host)
         let model = DenyAllModel(payload: payload, deviceName: device, poster: poster,
-                                 isConnected: { link.connected }, waitTimeout: waitTimeout)
+                                 isConnected: { link.connected }, waitTimeout: waitTimeout, answerBound: answerBound,
+                                 sleep: { seconds in
+                                     if let sleeper { await sleeper.sleep(seconds) }
+                                     else { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+                                 })
         return Rig(model: model, backend: backend, poster: poster, link: link)
     }
 
@@ -122,13 +148,17 @@ final class DenyAllModelTests: XCTestCase {
     }
 
     func testARouteThatFailedNeverCallsDenyAll() {
-        for reachable in [true, false] {
+        for failure in [DenyAllModel.Failure.unresolved, .unreachable, .nothingWaiting] {
             let rig = makeRig()
-            rig.model.routeFailed(reachable: reachable)
+            rig.model.refuse(failure)
             XCTAssertEqual(rig.model.phase, .finished)
             rig.model.confirm()
-            XCTAssertTrue(rig.backend.denyAllCalls.isEmpty, "reachable \(reachable)")
+            XCTAssertTrue(rig.backend.denyAllCalls.isEmpty, "\(failure)")
         }
+        let ended = makeRig()
+        ended.model.refuse(ended: PushEndedWire(how: .timedOut, at: Date()))
+        ended.model.confirm()
+        XCTAssertTrue(ended.backend.denyAllCalls.isEmpty, "an item that ended")
     }
 
     func testPressingTheButtonBeforeTheCardsAreOnScreenDoesNothing() throws {
@@ -297,16 +327,35 @@ final class DenyAllModelTests: XCTestCase {
 
     // MARK: - Failures: one line and exactly one notice
 
+    /// Every body a notice may carry. A notice's body is one of these, whatever the request said.
+    private let fixedBodies: Set<String> = [
+        "Nothing was sent. The request is still waiting.", "Nothing was sent.", "The request was not denied.",
+        "The request may still be waiting. Check on your Mac.",
+        "It may have been denied, or may still be waiting. Check on your Mac.",
+        "Nothing was denied.", "kobe",
+        "Some requests are still waiting. Nothing was sent. The request is still waiting.",
+        "Some requests are still waiting. The request was not denied.",
+        "Some requests are still waiting. The request may still be waiting. Check on your Mac.",
+        "Some requests are still waiting. It may have been denied, or may still be waiting. Check on your Mac.",
+    ]
+
     func testEachFailureSaysWhichInOneNoticeAndOneLine() throws {
         let timedOut = "Not denied: the request on kobe timed out"
-        let cases: [(String, ApprovalChoiceState, String)] = [
-            ("no connection", .notSent(.noConnection), "Not denied: kobe could not be reached"),
-            ("timed out by the host", .refused(.timedOut), timedOut),
-            ("expired by the host", .refused(.expired), timedOut),
-            ("expired at the phone", .expired, timedOut),
-            ("approvals off", .refused(.approvalsOff), "Not denied: kobe refused it"),
+        let mayHave = "The deny may have reached kobe"
+        let mayHaveBody = "It may have been denied, or may still be waiting. Check on your Mac."
+        let cases: [(String, ApprovalChoiceState, String, String)] = [
+            ("no connection", .notSent(.noConnection), "Not denied: kobe could not be reached",
+             "Nothing was sent. The request is still waiting."),
+            ("timed out by the host", .refused(.timedOut), timedOut, "The request was not denied."),
+            ("expired by the host", .refused(.expired), timedOut, "The request was not denied."),
+            ("approvals off", .refused(.approvalsOff), "Not denied: kobe refused it", "The request was not denied."),
+            // The deny left the phone: it may have reached the Mac. Never "nothing was sent".
+            ("may have reached", .notSent(.mayHaveReached), mayHave, mayHaveBody),
+            ("transmitted, then ran out of time", .expired, mayHave, mayHaveBody),
+            ("the host could not deliver it", .notSent(.couldNotDeliver), "Not denied: kobe could not deliver it",
+             "The request may still be waiting. Check on your Mac."),
         ]
-        for (what, state, words) in cases {
+        for (what, state, words, body) in cases {
             let rig = try makeReadyRig(ids: ["card-1"])
 
             confirmAndSettle(rig, each: state, ids: ["card-1"])
@@ -315,7 +364,8 @@ final class DenyAllModelTests: XCTestCase {
             XCTAssertEqual(rig.model.statusLine, words, what)
             XCTAssertEqual(rig.poster.posted.count, 1, "exactly one notice: \(what)")
             XCTAssertEqual(rig.poster.posted.first?.title, words, what)
-            XCTAssertFalse(rig.poster.posted.first?.body.isEmpty ?? true, what)
+            XCTAssertEqual(rig.poster.posted.first?.body, body, what)
+            XCTAssertTrue(fixedBodies.contains(body), what)
             XCTAssertTrue(rig.poster.replacements.isEmpty, "a failure never replaces the original: \(what)")
 
             // Progress moving again changes nothing and posts nothing more.
@@ -325,14 +375,51 @@ final class DenyAllModelTests: XCTestCase {
         }
     }
 
-    func testAnUnreachableFailureSaysTheRequestIsStillWaiting() throws {
+    func testNothingWasSentIsSaidOnlyForAFailureBeforeAnythingWasTransmitted() throws {
+        for state in [ApprovalChoiceState.notSent(.mayHaveReached), .expired, .notSent(.couldNotDeliver)] {
+            let rig = try makeReadyRig(ids: ["card-1"])
+            confirmAndSettle(rig, each: state, ids: ["card-1"])
+            let words = [rig.model.statusLine, rig.poster.posted.first?.title, rig.poster.posted.first?.body,
+                         rig.model.resultLine(forCard: "card-1")].compactMap { $0 }.joined(separator: " | ")
+            XCTAssertFalse(words.localizedCaseInsensitiveContains("nothing was sent"), "\(state): \(words)")
+            XCTAssertFalse(words.contains("could not be reached"), "\(state): \(words)")
+            XCTAssertTrue(words.contains("Check on your Mac"), "\(state): \(words)")
+        }
         let rig = try makeReadyRig(ids: ["card-1"])
-
         confirmAndSettle(rig, each: .notSent(.noConnection), ids: ["card-1"])
+        XCTAssertTrue(rig.poster.posted.first?.body.contains("Nothing was sent") ?? false)
+    }
 
-        let body = try XCTUnwrap(rig.poster.posted.first?.body)
-        XCTAssertTrue(body.contains("still waiting"), body)
-        XCTAssertTrue(body.contains("Nothing was sent"), body)
+    func testTheNoticeBodiesNeverCarryTheTextOfACard() throws {
+        // Whatever a card says, no notice of any outcome carries a word of it.
+        var object = try cardObjectWithCommand("rm -rf /secret-path --token=hunter2")
+        object["card_id"] = "card-1"
+        object["description"] = "secret-path description"
+        let secret = try ApprovalCardFixtures.model(try ApprovalCardFixtures.consistent(object))
+        let states: [ApprovalChoiceState] = [.notSent(.noConnection), .notSent(.mayHaveReached), .expired,
+                                             .refused(.timedOut), .refused(.approvalsOff), .answered(.deny),
+                                             .notSent(.couldNotDeliver)]
+        for state in states {
+            let rig = makeRig()
+            rig.model.use(backend: rig.backend)
+            rig.model.offer(cards: [secret])
+            rig.model.confirm()
+            rig.backend.progress.send(["card-1": .authenticating])
+            rig.backend.progress.send(["card-1": state])
+            for notice in rig.poster.posted + rig.poster.replacements {
+                for text in [notice.title, notice.body] {
+                    XCTAssertFalse(text.contains("secret-path") || text.contains("hunter2") || text.contains("rm -rf"), "\(state): \(text)")
+                }
+                XCTAssertTrue(fixedBodies.contains(notice.body), "body not in the fixed set: \(notice.body)")
+            }
+            XCTAssertEqual(rig.poster.noticeCount, 1, "\(state)")
+        }
+    }
+
+    private func cardObjectWithCommand(_ command: String) throws -> [String: Any] {
+        ApprovalCardFixtures.editingLines(try ApprovalCardFixtures.card("plain-bash")) { lines in
+            lines[0]["segments"] = [["kind": "plain", "text": command]]
+        }
     }
 
     func testEveryCardFailingTheSameWayIsStillOneNotice() throws {
@@ -371,15 +458,17 @@ final class DenyAllModelTests: XCTestCase {
         XCTAssertTrue(rig.backend.denyAllCalls.isEmpty)
     }
 
-    func testNoCardsWithinTheWaitWhileConnectedPostsOneNothingIsWaitingNotice() async throws {
+    func testNoCardsWithinTheWaitWhileConnectedSaysTheyDidNotLoadNotThatNothingIsWaiting() async throws {
+        // The primary said the item still waits (a gone item never gets here): the cards were just slow.
         let rig = makeRig(waitTimeout: 0.05, connected: true)
 
         rig.model.use(backend: rig.backend)
         await actEventually("the wait ends") { rig.model.phase == .finished }
 
-        XCTAssertEqual(rig.model.statusLine, "Not denied: nothing is waiting on kobe for this device")
+        XCTAssertEqual(rig.model.statusLine, "Not denied: the request on kobe did not load in time")
         XCTAssertEqual(rig.poster.posted.count, 1)
-        XCTAssertEqual(rig.poster.posted.first?.title, "Not denied: nothing is waiting on kobe for this device")
+        XCTAssertEqual(rig.poster.posted.first?.title, "Not denied: the request on kobe did not load in time")
+        XCTAssertEqual(rig.poster.posted.first?.body, "Nothing was sent. The request is still waiting.")
         XCTAssertTrue(rig.backend.denyAllCalls.isEmpty)
     }
 
@@ -398,21 +487,51 @@ final class DenyAllModelTests: XCTestCase {
 
     func testARouteThatCouldNotBeFoundPostsOneNoticeSayingWhy() {
         let unreachable = makeRig()
-        unreachable.model.routeFailed(reachable: false)
+        unreachable.model.refuse(.unreachable)
         XCTAssertEqual(unreachable.model.statusLine, "Not denied: kobe could not be reached")
         XCTAssertEqual(unreachable.poster.posted.count, 1)
         XCTAssertEqual(unreachable.poster.posted.first?.title, "Not denied: kobe could not be reached")
 
         let unresolved = makeRig()
-        unresolved.model.routeFailed(reachable: true)
+        unresolved.model.refuse(.unresolved)
         XCTAssertEqual(unresolved.model.statusLine, "Not denied: could not tell which session on kobe is asking")
         XCTAssertEqual(unresolved.poster.posted.count, 1)
+        XCTAssertEqual(unresolved.poster.posted.first?.body, "Nothing was sent.")
+    }
+
+    func testAnItemThatEndedShowsHowItEndedAndSignsNothing() {
+        let at = Date()
+        let cases: [(PushEndedWire, String, Bool)] = [
+            (PushEndedWire(how: .answered, byDevice: "Ada's iPad", at: at), "Answered from Ada's iPad", false),
+            (PushEndedWire(how: .answered, byHost: "kobe", at: at), "Answered on kobe", false),
+            (PushEndedWire(how: .dismissed, byDevice: "Ada's iPad", at: at), "Dismissed from Ada's iPad", false),
+            (PushEndedWire(how: .timedOut, at: at), "Timed out", true),
+            (PushEndedWire(how: .cancelled, at: at), "Cancelled", true),
+            (PushEndedWire(how: .ended, at: at), "Ended on kobe", true),
+        ]
+        for (ended, line, posts) in cases {
+            let rig = makeRig()
+            rig.model.refuse(ended: ended)
+            XCTAssertEqual(rig.model.phase, .finished, line)
+            // The names in an ending line are forced left to right (U+202D ... U+202C): compare the words.
+            func plain(_ text: String?) -> String? { text.map { $0.filter { !"\u{202D}\u{202C}".contains($0) } } }
+            XCTAssertEqual(plain(rig.model.statusLine), line)
+            XCTAssertEqual(rig.poster.posted.count, posts ? 1 : 0, line)
+            if posts {
+                XCTAssertEqual(plain(rig.poster.posted.first?.title), line)
+                XCTAssertEqual(rig.poster.posted.first?.body, "Nothing was denied.")
+            }
+            XCTAssertTrue(rig.poster.replacements.isEmpty)
+            rig.model.confirm()
+            XCTAssertTrue(rig.backend.denyAllCalls.isEmpty)
+        }
     }
 
     func testARouteFailureAfterTheCardsAreOnScreenChangesNothing() throws {
         let rig = try makeReadyRig()
 
-        rig.model.routeFailed(reachable: false)
+        rig.model.refuse(.unreachable)
+        rig.model.refuse(ended: PushEndedWire(how: .timedOut, at: Date()))
 
         XCTAssertEqual(rig.model.phase, .ready)
         XCTAssertEqual(rig.poster.noticeCount, 0)
@@ -421,11 +540,138 @@ final class DenyAllModelTests: XCTestCase {
     func testAnEarlyWaitEndAfterAFailureDoesNotPostASecondNotice() async throws {
         let rig = makeRig(waitTimeout: 0.05, connected: false)
         rig.model.use(backend: rig.backend)
-        rig.model.routeFailed(reachable: false)
+        rig.model.refuse(.unreachable)
         XCTAssertEqual(rig.poster.posted.count, 1)
 
         try await Task.sleep(nanoseconds: 300_000_000)
 
         XCTAssertEqual(rig.poster.noticeCount, 1, "the wait that was running is over once the screen finished")
+    }
+
+    // MARK: - A deny that never gets a result
+
+    func testADenyThatStaysSentStopsWaitingAtTheSignedAnswersOwnExpiryAndSaysItMayHaveReached() async throws {
+        let sleeper = ManualSleeper()
+        let rig = makeRig(sleeper: sleeper, answerBound: 65)
+        rig.model.use(backend: rig.backend)
+        rig.model.offer(cards: [try card("card-1"), try card("card-2")])
+        rig.model.confirm()
+        rig.backend.progress.send(["card-1": .authenticating, "card-2": .authenticating])
+        XCTAssertFalse(sleeper.requested.contains(65), "Face ID has no bound of its own: nothing is signed yet")
+        rig.backend.progress.send(["card-1": .sent(.deny), "card-2": .sent(.deny)])
+        await actEventually("the bound is armed") { sleeper.requested.contains(65) }
+        XCTAssertEqual(rig.model.phase, .denying)
+
+        sleeper.fire(65)
+        await actEventually("the screen lets go") { rig.model.phase == .finished }
+
+        XCTAssertEqual(rig.model.statusLine, "The deny may have reached kobe")
+        XCTAssertEqual(rig.poster.posted.count, 1)
+        XCTAssertEqual(rig.poster.posted.first?.body, "It may have been denied, or may still be waiting. Check on your Mac.")
+        XCTAssertEqual(rig.model.resultLine(forCard: "card-1"), "The deny may have reached kobe")
+
+        // A result arriving after that changes nothing.
+        rig.backend.progress.send(["card-1": .answered(.deny), "card-2": .answered(.deny)])
+        XCTAssertEqual(rig.poster.noticeCount, 1)
+        XCTAssertEqual(rig.model.statusLine, "The deny may have reached kobe")
+    }
+
+    func testTheBoundIsTheApproveWindowPlusFiveSeconds() {
+        XCTAssertEqual(DenyAllModel.answerWait, Double(ActClock.approveWindow.components.seconds) + 5)
+    }
+
+    func testAResultBeforeTheBoundCancelsItSoItNeverPostsASecondNotice() async throws {
+        let sleeper = ManualSleeper()
+        let rig = makeRig(sleeper: sleeper)
+        rig.model.use(backend: rig.backend)
+        rig.model.offer(cards: [try card("card-1")])
+        rig.model.confirm()
+        rig.backend.progress.send(["card-1": .sent(.deny)])
+        await actEventually("the bound is armed") { sleeper.requested.contains(65) }
+        rig.backend.progress.send(["card-1": .answered(.deny)])
+        XCTAssertEqual(rig.model.phase, .finished)
+
+        sleeper.fire(65)
+        await actSettle()
+
+        XCTAssertEqual(rig.poster.noticeCount, 1)
+        XCTAssertEqual(rig.model.statusLine, "Denied from Ada's iPhone")
+    }
+
+    func testCloseWorksOnceTheBoundEndsSoTheScreenIsNeverStuck() async throws {
+        // The screen disables Cancel, Deny and swipe-to-dismiss only while `phase == .denying`.
+        let sleeper = ManualSleeper()
+        let rig = makeRig(sleeper: sleeper)
+        rig.model.use(backend: rig.backend)
+        rig.model.offer(cards: [try card("card-1")])
+        rig.model.confirm()
+        rig.backend.progress.send(["card-1": .sent(.deny)])
+        await actEventually("armed") { sleeper.requested.contains(65) }
+        XCTAssertEqual(rig.model.phase, .denying)
+
+        sleeper.fire(65)
+        await actEventually("finished") { rig.model.phase == .finished }
+
+        XCTAssertNotEqual(rig.model.phase, .denying)
+    }
+
+    // MARK: - The wait for cards of an item that still waits
+
+    func testTheCardWaitForAnItemThatStillWaitsIsTwentySeconds() {
+        XCTAssertEqual(DenyAllModel.cardWait, 20)
+    }
+
+    func testCardsThatTakeLongerThanTheOldThreeSecondsStillArrive() async throws {
+        let sleeper = ManualSleeper()
+        let rig = makeRig(waitTimeout: DenyAllModel.cardWait, sleeper: sleeper)
+        rig.model.use(backend: rig.backend)
+        await actEventually("the wait is armed") { sleeper.requested.contains(20) }
+
+        sleeper.fire(3)   // nothing is waiting on a 3 s timer any more
+        await actSettle()
+        XCTAssertEqual(rig.model.phase, .looking)
+
+        rig.model.offer(cards: [try card("card-1")])
+        XCTAssertEqual(rig.model.phase, .ready)
+        XCTAssertEqual(rig.poster.noticeCount, 0)
+    }
+
+    // MARK: - Some denied, some not
+
+    func testSomeDeniedAndOneFailedSaysDeniedNOfMAndReplacesTheOriginal() throws {
+        let rig = try makeReadyRig(ids: ["card-1", "card-2", "card-3"])
+        rig.model.confirm()
+        rig.backend.progress.send(["card-1": .authenticating, "card-2": .authenticating, "card-3": .authenticating])
+        rig.backend.progress.send(["card-1": .answered(.deny), "card-2": .expired, "card-3": .answered(.deny)])
+
+        XCTAssertEqual(rig.model.phase, .finished)
+        XCTAssertEqual(rig.model.statusLine, "Denied 2 of 3. The deny may have reached kobe")
+        XCTAssertEqual(rig.poster.replacedItems, ["approval-item-1"], "the original is replaced")
+        XCTAssertEqual(rig.poster.replacements.first?.title, "Denied 2 of 3")
+        XCTAssertEqual(rig.poster.replacements.first?.body,
+                       "Some requests are still waiting. It may have been denied, or may still be waiting. Check on your Mac.")
+        XCTAssertTrue(rig.poster.posted.isEmpty)
+        XCTAssertEqual(rig.model.resultLine(forCard: "card-1"), "Denied from Ada's iPhone")
+        XCTAssertEqual(rig.model.resultLine(forCard: "card-2"), "The deny may have reached kobe")
+    }
+
+    func testTheFailureReportedIsAlwaysTheFirstInCardOrderNotADictionaryAccident() throws {
+        for _ in 0..<25 {
+            let rig = try makeReadyRig(ids: ["card-1", "card-2", "card-3", "card-4"])
+            rig.model.confirm()
+            rig.backend.progress.send(["card-1": .authenticating, "card-2": .authenticating,
+                                       "card-3": .authenticating, "card-4": .authenticating])
+            rig.backend.progress.send(["card-1": .answered(.deny), "card-2": .refused(.approvalsOff),
+                                       "card-3": .notSent(.mayHaveReached), "card-4": .refused(.timedOut)])
+
+            XCTAssertEqual(rig.model.statusLine, "Denied 1 of 4. Not denied: kobe refused it")
+        }
+        for _ in 0..<25 {
+            let rig = try makeReadyRig(ids: ["card-1", "card-2"])
+            rig.model.confirm()
+            rig.backend.progress.send(["card-1": .authenticating, "card-2": .authenticating])
+            rig.backend.progress.send(["card-1": .refused(.timedOut), "card-2": .notSent(.noConnection)])
+            XCTAssertEqual(rig.model.statusLine, "Not denied: the request on kobe timed out")
+        }
     }
 }

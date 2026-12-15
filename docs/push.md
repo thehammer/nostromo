@@ -86,14 +86,26 @@ banner.
 * **Decision: "Answer…".** Opens the decision card, or the Waiting on you list if the decision has ended (the same route
   as tapping the notification).
 * **Approval: "Deny".** Destructive and needs an unlocked device. It opens the app on a **Deny-only confirm**, which lists
-  every request of that session this phone was offered, read-only, with one button, "Deny N requests". Nothing is signed
-  until that button is pressed and a fresh Face ID is passed; one Face ID then signs one `deny` per request, from this
+  every request of the session the primary named for THIS notification, read-only, with one button, "Deny N requests".
+  Nothing is signed until that button is pressed and a **fresh** Face ID is passed (a new prompt for each press, even
+  while a Send session is open, never the session's own); that one Face ID then signs one `deny` per request, from this
   device. The Mac shows "Denied from <device>", and the notification is replaced by a local one saying the same.
+  A Deny never guesses the session: if the primary does not name one for this item (it ended, or could not be asked)
+  the screen refuses and says why or how it ended ("Answered from …", "Timed out"); it never lists another session's
+  requests.
 * **There is no Allow action**, on any category or device. Allow stays on the approval card inside the session's chat.
-* **Failures are said at once.** If Deny cannot be delivered (the primary is unreachable, nothing is waiting, it timed
-  out, it was refused) the screen says which and a local notification (no actions) says the same. Nothing is retried in
-  the background; an unreachable primary leaves the request held. A request already answered shows who answered and
-  changes nothing. A cancelled Face ID sends nothing and leaves the screen up.
+* **The Deny screen waits its turn.** It is held while a Face ID, grant or pairing prompt is up or the app is not in
+  front, closes the decision and item sheets first, and takes one Deny at a time (a second tap is ignored while one is
+  waiting or on screen). A Deny that waited more than 30 seconds is dropped: it would list a later state than the tap.
+* **Failures are said at once, and truthfully.** If Deny cannot be delivered (the primary is unreachable, nothing is
+  waiting, the cards did not load within 20 seconds, it timed out, it was refused) the screen says which and a local
+  notification (no actions) says the same; its body is always one fixed phrase, never a word of a request. "Nothing was
+  sent" is said only when nothing was transmitted. A deny that may have reached the Mac (the link dropped after it was
+  sent, its minute ran out after it was sent, or no result came back within 65 seconds) says "may have reached <host>"
+  and to check on your Mac. Some denied and some not reads "Denied N of M" with the first failure in card order, and
+  replaces the original notification. Nothing is retried in the background. A request already answered shows who
+  answered and changes nothing. A cancelled Face ID sends nothing and leaves the screen up.
+* **"Answer…" has no local notice.** A failed answer is shown on the decision card; the notices above are Deny's.
 
 ### Why Deny opens the app
 
