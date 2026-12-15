@@ -85,6 +85,10 @@ pub struct SlackTiming {
     pub tick_power: Duration,
     pub tick_battery: Duration,
     pub reconcile_every: Duration,
+    /// A reconcile asked for by a (re)connected socket (`GoLive`) waits until
+    /// this long after the last one, so a socket that says `hello` and drops
+    /// again cannot make a pass per connection. A wake or Retry is exempt.
+    pub golive_min_gap: Duration,
     /// An unread conversation's `info` while reconciling, on power / battery.
     pub unread_check_power: Duration,
     pub unread_check_battery: Duration,
@@ -101,6 +105,7 @@ impl Default for SlackTiming {
             tick_power: Duration::from_secs(60),
             tick_battery: Duration::from_secs(120),
             reconcile_every: Duration::from_secs(5 * 60),
+            golive_min_gap: Duration::from_secs(2 * 60),
             unread_check_power: Duration::from_secs(60),
             unread_check_battery: Duration::from_secs(120),
             auth_heartbeat: Duration::from_secs(60),
@@ -171,6 +176,25 @@ pub enum SlackMode {
     Reconcile,
 }
 
+/// Why the live channel is off, when it is more than "the connection dropped".
+/// The words are closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveOffReason {
+    /// Slack told the client Socket Mode is switched off for the app.
+    SocketModeOff,
+    /// Slack refused the app-level token (revoked or invalid).
+    AppTokenInvalid,
+}
+
+impl LiveOffReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SocketModeOff => "socket_mode_off",
+            Self::AppTokenInvalid => "app_token_invalid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshReason {
     Start,
@@ -230,6 +254,12 @@ pub enum SlackEvent {
         conversation: String,
         ts: Ts,
     },
+    /// A conversation the model has not listed yet got a live event: make room
+    /// for it with the kind the event says (the next reconcile fills it in).
+    Opened {
+        conversation: String,
+        kind: ConvKind,
+    },
     /// Something was missed: catch up again.
     Resync,
 }
@@ -266,6 +296,13 @@ pub enum SlackCommand {
         reply: Option<oneshot::Sender<()>>,
     },
     SetMode(SlackMode),
+    /// S1c: one live event, translated from a Socket Mode envelope.
+    Event(SlackEvent),
+    /// S1c: the socket said `hello`. Reconcile mode starts with an immediate
+    /// pass, and the state says Live only once that pass succeeded.
+    GoLive,
+    /// S1c: the live channel is down. Polling resumes at once.
+    LiveOff(Option<LiveOffReason>),
 }
 
 #[derive(Clone)]
@@ -295,9 +332,14 @@ pub struct SlackView {
     pub input: SlackInput,
     pub reason: Option<SignedOutReason>,
     pub mark_read_available: bool,
+    /// Why `live_off`, when Slack said so (see [`LiveOffReason`]).
+    pub live_reason: Option<LiveOffReason>,
     pub team: Option<Team>,
     /// The operator's user id and, once known, his name.
     pub me: Option<(String, Option<String>)>,
+    /// The signed-in user's id (never printed: see the `Debug` below). The
+    /// live channel drops envelopes authorised for anyone else.
+    pub me_user_id: Option<String>,
     pub conversations: Vec<ConversationSummary>,
 }
 
@@ -315,6 +357,7 @@ pub struct SlackHandle {
     pub rx: watch::Receiver<SlackView>,
     pub cmd: mpsc::Sender<SlackCommand>,
     facts: FactBus,
+    retry: watch::Sender<u64>,
     /// The supervisor of the engine loop. Dropping the handle aborts it (and
     /// with it the loop), so the engine never outlives its owner.
     supervisor: tokio::task::JoinHandle<()>,
@@ -330,6 +373,12 @@ impl SlackHandle {
     /// Closed facts about what arrived (see `facts.rs`). Nothing consumes them yet.
     pub fn subscribe_facts(&self) -> broadcast::Receiver<SlackFact> {
         self.facts.subscribe()
+    }
+
+    /// Goes up by one each time the operator asks for a retry (S1c's live
+    /// channel resets its failure count on it).
+    pub fn subscribe_retry(&self) -> watch::Receiver<u64> {
+        self.retry.subscribe()
     }
 }
 
@@ -380,6 +429,11 @@ pub struct SlackSource {
     model: Model,
     phase: Phase,
     mode: SlackMode,
+    /// Reconcile mode was asked for (`GoLive`) and its first pass has not
+    /// succeeded yet: the state still says `live_off`.
+    live_pending: bool,
+    live_reason: Option<LiveOffReason>,
+    retry: watch::Sender<u64>,
     catch: Option<CatchUp>,
     mark_read_available: bool,
     /// Local read marks by conversation (also in `model` while it is populated).
@@ -388,6 +442,8 @@ pub struct SlackSource {
     // schedule, all in clock milliseconds
     next_tick: u64,
     next_reconcile: u64,
+    /// When the last reconcile pass began (not a catch-up or a poll).
+    last_reconcile: Option<u64>,
     next_unread_check: u64,
     next_emoji: u64,
     next_power: u64,
@@ -442,12 +498,16 @@ impl SlackSource {
             model,
             phase: Phase::Starting,
             mode: SlackMode::Polling,
+            live_pending: false,
+            live_reason: None,
+            retry: watch::channel(0).0,
             catch: None,
             mark_read_available: false,
             local_cursors: local.cursors.clone(),
             last_saved: Some(local),
             next_tick: now,
             next_reconcile: now,
+            last_reconcile: None,
             next_unread_check: now,
             next_emoji: now,
             next_power: now,
@@ -481,6 +541,7 @@ impl SlackSource {
         let poll = cfg.timing.tick_power;
         let (engine, rx) = Self::new(store, factory, cfg);
         let facts = engine.facts.clone();
+        let retry = engine.retry.clone();
         let progress = engine.progress.clone();
         let (cmd, cmd_rx) = mpsc::channel(32);
         let shared = Arc::new(Mutex::new((engine, cmd_rx)));
@@ -498,6 +559,7 @@ impl SlackSource {
             rx,
             cmd,
             facts,
+            retry,
             supervisor,
         }
     }
@@ -508,6 +570,11 @@ impl SlackSource {
 
     pub fn view(&self) -> SlackView {
         self.build_view()
+    }
+
+    /// Goes up by one at each operator Retry (the live channel watches it).
+    pub fn subscribe_retry(&self) -> watch::Receiver<u64> {
+        self.retry.subscribe()
     }
 
     /// Run whatever is due, under the iteration deadline, and publish the view.
@@ -583,6 +650,12 @@ impl SlackSource {
                 if let Some(c) = self.model.conversations.get_mut(&conversation) {
                     c.remove(ts);
                 }
+            }
+            SlackEvent::Opened { conversation, kind } => {
+                self.model
+                    .conversations
+                    .entry(conversation.clone())
+                    .or_insert_with(|| Conversation::new(&conversation, kind));
             }
             SlackEvent::Resync => self.start_catch_up(),
         }
@@ -720,9 +793,15 @@ impl SlackSource {
     async fn run_command(&mut self, cmd: SlackCommand) {
         match cmd {
             SlackCommand::Refresh(reason) => match reason {
+                RefreshReason::Retry => {
+                    self.retry.send_modify(|n| *n += 1);
+                    match self.phase {
+                        Phase::SignedOut(SignedOutReason::SignInEnded) => {}
+                        Phase::Active => self.start_catch_up(),
+                        _ => self.phase = Phase::Starting,
+                    }
+                }
                 RefreshReason::Opened => self.next_tick = self.clock.now_ms(),
-                RefreshReason::Retry
-                    if matches!(self.phase, Phase::SignedOut(SignedOutReason::SignInEnded)) => {}
                 _ => match self.phase {
                     Phase::Active => self.start_catch_up(),
                     _ => self.phase = Phase::Starting,
@@ -733,8 +812,29 @@ impl SlackSource {
                 self.model.reset_content();
                 self.phase = Phase::Starting;
             }
+            SlackCommand::Event(event) => self.apply_event(event),
+            SlackCommand::GoLive => {
+                self.mode = SlackMode::Reconcile;
+                self.live_pending = true;
+                self.live_reason = None;
+                let now = self.clock.now_ms();
+                // Right away, unless a pass ran lately: a socket that flaps
+                // does not buy a pass per connection.
+                self.next_reconcile = self
+                    .last_reconcile
+                    .map_or(now, |at| now.max(at + ms(self.timing.golive_min_gap)));
+                self.next_unread_check = now + ms(self.unread_interval());
+            }
+            SlackCommand::LiveOff(reason) => {
+                self.mode = SlackMode::PollingLiveOff;
+                self.live_pending = false;
+                self.live_reason = reason;
+                // Whatever the socket missed is read by polling right away.
+                self.next_tick = self.clock.now_ms();
+            }
             SlackCommand::SetMode(mode) => {
                 self.mode = mode;
+                self.live_pending = false;
                 let now = self.clock.now_ms();
                 self.next_tick = now;
                 self.next_reconcile = now + ms(self.timing.reconcile_every);
@@ -843,6 +943,9 @@ impl SlackSource {
     fn start_catch_up(&mut self) {
         let now = self.clock.now_ms();
         self.catch_resume_at = now;
+        // A wake, a Retry or a sign-in is on purpose: a socket coming back
+        // after one reconciles at once.
+        self.last_reconcile = None;
         self.catch = Some(CatchUp {
             listed: false,
             queue: VecDeque::new(),
@@ -850,7 +953,11 @@ impl SlackSource {
             threads_done: false,
         });
         self.next_tick = now;
-        self.next_reconcile = now + ms(self.timing.reconcile_every);
+        self.next_reconcile = if self.live_pending {
+            now
+        } else {
+            now + ms(self.timing.reconcile_every)
+        };
         self.next_unread_check = now;
         self.next_emoji = now;
     }
@@ -1165,6 +1272,7 @@ impl SlackSource {
 
     async fn run_reconcile(&mut self, now: u64) {
         if now >= self.next_reconcile {
+            self.last_reconcile = Some(now);
             self.next_reconcile = now + ms(self.timing.reconcile_every);
             self.next_unread_check = now + ms(self.unread_interval());
             let ok = self.reconcile_membership().await
@@ -1173,6 +1281,12 @@ impl SlackSource {
                     self.read_hot(&hot).await && self.sweep(SWEEP_RECONCILE, &hot).await
                 }
                 && self.refresh_unread().await;
+            if ok {
+                self.live_pending = false;
+            } else if self.live_pending {
+                // Live is not shown until a pass succeeds: look again soon.
+                self.next_reconcile = now + 60_000;
+            }
             self.finish_pass(ok);
         } else if now >= self.next_unread_check {
             self.next_unread_check = now + ms(self.unread_interval());
@@ -1771,6 +1885,7 @@ impl SlackSource {
                         match self.mode {
                             SlackMode::Polling => FredSourceState::Checked,
                             SlackMode::PollingLiveOff => FredSourceState::LiveOff,
+                            SlackMode::Reconcile if self.live_pending => FredSourceState::LiveOff,
                             SlackMode::Reconcile => FredSourceState::Live,
                         },
                         None,
@@ -1822,6 +1937,10 @@ impl SlackSource {
                 _ => None,
             },
             mark_read_available: self.mark_read_available,
+            live_reason: match self.mode {
+                SlackMode::PollingLiveOff => self.live_reason,
+                _ => None,
+            },
             team: self.model.team.clone(),
             me: self.model.me.as_ref().map(|m| {
                 (
@@ -1829,6 +1948,7 @@ impl SlackSource {
                     self.model.user_name(&m.user_id).map(str::to_owned),
                 )
             }),
+            me_user_id: self.model.me.as_ref().map(|m| m.user_id.clone()),
             conversations,
         }
     }
@@ -2035,8 +2155,10 @@ fn empty_view() -> SlackView {
         },
         reason: None,
         mark_read_available: false,
+        live_reason: None,
         team: None,
         me: None,
+        me_user_id: None,
         conversations: Vec::new(),
     }
 }
