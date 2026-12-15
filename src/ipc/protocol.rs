@@ -5776,10 +5776,9 @@ impl ServerMsg {
             | ServerMsg::TeriPicks { .. } => Some(Topic::Work),
             ServerMsg::FocusRegistryUpdated { .. } => Some(Topic::Focuses),
             ServerMsg::PerriState { .. } => Some(Topic::Perri),
-            ServerMsg::FredState { .. }
-            | ServerMsg::SlackState { .. }
-            | ServerMsg::SlackConversation { .. }
-            | ServerMsg::SlackResult { .. } => Some(Topic::Fred),
+            ServerMsg::FredState { .. } => Some(Topic::Fred),
+            // Slack's frames are numbered by no ring: `slack_state` is the
+            // retained latest (replayed on subscribe), the rest are targeted.
             ServerMsg::FocusLayout { .. }
             | ServerMsg::PaneContent { .. }
             | ServerMsg::FocusCreated { .. }

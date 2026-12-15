@@ -2184,7 +2184,7 @@ fn debug_of_slack_input_prints_no_row_title_or_sender() {
 /// nothing runs it in `nostromd` until S1d does so deliberately (and then
 /// changes this test).
 #[test]
-fn the_daemon_ipc_and_mcp_code_never_start_the_slack_engine() {
+fn the_ipc_and_mcp_code_never_start_the_slack_engine() {
     use std::path::{Path, PathBuf};
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2210,11 +2210,15 @@ fn the_daemon_ipc_and_mcp_code_never_start_the_slack_engine() {
         files.len()
     );
     for p in files {
+        // `nostromd` starts the engine (S1d), in `start_slack`, and nowhere else.
+        if p.ends_with("bin/nostromd.rs") {
+            continue;
+        }
         let text = std::fs::read_to_string(&p).unwrap();
         for needle in ["SlackSource::spawn", "install_slack(Some"] {
             assert!(
                 !text.contains(needle),
-                "{} references {needle}: the daemon must not start the Slack engine yet",
+                "{} references {needle}: only nostromd starts the Slack engine",
                 p.display()
             );
         }
