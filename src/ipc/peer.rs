@@ -2617,20 +2617,24 @@ mod tests {
                 thread_ts: None,
                 before: None,
                 limit: 20,
+                operator_nonce: None,
             },
             ClientMsg::SlackMarkRead {
                 request_id: "r".into(),
                 conversation: "C1".into(),
                 thread_ts: None,
                 up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
             },
             ClientMsg::SlackSignIn {
                 request_id: "r".into(),
                 user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
                 app_token: None,
+                operator_nonce: None,
             },
             ClientMsg::SlackSignOut {
                 request_id: "r".into(),
+                operator_nonce: None,
             },
         ];
         for msg in &sensitive {
@@ -3825,20 +3829,24 @@ mod tests {
                 thread_ts: None,
                 before: None,
                 limit: 20,
+                operator_nonce: None,
             },
             ClientMsg::SlackMarkRead {
                 request_id: "r".into(),
                 conversation: "C1".into(),
                 thread_ts: None,
                 up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
             },
             ClientMsg::SlackSignIn {
                 request_id: "r".into(),
                 user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
                 app_token: None,
+                operator_nonce: None,
             },
             ClientMsg::SlackSignOut {
                 request_id: "r".into(),
+                operator_nonce: None,
             },
             ClientMsg::ModelCatalogRequest {},
             ClientMsg::ModelCatalogRefresh {},

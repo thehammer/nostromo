@@ -36,7 +36,8 @@ use super::{
     devices::SatelliteInfo,
     peer::{
         may_receive, outbound, refuse_for_network, satellite_allowed, withheld_msg,
-        withheld_msg_for, within_work_send, PeerTrust, SensitiveTags, Transport,
+        withheld_msg_for, within_work_send, without_slack_rows, PeerTrust, SensitiveTags,
+        Transport,
     },
     peer_verify::{
         claim_diagnostic, classify_peer, still_same_operator, PeerInfo, PeerVerifier,
@@ -2070,7 +2071,8 @@ where
             let frames = retained_matching(&retained, &topics, None)
                 .into_iter()
                 .filter(|m| !covered_by_resume(&resume_covered, m))
-                .filter(|m| may_receive(trust, m, &sensitive));
+                .filter(|m| may_receive(trust, m, &sensitive))
+                .map(|m| local_replay(trust, m));
             replay_messages(&mut writer, frames).await
         }
     }
@@ -2510,6 +2512,7 @@ where
                                     retained_matching(&retained, &new_topics, Some(&topics))
                                         .into_iter()
                                         .filter(|m| may_receive(trust, m, &sensitive))
+                                        .map(|m| local_replay(trust, m))
                                         .collect()
                                 }
                             };
@@ -3245,6 +3248,17 @@ async fn forward_broadcasts(
             }
         }
         processed.send_modify(|got| *got += 1);
+    }
+}
+
+/// A retained frame as a local peer is replayed it: `may_receive` has already
+/// said yes, and only the verified Mac app is replayed Slack rows (the same
+/// rule as [`outbound`], which this replay path does not go through).
+fn local_replay(trust: PeerTrust, msg: ServerMsg) -> ServerMsg {
+    if trust == PeerTrust::OperatorApp {
+        msg
+    } else {
+        without_slack_rows(msg)
     }
 }
 

@@ -379,7 +379,9 @@ fn with_nonce(verb: ClientMsg, nonce: Option<&str>) -> ClientMsg {
 }
 
 /// The four verbs, each as a closure over its request id.
-fn every_verb() -> Vec<(&'static str, fn(&str) -> ClientMsg, SlackOp)> {
+type Verb = (&'static str, fn(&str) -> ClientMsg, SlackOp);
+
+fn every_verb() -> Vec<Verb> {
     vec![
         (
             "slack_sign_in",
@@ -409,7 +411,7 @@ async fn a_slack_verb_without_this_connections_nonce_is_refused_with_no_side_eff
     seed_unread_pair(&fake);
     let (w, rig) = signed_in_world(fake).await;
     let mut app = app(&rig).await;
-    let mut another_app = self::app(&rig).await;
+    let another_app = self::app(&rig).await;
     let stored = w.store.saved();
     assert!(stored.is_some());
     let own = app.operator_nonce().expect("the app's Welcome has a nonce");
