@@ -371,7 +371,23 @@ credential has an app token (`None` otherwise: the source keeps polling). It ret
 keep it for as long as the channel should run. The channel also ends for good when the engine goes away (its view
 sender or command receiver closes), with no reconnect and no busy loop. **The app token is fixed when the
 channel starts** (it comes from the `SlackClient` given to `start_live`): after a credential change (a new sign-in,
-a new app token) the owner (S1d) must drop the `LiveChannel` and start a new one with the new client.
+a new app token) the owner drops the `LiveChannel` and starts a new one with the new client (see "Wiring" below).
+
+**Wiring (the daemon).** `SlackService` owns the channel next to the source handle, so dropping either stops it
+and the channel never outlives the source (it is dropped first). It runs only where the source runs: a host that is
+not the Slack host (`slack_host` names another Mac) and Linux start none. In plain words:
+
+* **Start**: at daemon start, when the Keychain holds a sign-in with an app token, the channel starts. A sign-in
+  without an app token starts none: the source keeps polling.
+* **Restart**: a successful sign-in (`CredentialsChanged`) drops any running channel and starts a new one from what
+  the Keychain now holds, so a new app token is the one used for `apps.connections.open`. A refused sign-in changes
+  nothing and leaves the running channel alone.
+* **Stop**: a sign-out closes the channel first (nothing of Slack's arrives once he asked), then signs out. If the
+  sign-out fails he is still signed in, so the channel is started again from the Keychain.
+
+The state reaches the Mac app through the existing `slack_state` frame: `live`, or `live_off` with reason
+`socket_mode_off` or `app_token_invalid` when Slack said why; "reconnecting" is `live_off` without a reason. No
+wire field was added. Neither the ticket URL, the tokens nor Slack content is logged on this path.
 
 **The socket URL is checked, not trusted.** `apps.connections.open` answers a URL that carries a ticket; it is
 parsed (never matched by prefix) and used only when its scheme is `wss`, it has no userinfo and no port, and its
