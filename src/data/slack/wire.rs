@@ -480,12 +480,20 @@ pub fn needs_you_input(view: &SlackView, hosting: &SlackHosting) -> SlackInput {
 /// The source's status with its reason as the closed wire word.
 pub fn status_of(view: &SlackView) -> FredSourceStatus {
     let mut status = view.input.status.clone();
-    status.reason = view.reason.map(|r| match r {
-        SignedOutReason::SignInEnded | SignedOutReason::ScopesRefused => {
-            FredStateReason::SignInEnded
-        }
-        SignedOutReason::KeychainDenied => FredStateReason::KeychainDenied,
-    });
+    status.reason = view
+        .reason
+        .map(|r| match r {
+            SignedOutReason::SignInEnded | SignedOutReason::ScopesRefused => {
+                FredStateReason::SignInEnded
+            }
+            SignedOutReason::KeychainDenied => FredStateReason::KeychainDenied,
+        })
+        // "Live updates off" says why when Slack did (the view carries it only
+        // in that state).
+        .or(view.live_reason.map(|r| match r {
+            LiveOffReason::SocketModeOff => FredStateReason::SocketModeOff,
+            LiveOffReason::AppTokenInvalid => FredStateReason::AppTokenInvalid,
+        }));
     status
 }
 
