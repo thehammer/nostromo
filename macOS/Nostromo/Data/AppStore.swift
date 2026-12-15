@@ -208,6 +208,11 @@ class AppStore: ObservableObject {
     /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
     /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
     @Published private(set) var fredNeedsYouIsCurrent = false
+    /// Fred's Slack state and conversation list (the verified Mac app only). Replaced whole by each
+    /// `slack_state` frame: a signed-out or not-set-up frame carries no conversations, so none is kept.
+    @Published private(set) var slackState: SlackState? = nil
+    /// Answers to Slack sign-in and sign-out, by `request_id`.
+    let slackRequests = SlackRequestRouter()
 
     // Active focus agent tag — set by MainLayout on every focus switch.
     @Published private(set) var activeFocusAgentTag: String?      = nil
@@ -1751,6 +1756,7 @@ class AppStore: ObservableObject {
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
         if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
+        slackRequests.failAll(reason: .network)
         if keepAwakeState != nil { keepAwakeState = nil }
         if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
         if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
@@ -1933,6 +1939,15 @@ class AppStore: ObservableObject {
 
         case .teriState(let snap):
             teriTodos = snap
+
+        case .slackState(let state):
+            slackState = state
+
+        case .slackResult(let result):
+            slackRequests.deliver(result)
+
+        case .slackConversation:
+            break   // The conversation view arrives with S1f.
 
         case .sessionExited(let tag, _):
             sessionStoppedRunning(tag: tag)
@@ -2556,4 +2571,26 @@ struct MotherNoticeSwitches {
 enum AuthoredPrsConnection: Equatable {
     case connected
     case reconnecting
+}
+
+// MARK: - Fred's Slack verbs
+
+extension AppStore {
+    /// Send `slack_sign_in` with the pasted tokens; `completion` gets the daemon's answer (or a refusal when
+    /// the frame never left). The tokens are passed straight to the frame and kept nowhere else.
+    func slackSignIn(userToken: String, appToken: String?, completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackSignIn(requestId: requestId, userToken: userToken, appToken: appToken) {
+            slackRequests.fail(requestId: requestId, op: .signIn, reason: .other)
+        }
+    }
+
+    func slackSignOut(completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackSignOut(requestId: requestId) {
+            slackRequests.fail(requestId: requestId, op: .signOut, reason: .other)
+        }
+    }
 }

@@ -37,17 +37,49 @@ enum FredNeedsYouPresentation {
     }
 
     /// "Mail, VIP, Contract for review, from Pat Lee, 4 min ago", plus "(not current)" for a dimmed row.
-    static func spokenLabel(_ row: NeedsYouRow, now: Date, zone: TimeZone) -> String {
+    static func spokenLabel(_ row: NeedsYouRow, now: Date, zone: TimeZone,
+                            slackConversations: [SlackConversationRow] = []) -> String {
         var parts = [sourceWord(row.source)]
         if row.kind == .vipMail { parts.append("VIP") }
         if row.kind == .invite { parts.append("Invite") }
-        parts.append(row.title)
-        if let from = row.from, !from.isEmpty { parts.append("from \(from)") }
+        let isSlack = row.source == .slack
+        parts.append(isSlack ? slackTitle(row, conversations: slackConversations) : row.title)
+        if !isSlack, let from = row.from, !from.isEmpty { parts.append("from \(from)") }
         let when = timeText(row.at, now: now, zone: zone)
         if !when.isEmpty { parts.append(when) }
         if joinURL(for: row) != nil { parts.append("Join available") }
         if row.dimmed { parts.append("(not current)") }
         return parts.joined(separator: ", ")
+    }
+
+    /// The conversation id inside a Slack row's id: "slack:<conversation>" or "slack:<conversation>:<ts>[:thread]".
+    static func slackConversationId(_ row: NeedsYouRow) -> String? {
+        guard row.source == .slack else { return nil }
+        let parts = row.id.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts[0] == "slack", !parts[1].isEmpty else { return nil }
+        return String(parts[1])
+    }
+
+    /// The line a Slack row shows: a DM "<from>: <title>", a mention "<from> in #<conversation>: <title>"
+    /// (the conversation named only when `slack_state` has it), a thread "Reply in thread: <title>".
+    /// Other kinds show their title as is.
+    static func slackTitle(_ row: NeedsYouRow, conversations: [SlackConversationRow]) -> String {
+        let from = row.from.flatMap { $0.isEmpty ? nil : $0 }
+        switch row.kind {
+        case .slackDm:
+            return from.map { "\($0): \(row.title)" } ?? row.title
+        case .slackMention:
+            let channel = slackConversationId(row).flatMap { id in conversations.first { $0.id == id }?.name }
+            switch (from, channel) {
+            case let (from?, channel?): return "\(from) in #\(channel): \(row.title)"
+            case let (from?, nil): return "\(from): \(row.title)"
+            default: return row.title
+            }
+        case .slackThread:
+            return "Reply in thread: \(row.title)"
+        case .meetingSoon, .invite, .unreadMail, .vipMail, .unknown:
+            return row.title
+        }
     }
 
     /// The wire carries only a count, so the hidden rows may not all be mail: no source is named.
@@ -60,13 +92,15 @@ final class FredNeedsYouRows: NSObject, NSTableViewDataSource, NSTableViewDelega
     private(set) var items: [FredNeedsYouItem] = []
     private var now = Date()
     private var zone = TimeZone.current
+    private var slackConversations: [SlackConversationRow] = []
     /// The Join button was pressed for this URL.
     var onJoin: ((URL) -> Void)?
 
-    func set(_ rows: [NeedsYouRow], more: Int, now: Date, zone: TimeZone) {
+    func set(_ rows: [NeedsYouRow], more: Int, now: Date, zone: TimeZone, slackConversations: [SlackConversationRow] = []) {
         items = rows.map { .row($0) } + (more > 0 ? [.more(more)] : [])
         self.now = now
         self.zone = zone
+        self.slackConversations = slackConversations
     }
 
     func item(at row: Int) -> FredNeedsYouItem? { items.indices.contains(row) ? items[row] : nil }
@@ -85,7 +119,7 @@ final class FredNeedsYouRows: NSObject, NSTableViewDataSource, NSTableViewDelega
         let cell = (tableView.makeView(withIdentifier: FredNeedsYouCell.reuseID, owner: nil) as? FredNeedsYouCell)
             ?? FredNeedsYouCell()
         cell.onJoin = { [weak self] url in self?.onJoin?(url) }
-        cell.configure(items[row], now: now, zone: zone)
+        cell.configure(items[row], now: now, zone: zone, slackConversations: slackConversations)
         return cell
     }
 }
@@ -156,21 +190,24 @@ final class FredNeedsYouCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("FredNeedsYouCell is built in code") }
 
-    func configure(_ item: FredNeedsYouItem, now: Date, zone: TimeZone) {
+    func configure(_ item: FredNeedsYouItem, now: Date, zone: TimeZone, slackConversations: [SlackConversationRow] = []) {
         switch item {
         case .row(let row):
             let source = FredNeedsYouPresentation.sourceWord(row.source)
             glyph.image = NSImage(systemSymbolName: FredNeedsYouPresentation.glyphName(row.source),
                                   accessibilityDescription: source)
             glyph.isHidden = false
-            title.stringValue = row.title
+            let isSlack = row.source == .slack
+            title.stringValue = isSlack ? FredNeedsYouPresentation.slackTitle(row, conversations: slackConversations) : row.title
             title.font = .systemFont(ofSize: 12, weight: row.kind == .vipMail ? .semibold : .regular)
-            detail.stringValue = row.from.map { FredPresentation.senderName($0) } ?? ""
+            // A Slack row says its source in words; the sender is already in its title.
+            detail.stringValue = isSlack ? source : (row.from.map { FredPresentation.senderName($0) } ?? "")
             time.stringValue = FredNeedsYouPresentation.timeText(row.at, now: now, zone: zone)
             joinURL = FredNeedsYouPresentation.joinURL(for: row)
             join.isHidden = joinURL == nil
             alphaValue = row.dimmed ? 0.5 : 1
-            setAccessibilityLabel(FredNeedsYouPresentation.spokenLabel(row, now: now, zone: zone))
+            setAccessibilityLabel(FredNeedsYouPresentation.spokenLabel(row, now: now, zone: zone,
+                                                                       slackConversations: slackConversations))
         case .more(let count):
             glyph.image = NSImage(systemSymbolName: FredNeedsYouPresentation.glyphName(.mail),
                                   accessibilityDescription: "Mail")

@@ -220,6 +220,10 @@ enum ServerMsg {
                    needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
+    /// Fred's Slack state, conversation list and answers (verified Mac app only).
+    case slackState(SlackState)
+    case slackConversation(SlackConversationFrame)
+    case slackResult(SlackResult)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
     /// Structural layout broadcast — the full pane tree for a focus, sent
     /// whenever the tree changes and replayed on `session_attach` so a
@@ -1574,12 +1578,12 @@ class NostromodClient {
         }
     }
 
-    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, requiring feature: String = NostromodClient.devicesFeature,
+    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, requiring feature: String? = NostromodClient.devicesFeature,
                                                      build: (String) -> T) -> Bool {
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
         guard curFd >= 0 else { log.debug("\(type, privacy: .public) dropped — not connected"); return false }
-        guard advertisedFeatures.contains(feature) else { return false }
+        if let feature, !advertisedFeatures.contains(feature) { return false }
         guard let nonce = operatorNonce.flatMap({ $0.sock == curFd ? $0.value : nil }) else {
             log.debug("\(type, privacy: .public) dropped — no operator nonce for this connection")
             return false
@@ -1587,6 +1591,23 @@ class NostromodClient {
         guard let body = try? encoder.encode(build(nonce)) else { return false }
         writeFrameLocked(body, to: curFd, type: type, tag: nil)
         return true
+    }
+
+    /// Fred's Slack verbs. The daemon answers them for the verified app alone (`operator_nonce`), and
+    /// advertises no feature for them, so only the nonce gates the send. False = nothing was sent.
+    /// Nothing here logs the request: `slack_sign_in` carries the pasted tokens.
+    @discardableResult
+    func slackSignIn(requestId: String, userToken: String, appToken: String?) -> Bool {
+        sendOperatorNonceVerb("slack_sign_in", requiring: nil) {
+            SlackSignInRequest(requestId: requestId, userToken: userToken, appToken: appToken, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func slackSignOut(requestId: String) -> Bool {
+        sendOperatorNonceVerb("slack_sign_out", requiring: nil) {
+            SlackSignOutRequest(requestId: requestId, operatorNonce: $0)
+        }
     }
 
     /// Whether the operator is at this Mac. Written only to a daemon that advertised `presence`.
@@ -2571,6 +2592,15 @@ class NostromodClient {
             if let m = try? decoder.decode(FredStateResp.self, from: raw) {
                 return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
+
+        case "slack_state":
+            if let m = try? decoder.decode(SlackState.self, from: raw) { return .slackState(m) }
+
+        case "slack_conversation":
+            if let m = try? decoder.decode(SlackConversationFrame.self, from: raw) { return .slackConversation(m) }
+
+        case "slack_result":
+            if let m = try? decoder.decode(SlackResult.self, from: raw) { return .slackResult(m) }
 
         case "teri_state":
             if let m = try? decoder.decode(TeriStateResp.self, from: raw) {

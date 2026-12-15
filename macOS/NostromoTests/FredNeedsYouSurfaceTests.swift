@@ -494,13 +494,12 @@ final class FredNeedsYouSurfaceTests: XCTestCase {
         XCTAssertEqual(try text("fred.calendar.status"), "Checked 8:59 am")
     }
 
-    func testSlackIsAPlaceholderThatSaysItIsNotSetUpAndOffersNothingToPress() throws {
+    func testSlackWithNoSlackSourceSaysItIsNotSetUpOnThisMacAndOffersNothingToPress() throws {
         makeView(try model())
         show(.slack)
 
         XCTAssertEqual(try text("fred.slack.status"), "Slack isn't set up on this Mac")
-        XCTAssertEqual(try text("fred.slack.empty"), "Slack arrives in a later update.")
-        XCTAssertTrue(isShown("fred.slack.empty"))
+        XCTAssertNil(find("fred.slack.empty", in: sut), "the placeholder line is gone")
         let pane: NSView = try requireView("fred.slack.pane")
         XCTAssertEqual(visibleButtons(in: pane).map(\.title), [], "no visible button in the Slack view")
     }
