@@ -27,7 +27,7 @@ use nostromo::data::slack::credentials::{
     MemoryStore, SlackCredentialStore, SlackCredentials, SlackSecret, StoreError,
 };
 use nostromo::data::slack::limiter::Clock;
-use nostromo::data::slack::service::{install_slack_service, SlackService};
+use nostromo::data::slack::service::{install_slack_service, LiveSettings, SlackService};
 use nostromo::data::slack::source::{
     RefreshReason, SlackCommand, SlackConfig, SlackSource, SlackView,
 };
@@ -87,6 +87,10 @@ pub struct Setup {
     /// A sign-in is already stored (the source loads it and catches up).
     pub signed_in: bool,
     pub deny_save: bool,
+    /// The service also runs the live channel (Socket Mode), on the world's
+    /// manual clock with loopback `ws://` allowed (what `start_slack` does with
+    /// the production clock).
+    pub live: bool,
 }
 
 impl Setup {
@@ -96,6 +100,7 @@ impl Setup {
             hosting: SlackHosting::Here,
             signed_in: false,
             deny_save: false,
+            live: false,
         }
     }
 
@@ -105,6 +110,11 @@ impl Setup {
             signed_in: true,
             ..Self::here()
         }
+    }
+
+    pub fn live(mut self) -> Self {
+        self.live = true;
+        self
     }
 
     pub fn deny_save(mut self) -> Self {
@@ -209,7 +219,13 @@ impl SlackWorld {
             SlackSource::spawn(dyn_store.clone(), make.clone(), cfg)
         });
         let cmd = handle.as_ref().map(|h| h.cmd.clone());
-        let service = SlackService::new(setup.hosting, dyn_store, make, handle);
+        let live = setup.live.then(|| {
+            let mut settings = LiveSettings::new(clock.clone(), None);
+            settings.timing.jitter = 0.0;
+            settings.timing.allow_loopback_ws = true;
+            settings
+        });
+        let service = SlackService::with_live(setup.hosting, dyn_store, make, handle, live);
         install_slack_service(Some(service.clone()));
         SlackWorld {
             fake,
