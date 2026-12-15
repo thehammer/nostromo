@@ -3384,6 +3384,215 @@ fn bypass_an_unresolvable_target_is_blocked_while_a_pane_is_remote_and_the_block
     );
 }
 
+// ── G1: the guard decides by what a command runs, not by the words it mentions ───────────
+//
+// A marker that sits only in the argument words of a data program (echo, grep, cat, command -v,
+// cut, …) is blanked out and the rest of the string is judged as before. Nothing that runs is
+// loosened; two shapes are tightened (decoded text run by an interpreter, a marker in an
+// assigned value).
+
+/// The four commands that were blocked on 2026-12-15 (placeholders for the real names).
+fn g1_pins() -> Vec<String> {
+    vec![
+        // (a) a tunnel debug line: marker words in `command -v`, beside ordinary commands
+        r#"export AWS_PROFILE=example-staging AWS_REGION=us-east-2; C=example-cluster; aws ecs list-tasks --cluster $C --query 'taskArns' --output text | cut -c1-120; echo "--- tunnel debug"; command -v session-manager-plugin mysql 2>&1 | head -3; lsof -iTCP:33060 -sTCP:LISTEN 2>/dev/null | head -3; date"#.to_owned(),
+        // (b) searching the guard's own source for the marker words
+        r#"cd ~/Code/nostromo; ls src/approvals/ 2>/dev/null | head; grep -n "ssm\|session-manager\|bastion\|start-session\|execute-command" src/approvals/guard.rs 2>/dev/null | head -12 | cut -c1-200"#.to_owned(),
+        // (c) the terminal-staging entry
+        "command -v session-manager-plugin mysql".to_owned(),
+        // (d) a note written with a quoted here-doc, after a command substitution
+        [
+            r#"cd ~/Code/nostromo && p=$(~/.claude/bin/doc-mgr path feature "guard note" 2>&1 | tail -1); echo "$p"; cat > "$p" <<'EOF'"#,
+            "# Guard note",
+            "The guard blocks `session-manager-plugin`, `aws ssm start-session` and `ecs_connect`.",
+            "EOF",
+        ]
+        .join("\n"),
+    ]
+}
+
+#[test]
+fn g1_the_four_logged_commands_are_allowed() {
+    for (i, pin) in g1_pins().iter().enumerate() {
+        assert_allowed(
+            evaluate(&bash(pin), &local_world()),
+            &format!("pin {} ({pin:?})", ["a", "b", "c", "d"][i]),
+        );
+        assert_allowed(
+            evaluate(&bash(pin), &remote_pane_world()),
+            &format!(
+                "pin {} with a remote pane elsewhere",
+                ["a", "b", "c", "d"][i]
+            ),
+        );
+    }
+}
+
+/// Shapes that became allowed: a marker only in the data words of data programs.
+const G1_NOW_ALLOWED: &[&str] = &[
+    "command -v session-manager-plugin",
+    "command -V ecs_connect",
+    "type -a session-manager-plugin",
+    "which -a session-manager-plugin",
+    "echo ecs_connect | cat",
+    "echo ecs_connect | tr a-z A-Z",
+    "grep -n ecs_connect f | cut -d: -f1 | sort | uniq -c",
+    "echo ecs_connect; date",
+    "git commit -m 'docs: ecs_connect is blocked' && make test",
+    "grep -rn execute-command docs; ls -la; pwd",
+    "echo ecs_connect > notes.txt; echo done",
+    "echo ecs_connect > notes.txt; ls",
+    "echo ecs_connect 2>/dev/null; ./build.sh",
+    "grep -rn ecs_connect src | head -5; cargo check",
+    "cat <<'EOF' > notes.md\nssm start-session is blocked\nEOF\nls",
+    "grep ecs_connect <<< 'ecs_connect is blocked'",
+    "echo \"$HOME\" ecs_connect",
+    // Moved here from the "not inert" lists: the marker is data, and what else runs is ordinary.
+    r#"git commit -m "ecs_connect" && git push"#,
+    "echo `date` ecs_connect",
+];
+
+#[test]
+fn g1_shapes_that_only_mention_a_marker_beside_other_commands_are_allowed() {
+    assert_in_every_world(G1_NOW_ALLOWED, "a marker only in data words", None);
+}
+
+/// The evasion table: each stays blocked, in every world.
+const G1_EVASIONS: &[&str] = &[
+    "echo ecs_connect | sh",
+    r"printf 'aws ssm start-session --target i-0\n' | bash",
+    "grep -l x f | xargs ecs_connect",
+    "bash -c 'ecs_connect ap'",
+    r#"sh -c "aws ssm start-session --target i-0""#,
+    "eval 'ecs_connect ap'",
+    r#"eval "$(echo ecs_connect)""#,
+    "$(echo ecs_connect) ap",
+    "`echo ecs_connect` ap",
+    "echo ZWNzX2Nvbm5lY3Q= | base64 -d | sh",
+    r#"bash -c "$(echo ZWNz | base64 -d)_connect""#,
+    r#"eval "$(base64 -d <<< ZWNzX2Nvbm5lY3Q=)""#,
+    "alias x='ecs_connect'; x ap",
+    r#"f() { ecs_connect "$@"; }; f ap"#,
+    "function f { aws ssm start-session; }; f",
+    "X=ecs_connect; $X ap",
+    "export S=start-session; aws ssm $S --target i-0",
+    "a=execute-command; aws ecs $a",
+    "bash <<< 'ecs_connect ap'",
+    "sh <<'EOF'\necs_connect ap\nEOF",
+    r"$'\x65cs_connect' ap",
+    r"echo $'\x65cs_connect' | sh",
+    r#"e"c"s_connect ap"#,
+    "'ecs'_connect ap",
+    "ecs_\\\nconnect ap",
+    "echo ok; ecs_conn\\\nect ap",
+    "grep x f\u{ff1b}ecs_connect ap",
+    "grep x f\u{2028}ecs_connect",
+    "echo\u{202e} ecs_connect",
+    "ecs_c{onnect,} ap",
+    "aws ecs execute-comman{d,} --cluster c",
+    "command ecs_connect ap",
+    "command -p ecs_connect ap",
+    "command -v x; ecs_connect ap",
+    "grep ecs_connect f > x.sh; bash x.sh",
+    "grep ecs_connect f > x.sh; ./x.sh",
+    "cat <<'EOF' > x.sh\necs_connect ap\nEOF\nsh x.sh",
+    "cat <<'EOF' > x.sh\necs_connect ap\nEOF; sh x.sh",
+    "echo ecs_connect | tee >(sh)",
+    "rg --pre ecs_connect x",
+    "git grep -O ecs_connect",
+    r"find . -name ecs_connect -exec sh {} \;",
+    "type ecs_connect && ecs_connect ap",
+    "tmux send-keys -t %1 'ecs_connect ap' Enter",
+    // decoders into interpreters, with or without a visible marker
+    "echo x | base64 -d | sh",
+    "echo x | base64 --decode | bash",
+    "echo 78 | xxd -r -p | zsh",
+    "echo x | openssl enc -base64 -d | sh",
+    "echo x | rev | sh",
+    "echo x | tr a-z n-za-m | sh",
+    r"printf '\x65' | sh",
+    "gzip -dc x.gz | python3",
+    "echo x | base64 -d | source /dev/stdin",
+    "echo x | base64 -d | . /dev/stdin",
+    r#"bash -c "$(base64 -d f)""#,
+    "source <(base64 -d f)",
+    r#"eval "`base64 -d f`""#,
+    "$(base64 -d f) ap",
+    // a marker in an assigned value
+    "A=execute-command true",
+    "export B=start-session",
+    "declare C=session-manager-plugin",
+    "local D=ecs_connect",
+    "readonly E=run-task",
+    "typeset F=ecs_shell",
+    // a marker written to a file that a later command runs, or fed to a non-data program
+    "echo ecs_connect > x.sh; ./x.sh",
+    "echo ecs_connect | tee x.sh; ./x.sh",
+    "echo ecs_connect | ./filter",
+    "echo ecs_connect | aws ecs list-tasks",
+    "echo ecs_connect | tee >(cat | ./run)",
+];
+
+#[test]
+fn g1_the_evasion_table_stays_blocked_in_every_world() {
+    let mut failures = Vec::new();
+    for row in G1_EVASIONS {
+        let verdict = evaluate(&bash(row), &remote_pane_world());
+        if rule_of(&verdict).is_none() {
+            failures.push(format!("  {row:?} -> {verdict:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "expected a block for:\n{}",
+        failures.join("\n")
+    );
+    // The rows with a marker are blocked by the command rule in worlds with no remote pane too
+    // (the decoder and assignment rows have no marker text and are command-rule blocks as well).
+    let not_tmux: Vec<&str> = G1_EVASIONS
+        .iter()
+        .copied()
+        .filter(|r| !r.starts_with("tmux "))
+        .collect();
+    assert_in_every_world(&not_tmux, "the evasion table", Some(RULE_COMMAND));
+}
+
+#[test]
+fn g1_a_harmless_command_before_or_after_an_evasion_does_not_unblock_it() {
+    let mut failures = Vec::new();
+    for row in G1_EVASIONS {
+        for command in [
+            format!("{row}; command -v aws"),
+            format!("grep -n ecs_connect f; {row}"),
+        ] {
+            let verdict = evaluate(&bash(&command), &local_world());
+            if rule_of(&verdict).is_none() {
+                failures.push(format!("  {command:?} -> {verdict:?}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "expected a block for:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn g1_a_marker_in_a_data_word_next_to_a_tmux_call_is_judged_by_the_tmux_rule() {
+    // The data word is blanked; the tmux call still goes through the pane rule.
+    let command = "echo ecs_connect; tmux send-keys -t %1 ls Enter";
+    assert_blocked(
+        evaluate(&bash(command), &remote_pane_world()),
+        RULE_TMUX_INPUT,
+        "input to a remote pane",
+    );
+    assert_allowed(
+        evaluate(&bash(command), &all_local_world()),
+        "input to a local pane",
+    );
+}
+
 // ── the exemption must not open a hole: these stay blocked in every world ────────────────
 
 #[test]
@@ -3954,7 +4163,6 @@ fn bypass_an_expansion_anywhere_in_a_command_that_mentions_a_marker_is_not_inert
             r#"git commit -m "see ${x} ecs_connect""#,
             r#"echo "$1 ecs_connect""#,
             r#"git commit -m "a $\"b\" ecs_connect""#,
-            "echo `date` ecs_connect",
             "cat <(echo hi) ecs_connect",
         ],
         "a marker beside an expansion",
@@ -4033,7 +4241,6 @@ fn benign_inert_programs_after_a_harmless_prefix_or_inside_a_group_are_allowed()
 fn bypass_a_marker_beside_a_program_that_is_not_inert_is_blocked() {
     assert_in_every_world(
         &[
-            r#"git commit -m "ecs_connect" && git push"#,
             "cd /repo && cargo run -- ecs_connect",
             "make deploy ecs_connect",
             "sort --compress-program=ecs_connect x",

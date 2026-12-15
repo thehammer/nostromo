@@ -1040,6 +1040,34 @@ fn an_ordinary_command_that_merely_mentions_aws_is_not_a_remote_shell() {
 }
 
 #[test]
+fn a_script_that_only_searches_for_the_marker_words_is_started() {
+    // G1 pin (b): the marker words are data words of `grep`, and every stage is a data program.
+    let mut rig = Rig::new();
+    let script = [
+        "cd /tmp; ls /tmp 2>/dev/null | head",
+        r#"grep -n "ssm\|session-manager\|bastion\|start-session\|execute-command" /tmp/none 2>/dev/null | head -12 | cut -c1-200"#,
+    ]
+    .join("\n");
+    let fin = rig.run(&script);
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+}
+
+#[test]
+fn a_decoder_feeding_a_shell_is_refused_even_without_a_visible_marker() {
+    let rig = Rig::new();
+    for script in [
+        "echo ZWNobyBoaQ== | base64 -d | sh",
+        "echo hi\necho ZWNobyBoaQ== | base64 -d | bash",
+    ] {
+        let refusal = rig
+            .start(TAG, script)
+            .expect_err(&format!("{script:?} must be refused"));
+        assert_eq!(refusal.code(), "remote_shell_command", "{script:?}");
+    }
+    assert_eq!(rig.invocation_count(), 0, "nothing started");
+}
+
+#[test]
 fn a_start_is_checked_in_the_documented_order() {
     let rig = Rig::new();
     let long_remote = format!("aws ssm start-session --target i-1\n{}", "#".repeat(70_000));

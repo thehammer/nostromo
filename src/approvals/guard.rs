@@ -824,6 +824,9 @@ enum Marker {
     Inert,
     /// The command is, or may be, a production shell; why.
     Blocked(String),
+    /// The marker sits only in data words (see [`inert::data_word_spans`]); this
+    /// is the analysis of the text with them blanked out, which is what runs.
+    Blanked(Box<Analysis>),
     Clear,
 }
 
@@ -870,12 +873,53 @@ impl Analysis {
     /// Rule 2 (and the rule 3 words that need no tmux): is `raw` a production
     /// shell, whatever tmux does with it?
     fn marker(&self, raw: &str) -> Marker {
-        let (parsed, normalized, decoded, texts) =
-            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
-        // A command that only mentions a marker, as data, is not a remote shell.
-        if inert::is_inert_mention(raw, parsed) {
+        if let Some(detail) = self.tightened(raw) {
+            return Marker::Blocked(detail);
+        }
+        // A command that only mentions a marker, as data, is not a remote shell. Text
+        // with look-alike characters (`；` for `;`, a zero-width space) is read
+        // differently by people and by the shell: no exemption.
+        if !inert::has_disguising_char(raw) && inert::is_inert_mention(raw, &self.parsed) {
             return Marker::Inert;
         }
+        let Marker::Blocked(detail) = self.scan() else {
+            return Marker::Clear;
+        };
+        // A marker found: is it only in the words of data programs? Judge what is left.
+        let Some(spans) = inert::data_word_spans(raw, &self.parsed, &data_markers()) else {
+            return Marker::Blocked(detail);
+        };
+        let blanked = inert::blank_spans(raw, &spans);
+        match Analysis::of(&blanked) {
+            Ok(analysis) => match analysis.scan() {
+                Marker::Blocked(detail) => Marker::Blocked(detail),
+                _ => Marker::Blanked(Box::new(analysis)),
+            },
+            Err(TooLarge) => Marker::Blocked(detail),
+        }
+    }
+
+    /// Text that runs what it decodes, or a marker in an assigned value: blocked
+    /// before any exemption, whether or not a marker shows.
+    fn tightened(&self, raw: &str) -> Option<String> {
+        if let Some(m) = inert::assigned_marker(&self.parsed, word_markers()) {
+            return Some(format!("`{m}` is assigned to a variable"));
+        }
+        let joined = join_continuations(raw);
+        let reparsed;
+        let parsed = if joined == raw {
+            &self.parsed
+        } else {
+            reparsed = shell::parse(&joined);
+            &reparsed
+        };
+        inert::runs_decoded_text(&joined, parsed).then(|| "decoded text is run".to_owned())
+    }
+
+    /// The text scans: a production shell in any form the text can be read in.
+    fn scan(&self) -> Marker {
+        let (parsed, normalized, decoded, texts) =
+            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
         if let Some(m) = texts.iter().find_map(|t| marker_find(t)) {
             return Marker::Blocked(format!("command matches `{m}`"));
         }
@@ -915,6 +959,13 @@ impl Analysis {
     }
 }
 
+/// The words whose presence in a data word the text scans react to.
+fn data_markers() -> Vec<&'static str> {
+    let mut markers = word_markers().to_vec();
+    markers.push("ecs_build_command");
+    markers
+}
+
 /// Does `text` start an ECS exec session, an SSM session or the session-manager
 /// plugin, spell `ecs_connect` and its kin, or run the output of
 /// `ecs_build_command`? Why, if so. The pure part of [`evaluate`]'s rules
@@ -926,26 +977,31 @@ pub(crate) fn remote_shell_marker(text: &str) -> Option<String> {
         Ok(analysis) => match analysis.marker(text) {
             Marker::Blocked(detail) => Some(detail),
             Marker::Inert => None,
-            // `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a
-            // command word built from expansions is not run blind (the same
-            // rule `evaluate_command` applies per command, which needs no tmux).
-            Marker::Clear => analysis
-                .parsed
-                .commands
-                .iter()
-                .find_map(|c| {
-                    shell::command_word_index(&c.words)
-                        .map(|i| &c.words[i])
-                        .filter(|w| built_from_expansions(w))
-                })
-                .map(|w| {
-                    format!(
-                        "command word `{}` is built from expansions the guard can't evaluate",
-                        snippet(&w.text)
-                    )
-                }),
+            Marker::Blanked(blanked) => built_command_word(&blanked),
+            Marker::Clear => built_command_word(&analysis),
         },
     }
+}
+
+/// `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a command
+/// word built from expansions is not run blind (the same rule `evaluate_command`
+/// applies per command, which needs no tmux).
+fn built_command_word(analysis: &Analysis) -> Option<String> {
+    analysis
+        .parsed
+        .commands
+        .iter()
+        .find_map(|c| {
+            shell::command_word_index(&c.words)
+                .map(|i| &c.words[i])
+                .filter(|w| built_from_expansions(w))
+        })
+        .map(|w| {
+            format!(
+                "command word `{}` is built from expansions the guard can't evaluate",
+                snippet(&w.text)
+            )
+        })
 }
 
 /// Does `text` mention tmux together with a verb that types or pipes into a
@@ -965,11 +1021,13 @@ fn evaluate_command(
     let Ok(analysis) = Analysis::of(raw) else {
         return Ok(Some(block(RULE_COMMAND, TOO_LARGE_DETAIL.to_owned())));
     };
-    match analysis.marker(raw) {
+    // With the data words blanked out, the tmux rules run on what is left.
+    let analysis = match analysis.marker(raw) {
         Marker::Inert => return Ok(None),
         Marker::Blocked(detail) => return Ok(Some(block(RULE_COMMAND, detail))),
-        Marker::Clear => {}
-    }
+        Marker::Blanked(blanked) => *blanked,
+        Marker::Clear => analysis,
+    };
     let Analysis {
         parsed,
         normalized,

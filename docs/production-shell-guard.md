@@ -38,68 +38,119 @@ U-B, default yes).
 `aws ecs describe-*` and `list-*`, tmux input to a local pane, and files that only *mention*
 these commands (a `Write` or `Edit` isn't a command field).
 
-### Commands that merely mention a marker (the "inert mention" exemption)
+### Commands that merely mention a marker (the per-word exemption)
 
-`git commit -m "fix ecs_connect"`, `git grep -n ecs_connect`, `rg "ecs_connect|execute-command"`,
+`git commit -m "fix ecs_connect"`, `grep -rn ecs_connect docs`, `command -v session-manager-plugin`,
 `echo "tmux send-keys is how the guard works"` and a here-doc written to `notes.md` are data, not
-remote shells. Such a command skips the text scans (rules `command` and `tmux_input`).
+remote shells. The guard decides by **what a command runs, not by the words it mentions**: a marker
+that sits only in *data words* is blanked out, and every rule above then runs on what is left. A
+false positive costs a rewritten command, a hole costs a production shell, so the exemption is
+strict and it only ever *removes* text that cannot run. It never loosens a word that runs.
 
-The exemption has produced holes, so it is **strict**: a false positive costs a rewritten command,
-a hole costs a production shell. It applies only when **both** hold.
+The analysis is in `src/approvals/inert.rs` (`data_word_spans`). When the scans find a marker, it
+asks whether every word that holds one is a data word. If so, those words are replaced with `x`
+and the whole guard (every text scan, and the tmux rules) runs again on the result. A marker split
+across a data word and a word that is not data (`echo ecs_; connect`) is judged by the part that
+runs. If a marker is still found in what is left, that is the verdict. If anything below does not
+hold, there is no per-word exemption and the text is judged whole, as it always was.
 
-**1. Every simple command** in it (each pipeline and list stage, brace group and subshell) is one of
-these programs, called by bare name, and every flag it has is on that program's list. Any other flag
-is rejected, and so is every abbreviation of a long flag (`--pag` is `--pager` to `ag`, `--ext` is
-`--ext-diff` to git): long flags match exactly. `--` ends the flags.
+**Data programs.** A word is data when it is a plain argument of one of these, called by bare name
+(no path, no expansion, no assignment before it, not inside a `-c` / `eval` payload), and every
+flag it has is on that program's list (any other flag, and every abbreviation of a long flag, is
+rejected; `--` ends the flags):
 
-| Program | Allowed flags (everything else makes the command non-inert) |
+| Program | Allowed flags (everything else makes the command not a data program) |
 |---|---|
-| `git` | Global: `--no-pager`, `-P`, `--no-optional-locks` only (never `-c`, `-C <dir>`, `--exec-path`: a config file, alias or fsmonitor becomes the program that runs). Subcommands `commit`, `log`, `add`, `status`, `diff`, `show`, `tag`, `notes` (`add`/`append`/`show`/`list`/`remove` only), `grep`, each with its own list in `src/approvals/inert.rs` (e.g. `commit`: `-a -s -q -n -v -m -F`, `--all --amend --no-edit --allow-empty --no-verify --signoff --message --author --date --file`; `grep`: `-n -i -v -w -l -L -c -h -H -I -a -E -F -P -q -o -W -p -r -e -A -B -C`, `--cached --untracked --no-index --and --or --not` and similar, **never `-O` / `--open-files-in-pager`**; `log`/`show`/`diff`: `--stat --name-only --oneline --no-ext-diff --grep --author --since …`, **never `--ext-diff` / `--textconv` / `--output`**) |
+| `git` | Global: `--no-pager`, `-P`, `--no-optional-locks` only (never `-c`, `-C <dir>`, `--exec-path`). Subcommands `commit`, `log`, `add`, `status`, `diff`, `show`, `tag`, `notes` (`add`/`append`/`show`/`list`/`remove` only), `grep`, each with its own list in `src/approvals/inert.rs` (**never `git grep -O`**, never `--ext-diff` / `--textconv` / `--output`) |
 | `grep`, `egrep`, `fgrep` | `-n -i -v -w -x -l -L -c -r -R -h -H -o -q -s -E -F -P -G -a -I -U -T -b -V -e -A -B -C -m -d -D`, `--include --exclude --exclude-dir` and the usual long flags, `-<digits>` |
-| `rg` | `-n -N -i -l -L -w -F -S -s -c -v -H -I -u -U -o -q -a -P -x -e -g -t -T -A -B -C -m -r -d`, `--glob --type --engine --max-count …`, `--no-heading --hidden --no-ignore …`. **Never `-z` / `--search-zip` (runs decompressors), `--pre`, `--pre-glob`, `--hostname-bin`, `--type-add`.** `--engine pcre2` is fine. |
-| `ag` | Only `-n -i -l -w -Q` (and clusters of them) plus literal pattern and paths. No long flag (`--pager` runs a command, and abbreviations work). |
-| `sort`, `uniq` | `sort`: `-n -r -u -f -b -h -V -d -i -M -c -C -s -z -k -t`, `--reverse --unique …` (never `-o`, `-T`, `--compress-program`); `uniq`: `-c -d -u -i -D -f -s -w` |
+| `rg` | `-n -N -i -l -L -w -F -S -s -c -v -H -I -u -U -o -q -a -P -x -e -g -t -T -A -B -C -m -r -d` and the usual long flags. **Never `-z`, `--pre`, `--pre-glob`, `--hostname-bin`, `--type-add`.** |
+| `ag` | Only `-n -i -l -w -Q`. No long flag. |
+| `sort`, `uniq` | `sort`: `-n -r -u -f -b -h -V -d -i -M -c -C -s -z -k -t` (never `-o`, `-T`, `--compress-program`); `uniq`: `-c -d -u -i -D -f -s -w` |
+| `cut` | `-b -c -f -d -s -n --complement` |
+| `tr` | `-d -s -c -C` (it takes no file argument) |
+| `nl` | short flags only |
 | `ls` | short flags only |
+| `command` | **`-v` and `-V` only** (and `-p` beside one of them). Any other form runs its argument (`command ecs_connect ap`, and `command -p ecs_connect ap`), so it is not a data program |
+| `type` | `-a -t -p -P -f` |
+| `which` | `-a -s` |
 | `echo`, `printf` (no leading option: `printf -v` assigns), `cat`, `tee`, `wc`, `head`, `tail`, `cd`, `pwd`, `true`, `false`, `test`, `[` | with files, `> file` and here-docs |
 | `gh` | `pr create`, `pr comment` |
 
-`awk` and `sed` are **not** inert (a program text can run commands or write files): a command that
-mentions a marker and uses either is blocked. A brace group `{ …; }` is fine when its commands are.
+**Data words.** An argument of a data program is a data word when it is plain: no `$` or backtick
+anywhere in it (even inside single quotes), no unquoted brace, comment character or (for the
+programs that take flags) glob character, and nothing the tokenizer marked as an expansion. A
+here-doc body is a data word when it feeds a data program and its delimiter is quoted (`<<'EOF'`),
+or it has no `$`, backtick or backslash. A here-string operand (`<<< word`) of a data program is
+one when it is plain. For `test` and `[` a word with a `[` is not data (`test -v 'a[…]'` evaluates
+its subscript).
 
-**2. Every argument is a plain literal.** The command, as written, has none of: a `$` anywhere
-(`$VAR`, `$(`, `${`, `$((`, `$[`, `$'…'`, `$"…"`, `$` before a backslash-newline; even inside single
-quotes), a backtick, `<(` or `>(`, a backslash-newline, an unquoted brace (`{a,b}`, `{-O,x}`), an
-unquoted comment character in a word, an unquoted glob character (`*`, `?`, `[`) in an argument of
-`git`, `grep`, `rg`, `ag`, `sort` or `uniq` (a file called `--pre=…` is a flag), `/dev/tcp`,
-`/dev/udp`, `/dev/fd` or `/proc/`, anything the tokenizer could not parse, or an unquoted here-doc
-whose body holds any of these. The one place a `$` or `$(` may appear is the body of a here-doc
-whose delimiter is quoted (`<<'EOF'`), where it is data (a body that has a backslash-newline still
-isn't exempt). A command argument that is built by expansion (`git grep "$(echo --open-files-in-pager=…)" x`)
-is therefore never inert, whatever program it is for.
+**Where the data goes.** There is no per-word exemption (the text is judged whole) when any of
+these holds:
 
-It is also **never** exempt when any command in it is a shell (`sh`, `bash -c`, a here-doc or pipe
-into one), `eval`, `source`, `.`, `xargs`, `env`, `command`, `exec`, `sudo`, anything else unlisted
-(`git push`, `pull`, `fetch`, `cargo`, `make`), a path (`./echo`), an expansion in command position,
-or a marker-shaped word in command position; or when there is an assignment before the command
-(`PATH=… git`). So `echo ecs_connect | sh`, `git commit -m x; ecs_connect`,
-`printf 'ecs_connect\n' | xargs`, `cat <<EOF | sh` and `git commit -m "…ecs_connect…" && git push` are still
-blocked: commit first and push in another call. `cd /repo && git commit -m "…ecs_connect…"` is exempt.
+- the text could not be parsed, has a brace expansion too large to scan, a line continuation, a
+  command from a `-c` / `eval` / here-doc-to-shell payload, a bare `(` (a subshell or a function
+  definition `f() { … }`), a compound command (`{ }`, `if`, `for`, `while`, `case`, `[[ ]]`), or
+  `/dev/tcp`, `/dev/udp`, `/dev/fd`, `/proc/`;
+- a command that holds a marker sits inside `$( )`, backticks, `<( )` or `>( )`;
+- a command that holds a marker pipes (`|`, `|&`) into a stage that is not a data program, all
+  the way to the end of the pipeline, or has a `<( )` / `>( )` argument;
+- a command that holds a marker (or its pipeline) writes a file (`>`, `>>`, `&>`, `tee`, a second
+  `uniq` operand; `/dev/null` and descriptor copies such as `2>&1` do not count) and a **later**
+  command in the text is not a data program: a file written and run in the same call;
+- the text has a function definition, `alias`, `trap`, `source`, `.`, `eval`, `exec`, `xargs`,
+  `env`, `sudo`, `nohup`, `timeout`, `nice`, `time`, `watch`, `builtin`, a shell or an interpreter
+  (`sh bash zsh dash ksh fish python* perl ruby node osascript awk sed` and kin) as a command word;
+- the text has a character that reads as something else than the shell takes it for: any Unicode
+  format character (zero-width, bidi), a line or paragraph separator or a space other than U+0020,
+  and the fullwidth look-alikes of `;`, `|`, `&`, `<`, `>`, `(`, `)`, `$`, the backtick, `'`, `"` and
+  the backslash.
+
+The old all-or-nothing rule (every command a data program, no `$` anywhere) still applies first, as
+the cheap path, with one addition: text with one of those look-alike characters is never exempt.
+
+**Newly allowed.** A marker that is only a data word of a data program, beside other ordinary
+commands, even ones that are not data programs, as long as nothing above sends it to a command:
+
+- `command -v session-manager-plugin mysql`, `type -a …`, `which -a …`;
+- `export P=x; aws ecs list-tasks --cluster $C | cut -c1-120; command -v session-manager-plugin 2>&1 | head -3; date`
+  and `grep -n "ssm\|start-session" src/x.rs | head | cut -c1-200`;
+- a quoted here-doc, or `echo`, `printf`, `cat`, `tee`, `cut`, `tr`, `nl`, `grep`, `rg` and `git`
+  commit messages naming a marker, in a text that also runs `cd`, `ls`, `git push`, `cargo test`,
+  `$(…)` or any command whose own words hold no marker;
+- `echo ecs_connect | cat`, `echo ecs_connect > notes.txt; ls`, `grep ecs_connect <<< 'ecs_connect'`.
+
+**Newly blocked** (before any exemption, whether or not a marker shows):
+
+- **Decoded text that is run.** A pipeline stage that is a decoder (`base64 -d` / `-D` / `--decode`,
+  `xxd -r`, `openssl enc|base64 -d`, `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `rev`, `tr`,
+  `printf` with `%b` or a backslash) followed later in the pipeline by a shell or interpreter reading
+  stdin, or by `source /dev/stdin` / `. /dev/stdin`; and a `$( )`, backtick or `<( )` that holds a
+  decoder, used as an argument of `eval`, `source`, `.`, a shell or interpreter, or as the command word
+  (`eval "$(base64 -d <<< …)"`, `bash -c "$(echo … | base64 -d)_connect"`). The rule id is `command`
+  and the detail `decoded text is run`.
+- **A marker in an assigned value.** A standalone, prefix, `export`, `declare`, `local`, `readonly`,
+  `typeset` or `env` assignment whose value holds a marker word (`X=ecs_connect; $X ap`,
+  `export S=start-session`, `a=execute-command; aws ecs $a`).
+- Text with a look-alike character (above) that the old exemption would have passed: `grep x f；ecs_connect`
+  is one word to the shell and was never a command, but it is now blocked.
+
+Two shapes the old rule blocked are allowed now: `git commit -m "ecs_connect" && git push` and
+``echo `date` ecs_connect``. A marker in any word that is not data stays blocked (`cargo run -- ecs_connect`,
+`vim docs/ecs_connect.md`, `awk '…ecs_connect…'`, `find -name ecs_connect -exec …`).
 
 If a command that only mentions a marker is blocked anyway, write the text into a file with an
-editor tool (`Write`, `Edit`) and not through Bash, or split the mention across calls (`git commit -F msg.txt`).
+editor tool (`Write`, `Edit`) and not through Bash, or split the mention across calls
+(`git commit -F msg.txt`).
 
-**Mentions that are blocked, on purpose.** The exemption allows no `$` outside a quoted here-doc body, so these
-commands are blocked when their text holds a marker, even though a human can see they are data:
+**Mentions that are still blocked, on purpose:**
 
 - `git commit -m "$(cat <<'EOF' … ecs_connect … EOF)"` and the same shape for `gh pr create --body "$(cat <<'EOF' …)"`:
-  the `$(cat …)` is a command substitution the guard does not exempt, whatever the here-doc holds.
-  Write the message to a file with an editor tool and run `git commit -F msg.txt` / `gh pr create --body-file msg.txt`,
-  or split the mention (`ecs` `_connect`) in the text.
-- `cargo test ecs_connect` and `make ecs_connect` (`cargo` and `make` are not inert programs), `vim docs/ecs_connect.md`
-  (a marker in a path), `awk` and `sed` with a marker in the program text, and `… | xargs grep ecs_connect`
-  (`xargs` runs what follows). A file named `ecs_connect.md` is the same: use `git add docs/ecs_*` or an editor tool.
-- Anything with a `$`, a backtick, a backslash-newline or a `#` comment next to a marker, and anything the
-  tokenizer can't parse.
+  the here-doc is inside a command substitution. Write the message to a file with an editor tool and run
+  `git commit -F msg.txt` / `gh pr create --body-file msg.txt`, or split the mention.
+- A marker inside `sh -c`, `bash <<<`, `eval`, `xargs`, a script path, an interpreter string or a function body.
+- A file named `ecs_connect.md` given to a program that is not a data program (`vim docs/ecs_connect.md`).
+- Anything with a `$`, backtick, backslash-newline or a `#` comment inside the marker word, and anything
+  the tokenizer can't parse.
 
 On a block the agent is told:
 
@@ -192,20 +243,27 @@ directory (tests). Neither changes what is blocked.
 - TUI agent views (`PtySpawn`) don't get the guard yet (see above).
 - A `tmux send-keys` without `-t` from inside a tmux pane is treated as "can't tell", even
   though tmux would use `$TMUX_PANE`. This errs toward blocking.
-- **Assigned values are not tracked.** `a=ecs_; b=connect; $a$b` is blocked only because a command
-  word built from expansions is; `a=execute-command; aws ecs $a` isn't, and `a=ecs_connect; $a` isn't
-  either (a lone `$a` command word is allowed).
+- **Assigned values are not tracked, but a marker in one is blocked.** An assignment whose literal value
+  holds a marker word is blocked (`a=execute-command; aws ecs $a`, `a=ecs_connect; $a`, `export S=start-session`):
+  there is no way to tell what the variable is used for. A marker split over assignments is not a
+  marker in any one value: `a=ecs_; b=connect; $a$b` is blocked only because a command word built from
+  expansions is, and `a=ecs_; $a` followed by a lone `connect` word is not tracked.
 - **The check is a snapshot.** Targets are resolved when the hook runs. A pane that becomes remote or
   active between the hook and the command (another tmux client, a background job, the user) isn't
   followed. Inside one call, a state-changing command makes every non-`%N` target "can't tell"
   (see `tmux_input`); across calls each call is resolved afresh.
-- **Text written by an inert command and run later.** `echo 'ecs_connect ap' > x.sh` (or a here-doc,
-  or `tee`) is exempt, as is `echo 'send-keys -t prod x' > conf` followed, in another call, by
+- **Text written by a data program and run later.** `echo 'ecs_connect ap' > x.sh` (or a here-doc,
+  or `tee`) is exempt when no later command in the same call is not a data program (written and run in
+  one call is blocked), as is `echo 'send-keys -t prod x' > conf` followed, in another call, by
   `tmux source-file conf` (allowed while a pane is remote when the call has no input command). The
   guard doesn't read files. Same limit as a script written and run later, above.
-- **Decoders and interpreters.** `base64 -d | sh`, `xxd -r -p | sh`, `rev | sh` and
-  `python -c "os.system('ecs_'+'connect')"` hide the marker beyond the forms the guard decodes. Same class as
-  `$(printf …)` above.
+- **Decoders and interpreters.** A decoder piped into a shell or interpreter (`base64 -d | sh`,
+  `xxd -r -p | sh`, `rev | sh`, `tr … | bash`, `printf '\x…' | sh`), `source /dev/stdin` after one, and a
+  decoder inside a `$( )`, backtick or `<( )` that `eval`, `source`, a shell or an interpreter runs, or that
+  is the command word, are blocked whether or not a marker shows (detail `decoded text is run`). What
+  stays open is a decoder the guard does not know, a decoded script written to a file and run later,
+  `python -c "os.system('ecs_'+'connect')"` and the like: they hide the marker beyond the forms the guard
+  decodes. Same class as `$(printf …)` above.
 - **Shell loops and cumulative tmux repeats.** A loop around `tmux send-keys` calls
   (`for i in 1 2 3; do tmux send-keys -t %0 Left; done`) isn't unrolled. A huge `-N` (99999 or more) on a
   cursor key makes the typed-text model give up on later calls in the same line; the leftover "unknown key"
@@ -220,7 +278,7 @@ directory (tests). Neither changes what is blocked.
   *without trying to evade it*, and the obvious deliberate encodings (quotes, `$'\x..'`, `0x65` key names,
   `KP-`, `-N` repeats, brace and empty expansions, split `send-keys`). Truly adversarial obfuscation is a
   documented residual, not a bug. Failing closed beats modelling more of tmux or the shell.
-- **Not followed, by design (after round 4):** base64 and other encodings (`printf '\x65cs_connect' | sh` *is* caught: the decoded text is scanned), a marker built from variables (`a=ecs_; b=connect; …`), double decoding (`\x5cx65`), history
+- **Not followed, by design (after round 4):** encodings the guard has no decoder for (`printf '\x65cs_connect' | sh` and `base64 -d | sh` *are* caught: see "Decoders and interpreters"), a marker built from variables (`a=ecs_; b=connect; …`), double decoding (`\x5cx65`), history
   recall (`Up Enter`, `!ecs`, `C-p`: allowed unless a remote pane is open), `respawn-pane -k` onto a
   local pane, the tmux environment the session inherited, and a marker assembled in a file and then
   loaded with `load-buffer` while no remote pane is open.
