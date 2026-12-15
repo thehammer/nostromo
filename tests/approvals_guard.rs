@@ -3610,6 +3610,7 @@ const G1_EVASIONS: &[&str] = &[
     // a decoder that names its own output file
     "openssl enc -d -base64 -in f -out x; bash x",
     "xxd -r -p f x; ./x",
+    "cat f | xxd -r -p - x; ./x",
 ];
 
 #[test]

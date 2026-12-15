@@ -925,7 +925,7 @@ fn names_output(cmd: &SimpleCommand) -> bool {
         shell::basename(&cmd.words[at].text) == "xxd"
             && cmd.words[at + 1..]
                 .iter()
-                .filter(|w| !w.text.starts_with('-'))
+                .filter(|w| w.text == "-" || !w.text.starts_with('-'))
                 .count()
                 >= 2
     });
