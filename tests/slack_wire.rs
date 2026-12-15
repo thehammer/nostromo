@@ -436,7 +436,10 @@ async fn a_slack_verb_without_this_connections_nonce_is_refused_with_no_side_eff
                 )
                 .await;
             let ServerMsg::SlackResult {
-                op: got, ok, reason, ..
+                op: got,
+                ok,
+                reason,
+                ..
             } = frame
             else {
                 unreachable!()
@@ -486,7 +489,8 @@ async fn a_slack_verb_without_this_connections_nonce_is_refused_with_no_side_eff
     )
     .await;
     let id = request_id();
-    app.send_verbatim(&with_nonce(sign_out(&id), Some(&own))).await;
+    app.send_verbatim(&with_nonce(sign_out(&id), Some(&own)))
+        .await;
     let out = app
         .next_matching(
             "the sign-out",
@@ -522,11 +526,8 @@ async fn a_slack_sign_in_with_the_wrong_nonce_saves_nothing_and_the_right_one_si
     assert_eq!(w.state(), FredSourceState::NotSetUp);
 
     let id = request_id();
-    app.send_verbatim(&with_nonce(
-        sign_in(&id, FAKE_USER_TOKEN, None),
-        Some(&own),
-    ))
-    .await;
+    app.send_verbatim(&with_nonce(sign_in(&id, FAKE_USER_TOKEN, None), Some(&own)))
+        .await;
     app.next_matching(
         "the sign-in",
         |m| matches!(m, ServerMsg::SlackResult { request_id, ok: true, .. } if *request_id == id),
@@ -1625,9 +1626,10 @@ async fn world_with_retained_state() -> (SlackWorld, Rig) {
         let has_slack = frames
             .iter()
             .any(|m| matches!(m, ServerMsg::SlackState { .. }));
-        let has_planted = frames
-            .iter()
-            .any(|m| matches!(m, ServerMsg::FredState { .. }) && row_ids(m).contains(&"slack:C1:1".to_string()));
+        let has_planted = frames.iter().any(|m| {
+            matches!(m, ServerMsg::FredState { .. })
+                && row_ids(m).contains(&"slack:C1:1".to_string())
+        });
         if has_slack && has_planted {
             break;
         }
@@ -1751,7 +1753,9 @@ async fn slack_rows_in_a_replayed_fred_state_reach_the_mac_app_alone() {
     let frames = late_app.take_all();
     let states = fred_states(&frames);
     assert!(
-        states.iter().any(|m| row_ids(m).contains(&"slack:C1:1".to_string())),
+        states
+            .iter()
+            .any(|m| row_ids(m).contains(&"slack:C1:1".to_string())),
         "the Mac app is replayed the Slack row: {frames:?}"
     );
 
@@ -1759,9 +1763,15 @@ async fn slack_rows_in_a_replayed_fred_state_reach_the_mac_app_alone() {
         let mut late_other = rig.unix(topics.clone(), false).await;
         let frames = late_other.take_all();
         let states = fred_states(&frames);
-        assert!(!states.is_empty(), "{topics:?}: control: fred_state replayed");
+        assert!(
+            !states.is_empty(),
+            "{topics:?}: control: fred_state replayed"
+        );
         for m in states {
-            assert!(!row_ids(m).contains(&"slack:C1:1".to_string()), "{topics:?}");
+            assert!(
+                !row_ids(m).contains(&"slack:C1:1".to_string()),
+                "{topics:?}"
+            );
         }
         for raw in &late_other.raw {
             assert!(
@@ -1890,7 +1900,11 @@ async fn fred_reads_no_more_than_the_character_cap_of_any_one_message() {
     let messages = read["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 2, "{read}");
     let long = messages[0]["text"].as_str().unwrap();
-    assert!(long.chars().count() <= 4001, "{} chars", long.chars().count());
+    assert!(
+        long.chars().count() <= 4001,
+        "{} chars",
+        long.chars().count()
+    );
     assert!(long.ends_with('…'));
     assert_eq!(messages[1]["text"], "short");
 }

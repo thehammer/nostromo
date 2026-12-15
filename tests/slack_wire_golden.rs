@@ -401,7 +401,7 @@ fn client_sign_in() -> Vec<ClientMsg> {
             request_id: "req-sign-in-2".into(),
             user_token: SignInToken::new("xoxp-FAKE-0000-user".into()),
             app_token: None,
-            operator_nonce: Some("nonce-FAKE-0000".into()),
+            operator_nonce: None,
         },
     ]
 }
@@ -433,7 +433,7 @@ fn client_conversation_request() -> Vec<ClientMsg> {
             thread_ts: None,
             before: None,
             limit: 50,
-            operator_nonce: None,
+            operator_nonce: Some("nonce-FAKE-0000".into()),
         },
         ClientMsg::SlackConversationRequest {
             request_id: "req-conversation-2".into(),
@@ -795,8 +795,9 @@ fn the_golden_client_frames_decode_to_the_verbs_they_name() {
     let sign_in = read("client-slack-sign-in.json");
     assert!(matches!(
         &sign_in[0],
-        ClientMsg::SlackSignIn { app_token: Some(a), user_token, .. }
+        ClientMsg::SlackSignIn { app_token: Some(a), user_token, operator_nonce: Some(n), .. }
             if a.expose() == "xapp-FAKE-0000-app" && user_token.expose() == "xoxp-FAKE-0000-user"
+                && n == "nonce-FAKE-0000"
     ));
     assert!(matches!(
         &sign_in[1],

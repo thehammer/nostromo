@@ -54,7 +54,8 @@ pub fn handle(
     msg: ClientMsg,
     trust: PeerTrust,
     answer_check: Option<Result<(), String>>,
-    reply: UnboundedSender<ServerMsg>) {
+    reply: UnboundedSender<ServerMsg>,
+) {
     let (request_id, op) = match &msg {
         ClientMsg::SlackConversationRequest { request_id, .. } => {
             (request_id.clone(), SlackOp::Conversation)

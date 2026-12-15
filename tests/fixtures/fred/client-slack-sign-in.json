@@ -3,7 +3,8 @@
     "type": "slack_sign_in",
     "request_id": "req-sign-in-1",
     "user_token": "xoxp-FAKE-0000-user",
-    "app_token": "xapp-FAKE-0000-app"
+    "app_token": "xapp-FAKE-0000-app",
+    "operator_nonce": "nonce-FAKE-0000"
   },
   {
     "type": "slack_sign_in",

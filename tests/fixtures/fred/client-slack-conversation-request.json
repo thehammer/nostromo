@@ -3,7 +3,8 @@
     "type": "slack_conversation_request",
     "request_id": "req-conversation-1",
     "conversation": "C0GENERAL",
-    "limit": 50
+    "limit": 50,
+    "operator_nonce": "nonce-FAKE-0000"
   },
   {
     "type": "slack_conversation_request",

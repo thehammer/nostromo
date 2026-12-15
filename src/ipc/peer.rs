@@ -2440,7 +2440,11 @@ mod tests {
                 rows: vec![
                     row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
                     row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
-                    row("meeting:1", FredSourceKind::Calendar, NeedsYouKind::MeetingSoon),
+                    row(
+                        "meeting:1",
+                        FredSourceKind::Calendar,
+                        NeedsYouKind::MeetingSoon,
+                    ),
                 ],
                 count: 3,
                 ..Default::default()

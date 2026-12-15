@@ -1015,7 +1015,10 @@ mod tests {
         };
         let shown = format!("{row:?} {:?}", vec![row.clone()]);
         assert!(!shown.contains("CANARY"), "{shown}");
-        assert!(shown.contains("Slack") && shown.contains("SlackDm"), "{shown}");
+        assert!(
+            shown.contains("Slack") && shown.contains("SlackDm"),
+            "{shown}"
+        );
     }
 
     #[test]
