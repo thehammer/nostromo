@@ -161,11 +161,27 @@ final class WaitingPushFixturesTests: XCTestCase {
     func testAnItemMissingItsRefKindOrHostIsDroppedAndTheOthersStay() throws {
         let items = try decodeWaiting([
             ["kind": "decision", "host": "tokyo"],
-            ["item_ref": "x2", "kind": "bogus", "host": "tokyo"],
             ["item_ref": "x3", "kind": "decision"],
+            ["item_ref": "x5", "host": "tokyo"],
             ["item_ref": "x4", "kind": "approval", "host": "sendai", "may_answer": true],
         ])
         XCTAssertEqual(items.map(\.itemRef), ["x4"])
+    }
+
+    func testAKindThisBuildDoesNotKnowIsKeptSoTheListCountsWhatTheBadgeCounts() throws {
+        let frame = try data(["type": "push_waiting", "badge": 2, "items": [
+            ["item_ref": "x1", "kind": "decision", "host": "tokyo", "may_answer": true, "request_id": "r1"],
+            ["item_ref": "x2", "kind": "brand-new-kind", "host": "tokyo", "may_answer": true],
+        ]])
+        guard case .pushWaiting(let items, let badge)? = ServerMsg.decodePushFrame(type_: "push_waiting", data: frame) else {
+            return XCTFail("push_waiting did not decode")
+        }
+        let list = WaitingList.make(waiting: items, departed: [], now: fixtureTime)
+        XCTAssertEqual(list.count, badge, "list == badge, whatever the kind")
+        let generic = try XCTUnwrap(list.needsMac.first { $0.itemRef == "x2" })
+        XCTAssertEqual(generic.title, "Needs your Mac")
+        XCTAssertNotNil(generic.footnote, "an unknown kind is never answered here")
+        XCTAssertEqual(generic.target, .nothing)
     }
 
     // MARK: - push_detail: may_answer and request_id
@@ -268,6 +284,6 @@ final class WaitingPushFixturesTests: XCTestCase {
         let item = PushWaitingItemWire(itemRef: answer.itemRef, kind: .decision, host: "tokyo", ref: nil)
         let list = WaitingList.make(waiting: [], departed: [PushDepartedItem(item: item, at: fixtureTime, ended: answer.ended)],
                                     now: fixtureTime.addingTimeInterval(120))
-        XCTAssertEqual(list.ended.first?.how, "Answered from Ada's iPad")
+        XCTAssertEqual(list.ended.first?.how, named("Answered from ", "Ada's iPad"))
     }
 }

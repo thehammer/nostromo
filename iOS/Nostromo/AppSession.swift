@@ -163,13 +163,6 @@ final class AppSession: ObservableObject, PairingSideEffects {
                 push?.listRequested = false
                 self?.waitingListTick += 1
             },
-            push.$staleTapped.compactMap { $0 }.sink { [weak self, weak push] payload in
-                push?.staleTapped = nil
-                Task { [weak self, weak push] in
-                    guard let detail = await self?.fetchPushDetail(itemRef: payload.item) else { return }
-                    push?.noteEnded(payload: payload, detail: detail)
-                }
-            },
         ]
         stateWatch = client.$state.sink { [weak self] state in
             if case .serverKeyChanged = state { self?.serverKeyChanged = true }

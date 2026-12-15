@@ -1,11 +1,8 @@
 // Nostromo iOS — PushItemView.swift
 //
 // What a tapped Mother or review notification opens (W13), and any item's while the primary is out of
-// reach. A decision, an approval and a Summary open the Waiting on you list instead (`PushModel.tap`);
-// a stale one lands there under "Just answered", never on a bare "no longer needs you" screen. Read-only: a decision says "Answer it on your
-// Mac" (the phone answers nothing, B10, Q4, Q7). When the primary cannot be reached it still shows
-// the kind, host and reference from the notification and says the machines are unreachable. It is
-// never empty.
+// reach. Decisions, approvals and Summaries open their card or the Waiting on you list instead. Read-only,
+// never empty: it shows the kind, host and reference, and says when the machines are unreachable.
 
 import SwiftUI
 import NostromoKit

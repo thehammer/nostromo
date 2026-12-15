@@ -11,8 +11,8 @@
 //   - lists the notifications sent to this device (`push_sent_log`);
 //   - remembers which notification the operator tapped.
 //
-// It sends only the four paired-device push verbs, none of which changes anything on a Mac, and
-// answers nothing: a tapped decision opens a read-only screen ("Answer it on your Mac").
+// It sends only the paired-device push verbs (`push_detail` among them), none of which changes anything on a Mac, and
+// answers nothing itself: a tapped decision or approval opens its card, where the answer is made.
 
 import Foundation
 import Combine
@@ -26,21 +26,21 @@ public final class PushModel: ObservableObject {
     @Published public private(set) var status: PushStatusWire?
     @Published public private(set) var waiting: [PushWaitingItemWire] = []
     @Published public private(set) var badge = 0
-    /// True once a `push_waiting` has arrived on this link: `waiting` is then the primary's own answer, and
-    /// a notification naming an item not in it is stale.
+    /// True once a `push_waiting` has arrived on the CURRENT link (reset when the link drops): `waiting` is
+    /// then the primary's own answer. An item not in a known `waiting` is asked about (`push_detail`), never
+    /// assumed stale: the phone's copy of the list is old after a stretch in the background.
     @Published public private(set) var hasWaiting = false
     /// Items that left `push_waiting` in the last 10 minutes, and how they ended when known: the
     /// "Just answered" entries of the Waiting on you list.
     @Published public private(set) var departed: [PushDepartedItem] = []
-    /// The item a tap on a stale notification asked the list to highlight.
+    /// The item (`item_ref`) a tap on a stale or withdrawn notification asked the list to highlight; it
+    /// clears itself after `highlightDuration`, or at the next tap.
     @Published public var highlighted: String?
     /// A decision notification tapped while the decision still waits, until the app has opened its card.
     @Published public var decisionTapped: DecisionTap?
     /// The Waiting on you list asked for (a Summary, or a stale or withdrawn notification), until the app
     /// has shown it.
     @Published public var listRequested = false
-    /// A stale or withdrawn notification tapped, until the app has asked the primary how its item ended.
-    @Published public var staleTapped: PushPayload?
     @Published public private(set) var sentLog: [PushSentEntryWire] = []
     /// Set once the first `push_waiting` answer after a (re)connect arrived or the wait gave up.
     @Published public private(set) var reconciled = false
@@ -66,8 +66,10 @@ public final class PushModel: ObservableObject {
         case decision(host: String, requestId: String)
         /// The session's approval card, through the app's approval route.
         case approval
-        /// The Waiting on you list, with `highlight` (an `item_ref`) marked in "Just answered".
+        /// The Waiting on you list, with `highlight` (an `item_ref`) marked.
         case list(highlight: String?)
+        /// Not known to wait or to be stale: ask the primary (`push_detail`) and route on its answer.
+        case ask
         /// The item's own screen (a Mother job, a review, or any item while the primary is unreachable).
         case itemSheet
     }
@@ -98,6 +100,12 @@ public final class PushModel: ObservableObject {
     /// How long the first screen waits for the reconcile before it accepts input anyway.
     public let reconcileTimeout: TimeInterval
 
+    /// How long a tap waits for the primary's `push_detail` before it opens the item's own screen.
+    public let detailTimeout: TimeInterval
+
+    /// How long a tap's highlight stays on its row.
+    public let highlightDuration: TimeInterval
+
     // MARK: - Wiring
 
     private let transport: DaemonTransport
@@ -112,9 +120,20 @@ public final class PushModel: ObservableObject {
     /// the link dropped). Later reconnects reconcile again but never hold the screen back.
     private var firstScreenReleased = false
     private var gateArmed = false
+    /// Taps the primary has not answered yet, by `item_ref`.
+    private var pendingTaps: [String: PendingTap] = [:]
+    private var highlightClear: Task<Void, Never>?
+
+    private struct PendingTap {
+        let payload: PushPayload
+        /// The list is already open (a withdrawn notification); the answer only says how it ended.
+        let refineOnly: Bool
+        let deadline: Task<Void, Never>
+    }
 
     public init(transport: DaemonTransport, environment: PushEnvironmentWire = .production,
-                reconcileTimeout: TimeInterval = 2,
+                reconcileTimeout: TimeInterval = 2, detailTimeout: TimeInterval = 4,
+                highlightDuration: TimeInterval = 6,
                 capabilities: PushCapabilitiesWire = PushCapabilitiesWire(),
                 shared: SharedPushState? = nil,
                 now: @escaping () -> Date = Date.init) {
@@ -122,6 +141,8 @@ public final class PushModel: ObservableObject {
         self.now = now
         self.environment = environment
         self.reconcileTimeout = reconcileTimeout
+        self.detailTimeout = detailTimeout
+        self.highlightDuration = highlightDuration
         self.capabilities = capabilities
         self.shared = shared
         self.enrichment = shared?.enrichment ?? EnrichmentPrefs()
@@ -157,24 +178,33 @@ public final class PushModel: ObservableObject {
 
     /// The operator tapped a notification. A decision opens its card, an Approval its session's card, a
     /// Summary or a stale or withdrawn item the Waiting on you list; Mother and review open their screens.
+    /// An item the primary has not (yet, on this link) said waits is asked about first (`push_detail`).
     public func tap(_ payload: PushPayload) {
+        clearHighlight()
+        cancelPending(payload.item)
         switch Self.route(for: payload, waiting: waiting, hasWaiting: hasWaiting) {
         case .decision(let host, let requestId):
             decisionTapped = DecisionTap(host: host, requestId: requestId)
         case .approval:
             approvalTapped = payload
         case .list(let highlight):
-            if let highlight { noteEnded(payload: payload, detail: nil) ; highlighted = highlight }
-            listRequested = true
+            openList(highlighting: highlight)
+            // A withdrawn notification for an item the primary no longer lists: also learn how it ended.
+            if highlight != nil, !isListed(payload.item) {
+                noteEnded(payload: payload, detail: nil)
+                if payload.kind != .summary { ask(payload, refineOnly: true) }
+            }
         case .itemSheet:
             tapped = payload
+        case .ask:
+            ask(payload, refineOnly: false)
         }
     }
 
     /// A stale item the operator tapped is shown under "Just answered" even if this phone never saw it
     /// wait, with `detail.ended` (from `push_detail`) saying how it ended when the primary still knows.
     public func noteEnded(payload: PushPayload, detail: PushDetailWire?) {
-        guard !waiting.contains(where: { $0.itemRef == payload.item }),
+        guard !isListed(payload.item),
               let kind = PushKindWire(rawValue: payload.kind.rawValue) else { return }
         let ended = detail?.ended.flatMap { now().timeIntervalSince($0.at) < WaitingList.endedRetention ? $0 : nil }
         let item = PushWaitingItemWire(itemRef: payload.item, kind: kind, host: payload.host, ref: payload.ref,
@@ -221,6 +251,7 @@ public final class PushModel: ObservableObject {
         registerIfPossible()
         sendPendingPrefs()
         requestWaiting()
+        for tap in pendingTaps.values { transport.send(ClientPushDetail(itemRef: tap.payload.item)) }
         // Only the first screen is held back; a reconnect reconciles in the background.
         guard !firstScreenReleased else { return }
         gateArmed = true
@@ -235,6 +266,8 @@ public final class PushModel: ObservableObject {
     }
 
     private func disconnected() {
+        // The list in hand is the last link's; it is not the primary's word any more.
+        hasWaiting = false
         // Nothing to wait for while the primary is out of reach: do not hold the first screen.
         reconcileDeadline?.cancel()
         releaseFirstScreen()
@@ -263,6 +296,9 @@ public final class PushModel: ObservableObject {
             self.badge = badge
             reconcileDeadline?.cancel()
             releaseFirstScreen()
+            settlePendingTaps()
+        case .pushDetail(let detail):
+            answer(detail)
         case .pushSentLog(let entries):
             sentLog = entries
         default:
@@ -270,15 +306,108 @@ public final class PushModel: ObservableObject {
         }
     }
 
+    // MARK: - Taps the primary has to answer
+
+    /// The primary's current answer lists `item`.
+    private func isListed(_ item: String) -> Bool { hasWaiting && waiting.contains { $0.itemRef == item } }
+
+    private func openList(highlighting item: String?) {
+        if let item { highlight(item) }
+        listRequested = true
+    }
+
+    private func highlight(_ item: String) {
+        highlighted = item
+        highlightClear?.cancel()
+        let seconds = highlightDuration
+        highlightClear = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.highlighted = nil
+        }
+    }
+
+    private func clearHighlight() {
+        highlightClear?.cancel()
+        highlighted = nil
+    }
+
+    private func cancelPending(_ item: String) {
+        pendingTaps.removeValue(forKey: item)?.deadline.cancel()
+    }
+
+    /// Hold `payload` until the primary's `push_detail` (or `detailTimeout`) and ask now if the link is up;
+    /// if it is down the question goes out on the next connect.
+    private func ask(_ payload: PushPayload, refineOnly: Bool) {
+        let item = payload.item
+        let seconds = detailTimeout
+        let deadline = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.giveUpWaiting(for: item)
+        }
+        pendingTaps[item] = PendingTap(payload: payload, refineOnly: refineOnly, deadline: deadline)
+        if transport.connected { transport.send(ClientPushDetail(itemRef: item)) }
+    }
+
+    /// No answer in time: open the item's own screen (a decision) or its approval route; a withdrawn item's
+    /// list is already open.
+    private func giveUpWaiting(for item: String) {
+        guard let tap = pendingTaps.removeValue(forKey: item) else { return }
+        guard !tap.refineOnly else { return }
+        if hasWaiting, !isListed(item) {
+            // The primary answered `push_waiting` and the item is not in it.
+            openList(highlighting: item)
+            noteEnded(payload: tap.payload, detail: nil)
+        } else if tap.payload.kind == .approval {
+            approvalTapped = tap.payload
+        } else {
+            tapped = tap.payload
+        }
+    }
+
+    /// A `push_waiting` arrived: a held tap whose item it lists is live.
+    private func settlePendingTaps() {
+        for (item, tap) in pendingTaps where !tap.refineOnly {
+            guard let live = waiting.first(where: { $0.itemRef == item }) else { continue }
+            cancelPending(item)
+            openLive(tap.payload, host: live.host, requestId: live.requestId)
+        }
+    }
+
+    /// The primary answered a `push_detail` the phone asked.
+    private func answer(_ detail: PushDetailWire) {
+        guard let tap = pendingTaps.removeValue(forKey: detail.itemRef) else { return }
+        tap.deadline.cancel()
+        if detail.waiting && !tap.payload.resolved && !tap.refineOnly {
+            openLive(tap.payload, host: detail.host ?? tap.payload.host, requestId: detail.requestId)
+        } else {
+            if !tap.refineOnly { openList(highlighting: detail.itemRef) }
+            noteEnded(payload: tap.payload, detail: detail)
+        }
+    }
+
+    private func openLive(_ payload: PushPayload, host: String, requestId: String?) {
+        switch payload.kind {
+        case .approval:
+            approvalTapped = payload
+        case .decision:
+            if let requestId { decisionTapped = DecisionTap(host: host, requestId: requestId) }
+            else { openList(highlighting: nil) }
+        default:
+            tapped = payload
+        }
+    }
+
     /// Items in `old` that `new` no longer holds are "Just answered" for 10 minutes. The first frame on a
     /// link has nothing to compare with, so it records nothing.
     private func noteDeparted(from old: [PushWaitingItemWire], to new: [PushWaitingItemWire]) {
-        let live = Set(new.map(\.id))
+        let live = Set(new.map(\.itemRef))
         let at = now()
-        for item in old where !live.contains(item.id) && !departed.contains(where: { $0.item.id == item.id }) {
+        for item in old where !live.contains(item.itemRef) && !departed.contains(where: { $0.item.itemRef == item.itemRef }) {
             departed.append(PushDepartedItem(item: item, at: at))
         }
-        departed.removeAll { live.contains($0.item.id) }
+        departed.removeAll { live.contains($0.item.itemRef) }
         prune()
     }
 
@@ -305,24 +434,23 @@ public final class PushModel: ObservableObject {
 
     // MARK: - Pure helpers
 
-    /// Where a tap goes. A payload is stale when it says it withdraws its item, or when the primary has
-    /// answered `push_waiting` and the item is not in it. Before that answer (the primary is out of reach)
-    /// nothing is known to be stale: an approval keeps its own route and the rest open their screens.
+    /// Where a tap goes. A payload is stale when it says it withdraws its item. Otherwise the item is
+    /// live only if a `push_waiting` on the current link lists it; for any other Approval or decision the
+    /// primary is asked (`.ask`): the phone's old list proves nothing about an item that is new.
     nonisolated public static func route(for payload: PushPayload, waiting: [PushWaitingItemWire],
                                          hasWaiting: Bool) -> TapRoute {
-        let item = waiting.first { $0.itemRef == payload.item }
-        let stale = payload.resolved || (hasWaiting && item == nil)
+        let item = hasWaiting ? waiting.first { $0.itemRef == payload.item } : nil
         switch payload.kind {
         case .summary:
             return .list(highlight: nil)
         case .mother, .review:
             return .itemSheet
-        case .approval:
-            return stale && (payload.resolved || hasWaiting) ? .list(highlight: payload.item) : .approval
-        case .decision:
-            if stale { return .list(highlight: payload.item) }
-            if let item, let requestId = item.requestId { return .decision(host: item.host, requestId: requestId) }
-            return item == nil ? .itemSheet : .list(highlight: nil)
+        case .approval, .decision:
+            if payload.resolved { return .list(highlight: payload.item) }
+            guard let item else { return .ask }
+            if payload.kind == .approval { return .approval }
+            if let requestId = item.requestId { return .decision(host: item.host, requestId: requestId) }
+            return .list(highlight: nil)
         }
     }
 

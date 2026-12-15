@@ -14,6 +14,9 @@
 import XCTest
 @testable import NostromoKit
 
+/// An ending line as the list draws it: `prefix` then the host or device name, forced left to right.
+func named(_ prefix: String, _ name: String) -> String { prefix + ApprovalBidi.forced(name) }
+
 final class WaitingListTests: XCTestCase {
 
     // MARK: Fixtures
@@ -248,17 +251,17 @@ final class WaitingListTests: XCTestCase {
 
     func testAnAnswerAtTheMacSaysWhichMac() throws {
         let wire = ended(.answered, host: "tokyo", at: t0)
-        XCTAssertEqual(try line(for: decision("d", host: "tokyo"), ended: wire), "Answered on tokyo")
+        XCTAssertEqual(try line(for: decision("d", host: "tokyo"), ended: wire), named("Answered on ", "tokyo"))
     }
 
     func testAnAnswerFromAnotherDeviceSaysWhichDevice() throws {
         let wire = ended(.answered, device: "Ada's iPad", at: t0)
-        XCTAssertEqual(try line(for: decision("d"), ended: wire), "Answered from Ada's iPad")
+        XCTAssertEqual(try line(for: decision("d"), ended: wire), named("Answered from ", "Ada's iPad"))
     }
 
     func testAnAnswerThatNamesNeitherMacNorDeviceSaysTheItemsHost() throws {
         XCTAssertEqual(try line(for: decision("d", host: "tokyo"), ended: ended(.answered, at: t0)),
-                       "Answered on tokyo")
+                       named("Answered on ", "tokyo"))
     }
 
     func testATimeoutAndACancellationSayTheyWereNotAnswered() throws {
@@ -268,18 +271,18 @@ final class WaitingListTests: XCTestCase {
 
     func testADismissalSaysWhoDismissedIt() throws {
         XCTAssertEqual(try line(for: decision("d", host: "tokyo"), ended: ended(.dismissed, host: "tokyo", at: t0)),
-                       "Dismissed on tokyo")
+                       named("Dismissed on ", "tokyo"))
         XCTAssertEqual(try line(for: decision("d"), ended: ended(.dismissed, device: "Ada's iPad", at: t0)),
-                       "Dismissed from Ada's iPad")
+                       named("Dismissed from ", "Ada's iPad"))
     }
 
     func testAnApprovalTheSessionAnsweredItselfSaysItEndedOnItsHost() throws {
         let wire = ended(.ended, host: "sendai", at: t0)
-        XCTAssertEqual(try line(for: approval("a", host: "sendai"), ended: wire), "Ended on sendai")
+        XCTAssertEqual(try line(for: approval("a", host: "sendai"), ended: wire), named("Ended on ", "sendai"))
     }
 
     func testAnApprovalWithNoInformationSaysItEndedOnItsHost() throws {
-        XCTAssertEqual(try line(for: approval("a", host: "sendai")), "Ended on sendai")
+        XCTAssertEqual(try line(for: approval("a", host: "sendai")), named("Ended on ", "sendai"))
     }
 
     func testAnythingElseWithNoInformationSaysItIsNoLongerWaiting() throws {
@@ -293,8 +296,8 @@ final class WaitingListTests: XCTestCase {
         let display = WaitingList.Display(decisionEnding: { $0 == "req-d" ? record : nil })
         // Even against what the primary's own `push_detail` said, the host's `decision_resolved` is the word.
         let contradicting = ended(.timedOut, at: t0)
-        XCTAssertEqual(try line(for: decision("d"), ended: contradicting, display: display), "Answered from Ada's iPad")
-        XCTAssertEqual(try line(for: decision("d"), display: display), "Answered from Ada's iPad")
+        XCTAssertEqual(try line(for: decision("d"), ended: contradicting, display: display), named("Answered from ", "Ada's iPad"))
+        XCTAssertEqual(try line(for: decision("d"), display: display), named("Answered from ", "Ada's iPad"))
     }
 
     func testAHostsEndingOfADecisionIsPhrasedForEveryWayItEnds() throws {
@@ -302,10 +305,10 @@ final class WaitingListTests: XCTestCase {
             let record = DecisionEndingRecord(kind: kind, at: t0)
             return try line(for: decision("d", host: "tokyo"), display: .init(decisionEnding: { _ in record }))
         }
-        XCTAssertEqual(try phrase(.answered(byDevice: nil)), "Answered on tokyo")
-        XCTAssertEqual(try phrase(.answered(byDevice: "Ada's iPad")), "Answered from Ada's iPad")
-        XCTAssertEqual(try phrase(.dismissed(byDevice: nil)), "Dismissed on tokyo")
-        XCTAssertEqual(try phrase(.dismissed(byDevice: "Ada's iPad")), "Dismissed from Ada's iPad")
+        XCTAssertEqual(try phrase(.answered(byDevice: nil)), named("Answered on ", "tokyo"))
+        XCTAssertEqual(try phrase(.answered(byDevice: "Ada's iPad")), named("Answered from ", "Ada's iPad"))
+        XCTAssertEqual(try phrase(.dismissed(byDevice: nil)), named("Dismissed on ", "tokyo"))
+        XCTAssertEqual(try phrase(.dismissed(byDevice: "Ada's iPad")), named("Dismissed from ", "Ada's iPad"))
         XCTAssertEqual(try phrase(.timedOut), "Timed out")
         XCTAssertEqual(try phrase(.cancelled), "Cancelled")
     }
@@ -370,5 +373,61 @@ final class WaitingListTests: XCTestCase {
         XCTAssertEqual(row.age(now: at(120)), "2 min ago")
         XCTAssertEqual(row.timeLeft(now: at(120)), "8 min left")
         XCTAssertEqual(row.timeLeft(now: at(600)), "Timing out")
+    }
+
+    // MARK: - Just answered is keyed on the item, not on the row's id
+
+    func testAnItemLiveUnderARequestIdIsNotAlsoJustAnsweredUnderTheSameItemRefWithout() {
+        // A departed entry built from a notification has no request id yet; the live row has one.
+        let early = PushWaitingItemWire(itemRef: "dec-new", kind: .decision, host: "tokyo", ref: nil)
+        let live = decision("dec-new", requestId: "req-new")
+        XCTAssertNotEqual(early.id, live.id, "the row ids differ, the item is the same")
+        let list = WaitingList.make(waiting: [live], departed: [left(early, at: t0)], now: at(30))
+        XCTAssertEqual(list.answerHere.map(\.itemRef), ["dec-new"])
+        XCTAssertTrue(list.ended.isEmpty, "live and ended at once")
+    }
+
+    func testTwoEndedEntriesForOneItemShowOnce() {
+        let a = PushWaitingItemWire(itemRef: "d", kind: .decision, host: "tokyo", ref: nil)
+        let b = decision("d", requestId: "req-d")
+        let list = WaitingList.make(waiting: [], departed: [left(a, at: t0), left(b, at: at(5))], now: at(30))
+        XCTAssertEqual(list.ended.map(\.itemRef), ["d"])
+    }
+
+    // MARK: - A hostile host or device name is drawn as plain text
+
+    func testAnEndingLineDropsControlAndBidiCharactersFromANameAndForcesItLeftToRight() throws {
+        let hostile = "ev\u{202E}il\u{0007}\u{2066}box"
+        let wire = ended(.answered, device: hostile, at: t0)
+        let how = try line(for: decision("d"), ended: wire)
+        XCTAssertEqual(how, "Answered from " + ApprovalBidi.forced("evilbox"))
+        let onHost = try line(for: decision("d"), ended: ended(.ended, host: hostile, at: t0))
+        XCTAssertEqual(onHost, "Ended on " + ApprovalBidi.forced("evilbox"))
+        let approvalHost = try line(for: approval("a", host: hostile))
+        XCTAssertEqual(approvalHost, "Ended on " + ApprovalBidi.forced("evilbox"))
+    }
+
+    func testAnEndingLineNeverCarriesAnOverlongNameOrAnEmptyOne() throws {
+        let long = String(repeating: "x", count: 200)
+        XCTAssertEqual(try line(for: decision("d"), ended: ended(.answered, device: long, host: "tokyo", at: t0)),
+                       named("Answered on ", "tokyo"), "an unreadable device name falls back to the host")
+        XCTAssertEqual(try line(for: decision("d", host: long), ended: ended(.answered, at: t0)),
+                       "Answered on your Mac")
+    }
+
+    // MARK: - What a tap on a row opens
+
+    func testADecisionRowWithARequestIdOpensItsCardAndAnApprovalRowItsSession() throws {
+        let list = WaitingList.make(waiting: [decision("d", host: "tokyo", requestId: "r1"), approval("a")],
+                                    departed: [], now: t0)
+        XCTAssertEqual(try XCTUnwrap(list.answerHere.first { $0.itemRef == "d" }).target,
+                       .decision(host: "tokyo", requestId: "r1"))
+        XCTAssertEqual(try XCTUnwrap(list.answerHere.first { $0.itemRef == "a" }).target, .approval)
+    }
+
+    func testADecisionRowWithoutARequestIdOpensNothingAndIsNeverTakenForAnApproval() throws {
+        let item = PushWaitingItemWire(itemRef: "d", kind: .decision, host: "tokyo", ref: nil, mayAnswer: true)
+        let row = try XCTUnwrap(WaitingList.make(waiting: [item], departed: [], now: t0).answerHere.first)
+        XCTAssertEqual(row.target, .nothing)
     }
 }

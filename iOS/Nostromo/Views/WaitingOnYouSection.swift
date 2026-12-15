@@ -24,12 +24,12 @@ struct WaitingOnYouSection: View {
             if list.count > 0 || !list.ended.isEmpty {
                 if !list.answerHere.isEmpty {
                     Section {
-                        ForEach(list.answerHere) { row in answerRow(row, now: context.date) }
+                        ForEach(list.answerHere) { row in answerRow(row, now: context.date).listRowBackground(mark(row.itemRef)) }
                     } header: { header("You can answer here", list.answerHere.count, isFirst: true) }
                 }
                 if !list.needsMac.isEmpty {
                     Section {
-                        ForEach(list.needsMac) { row in rowLabel(row, now: context.date) }
+                        ForEach(list.needsMac) { row in rowLabel(row, now: context.date).listRowBackground(mark(row.itemRef)) }
                     } header: { header("Needs your Mac", list.needsMac.count, isFirst: list.answerHere.isEmpty) }
                 }
                 if !list.ended.isEmpty {
@@ -41,6 +41,11 @@ struct WaitingOnYouSection: View {
         }
     }
 
+    /// The tint of the row a tapped notification named, live or ended.
+    private func mark(_ itemRef: String) -> Color? {
+        push.highlighted == itemRef ? Color.accentColor.opacity(0.15) : nil
+    }
+
     private func header(_ title: String, _ count: Int, isFirst: Bool) -> some View {
         Text(isFirst ? "Waiting on you · \(title) \(count)" : "\(title) \(count)")
             .accessibilityLabel("\(title), \(count)")
@@ -50,11 +55,14 @@ struct WaitingOnYouSection: View {
     @ViewBuilder
     private func answerRow(_ row: WaitingList.Row, now: Date) -> some View {
         Button {
-            if row.kind == .decision, let requestId = row.requestId {
-                session.openDecision(host: row.host, requestId: requestId)
-            } else {
+            switch row.target {
+            case .decision(let host, let requestId):
+                session.openDecision(host: host, requestId: requestId)
+            case .approval:
                 let payload = PushPayload(item: row.itemRef, kind: .approval, host: row.host)
                 Task { await session.routeApproval(payload) }
+            case .nothing:
+                break
             }
         } label: { rowLabel(row, now: now) }
         .buttonStyle(.plain)
@@ -79,7 +87,7 @@ struct WaitingOnYouSection: View {
             Text(item.how).font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .listRowBackground(push.highlighted == item.itemRef ? Color.accentColor.opacity(0.15) : nil)
+        .listRowBackground(mark(item.itemRef))
         .accessibilityElement(children: .combine)
     }
 }

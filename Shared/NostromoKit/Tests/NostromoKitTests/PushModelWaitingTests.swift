@@ -85,10 +85,12 @@ final class PushModelWaitingTests: XCTestCase {
 
     private let clock = TestClock(t0)
 
-    private func make() async -> (PushModel, WaitingTransport) {
+    private func make(detailTimeout: TimeInterval = 60, highlightDuration: TimeInterval = 60)
+        async -> (PushModel, WaitingTransport) {
         let transport = WaitingTransport()
         let clock = self.clock
-        let model = PushModel(transport: transport, reconcileTimeout: 5, now: { clock.now })
+        let model = PushModel(transport: transport, reconcileTimeout: 5, detailTimeout: detailTimeout,
+                              highlightDuration: highlightDuration, now: { clock.now })
         await letMainLoopTurn()
         return (model, transport)
     }
@@ -96,6 +98,28 @@ final class PushModelWaitingTests: XCTestCase {
     private func deliver(_ items: [PushWaitingItemWire], badge: Int? = nil, via transport: WaitingTransport) async {
         transport.frames.send(HostedServerMsg(host: nil, msg: .pushWaiting(items: items, badge: badge ?? items.count)))
         await letMainLoopTurn()
+    }
+
+    /// The primary's `push_detail` answer, as the link delivers it.
+    private func answer(_ detail: PushDetailWire, via transport: WaitingTransport) async {
+        transport.frames.send(HostedServerMsg(host: nil, msg: .pushDetail(detail)))
+        await letMainLoopTurn()
+    }
+
+    private func connect(_ transport: WaitingTransport) async {
+        transport.connectedSubject.send(true)
+        await letMainLoopTurn()
+    }
+
+    private func disconnect(_ transport: WaitingTransport) async {
+        transport.connectedSubject.send(false)
+        await letMainLoopTurn()
+    }
+
+    private func detailQuestions(_ transport: WaitingTransport) -> [String] {
+        transport.sent.compactMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any]) }
+            .filter { $0["type"] as? String == "push_detail" }
+            .compactMap { $0["item_ref"] as? String }
     }
 
     private func list(_ model: PushModel, after seconds: TimeInterval = 0) -> WaitingList {
@@ -208,7 +232,7 @@ final class PushModelWaitingTests: XCTestCase {
 
         let shown = list(model).ended
         XCTAssertEqual(shown.map(\.itemRef), ["dec-9"])
-        XCTAssertEqual(shown.first?.how, "Answered from Ada's iPad")
+        XCTAssertEqual(shown.first?.how, named("Answered from ", "Ada's iPad"))
         XCTAssertEqual(shown.first?.host, "tokyo")
     }
 
@@ -264,16 +288,17 @@ final class PushModelWaitingTests: XCTestCase {
                                        waiting: [waitingDecision], hasWaiting: true),
                        .list(highlight: "dec-1"))
         // Answered elsewhere: the primary answered and the item is not in it.
-        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"), waiting: [], hasWaiting: true),
-                       .list(highlight: "dec-1"))
-        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"),
-                                       waiting: [approvalItem()], hasWaiting: true),
-                       .list(highlight: "dec-1"))
     }
 
-    func testADecisionBeforeThePrimaryHasAnsweredOpensItsOwnScreen() {
-        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"), waiting: [], hasWaiting: false),
-                       .itemSheet)
+    func testADecisionTheLinkDoesNotListIsAskedAboutNeverAssumedStale() {
+        // Not in the primary's answer, or no answer on this link yet (the phone's list may be old).
+        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"), waiting: [], hasWaiting: true), .ask)
+        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"),
+                                       waiting: [approvalItem()], hasWaiting: true), .ask)
+        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"), waiting: [], hasWaiting: false), .ask)
+        XCTAssertEqual(PushModel.route(for: payload(.decision, item: "dec-1"),
+                                       waiting: [waitingDecision], hasWaiting: false), .ask,
+                       "an old list from a link that dropped is not the primary's word")
     }
 
     func testAFreshApprovalOpensItsSessionCard() {
@@ -287,13 +312,13 @@ final class PushModelWaitingTests: XCTestCase {
         XCTAssertEqual(PushModel.route(for: payload(.approval, item: "app-1", host: "sendai", resolved: true),
                                        waiting: [], hasWaiting: false), .list(highlight: "app-1"),
                        "a withdrawal is stale however the link is")
-        XCTAssertEqual(PushModel.route(for: payload(.approval, item: "app-1", host: "sendai"),
-                                       waiting: [], hasWaiting: true), .list(highlight: "app-1"))
     }
 
-    func testAnApprovalBeforeThePrimaryHasAnsweredKeepsItsOwnRoute() {
-        XCTAssertEqual(PushModel.route(for: payload(.approval, item: "app-1", host: "sendai"),
-                                       waiting: [], hasWaiting: false), .approval)
+    func testAnApprovalTheLinkDoesNotListIsAskedAbout() {
+        for hasWaiting in [true, false] {
+            XCTAssertEqual(PushModel.route(for: payload(.approval, item: "app-1", host: "sendai"),
+                                           waiting: [], hasWaiting: hasWaiting), .ask, "reconciled \(hasWaiting)")
+        }
     }
 
     func testAMotherJobAndAReviewAlwaysOpenTheirOwnScreen() {
@@ -364,51 +389,250 @@ final class PushModelWaitingTests: XCTestCase {
         XCTAssertTrue(untouched(model, except: "sheet"))
     }
 
-    func testTappingAStaleDecisionOpensTheListAndHoldsTheItemUnderJustAnswered() async {
+    func testTappingADecisionTheListDoesNotHoldAsksThePrimaryAndOpensNothingYet() async {
         let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        model.tap(payload(.decision, item: "dec-1", host: "tokyo"))
+        XCTAssertEqual(detailQuestions(transport), ["dec-1"])
+        XCTAssertTrue(untouched(model, except: "none"), "nothing opens until the primary answers")
+        XCTAssertTrue(model.departed.isEmpty)
+    }
+
+    func testAStaleDecisionTheDaemonSaysEndedOpensTheListWithHowItEnded() async {
+        let (model, transport) = await make()
+        await connect(transport)
         await deliver([], via: transport)   // the primary answered: nothing waits
         model.tap(payload(.decision, item: "dec-1", host: "tokyo"))
+        let ended = PushEndedWire(how: .answered, byDevice: "Ada's iPad", at: clock.now.addingTimeInterval(-20))
+        await answer(PushDetailWire(itemRef: "dec-1", waiting: false, text: nil, host: "tokyo",
+                                    requestId: "req-1", ended: ended), via: transport)
 
         XCTAssertTrue(model.listRequested)
         XCTAssertEqual(model.highlighted, "dec-1")
-        XCTAssertEqual(model.departed.map(\.item.itemRef), ["dec-1"])
-        XCTAssertEqual(model.departed.first?.item.host, "tokyo")
-        XCTAssertEqual(list(model, after: 1).ended.map(\.itemRef), ["dec-1"])
         XCTAssertNil(model.decisionTapped, "a stale decision opens no card")
         XCTAssertNil(model.tapped)
-        XCTAssertNil(model.approvalTapped)
+        XCTAssertEqual(list(model).ended.map(\.itemRef), ["dec-1"])
+        XCTAssertEqual(list(model).ended.first?.how, named("Answered from ", "Ada's iPad"),
+                       "how it ended is the daemon's word, from push_detail.ended")
+        XCTAssertEqual(list(model).ended.first?.host, "tokyo")
     }
 
-    func testTappingAStaleApprovalOpensTheListAndHoldsTheItemUnderJustAnswered() async {
+    func testADecisionTheDaemonSaysEndedWithoutSayingHowIsJustNoLongerWaiting() async {
         let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        model.tap(payload(.decision, item: "dec-1", host: "tokyo"))
+        await answer(PushDetailWire(itemRef: "dec-1", waiting: false, text: nil, host: nil), via: transport)
+        XCTAssertTrue(model.listRequested)
+        XCTAssertEqual(list(model).ended.first?.how, "No longer waiting")
+    }
+
+    func testAStaleApprovalTheDaemonSaysEndedOpensTheListWithHowItEnded() async {
+        let (model, transport) = await make()
+        await connect(transport)
         await deliver([], via: transport)
         model.tap(payload(.approval, item: "app-1", host: "sendai"))
+        XCTAssertNil(model.approvalTapped)
+        let ended = PushEndedWire(how: .timedOut, at: clock.now.addingTimeInterval(-5))
+        await answer(PushDetailWire(itemRef: "app-1", waiting: false, text: nil, host: "sendai", ended: ended),
+                     via: transport)
 
         XCTAssertTrue(model.listRequested)
         XCTAssertEqual(model.highlighted, "app-1")
-        XCTAssertEqual(model.departed.map(\.item.itemRef), ["app-1"])
         XCTAssertNil(model.approvalTapped, "a stale approval opens no card")
-        XCTAssertEqual(list(model, after: 1).ended.first?.how, "Ended on sendai")
+        XCTAssertEqual(list(model).ended.first?.how, "Timed out")
     }
 
-    func testTappingAWithdrawalAsksForTheListEvenIfThePrimaryStillListsTheItem() async {
+    func testADecisionTheDaemonSaysStillWaitsOpensItsCard() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        model.tap(payload(.decision, item: "dec-new", host: "tokyo"))
+        await answer(PushDetailWire(itemRef: "dec-new", waiting: true, text: nil, host: "tokyo",
+                                    mayAnswer: true, requestId: "req-new"), via: transport)
+        XCTAssertEqual(model.decisionTapped, PushModel.DecisionTap(host: "tokyo", requestId: "req-new"))
+        XCTAssertFalse(model.listRequested)
+        XCTAssertTrue(model.departed.isEmpty)
+    }
+
+    func testAnApprovalTheDaemonSaysStillWaitsRoutesThroughTheApprovalRoute() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        let tapped = payload(.approval, item: "app-new", host: "sendai")
+        model.tap(tapped)
+        await answer(PushDetailWire(itemRef: "app-new", waiting: true, text: nil, host: "sendai", mayAnswer: true),
+                     via: transport)
+        XCTAssertEqual(model.approvalTapped, tapped)
+        XCTAssertFalse(model.listRequested)
+        XCTAssertTrue(model.departed.isEmpty)
+    }
+
+    // The reported case: a notification for a NEW decision, tapped after the app sat in the background.
+
+    func testANewDecisionTappedAfterTheLinkDroppedOpensItsCardAndLeavesNoFalseEntry() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)       // the last list the phone saw: empty
+        await disconnect(transport)             // the app goes to the background
+        XCTAssertFalse(model.hasWaiting, "the old list is not the primary's word on a new link")
+
+        model.tap(payload(.decision, item: "dec-new", host: "tokyo"))   // a notification that arrived since
+        XCTAssertTrue(model.departed.isEmpty, "a new item is not assumed to be stale")
+        XCTAssertFalse(model.listRequested)
+
+        await connect(transport)                // the app comes back
+        XCTAssertEqual(detailQuestions(transport), ["dec-new"], "the primary is asked on the new link")
+        await deliver([decisionItem("dec-new", host: "tokyo", requestId: "req-new")], via: transport)
+
+        XCTAssertEqual(model.decisionTapped, PushModel.DecisionTap(host: "tokyo", requestId: "req-new"))
+        XCTAssertFalse(model.listRequested)
+        XCTAssertNil(model.tapped)
+        XCTAssertTrue(model.departed.isEmpty)
+        let shown = list(model)
+        XCTAssertTrue(shown.ended.isEmpty, "no \"Just answered\" entry")
+        XCTAssertEqual(shown.answerHere.map(\.itemRef), ["dec-new"], "the item appears once")
+    }
+
+    func testANewDecisionTappedAfterTheLinkDroppedIsAlsoSettledByTheDaemonsAnswer() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        await disconnect(transport)
+        model.tap(payload(.decision, item: "dec-new", host: "tokyo"))
+        await connect(transport)
+        await answer(PushDetailWire(itemRef: "dec-new", waiting: true, text: nil, host: "tokyo",
+                                    mayAnswer: true, requestId: "req-new"), via: transport)
+        await deliver([decisionItem("dec-new", host: "tokyo", requestId: "req-new")], via: transport)
+        XCTAssertEqual(model.decisionTapped, PushModel.DecisionTap(host: "tokyo", requestId: "req-new"))
+        XCTAssertTrue(list(model).ended.isEmpty)
+        XCTAssertEqual(list(model).answerHere.count, 1)
+    }
+
+    func testANewApprovalTappedAfterTheLinkDroppedRoutesThroughTheApprovalRouteAndLeavesNoFalseEntry() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        await disconnect(transport)
+        let tapped = payload(.approval, item: "app-new", host: "sendai")
+        model.tap(tapped)
+        XCTAssertTrue(model.departed.isEmpty)
+
+        await connect(transport)
+        await deliver([PushWaitingItemWire(itemRef: "app-new", kind: .approval, host: "sendai", ref: nil,
+                                           mayAnswer: true, tag: "claudia-7f3a9c")], via: transport)
+
+        XCTAssertEqual(model.approvalTapped, tapped)
+        XCTAssertFalse(model.listRequested)
+        XCTAssertTrue(model.departed.isEmpty)
+        XCTAssertTrue(list(model).ended.isEmpty)
+        XCTAssertEqual(list(model).answerHere.map(\.itemRef), ["app-new"])
+    }
+
+    func testAColdLaunchTapOnADecisionBeforeTheFirstPushWaitingOpensItsCardNotTheReadOnlyScreen() async {
+        let (model, transport) = await make()
+        model.tap(payload(.decision, item: "dec-1", host: "tokyo"))     // the app was launched by the tap
+        XCTAssertNil(model.tapped, "never the read-only item screen")
+        XCTAssertTrue(model.departed.isEmpty)
+
+        await connect(transport)
+        XCTAssertEqual(detailQuestions(transport), ["dec-1"])
+        await answer(PushDetailWire(itemRef: "dec-1", waiting: true, text: nil, host: "tokyo",
+                                    mayAnswer: true, requestId: "req-1"), via: transport)
+
+        XCTAssertEqual(model.decisionTapped, PushModel.DecisionTap(host: "tokyo", requestId: "req-1"))
+        XCTAssertNil(model.tapped)
+        XCTAssertFalse(model.listRequested)
+    }
+
+    func testAColdLaunchTapOnAnApprovalWaitsForThePrimaryToo() async {
+        let (model, transport) = await make()
+        let tapped = payload(.approval, item: "app-1", host: "sendai")
+        model.tap(tapped)
+        XCTAssertNil(model.approvalTapped)
+        await connect(transport)
+        await answer(PushDetailWire(itemRef: "app-1", waiting: true, text: nil, host: "sendai", mayAnswer: true),
+                     via: transport)
+        XCTAssertEqual(model.approvalTapped, tapped)
+    }
+
+    func testWhenThePrimaryNeverAnswersADecisionOpensItsOwnScreenAndAnApprovalItsRoute() async {
+        let (model, transport) = await make(detailTimeout: 0.05)
+        await connect(transport)
+        await deliver([], via: transport)
+        await disconnect(transport)
+        let decision = payload(.decision, item: "dec-1", host: "tokyo")
+        let approval = payload(.approval, item: "app-1", host: "sendai")
+        model.tap(decision)
+        model.tap(approval)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        await letMainLoopTurn()
+        XCTAssertEqual(model.tapped, decision)
+        XCTAssertEqual(model.approvalTapped, approval)
+        XCTAssertTrue(model.departed.isEmpty, "unreachable is not the same as ended")
+        XCTAssertFalse(model.listRequested)
+    }
+
+    func testWhenThePrimaryAnsweredPushWaitingAndNeverAnswersPushDetailTheItemIsNoLongerWaiting() async {
+        let (model, transport) = await make(detailTimeout: 0.05)
+        await connect(transport)
+        await deliver([], via: transport)
+        model.tap(payload(.decision, item: "dec-1", host: "tokyo"))
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        await letMainLoopTurn()
+        XCTAssertTrue(model.listRequested)
+        XCTAssertEqual(list(model).ended.first?.how, "No longer waiting")
+    }
+
+    func testAnAnswerForAnItemNobodyTappedChangesNothing() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        await answer(PushDetailWire(itemRef: "x", waiting: false, text: nil, host: "tokyo"), via: transport)
+        XCTAssertTrue(untouched(model, except: "none"))
+        XCTAssertTrue(model.departed.isEmpty)
+    }
+
+    func testTappingAWithdrawalOfAnItemThePrimaryStillListsHighlightsTheLiveRow() async {
         let (model, transport) = await make()
         await deliver([approvalItem()], via: transport)
         model.tap(payload(.approval, item: "app-1", host: "sendai", resolved: true))
         XCTAssertTrue(model.listRequested)
         XCTAssertEqual(model.highlighted, "app-1")
         XCTAssertNil(model.approvalTapped)
-        XCTAssertEqual(list(model).count, 1, "it is still waiting as far as the primary says")
+        XCTAssertTrue(model.departed.isEmpty, "it is still waiting: no \"Just answered\" entry")
+        let shown = list(model)
+        XCTAssertEqual(shown.count, 1)
+        XCTAssertTrue(shown.answerHere.map(\.itemRef).contains(model.highlighted ?? ""),
+                      "the highlight points at a row that is on screen")
+    }
+
+    func testTappingAWithdrawalOfAnItemThePrimaryNoLongerListsOpensTheListAndLearnsHowItEnded() async {
+        let (model, transport) = await make()
+        await connect(transport)
+        await deliver([], via: transport)
+        model.tap(payload(.decision, item: "dec-1", host: "tokyo", resolved: true))
+        XCTAssertTrue(model.listRequested)
+        XCTAssertEqual(model.highlighted, "dec-1")
+        XCTAssertEqual(list(model).ended.first?.how, "No longer waiting")
+        let ended = PushEndedWire(how: .cancelled, at: clock.now.addingTimeInterval(-3))
+        await answer(PushDetailWire(itemRef: "dec-1", waiting: false, text: nil, host: "tokyo", ended: ended),
+                     via: transport)
+        XCTAssertEqual(list(model).ended.map(\.itemRef), ["dec-1"])
+        XCTAssertEqual(list(model).ended.first?.how, "Cancelled")
     }
 
     func testTappingAStaleItemTheListAlreadyHeldDoesNotDuplicateItOrLoseItsText() async {
         let (model, transport) = await make()
+        await connect(transport)
         await deliver([decisionItem()], via: transport)
         await deliver([], via: transport)
         let leftAt = clock.now
         clock.advance(120)
 
         model.tap(payload(.decision, item: "dec-1", host: "tokyo"))
+        await answer(PushDetailWire(itemRef: "dec-1", waiting: false, text: nil, host: "tokyo"), via: transport)
 
         XCTAssertEqual(model.departed.count, 1)
         XCTAssertEqual(model.departed.first?.at, leftAt, "it left when the primary said so, not when it was tapped")
@@ -416,18 +640,38 @@ final class PushModelWaitingTests: XCTestCase {
         XCTAssertEqual(model.highlighted, "dec-1")
     }
 
-    func testBeforeThePrimaryAnswersADecisionTapOpensItsScreenAndAnApprovalItsCard() async {
-        let (model, _) = await make()
-        let decision = payload(.decision, item: "dec-1", host: "tokyo")
-        model.tap(decision)
-        XCTAssertEqual(model.tapped, decision)
-        XCTAssertFalse(model.listRequested)
-        XCTAssertTrue(model.departed.isEmpty, "nothing is known to be stale yet")
+    func testTheHighlightClearsItselfAndAtTheNextTap() async {
+        let (model, transport) = await make(highlightDuration: 0.05)
+        await deliver([approvalItem()], via: transport)
+        model.tap(payload(.approval, item: "app-1", host: "sendai", resolved: true))
+        XCTAssertEqual(model.highlighted, "app-1")
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        await letMainLoopTurn()
+        XCTAssertNil(model.highlighted)
 
-        model.tapped = nil
-        let approval = payload(.approval, item: "app-1", host: "sendai")
-        model.tap(approval)
-        XCTAssertEqual(model.approvalTapped, approval)
-        XCTAssertNil(model.tapped)
+        let (other, otherTransport) = await make()
+        await deliver([approvalItem()], via: otherTransport)
+        other.tap(payload(.approval, item: "app-1", host: "sendai", resolved: true))
+        other.tap(payload(.summary, item: "summary", host: "all"))
+        XCTAssertNil(other.highlighted, "the next interaction clears it")
+    }
+
+    // MARK: - Items beyond the kinds this build knows
+
+    func testAFrameWithAnUnknownKindGivesAListCountEqualToTheBadge() async {
+        let (model, transport) = await make()
+        let frame = (try? JSONSerialization.data(withJSONObject: [
+            "type": "push_waiting", "badge": 2, "items": [
+                ["item_ref": "d1", "kind": "decision", "host": "tokyo", "may_answer": true, "request_id": "r1"],
+                ["item_ref": "n1", "kind": "somethingnew", "host": "tokyo"],
+            ],
+        ] as [String: Any])) ?? Data()
+        guard case .pushWaiting(let items, let badge)? = ServerMsg.decodePushFrame(type_: "push_waiting", data: frame) else {
+            return XCTFail("push_waiting did not decode")
+        }
+        await deliver(items, badge: badge, via: transport)
+        XCTAssertEqual(model.badge, 2)
+        XCTAssertEqual(list(model).count, model.badge)
+        XCTAssertEqual(TabBadges.queue(waiting: model.waiting), model.badge)
     }
 }

@@ -49,6 +49,22 @@ public struct WaitingList: Equatable {
         /// `Answer it on tokyo` for a row that stays on its Mac; `nil` for one answered here.
         public let footnote: String?
 
+        /// What a tap on an "answer here" row opens. A decision whose request id has not arrived has no card
+        /// to open, so it opens nothing (the list is already on screen); it is never taken for an approval.
+        public enum Target: Equatable, Sendable {
+            case decision(host: String, requestId: String)
+            case approval
+            case nothing
+        }
+
+        public var target: Target {
+            switch kind {
+            case .decision: return requestId.map { .decision(host: host, requestId: $0) } ?? .nothing
+            case .approval: return .approval
+            case .mother, .review: return .nothing
+            }
+        }
+
         /// `5 min ago`; `nil` when the primary sent no start time.
         public func age(now: Date) -> String? {
             since.map { WaitingList.ageText(since: $0, now: now) }
@@ -105,9 +121,9 @@ public struct WaitingList: Equatable {
     public static func make(waiting: [PushWaitingItemWire], departed: [PushDepartedItem],
                             display: Display = Display(), now: Date) -> WaitingList {
         let rows: [Row] = waiting.map { row(for: $0, display: display) }.sorted(by: newestFirst)
-        let live = Set(waiting.map(\.id))
+        let live = Set(waiting.map(\.itemRef))
         var entries: [Ended] = []
-        for gone in departed where !live.contains(gone.item.id) {
+        for gone in departed where !live.contains(gone.item.itemRef) {
             let entry = ended(for: gone, display: display)
             if now.timeIntervalSince(entry.at) < endedRetention { entries.append(entry) }
         }
@@ -149,8 +165,9 @@ public struct WaitingList: Equatable {
         }
     }
 
-    private static func kindWord(_ kind: PushKindWire) -> String {
-        switch kind {
+    private static func kindWord(_ item: PushWaitingItemWire) -> String {
+        if item.isGeneric { return "Needs your Mac" }
+        switch item.kind {
         case .mother: return "Mother job"
         case .decision: return "Decision"
         case .review: return "Review"
@@ -167,15 +184,15 @@ public struct WaitingList: Equatable {
         case .mother, .review:
             break
         }
-        return item.ref ?? kindWord(item.kind)
+        return item.ref ?? kindWord(item)
     }
 
     private static func row(for item: PushWaitingItemWire, display: Display) -> Row {
-        let answerHere = item.mayAnswer && (item.kind == .decision || item.kind == .approval)
+        let answerHere = !item.isGeneric && item.mayAnswer && (item.kind == .decision || item.kind == .approval)
         let footnote: String?
         if answerHere {
             footnote = nil
-        } else if item.kind == .review {
+        } else if item.kind == .review && !item.isGeneric {
             footnote = "Review it in the Perri tab"
         } else {
             footnote = ReasonPhrases.answerOn(host: item.host, primaryAddress: display.primaryAddress)
@@ -196,16 +213,25 @@ public struct WaitingList: Equatable {
             at = wire.at
             how = line(for: wire, host: item.host)
         } else {
-            how = item.kind == .approval ? "Ended on \(item.host)" : "No longer waiting"
+            how = item.kind == .approval ? "Ended on \(name(item.host) ?? "your Mac")" : "No longer waiting"
         }
-        return Ended(id: item.id, itemRef: item.itemRef, kind: item.kind, host: item.host,
+        return Ended(id: item.itemRef, itemRef: item.itemRef, kind: item.kind, host: item.host,
                      title: title(for: item, display: display), how: how, at: at)
+    }
+
+    /// A host or device name as a sentence carries it (`ReasonPhrases.hostText`): control and bidi characters
+    /// dropped, forced left to right; `nil` for none, an empty one or an over-long one.
+    private static func name(_ raw: String?) -> String? { ReasonPhrases.hostText(raw) }
+
+    private static func answered(device: String?, place: String, verb: String) -> String {
+        if let device = name(device) { return "\(verb) from \(device)" }
+        return "\(verb) on \(name(place) ?? "your Mac")"
     }
 
     private static func line(for record: DecisionEndingRecord, host: String) -> String {
         switch record.kind {
-        case .answered(let device): return device.map { "Answered from \($0)" } ?? "Answered on \(host)"
-        case .dismissed(let device): return device.map { "Dismissed from \($0)" } ?? "Dismissed on \(host)"
+        case .answered(let device): return answered(device: device, place: host, verb: "Answered")
+        case .dismissed(let device): return answered(device: device, place: host, verb: "Dismissed")
         case .timedOut: return "Timed out"
         case .cancelled: return "Cancelled"
         }
@@ -214,11 +240,11 @@ public struct WaitingList: Equatable {
     private static func line(for wire: PushEndedWire, host: String) -> String {
         let place = wire.byHost ?? host
         switch wire.how {
-        case .answered: return wire.byDevice.map { "Answered from \($0)" } ?? "Answered on \(place)"
-        case .dismissed: return wire.byDevice.map { "Dismissed from \($0)" } ?? "Dismissed on \(place)"
+        case .answered: return answered(device: wire.byDevice, place: place, verb: "Answered")
+        case .dismissed: return answered(device: wire.byDevice, place: place, verb: "Dismissed")
         case .timedOut: return "Timed out"
         case .cancelled: return "Cancelled"
-        case .ended: return "Ended on \(place)"
+        case .ended: return "Ended on \(name(place) ?? "your Mac")"
         }
     }
 }
