@@ -637,6 +637,18 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_in_a_data_word_beside_a_command_that_runs_is_still_deny_only() {
+        // The guard lets these through (the word is data), but a paired device must not
+        // approve a command that has a production-shell marker beside commands that run.
+        for cmd in [
+            "echo ecs_connect; date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert_eq!(only(&bash(cmd)), Some(DenyOnly::RemoteCommand), "{cmd}");
+        }
+    }
+
+    #[test]
     fn remote_programs_are_deny_only_even_nested_or_continued() {
         for cmd in [
             "ssh host ls",

@@ -872,7 +872,7 @@ impl Analysis {
 
     /// Rule 2 (and the rule 3 words that need no tmux): is `raw` a production
     /// shell, whatever tmux does with it?
-    fn marker(&self, raw: &str) -> Marker {
+    fn marker(&self, raw: &str, per_word: bool) -> Marker {
         if let Some(detail) = self.tightened(raw) {
             return Marker::Blocked(detail);
         }
@@ -885,6 +885,9 @@ impl Analysis {
         let Marker::Blocked(detail) = self.scan() else {
             return Marker::Clear;
         };
+        if !per_word {
+            return Marker::Blocked(detail);
+        }
         // A marker found: is it only in the words of data programs? Judge what is left.
         let Some(spans) = inert::data_word_spans(raw, &self.parsed, &data_markers()) else {
             return Marker::Blocked(detail);
@@ -972,9 +975,22 @@ fn data_markers() -> Vec<&'static str> {
 /// (no tmux, no I/O), for callers that must not let a command text become a
 /// production shell.
 pub(crate) fn remote_shell_marker(text: &str) -> Option<String> {
+    marker_of(text, true)
+}
+
+/// [`remote_shell_marker`] without the per-word exemption: only a command made
+/// wholly of data programs ([`inert::is_inert_mention`]) is clear of a marker it
+/// mentions. For the callers that *learn* an approval rule from a command or let
+/// a paired device approve one: a rule must not be learned from, or approved
+/// for, a command that has a marker beside commands that run.
+pub(crate) fn remote_shell_marker_strict(text: &str) -> Option<String> {
+    marker_of(text, false)
+}
+
+fn marker_of(text: &str, per_word: bool) -> Option<String> {
     match Analysis::of(text) {
         Err(TooLarge) => Some(TOO_LARGE_DETAIL.to_owned()),
-        Ok(analysis) => match analysis.marker(text) {
+        Ok(analysis) => match analysis.marker(text, per_word) {
             Marker::Blocked(detail) => Some(detail),
             Marker::Inert => None,
             Marker::Blanked(blanked) => built_command_word(&blanked),
@@ -1022,7 +1038,7 @@ fn evaluate_command(
         return Ok(Some(block(RULE_COMMAND, TOO_LARGE_DETAIL.to_owned())));
     };
     // With the data words blanked out, the tmux rules run on what is left.
-    let analysis = match analysis.marker(raw) {
+    let analysis = match analysis.marker(raw, true) {
         Marker::Inert => return Ok(None),
         Marker::Blocked(detail) => return Ok(Some(block(RULE_COMMAND, detail))),
         Marker::Blanked(blanked) => *blanked,
@@ -1275,19 +1291,56 @@ fn aws_remote_shell(words: &[Word]) -> Option<String> {
     if BLOCK_RUN_TASK {
         ops.push(("ecs", "run-task"));
     }
-    ops.into_iter().find_map(|(service, op)| {
-        let service_before = |op_at: usize| {
-            lower[..op_at].iter().zip(words).any(|(w, word)| {
-                w == service
-                    || (word.pattern.contains(shell::WILDCARD)
-                        && expand::wild_match(&word.pattern, service))
-            })
-        };
-        let found = lower
-            .iter()
-            .enumerate()
-            .any(|(at, w)| w == op && service_before(at));
-        found.then(|| format!("{service} {op}"))
+    ops.into_iter()
+        .find_map(|(service, op)| {
+            let service_before = |op_at: usize| {
+                lower[..op_at].iter().zip(words).any(|(w, word)| {
+                    w == service
+                        || (word.pattern.contains(shell::WILDCARD)
+                            && expand::wild_match(&word.pattern, service))
+                })
+            };
+            let found = lower
+                .iter()
+                .enumerate()
+                .any(|(at, w)| w == op && service_before(at));
+            found.then(|| format!("{service} {op}"))
+        })
+        .or_else(|| aws_operation_from_expansion(words))
+}
+
+/// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`: the operation (or a flag
+/// name) of `aws ssm` / `aws ecs` comes from an expansion the guard can't
+/// evaluate, and it may be `start-session` / `execute-command`. A flag's value
+/// (`--cluster $C`, `--cluster=$C`) is no operation.
+fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
+    let aws = words
+        .iter()
+        .position(|w| shell::basename(&w.text) == "aws")?;
+    let service_at = words[aws..].iter().position(|w| {
+        !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "ssm" | "ecs")
+    })? + aws;
+    let after = &words[service_at + 1..];
+    let bad = after.iter().enumerate().any(|(i, w)| {
+        if !w.dynamic {
+            return false;
+        }
+        let name_dynamic = w
+            .text
+            .split_once('=')
+            .map_or(w.text.as_str(), |(name, _)| name)
+            .contains(['$', '`']);
+        let value_of_flag = i > 0
+            && !after[i - 1].dynamic
+            && after[i - 1].text.starts_with("--")
+            && !after[i - 1].text.contains('=');
+        name_dynamic && !value_of_flag
+    });
+    bad.then(|| {
+        format!(
+            "`aws {}` takes its operation from an expansion",
+            words[service_at].text
+        )
     })
 }
 
@@ -1949,5 +2002,27 @@ mod tests {
             verdict("tmux -S /tmp/other.sock send-keys -t %0 x"),
             GuardVerdict::Allow
         );
+    }
+
+    #[test]
+    fn the_strict_marker_has_no_per_word_exemption() {
+        // A marker only in a data word, beside a command that runs: the guard lets it through
+        // (the word is blanked), but a rule must not be learned from, or approved for, it.
+        for command in [
+            "echo ecs_connect; date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert_eq!(remote_shell_marker(command), None, "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // Made wholly of data programs: no marker either way.
+        assert_eq!(remote_shell_marker("echo ecs_connect"), None);
+        assert_eq!(remote_shell_marker_strict("echo ecs_connect"), None);
+        // A marker that runs: a marker either way.
+        assert!(remote_shell_marker("echo ecs_connect | sh").is_some());
+        assert!(remote_shell_marker_strict("echo ecs_connect | sh").is_some());
+        // No marker at all: the same answer either way.
+        assert_eq!(remote_shell_marker("ls -la; date"), None);
+        assert_eq!(remote_shell_marker_strict("ls -la; date"), None);
     }
 }

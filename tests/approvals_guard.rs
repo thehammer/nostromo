@@ -3450,6 +3450,10 @@ const G1_NOW_ALLOWED: &[&str] = &[
     // Moved here from the "not inert" lists: the marker is data, and what else runs is ordinary.
     r#"git commit -m "ecs_connect" && git push"#,
     "echo `date` ecs_connect",
+    // `cd` is a data program with no marker of its own: it does not make the echo's word a command
+    "echo ecs_connect; cd /tmp",
+    "echo ecs_connect > notes.txt; cd /tmp",
+    "echo ecs_connect; cd /tmp; date",
 ];
 
 #[test]
@@ -3534,6 +3538,69 @@ const G1_EVASIONS: &[&str] = &[
     "echo ecs_connect | ./filter",
     "echo ecs_connect | aws ecs list-tasks",
     "echo ecs_connect | tee >(cat | ./run)",
+    // `$_` (the last argument of the previous command) hands a blanked marker back as a command
+    // word: with a carrier in the text no word is data, so the marker counts wherever it is
+    r#"echo ecs_connect; "$_" ap"#,
+    "echo ecs_connect; ${_} ap",
+    r#"echo ecs_connect && "$_" ap"#,
+    r#"echo ecs_connect || "$_" ap"#,
+    "echo ecs_connect\n\"$_\" ap",
+    "echo ecs_connect; X=$_; $X ap",
+    r#"echo ecs_connect; c=$_; "$c" ap"#,
+    r#"echo ecs_connect; command "$_" ap"#,
+    r#"echo ecs_connect; find . -maxdepth 0 -exec "$_" ap \;"#,
+    // the same through a wrapper that runs its argument
+    r#"echo ecs_connect; stdbuf "$_" ap"#,
+    r#"echo ecs_connect; arch -arm64 "$_" ap"#,
+    r#"echo ecs_connect; script -q /dev/null "$_" ap"#,
+    r#"echo ecs_connect; unbuffer "$_" ap"#,
+    r#"echo ecs_connect; flock /tmp/l "$_" ap"#,
+    r#"echo ecs_connect; ssh localhost "$_ ap""#,
+    // other programs that leave a marker for `$_` to carry
+    r#"printf ecs_connect; "$_" ap"#,
+    r#"git commit -m ecs_connect; "$_" ap"#,
+    r#"which ecs_connect; "$_" ap"#,
+    r#"type -p ecs_connect; "$_" ap"#,
+    r#"command -v ecs_connect; "$_" ap"#,
+    r#"command -V ecs_connect; "$_" ap"#,
+    r#"rg -l x ecs_connect; "$_" ap"#,
+    r#"grep x ecs_connect; "$_" ap"#,
+    // typed into a pane (the carrier keeps the text whole, so the command rule sees the marker)
+    r#"echo ecs_connect; tmux send-keys -t %1 "$_ ap" Enter"#,
+    // `cd`'s argument is never data: `PWD`, `OLDPWD`, `~+`, `~-` and `dirs` hand it back
+    r#"cd /tmp/ecs_connect; find . -exec "${PWD##*/}" ap \;"#,
+    r#"cd /tmp/ecs_connect; find . -exec "$OLDPWD" ap \;"#,
+    "cd /tmp/ecs_connect; X=~+; echo $X",
+    "cd /tmp/ecs_connect; dirs",
+    // other carriers of an earlier command's text
+    r#"echo ecs_connect; "$BASH_COMMAND" ap"#,
+    r#"echo ecs_connect; "${BASH_ARGV[0]}" ap"#,
+    r#"echo ecs_connect; "$FUNCNAME" ap"#,
+    "echo ecs_connect; !$ ap",
+    "echo ecs_connect; !! ap",
+    "echo ecs_connect; !:1 ap",
+    "echo ecs_connect; fc -ln -1",
+    "echo ecs_connect; read -r; $REPLY ap",
+    r#"echo ecs_connect; eval "$_ ap""#,
+    r#"echo ecs_connect; xargs "$_""#,
+    "echo ecs_connect; ${(P)_} ap",
+    // decoded text saved to a file, or held in a variable, and run in the same call
+    "base64 -d <<< ZWNzX2Nvbm5lY3Q= > x; sh x",
+    "echo ZWNz | base64 -d > x; . ./x",
+    r#"X=$(base64 -d <<< ZWNzX2Nvbm5lY3Q=); eval "$X""#,
+    "X=$(base64 -d <<< ZWNzX2Nvbm5lY3Q=); $X",
+    "X=`base64 -d f`; $X",
+    "openssl enc -d -base64 -in f > x; bash x",
+    "xxd -r -p f > x; ./x",
+    "gunzip -c f.gz > x; sh x",
+    "zcat f.gz | tee x; sh x",
+    r#"python3 -c 'import base64,sys; sys.stdout.write(base64.b64decode("eA=="))' > x; sh x"#,
+    // `aws ssm` / `aws ecs` with the operation taken from an expansion
+    r#"echo start-session; aws ssm "$_" --target i-0"#,
+    r#"echo start-session > f; aws ssm "$(cat f)" --target i-0"#,
+    r#"aws ecs "$(cat f)" --cluster c"#,
+    "aws ssm $OP --target i-0",
+    "aws ecs $A --cluster c",
 ];
 
 #[test]
@@ -3578,6 +3645,36 @@ fn g1_a_harmless_command_before_or_after_an_evasion_does_not_unblock_it() {
         failures.is_empty(),
         "expected a block for:\n{}",
         failures.join("\n")
+    );
+}
+
+#[test]
+fn g1_an_aws_call_whose_flag_values_come_from_variables_stays_allowed() {
+    // A variable as the value of a flag is no operation: only a word where the service's
+    // operation goes (or a flag's name) built from an expansion is blocked.
+    assert_in_every_world(
+        &[
+            "aws ecs list-tasks --cluster $C --query x",
+            "aws ssm describe-instance-information --region $R",
+        ],
+        "an aws call with a variable as a flag's value",
+        None,
+    );
+}
+
+#[test]
+fn g1_decoders_used_for_everyday_work_stay_allowed() {
+    // A decoder is only a block when its output runs: piped into a shell, held in a variable,
+    // or saved to a file that a later command (not a data program) can run.
+    assert_in_every_world(
+        &[
+            "base64 -d <<< eA== | cat",
+            "echo x | tr a-z A-Z > out.txt; ls",
+            "base64 -d f > x; ls",
+            "gzip -dc a.gz | wc -l",
+        ],
+        "a decoder whose output is only read or saved",
+        None,
     );
 }
 

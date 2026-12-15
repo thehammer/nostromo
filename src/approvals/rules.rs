@@ -910,7 +910,7 @@ fn eligible(
     if NEVER_SUBSTRINGS.iter().any(|s| lowered.contains(s)) {
         return None;
     }
-    if super::guard::remote_shell_marker(command).is_some() {
+    if super::guard::remote_shell_marker_strict(command).is_some() {
         return None;
     }
     if words.iter().any(|w| word_is_protected(w, home, cwd)) {

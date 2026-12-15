@@ -744,8 +744,35 @@ fn is_decoder(words: &[Word]) -> bool {
             short("d") || long("--decompress") || long("--uncompress")
         }
         "printf" => args.iter().any(|a| a.contains("%b") || a.contains('\\')),
+        // `python3 -c 'import base64; …'`
+        _ if name.starts_with("python") => {
+            args.contains(&"-c")
+                && args.iter().any(|a| {
+                    [
+                        "base64",
+                        "b64",
+                        "unhexlify",
+                        "zlib",
+                        "codecs",
+                        "decompress",
+                        "decode",
+                    ]
+                    .iter()
+                    .any(|d| a.contains(d))
+                })
+        }
         _ => false,
     }
+}
+
+/// A decoder that is a program for turning an encoded file or stream into text
+/// that may be saved (`tr`, `rev` and `printf` also decode, but writing their
+/// output to a file is everyday work).
+fn is_file_decoder(words: &[Word]) -> bool {
+    let Some(at) = shell::command_word_index(words) else {
+        return false;
+    };
+    !matches!(shell::basename(&words[at].text), "tr" | "rev" | "printf") && is_decoder(words)
 }
 
 /// Does `raw` decode text and run the result? Whether or not a marker shows.
@@ -780,6 +807,9 @@ fn decoded_text_run(raw: &str, parsed: &ShellParse, level: u32) -> bool {
         && (decoder_piped_into_interpreter(raw, &top)
             || decoder_run_by_substitution(&top, &decoders))
     {
+        return true;
+    }
+    if decoded_text_held(parsed) || decoded_file_run(raw, parsed) {
         return true;
     }
     // The text a command runs as a script: decoders inside it count too.
@@ -829,6 +859,59 @@ fn decoder_piped_into_interpreter(raw: &str, top: &[(usize, &SimpleCommand)]) ->
         }
     }
     false
+}
+
+/// A decoder inside a `$( )` or backtick that is an assigned value
+/// (`X=$(base64 -d <<< …); eval "$X"`, `…; $X`): the decoded text is held in a
+/// variable the guard does not follow.
+fn decoded_text_held(parsed: &ShellParse) -> bool {
+    let decoders: Vec<&SimpleCommand> = parsed
+        .commands
+        .iter()
+        .filter(|c| is_decoder(&c.words))
+        .collect();
+    parsed.commands.iter().any(|c| {
+        c.words.iter().any(|w| {
+            w.dynamic
+                && shell::is_assignment(&w.text)
+                && decoders.iter().any(|d| {
+                    d.nest > c.nest && d.span.start >= w.span.start && d.span.end <= w.span.end
+                })
+        })
+    })
+}
+
+/// A decoder whose output reaches a file (a redirect on it or on a later stage of
+/// its pipeline, or `tee`), followed later in the same text by any command that
+/// is not a data program: the decoded file is run in the same call
+/// (`base64 -d <<< … > x; sh x`, `… | base64 -d > x; . ./x`).
+fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
+    let cmds = &parsed.commands;
+    let decodes = cmds.iter().any(|c| is_file_decoder(&c.words));
+    if !decodes {
+        return false;
+    }
+    let first_decoder = cmds
+        .iter()
+        .filter(|c| is_file_decoder(&c.words))
+        .map(|c| c.span.start)
+        .min()
+        .unwrap_or(0);
+    cmds.iter()
+        .filter(|w| w.span.end >= first_decoder && (writes_files(w) || is_uudecode(w)))
+        .any(|writer| {
+            cmds.iter().any(|later| {
+                later.span.start >= writer.span.end
+                    && (later.depth > 0
+                        || data_program(raw, later).is_none()
+                        || loads_config(later))
+            })
+        })
+}
+
+fn is_uudecode(cmd: &SimpleCommand) -> bool {
+    shell::command_word_index(&cmd.words)
+        .is_some_and(|at| shell::basename(&cmd.words[at].text) == "uudecode")
 }
 
 /// A decoder inside a `$( )`, backtick or `<( )` word of a command that runs
@@ -1102,27 +1185,14 @@ pub(crate) fn data_word_spans(
         || raw.contains("\\\n")
         || has_disguising_char(raw)
         || NOT_FILES.iter().any(|f| raw.contains(f))
+        || reads_previous_state(raw, parsed)
     {
         return None;
     }
     let cmds = &parsed.commands;
     let programs: Vec<Option<&[Word]>> = cmds.iter().map(|c| data_program(raw, c)).collect();
-    for (c, program) in cmds.iter().zip(&programs) {
-        // Words of another text, or a command that moves data or runs text.
-        if c.depth > 0 {
-            return None;
-        }
-        if program.is_some() {
-            continue;
-        }
-        let first = c.words.iter().find(|w| !shell::is_assignment(&w.text));
-        let word = shell::command_word_index(&c.words).map(|i| &c.words[i]);
-        for w in first.into_iter().chain(word) {
-            let name = shell::basename(&w.text);
-            if COMPOUND.contains(&name) || RUNNERS.contains(&name) || is_interpreter(name) {
-                return None;
-            }
-        }
+    if has_payload_command(cmds) || runner_in_text(cmds, &programs) {
+        return None;
     }
 
     let holds = |text: &str| {
@@ -1135,6 +1205,11 @@ pub(crate) fn data_word_spans(
     for (i, (c, program)) in cmds.iter().zip(&programs).enumerate() {
         let Some(args) = program else { continue };
         let name = c.words[0].text.as_str();
+        // `cd`'s argument is a directory that `PWD`, `OLDPWD`, `~-` and `dirs` hand
+        // back to later words: never data.
+        if name == "cd" {
+            continue;
+        }
         let takes_flags = matches!(
             name,
             "git"
@@ -1172,12 +1247,7 @@ pub(crate) fn data_word_spans(
     if holders.is_empty() {
         return None;
     }
-    // A marker word that is not data is not ours to judge: it may be in a
-    // here-doc of a program that is not a data program, which the scan sees.
-    if holders
-        .iter()
-        .any(|&i| cmds[i].nest > 0 || cmds[i].depth > 0)
-    {
+    if !holders_in_place(cmds, &holders) {
         return None;
     }
     if !data_stays_data(parsed, &programs, &holders) {
@@ -1185,6 +1255,103 @@ pub(crate) fn data_word_spans(
     }
     spans.sort_by_key(|r| r.start);
     Some(spans)
+}
+
+/// Is a command a word of another text (a `-c` / `eval` payload, a here-doc fed to
+/// a shell)? Its words are offsets into that text, not into `raw`.
+fn has_payload_command(cmds: &[SimpleCommand]) -> bool {
+    cmds.iter().any(|c| c.depth > 0)
+}
+
+/// Does a command that is not a data program move data or run text: a compound
+/// keyword, a wrapper such as `xargs`, a shell or an interpreter?
+fn runner_in_text(cmds: &[SimpleCommand], programs: &[Option<&[Word]>]) -> bool {
+    cmds.iter().zip(programs).any(|(c, program)| {
+        if program.is_some() {
+            return false;
+        }
+        let first = c.words.iter().find(|w| !shell::is_assignment(&w.text));
+        let word = shell::command_word_index(&c.words).map(|i| &c.words[i]);
+        first.into_iter().chain(word).any(|w| {
+            let name = shell::basename(&w.text);
+            COMPOUND.contains(&name) || RUNNERS.contains(&name) || is_interpreter(name)
+        })
+    })
+}
+
+/// A marker word that is not data is not ours to judge: a holder inside `$( )`,
+/// a subshell or a payload may be in a here-doc of a program that is not a data
+/// program, which the scan sees.
+fn holders_in_place(cmds: &[SimpleCommand], holders: &[usize]) -> bool {
+    !holders
+        .iter()
+        .any(|&i| cmds[i].nest > 0 || cmds[i].depth > 0)
+}
+
+/// Substrings that read what an earlier command left behind: `$_` (the last
+/// argument of the previous command, so a blanked marker comes back as a command
+/// word), the other "previous state" variables, history expansion and the
+/// directory stack. Looked for anywhere in the text, single quotes included (a
+/// false positive is only noise).
+const CARRIERS: &[&str] = &[
+    "$_",
+    "${_",
+    "OLDPWD",
+    "BASH_",
+    "FUNCNAME",
+    "REPLY",
+    "READLINE",
+    "~-",
+    "~+",
+    "${(",
+    "$history",
+    "${history",
+    "$dirstack",
+    "${dirstack",
+    "$argv",
+    "${argv",
+];
+
+/// Commands that hand back a previous command's text or arguments.
+const CARRIER_COMMANDS: &[&str] = &[
+    "fc",
+    "history",
+    "dirs",
+    "pushd",
+    "popd",
+    "read",
+    "mapfile",
+    "readarray",
+];
+
+/// Does `raw` read state that an earlier command left behind? Then a word blanked
+/// as data could come back through it, and no word is data.
+fn reads_previous_state(raw: &str, parsed: &ShellParse) -> bool {
+    if CARRIERS.iter().any(|c| raw.contains(c)) || raw.starts_with('^') || raw.contains("\n^") {
+        return true;
+    }
+    // History expansion: `!$`, `!!`, `!:1`, `!-1`, `!ecs`, `!?x`, `${!x}`. Not `! cmd`, `!=`.
+    let bytes = raw.as_bytes();
+    if bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'!'
+            && bytes.get(i + 1).is_some_and(|n| {
+                n.is_ascii_alphanumeric()
+                    || matches!(
+                        n,
+                        b'$' | b'!' | b':' | b'^' | b'*' | b'-' | b'?' | b'#' | b'{'
+                    )
+            })
+    }) {
+        return true;
+    }
+    parsed.commands.iter().any(|c| {
+        let first = c.words.iter().find(|w| !shell::is_assignment(&w.text));
+        let word = shell::command_word_index(&c.words).map(|i| &c.words[i]);
+        first
+            .into_iter()
+            .chain(word)
+            .any(|w| CARRIER_COMMANDS.contains(&shell::basename(&w.text)))
+    })
 }
 
 /// Where the output of the commands holding data goes: not into a command that
@@ -1310,4 +1477,234 @@ pub(crate) fn blank_spans(raw: &str, spans: &[Range<usize>]) -> String {
     }
     out.push_str(&raw[at..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The marker the per-word rule looks for in these tests.
+    const MARKERS: &[&str] = &["ecs_connect"];
+
+    fn spans(raw: &str) -> Option<Vec<Range<usize>>> {
+        data_word_spans(raw, &shell::parse(raw), MARKERS)
+    }
+
+    fn has_runner(raw: &str) -> bool {
+        let parsed = shell::parse(raw);
+        let programs: Vec<Option<&[Word]>> = parsed
+            .commands
+            .iter()
+            .map(|c| data_program(raw, c))
+            .collect();
+        runner_in_text(&parsed.commands, &programs)
+    }
+
+    fn reads_state(raw: &str) -> bool {
+        reads_previous_state(raw, &shell::parse(raw))
+    }
+
+    /// The words of the first command at the top level of `raw`.
+    fn words_of(raw: &str) -> Vec<Word> {
+        shell::parse(raw)
+            .commands
+            .into_iter()
+            .filter(|c| c.depth == 0 && c.nest == 0)
+            .min_by_key(|c| c.span.start)
+            .expect("a top-level command")
+            .words
+    }
+
+    // Each of these fails when only its own layer of `data_word_spans` is removed.
+
+    #[test]
+    fn text_the_tokenizer_could_not_read_has_no_data_words() {
+        let raw = "echo ecs_connect; echo 'abc";
+        assert!(shell::parse(raw).unparsed, "the quote is never closed");
+        assert_eq!(spans(raw), None);
+        // The same text, closed, is judged word by word.
+        assert!(spans("echo ecs_connect; echo 'abc'").is_some());
+    }
+
+    #[test]
+    fn a_runner_or_interpreter_anywhere_in_the_text_gives_up() {
+        assert!(has_runner("echo ecs_connect; python3 x.py"));
+        assert!(has_runner("echo ecs_connect; xargs ls"));
+        assert!(has_runner("echo ecs_connect; if true; then ls; fi"));
+        assert!(!has_runner("echo ecs_connect; ls"));
+        assert_eq!(spans("echo ecs_connect; python3 x.py"), None);
+        // The control: with only data programs and an ordinary command, the word is data.
+        assert!(spans("echo ecs_connect; ls").is_some());
+    }
+
+    #[test]
+    fn a_holder_inside_a_substitution_is_not_in_place() {
+        let parsed = shell::parse(r#"echo "$(echo ecs_connect)""#);
+        let nested = parsed
+            .commands
+            .iter()
+            .position(|c| c.nest > 0)
+            .expect("the command inside $( )");
+        assert!(!holders_in_place(&parsed.commands, &[nested]));
+        // A holder at the top level is.
+        let top = shell::parse("echo ecs_connect");
+        assert!(holders_in_place(&top.commands, &[0]));
+    }
+
+    #[test]
+    fn a_holder_in_a_payload_is_not_in_place() {
+        let parsed = shell::parse("bash -c 'echo ecs_connect'");
+        assert!(has_payload_command(&parsed.commands));
+        let payload = parsed
+            .commands
+            .iter()
+            .position(|c| c.depth > 0)
+            .expect("the command inside the -c payload");
+        assert!(!holders_in_place(&parsed.commands, &[payload]));
+        assert!(!has_payload_command(
+            &shell::parse("echo ecs_connect").commands
+        ));
+    }
+
+    #[test]
+    fn an_unquoted_here_doc_body_with_a_dollar_is_not_data() {
+        // The shell expands `$HOME` in an unquoted body, and the expansion could be anything.
+        assert_eq!(spans("cat <<EOF\n$HOME ecs_connect\nEOF"), None);
+        // A quoted delimiter makes the body literal.
+        assert!(spans("cat <<'EOF'\n$HOME ecs_connect\nEOF").is_some());
+        // An unquoted body with nothing to expand is literal too.
+        assert!(spans("cat <<EOF\nHOME ecs_connect\nEOF").is_some());
+    }
+
+    #[test]
+    fn variables_and_the_directory_stack_are_carriers() {
+        for raw in [
+            r#"echo x; "$_" ap"#,
+            "echo x; ${_} ap",
+            r#"echo x; "$OLDPWD" ap"#,
+            r#"echo x; "$BASH_COMMAND" ap"#,
+            r#"echo x; "$FUNCNAME" ap"#,
+            "echo x; $REPLY ap",
+            "echo ~-",
+            "echo ~+",
+            "echo x; ${(P)_} ap",
+        ] {
+            assert!(reads_state(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn history_expansion_is_a_carrier() {
+        for raw in [
+            "echo x; !$ ap",
+            "echo x; !! ap",
+            "echo x; !:1 ap",
+            "echo x; !-1",
+            "echo x; !ecs ap",
+            "echo x; !?ecs",
+            "^a^b",
+            "echo x\n^a^b",
+        ] {
+            assert!(reads_state(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn commands_that_hand_back_earlier_text_are_carriers() {
+        for raw in [
+            "read x",
+            "echo x; read -r; echo done",
+            "fc -l",
+            "history",
+            "dirs",
+            "pushd /tmp",
+            "popd",
+            "mapfile a",
+            "readarray a",
+            "X=1 fc -l",
+        ] {
+            assert!(reads_state(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_not_a_carrier() {
+        for raw in [
+            "echo hi",
+            "[ ! -f x ]",
+            "ls a!=b",
+            "echo hi!",
+            "echo \"wow! really\"",
+            "ls -la; pwd",
+            // the names only as arguments, and a lower-case look-alike
+            "ls dirs",
+            "echo read fc history",
+            "echo reply",
+        ] {
+            assert!(!reads_state(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_carrier_in_the_text_leaves_no_word_as_data() {
+        assert_eq!(spans(r#"echo ecs_connect; "$_" ap"#), None);
+        // The control: without it the echo's word is data.
+        assert!(spans("echo ecs_connect; date").is_some());
+    }
+
+    #[test]
+    fn the_argument_of_cd_is_not_data() {
+        assert_eq!(spans("cd /tmp/ecs_connect"), None);
+        // A data word of another command still is.
+        assert!(spans("echo ecs_connect; cd /tmp").is_some());
+    }
+
+    #[test]
+    fn a_decoder_that_may_be_saved_to_a_file_is_a_file_decoder() {
+        assert!(is_file_decoder(&words_of("base64 -d f")));
+        assert!(is_file_decoder(&words_of("gunzip -c f.gz")));
+        assert!(is_file_decoder(&words_of("xxd -r -p f")));
+        // `tr`, `rev` and `printf` decode, but writing their output to a file is everyday work.
+        assert!(!is_file_decoder(&words_of("tr a-z A-Z")));
+        assert!(!is_file_decoder(&words_of("rev")));
+        assert!(!is_file_decoder(&words_of(r"printf '\x41'")));
+        assert!(!is_file_decoder(&words_of("cat f")));
+    }
+
+    #[test]
+    fn python_with_inline_decoding_code_is_a_decoder() {
+        assert!(is_decoder(&words_of(
+            "python3 -c 'import base64; print(base64.b64decode(\"eA==\"))'"
+        )));
+        assert!(!is_decoder(&words_of("python3 -c 'print(1)'")));
+        assert!(!is_decoder(&words_of("python3 script.py")));
+    }
+
+    fn runs_decoded(raw: &str) -> bool {
+        runs_decoded_text(raw, &shell::parse(raw))
+    }
+
+    #[test]
+    fn decoded_text_held_in_a_variable_is_run() {
+        assert!(runs_decoded("X=$(base64 -d <<< eA==); $X"));
+        assert!(runs_decoded(r#"X=$(base64 -d <<< eA==); eval "$X""#));
+        assert!(runs_decoded("X=`base64 -d f`; $X"));
+        // The control: a substitution that decodes nothing.
+        assert!(!runs_decoded("X=$(date); echo done"));
+    }
+
+    #[test]
+    fn decoded_text_saved_to_a_file_and_followed_by_a_command_is_run() {
+        assert!(runs_decoded("base64 -d <<< eA== > x; sh x"));
+        assert!(runs_decoded("echo eA== | base64 -d > x; . ./x"));
+        assert!(runs_decoded("zcat f.gz | tee x; sh x"));
+        assert!(runs_decoded("uudecode f; sh x"));
+        // `git` and `gh` load what was written (hooks, config, aliases).
+        assert!(runs_decoded("base64 -d f > x; git status"));
+        // Only data programs follow, or nothing is saved.
+        assert!(!runs_decoded("base64 -d f > x; ls"));
+        assert!(!runs_decoded("base64 -d f > x; echo done"));
+        assert!(!runs_decoded("base64 -d f | cat"));
+        assert!(!runs_decoded("echo x | tr a-z A-Z > out.txt; ls"));
+    }
 }

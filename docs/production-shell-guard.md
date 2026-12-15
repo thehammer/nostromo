@@ -73,7 +73,8 @@ rejected; `--` ends the flags):
 | `command` | **`-v` and `-V` only** (and `-p` beside one of them). Any other form runs its argument (`command ecs_connect ap`, and `command -p ecs_connect ap`), so it is not a data program |
 | `type` | `-a -t -p -P -f` |
 | `which` | `-a -s` |
-| `echo`, `printf` (no leading option: `printf -v` assigns), `cat`, `tee`, `wc`, `head`, `tail`, `cd`, `pwd`, `true`, `false`, `test`, `[` | with files, `> file` and here-docs |
+| `echo`, `printf` (no leading option: `printf -v` assigns), `cat`, `tee`, `wc`, `head`, `tail`, `pwd`, `true`, `false`, `test`, `[` | with files, `> file` and here-docs |
+| `cd` | a data program in the old all-or-nothing rule only. **Its argument is never a data word**: `PWD`, `OLDPWD`, `~-`, `~+` and `dirs` hand the directory back to later words (`cd /tmp/ecs_connect; find . -exec "${PWD##*/}" ap \;`), so a marker in a `cd` argument stays in the text that is judged |
 | `gh` | `pr create`, `pr comment` |
 
 **Data words.** An argument of a data program is a data word when it is plain: no `$` or backtick
@@ -100,10 +101,22 @@ these holds:
 - the text has a function definition, `alias`, `trap`, `source`, `.`, `eval`, `exec`, `xargs`,
   `env`, `sudo`, `nohup`, `timeout`, `nice`, `time`, `watch`, `builtin`, a shell or an interpreter
   (`sh bash zsh dash ksh fish python* perl ruby node osascript awk sed` and kin) as a command word;
+- the text reads state that an earlier command left behind, so a word blanked as data could come
+  back as a command word: `$_` or `${_…}` (the last argument of the previous command: `echo
+  ecs_connect; "$_" ap` runs `ecs_connect ap`), `$OLDPWD`, `$BASH_…` (`BASH_COMMAND`, `BASH_ARGV`),
+  `$FUNCNAME`, `$REPLY`, `~-`, `~+`, a zsh `${(…)…}` flag, history expansion (`!$`, `!!`, `!:1`,
+  `!word`, `${!x}`, a leading `^old^new`), or one of `fc`, `history`, `dirs`, `pushd`, `popd`,
+  `read`, `mapfile`, `readarray` as a command word. These are looked for anywhere in the text,
+  single quotes included (stricter than "outside single quotes": a false positive is only noise);
 - the text has a character that reads as something else than the shell takes it for: any Unicode
   format character (zero-width, bidi), a line or paragraph separator or a space other than U+0020,
   and the fullwidth look-alikes of `;`, `|`, `&`, `<`, `>`, `(`, `)`, `$`, the backtick, `'`, `"` and
   the backslash.
+
+**Callers.** The guard hook, terminal staging, offered commands and run-a-command use the per-word
+exemption. Learning an approval rule from a command (`src/approvals/rules.rs`) and letting a paired
+device approve one (`device_rules.rs`) use the **strict** path (`remote_shell_marker_strict`): only a
+command made wholly of data programs is clear of a marker it mentions, as before this change.
 
 The old all-or-nothing rule (every command a data program, no `$` anywhere) still applies first, as
 the cheap path, with one addition: text with one of those look-alike characters is never exempt.
@@ -128,6 +141,17 @@ commands, even ones that are not data programs, as long as nothing above sends i
   decoder, used as an argument of `eval`, `source`, `.`, a shell or interpreter, or as the command word
   (`eval "$(base64 -d <<< …)"`, `bash -c "$(echo … | base64 -d)_connect"`). The rule id is `command`
   and the detail `decoded text is run`.
+- **Decoded text written to a file and run in the same call.** A decoder (`base64 -d`, `xxd -r`,
+  `openssl enc -d`, `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `python -c` with a decoder in
+  it; not `tr`, `rev` or `printf`) in a text where a redirect or `tee` writes a file at or after it,
+  followed by any command that is not a data program (`base64 -d <<< … > x; sh x`,
+  `… | base64 -d > x; . ./x`, `gunzip -c f.gz > x; sh x`). A noisy rule: `gunzip -c a.gz > a; make`
+  is blocked too. Same detail, `decoded text is run`.
+- **Decoded text held in a variable.** A decoder in a `$( )` or backtick that is an assignment value
+  (`X=$(base64 -d <<< …); eval "$X"`, `…; $X`), whatever comes next.
+- **An `aws ssm` / `aws ecs` operation from an expansion.** `aws ssm "$_" --target i-0`,
+  `aws ssm "$(cat f)" …`, `aws ecs $A`: the operation (or a flag name) is not literal, and may be
+  `start-session` / `execute-command`. A flag's value (`--cluster $C`) is fine.
 - **A marker in an assigned value.** A standalone, prefix, `export`, `declare`, `local`, `readonly`,
   `typeset` or `env` assignment whose value holds a marker word (`X=ecs_connect; $X ap`,
   `export S=start-session`, `a=execute-command; aws ecs $a`).
@@ -260,8 +284,10 @@ directory (tests). Neither changes what is blocked.
 - **Decoders and interpreters.** A decoder piped into a shell or interpreter (`base64 -d | sh`,
   `xxd -r -p | sh`, `rev | sh`, `tr … | bash`, `printf '\x…' | sh`), `source /dev/stdin` after one, and a
   decoder inside a `$( )`, backtick or `<( )` that `eval`, `source`, a shell or an interpreter runs, or that
-  is the command word, are blocked whether or not a marker shows (detail `decoded text is run`). What
-  stays open is a decoder the guard does not know, a decoded script written to a file and run later,
+  is the command word, are blocked whether or not a marker shows (detail `decoded text is run`). A decoded
+  script written to a file and run in the same call, and decoded text held in a variable, are blocked
+  too (see above). What stays open is a decoder the guard does not know, a decoded script written to a
+  file and run in a *later call*, a decoder read into a variable with `read` or `mapfile` and run,
   `python -c "os.system('ecs_'+'connect')"` and the like: they hide the marker beyond the forms the guard
   decodes. Same class as `$(printf …)` above.
 - **Shell loops and cumulative tmux repeats.** A loop around `tmux send-keys` calls
