@@ -1238,6 +1238,9 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
             pos += 1;
         }
         if chain.iter().any(|&i| writes_files(&cmds[i])) {
+            if chain.iter().any(|&i| loads_config(&cmds[i])) {
+                return false;
+            }
             // A job in the background, or an earlier stage of the same pipeline, runs
             // while the file is written: it could read it as well as a later command.
             if parsed
@@ -1260,7 +1263,7 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
                 if !piped {
                     break;
                 }
-                if programs[tops[at - 1]].is_none() {
+                if programs[tops[at - 1]].is_none() || loads_config(prev) {
                     return false;
                 }
                 at -= 1;
@@ -1269,13 +1272,9 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
             let later_runs = cmds.iter().enumerate().any(|(i, c)| {
                 // `git` and `gh` load hooks, config and aliases from disk: a file
                 // written just before them can be what they run.
-                let loads_config = c
-                    .words
-                    .first()
-                    .is_some_and(|w| matches!(w.text.as_str(), "git" | "gh"));
                 !chain.contains(&i)
                     && c.span.start >= end
-                    && (programs[i].is_none() || loads_config)
+                    && (programs[i].is_none() || loads_config(c))
             });
             if later_runs {
                 return false;
@@ -1283,6 +1282,14 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
         }
     }
     true
+}
+
+/// `git` and `gh` load hooks, config and aliases from disk: a file written in
+/// the same call can be what they run.
+fn loads_config(cmd: &SimpleCommand) -> bool {
+    cmd.words
+        .first()
+        .is_some_and(|w| matches!(w.text.as_str(), "git" | "gh"))
 }
 
 /// `raw` with each span replaced by a neutral literal of the same quoting shape.
