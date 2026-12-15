@@ -1662,7 +1662,7 @@ impl RealAgentSpawner {
     fn start_slack(&self) {
         use nostromo::data::slack::{
             client::{SlackClient, SlackOptions},
-            service::{install_slack_service, SlackService},
+            service::{install_slack_service, LiveSettings, SlackService},
             source::{ClientFactory, SlackConfig, SlackSource},
             wire::SlackHosting,
         };
@@ -1690,10 +1690,22 @@ impl RealAgentSpawner {
             cfg.wake = Some(fred_wake::subscribe());
             SlackSource::spawn(Arc::clone(&store), Arc::clone(&factory), cfg)
         });
-        // S1c: start_live here (when the credential has an app token).
         nostromo::data::fred_refresh::install_slack(handle.as_ref().map(|h| h.cmd.clone()));
-        let service = SlackService::new(hosting, store, factory, handle);
-        install_slack_service(Some(service));
+        // The live channel (Socket Mode) belongs to the service: started here
+        // when signed in with an app token, restarted on a sign-in, stopped on
+        // a sign-out, and never outliving the source.
+        let here = handle.is_some();
+        let live = here.then(|| {
+            LiveSettings::new(
+                nostromo::data::slack::limiter::Clock::system(),
+                Some(fred_wake::subscribe()),
+            )
+        });
+        let service = SlackService::with_live(hosting, store, factory, handle, live);
+        install_slack_service(Some(service.clone()));
+        if here {
+            tokio::spawn(async move { service.restart_live().await });
+        }
     }
 }
 

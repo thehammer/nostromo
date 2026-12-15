@@ -114,8 +114,10 @@ fn view(input: SlackInput) -> SlackView {
         input,
         reason: None,
         mark_read_available: false,
+        live_reason: None,
         team: None,
         me: None,
+        me_user_id: None,
         conversations: Vec::new(),
     }
 }

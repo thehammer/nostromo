@@ -16,7 +16,9 @@ use super::credentials::{
     run_blocking, SlackCredentialStore, SlackCredentials, StoreError, KEYCHAIN_TIMEOUT,
 };
 use super::error::SlackError;
+use super::limiter::Clock;
 use super::model::Ts;
+use super::socket::{start_live_with, LiveChannel, SocketTiming};
 use super::source::{ClientFactory, MarkError, SlackCommand, SlackHandle, SlackView, MESSAGES_MAX};
 use super::wire::{
     state_body, SignInToken, SlackHosting, SlackMessageWire, SlackRefusal, SlackStateBody,
@@ -65,14 +67,37 @@ pub enum ConversationRead {
     Refused(SlackRefusal),
 }
 
+/// What the live channel (Socket Mode) is started with: the clock it paces
+/// itself by, the wake signal and its timing. Production passes
+/// [`LiveSettings::new`]; tests give a manual clock and a short timing.
+pub struct LiveSettings {
+    pub clock: Clock,
+    pub wake: Option<watch::Receiver<u64>>,
+    pub timing: SocketTiming,
+}
+
+impl LiveSettings {
+    pub fn new(clock: Clock, wake: Option<watch::Receiver<u64>>) -> Self {
+        Self {
+            clock,
+            wake,
+            timing: SocketTiming::default(),
+        }
+    }
+}
+
 pub struct SlackService {
     hosting: SlackHosting,
     store: Arc<dyn SlackCredentialStore>,
     factory: ClientFactory,
     cmd: Option<mpsc::Sender<SlackCommand>>,
     rx: watch::Receiver<SlackView>,
+    /// The live channel, when one runs. Declared before `handle` so it is
+    /// dropped first: the channel never outlives the source.
+    live: tokio::sync::Mutex<Option<LiveChannel>>,
+    live_settings: Option<LiveSettings>,
     /// Keeps the engine alive (dropping the handle stops it).
-    _handle: Option<SlackHandle>,
+    handle: Option<SlackHandle>,
     /// A host without a source keeps its (never updated) view channel open.
     _idle: Option<watch::Sender<SlackView>>,
 }
@@ -85,6 +110,18 @@ impl SlackService {
         store: Arc<dyn SlackCredentialStore>,
         factory: ClientFactory,
         handle: Option<SlackHandle>,
+    ) -> Arc<Self> {
+        Self::with_live(hosting, store, factory, handle, None)
+    }
+
+    /// [`SlackService::new`] that also runs the live channel (see
+    /// [`SlackService::restart_live`]) when `live` is given.
+    pub fn with_live(
+        hosting: SlackHosting,
+        store: Arc<dyn SlackCredentialStore>,
+        factory: ClientFactory,
+        handle: Option<SlackHandle>,
+        live: Option<LiveSettings>,
     ) -> Arc<Self> {
         let (cmd, rx, idle) = match &handle {
             Some(h) => (Some(h.cmd.clone()), h.rx.clone(), None),
@@ -99,9 +136,44 @@ impl SlackService {
             factory,
             cmd,
             rx,
-            _handle: handle,
+            live: tokio::sync::Mutex::new(None),
+            live_settings: live,
+            handle,
             _idle: idle,
         })
+    }
+
+    /// (Re)start the live channel from what the store holds now: any running
+    /// channel is dropped first, then a new one starts when this host runs the
+    /// source and the stored sign-in has an app token. The channel reads its
+    /// app token only when it starts, so a changed sign-in needs this. Starts
+    /// nothing when signed out. Calls are serialised.
+    pub async fn restart_live(&self) {
+        let mut slot = self.live.lock().await;
+        *slot = None;
+        let (Some(settings), Some(handle), SlackHosting::Here) =
+            (&self.live_settings, &self.handle, &self.hosting)
+        else {
+            return;
+        };
+        let loaded = run_blocking(self.store.clone(), KEYCHAIN_TIMEOUT, |s| s.load()).await;
+        let Ok(Some(creds)) = loaded else {
+            return;
+        };
+        let client = (self.factory)(creds.clone());
+        *slot = start_live_with(
+            handle,
+            client,
+            &creds,
+            settings.wake.clone(),
+            settings.clock.clone(),
+            settings.timing.clone(),
+        );
+    }
+
+    /// Stop the live channel (no reconnect, no open connection).
+    pub async fn stop_live(&self) {
+        *self.live.lock().await = None;
     }
 
     pub fn hosting(&self) -> &SlackHosting {
@@ -196,7 +268,10 @@ impl SlackService {
             Err(_) => return SlackOutcome::refused(SlackRefusal::KeychainUnavailable),
         }
         match cmd.send(SlackCommand::CredentialsChanged).await {
-            Ok(()) => SlackOutcome::ok(),
+            Ok(()) => {
+                self.restart_live().await;
+                SlackOutcome::ok()
+            }
             Err(_) => SlackOutcome::refused(SlackRefusal::Other),
         }
     }
@@ -206,17 +281,25 @@ impl SlackService {
         let Some(cmd) = self.running() else {
             return SlackOutcome::refused(SlackRefusal::UnsupportedHost);
         };
+        // Close the socket first: nothing of Slack's arrives once he asked to
+        // sign out. A sign-out that fails leaves him signed in, so then the
+        // channel is started again from what the store still holds.
+        self.stop_live().await;
         let (tx, rx) = oneshot::channel();
         if cmd
             .send(SlackCommand::SignOut { reply: Some(tx) })
             .await
             .is_err()
         {
+            self.restart_live().await;
             return SlackOutcome::refused(SlackRefusal::Other);
         }
         match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
             Ok(Ok(())) => SlackOutcome::ok(),
-            _ => SlackOutcome::refused(SlackRefusal::Other),
+            _ => {
+                self.restart_live().await;
+                SlackOutcome::refused(SlackRefusal::Other)
+            }
         }
     }
 
@@ -364,8 +447,10 @@ fn idle_view() -> SlackView {
         },
         reason: None,
         mark_read_available: false,
+        live_reason: None,
         team: None,
         me: None,
+        me_user_id: None,
         conversations: Vec::new(),
     }
 }
