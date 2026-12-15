@@ -66,7 +66,7 @@ private final class DenyAllHolder: ObservableObject {
         self.chat = chat
         self.actions = actions
         chat.open()
-        model.attach(backend: actions)
+        model.use(backend: actions)
         feed = Publishers.CombineLatest(chat.$approvalCards, chat.$approvalsGate)
             .receive(on: RunLoop.main)
             .sink { [weak chat, weak model] _, gate in

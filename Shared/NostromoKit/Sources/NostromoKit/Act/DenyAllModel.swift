@@ -128,7 +128,7 @@ public final class DenyAllModel: ObservableObject {
     // MARK: - Looking
 
     /// The session resolved: its actions are the backend, and the wait for the cards starts. Signs nothing.
-    public func attach(backend: DenyAllBackend) {
+    public func use(backend: DenyAllBackend) {
         guard phase == .looking, self.backend == nil else { return }
         self.backend = backend
         progress = backend.approvalProgressPublisher.sink { [weak self] value in

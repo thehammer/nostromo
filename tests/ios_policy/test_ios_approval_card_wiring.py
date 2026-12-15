@@ -71,13 +71,15 @@ def answerable_card_violations(chat_view, stall_card):
 
 
 def card_view_home_violations(files):
-    """Only the chat view builds an `ApprovalCardView`."""
+    """Only the chat view builds an `ApprovalCardView`; the Deny-only confirm may too, read-only (no buttons)."""
     out = []
     for path, name in files:
         if name in ("HostedChatView.swift", "ApprovalCardView.swift"):
             continue
         with open(path, encoding="utf-8") as f:
             code = av.code_of(f.read())
+        if name == "DenyConfirmView.swift" and re.search(r"readOnly:\s*true", code):
+            continue
         if av.calls(code, "ApprovalCardView"):
             out.append("%s builds an ApprovalCardView" % name)
     return out

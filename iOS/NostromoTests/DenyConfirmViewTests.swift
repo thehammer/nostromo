@@ -1,4 +1,4 @@
-// N1: the Deny-only confirm an approval notification's "Deny" action opens has NO Allow control.
+// L5: the Deny-only confirm an approval notification's "Deny" action opens has NO Allow control.
 // Two guards, because the rendered check depends on SwiftUI exposing its accessibility tree to a hosted run:
 //   - the screen drawn in a real window with a live card (phase `.ready`) exposes no label that says Allow;
 //   - the screen's own source never mentions Allow in code and never calls the chat's answer verb: the only
@@ -86,7 +86,7 @@ final class DenyConfirmViewTests: XCTestCase {
         let payload = PushPayload(item: "approval-item-1", kind: .approval, host: "kobe")
         let model = DenyAllModel(payload: payload, deviceName: "Ada's iPhone", poster: DenyNoticeSink(),
                                  isConnected: { false })
-        model.attach(backend: actions)
+        model.use(backend: actions)
         model.offer(cards: [try liveCard()])
         XCTAssertEqual(model.phase, .ready, "the button is live")
 

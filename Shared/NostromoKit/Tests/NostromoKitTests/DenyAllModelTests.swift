@@ -87,7 +87,7 @@ final class DenyAllModelTests: XCTestCase {
     /// Attached, offered `ids`, so the button is live.
     private func makeReadyRig(ids: [String] = ["card-1", "card-2"]) throws -> Rig {
         let rig = makeRig()
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         rig.model.offer(cards: try ids.map { try card($0) })
         XCTAssertEqual(rig.model.phase, .ready)
         return rig
@@ -104,7 +104,7 @@ final class DenyAllModelTests: XCTestCase {
 
     func testAttachingOfferingCardsAndRoutingNeverCallDenyAll() throws {
         let rig = makeRig()
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         XCTAssertTrue(rig.backend.denyAllCalls.isEmpty, "attached")
 
         rig.model.offer(cards: [try card("card-1")])
@@ -136,7 +136,7 @@ final class DenyAllModelTests: XCTestCase {
         rig.model.confirm()                       // nothing attached yet
         XCTAssertEqual(rig.model.phase, .looking)
 
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         rig.model.confirm()                       // attached, no cards yet
         XCTAssertEqual(rig.model.phase, .looking)
         XCTAssertTrue(rig.backend.denyAllCalls.isEmpty)
@@ -361,7 +361,7 @@ final class DenyAllModelTests: XCTestCase {
     func testNoCardsWithinTheWaitWhileDisconnectedPostsOneCouldNotBeReachedNotice() async throws {
         let rig = makeRig(waitTimeout: 0.05, connected: false)
 
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         await actEventually("the wait ends") { rig.model.phase == .finished }
 
         XCTAssertEqual(rig.model.statusLine, "Not denied: kobe could not be reached")
@@ -374,7 +374,7 @@ final class DenyAllModelTests: XCTestCase {
     func testNoCardsWithinTheWaitWhileConnectedPostsOneNothingIsWaitingNotice() async throws {
         let rig = makeRig(waitTimeout: 0.05, connected: true)
 
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         await actEventually("the wait ends") { rig.model.phase == .finished }
 
         XCTAssertEqual(rig.model.statusLine, "Not denied: nothing is waiting on kobe for this device")
@@ -385,7 +385,7 @@ final class DenyAllModelTests: XCTestCase {
 
     func testCardsThatArriveWithinTheWaitCancelItSoNoNoticeIsEverPosted() async throws {
         let rig = makeRig(waitTimeout: 0.05, connected: false)
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         rig.model.offer(cards: [try card("card-1")])
         XCTAssertEqual(rig.model.phase, .ready)
 
@@ -420,7 +420,7 @@ final class DenyAllModelTests: XCTestCase {
 
     func testAnEarlyWaitEndAfterAFailureDoesNotPostASecondNotice() async throws {
         let rig = makeRig(waitTimeout: 0.05, connected: false)
-        rig.model.attach(backend: rig.backend)
+        rig.model.use(backend: rig.backend)
         rig.model.routeFailed(reachable: false)
         XCTAssertEqual(rig.poster.posted.count, 1)
 
