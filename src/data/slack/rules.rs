@@ -94,10 +94,16 @@ pub fn recompute(model: &mut Model) {
     }
 }
 
+/// How much of a message is rendered for a title: markup shrinks (a mention
+/// becomes a short name), so a few times the title, and no more, so hostile text
+/// of tens of thousands of characters costs the same as an ordinary message.
+const TITLE_INPUT_CHARS: usize = 4 * TITLE_CHARS;
+
 /// A row title: the message's text without markup, cut to [`TITLE_CHARS`].
 fn title_of(m: &Message, model: &Model) -> String {
     let names = |id: &str| model.user_name(id).map(str::to_owned);
-    let plain = render::to_plain(&render::render(&m.text, &names));
+    let head = render::truncate_chars(&m.text, TITLE_INPUT_CHARS);
+    let plain = render::to_plain(&render::render(&head, &names));
     let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     render::truncate_chars(&plain, TITLE_CHARS)
 }

@@ -9,7 +9,7 @@ use super::emoji;
 /// Deepest `*bold _italic_*` nesting parsed; deeper is plain text.
 const MAX_DEPTH: u8 = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Segment {
     Text(String),
     Mention {
@@ -35,6 +35,25 @@ pub enum Segment {
     Bold(Vec<Segment>),
     Italic(Vec<Segment>),
     Strike(Vec<Segment>),
+}
+
+/// `Debug` names the variant and the size of what it holds, never the text.
+impl std::fmt::Debug for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Segment::Text(_) => f.write_str("Text(..)"),
+            Segment::Mention { .. } => f.write_str("Mention(..)"),
+            Segment::Group { .. } => f.write_str("Group(..)"),
+            Segment::Channel { .. } => f.write_str("Channel(..)"),
+            Segment::Link { .. } => f.write_str("Link(..)"),
+            Segment::Emoji { .. } => f.write_str("Emoji(..)"),
+            Segment::Code(_) => f.write_str("Code(..)"),
+            Segment::Pre(_) => f.write_str("Pre(..)"),
+            Segment::Bold(inner) => write!(f, "Bold({} segments)", inner.len()),
+            Segment::Italic(inner) => write!(f, "Italic({} segments)", inner.len()),
+            Segment::Strike(inner) => write!(f, "Strike({} segments)", inner.len()),
+        }
+    }
 }
 
 /// Render `text`. `user_name` resolves a user id; an unknown one shows as "someone".
@@ -267,6 +286,33 @@ fn token(inner: &str, names: &dyn Fn(&str) -> Option<String>) -> Option<Segment>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_of_a_segment_prints_no_text() {
+        let leak = || "LEAK".to_owned();
+        let all = vec![
+            Segment::Text(leak()),
+            Segment::Mention { name: leak() },
+            Segment::Group { name: leak() },
+            Segment::Channel { name: leak() },
+            Segment::Link {
+                url: leak(),
+                label: leak(),
+            },
+            Segment::Emoji {
+                unicode: Some(leak()),
+                name: leak(),
+            },
+            Segment::Code(leak()),
+            Segment::Pre(leak()),
+            Segment::Bold(vec![Segment::Text(leak())]),
+            Segment::Italic(vec![Segment::Text(leak())]),
+            Segment::Strike(vec![Segment::Text(leak())]),
+        ];
+        for printed in [format!("{all:?}"), format!("{all:#?}")] {
+            assert!(!printed.contains("LEAK"), "Debug leaked: {printed}");
+        }
+    }
 
     fn names(id: &str) -> Option<String> {
         (id == "U1").then(|| "Pat".to_owned())

@@ -23,7 +23,16 @@ mod fake_slack;
 mod rig;
 
 use fake_slack::{conversation, ConvKind, FakeMessage, FakeSlack, FakeUserGroup};
+use nostromo::data::slack::credentials::SlackCredentials;
 use rig::{creds_with, model_msg, msg, seed, t, ts, Opts, Rig};
+
+/// The rig's credentials with a user id the log must not show.
+fn leak_creds(token: &str) -> SlackCredentials {
+    SlackCredentials {
+        user_id: "U0LEAKME".into(),
+        ..creds_with(token)
+    }
+}
 
 #[derive(Clone, Default)]
 struct LogBuf(Arc<Mutex<Vec<u8>>>);
@@ -61,16 +70,21 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
     fake.with(|w| {
         w.user_token = TOKEN.into();
         w.team_name = "LEAKTEAM-acme".into();
-        w.users.push(("U0ZED".into(), "LEAKPERSON Zebra".into()));
+        // His own id (used to spot mentions) and a peer's must never be logged.
+        w.me = "U0LEAKME".into();
+        w.users.retain(|(id, _)| id != "U0ME");
+        w.users.push(("U0LEAKME".into(), "LEAKPERSON Me".into()));
+        w.users
+            .push(("U0LEAKZED".into(), "LEAKPERSON Zebra".into()));
         w.usergroups.push(FakeUserGroup {
             id: "S0LEAK".into(),
             handle: "leakgroup-oncall".into(),
-            users: vec!["U0ME".into()],
+            users: vec!["U0LEAKME".into()],
         });
     });
     let mut dm = conversation("D0LEAKDM", ConvKind::Im, "");
-    dm.peer = Some("U0ZED".into());
-    dm.messages = vec![FakeMessage::new(&ts(1), "U0ZED", "LEAKTEXT earlier dm")];
+    dm.peer = Some("U0LEAKZED".into());
+    dm.messages = vec![FakeMessage::new(&ts(1), "U0LEAKZED", "LEAKTEXT earlier dm")];
     dm.last_read = ts(1);
     fake.add_conversation(dm);
     seed(
@@ -78,7 +92,7 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
         "C0LEAKCHAN",
         ConvKind::Public,
         "LEAKCHANNEL-general",
-        vec![msg(1, "U0ZED", "LEAKTEXT old channel text")],
+        vec![msg(1, "U0LEAKZED", "LEAKTEXT old channel text")],
         &ts(1),
     );
     seed(
@@ -86,7 +100,7 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
         "G0LEAKGRP",
         ConvKind::Private,
         "LEAKCHANNEL-private",
-        vec![msg(1, "U0ZED", "LEAKTEXT old private text")],
+        vec![msg(1, "U0LEAKZED", "LEAKTEXT old private text")],
         &ts(1),
     );
     seed(
@@ -95,14 +109,21 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
         ConvKind::Public,
         "LEAKCHANNEL-threads",
         vec![
-            msg(2, "U0ZED", "LEAKTEXT thread parent"),
-            msg(3, "U0ME", "LEAKTEXT my reply").reply_to(&ts(2)),
+            msg(2, "U0LEAKZED", "LEAKTEXT thread parent"),
+            msg(3, "U0LEAKME", "LEAKTEXT my reply").reply_to(&ts(2)),
         ],
         "0",
     );
 
+    // The fake's conversations list its default user as the member.
+    fake.with(|w| {
+        for c in &mut w.conversations {
+            c.members = ["U0LEAKME".to_string()].into_iter().collect();
+        }
+    });
+
     let store = MemoryStore::new();
-    store.save(&creds_with(TOKEN)).unwrap();
+    store.save(&leak_creds(TOKEN)).unwrap();
     let mut rig = Rig::with(
         fake,
         Opts {
@@ -121,24 +142,26 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
     );
 
     // New things arrive: a DM, a mention, a group mention, a file, a thread reply.
-    let mut with_file = FakeMessage::new(&ts(12), "U0ZED", "LEAKTEXT file <@U0ME>");
+    let mut with_file = FakeMessage::new(&ts(12), "U0LEAKZED", "LEAKTEXT file <@U0LEAKME>");
     with_file.files = vec![("LEAKFILE-report.pdf".into(), "pdf".into())];
     rig.fake
-        .deliver("D0LEAKDM", msg(10, "U0ZED", "LEAKTEXT new dm"));
-    rig.fake
-        .deliver("C0LEAKCHAN", msg(11, "U0ZED", "LEAKTEXT <@U0ME> mention"));
+        .deliver("D0LEAKDM", msg(10, "U0LEAKZED", "LEAKTEXT new dm"));
+    rig.fake.deliver(
+        "C0LEAKCHAN",
+        msg(11, "U0LEAKZED", "LEAKTEXT <@U0LEAKME> mention"),
+    );
     rig.fake.deliver("C0LEAKCHAN", with_file);
     rig.fake.deliver(
         "G0LEAKGRP",
         msg(
             13,
-            "U0ZED",
+            "U0LEAKZED",
             "LEAKTEXT <!subteam^S0LEAK|@leakgroup-oncall> group",
         ),
     );
     rig.fake.deliver(
         "C0LEAKTHR",
-        msg(14, "U0ZED", "LEAKTEXT a reply").reply_to(&ts(2)),
+        msg(14, "U0LEAKZED", "LEAKTEXT a reply").reply_to(&ts(2)),
     );
     rig.minute().await;
     assert!(
@@ -161,11 +184,11 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
     assert!(!shown.is_empty());
     rig.src.apply_event(SlackEvent::Message {
         conversation: "D0LEAKDM".into(),
-        message: model_msg(20, "U0ZED", "LEAKTEXT live dm"),
+        message: model_msg(20, "U0LEAKZED", "LEAKTEXT live dm"),
     });
     rig.src.apply_event(SlackEvent::MessageChanged {
         conversation: "D0LEAKDM".into(),
-        message: model_msg(20, "U0ZED", "LEAKTEXT edited live dm"),
+        message: model_msg(20, "U0LEAKZED", "LEAKTEXT edited live dm"),
     });
     rig.src.apply_event(SlackEvent::MessageDeleted {
         conversation: "D0LEAKDM".into(),
@@ -184,7 +207,7 @@ async fn a_trace_log_of_every_source_flow_holds_no_token_name_id_text_or_file() 
     rig.run_for(120, 5).await;
     assert_eq!(rig.state(), FredSourceState::SignedOut);
     rig.fake.restore();
-    rig.store.save(&creds_with(TOKEN)).unwrap();
+    rig.store.save(&leak_creds(TOKEN)).unwrap();
     rig.src.handle(SlackCommand::CredentialsChanged).await;
     rig.settle().await;
     assert_eq!(rig.state(), FredSourceState::Checked);

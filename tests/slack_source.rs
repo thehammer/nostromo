@@ -657,7 +657,7 @@ fn seed_busy(fake: &FakeSlack) {
 }
 
 /// One simulated hour after catch-up, in 5 s steps.
-async fn an_hour(seed_fn: fn(&FakeSlack), battery: bool, reconcile: bool) -> rig::Meter {
+async fn an_hour(seed_fn: impl Fn(&FakeSlack), battery: bool, reconcile: bool) -> rig::Meter {
     let fake = FakeSlack::start().await;
     seed_fn(&fake);
     let mut rig = Rig::with(
@@ -1551,7 +1551,7 @@ async fn a_receiver_that_never_reads_does_not_slow_or_block_the_source() {
 /// Files whose text must never name the fact stream's types, and macros whose
 /// arguments must never mention them.
 #[test]
-fn the_fact_types_are_not_mentioned_in_push_the_device_hub_or_the_wire_and_never_logged() {
+fn only_the_slack_module_names_the_fact_types_and_they_are_never_logged() {
     use std::path::{Path, PathBuf};
 
     const NAMES: [&str; 3] = ["SlackFact", "FactBus", "ConversationRef"];
@@ -1575,27 +1575,25 @@ fn the_fact_types_are_not_mentioned_in_push_the_device_hub_or_the_wire_and_never
         files.len()
     );
 
-    // 1. Files that must not know the type exists.
-    let off_limits = |p: &Path| {
-        let rel = p.strip_prefix(&src).unwrap().to_string_lossy().into_owned();
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        rel.starts_with("push/")
-            || (rel.starts_with("push") && rel.ends_with(".rs") && !rel.contains('/'))
-            || name.starts_with("device_hub")
-            || rel.split('/').any(|c| c.starts_with("device_hub"))
-            || rel == "ipc/protocol.rs"
-    };
-    let mut checked = 0;
-    for p in files.iter().filter(|p| off_limits(p)) {
-        checked += 1;
+    // 1. An allow-list: only `src/data/slack/` may know the types exist.
+    let mut outside = 0;
+    for p in files
+        .iter()
+        .filter(|p| !p.strip_prefix(&src).unwrap().starts_with("data/slack"))
+    {
+        outside += 1;
         let text = std::fs::read_to_string(p).unwrap();
         for n in NAMES {
-            assert!(!text.contains(n), "{} mentions {n}", p.display());
+            assert!(
+                !text.contains(n),
+                "{} mentions {n}: only src/data/slack/ may",
+                p.display()
+            );
         }
     }
     assert!(
-        checked >= 5,
-        "the off-limits set looks wrong ({checked} files)"
+        outside > 100,
+        "the scan looked at only {outside} other files"
     );
 
     // 2. No log macro anywhere has one of the names in its arguments.
@@ -1989,4 +1987,235 @@ async fn messages_ask_slack_once_for_what_is_not_held_and_still_stop_at_fifty() 
     let more = rig.messages("C1", None, None, 200).await;
     assert_eq!(more.len(), 50, "asked for 200, given 50");
     assert_eq!(rig.fake.requests("conversations.mark"), 0);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 10. Unread conversations without an upper bound, shutdown, Debug, the daemon
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 8 unread DMs and `channels` unread channels. Nothing here can clear Slack's
+/// own unread state (a read-only app), so they stay unread all hour.
+fn seed_unread_flood(fake: &FakeSlack, channels: u64) {
+    for i in 1..=8u64 {
+        let m = FakeMessage::new(&ts_at(BASE - 3_600 + i), "U0PEER", "hi");
+        seed(fake, &format!("D{i:02}"), ConvKind::Im, "", vec![m], "0");
+    }
+    for i in 1..=channels {
+        let m = FakeMessage::new(&ts_at(BASE - 3_600 + i), "U0PEER", "hi");
+        seed(
+            fake,
+            &format!("C{i:03}"),
+            ConvKind::Public,
+            &format!("chan-{i}"),
+            vec![m],
+            "0",
+        );
+    }
+}
+
+fn flood_ids(channels: u64) -> (Vec<String>, Vec<String>) {
+    (
+        (1..=8).map(|i| format!("D{i:02}")).collect(),
+        (1..=channels).map(|i| format!("C{i:03}")).collect(),
+    )
+}
+
+#[tokio::test]
+async fn sixty_unread_channels_polling_on_power_stay_within_3000_requests_an_hour() {
+    let m = an_hour(|f| seed_unread_flood(f, 60), false, false).await;
+    within(&m, 3_000, "polling/power/60 unread channels");
+}
+
+#[tokio::test]
+async fn three_hundred_unread_channels_polling_on_power_stay_within_3000_requests_an_hour() {
+    let m = an_hour(|f| seed_unread_flood(f, 300), false, false).await;
+    within(&m, 3_000, "polling/power/300 unread channels");
+}
+
+#[tokio::test]
+async fn sixty_unread_channels_polling_on_battery_stay_within_1500_requests_an_hour() {
+    let m = an_hour(|f| seed_unread_flood(f, 60), true, false).await;
+    within(&m, 1_500, "polling/battery/60 unread channels");
+}
+
+#[tokio::test]
+async fn three_hundred_unread_channels_polling_on_battery_stay_within_1500_requests_an_hour() {
+    let m = an_hour(|f| seed_unread_flood(f, 300), true, false).await;
+    within(&m, 1_500, "polling/battery/300 unread channels");
+}
+
+/// Every unread channel and DM is read again within the documented bound
+/// (`ceil(channels / 5)` ticks, 5 being the slots left when 5 or more DMs are
+/// unread), and the DMs are all reached within two ticks, whatever the channels.
+async fn every_unread_conversation_is_visited(channels: u64, battery: bool) {
+    let fake = FakeSlack::start().await;
+    seed_unread_flood(&fake, channels);
+    let mut rig = Rig::with(
+        fake,
+        Opts {
+            battery,
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.settle().await;
+    let (dms, chans) = flood_ids(channels);
+    let tick = if battery { 120 } else { 60 };
+
+    let before_dm = info_counts(&rig.fake, &dms);
+    rig.run_for(3 * tick, 5).await;
+    let after_dm = info_counts(&rig.fake, &dms);
+    let starved: Vec<&String> = dms
+        .iter()
+        .filter(|d| after_dm[*d] <= before_dm[*d])
+        .collect();
+    assert!(
+        starved.is_empty(),
+        "DMs not read within 3 ticks: {starved:?}"
+    );
+
+    let before = info_counts(&rig.fake, &chans);
+    rig.run_for((channels.div_ceil(5) + 1) * tick, 5).await;
+    let after = info_counts(&rig.fake, &chans);
+    let missed: Vec<&String> = chans.iter().filter(|c| after[*c] <= before[*c]).collect();
+    assert!(
+        missed.is_empty(),
+        "{} of {channels} unread channels not read within {} ticks",
+        missed.len(),
+        channels.div_ceil(5) + 1
+    );
+}
+
+#[tokio::test]
+async fn every_one_of_sixty_unread_channels_and_all_dms_are_read_within_the_bound_on_power() {
+    every_unread_conversation_is_visited(60, false).await;
+}
+
+#[tokio::test]
+async fn every_one_of_three_hundred_unread_channels_and_all_dms_are_read_within_the_bound_on_power()
+{
+    every_unread_conversation_is_visited(300, false).await;
+}
+
+#[tokio::test]
+async fn every_one_of_sixty_unread_channels_and_all_dms_are_read_within_the_bound_on_battery() {
+    every_unread_conversation_is_visited(60, true).await;
+}
+
+#[tokio::test]
+async fn dropping_the_handle_stops_the_engine_and_every_call_to_slack() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let fake = FakeSlack::start().await;
+    seed(
+        &fake,
+        "D1",
+        ConvKind::Im,
+        "",
+        vec![FakeMessage::new(&ts_at(now - 100), "U0PEER", "earlier")],
+        "0",
+    );
+    let store = MemoryStore::new();
+    store.save(&creds()).unwrap();
+    let clock = Clock::system();
+    let mut cfg = SlackConfig::new(clock.clone());
+    cfg.power = PowerSource::fixed(false).0;
+    cfg.timing.tick_power = Duration::from_millis(50);
+    cfg.timing.tick_battery = Duration::from_millis(50);
+    cfg.timing.unread_check_power = Duration::from_millis(50);
+    // Restarts would come quickly if the loop ended and nothing stopped them.
+    cfg.timing.supervision.restart_gap = Duration::from_millis(20);
+    cfg.timing.supervision.check_every = Duration::from_millis(20);
+    let handle = SlackSource::spawn(Arc::new(store), factory(fake.base_url(), clock), cfg);
+    let mut rx = handle.rx.clone();
+    wait_for(&mut rx, "the first check", |v| {
+        v.input.status.state == FredSourceState::Checked
+    })
+    .await;
+
+    drop(rx);
+    drop(handle);
+    // Let an in-flight call land, then count: nothing more may arrive.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let settled = total_requests(&fake);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        total_requests(&fake),
+        settled,
+        "Slack was called after the handle was dropped"
+    );
+}
+
+#[test]
+fn debug_of_slack_input_prints_no_row_title_or_sender() {
+    use nostromo::data::fred_needs_you::{FredSourceStatus, NeedsYouRow, SlackInput};
+    let row = NeedsYouRow {
+        id: "slack:LEAKID".into(),
+        source: FredSourceKind::Slack,
+        kind: NeedsYouKind::SlackDm,
+        title: "LEAK message text".into(),
+        from: Some("LEAK Person".into()),
+        at: None,
+        account: Some("LEAK-workspace".into()),
+        web_link: Some("https://example.invalid/LEAK".into()),
+        join_url: None,
+        dimmed: false,
+    };
+    let input = SlackInput {
+        status: FredSourceStatus {
+            source: FredSourceKind::Slack,
+            state: FredSourceState::Checked,
+            checked_at: None,
+            retry_at: None,
+            failing_accounts: vec![],
+            has_data: true,
+        },
+        rows: vec![row],
+    };
+    for printed in [format!("{input:?}"), format!("{input:#?}")] {
+        assert!(!printed.contains("LEAK"), "Debug leaked: {printed}");
+    }
+}
+
+/// `src/bin/`, `src/ipc/` and `src/mcp/` must not start the Slack engine:
+/// nothing runs it in `nostromd` until S1d does so deliberately (and then
+/// changes this test).
+#[test]
+fn the_daemon_ipc_and_mcp_code_never_start_the_slack_engine() {
+    use std::path::{Path, PathBuf};
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![];
+    for dir in ["bin", "ipc", "mcp"] {
+        walk(&src.join(dir), &mut files);
+    }
+    assert!(
+        files.len() > 10,
+        "the scan found only {} files",
+        files.len()
+    );
+    for p in files {
+        let text = std::fs::read_to_string(&p).unwrap();
+        for needle in ["SlackSource::spawn", "install_slack(Some"] {
+            assert!(
+                !text.contains(needle),
+                "{} references {needle}: the daemon must not start the Slack engine yet",
+                p.display()
+            );
+        }
+    }
 }

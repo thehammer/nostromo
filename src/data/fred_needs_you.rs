@@ -219,10 +219,20 @@ pub struct SourceInputs<'a> {
 
 /// What the Slack source hands in: its state and its rows (already built by the
 /// Slack rules; this module only orders and dims them).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlackInput {
     pub status: FredSourceStatus,
     pub rows: Vec<NeedsYouRow>,
+}
+
+/// `Debug` shows the status and the row count: row titles are message text.
+impl std::fmt::Debug for SlackInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackInput")
+            .field("status", &self.status)
+            .field("rows", &self.rows.len())
+            .finish()
+    }
 }
 
 /// How old Slack's last good tick may be before "nothing needs you" can no

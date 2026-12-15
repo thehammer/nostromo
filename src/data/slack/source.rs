@@ -60,6 +60,16 @@ pub const PRIORITY_CHANNELS: usize = 20;
 const CATCH_UP_CHUNK: usize = 8;
 /// Tracked threads refreshed at catch-up, newest first.
 const CATCH_UP_THREADS: usize = 20;
+/// Requests an hour the source stays under (documented in `docs/fred-slack.md`).
+const HOURLY_CAP: usize = 3_000;
+/// Requests per polling tick that cap allows: a tick every 60 s on power, the
+/// busiest case (battery ticks are every 120 s, so half as many an hour).
+const TICK_BUDGET: usize = HOURLY_CAP / 60;
+/// `conversations.info` calls per tick or per unread check, however many
+/// conversations are unread: what the tick budget leaves after the hot set's
+/// `history` calls and the cold sweep, 50 - 30 - 10 = 10. A channel unread
+/// elsewhere is then noticed within about `unread channels / 10` ticks.
+pub const INFO_PER_TICK: usize = TICK_BUDGET - HOT_MAX - SWEEP_POLLING;
 /// Most `conversations.history` messages asked per call.
 const HISTORY_LIMIT: u32 = 100;
 /// Most messages a `Messages` command returns.
@@ -294,6 +304,15 @@ pub struct SlackHandle {
     pub rx: watch::Receiver<SlackView>,
     pub cmd: mpsc::Sender<SlackCommand>,
     facts: FactBus,
+    /// The supervisor of the engine loop. Dropping the handle aborts it (and
+    /// with it the loop), so the engine never outlives its owner.
+    supervisor: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlackHandle {
+    fn drop(&mut self) {
+        self.supervisor.abort();
+    }
 }
 
 impl SlackHandle {
@@ -366,6 +385,9 @@ pub struct SlackSource {
     last_user_ok: u64,
     on_battery: bool,
     sweep_at: usize,
+    /// The last unread DM / channel `refresh_unread` read (round robin).
+    info_cursor_dm: Option<String>,
+    info_cursor_channel: Option<String>,
     user_calls: VecDeque<u64>,
     last_good: Option<DateTime<Utc>>,
     /// The latest iteration could not reach Slack.
@@ -422,6 +444,8 @@ impl SlackSource {
             last_user_ok: now,
             on_battery: false,
             sweep_at: 0,
+            info_cursor_dm: None,
+            info_cursor_channel: None,
             user_calls: VecDeque::new(),
             last_good: None,
             failing: false,
@@ -449,7 +473,7 @@ impl SlackSource {
         let progress = engine.progress.clone();
         let (cmd, cmd_rx) = mpsc::channel(32);
         let shared = Arc::new(Mutex::new((engine, cmd_rx)));
-        fred_supervisor::supervise_with_progress(
+        let supervisor = fred_supervisor::supervise_with_progress(
             "slack",
             poll,
             supervision,
@@ -459,7 +483,12 @@ impl SlackSource {
                 async move { run_loop(shared, heartbeat).await }
             },
         );
-        SlackHandle { rx, cmd, facts }
+        SlackHandle {
+            rx,
+            cmd,
+            facts,
+            supervisor,
+        }
     }
 
     pub fn subscribe_facts(&self) -> broadcast::Receiver<SlackFact> {
@@ -1189,17 +1218,33 @@ impl SlackSource {
         true
     }
 
-    /// `info` for every conversation that is unread now: it sees `last_read`
-    /// move when he read it somewhere else.
+    /// `info` for the unread conversations, at most [`INFO_PER_TICK`] per call
+    /// (the budget), so it sees `last_read` move when he read one somewhere
+    /// else. Unread DMs and group DMs are read first (they carry real counts):
+    /// half the slots are theirs, more when channels leave some free. Each
+    /// class is round robin from where the last call stopped, so with any
+    /// number unread every one is reached within a bounded number of ticks.
     async fn refresh_unread(&mut self) -> bool {
-        let unread: Vec<String> = self
-            .model
-            .conversations
-            .values()
-            .filter(|c| c.unread > 0)
-            .map(|c| c.id.clone())
-            .collect();
-        for id in unread {
+        let (mut dms, mut channels) = (Vec::new(), Vec::new());
+        // `conversations` is a BTreeMap: ids come sorted, which the cursors need.
+        for c in self.model.conversations.values().filter(|c| c.unread > 0) {
+            if c.kind.is_dm() {
+                dms.push(c.id.clone());
+            } else {
+                channels.push(c.id.clone());
+            }
+        }
+        let dm_take = dms
+            .len()
+            .min((INFO_PER_TICK / 2).max(INFO_PER_TICK.saturating_sub(channels.len())));
+        let ch_take = channels.len().min(INFO_PER_TICK - dm_take);
+        let mut batch = round_robin(&dms, &mut self.info_cursor_dm, dm_take);
+        batch.extend(round_robin(
+            &channels,
+            &mut self.info_cursor_channel,
+            ch_take,
+        ));
+        for id in batch {
             if self.client.is_none() {
                 return false;
             }
@@ -1785,11 +1830,15 @@ async fn run_loop(
 ) {
     let mut guard = shared.lock().await;
     let (engine, rx) = &mut *guard;
+    let mut wake = engine.wake.clone();
     loop {
+        // The owner is gone (its command sender dropped): stop before any call.
+        if rx.is_closed() {
+            return;
+        }
         engine.step().await;
         let wait = engine.next_due().max(Duration::from_millis(1));
         heartbeat.beat(wait);
-        let mut wake = engine.wake.clone();
         tokio::select! {
             biased;
             cmd = rx.recv() => match cmd {
@@ -1798,13 +1847,37 @@ async fn run_loop(
             },
             _ = async {
                 match &mut wake {
-                    Some(w) => { let _ = w.changed().await; }
+                    Some(w) => {
+                        // A dropped sender errors at once: stop watching it
+                        // rather than spin.
+                        if w.changed().await.is_err() {
+                            wake = None;
+                        }
+                    }
                     None => std::future::pending::<()>().await,
                 }
             } => {}
             _ = tokio::time::sleep(wait) => {}
         }
     }
+}
+
+/// Up to `n` of the sorted `ids`, starting after `cursor` and wrapping; the
+/// cursor moves to the last one taken.
+fn round_robin(ids: &[String], cursor: &mut Option<String>, n: usize) -> Vec<String> {
+    let n = n.min(ids.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let start = cursor
+        .as_ref()
+        .map_or(0, |last| ids.partition_point(|id| id <= last))
+        % ids.len();
+    let picked: Vec<String> = (0..n)
+        .map(|i| ids[(start + i) % ids.len()].clone())
+        .collect();
+    *cursor = picked.last().cloned();
+    picked
 }
 
 // ── parsing helpers ────────────────────────────────────────────────────────

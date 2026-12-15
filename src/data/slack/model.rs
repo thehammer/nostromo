@@ -311,17 +311,33 @@ pub struct TrackedThread {
     pub latest_reply: Ts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Me {
     pub user_id: String,
     pub groups: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Team {
     pub id: String,
     pub name: String,
     pub domain: String,
+}
+
+/// `Debug` prints the group count only: the user id is not for logs.
+impl fmt::Debug for Me {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Me")
+            .field("groups", &self.groups.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `Debug` prints nothing of the workspace (not its name, domain or id).
+impl fmt::Debug for Team {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Team").finish_non_exhaustive()
+    }
 }
 
 #[derive(Default)]
@@ -429,6 +445,28 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_of_me_and_team_prints_no_id_or_workspace_name() {
+        let me = Me {
+            user_id: "U0LEAKME".into(),
+            groups: vec!["S0LEAK".into()],
+        };
+        let team = Team {
+            id: "T0LEAK".into(),
+            name: "LEAKTEAM".into(),
+            domain: "leak-domain".into(),
+        };
+        for printed in [
+            format!("{me:?}"),
+            format!("{me:#?}"),
+            format!("{team:?}"),
+            format!("{team:#?}"),
+        ] {
+            assert!(!printed.contains("LEAK"), "Debug leaked: {printed}");
+            assert!(!printed.contains("leak"), "Debug leaked: {printed}");
+        }
+    }
 
     #[test]
     fn ts_parses_orders_and_prints_canonically() {

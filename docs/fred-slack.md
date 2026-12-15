@@ -184,19 +184,35 @@ names (refreshed every 6 h). It is never written to disk. A revoked sign-in drop
   only through live events or because the parent itself mentions him.
 * **Thread read state is Nostromo-local.** Mark read on a thread moves a local marker; Slack's own thread
   state is not changed (the UI says so).
-* **Read markers are not pushed** outside the closed RTM API, so reading elsewhere is found by polling:
-  within 60 s on power and 120 s on battery.
+* **Read markers are not pushed** outside the closed RTM API, so reading elsewhere is found by polling.
+  Unread DMs and group DMs are checked within 60 s on power and 120 s on battery when 10 or fewer are
+  unread; channels are checked in a round robin (see "Modes and request budget"), so with many unread
+  channels a channel read elsewhere clears after about `unread channels / 10` ticks, at most
+  `unread channels / 5` when 5 or more DMs are unread too (60 unread channels: 6 to 12 minutes on power,
+  12 to 24 on battery; 300: 30 to 60 minutes on power, 60 to 120 on battery).
+* **In polling mode, edits and deletes of messages already held are never seen.** A deleted unread
+  mention stays a row, and an edit that adds a mention is missed, until live events (S1c) or a catch-up.
 
 ## Modes and request budget
 
 | Mode | What runs |
 |---|---|
 | Catching up (start, wake, Retry, sign-in) | While the conversation queue is not empty no polling tick runs (the first tick is one interval after the queue empties), so no conversation is read twice. `auth.test` (scopes), `team.info`, `usergroups.list`, `users.conversations`; then per conversation `info` and `history`. DMs first, then the 20 most recently active channels (state `catching_up` until those are read, target ≤ 30 s), then `checked` while the rest complete within the Tier 3 budget (100 conversations ≈ 4-5 minutes). |
-| Polling (branch P always; branch L while Socket Mode is down, `live_off`) | A tick every 60 s on power, 120 s on battery. Hot set H (at most 30, newest first): DMs with a message in 7 days, every conversation unread now, channels he posted in or was mentioned in during 24 h, tracked threads active in 24 h. Each tick: `history` (threads: `replies`) for H, `info` for every unread conversation, a cold sweep of the next 10 channels outside H (round robin, so every channel is seen about every 10 minutes on power). |
+| Polling (branch P always; branch L while Socket Mode is down, `live_off`) | A tick every 60 s on power, 120 s on battery. Hot set H (at most 30, newest first): DMs with a message in 7 days, every conversation unread now, channels he posted in or was mentioned in during 24 h, tracked threads active in 24 h. Each tick: `history` (threads: `replies`) for H, `info` for at most 10 unread conversations (below), a cold sweep of the next 10 channels outside H (round robin, so every channel is seen about every 10 minutes on power). |
 | Reconcile (branch L while Live; S1c switches it in) | Every 5 minutes `users.conversations`, `history` for the 5 most active of H and a sweep of 5; plus `info` for each unread conversation every 60 s on power / 120 s on battery. Live events feed `SlackSource::apply_event`. |
 | Heartbeat | When no user-token call succeeded in 60 s, one `auth.test`, so a revoked credential is seen within about 60 s. On battery the tick (every 120 s) is itself the heartbeat: the heartbeat waits as long as a tick, so a revoked sign-in is seen within one tick (120 s). Without that, the heartbeat would add 30 requests an hour and push a busy battery hour to 1,530. |
 
-| Mode | Idle (nothing unread, nothing changing) | Busy (10 unread conversations, H = 30) | Hard cap |
+**`info` is bounded.** A read-only app cannot clear Slack's own unread state, so dozens of unread channels
+at first sign-in is normal, and the `info` calls must not grow with them. The arithmetic: 3,000 requests/h
+at one tick a minute is 50 per tick; H takes at most 30 `history`/`replies` calls and the sweep 10, which
+leaves `INFO_PER_TICK = 50 - 30 - 10 = 10` `info` calls per tick (per unread check in Reconcile). Unread DMs
+and group DMs go first (half the slots, more when channels leave some free), then a round-robin slice of
+unread channels with a persistent in-memory cursor, so every unread channel is reached within
+`ceil(unread channels / free slots)` ticks (free slots: 5 to 10) and none starves. The hourly total is therefore under the cap, and
+under 45 per method per minute, for any number of unread conversations. Assumptions: a tick every 60 s on
+power or 120 s on battery, H of at most 30, a sweep of 10 and no failures.
+
+| Mode | Idle (nothing unread, nothing changing) | Busy (10 or more unread conversations, H = 30) | Hard cap |
 |---|---|---|---|
 | Polling, on power | ≤ 1,100 requests/h | ≤ 3,000/h | 45 per method per minute (S1a limiter) |
 | Polling, on battery | ≤ 550/h | ≤ 1,500/h | same |
@@ -228,7 +244,7 @@ control with a plain reason. A thread: a local marker only, never a Slack call. 
 
 ## What is stored locally
 
-`~/.nostromo/fred/slack-local.json` (0600, directory 0700, written atomically with a unique temp name): local
+`~/.nostromo/fred/slack-local.json` (0600; the directory is 0700 when Nostromo creates it, an existing `~/.nostromo/fred` keeps its mode because the shared token store never changes a directory it did not create; written atomically with a unique temp name): local
 marks per conversation and the tracked threads' ids, flags and markers. Ids and timestamps only; never a name,
 a channel name or any text (a test plants names and text and greps the file). Message content is never written
 to disk and never logged: log lines carry counts and closed words only (a TRACE capture test plants strings and
