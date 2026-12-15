@@ -395,11 +395,13 @@ fn client_sign_in() -> Vec<ClientMsg> {
             request_id: "req-sign-in-1".into(),
             user_token: SignInToken::new("xoxp-FAKE-0000-user".into()),
             app_token: Some(SignInToken::new("xapp-FAKE-0000-app".into())),
+            operator_nonce: Some("nonce-FAKE-0000".into()),
         },
         ClientMsg::SlackSignIn {
             request_id: "req-sign-in-2".into(),
             user_token: SignInToken::new("xoxp-FAKE-0000-user".into()),
             app_token: None,
+            operator_nonce: Some("nonce-FAKE-0000".into()),
         },
     ]
 }
@@ -411,12 +413,14 @@ fn client_mark_read() -> Vec<ClientMsg> {
             conversation: "C0GENERAL".into(),
             thread_ts: None,
             up_to_ts: ts_ago(300).to_string(),
+            operator_nonce: Some("nonce-FAKE-0000".into()),
         },
         ClientMsg::SlackMarkRead {
             request_id: "req-mark-2".into(),
             conversation: "C0GENERAL".into(),
             thread_ts: Some(ts_ago(300).to_string()),
             up_to_ts: ts_ago(180).to_string(),
+            operator_nonce: None,
         },
     ]
 }
@@ -429,6 +433,7 @@ fn client_conversation_request() -> Vec<ClientMsg> {
             thread_ts: None,
             before: None,
             limit: 50,
+            operator_nonce: None,
         },
         ClientMsg::SlackConversationRequest {
             request_id: "req-conversation-2".into(),
@@ -436,6 +441,7 @@ fn client_conversation_request() -> Vec<ClientMsg> {
             thread_ts: Some(ts_ago(300).to_string()),
             before: Some(ts_ago(100).to_string()),
             limit: 20,
+            operator_nonce: None,
         },
     ]
 }
@@ -443,6 +449,7 @@ fn client_conversation_request() -> Vec<ClientMsg> {
 fn client_sign_out() -> Vec<ClientMsg> {
     vec![ClientMsg::SlackSignOut {
         request_id: "req-sign-out-1".into(),
+        operator_nonce: Some("nonce-FAKE-0000".into()),
     }]
 }
 

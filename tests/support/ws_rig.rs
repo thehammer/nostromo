@@ -595,7 +595,34 @@ impl Conn {
 
     // ── writing ───────────────────────────────────────────────────────────────
 
+    /// The `operator_nonce` this connection's `Welcome` carried (only the
+    /// verified Mac app's does).
+    pub fn operator_nonce(&self) -> Option<String> {
+        match &self.welcome {
+            Some(ServerMsg::Welcome { operator_nonce, .. }) => operator_nonce.clone(),
+            _ => None,
+        }
+    }
+
+    /// Send as a well-behaved client: a Slack verb with no `operator_nonce`
+    /// of its own carries this connection's (what the Mac app does). Use
+    /// [`send_verbatim`](Self::send_verbatim) to send exactly what is given.
     pub async fn send(&mut self, msg: &ClientMsg) {
+        let mut value = serde_json::to_value(msg).unwrap();
+        let slack_verb = value
+            .get("type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.starts_with("slack_") && !t.ends_with("_state"));
+        if slack_verb && value.get("operator_nonce").is_none() {
+            if let Some(nonce) = self.operator_nonce() {
+                value["operator_nonce"] = serde_json::Value::String(nonce);
+            }
+        }
+        self.send_text(value.to_string()).await;
+    }
+
+    /// Send exactly `msg`, whatever it lacks.
+    pub async fn send_verbatim(&mut self, msg: &ClientMsg) {
         self.send_text(serde_json::to_string(msg).unwrap()).await;
     }
 

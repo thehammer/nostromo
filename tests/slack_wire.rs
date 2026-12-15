@@ -65,12 +65,14 @@ fn sign_in(id: &str, user: &str, app: Option<&str>) -> ClientMsg {
         request_id: id.into(),
         user_token: SignInToken::new(user.into()),
         app_token: app.map(|a| SignInToken::new(a.into())),
+        operator_nonce: None,
     }
 }
 
 fn sign_out(id: &str) -> ClientMsg {
     ClientMsg::SlackSignOut {
         request_id: id.into(),
+        operator_nonce: None,
     }
 }
 
@@ -80,6 +82,7 @@ fn mark_read(id: &str, conversation: &str, thread: Option<String>, up_to: String
         conversation: conversation.into(),
         thread_ts: thread,
         up_to_ts: up_to,
+        operator_nonce: None,
     }
 }
 
@@ -95,6 +98,7 @@ fn conversation_request(
         thread_ts: thread,
         before: None,
         limit,
+        operator_nonce: None,
     }
 }
 
@@ -358,6 +362,176 @@ async fn the_mac_app_is_the_only_one_a_slack_sign_in_acts_for_even_when_both_are
     let id = request_id();
     let answered = ask(&mut app, sign_in(&id, FAKE_USER_TOKEN, None), &id).await;
     assert!(answered.ok, "{answered:?}");
+    assert!(w.store.saved().is_some());
+    w.settled().await;
+}
+
+/// `verb` carrying `nonce` as its `operator_nonce`.
+fn with_nonce(verb: ClientMsg, nonce: Option<&str>) -> ClientMsg {
+    let mut value = serde_json::to_value(&verb).unwrap();
+    match nonce {
+        Some(n) => value["operator_nonce"] = json!(n),
+        None => {
+            value.as_object_mut().unwrap().remove("operator_nonce");
+        }
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+/// The four verbs, each as a closure over its request id.
+fn every_verb() -> Vec<(&'static str, fn(&str) -> ClientMsg, SlackOp)> {
+    vec![
+        (
+            "slack_sign_in",
+            |id| sign_in(id, FAKE_USER_TOKEN, Some(FAKE_APP_TOKEN)),
+            SlackOp::SignIn,
+        ),
+        ("slack_sign_out", |id| sign_out(id), SlackOp::SignOut),
+        (
+            "slack_mark_read",
+            |id| mark_read(id, "C1", None, ts(2)),
+            SlackOp::MarkRead,
+        ),
+        (
+            "slack_conversation_request",
+            |id| conversation_request(id, "C1", None, 20),
+            SlackOp::Conversation,
+        ),
+    ]
+}
+
+/// A verb the Mac app's own connection sends without, or with the wrong,
+/// `operator_nonce` is refused as if from another process, and nothing happens:
+/// Slack is never asked, the Keychain is untouched, no row changes.
+#[tokio::test]
+async fn a_slack_verb_without_this_connections_nonce_is_refused_with_no_side_effect() {
+    let fake = FakeSlack::start().await;
+    seed_unread_pair(&fake);
+    let (w, rig) = signed_in_world(fake).await;
+    let mut app = app(&rig).await;
+    let mut another_app = self::app(&rig).await;
+    let stored = w.store.saved();
+    assert!(stored.is_some());
+    let own = app.operator_nonce().expect("the app's Welcome has a nonce");
+    let theirs = another_app.operator_nonce().expect("a nonce");
+    assert_ne!(own, theirs);
+    let rows = slack_rows_of(&w);
+    let before = w.requests_seen();
+
+    let nonces: Vec<(&str, Option<String>)> = vec![
+        ("no nonce", None),
+        ("a wrong nonce", Some("not-the-nonce".to_string())),
+        ("an empty nonce", Some(String::new())),
+        ("another connection's nonce", Some(theirs.clone())),
+    ];
+    for (what, verb, op) in every_verb() {
+        for (case, nonce) in &nonces {
+            let id = request_id();
+            app.send_verbatim(&with_nonce(verb(&id), nonce.as_deref()))
+                .await;
+            let frame = app
+                .next_matching(
+                    "the refusal",
+                    |m| matches!(m, ServerMsg::SlackResult { request_id, .. } if *request_id == id),
+                )
+                .await;
+            let ServerMsg::SlackResult {
+                op: got, ok, reason, ..
+            } = frame
+            else {
+                unreachable!()
+            };
+            assert!(!ok, "{what} with {case}");
+            assert_eq!(got, op, "{what} with {case}");
+            assert_eq!(
+                reason,
+                Some(SlackRefusal::NotOperatorApp),
+                "{what} with {case}"
+            );
+        }
+    }
+    assert_eq!(w.requests_seen(), before, "Slack was never asked anything");
+    assert_eq!(w.fake.requests("auth.revoke"), 0);
+    assert_eq!(w.fake.requests("conversations.mark"), 0);
+    assert!(w.store.saved() == stored, "the Keychain is untouched");
+    assert_eq!(slack_rows_of(&w), rows);
+    assert_eq!(w.state(), FredSourceState::Checked);
+    // The nonce is not a bearer of the answer: the refused frames carried
+    // no conversation either.
+    assert!(app
+        .take_all()
+        .iter()
+        .all(|m| !matches!(m, ServerMsg::SlackConversation { .. })));
+
+    // The connection's own nonce is accepted: the same verbs now act.
+    let id = request_id();
+    app.send_verbatim(&with_nonce(mark_read(&id, "C1", None, ts(2)), Some(&own)))
+        .await;
+    let answered = app
+        .next_matching(
+            "the answer",
+            |m| matches!(m, ServerMsg::SlackResult { request_id, .. } if *request_id == id),
+        )
+        .await;
+    assert!(matches!(answered, ServerMsg::SlackResult { ok: true, .. }));
+    let id = request_id();
+    app.send_verbatim(&with_nonce(
+        conversation_request(&id, "C1", None, 20),
+        Some(&own),
+    ))
+    .await;
+    app.next_matching(
+        "the conversation",
+        |m| matches!(m, ServerMsg::SlackConversation { request_id, .. } if *request_id == id),
+    )
+    .await;
+    let id = request_id();
+    app.send_verbatim(&with_nonce(sign_out(&id), Some(&own))).await;
+    let out = app
+        .next_matching(
+            "the sign-out",
+            |m| matches!(m, ServerMsg::SlackResult { request_id, .. } if *request_id == id),
+        )
+        .await;
+    assert!(matches!(out, ServerMsg::SlackResult { ok: true, .. }));
+    assert!(w.store.saved().is_none());
+}
+
+/// A sign-in the app's connection sends with a wrong nonce saves nothing.
+#[tokio::test]
+async fn a_slack_sign_in_with_the_wrong_nonce_saves_nothing_and_the_right_one_signs_in() {
+    let fake = FakeSlack::start().await;
+    seed_unread_pair(&fake);
+    let (w, rig) = signed_out_world(fake).await;
+    let mut app = app(&rig).await;
+    let own = app.operator_nonce().unwrap();
+
+    let id = request_id();
+    app.send_verbatim(&with_nonce(
+        sign_in(&id, FAKE_USER_TOKEN, Some(FAKE_APP_TOKEN)),
+        Some("wrong"),
+    ))
+    .await;
+    app.next_matching(
+        "the refusal",
+        |m| matches!(m, ServerMsg::SlackResult { request_id, ok: false, .. } if *request_id == id),
+    )
+    .await;
+    assert!(w.store.saved().is_none());
+    assert_eq!(w.requests_seen(), 0);
+    assert_eq!(w.state(), FredSourceState::NotSetUp);
+
+    let id = request_id();
+    app.send_verbatim(&with_nonce(
+        sign_in(&id, FAKE_USER_TOKEN, None),
+        Some(&own),
+    ))
+    .await;
+    app.next_matching(
+        "the sign-in",
+        |m| matches!(m, ServerMsg::SlackResult { request_id, ok: true, .. } if *request_id == id),
+    )
+    .await;
     assert!(w.store.saved().is_some());
     w.settled().await;
 }
@@ -1366,14 +1540,103 @@ async fn slack_state_and_conversations_reach_the_mac_app_and_no_other_local_proc
     }
 }
 
+/// A `fred_state` with one row each of mail, Slack and a meeting; the Slack
+/// row's title and sender carry a marker.
+fn planted_fred_state() -> ServerMsg {
+    use nostromo::data::fred_needs_you::{NeedsYouKind, NeedsYouSnapshot, NeedsYouSummary};
+    let row = |id: &str, source, kind, title: &str, from: Option<&str>| NeedsYouRow {
+        id: id.into(),
+        source,
+        kind,
+        title: title.into(),
+        from: from.map(str::to_owned),
+        at: None,
+        account: None,
+        web_link: None,
+        join_url: None,
+        dimmed: false,
+    };
+    ServerMsg::FredState {
+        mailbox: Default::default(),
+        calendar: Default::default(),
+        needs_you: Some(NeedsYouSnapshot {
+            rows: vec![
+                row(
+                    "mail:m1",
+                    FredSourceKind::Mail,
+                    NeedsYouKind::UnreadMail,
+                    "mail-subject",
+                    None,
+                ),
+                row(
+                    "slack:C1:1",
+                    FredSourceKind::Slack,
+                    NeedsYouKind::SlackDm,
+                    "SECRET-MARKER-message",
+                    Some("SECRET-MARKER-sender"),
+                ),
+                row(
+                    "meeting:e1",
+                    FredSourceKind::Calendar,
+                    NeedsYouKind::MeetingSoon,
+                    "standup",
+                    None,
+                ),
+            ],
+            count: 3,
+            summary: NeedsYouSummary::HasItems,
+            worst: None,
+        }),
+        sources: Vec::new(),
+    }
+}
+
+fn row_ids(m: &ServerMsg) -> Vec<String> {
+    match m {
+        ServerMsg::FredState { needs_you, .. } => needs_you
+            .as_ref()
+            .map(|n| n.rows.iter().map(|r| r.id.clone()).collect())
+            .unwrap_or_default(),
+        other => panic!("not a fred_state: {other:?}"),
+    }
+}
+
+/// The `fred_state` frames among `frames`.
+fn fred_states(frames: &[ServerMsg]) -> Vec<&ServerMsg> {
+    frames
+        .iter()
+        .filter(|m| matches!(m, ServerMsg::FredState { .. }))
+        .collect()
+}
+
 /// A world whose state has already been broadcast and retained.
 async fn world_with_retained_state() -> (SlackWorld, Rig) {
     let fake = FakeSlack::start().await;
     seed_unread_pair(&fake);
     let (w, rig) = signed_in_world(fake).await;
     rig.server.broadcast(planted_state());
-    // Time for the retained-frame cache to observe the broadcasts.
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    rig.server.broadcast(planted_fred_state());
+    // Until the retained-frame cache has observed both broadcasts: a Mac app
+    // that connects now is replayed them (bounded; no fixed sleep).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mut probe = app(&rig).await;
+        let frames = probe.take_all();
+        let has_slack = frames
+            .iter()
+            .any(|m| matches!(m, ServerMsg::SlackState { .. }));
+        let has_planted = frames
+            .iter()
+            .any(|m| matches!(m, ServerMsg::FredState { .. }) && row_ids(m).contains(&"slack:C1:1".to_string()));
+        if has_slack && has_planted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retained cache never saw the broadcasts"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     (w, rig)
 }
 
@@ -1440,6 +1703,106 @@ async fn a_local_process_that_adds_the_fred_topic_later_is_not_replayed_slack_st
     );
 }
 
+/// Slack rows carry message text and sender names: only the verified Mac app
+/// is sent them in a `fred_state`, live. Another local process keeps the mail
+/// and calendar rows.
+#[tokio::test]
+async fn slack_rows_in_fred_state_reach_the_mac_app_and_no_other_local_process_live() {
+    let rig = Rig::new().await;
+    let mut app = app(&rig).await;
+    let mut other = other_local(&rig).await;
+    rig.server.broadcast(planted_fred_state());
+    rig.server.broadcast(ServerMsg::Pong);
+    app.next_matching("the control frame", |m| matches!(m, ServerMsg::Pong))
+        .await;
+    other
+        .next_matching("the control frame", |m| matches!(m, ServerMsg::Pong))
+        .await;
+
+    let app_frames = app.take_all();
+    let app_states = fred_states(&app_frames);
+    assert_eq!(app_states.len(), 1);
+    assert_eq!(
+        row_ids(app_states[0]),
+        ["mail:m1", "slack:C1:1", "meeting:e1"],
+        "the Mac app is sent every row"
+    );
+    let other_frames = other.take_all();
+    let other_states = fred_states(&other_frames);
+    assert_eq!(other_states.len(), 1, "the frame itself still arrives");
+    assert_eq!(
+        row_ids(other_states[0]),
+        ["mail:m1", "meeting:e1"],
+        "mail rows keep today's behaviour; no Slack row"
+    );
+    for raw in &other.raw {
+        assert!(
+            !raw.to_lowercase().contains("secret-marker"),
+            "another local process saw Slack text: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slack_rows_in_a_replayed_fred_state_reach_the_mac_app_alone() {
+    let (_w, rig) = world_with_retained_state().await;
+
+    let mut late_app = app(&rig).await;
+    let frames = late_app.take_all();
+    let states = fred_states(&frames);
+    assert!(
+        states.iter().any(|m| row_ids(m).contains(&"slack:C1:1".to_string())),
+        "the Mac app is replayed the Slack row: {frames:?}"
+    );
+
+    for topics in [vec![Topic::Fred], vec![]] {
+        let mut late_other = rig.unix(topics.clone(), false).await;
+        let frames = late_other.take_all();
+        let states = fred_states(&frames);
+        assert!(!states.is_empty(), "{topics:?}: control: fred_state replayed");
+        for m in states {
+            assert!(!row_ids(m).contains(&"slack:C1:1".to_string()), "{topics:?}");
+        }
+        for raw in &late_other.raw {
+            assert!(
+                !raw.to_lowercase().contains("secret-marker"),
+                "{topics:?}: replayed Slack text: {raw}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn slack_rows_in_fred_state_are_not_replayed_to_a_process_that_adds_the_topic_later() {
+    let (_w, rig) = world_with_retained_state().await;
+
+    let mut other = rig.unix(vec![Topic::Teri], false).await;
+    other.take_all();
+    other
+        .send(&Conn::subscribe(vec![Topic::Teri, Topic::Fred]))
+        .await;
+    other.sync().await;
+    let frames = other.take_all();
+    let states = fred_states(&frames);
+    assert!(!states.is_empty(), "control: fred_state replayed");
+    for m in states {
+        assert!(!row_ids(m).contains(&"slack:C1:1".to_string()));
+    }
+    for raw in &other.raw {
+        assert!(!raw.to_lowercase().contains("secret-marker"), "{raw}");
+    }
+    // Control: the Mac app, adding the topic the same way, is.
+    let mut app = rig.unix(vec![Topic::Teri], true).await;
+    app.take_all();
+    app.send(&Conn::subscribe(vec![Topic::Teri, Topic::Fred]))
+        .await;
+    app.sync().await;
+    let frames = app.take_all();
+    assert!(fred_states(&frames)
+        .iter()
+        .any(|m| row_ids(m).contains(&"slack:C1:1".to_string())));
+}
+
 #[tokio::test]
 async fn a_refused_local_process_still_hears_its_own_refusal() {
     let fake = FakeSlack::start().await;
@@ -1496,6 +1859,40 @@ fn tool_json(result: &ToolResult) -> Value {
 
 async fn call(state: &McpSharedState, tool: &str, args: Value, caller: Option<&str>) -> ToolResult {
     dispatch(tool, Some(&args), state, caller).await
+}
+
+#[tokio::test]
+async fn fred_reads_no_more_than_the_character_cap_of_any_one_message() {
+    let fake = FakeSlack::start().await;
+    seed(
+        &fake,
+        "C9",
+        ConvKind::Public,
+        "general",
+        vec![
+            msg(1, "U0PEER", &"a".repeat(30_000)),
+            msg(2, "U0PEER", "short"),
+        ],
+        &ts(0),
+    );
+    let (_w, rig) = signed_in_world(fake).await;
+    let state = mcp_state(&rig);
+
+    let read = tool_json(
+        &call(
+            &state,
+            "fred.read_slack_conversation",
+            json!({"conversation": "C9", "limit": 50}),
+            Some("fred"),
+        )
+        .await,
+    );
+    let messages = read["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{read}");
+    let long = messages[0]["text"].as_str().unwrap();
+    assert!(long.chars().count() <= 4001, "{} chars", long.chars().count());
+    assert!(long.ends_with('…'));
+    assert_eq!(messages[1]["text"], "short");
 }
 
 #[tokio::test]

@@ -176,6 +176,7 @@ fn sign_in(id: &str, user: &str, app: Option<&str>) -> ClientMsg {
         request_id: id.into(),
         user_token: SignInToken::new(user.into()),
         app_token: app.map(|a| SignInToken::new(a.into())),
+        operator_nonce: None,
     }
 }
 
@@ -185,31 +186,37 @@ fn with_id(msg: ClientMsg, id: &str) -> ClientMsg {
         ClientMsg::SlackSignIn {
             user_token,
             app_token,
+            operator_nonce,
             ..
         } => ClientMsg::SlackSignIn {
             request_id: id.into(),
             user_token,
             app_token,
+            operator_nonce,
         },
-        ClientMsg::SlackSignOut { .. } => ClientMsg::SlackSignOut {
+        ClientMsg::SlackSignOut { operator_nonce, .. } => ClientMsg::SlackSignOut {
             request_id: id.into(),
+            operator_nonce,
         },
         ClientMsg::SlackMarkRead {
             conversation,
             thread_ts,
             up_to_ts,
+            operator_nonce,
             ..
         } => ClientMsg::SlackMarkRead {
             request_id: id.into(),
             conversation,
             thread_ts,
             up_to_ts,
+            operator_nonce,
         },
         ClientMsg::SlackConversationRequest {
             conversation,
             thread_ts,
             before,
             limit,
+            operator_nonce,
             ..
         } => ClientMsg::SlackConversationRequest {
             request_id: id.into(),
@@ -217,6 +224,7 @@ fn with_id(msg: ClientMsg, id: &str) -> ClientMsg {
             thread_ts,
             before,
             limit,
+            operator_nonce,
         },
         other => other,
     }
@@ -227,12 +235,14 @@ fn every_verb(id: &str) -> Vec<ClientMsg> {
         sign_in(id, FAKE_USER_TOKEN, Some(FAKE_APP_TOKEN)),
         ClientMsg::SlackSignOut {
             request_id: id.into(),
+            operator_nonce: None,
         },
         ClientMsg::SlackMarkRead {
             request_id: id.into(),
             conversation: CHANNEL_ID.into(),
             thread_ts: None,
             up_to_ts: ts(2),
+            operator_nonce: None,
         },
         ClientMsg::SlackConversationRequest {
             request_id: id.into(),
@@ -240,6 +250,7 @@ fn every_verb(id: &str) -> Vec<ClientMsg> {
             thread_ts: None,
             before: None,
             limit: 20,
+            operator_nonce: None,
         },
     ]
 }
@@ -291,6 +302,7 @@ async fn nothing_slack_touches_reaches_a_log_a_network_peer_or_another_local_pro
             thread_ts: thread,
             before: None,
             limit: 50,
+            operator_nonce: None,
         })
         .await;
         let frame = app
@@ -308,6 +320,7 @@ async fn nothing_slack_touches_reaches_a_log_a_network_peer_or_another_local_pro
         conversation: DM_ID.into(),
         thread_ts: None,
         up_to_ts: ts(2),
+        operator_nonce: None,
     })
     .await;
     assert_eq!((op, ok), (SlackOp::MarkRead, true));
@@ -366,6 +379,7 @@ async fn nothing_slack_touches_reaches_a_log_a_network_peer_or_another_local_pro
     .await;
     let (op, ok, _) = verb(&mut app, |id| ClientMsg::SlackSignOut {
         request_id: id.into(),
+        operator_nonce: None,
     })
     .await;
     assert_eq!((op, ok), (SlackOp::SignOut, true));

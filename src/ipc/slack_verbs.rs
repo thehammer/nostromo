@@ -1,7 +1,8 @@
 //! The four Slack verbs of the wire, answered for the operator app only.
 //!
 //! The trust check is here and nowhere else gets to skip it: any peer that is
-//! not [`PeerTrust::OperatorApp`] is answered `slack_result { ok: false,
+//! not [`PeerTrust::OperatorApp`], or whose frame fails the connection's
+//! `operator_nonce` and the answer-time peer re-check, is answered `slack_result { ok: false,
 //! reason: not_operator_app }` and the Slack service is never called. (A
 //! network peer never gets this far: `refuse_for_network` answers it first.)
 //! Nothing here logs; a `slack_sign_in` frame's tokens are secrets and its
@@ -49,17 +50,23 @@ fn result(request_id: String, op: SlackOp, outcome: SlackOutcome) -> ServerMsg {
 
 /// Answer a Slack verb on `reply`. Spawns: sign-in and sign-out wait on Slack
 /// and the Keychain.
-pub fn handle(msg: ClientMsg, trust: PeerTrust, reply: UnboundedSender<ServerMsg>) {
+pub fn handle(
+    msg: ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    reply: UnboundedSender<ServerMsg>) {
     let (request_id, op) = match &msg {
         ClientMsg::SlackConversationRequest { request_id, .. } => {
             (request_id.clone(), SlackOp::Conversation)
         }
         ClientMsg::SlackMarkRead { request_id, .. } => (request_id.clone(), SlackOp::MarkRead),
         ClientMsg::SlackSignIn { request_id, .. } => (request_id.clone(), SlackOp::SignIn),
-        ClientMsg::SlackSignOut { request_id } => (request_id.clone(), SlackOp::SignOut),
+        ClientMsg::SlackSignOut { request_id, .. } => (request_id.clone(), SlackOp::SignOut),
         _ => return,
     };
-    if trust != PeerTrust::OperatorApp {
+    // Who connected (`trust`, decided at `Hello`) and who is sending now (the
+    // connection's nonce, then a fresh look at the peer): both, or refused.
+    if trust != PeerTrust::OperatorApp || !matches!(answer_check, Some(Ok(()))) {
         let _ = reply.send(result(
             request_id,
             op,
@@ -81,8 +88,9 @@ pub fn handle(msg: ClientMsg, trust: PeerTrust, reply: UnboundedSender<ServerMsg
                 request_id,
                 user_token,
                 app_token,
+                ..
             } => result(request_id, op, service.sign_in(user_token, app_token).await),
-            ClientMsg::SlackSignOut { request_id } => {
+            ClientMsg::SlackSignOut { request_id, .. } => {
                 result(request_id, op, service.sign_out().await)
             }
             ClientMsg::SlackMarkRead {
@@ -90,6 +98,7 @@ pub fn handle(msg: ClientMsg, trust: PeerTrust, reply: UnboundedSender<ServerMsg
                 conversation,
                 thread_ts,
                 up_to_ts,
+                ..
             } => result(
                 request_id,
                 op,
@@ -101,6 +110,7 @@ pub fn handle(msg: ClientMsg, trust: PeerTrust, reply: UnboundedSender<ServerMsg
                 thread_ts,
                 before,
                 limit,
+                ..
             } => {
                 let read = service
                     .read_conversation(

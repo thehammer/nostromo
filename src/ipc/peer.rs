@@ -1561,8 +1561,34 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         PeerTrust::OperatorApp => without_push_facts(msg),
         // Another local process is not the operator's app: it is not told the
         // folders and switches the daemon's auto-start runs on.
-        _ => without_run_facts(without_push_facts(msg)),
+        _ => without_slack_rows(without_run_facts(without_push_facts(msg))),
     })
+}
+
+/// A `fred_state` without its Slack rows (and every other frame as it is).
+/// Slack rows carry message text and sender names, which only the verified Mac
+/// app is sent (like `slack_state`); another local process keeps the mail and
+/// calendar rows and the counts. Mail rows are not touched here.
+pub fn without_slack_rows(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: Some(mut needs_you),
+            sources,
+        } => {
+            needs_you
+                .rows
+                .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
+            ServerMsg::FredState {
+                mailbox,
+                calendar,
+                needs_you: Some(needs_you),
+                sources,
+            }
+        }
+        other => other,
+    }
 }
 
 /// A focus list frame without `cwd` and `keep_running` (the operator's app's
@@ -2389,6 +2415,64 @@ pub fn withheld_msg_for(trust: PeerTrust) -> ServerMsg {
 mod tests {
     use super::*;
     use crate::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
+
+    #[test]
+    fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
+        use crate::data::fred_needs_you::{
+            FredSourceKind, NeedsYouKind, NeedsYouRow, NeedsYouSnapshot,
+        };
+        let row = |id: &str, source, kind| NeedsYouRow {
+            id: id.into(),
+            source,
+            kind,
+            title: "SECRET-MARKER-title".into(),
+            from: Some("SECRET-MARKER-sender".into()),
+            at: None,
+            account: None,
+            web_link: None,
+            join_url: None,
+            dimmed: false,
+        };
+        let frame = || ServerMsg::FredState {
+            mailbox: Default::default(),
+            calendar: Default::default(),
+            needs_you: Some(NeedsYouSnapshot {
+                rows: vec![
+                    row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
+                    row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
+                    row("meeting:1", FredSourceKind::Calendar, NeedsYouKind::MeetingSoon),
+                ],
+                count: 3,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+        };
+        let ids = |m: ServerMsg| -> Vec<String> {
+            match m {
+                ServerMsg::FredState { needs_you, .. } => {
+                    needs_you.unwrap().rows.into_iter().map(|r| r.id).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let tags = SensitiveTags::default();
+        assert_eq!(
+            ids(outbound(PeerTrust::OperatorApp, frame(), &tags).unwrap()),
+            ["mail:1", "slack:1", "meeting:1"]
+        );
+        // Every other peer that is sent a `fred_state` at all: no Slack row.
+        for trust in [PeerTrust::LocalOther, PeerTrust::Routed] {
+            if let Some(sent) = outbound(trust, frame(), &tags) {
+                let json = serde_json::to_string(&sent).unwrap();
+                assert!(!json.contains("slack:1"), "{trust:?}: {json}");
+            }
+        }
+        assert_eq!(
+            ids(outbound(PeerTrust::LocalOther, frame(), &tags).unwrap()),
+            ["mail:1", "meeting:1"],
+            "mail rows keep today's behaviour"
+        );
+    }
 
     #[test]
     fn is_perri_agent_matches_the_bare_name_only() {

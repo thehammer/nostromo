@@ -779,6 +779,7 @@ impl SlackSource {
                 }
                 let _ = run_blocking(self.store.clone(), KEYCHAIN_TIMEOUT, |s| s.delete()).await;
                 self.drop_content(Phase::NotSetUp);
+                self.forget_local_marks();
                 if let Some(reply) = reply {
                     let _ = reply.send(());
                 }
@@ -814,6 +815,22 @@ impl SlackSource {
         self.last_good = None;
         self.mark_read_available = false;
         self.phase = phase;
+    }
+
+    /// An explicit sign-out is the person asking for it all to go: the local
+    /// marks and tracked threads, in memory and on disk. Best effort: the
+    /// sign-out never fails because the file could not be removed. (A change of
+    /// credentials is not this: it keeps them.)
+    fn forget_local_marks(&mut self) {
+        self.local_cursors.clear();
+        self.model.threads.clear();
+        // Empty is what is "on disk" now, so `persist` does not write it back.
+        self.last_saved = Some(LocalState::default());
+        if let Some(path) = &self.state_path {
+            if std::fs::remove_file(path).is_err() && path.exists() {
+                debug!("slack: could not remove the local state file");
+            }
+        }
     }
 
     /// The catch-up still has conversations to list or read.

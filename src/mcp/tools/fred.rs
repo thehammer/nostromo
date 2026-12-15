@@ -367,6 +367,18 @@ pub fn list_slack(pty_id: Option<&str>) -> Value {
     })
 }
 
+/// Most characters of one message `fred.read_slack_conversation` returns: with
+/// the 50-message cap it bounds the tool's output.
+pub const SLACK_MESSAGE_CHAR_CAP: usize = 4000;
+
+/// `text` cut to [`SLACK_MESSAGE_CHAR_CAP`] characters, with an ellipsis when cut.
+fn capped_message_text(text: String) -> String {
+    match text.char_indices().nth(SLACK_MESSAGE_CHAR_CAP) {
+        None => text,
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+    }
+}
+
 /// Input for `fred.read_slack_conversation`.
 #[derive(serde::Deserialize)]
 pub struct SlackConversationInput {
@@ -406,7 +418,7 @@ pub async fn read_slack_conversation(
                 "ts": m.ts,
                 "from": m.user_name,
                 "at": m.at,
-                "text": SegmentWire::plain(&m.segments),
+                "text": capped_message_text(SegmentWire::plain(&m.segments)),
                 "edited": m.edited,
                 "thread_ts": m.thread_ts,
                 "reply_count": m.reply_count,
@@ -414,5 +426,24 @@ pub async fn read_slack_conversation(
                 "mentions_me": m.mentions_me,
             })).collect::<Vec<_>>(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod slack_cap_tests {
+    use super::*;
+
+    #[test]
+    fn one_message_is_cut_to_the_character_cap_and_a_short_one_is_not() {
+        let short = "short ünïcode text".to_string();
+        assert_eq!(capped_message_text(short.clone()), short);
+
+        let exactly = "é".repeat(SLACK_MESSAGE_CHAR_CAP);
+        assert_eq!(capped_message_text(exactly.clone()), exactly);
+
+        let long = "é".repeat(SLACK_MESSAGE_CHAR_CAP * 5);
+        let cut = capped_message_text(long);
+        assert_eq!(cut.chars().count(), SLACK_MESSAGE_CHAR_CAP + 1);
+        assert!(cut.ends_with('…'));
     }
 }

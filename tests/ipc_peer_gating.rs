@@ -15676,12 +15676,14 @@ mod slack_gating {
                     request_id: "net-1".into(),
                     user_token: SignInToken::new(FAKE_USER_TOKEN.into()),
                     app_token: Some(SignInToken::new(FAKE_APP_TOKEN.into())),
+                    operator_nonce: None,
                 },
             ),
             (
                 "slack_sign_out",
                 ClientMsg::SlackSignOut {
                     request_id: "net-2".into(),
+                    operator_nonce: None,
                 },
             ),
             (
@@ -15691,6 +15693,7 @@ mod slack_gating {
                     conversation: "C1".into(),
                     thread_ts: None,
                     up_to_ts: super::rig::ts(2),
+                    operator_nonce: None,
                 },
             ),
             (
@@ -15701,6 +15704,7 @@ mod slack_gating {
                     thread_ts: None,
                     before: None,
                     limit: 20,
+                    operator_nonce: None,
                 },
             ),
         ]

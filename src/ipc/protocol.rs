@@ -2776,6 +2776,10 @@ pub enum ClientMsg {
         before: Option<String>,
         /// At most 50.
         limit: u32,
+        /// The `operator_nonce` from this connection's `Welcome`; the verb is
+        /// refused without it (and the answer-time peer re-check).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
     /// Mark a conversation (or thread) read up to `up_to_ts`. Only a person
     /// asks: answered with `SlackResult`.
@@ -2785,6 +2789,9 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_ts: Option<String>,
         up_to_ts: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
     /// Sign in with a user token (and an optional app token). The tokens are
     /// secrets: `Debug` prints `<redacted>`, and they are never logged, echoed
@@ -2794,10 +2801,18 @@ pub enum ClientMsg {
         user_token: crate::data::slack::wire::SignInToken,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_token: Option<crate::data::slack::wire::SignInToken>,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
-    /// `auth.revoke`, delete the Keychain item, forget everything.
+    /// `auth.revoke`, delete the Keychain item, forget everything (and delete
+    /// the local marks file: an explicit sign-out is the person asking for it
+    /// all to go).
     SlackSignOut {
         request_id: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
 
     // ── model switching ───────────────────────────────────────────────────────

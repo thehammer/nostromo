@@ -2575,6 +2575,10 @@ where
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
+                            | ClientMsg::SlackConversationRequest { operator_nonce: sent, .. }
+                            | ClientMsg::SlackMarkRead { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignIn { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignOut { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
                                 Some(check_operator_answer(&origin, operator_nonce.as_deref(), sent.as_deref()).await)
@@ -4775,7 +4779,7 @@ fn handle_client_msg(
         | ClientMsg::SlackMarkRead { .. }
         | ClientMsg::SlackSignIn { .. }
         | ClientMsg::SlackSignOut { .. } => {
-            crate::ipc::slack_verbs::handle(msg, trust, targeted_tx.clone());
+            crate::ipc::slack_verbs::handle(msg, trust, answer_check, targeted_tx.clone());
         }
 
         ClientMsg::WorkRefresh {
