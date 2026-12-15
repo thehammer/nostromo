@@ -3528,6 +3528,7 @@ const G1_EVASIONS: &[&str] = &[
     // a marker written to a file that a later command runs, or fed to a non-data program
     "echo ecs_connect > x.sh; ./x.sh",
     "./x.sh & echo ecs_connect > x.sh",
+    "echo ecs_connect > .git/hooks/pre-commit; ls; git commit -m x; ./y",
     "./x.sh | echo ecs_connect > x.sh",
     "echo ecs_connect | tee x.sh; ./x.sh",
     "echo ecs_connect | ./filter",

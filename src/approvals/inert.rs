@@ -1266,10 +1266,17 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
                 at -= 1;
             }
             let end = chain.iter().map(|&i| cmds[i].span.end).max().unwrap_or(0);
-            let later_runs = cmds
-                .iter()
-                .enumerate()
-                .any(|(i, c)| !chain.contains(&i) && c.span.start >= end && programs[i].is_none());
+            let later_runs = cmds.iter().enumerate().any(|(i, c)| {
+                // `git` and `gh` load hooks, config and aliases from disk: a file
+                // written just before them can be what they run.
+                let loads_config = c
+                    .words
+                    .first()
+                    .is_some_and(|w| matches!(w.text.as_str(), "git" | "gh"));
+                !chain.contains(&i)
+                    && c.span.start >= end
+                    && (programs[i].is_none() || loads_config)
+            });
             if later_runs {
                 return false;
             }
