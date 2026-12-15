@@ -44,6 +44,9 @@ struct FredSlackTabModel: Equatable {
     static let signOutConfirmText = "Fred will forget your Slack sign-in and clear Slack from this Mac."
     static let revokeNotice = "Also revoke the app-level token in your Slack app's settings (Basic Information → App-Level Tokens)."
     static let signOutFailedWords = "Couldn't sign out of Slack."
+    /// Said when the daemon never answered a sign-out in `signOutTimeout`.
+    static let signOutUnknownWords = "Couldn't tell whether Slack signed out. Check the status above, then try again."
+    static let signOutTimeout: TimeInterval = 30
     static let selectionPlaceholder = "Conversation view arrives in the next update"
 
     /// The header's words, without the action's own word (the header draws a real button for it).
@@ -73,7 +76,8 @@ struct FredSlackTabModel: Equatable {
             // Without a `slack_state` the daemon may not speak Slack: no sign-in is offered to a frame it ignores.
             action = hasSlackFrames ? FredStateWording.slackAction(status) : nil
         }
-        if signedIn, let name = state?.workspace?.name {
+        if signedIn, let raw = state?.workspace?.name,
+           let name = FredSlackText.clean(raw, limit: FredSlackText.nameLimit) {
             workspaceLine = "\(name) · Signed in as you"
         } else {
             workspaceLine = nil
@@ -156,7 +160,10 @@ final class FredSlackTabView: NSView {
     /// The default sign-out confirmation while it is open.
     private(set) var signOutConfirmation: FredSlackSignOutConfirmation?
     private var signOutInFlight = false
+    private var signOutAttempt = 0
     private let gate: PersonGate
+    /// Runs `fire` after `seconds` on the main thread. Tests replace it with a clock they advance.
+    private let schedule: (_ seconds: TimeInterval, _ fire: @escaping () -> Void) -> Void
     /// The note shown after signing out (where to revoke the app-level token) or after a failed sign-out.
     private(set) var infoText: String?
 
@@ -179,9 +186,13 @@ final class FredSlackTabView: NSView {
     var menuTitles: [String] { menuButton.isHidden ? [] : menuButton.itemArray.dropFirst().map(\.title) }
     var showsList: Bool { !scroll.isHidden }
 
-    init(actions: FredSlackActions?, gate: PersonGate = PersonGate()) {
+    init(actions: FredSlackActions?, gate: PersonGate = PersonGate(),
+         schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void = { seconds, fire in
+             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: fire)
+         }) {
         self.actions = actions
         self.gate = gate
+        self.schedule = schedule
         self.model = FredSlackTabModel(state: nil, source: nil, in: .current)
         super.init(frame: .zero)
         setAccessibilityIdentifier("fred.slack.pane")
@@ -338,15 +349,26 @@ final class FredSlackTabView: NSView {
         confirmSignOut { [weak self] confirmed in
             guard confirmed, let self, !self.signOutInFlight else { return }
             self.signOutInFlight = true
+            self.signOutAttempt += 1
+            let mine = self.signOutAttempt
+            self.schedule(FredSlackTabModel.signOutTimeout) { [weak self] in
+                guard let self, self.signOutInFlight, self.signOutAttempt == mine else { return }
+                self.finishSignOut(FredSlackTabModel.signOutUnknownWords)
+            }
             actions.signOut { [weak self] result in
-                guard let self else { return }
-                self.signOutInFlight = false
-                self.infoText = result.ok ? FredSlackTabModel.revokeNotice : FredSlackTabModel.signOutFailedWords
-                self.infoLabel.stringValue = self.infoText ?? ""
-                self.infoLabel.isHidden = false
-                self.needsLayout = true
+                // After the wait ran out the tab already said it could not tell: the daemon's state shows the outcome.
+                guard let self, self.signOutInFlight, self.signOutAttempt == mine else { return }
+                self.finishSignOut(result.ok ? FredSlackTabModel.revokeNotice : FredSlackTabModel.signOutFailedWords)
             }
         }
+    }
+
+    private func finishSignOut(_ words: String) {
+        signOutInFlight = false
+        infoText = words
+        infoLabel.stringValue = words
+        infoLabel.isHidden = false
+        needsLayout = true
     }
 
     /// The default confirmation: a sheet on the window whose Sign out button acts only for a person.
@@ -402,10 +424,13 @@ final class FredSlackSignOutConfirmation: NSObject {
     var onDecision: ((Bool) -> Void)?
 
     private let gate: PersonGate
+    /// When the confirmation went on screen, on the gate's clock: a press before `PersonGate.armDelay` is ignored.
+    private let shownAt: TimeInterval
     private var decided = false
 
     init(gate: PersonGate = PersonGate()) {
         self.gate = gate
+        shownAt = gate.now()
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 130),
                           styleMask: [.titled], backing: .buffered, defer: true)
         super.init()
@@ -446,9 +471,10 @@ final class FredSlackSignOutConfirmation: NSObject {
         window.contentView = content
     }
 
-    /// Only a person's click or key press on the button signs out; anything else does nothing.
+    /// Only a person's click or key press on the button signs out, once the question has been up for the arm
+    /// delay and not as the second click of a double-click; anything else does nothing.
     @objc func confirmPressed() {
-        guard gate.permit(button: confirmButton) != nil else { return }
+        guard gate.permitConfirmation(button: confirmButton, shownAt: shownAt) != nil else { return }
         decide(true)
     }
 

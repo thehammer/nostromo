@@ -265,7 +265,17 @@ final class FredSlackTabTests: XCTestCase {
         }
     }
 
+    /// A clock the tests advance: `schedule` keeps what the tab asked to run later.
+    private final class FakeClock {
+        var pending: [(seconds: TimeInterval, fire: () -> Void)] = []
+        func schedule(_ seconds: TimeInterval, _ fire: @escaping () -> Void) { pending.append((seconds, fire)) }
+        func fireAll() { let due = pending; pending = []; due.forEach { $0.fire() } }
+    }
+
     private let fake = Fake()
+    private let clock = FakeClock()
+    /// The person gate's clock (the arm delay of the sign-out confirmation); tests advance it.
+    private var gateNow = ProcessInfo.processInfo.systemUptime
     private var window: NSWindow?
     private var surface: FredSurfaceView?
     private var tabs: [FredSlackTabView] = []
@@ -285,7 +295,9 @@ final class FredSlackTabTests: XCTestCase {
     private func makeTab(_ state: SlackState? = nil, source: FredSourceStatus? = nil,
                          voiceOver: Bool = false) -> FredSlackTabView {
         let tab = FredSlackTabView(actions: fake.actions,
-                                   gate: PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false }))
+                                   gate: PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false },
+                                                    now: { [unowned self] in gateNow }),
+                                   schedule: clock.schedule)
         tab.render(state: state, source: source, in: zone, now: now)
         return tab
     }
@@ -513,7 +525,15 @@ final class FredSlackTabTests: XCTestCase {
         let tab = makeTab(SlackState(status: status(.notSetUp)))
         tab.actionPressed()
         XCTAssertNil(tab.connectSheet)
-        XCTAssertNil(tab.connectSheet, "nothing left behind to block the next press")
+
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 420), styleMask: [.titled],
+                         backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = tab
+        window = w
+        tabs.append(tab)
+        tab.actionPressed()
+        XCTAssertNotNil(tab.connectSheet, "nothing left behind to block the next press")
     }
 
     func testAnUnconfiguredTabWithNoActionsOpensNoSheet() {
@@ -578,11 +598,67 @@ final class FredSlackTabTests: XCTestCase {
         let tab = makeListedTab(try slackState("slack-state.json"), voiceOver: true)
         tab.signOutChosen()
         let confirmation = try XCTUnwrap(tab.signOutConfirmation)
+        gateNow += PersonGate.armDelay + 0.1
 
         _ = confirmation.confirmButton.accessibilityPerformPress()
 
         XCTAssertEqual(fake.signOutDone.count, 1)
         XCTAssertNil(tab.signOutConfirmation)
+    }
+
+    func testThePromptDoesNotConfirmBeforeItsArmDelay() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"), voiceOver: true)
+        tab.signOutChosen()
+        let confirmation = try XCTUnwrap(tab.signOutConfirmation)
+        gateNow += PersonGate.armDelay - 0.1
+
+        _ = confirmation.confirmButton.accessibilityPerformPress()
+
+        XCTAssertTrue(fake.signOutDone.isEmpty, "a press the moment the prompt opened signed out")
+        XCTAssertNotNil(tab.signOutConfirmation)
+    }
+
+    func testWithNoAnswerInTimeTheTabSaysItCouldNotTellAndSignOutIsOfferedAgain() throws {
+        let tab = makeTab(try slackState("slack-state.json"))
+        tab.confirmSignOut = { decide in decide(true) }
+
+        tab.signOutChosen()
+        XCTAssertEqual(clock.pending.map { $0.seconds }, [FredSlackTabModel.signOutTimeout])
+        tab.signOutChosen()
+        XCTAssertEqual(fake.signOutDone.count, 1, "still waiting: no second request")
+
+        clock.fireAll()
+
+        XCTAssertEqual(tab.infoText, FredSlackTabModel.signOutUnknownWords)
+        let info = find("fred.slack.info", in: tab) as? NSTextField
+        XCTAssertEqual(info?.stringValue, FredSlackTabModel.signOutUnknownWords)
+        XCTAssertEqual(info?.isHidden, false)
+
+        // A late answer changes nothing; Sign out works again.
+        fake.signOutDone[0](SlackResult(requestId: "r", op: .signOut, ok: true))
+        XCTAssertEqual(tab.infoText, FredSlackTabModel.signOutUnknownWords)
+        tab.signOutChosen()
+        XCTAssertEqual(fake.signOutDone.count, 2)
+    }
+
+    func testAnAnswerBeforeTheSignOutTimeoutMakesTheTimeoutDoNothing() throws {
+        let tab = makeTab(try slackState("slack-state.json"))
+        tab.confirmSignOut = { decide in decide(true) }
+        tab.signOutChosen()
+        fake.signOutDone[0](SlackResult(requestId: "r", op: .signOut, ok: true))
+
+        clock.fireAll()
+
+        XCTAssertEqual(tab.infoText, revokeNote)
+    }
+
+    func testTheWorkspaceNameIsCleanedLikeEveryOtherName() {
+        let hostile = SlackWorkspace(name: "Ac\u{202E}me\u{200B}\nCo\u{7}", domain: "acme", teamId: "T0")
+        let m = model(SlackState(status: status(.live), workspace: hostile, me: me))
+        let line = m.workspaceLine ?? ""
+        for scalar in ["\u{202E}", "\u{200B}", "\n", "\u{7}"] { XCTAssertFalse(line.contains(scalar)) }
+        XCTAssertTrue(line.hasSuffix(" · Signed in as you"))
+        XCTAssertTrue(line.hasPrefix("Ac"))
     }
 
     func testDecliningTheConfirmationSignsNothingOut() throws {
@@ -764,8 +840,14 @@ final class FredSlackTabTests: XCTestCase {
     }
 
     func testAnEmojiNameSurvivesCleaning() {
-        let name = "Team 🚀 Launch 👩‍💻"
+        let name = "Team 🚀 Launch 🎉"
         XCTAssertEqual(FredSlackTabModel.displayName(conv("C1", .public, name, .channels)), "#\(name)")
+    }
+
+    func testAZeroWidthJoinerIsStrippedSoAJoinedEmojiBecomesItsParts() {
+        // The cleaning drops format characters on purpose (U+200D hides text), so a joined emoji splits.
+        let joined = "Team 👩\u{200D}💻"
+        XCTAssertEqual(FredSlackTabModel.displayName(conv("C1", .public, joined, .channels)), "#Team 👩💻")
     }
 
     func testAVeryLongNameIsCutAtTheLimitWithAnEllipsis() {
@@ -855,6 +937,15 @@ final class FredSlackSignOutGateTests: MouseQueueTestCase {
 
     private var windows: [NSWindow] = []
     private var decisions: [Bool] = []
+    /// The gate's clock; events are stamped from it, and `armed()` moves it past the arm delay.
+    private var gateNow = ProcessInfo.processInfo.systemUptime
+
+    private func armed() { gateNow += PersonGate.armDelay + 0.1 }
+
+    private func click(in c: FredSlackSignOutConfirmation, count: Int = 1) {
+        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window, timestamp: gateNow, clickCount: count)
+        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+    }
 
     override func tearDown() {
         for w in windows { w.contentView = nil; w.close() }
@@ -864,7 +955,8 @@ final class FredSlackSignOutGateTests: MouseQueueTestCase {
     }
 
     private func makeConfirmation(voiceOver: Bool = false) -> FredSlackSignOutConfirmation {
-        let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false })
+        let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false },
+                              now: { [unowned self] in gateNow })
         let c = FredSlackSignOutConfirmation(gate: gate)
         c.onDecision = { [unowned self] in decisions.append($0) }
         c.window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
@@ -893,15 +985,33 @@ final class FredSlackSignOutGateTests: MouseQueueTestCase {
     func testAnAccessibilityPressWithVoiceOverOnSignsOut() {
         let c = makeConfirmation(voiceOver: true)
         makeCurrent(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        armed()
         _ = c.confirmButton.accessibilityPerformPress()
         XCTAssertEqual(decisions, [true])
     }
 
     func testAPersonsClickSignsOut() {
         let c = makeConfirmation()
-        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
-        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+        armed()
+        click(in: c)
         XCTAssertEqual(decisions, [true])
+    }
+
+    func testAClickBeforeTheArmDelayDoesNothingAndALaterOneSignsOut() {
+        let c = makeConfirmation()
+        gateNow += PersonGate.armDelay - 0.1
+        click(in: c)
+        XCTAssertEqual(decisions, [], "the click that opened the prompt (or a fast second one) signed out")
+        armed()
+        click(in: c)
+        XCTAssertEqual(decisions, [true])
+    }
+
+    func testTheSecondClickOfADoubleClickDoesNotSignOut() {
+        let c = makeConfirmation()
+        armed()
+        click(in: c, count: 2)
+        XCTAssertEqual(decisions, [])
     }
 
     func testAProgrammaticClickDoesNotSignOutEvenWhenAFreshClickIsCurrent() {
@@ -926,9 +1036,9 @@ final class FredSlackSignOutGateTests: MouseQueueTestCase {
 
     func testTheDecisionIsReportedOnce() {
         let c = makeConfirmation()
-        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
-        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
-        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+        armed()
+        click(in: c)
+        click(in: c)
         c.cancelPressed()
         XCTAssertEqual(decisions, [true])
     }

@@ -190,12 +190,15 @@ final class FredSlackConnectSheetTests: MouseQueueTestCase {
     }
 
     /// The sheet's window parked offscreen, so an event can be "in" it.
-    private func makeSheet(voiceOver: Bool = false, actions: FredSlackActions? = nil) -> FredSlackConnectController {
+    /// `onScreen` puts it where a screen shows it: macOS clears the Return key equivalent of buttons in a
+    /// window parked at (-30000, -30000), so a real Return needs a window that is genuinely on screen.
+    private func makeSheet(voiceOver: Bool = false, actions: FredSlackActions? = nil,
+                           onScreen: Bool = false) -> FredSlackConnectController {
         let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false })
         let c = FredSlackConnectController(actions: actions ?? fake.actions, gate: gate, schedule: clock.schedule)
         c.onClose = { [unowned self] in self.closed += 1 }
-        c.window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
-        c.window.orderFrontRegardless()
+        c.window.setFrameOrigin(onScreen ? NSPoint(x: 100, y: 100) : NSPoint(x: -30000, y: -30000))
+        if onScreen { c.window.makeKeyAndOrderFront(nil) } else { c.window.orderFrontRegardless() }
         windows.append(c.window)
         RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         return c
@@ -207,10 +210,14 @@ final class FredSlackConnectSheetTests: MouseQueueTestCase {
         c.connectButton.whileHandling(event) { c.connectButton.performClick(nil) }
     }
 
-    /// A person presses Return with the sheet up.
-    private func personPressesReturn(_ c: FredSlackConnectController) {
-        let event = GestureFixtures.key(in: c.window, characters: "\r", keyCode: 36)
-        c.connectButton.whileHandling(event) { c.connectButton.performClick(nil) }
+    /// Return through the window's key-equivalent path, the way AppKit delivers a key press.
+    @discardableResult
+    private func pressReturn(_ type: NSEvent.EventType = .keyDown, in c: FredSlackConnectController,
+                             eventWindow: NSWindow? = nil,
+                             timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let event = GestureFixtures.key(type, in: eventWindow ?? c.window, characters: "\r", keyCode: 36,
+                                        timestamp: timestamp)
+        return c.window.performKeyEquivalent(with: event)
     }
 
     /// Another process presses Connect through Accessibility while a person's recent click is the current event.
@@ -379,12 +386,44 @@ final class FredSlackConnectSheetTests: MouseQueueTestCase {
         XCTAssertEqual(fake.signIns.first?.user, userToken)
     }
 
-    func testAPersonsReturnKeySendsTheTokens() {
-        let c = makeSheet()
-        enter(c, user: userToken)
+    func testConnectIsTheReturnKeyButton() {
+        // Independent of any window position: the window is never ordered in.
+        let c = FredSlackConnectController(actions: fake.actions, gate: PersonGate(), schedule: clock.schedule)
         XCTAssertEqual(c.connectButton.keyEquivalent, "\r")
-        personPressesReturn(c)
+    }
+
+    func testAPersonsReturnKeySendsTheTokens() {
+        let c = makeSheet(onScreen: true)
+        enter(c, user: userToken)
+        XCTAssertTrue(c.window.defaultButtonCell === c.connectButton.cell, "Connect is the window's Return button")
+
+        XCTAssertTrue(pressReturn(in: c))
+
         XCTAssertEqual(fake.signIns.count, 1)
+        XCTAssertEqual(fake.signIns.first?.user, userToken)
+    }
+
+    func testAStaleReturnSendsNothing() {
+        let c = makeSheet(onScreen: true)
+        enter(c, user: userToken)
+        pressReturn(in: c, timestamp: ProcessInfo.processInfo.systemUptime - 5)
+        XCTAssertTrue(fake.signIns.isEmpty)
+    }
+
+    func testAReturnKeyUpSendsNothing() {
+        let c = makeSheet(onScreen: true)
+        enter(c, user: userToken)
+        pressReturn(.keyUp, in: c)
+        XCTAssertTrue(fake.signIns.isEmpty)
+    }
+
+    func testAReturnFromAnotherWindowSendsNothing() {
+        let c = makeSheet(onScreen: true)
+        enter(c, user: userToken)
+        let other = GestureFixtures.offscreenWindow()
+        windows.append(other)
+        pressReturn(in: c, eventWindow: other)
+        XCTAssertTrue(fake.signIns.isEmpty)
     }
 
     func testAProgrammaticClickSendsNothingEvenWhenAFreshClickIsCurrent() {
