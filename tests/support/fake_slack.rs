@@ -94,6 +94,8 @@ pub struct FakeWorkspace {
     revoked_at_slack: bool,
     marks: Vec<(String, String)>,
     requests: HashMap<String, usize>,
+    /// Requests per `(method, channel)`.
+    channel_requests: HashMap<(String, String), usize>,
     /// One-shot: next call to the method answers 429 with this header (None = no header).
     http_429: HashMap<String, Option<String>>,
     /// One-shot: next call answers 200 `{"ok":false,"error":"ratelimited"}` (+ optional header).
@@ -149,6 +151,7 @@ impl FakeWorkspace {
             revoked_at_slack: false,
             marks: vec![],
             requests: HashMap::new(),
+            channel_requests: HashMap::new(),
             http_429: HashMap::new(),
             ratelimited_body: HashMap::new(),
             stalled: HashSet::new(),
@@ -225,6 +228,39 @@ fn message_json(m: &FakeMessage) -> Value {
             .map(|(n, t)| json!({"name": n, "filetype": t}))
             .collect();
         o.insert("files".into(), json!(files));
+    }
+    v
+}
+
+/// A message as Slack returns it in a list: a thread parent also carries
+/// `thread_ts`, `reply_count`, `reply_users` and `latest_reply`.
+fn message_json_in(c: &FakeConversation, m: &FakeMessage) -> Value {
+    let mut v = message_json(m);
+    let is_parent = m.thread_ts.as_deref().is_none_or(|t| t == m.ts);
+    if is_parent {
+        let replies: Vec<&FakeMessage> = c
+            .messages
+            .iter()
+            .filter(|r| r.thread_ts.as_deref() == Some(m.ts.as_str()) && r.ts != m.ts)
+            .collect();
+        if !replies.is_empty() {
+            let mut users: Vec<String> = vec![];
+            for r in &replies {
+                if !users.contains(&r.user) {
+                    users.push(r.user.clone());
+                }
+            }
+            let latest = replies
+                .iter()
+                .map(|r| r.ts.clone())
+                .max_by(|a, b| a.parse::<f64>().unwrap_or(0.0).total_cmp(&b.parse::<f64>().unwrap_or(0.0)))
+                .unwrap_or_default();
+            let o = v.as_object_mut().unwrap();
+            o.insert("thread_ts".into(), json!(m.ts));
+            o.insert("reply_count".into(), json!(replies.len()));
+            o.insert("reply_users".into(), json!(users));
+            o.insert("latest_reply".into(), json!(latest));
+        }
     }
     v
 }
@@ -350,6 +386,16 @@ impl FakeSlack {
         self.with(|w| w.requests.get(method).copied().unwrap_or(0))
     }
 
+    /// Requests that reached the fake for `method` about one `channel`.
+    pub fn requests_for(&self, method: &str, channel: &str) -> usize {
+        self.with(|w| {
+            w.channel_requests
+                .get(&(method.to_string(), channel.to_string()))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
     /// Every `conversations.mark` accepted: `(conversation, ts)`.
     pub fn marks(&self) -> Vec<(String, String)> {
         self.with(|w| w.marks.clone())
@@ -441,6 +487,11 @@ impl Respond for FakeResponder {
 
         let mut w = self.state.lock().unwrap();
         *w.requests.entry(method.clone()).or_default() += 1;
+        if let Some(ch) = params.get("channel") {
+            *w.channel_requests
+                .entry((method.clone(), ch.clone()))
+                .or_default() += 1;
+        }
 
         // The verb per method, pinned here and independent of the client's table.
         let want_post = matches!(
@@ -553,15 +604,21 @@ fn handle(w: &mut FakeWorkspace, method: &str, p: &HashMap<String, String>) -> R
             Some(c) if !c.members.contains(&me) => err("not_in_channel"),
             Some(c) => {
                 let oldest = p.get("oldest");
+                let latest = p.get("latest");
                 let mut msgs: Vec<&FakeMessage> = c
                     .messages
                     .iter()
                     .filter(|m| m.thread_ts.as_deref().is_none_or(|t| t == m.ts))
                     .filter(|m| oldest.is_none_or(|o| ts_gt(&m.ts, o)))
+                    .filter(|m| latest.is_none_or(|l| ts_gt(l, &m.ts)))
                     .collect();
-                msgs.sort_by(|a, b| b.ts.partial_cmp(&a.ts).unwrap());
+                msgs.sort_by(|a, b| {
+                    b.ts.parse::<f64>()
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.ts.parse::<f64>().unwrap_or(0.0))
+                });
                 ok(paginate(
-                    msgs.into_iter().map(message_json).collect(),
+                    msgs.into_iter().map(|m| message_json_in(c, m)).collect(),
                     "messages",
                     p,
                 ))
@@ -575,11 +632,15 @@ fn handle(w: &mut FakeWorkspace, method: &str, p: &HashMap<String, String>) -> R
                 let Some(parent) = c.messages.iter().find(|m| m.ts == ts) else {
                     return err("thread_not_found");
                 };
-                let mut out = vec![message_json(parent)];
+                let oldest = p.get("oldest");
+                let latest = p.get("latest");
+                let mut out = vec![message_json_in(c, parent)];
                 out.extend(
                     c.messages
                         .iter()
                         .filter(|m| m.thread_ts.as_deref() == Some(ts.as_str()) && m.ts != ts)
+                        .filter(|m| oldest.is_none_or(|o| ts_gt(&m.ts, o)))
+                        .filter(|m| latest.is_none_or(|l| ts_gt(l, &m.ts)))
                         .map(message_json),
                 );
                 ok(paginate(out, "messages", p))

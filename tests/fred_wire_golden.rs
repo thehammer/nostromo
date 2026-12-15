@@ -385,12 +385,17 @@ fn words_the_daemon_does_not_know_decode_to_unknown() {
     assert_eq!(kind, FredSourceKind::Unknown);
     let state: FredSourceState = serde_json::from_value(json!("hibernating")).unwrap();
     assert_eq!(state, FredSourceState::Unknown);
-    let row_kind: NeedsYouKind = serde_json::from_value(json!("slack_dm")).unwrap();
-    assert_eq!(
-        row_kind,
-        NeedsYouKind::Unknown,
-        "S1's kinds are not known yet"
-    );
+    let row_kind: NeedsYouKind = serde_json::from_value(json!("slack_poll")).unwrap();
+    assert_eq!(row_kind, NeedsYouKind::Unknown);
+    for (word, known) in [
+        ("slack_dm", NeedsYouKind::SlackDm),
+        ("slack_mention", NeedsYouKind::SlackMention),
+        ("slack_thread", NeedsYouKind::SlackThread),
+    ] {
+        let kind: NeedsYouKind = serde_json::from_value(json!(word)).unwrap();
+        assert_eq!(kind, known);
+        assert_eq!(serde_json::to_value(known).unwrap(), json!(word));
+    }
     let summary: NeedsYouSummary = serde_json::from_value(json!("someday")).unwrap();
     assert_eq!(summary, NeedsYouSummary::Unknown);
     let reason: FredRefreshReason = serde_json::from_value(json!("hover")).unwrap();
@@ -411,7 +416,7 @@ fn words_the_daemon_does_not_know_decode_to_unknown() {
         }
     ));
     let list: NeedsYouSnapshot = serde_json::from_value(json!({
-        "rows": [{"id": "x:1", "source": "slack", "kind": "slack_mention", "title": "t"}],
+        "rows": [{"id": "x:1", "source": "slack", "kind": "slack_reaction", "title": "t"}],
         "count": 1, "summary": "has_items"
     }))
     .unwrap();

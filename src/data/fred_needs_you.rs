@@ -17,7 +17,8 @@
 //! * **R4 count**: the rows, plus the unread mail beyond the snapshot's item
 //!   window, so the badge equals the real number.
 //! * **R5 order**: `meeting_soon` (soonest first), `vip_mail` (newest first),
-//!   `invite` (soonest first), `unread_mail` (newest first).
+//!   `slack_mention` and `slack_dm` (newest first, together), `slack_thread`
+//!   (newest first), `invite` (soonest first), `unread_mail` (newest first).
 //! * **R6 states**: one of eight words per source, from its snapshot's state
 //!   and the wake flag.
 //! * **R7 summary**: `clear` only when there are no rows and every source was
@@ -142,6 +143,12 @@ pub enum NeedsYouKind {
     Invite,
     UnreadMail,
     VipMail,
+    /// A direct or group message with unread messages.
+    SlackDm,
+    /// A channel message that mentions the operator (or one of his groups).
+    SlackMention,
+    /// A reply, not his, in a thread he is in.
+    SlackThread,
     #[serde(other)]
     Unknown,
 }
@@ -209,6 +216,18 @@ pub struct SourceInputs<'a> {
     pub mailbox: Option<&'a MailboxSnapshot>,
     pub calendar: Option<&'a CalendarSnapshot>,
 }
+
+/// What the Slack source hands in: its state and its rows (already built by the
+/// Slack rules; this module only orders and dims them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackInput {
+    pub status: FredSourceStatus,
+    pub rows: Vec<NeedsYouRow>,
+}
+
+/// How old Slack's last good tick may be before "nothing needs you" can no
+/// longer be said (a few polls of the slowest mode).
+pub const SLACK_FRESH_WINDOW_MINUTES: i64 = 5;
 
 /// Sources that were woken (the machine slept) and have not completed a read
 /// since: they report `catching_up`.
@@ -295,6 +314,30 @@ pub fn needs_you_in<Tz: TimeZone>(
     windows: &Freshness,
     tz: &Tz,
 ) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
+    needs_you_in_with_slack(inputs, None, now, waking, windows, tz)
+}
+
+/// [`needs_you`] with Slack's input, when the daemon has one. `None` is exactly
+/// [`needs_you`]: the mail and calendar rules do not change.
+pub fn needs_you_with_slack(
+    inputs: &SourceInputs<'_>,
+    slack: Option<&SlackInput>,
+    now: DateTime<Utc>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
+    needs_you_in_with_slack(inputs, slack, now, waking, windows, &chrono::Local)
+}
+
+/// [`needs_you_in`] with Slack's input.
+pub fn needs_you_in_with_slack<Tz: TimeZone>(
+    inputs: &SourceInputs<'_>,
+    slack: Option<&SlackInput>,
+    now: DateTime<Utc>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+    tz: &Tz,
+) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
     let mut ranked: Vec<(Rank, NeedsYouRow)> = Vec::new();
     let mut remainder = 0usize;
     let mut statuses = Vec::new();
@@ -321,6 +364,16 @@ pub fn needs_you_in<Tz: TimeZone>(
     }
     fresh_enough.push(is_fresh(&calendar, now, windows.calendar));
     statuses.push(calendar);
+
+    if let Some(slack) = slack {
+        slack_rows(slack, &mut ranked);
+        fresh_enough.push(is_fresh(
+            &slack.status,
+            now,
+            Duration::minutes(SLACK_FRESH_WINDOW_MINUTES),
+        ));
+        statuses.push(slack.status.clone());
+    }
 
     ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
     let count = ranked.len() + remainder;
@@ -466,14 +519,41 @@ struct Rank {
 
 const GROUP_MEETING: u8 = 0;
 const GROUP_VIP: u8 = 1;
-const GROUP_INVITE: u8 = 2;
-const GROUP_MAIL: u8 = 3;
+const GROUP_SLACK_MESSAGE: u8 = 2;
+const GROUP_SLACK_THREAD: u8 = 3;
+const GROUP_INVITE: u8 = 4;
+const GROUP_MAIL: u8 = 5;
 
 fn time_key(at: Option<DateTime<Utc>>) -> i64 {
     at.map_or(i64::MAX, |t| t.timestamp())
 }
 
 /// R3 and the R4 remainder. Returns the unread mail beyond the item window.
+/// Slack's rows: mentions and DMs together, then thread replies, each newest
+/// first. Rows of a source whose data is old are dimmed.
+fn slack_rows(slack: &SlackInput, out: &mut Vec<(Rank, NeedsYouRow)>) {
+    let old = matches!(
+        slack.status.state,
+        FredSourceState::Stale | FredSourceState::RateLimited
+    );
+    for row in &slack.rows {
+        let group = match row.kind {
+            NeedsYouKind::SlackThread => GROUP_SLACK_THREAD,
+            _ => GROUP_SLACK_MESSAGE,
+        };
+        let mut row = row.clone();
+        row.dimmed = old;
+        out.push((
+            Rank {
+                group,
+                time: row.at.map_or(i64::MAX, |t| -t.timestamp()),
+                id: row.id.clone(),
+            },
+            row,
+        ));
+    }
+}
+
 fn mail_rows(snap: &MailboxSnapshot, dim: &Dimming, out: &mut Vec<(Rank, NeedsYouRow)>) -> usize {
     let mut unread_in_window = 0usize;
     for (index, item) in snap.items.iter().enumerate().filter(|(_, i)| !i.is_read) {
