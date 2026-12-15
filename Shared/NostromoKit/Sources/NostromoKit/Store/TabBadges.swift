@@ -3,7 +3,7 @@
 // What the phone's Queue tab lists and what its two tab badges count. Pure.
 //
 // The Queue tab lists jobs, approvals and held decisions; sessions of any Mac are the Sessions
-// tab's. The Queue badge is the "Needs you N" header of that list; the Perri badge is the PRs
+// tab's. The Queue badge is the "Waiting on you" count, equal to the app icon's; the Perri badge is the PRs
 // waiting for the operator's review, each counted once however many Macs list it.
 
 import Foundation
@@ -18,10 +18,9 @@ public enum TabBadges {
         rows.filter { $0.kind != .session }
     }
 
-    /// The rows the Queue tab puts under "Needs you".
-    public static func queue(rows: [MergedQueueRow]) -> Int {
-        queueTabRows(rows).filter { QueueStateGroups.group(for: $0) == .needsYou }.count
-    }
+    /// The Queue tab's badge: "Waiting on you", which is the app icon's badge (the same items, counted by
+    /// the primary), not the "Needs you" group of the list below it.
+    public static func queue(waiting: [PushWaitingItemWire]) -> Int { waiting.count }
 
     /// PRs in `requested` or `needs_review` across the Macs in scope, once per `repo#number`.
     /// `primaryQueue` is the paired Mac's own queue (`nil` when it is out of scope).

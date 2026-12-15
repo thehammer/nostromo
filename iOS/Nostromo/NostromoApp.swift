@@ -134,6 +134,8 @@ struct ContentView: View {
     @State private var selection: Tab = .sessions
     /// The Queue tab's stack: an approval route pushes the session's chat onto it.
     @State private var queuePath = NavigationPath()
+    /// What the app icon's badge counts, for the Queue tab's badge and the banner on the other tabs.
+    @State private var waitingCount = 0
     /// The decision actually on screen right now, captured at presentation time (see `.onAppear` below),
     /// never re-derived from the live queue head. `pendingDecisions.first` can change out from under a
     /// presented sheet (a `decision_resolved` for request A removes it while A's sheet is on screen,
@@ -149,6 +151,9 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
+            if selection != .queue {
+                WaitingBanner(count: waitingCount) { selection = .queue }
+            }
             if session.approvalOpening {
                 Label("Opening…", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
             }
@@ -171,6 +176,16 @@ struct ContentView: View {
         .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
         .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+        // Waiting on you: the same count as the app icon's badge, and the list a notification can ask for.
+        .onReceive(session.push?.$waiting.eraseToAnyPublisher() ?? Just([]).eraseToAnyPublisher()) { items in
+            waitingCount = TabBadges.queue(waiting: items)
+        }
+        .onChange(of: session.waitingListTick) { _, _ in
+            session.push?.tapped = nil
+            session.dismissSheetsTick += 1
+            selection = .queue
+            queuePath = NavigationPath()
+        }
         // Settings lives on the Sessions tab.
         .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
         .alert(SecurityCopy.securingDidNotFinish, isPresented: Binding(
@@ -263,7 +278,7 @@ struct ContentView: View {
             QueueTab(path: $queuePath)
                 .tag(Tab.queue)
                 .tabItem { Label("Queue", systemImage: "tray.full") }
-                .badge(TabBadges.queue(rows: store.mergedQueue(primaryName: HostNames.primary)))
+                .badge(waitingCount)
 
             PerriTab()
                 .tag(Tab.perri)

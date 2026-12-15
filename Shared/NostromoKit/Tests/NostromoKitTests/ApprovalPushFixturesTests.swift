@@ -132,8 +132,9 @@ final class ApprovalPushFixturesTests: XCTestCase {
             return XCTFail("push_waiting did not decode")
         }
         XCTAssertEqual(badge, 1)
-        XCTAssertEqual(items, [PushWaitingItemWire(itemRef: "0123456789abcdef", kind: .approval,
-                                                   host: "sendai", ref: nil)])
+        XCTAssertEqual(items, [PushWaitingItemWire(
+            itemRef: "0123456789abcdef", kind: .approval, host: "sendai", ref: nil, mayAnswer: true,
+            agentClass: "perri", since: Date(timeIntervalSince1970: 1_797_242_400), tag: "claudia-7f3a9c")])
     }
 
     // MARK: - The frames the phone sends

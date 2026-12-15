@@ -16,6 +16,7 @@ import NostromoKit
 
 struct MergedQueueList: View {
     @EnvironmentObject var store: DaemonStore
+    @EnvironmentObject var session: AppSession
 
     var body: some View {
         // Sessions of every Mac are the Sessions tab's; this list is jobs, approvals and decisions.
@@ -28,7 +29,7 @@ struct MergedQueueList: View {
 
     @ViewBuilder
     private func content(_ rows: [MergedQueueRow]) -> some View {
-        if rows.isEmpty {
+        if rows.isEmpty && !(session.push?.waiting.isEmpty == false || session.push?.departed.isEmpty == false) {
             VStack(spacing: 12) {
                 Image(systemName: "tray").font(.system(size: 48)).foregroundStyle(.secondary)
                 Text("No jobs").font(.title3.weight(.semibold))
@@ -36,6 +37,7 @@ struct MergedQueueList: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List {
+                if let push = session.push { WaitingOnYouSection(push: push) }
                 // The Mac's Mother pane order, condensed: Needs you, then one section per state.
                 ForEach(QueueStateGroups.groups(from: rows)) { group in
                     Section {
