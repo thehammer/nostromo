@@ -726,6 +726,12 @@ pub struct PrListItem {
     /// `true` when the PR has new activity since last review.
     #[serde(default)]
     pub new_activity: bool,
+    /// The PR author responded after the operator's last review.
+    #[serde(default)]
+    pub author_responded: bool,
+    /// Another human reviewed after the operator's last review.
+    #[serde(default)]
+    pub others_reviewed: bool,
     /// HTML URL for the PR.
     #[serde(default)]
     pub url: String,
@@ -7345,6 +7351,8 @@ mod tests {
             author: "alice".into(),
             bucket: "requested".into(),
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: "https://github.com/acme/web/pull/42".into(),
             ci_state: CiState::Success,
             head_sha: "abc123".into(),
@@ -7529,6 +7537,8 @@ mod tests {
                     bucket: "requested".into(),
                     ci_state: CiState::Success,
                     new_activity: false,
+                    author_responded: false,
+                    others_reviewed: false,
                     url: "https://github.com/acme/web/pull/42".into(),
                     head_sha: "abc123".into(),
                     tickets: vec![],
@@ -7551,6 +7561,8 @@ mod tests {
             bucket: "requested".into(),
             ci_state: crate::data::perri_queue::CiState::Success,
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: String::new(),
             head_sha: String::new(),
             tickets: vec![],
@@ -7576,6 +7588,8 @@ mod tests {
             bucket: "requested".into(),
             ci_state: crate::data::perri_queue::CiState::Success,
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: String::new(),
             head_sha: String::new(),
             tickets,

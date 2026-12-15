@@ -148,6 +148,17 @@ Returns Perri's live PR review queue (all three buckets).
 }
 ```
 
+Each row also carries two booleans about what happened after the operator's last review on the PR:
+
+- `author_responded`: the PR author pushed new commits (a force-push included), commented, or
+  replied in a review thread. The operator's own comments, other reviewers and bots that are not the
+  author do not count.
+- `others_reviewed`: another human (not a bot, not the author) submitted a review.
+
+`new_activity` is deprecated and equals `author_responded`. A `changes_req` row appears only when the
+author responded. If the activity read fails or is over the per-poll budget (20 reads), the older
+"the PR was updated after the review" rule applies, so the row shows.
+
 `needs_review` (and `dependabot`, for bot-authored PRs) also includes PRs the repo's own review
 rules say are still waiting on this user: a PR with a required-reviewers team rule that is unmet,
 where the user is a member of that team and his own approval isn't the one counting. GitHub's

@@ -29,6 +29,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use nostromo::config::Config;
 use nostromo::data::github_client::GithubClient;
+use nostromo::data::perri_activity::ActivityFacts;
 use nostromo::data::perri_queue::{CiState, PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
     prefetch_targets, render_with_suppression, wait_for_wake, Candidate, PerriQueueNativeSource,
@@ -241,6 +242,8 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         changed_lines: None,
         body_keys: Vec::new(),
         rule_review: false,
+        activity: None,
+        activity_updated_at: None,
     }
 }
 
@@ -371,6 +374,9 @@ struct Probe {
     review_decision: Option<String>,
     requested_reviewers: Vec<(String, String)>,
     reviews: Vec<(String, String, String)>,
+    /// The commit the operator's reviews were made on (`commit { oid }`);
+    /// absent from the answer unless set.
+    review_commit: Option<String>,
     /// Absent from the answer unless set (W13: the size of a review).
     additions: Option<u64>,
     deletions: Option<u64>,
@@ -391,6 +397,7 @@ impl Probe {
             review_decision: Some("REVIEW_REQUIRED".to_owned()),
             requested_reviewers: Vec::new(),
             reviews: Vec::new(),
+            review_commit: None,
             additions: None,
             deletions: None,
         }
@@ -413,9 +420,15 @@ impl Probe {
             "reviewRequests": {"nodes": self.requested_reviewers.iter().map(|(login, ty)| json!({
                 "requestedReviewer": {"__typename": ty, "login": login, "slug": login}
             })).collect::<Vec<_>>()},
-            "reviews": {"nodes": self.reviews.iter().map(|(state, submitted, author)| json!({
-                "state": state, "submittedAt": submitted, "author": {"login": author}
-            })).collect::<Vec<_>>()},
+            "reviews": {"nodes": self.reviews.iter().map(|(state, submitted, author)| {
+                let mut node = json!({
+                    "state": state, "submittedAt": submitted, "author": {"login": author}
+                });
+                if let (Some(oid), true) = (&self.review_commit, author == ME) {
+                    node["commit"] = json!({ "oid": oid });
+                }
+                node
+            }).collect::<Vec<_>>()},
         }}}});
         let pr = &mut v["data"]["repository"]["pullRequest"];
         if let Some(a) = self.additions {
@@ -694,6 +707,8 @@ fn item(number: u64, bucket: &str, ci: CiState, sha: &str, new_activity: bool) -
         author: "alice".to_owned(),
         bucket: bucket.to_owned(),
         new_activity,
+        author_responded: new_activity,
+        others_reviewed: false,
         url: format!("https://github.com/{REPO}/pull/{number}"),
         ci_state: ci,
         head_sha: sha.to_owned(),
@@ -770,9 +785,50 @@ fn diff_snapshots_reports_every_diverging_field() {
     let fields: HashSet<&str> = found.iter().map(|d| d.field).collect();
     assert_eq!(
         fields,
-        HashSet::from(["bucket", "new_activity", "ci_state", "head_sha"]),
+        // `item()` keeps `author_responded` equal to `new_activity`, so the two
+        // diverge together.
+        HashSet::from([
+            "bucket",
+            "new_activity",
+            "author_responded",
+            "ci_state",
+            "head_sha"
+        ]),
         "got {found:?}"
     );
+}
+
+/// The two answers a row carries about what happened after the operator's last
+/// review each get audited on their own: a targeted path that gets only one of
+/// them wrong would otherwise hide behind a matching `new_activity`.
+#[test]
+fn diff_snapshots_reports_an_author_responded_divergence_by_that_name() {
+    let targeted = vec![item(1, "changes_req", CiState::Success, "a", false)];
+    let poll = vec![PrQueueItem {
+        author_responded: true,
+        ..item(1, "changes_req", CiState::Success, "a", false)
+    }];
+
+    let found = diff_snapshots(&targeted, &poll, &audit_set(&[1]));
+    assert_eq!(found.len(), 1, "got {found:?}");
+    assert_eq!(found[0].field, "author_responded");
+    assert_eq!(found[0].poll, "true");
+    assert_eq!(found[0].targeted, "false");
+}
+
+#[test]
+fn diff_snapshots_reports_an_others_reviewed_divergence_by_that_name() {
+    let targeted = vec![PrQueueItem {
+        others_reviewed: true,
+        ..item(1, "needs_review", CiState::Success, "a", false)
+    }];
+    let poll = vec![item(1, "needs_review", CiState::Success, "a", false)];
+
+    let found = diff_snapshots(&targeted, &poll, &audit_set(&[1]));
+    assert_eq!(found.len(), 1, "got {found:?}");
+    assert_eq!(found[0].field, "others_reviewed");
+    assert_eq!(found[0].poll, "false");
+    assert_eq!(found[0].targeted, "true");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1801,6 +1857,107 @@ async fn targeted_and_full_fetch_agree_on_changes_req_item() {
         0,
         "and the targeted one for free"
     );
+}
+
+/// Every `PrActivity` GraphQL request the fake GitHub has seen, by body.
+async fn activity_reads(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/graphql")
+        .filter(|r| String::from_utf8_lossy(&r.body).contains("PrActivity"))
+        .count()
+}
+
+/// A probe whose head is not the commit the operator's last review was made on
+/// is new commits: the author responded.  The probe already says so, so the
+/// timeline read the full poll pays for is not spent.
+#[tokio::test]
+async fn synchronize_past_the_commit_i_reviewed_marks_author_responded_without_an_activity_read() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    seed(&mut h.caches, candidate(42, "sha-1"));
+
+    let mut probe = Probe::new(42, "sha-2");
+    probe.review_decision = None;
+    // Only 10s after the review: the coarse `updated_at` rule would call this
+    // the review's own bump.  The moved head is the whole evidence.
+    probe.updated_at = "2026-06-07T12:00:10Z".to_owned();
+    probe.reviews = vec![(
+        "CHANGES_REQUESTED".to_owned(),
+        "2026-06-07T12:00:00Z".to_owned(),
+        ME.to_owned(),
+    )];
+    probe.review_commit = Some("sha-1".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-2", "success").await;
+
+    let outcome = h
+        .apply(
+            &ev("pr.synchronize")
+                .num(42)
+                .delivered(at(2026, 6, 7, 12, 1, 31)),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::Changed);
+
+    let items = h.items();
+    assert_eq!(bucket_of(&items, 42), Some("changes_req"), "got {items:?}");
+    assert!(items[0].author_responded, "{:?}", items[0]);
+    assert!(items[0].new_activity, "{:?}", items[0]);
+    assert!(!items[0].others_reviewed, "{:?}", items[0]);
+
+    assert_eq!(
+        activity_reads(&server).await,
+        0,
+        "a moved head needs no timeline read"
+    );
+    assert_eq!(calls(&server).await.search, 0);
+}
+
+/// A probe that finds the head where the operator's review left it learns
+/// nothing new about the author, so facts an earlier poll read are kept.
+#[tokio::test]
+async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    // An earlier poll read the timeline: the author commented, and another
+    // human reviewed.
+    let mut earlier = candidate(42, "sha-1");
+    earlier.in_needs_review = false;
+    earlier.my_review = Some((
+        "CHANGES_REQUESTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    earlier.activity = Some(ActivityFacts {
+        author_responded: true,
+        others_reviewed: true,
+        my_last_review: None,
+    });
+    earlier.activity_updated_at = Some("2026-06-07T12:01:00Z".to_owned());
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-1");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T12:01:30Z".to_owned();
+    probe.reviews = vec![(
+        "CHANGES_REQUESTED".to_owned(),
+        "2026-06-07T12:00:00Z".to_owned(),
+        ME.to_owned(),
+    )];
+    probe.review_commit = Some("sha-1".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-1", "success").await;
+
+    h.apply(&ev("pr.synchronize").num(42)).await;
+
+    let items = h.items();
+    assert_eq!(bucket_of(&items, 42), Some("changes_req"), "got {items:?}");
+    assert!(items[0].author_responded, "{:?}", items[0]);
+    assert!(items[0].others_reviewed, "{:?}", items[0]);
+    assert_eq!(activity_reads(&server).await, 0);
 }
 
 /// The cache-coherence footgun, pinned.
