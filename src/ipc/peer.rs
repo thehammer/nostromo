@@ -1081,6 +1081,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Teri/Fred/work data itself.
         ServerMsg::TeriState { .. }
         | ServerMsg::FredState { .. }
+        // Slack's state, a conversation's messages and a verb's result: his
+        // Slack stays on the Mac that holds the sign-in.
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
@@ -1490,6 +1495,16 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
     if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
         return false;
     }
+    // Slack's state and conversations go to the installed, pinned Mac app and to
+    // no other process, local or not (a `slack_result` refusal still reaches
+    // whoever asked, so a local client learns it is not the operator app).
+    if matches!(
+        msg,
+        ServerMsg::SlackState { .. } | ServerMsg::SlackConversation { .. }
+    ) && trust != PeerTrust::OperatorApp
+    {
+        return false;
+    }
     if !trust.is_network() || is_refusal(msg) {
         return true;
     }
@@ -1546,8 +1561,34 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         PeerTrust::OperatorApp => without_push_facts(msg),
         // Another local process is not the operator's app: it is not told the
         // folders and switches the daemon's auto-start runs on.
-        _ => without_run_facts(without_push_facts(msg)),
+        _ => without_slack_rows(without_run_facts(without_push_facts(msg))),
     })
+}
+
+/// A `fred_state` without its Slack rows (and every other frame as it is).
+/// Slack rows carry message text and sender names, which only the verified Mac
+/// app is sent (like `slack_state`); another local process keeps the mail and
+/// calendar rows and the counts. Mail rows are not touched here.
+pub fn without_slack_rows(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: Some(mut needs_you),
+            sources,
+        } => {
+            needs_you
+                .rows
+                .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
+            ServerMsg::FredState {
+                mailbox,
+                calendar,
+                needs_you: Some(needs_you),
+                sources,
+            }
+        }
+        other => other,
+    }
 }
 
 /// A focus list frame without `cwd` and `keep_running` (the operator's app's
@@ -1792,6 +1833,11 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        // Slack: the operator app's alone (the daemon checks the trust again).
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::SessionModelSet { .. }
         | ClientMsg::ModelDefaultSet { .. }
@@ -2072,6 +2118,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRequest {}
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::ModelDefaultsRequest {}
@@ -2367,6 +2417,68 @@ mod tests {
     use crate::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
 
     #[test]
+    fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
+        use crate::data::fred_needs_you::{
+            FredSourceKind, NeedsYouKind, NeedsYouRow, NeedsYouSnapshot,
+        };
+        let row = |id: &str, source, kind| NeedsYouRow {
+            id: id.into(),
+            source,
+            kind,
+            title: "SECRET-MARKER-title".into(),
+            from: Some("SECRET-MARKER-sender".into()),
+            at: None,
+            account: None,
+            web_link: None,
+            join_url: None,
+            dimmed: false,
+        };
+        let frame = || ServerMsg::FredState {
+            mailbox: Default::default(),
+            calendar: Default::default(),
+            needs_you: Some(NeedsYouSnapshot {
+                rows: vec![
+                    row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
+                    row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
+                    row(
+                        "meeting:1",
+                        FredSourceKind::Calendar,
+                        NeedsYouKind::MeetingSoon,
+                    ),
+                ],
+                count: 3,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+        };
+        let ids = |m: ServerMsg| -> Vec<String> {
+            match m {
+                ServerMsg::FredState { needs_you, .. } => {
+                    needs_you.unwrap().rows.into_iter().map(|r| r.id).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let tags = SensitiveTags::default();
+        assert_eq!(
+            ids(outbound(PeerTrust::OperatorApp, frame(), &tags).unwrap()),
+            ["mail:1", "slack:1", "meeting:1"]
+        );
+        // Every other peer that is sent a `fred_state` at all: no Slack row.
+        for trust in [PeerTrust::LocalOther, PeerTrust::Routed] {
+            if let Some(sent) = outbound(trust, frame(), &tags) {
+                let json = serde_json::to_string(&sent).unwrap();
+                assert!(!json.contains("slack:1"), "{trust:?}: {json}");
+            }
+        }
+        assert_eq!(
+            ids(outbound(PeerTrust::LocalOther, frame(), &tags).unwrap()),
+            ["mail:1", "meeting:1"],
+            "mail rows keep today's behaviour"
+        );
+    }
+
+    #[test]
     fn is_perri_agent_matches_the_bare_name_only() {
         for yes in ["perri", "Perri", "mother:perri", " perri "] {
             assert!(is_perri_agent(yes), "{yes}");
@@ -2498,6 +2610,31 @@ mod tests {
             ClientMsg::FredSeed {
                 request_id: "r".into(),
                 text: "t".into(),
+            },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
+                operator_nonce: None,
             },
         ];
         for msg in &sensitive {
@@ -3686,6 +3823,31 @@ mod tests {
                 request_id: "r".into(),
                 text: "t".into(),
             },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
+                operator_nonce: None,
+            },
             ClientMsg::ModelCatalogRequest {},
             ClientMsg::ModelCatalogRefresh {},
             ClientMsg::SessionModelGet {
@@ -4242,7 +4404,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 142;
+    const CLIENT_MSG_VARIANTS: usize = 146;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4392,6 +4554,10 @@ mod tests {
             ClientMsg::DeviceRotateToken { .. } => 136,
             ClientMsg::PushAdminStatus { .. } => 137,
             ClientMsg::PushAdminTest { .. } => 138,
+            ClientMsg::SlackConversationRequest { .. } => 142,
+            ClientMsg::SlackMarkRead { .. } => 143,
+            ClientMsg::SlackSignIn { .. } => 144,
+            ClientMsg::SlackSignOut { .. } => 145,
         }
     }
 
@@ -4454,8 +4620,9 @@ mod tests {
         // 137 with `DeviceRotateToken` (TLS token rotation).
         // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
         // 142 with `DeviceActDecide` and the decisions switch's two verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 142);
-        assert_eq!(every_client_msg().len(), 142);
+        // 146 with the four Slack verbs (S1d), all the operator app's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 146);
+        assert_eq!(every_client_msg().len(), 146);
     }
 
     #[test]

@@ -1655,6 +1655,60 @@ struct RealAgentSpawner {
     jobs_feed: nostromo::mother::JobsFeed,
 }
 
+impl RealAgentSpawner {
+    /// Slack for Fred: the source runs only on a Mac that may hold it (the
+    /// whole of Slack's content stays on that Mac); every other host installs
+    /// a service that says why, from its own config alone.
+    fn start_slack(&self) {
+        use nostromo::data::slack::{
+            client::{SlackClient, SlackOptions},
+            service::{install_slack_service, LiveSettings, SlackService},
+            source::{ClientFactory, SlackConfig, SlackSource},
+            wire::SlackHosting,
+        };
+        let (host, warnings) = self.config.resolve_slack_host();
+        for w in &warnings {
+            tracing::warn!("{w}");
+        }
+        let local = nostromo::push::local_host_label(self.config.host_name.as_deref());
+        let hosting = if !cfg!(target_os = "macos") {
+            SlackHosting::Unsupported
+        } else {
+            match host {
+                Some(h) if h != local => SlackHosting::Elsewhere(h),
+                _ => SlackHosting::Here,
+            }
+        };
+        let store: Arc<dyn nostromo::data::slack::credentials::SlackCredentialStore> =
+            Arc::from(nostromo::data::slack::default_store());
+        let factory: ClientFactory =
+            Arc::new(|creds| SlackClient::new(SlackOptions::default(), creds));
+        let handle = (hosting == SlackHosting::Here).then(|| {
+            let mut cfg = SlackConfig::new(nostromo::data::slack::limiter::Clock::system());
+            cfg.state_path = dirs_next::home_dir()
+                .map(|h| h.join(".nostromo").join("fred").join("slack-local.json"));
+            cfg.wake = Some(fred_wake::subscribe());
+            SlackSource::spawn(Arc::clone(&store), Arc::clone(&factory), cfg)
+        });
+        nostromo::data::fred_refresh::install_slack(handle.as_ref().map(|h| h.cmd.clone()));
+        // The live channel (Socket Mode) belongs to the service: started here
+        // when signed in with an app token, restarted on a sign-in, stopped on
+        // a sign-out, and never outliving the source.
+        let here = handle.is_some();
+        let live = here.then(|| {
+            LiveSettings::new(
+                nostromo::data::slack::limiter::Clock::system(),
+                Some(fred_wake::subscribe()),
+            )
+        });
+        let service = SlackService::with_live(hosting, store, factory, handle, live);
+        install_slack_service(Some(service.clone()));
+        if here {
+            tokio::spawn(async move { service.restart_live().await });
+        }
+    }
+}
+
 impl nostromo::agents::AgentSpawner for RealAgentSpawner {
     fn start_huey(&mut self) -> nostromo::agents::HueySources {
         let mut deps = nostromo::huey::HueyDeps::production(
@@ -1721,6 +1775,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         // A wake (the Mac slept) marks both sources "catching up" and reads
         // them at once.
         fred_wake::start();
+        self.start_slack();
         let (accounts, warnings) = self.config.resolve_fred_accounts();
         for w in &warnings {
             tracing::warn!("{w}");
@@ -1802,10 +1857,15 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         mailbox_rx: nostromo::agents::MailboxRx,
         calendar_rx: nostromo::agents::CalendarRx,
     ) {
+        let slack = nostromo::data::slack::service::slack_service().map(|svc| SlackFeed {
+            rx: svc.view_rx(),
+            hosting: svc.hosting().clone(),
+        });
         tokio::spawn(run_fred_broadcaster(
             self.broadcast_tx.clone(),
             mailbox_rx,
             calendar_rx,
+            slack,
             self.republish_rx.clone(),
             fred_wake::subscribe(),
             Freshness::daemon(),
@@ -1894,6 +1954,12 @@ async fn run_perri_broadcaster(
 
 // ── Fred broadcaster ─────────────────────────────────────────────────────────
 
+/// Slack's view and where this host stands on holding it, for the broadcaster.
+struct SlackFeed {
+    rx: tokio::sync::watch::Receiver<nostromo::data::slack::source::SlackView>,
+    hosting: nostromo::data::slack::wire::SlackHosting,
+}
+
 /// How often `FredState` is re-sent with nothing new from a source: rows age
 /// out (a meeting passes its 10-minute mark) and freshness windows lapse.
 const FRED_REBROADCAST: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1904,10 +1970,12 @@ const FRED_REBROADCAST: std::time::Duration = std::time::Duration::from_secs(30)
 /// again now rather than at the next poll).
 ///
 /// After a wake a source reports `catching_up` until it next publishes.
+#[allow(clippy::too_many_arguments)]
 async fn run_fred_broadcaster(
     tx: broadcast::Sender<ServerMsg>,
     mut mailbox_rx: tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     mut calendar_rx: tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
+    mut slack: Option<SlackFeed>,
     mut republish_rx: tokio::sync::watch::Receiver<u64>,
     mut wake_rx: tokio::sync::watch::Receiver<u64>,
     windows: Freshness,
@@ -1921,16 +1989,41 @@ async fn run_fred_broadcaster(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first frame is sent at once, so a client that connects after the
     // first fetch still gets state.
+    // `slack_state` is sent at the start, on a Slack change, a republish and a
+    // wake; not on the 30 s tick (nothing in it ages).
+    let mut slack_due = true;
+    // The Slack view's sender is gone (the source stopped): keep its last view,
+    // stop waiting for changes.
+    let mut slack_live = slack.is_some();
     loop {
         *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
+        let slack_input = slack.as_ref().map(|f| {
+            let view = f.rx.borrow();
+            nostromo::data::slack::wire::needs_you_input(&view, &f.hosting)
+        });
         let _ = tx.send(build_fred_state(
             &mailbox_rx,
             &calendar_rx,
+            slack_input.as_ref(),
             &waking,
             &windows,
             chrono::Utc::now(),
         ));
+        if let (true, Some(f)) = (slack_due, slack.as_ref()) {
+            let body = nostromo::data::slack::wire::state_body(&f.rx.borrow(), &f.hosting);
+            let _ = tx.send(nostromo::ipc::slack_verbs::state_frame(body));
+        }
+        slack_due = false;
         tokio::select! {
+            r = async {
+                match slack.as_mut() {
+                    Some(f) if slack_live => f.rx.changed().await,
+                    _ => std::future::pending().await,
+                }
+            } => {
+                slack_live = r.is_ok();
+                slack_due = true;
+            }
             r = mailbox_rx.changed() => {
                 if r.is_err() { break; }
                 waking.mail = false;
@@ -1940,10 +2033,14 @@ async fn run_fred_broadcaster(
                 waking.calendar = false;
             }
             // The server (the sender) going away means the daemon is shutting down.
-            r = republish_rx.changed() => { if r.is_err() { break; } }
+            r = republish_rx.changed() => {
+                if r.is_err() { break; }
+                slack_due = true;
+            }
             r = wake_rx.changed() => {
                 if r.is_err() { break; }
                 waking = WakeFlags::all();
+                slack_due = true;
             }
             _ = tick.tick() => {}
         }
@@ -1956,17 +2053,19 @@ async fn run_fred_broadcaster(
 fn build_fred_state(
     mailbox_rx: &tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     calendar_rx: &tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
+    slack: Option<&nostromo::data::fred_needs_you::SlackInput>,
     waking: &WakeFlags,
     windows: &Freshness,
     now: chrono::DateTime<chrono::Utc>,
 ) -> ServerMsg {
     let mailbox = mailbox_rx.borrow().clone();
     let calendar = calendar_rx.borrow().clone();
-    let (needs_you, sources) = fred_needs_you::needs_you(
+    let (needs_you, sources) = fred_needs_you::needs_you_with_slack(
         &SourceInputs {
             mailbox: mailbox.as_ref(),
             calendar: calendar.as_ref(),
         },
+        slack,
         now,
         waking,
         windows,
@@ -2224,6 +2323,79 @@ mod tests {
         );
     }
 
+    /// A broadcaster with a Slack feed that does not run Slack here: Fred's
+    /// state lists a `slack` source that says why, and `slack_state` is sent once
+    /// at the start and again only on a Slack change, never on the quiet tick.
+    #[tokio::test]
+    async fn the_fred_broadcaster_says_slack_is_elsewhere_from_this_hosts_own_config() {
+        use nostromo::data::fred_needs_you::{FredSourceKind, FredSourceState, FredStateReason};
+        use nostromo::data::slack::wire::SlackHosting;
+        let (tx, mut rx) = broadcast::channel(16);
+        let (_mailbox_tx, mailbox_rx) = watch::channel(None::<MailboxSnapshot>);
+        let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
+        let (_republish_tx, republish_rx) = watch::channel(0u64);
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        // The view of a host that does not run the source: its status is the
+        // default "not set up", and the hosting decides what the frames say.
+        let svc = nostromo::data::slack::service::SlackService::new(
+            SlackHosting::Elsewhere("kobe".into()),
+            Arc::new(nostromo::data::slack::credentials::MemoryStore::new()),
+            Arc::new(|creds| {
+                nostromo::data::slack::client::SlackClient::new(
+                    nostromo::data::slack::client::SlackOptions::default(),
+                    creds,
+                )
+            }),
+            None,
+        );
+        let feed = SlackFeed {
+            rx: svc.view_rx(),
+            hosting: svc.hosting().clone(),
+        };
+        tokio::spawn(run_fred_broadcaster(
+            tx,
+            mailbox_rx,
+            calendar_rx,
+            Some(feed),
+            republish_rx,
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
+        ));
+
+        let ServerMsg::FredState {
+            sources, needs_you, ..
+        } = next_frame(&mut rx).await
+        else {
+            panic!("expected FredState first");
+        };
+        let slack = sources
+            .iter()
+            .find(|s| s.source == FredSourceKind::Slack)
+            .expect("a slack source entry");
+        assert_eq!(slack.state, FredSourceState::NotSetUp);
+        assert_eq!(slack.reason, Some(FredStateReason::Elsewhere));
+        assert!(needs_you
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| !format!("{:?}", r.kind).contains("Slack")));
+        match next_frame(&mut rx).await {
+            ServerMsg::SlackState {
+                status,
+                elsewhere_host,
+                conversations,
+                ..
+            } => {
+                assert_eq!(status.reason, Some(FredStateReason::Elsewhere));
+                assert_eq!(elsewhere_host.as_deref(), Some("kobe"));
+                assert!(conversations.is_empty());
+            }
+            other => panic!("expected SlackState, got {other:?}"),
+        }
+        nothing_for_a_moment(&mut rx).await;
+    }
+
     #[tokio::test]
     async fn the_fred_broadcaster_publishes_its_current_state_again_when_asked_to_republish() {
         let (tx, mut rx) = broadcast::channel(16);
@@ -2238,6 +2410,7 @@ mod tests {
             tx,
             mailbox_rx,
             calendar_rx,
+            None,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -2267,6 +2440,7 @@ mod tests {
             tx.clone(),
             mailbox_rx,
             calendar_rx,
+            None,
             republish_rx,
             wake_rx,
             Freshness::daemon(),
@@ -2398,6 +2572,7 @@ mod tests {
             tx,
             mailbox_rx,
             calendar_rx,
+            None,
             republish_rx,
             wake_rx,
             Freshness::default(),

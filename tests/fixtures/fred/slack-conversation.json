@@ -1,0 +1,238 @@
+[
+  {
+    "type": "slack_conversation",
+    "request_id": "req-conversation-1",
+    "conversation": "C0GENERAL",
+    "messages": [
+      {
+        "ts": "1796914200.000100",
+        "user_name": "Pat Peer",
+        "at": "2026-12-10T14:50:00Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Release notes ready "
+          },
+          {
+            "t": "mention",
+            "name": "Olive Other"
+          },
+          {
+            "t": "text",
+            "text": " and "
+          },
+          {
+            "t": "group",
+            "name": "oncall"
+          },
+          {
+            "t": "text",
+            "text": ", see "
+          },
+          {
+            "t": "channel",
+            "name": "general"
+          },
+          {
+            "t": "text",
+            "text": ". "
+          },
+          {
+            "t": "link",
+            "url": "https://example.test/notes",
+            "label": "the notes"
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "emoji",
+            "unicode": "🎉",
+            "name": "tada"
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "emoji",
+            "name": "sample_parrot"
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "code",
+            "text": "cargo build"
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "pre",
+            "text": "fn main() {}"
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "bold",
+            "children": [
+              {
+                "t": "text",
+                "text": "bold "
+              },
+              {
+                "t": "italic",
+                "children": [
+                  {
+                    "t": "text",
+                    "text": "and italic"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "t": "text",
+            "text": " "
+          },
+          {
+            "t": "strike",
+            "children": [
+              {
+                "t": "text",
+                "text": "dropped"
+              }
+            ]
+          },
+          {
+            "t": "text",
+            "text": " hey "
+          },
+          {
+            "t": "mention",
+            "name": "Sam Sample"
+          }
+        ],
+        "edited": false,
+        "reply_count": 0,
+        "mentions_me": true
+      },
+      {
+        "ts": "1796914300.000100",
+        "user_name": "Olive Other",
+        "at": "2026-12-10T14:51:40Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Fixed a typo"
+          }
+        ],
+        "edited": true,
+        "reply_count": 0,
+        "mentions_me": false
+      },
+      {
+        "ts": "1796914400.000100",
+        "user_name": "Pat Peer",
+        "at": "2026-12-10T14:53:20Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Attached"
+          }
+        ],
+        "edited": false,
+        "reply_count": 0,
+        "files": [
+          {
+            "name": "release-notes.pdf",
+            "filetype": "pdf"
+          },
+          {
+            "name": "diagram.png",
+            "filetype": "png"
+          }
+        ],
+        "mentions_me": false
+      },
+      {
+        "ts": "1796914500.000100",
+        "user_name": "Olive Other",
+        "at": "2026-12-10T14:55:00Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Anyone free to review?"
+          }
+        ],
+        "edited": false,
+        "thread_ts": "1796914500.000100",
+        "reply_count": 2,
+        "mentions_me": false
+      }
+    ],
+    "has_more": true,
+    "newest_shown_ts": "1796914500.000100"
+  },
+  {
+    "type": "slack_conversation",
+    "request_id": "req-conversation-2",
+    "conversation": "C0GENERAL",
+    "thread_ts": "1796914500.000100",
+    "messages": [
+      {
+        "ts": "1796914500.000100",
+        "user_name": "Olive Other",
+        "at": "2026-12-10T14:55:00Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Anyone free to review?"
+          }
+        ],
+        "edited": false,
+        "thread_ts": "1796914500.000100",
+        "reply_count": 2,
+        "mentions_me": false
+      },
+      {
+        "ts": "1796914560.000100",
+        "user_name": "Pat Peer",
+        "at": "2026-12-10T14:56:00Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "On it"
+          }
+        ],
+        "edited": false,
+        "thread_ts": "1796914500.000100",
+        "reply_count": 0,
+        "mentions_me": false
+      },
+      {
+        "ts": "1796914620.000100",
+        "user_name": "Olive Other",
+        "at": "2026-12-10T14:57:00Z",
+        "segments": [
+          {
+            "t": "text",
+            "text": "Thanks"
+          }
+        ],
+        "edited": false,
+        "thread_ts": "1796914500.000100",
+        "reply_count": 0,
+        "mentions_me": false
+      }
+    ],
+    "has_more": false,
+    "newest_shown_ts": "1796914620.000100"
+  }
+]

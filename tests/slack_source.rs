@@ -2171,6 +2171,7 @@ fn debug_of_slack_input_prints_no_row_title_or_sender() {
             retry_at: None,
             failing_accounts: vec![],
             has_data: true,
+            reason: None,
         },
         rows: vec![row],
     };
@@ -2183,7 +2184,7 @@ fn debug_of_slack_input_prints_no_row_title_or_sender() {
 /// nothing runs it in `nostromd` until S1d does so deliberately (and then
 /// changes this test).
 #[test]
-fn the_daemon_ipc_and_mcp_code_never_start_the_slack_engine() {
+fn the_ipc_and_mcp_code_never_start_the_slack_engine() {
     use std::path::{Path, PathBuf};
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2209,13 +2210,73 @@ fn the_daemon_ipc_and_mcp_code_never_start_the_slack_engine() {
         files.len()
     );
     for p in files {
+        // `nostromd` starts the engine (S1d), in `start_slack`, and nowhere else.
+        if p.ends_with("bin/nostromd.rs") {
+            continue;
+        }
         let text = std::fs::read_to_string(&p).unwrap();
         for needle in ["SlackSource::spawn", "install_slack(Some"] {
             assert!(
                 !text.contains(needle),
-                "{} references {needle}: the daemon must not start the Slack engine yet",
+                "{} references {needle}: only nostromd starts the Slack engine",
                 p.display()
             );
         }
     }
+}
+
+/// A rig with a local marks file that holds a mark (made through Mark read).
+async fn rig_with_a_marks_file() -> Rig {
+    let fake = FakeSlack::start().await;
+    seed(
+        &fake,
+        "C1",
+        ConvKind::Public,
+        "general",
+        vec![msg(1, "U0PEER", "old one"), msg(2, "U0PEER", "old two")],
+        "0",
+    );
+    let mut rig = Rig::with(
+        fake,
+        Opts {
+            state_file: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.settle().await;
+    rig.src.mark_read("C1", None, t(2)).await.expect("marked");
+    assert!(rig.state_path().exists(), "the mark was written down");
+    rig
+}
+
+#[tokio::test]
+async fn an_explicit_sign_out_deletes_the_local_marks_file_and_never_writes_it_back() {
+    let mut rig = rig_with_a_marks_file().await;
+
+    rig.src.handle(SlackCommand::SignOut { reply: None }).await;
+    assert!(
+        !rig.state_path().exists(),
+        "the marks file outlived an explicit sign-out"
+    );
+    // Later ticks do not bring it back, and a restart starts empty.
+    rig.minute().await;
+    assert!(!rig.state_path().exists(), "written back after sign-out");
+    rig.restart();
+    rig.settle().await;
+    assert!(!rig.state_path().exists());
+}
+
+#[tokio::test]
+async fn a_change_of_credentials_keeps_the_local_marks_file() {
+    let mut rig = rig_with_a_marks_file().await;
+    let before = std::fs::read_to_string(rig.state_path()).unwrap();
+
+    rig.src.handle(SlackCommand::CredentialsChanged).await;
+    rig.settle().await;
+    assert_eq!(
+        std::fs::read_to_string(rig.state_path()).expect("the file is still there"),
+        before,
+        "a credential change must not touch the marks"
+    );
 }

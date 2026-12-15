@@ -250,6 +250,11 @@ a channel name or any text (a test plants names and text and greps the file). Me
 to disk and never logged: log lines carry counts and closed words only (a TRACE capture test plants strings and
 looks for them).
 
+An **explicit sign-out** (`slack_sign_out`: the person asked for it all to go) deletes this file too, best effort:
+the sign-out never fails because the file could not be removed, and the marks and tracked threads are forgotten in
+memory so nothing writes them back. A change of credentials (a new sign-in, or the Keychain item replaced) is
+not a sign-out and keeps the file. A revoked or ended sign-in (the source says `sign_in_ended`) also keeps it.
+
 ## The internal fact stream
 
 `SlackSource` publishes a closed fact per new message it handles on a small bounded `broadcast` channel:
@@ -258,6 +263,100 @@ user id or file. The reference is an opaque hash with a per-process key. The typ
 `Debug` prints neither the reference nor the timestamp, a lagging receiver drops (never blocks the source),
 and with no receiver it costs one `receiver_count` check. Nothing consumes it yet: the push engine, the device
 hub, the wire, logs and MCP tools do not touch it (a policy test greps for that). A consumer arrives with S2.
+
+# Fred and Slack: the wire and the boundaries (S1d)
+
+`nostromd` starts the Slack source on a Mac and puts it on the local wire. His Slack content stays on
+the one Mac that holds the sign-in: not to the primary, a device, another Mac, a push payload or a log.
+
+## Where Slack runs
+
+The source starts in `start_fred`, on macOS only, and only when this host is the Slack host:
+
+```toml
+[agents.fred]
+slack_host = "kobe"   # optional; a host name (^[a-z][a-z0-9-]{0,15}$)
+```
+
+* **Absent**: this Mac may hold Slack (any Mac offers sign-in).
+* **Present and equal to this host's own name** (the name the daemon already uses for itself): the source runs.
+* **Present and another name**: no source. `slack_state` says `not_set_up` with reason `elsewhere` and
+  `elsewhere_host` = that configured name ("Slack is on kobe"). The name comes **only** from this host's own
+  config. Nothing is learned from another host, so nothing about Slack crosses the uplink.
+* **Linux**: `not_set_up`, reason `unsupported` (no Keychain). Sign-in is refused with `unsupported_host`.
+* On a host that does not hold Slack (another `slack_host`, or Linux), **sign-out is refused with
+  `unsupported_host` too**: the source is not running to ask. A Keychain item left on this Mac from before
+  `slack_host` was set can then be removed only by hand (Keychain Access, service `dev.nostromo.fred.slack`, or
+  `security delete-generic-password -s dev.nostromo.fred.slack`), or by clearing `slack_host` and signing out.
+
+## The wire
+
+Server to client, all `ServerClass::Sensitive`, topic `fred`:
+
+* `slack_state { status, workspace?, me?, elsewhere_host?, mark_read_available, conversations[<=500] }`:
+  broadcast on change and retained under `fred:slack` (replaced, never appended). `status` is a
+  `FredSourceStatus` (source `slack`) whose `reason` is one of `sign_in_ended | keychain_denied |
+  socket_mode_off | app_token_invalid | elsewhere | unsupported` (`Unknown` on decode).
+  `mark_read_available` is false on a read-only app: Mark read is then refused with
+  `mark_read_unavailable` (a local mark is still kept where S1b says so).
+* `slack_conversation { request_id, conversation, thread_ts?, messages[], has_more, newest_shown_ts? }`:
+  the targeted reply to a request; never broadcast, never retained. A message is
+  `{ ts, user_name, at, segments[{ "t": text|mention|group|channel|link|emoji|code|pre|bold|italic|strike, ... }],
+  edited, thread_ts?, reply_count, files[{ name, filetype }], mentions_me }`.
+* `slack_result { request_id, op: mark_read|sign_in|sign_out|conversation, ok, reason?, scopes[] }`. `reason` is
+  closed: `not_operator_app | not_signed_in | bad_token_format | auth_failed | missing_scopes |
+  unexpected_write_scopes | keychain_denied | keychain_unavailable | unsupported_host | rate_limited |
+  beyond_newest | not_found | network | mark_read_unavailable | other`. `scopes` names the scopes of the two
+  scope refusals (scope names are not secret).
+* `fred_state.needs_you` and `.sources` include Slack (`slack_dm`, `slack_mention`, `slack_thread`; a `slack`
+  source entry). A host that does not run Slack still lists a `slack` source (`not_set_up` and its reason) and
+  never any row. **Slack rows carry message text and sender names, so only the verified Mac app is sent them:**
+  every other peer's `fred_state` is sent without its Slack rows (live, at connect and on a late subscribe;
+  `without_slack_rows` in `outbound`). The `count` and the `slack` source entry (a state, no text) stay. Mail rows
+  are not covered by this: another local process subscribed to `fred` still receives them, as before.
+
+Client to server, **accepted only from the installed, pinned Mac app** (`PeerTrust::OperatorApp`) **and only with
+this connection's `operator_nonce`** (the `Welcome`'s, echoed in each verb, re-checked against the live peer at
+answer time, exactly as `claude_login_action` and the other operator-only verbs do; `docs/operator-app-trust.md`
+steps 3-4): every other local peer, and the app's own connection when the nonce is missing, wrong or another
+connection's, is answered `slack_result { ok: false, reason: not_operator_app }` with no side effect; a network
+peer is refused by the default-deny with no Slack call. All four verbs carry `operator_nonce?` (additive).
+
+* `slack_conversation_request { request_id, conversation, thread_ts?, before?, limit<=50, operator_nonce }`
+* `slack_mark_read { request_id, conversation, thread_ts?, up_to_ts, operator_nonce }`
+* `slack_sign_in { request_id, user_token, app_token?, operator_nonce }`: the daemon checks the prefixes (`xoxp-`, `xapp-`), calls
+  `auth.test` (and `apps.connections.open` once for an app token), checks the scopes (S1a), saves to the Keychain
+  and tells the source. A read-only sign-in is accepted; write scopes are never required, and a sign-in with scopes
+  beyond the read set and Mark read's four write scopes is refused. The tokens are moved into a secret type at
+  decode; the frame's `Debug` prints `<redacted>`; nothing logs, echoes or retains them.
+* `slack_sign_out { request_id, operator_nonce }`: `auth.revoke` (best effort), delete the Keychain item, forget
+  everything, delete the local marks file (see "What is stored locally"). The
+  app-level token cannot be revoked by the API: the Mac tells him where to revoke it.
+* `work_refresh { fred: true, fred_source: slack }` asks the source to read now (debounced).
+
+## Egress
+
+* `classify_server_msg`: the three frames are `Sensitive`: withheld from every Tcp, Paired and Satellite peer.
+  `slack_state` and `slack_conversation` also go to the Mac app alone among local peers.
+* `uplink_redact`: all three are `None`: a satellite never publishes them (`tests/uplink_egress.rs` plants markers).
+* The push engine and the device hub never see them (Sensitive; the device policy withholds `fred`).
+  `Engine::ingest` takes a fixed list of frames and none of `slack_state`, `slack_conversation` or `fred_state` is
+  on it (`the_push_engine_never_ingests_slack_or_fred_frames`).
+* `NeedsYouRow`'s `Debug` prints its source and kind only (a row carries a subject or message text and a sender).
+* Logs: no line carries a token, name, channel name, text, file name, workspace name or domain: counts, states
+  and closed reasons only (`tests/slack_privacy.rs` captures TRACE output).
+
+## The Fred agent's read tools
+
+`fred.list_slack` and `fred.read_slack_conversation { conversation, thread_ts?, limit<=50 }` answer **only to the
+Fred session** (the caller's own tag, never a `view_id`); any other tag gets "Slack is only available to Fred".
+No tool marks read, signs in or out, or calls any other Slack method. One message is cut to 4000 characters (with
+an ellipsis), which with the 50-message cap bounds the tool's output.
+
+The tag gate trusts the `pty_id` the MCP bridge sends in its hello: the same model as the picks and huey-run
+gates. Any local process can claim `fred`, so the tools are no defence against a hostile local process (the
+wire's `slack_state` and Slack rows are, via the Mac-app-only egress above). (The older `fred.*` mail and calendar tools
+are not tag-gated: any local session can call them. That is unchanged.)
 
 ## Live updates over Socket Mode (S1c)
 
@@ -272,7 +371,23 @@ credential has an app token (`None` otherwise: the source keeps polling). It ret
 keep it for as long as the channel should run. The channel also ends for good when the engine goes away (its view
 sender or command receiver closes), with no reconnect and no busy loop. **The app token is fixed when the
 channel starts** (it comes from the `SlackClient` given to `start_live`): after a credential change (a new sign-in,
-a new app token) the owner (S1d) must drop the `LiveChannel` and start a new one with the new client.
+a new app token) the owner drops the `LiveChannel` and starts a new one with the new client (see "Wiring" below).
+
+**Wiring (the daemon).** `SlackService` owns the channel next to the source handle, so dropping either stops it
+and the channel never outlives the source (it is dropped first). It runs only where the source runs: a host that is
+not the Slack host (`slack_host` names another Mac) and Linux start none. In plain words:
+
+* **Start**: at daemon start, when the Keychain holds a sign-in with an app token, the channel starts. A sign-in
+  without an app token starts none: the source keeps polling.
+* **Restart**: a successful sign-in (`CredentialsChanged`) drops any running channel and starts a new one from what
+  the Keychain now holds, so a new app token is the one used for `apps.connections.open`. A refused sign-in changes
+  nothing and leaves the running channel alone.
+* **Stop**: a sign-out closes the channel first (nothing of Slack's arrives once he asked), then signs out. If the
+  sign-out fails he is still signed in, so the channel is started again from the Keychain.
+
+The state reaches the Mac app through the existing `slack_state` frame: `live`, or `live_off` with reason
+`socket_mode_off` or `app_token_invalid` when Slack said why; "reconnecting" is `live_off` without a reason. No
+wire field was added. Neither the ticket URL, the tokens nor Slack content is logged on this path.
 
 **The socket URL is checked, not trusted.** `apps.connections.open` answers a URL that carries a ticket; it is
 parsed (never matched by prefix) and used only when its scheme is `wss`, it has no userinfo and no port, and its

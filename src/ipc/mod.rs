@@ -56,6 +56,7 @@ pub mod session_autostart;
 pub mod session_autostart_runner;
 pub mod session_manager;
 pub mod sharing_hub;
+pub mod slack_verbs;
 pub mod stream_json;
 pub mod task_output;
 pub mod tasks;

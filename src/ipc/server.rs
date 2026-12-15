@@ -35,8 +35,9 @@ use super::{
     device_hub::{DeviceHub, Dispatched, HubCell, HubSlot},
     devices::SatelliteInfo,
     peer::{
-        outbound, refuse_for_network, satellite_allowed, withheld_msg, withheld_msg_for,
-        within_work_send, PeerTrust, SensitiveTags, Transport,
+        may_receive, outbound, refuse_for_network, satellite_allowed, withheld_msg,
+        withheld_msg_for, within_work_send, without_slack_rows, PeerTrust, SensitiveTags,
+        Transport,
     },
     peer_verify::{
         claim_diagnostic, classify_peer, still_same_operator, PeerInfo, PeerVerifier,
@@ -2066,9 +2067,12 @@ where
             replay_messages(&mut writer, frames).await;
         }
         PeerTrust::OperatorApp | PeerTrust::LocalOther => {
+            // Slack's retained state is the Mac app's alone (`may_receive`).
             let frames = retained_matching(&retained, &topics, None)
                 .into_iter()
-                .filter(|m| !covered_by_resume(&resume_covered, m));
+                .filter(|m| !covered_by_resume(&resume_covered, m))
+                .filter(|m| may_receive(trust, m, &sensitive))
+                .map(|m| local_replay(trust, m));
             replay_messages(&mut writer, frames).await
         }
     }
@@ -2506,6 +2510,10 @@ where
                                     .collect(),
                                 PeerTrust::OperatorApp | PeerTrust::LocalOther => {
                                     retained_matching(&retained, &new_topics, Some(&topics))
+                                        .into_iter()
+                                        .filter(|m| may_receive(trust, m, &sensitive))
+                                        .map(|m| local_replay(trust, m))
+                                        .collect()
                                 }
                             };
                             if wants_model(&new_topics) && !wants_model(&topics) {
@@ -2570,6 +2578,10 @@ where
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
+                            | ClientMsg::SlackConversationRequest { operator_nonce: sent, .. }
+                            | ClientMsg::SlackMarkRead { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignIn { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignOut { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
                                 Some(check_operator_answer(&origin, operator_nonce.as_deref(), sent.as_deref()).await)
@@ -3236,6 +3248,17 @@ async fn forward_broadcasts(
             }
         }
         processed.send_modify(|got| *got += 1);
+    }
+}
+
+/// A retained frame as a local peer is replayed it: `may_receive` has already
+/// said yes, and only the verified Mac app is replayed Slack rows (the same
+/// rule as [`outbound`], which this replay path does not go through).
+fn local_replay(trust: PeerTrust, msg: ServerMsg) -> ServerMsg {
+    if trust == PeerTrust::OperatorApp {
+        msg
+    } else {
+        without_slack_rows(msg)
     }
 }
 
@@ -4762,6 +4785,15 @@ fn handle_client_msg(
                     result: result.into(),
                 });
             });
+        }
+
+        // Slack's verbs: the operator app's alone (checked inside, so the one
+        // gate is the one place); a network peer was refused above.
+        ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. } => {
+            crate::ipc::slack_verbs::handle(msg, trust, answer_check, targeted_tx.clone());
         }
 
         ClientMsg::WorkRefresh {
@@ -7325,6 +7357,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
     match msg {
         ServerMsg::Hosts { .. } => Some("hosts".to_string()),
         ServerMsg::FredState { .. } => Some("fred".to_string()),
+        // The latest Slack state is replayed to a late local subscriber; the
+        // targeted conversation and result frames are never retained.
+        ServerMsg::SlackState { .. } => Some("fred:slack".to_string()),
         ServerMsg::TeriState { .. } => Some("teri".to_string()),
         ServerMsg::WorkSourceStatus { status } => {
             Some(format!("status:{}", status.source.as_str()))
@@ -7660,7 +7695,9 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
         ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),
-        ServerMsg::FredState { .. } => subscribed(topics, Topic::Fred),
+        ServerMsg::FredState { .. } | ServerMsg::SlackState { .. } => {
+            subscribed(topics, Topic::Fred)
+        }
         // Agent-authored pane layout broadcasts (Phase 1). `Notification`
         // (W5 — current-pr-collision) reuses this topic rather than adding
         // a new one, deliberately: every client that already renders

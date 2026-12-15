@@ -53,6 +53,12 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
     ("fred.list_unread_emails", Never, "mail"),
     ("fred.list_calendar_events", Never, "the calendar"),
     ("fred.get_state", Never, "Fred's state"),
+    ("fred.list_slack", Never, "Slack's state, for Fred's session alone"),
+    (
+        "fred.read_slack_conversation",
+        Never,
+        "Slack messages, for Fred's session alone",
+    ),
     ("mother.list_jobs", Never, "Mother's job list"),
     ("mother.get_job", Never, "one Mother job's metadata"),
     (

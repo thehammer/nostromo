@@ -1053,6 +1053,27 @@ impl Config {
         crate::agents::resolve(self.agents.as_ref())
     }
 
+    /// `[agents.fred] slack_host`: the host that holds Slack. `None` when the
+    /// key is absent (any Mac may hold it) or not a valid host name (a
+    /// warning names the key only, never the value).
+    pub fn resolve_slack_host(&self) -> (Option<String>, Vec<String>) {
+        let Some(raw) = self
+            .agents
+            .as_ref()
+            .and_then(|a| a.get("fred"))
+            .and_then(|f| f.get("slack_host"))
+        else {
+            return (None, Vec::new());
+        };
+        match raw.as_str().map(str::trim) {
+            Some(h) if valid_host_name(h) => (Some(h.to_owned()), Vec::new()),
+            _ => (
+                None,
+                vec!["agents.fred.slack_host must be a host name; ignoring it".to_owned()],
+            ),
+        }
+    }
+
     /// Huey's optional `[agents.huey]` keys (report time, models, caps), plus
     /// warnings naming keys only.
     pub fn resolve_huey(&self) -> (crate::huey::HueyConfig, Vec<String>) {

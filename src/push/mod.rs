@@ -2099,6 +2099,64 @@ mod tests {
         assert_eq!(st.texts.len(), MAX_DECISIONS_PER_HOST);
     }
 
+    /// Slack (and Fred's `fred_state`, which carries Slack rows) never reaches
+    /// the push engine: `ingest` takes a fixed list of frames, and none of
+    /// these is on it. Nothing is folded in, kept or planned.
+    #[test]
+    fn the_push_engine_never_ingests_slack_or_fred_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        let frames: Vec<ServerMsg> = [
+            serde_json::json!({
+                "type": "slack_state",
+                "status": {"source": "slack", "state": "checked", "has_data": true},
+                "mark_read_available": true,
+                "conversations": [{"id": "C1", "kind": "public", "name": "n",
+                                   "unread": 1, "mentions": 1, "section": "unread"}]
+            }),
+            serde_json::json!({
+                "type": "slack_conversation", "request_id": "r", "conversation": "C1",
+                "messages": [{"ts": "1.000001", "user_name": "u",
+                              "at": "2030-01-01T00:00:01Z",
+                              "segments": [{"t": "text", "text": "x"}]}],
+                "has_more": false
+            }),
+        ]
+        .into_iter()
+        .map(|v| serde_json::from_value(v).expect("a frame"))
+        .collect();
+        let mut frames = frames;
+        frames.push(ServerMsg::FredState {
+            mailbox: Default::default(),
+            calendar: Default::default(),
+            needs_you: Some(crate::data::fred_needs_you::NeedsYouSnapshot {
+                rows: vec![crate::data::fred_needs_you::NeedsYouRow {
+                    id: "slack:C1:1".into(),
+                    source: crate::data::fred_needs_you::FredSourceKind::Slack,
+                    kind: crate::data::fred_needs_you::NeedsYouKind::SlackDm,
+                    title: "t".into(),
+                    from: None,
+                    at: None,
+                    account: None,
+                    web_link: None,
+                    join_url: None,
+                    dimmed: false,
+                }],
+                count: 1,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+        });
+        for frame in frames {
+            let what = format!("{:?}", std::mem::discriminant(&frame));
+            assert!(!engine.ingest(frame, Utc::now()), "{what} was ingested");
+        }
+        let st = engine.state.lock().unwrap();
+        assert!(st.decisions.is_empty());
+        assert!(st.texts.is_empty());
+    }
+
     #[test]
     fn a_resolved_decision_loses_its_text_at_once() {
         let dir = tempfile::tempdir().unwrap();

@@ -281,6 +281,15 @@ pub enum SlackCommand {
         limit: usize,
         reply: oneshot::Sender<Vec<Message>>,
     },
+    /// [`Messages`](Self::Messages), rendered for the wire (names resolved from
+    /// the model). S1d's `slack_conversation` and the Fred agent's read tool.
+    Conversation {
+        conversation: String,
+        thread: Option<Ts>,
+        before: Option<Ts>,
+        limit: usize,
+        reply: oneshot::Sender<Vec<super::wire::SlackMessageWire>>,
+    },
     CredentialsChanged,
     /// `auth.revoke`, delete the stored sign-in, drop everything.
     SignOut {
@@ -326,6 +335,8 @@ pub struct SlackView {
     /// Why `live_off`, when Slack said so (see [`LiveOffReason`]).
     pub live_reason: Option<LiveOffReason>,
     pub team: Option<Team>,
+    /// The operator's user id and, once known, his name.
+    pub me: Option<(String, Option<String>)>,
     /// The signed-in user's id (never printed: see the `Debug` below). The
     /// live channel drops envelopes authorised for anyone else.
     pub me_user_id: Option<String>,
@@ -848,12 +859,27 @@ impl SlackSource {
                 let msgs = self.messages(&conversation, thread, before, limit).await;
                 let _ = reply.send(msgs);
             }
+            SlackCommand::Conversation {
+                conversation,
+                thread,
+                before,
+                limit,
+                reply,
+            } => {
+                let msgs = self.messages(&conversation, thread, before, limit).await;
+                let wire = msgs
+                    .iter()
+                    .map(|m| super::wire::message_wire(m, &self.model))
+                    .collect();
+                let _ = reply.send(wire);
+            }
             SlackCommand::SignOut { reply } => {
                 if self.client.is_some() {
                     let _ = self.api(SlackMethod::AuthRevoke, &[]).await;
                 }
                 let _ = run_blocking(self.store.clone(), KEYCHAIN_TIMEOUT, |s| s.delete()).await;
                 self.drop_content(Phase::NotSetUp);
+                self.forget_local_marks();
                 if let Some(reply) = reply {
                     let _ = reply.send(());
                 }
@@ -889,6 +915,22 @@ impl SlackSource {
         self.last_good = None;
         self.mark_read_available = false;
         self.phase = phase;
+    }
+
+    /// An explicit sign-out is the person asking for it all to go: the local
+    /// marks and tracked threads, in memory and on disk. Best effort: the
+    /// sign-out never fails because the file could not be removed. (A change of
+    /// credentials is not this: it keeps them.)
+    fn forget_local_marks(&mut self) {
+        self.local_cursors.clear();
+        self.model.threads.clear();
+        // Empty is what is "on disk" now, so `persist` does not write it back.
+        self.last_saved = Some(LocalState::default());
+        if let Some(path) = &self.state_path {
+            if std::fs::remove_file(path).is_err() && path.exists() {
+                debug!("slack: could not remove the local state file");
+            }
+        }
     }
 
     /// The catch-up still has conversations to list or read.
@@ -1862,6 +1904,7 @@ impl SlackSource {
             retry_at,
             failing_accounts: Vec::new(),
             has_data: self.last_good.is_some() && !self.model.conversations.is_empty(),
+            reason: None,
         };
         let conversations = self
             .model
@@ -1899,6 +1942,12 @@ impl SlackSource {
                 _ => None,
             },
             team: self.model.team.clone(),
+            me: self.model.me.as_ref().map(|m| {
+                (
+                    m.user_id.clone(),
+                    self.model.user_name(&m.user_id).map(str::to_owned),
+                )
+            }),
             me_user_id: self.model.me.as_ref().map(|m| m.user_id.clone()),
             conversations,
         }
@@ -2100,6 +2149,7 @@ fn empty_view() -> SlackView {
                 retry_at: None,
                 failing_accounts: Vec::new(),
                 has_data: false,
+                reason: None,
             },
             rows: Vec::new(),
         },
@@ -2107,6 +2157,7 @@ fn empty_view() -> SlackView {
         mark_read_available: false,
         live_reason: None,
         team: None,
+        me: None,
         me_user_id: None,
         conversations: Vec::new(),
     }

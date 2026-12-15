@@ -119,6 +119,11 @@ pub struct FakeWorkspace {
     /// Every `apps.connections.open` answers this error code (the app token
     /// was revoked at Slack).
     app_open_error: Option<String>,
+    /// The bearer of every `apps.connections.open` call, in order (accepted or
+    /// not): which app token each socket was opened with.
+    open_bearers: Vec<String>,
+    /// A standing real-time delay on a method's answer (see `slow`).
+    delays: HashMap<String, Duration>,
 }
 
 impl FakeWorkspace {
@@ -173,6 +178,8 @@ impl FakeWorkspace {
             own_socket_url: String::new(),
             refuse_opens: 0,
             app_open_error: None,
+            open_bearers: vec![],
+            delays: HashMap::new(),
         }
     }
 
@@ -415,6 +422,14 @@ impl FakeSlack {
         self.with(|w| w.stalled.insert(method.into()));
     }
 
+    /// Every answer to `method` is delayed by `by` of real time (it still
+    /// arrives, unlike a stall).
+    pub fn slow(&self, method: &str, by: Duration) {
+        self.with(|w| {
+            w.delays.insert(method.to_owned(), by);
+        });
+    }
+
     pub fn unstall(&self, method: &str) {
         self.with(|w| w.stalled.remove(method));
     }
@@ -525,6 +540,9 @@ impl Respond for FakeResponder {
 
         let mut w = self.state.lock().unwrap();
         *w.requests.entry(method.clone()).or_default() += 1;
+        if method == "apps.connections.open" {
+            w.open_bearers.push(bearer.clone());
+        }
         if let Some(ch) = params.get("channel") {
             *w.channel_requests
                 .entry((method.clone(), ch.clone()))
@@ -592,7 +610,12 @@ impl Respond for FakeResponder {
         if &bearer != expected {
             return err("invalid_auth");
         }
-        handle(&mut w, &method, &params)
+        let delay = w.delays.get(&method).copied();
+        let answer = handle(&mut w, &method, &params);
+        match delay {
+            Some(d) => answer.set_delay(d),
+            None => answer,
+        }
     }
 }
 
@@ -1052,6 +1075,12 @@ impl FakeSlack {
     /// Accept connections but never send `hello` (while `true`).
     pub fn withhold_hello(&self, on: bool) {
         self.socket.st.lock().unwrap().withhold_hello = on;
+    }
+
+    /// The app token (bearer) of every `apps.connections.open` call so far, in
+    /// order, refused ones included.
+    pub fn open_tokens(&self) -> Vec<String> {
+        self.with(|w| w.open_bearers.clone())
     }
 
     /// Calls to `apps.connections.open`, refused ones included.

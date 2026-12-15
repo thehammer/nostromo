@@ -40,6 +40,8 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
     ("fred.list_unread_emails", Never, "reads mail"),
     ("fred.list_calendar_events", Never, "reads the calendar"),
     ("fred.get_state", Never, "reads Fred's state"),
+    ("fred.list_slack", Never, "reads Slack's state"),
+    ("fred.read_slack_conversation", Never, "reads Slack messages"),
     ("mother.list_jobs", Never, "reads Mother's job list"),
     ("mother.get_job", Never, "reads one Mother job"),
     ("mother.tail_log", Never, "reads a job's log"),

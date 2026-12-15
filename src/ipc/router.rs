@@ -273,6 +273,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         ServerMsg::Welcome { .. }
         | ServerMsg::TeriState { .. }
         | ServerMsg::FredState { .. }
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::MotherPeek { .. }

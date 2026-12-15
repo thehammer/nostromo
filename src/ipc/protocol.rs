@@ -2764,6 +2764,57 @@ pub enum ClientMsg {
         text: String,
     },
 
+    // ── Slack (the operator app's alone; see `docs/fred-slack.md`) ───────────
+    /// Read a conversation (or a thread). Answered with `ServerMsg::SlackConversation`,
+    /// or `SlackResult { ok: false }`.
+    SlackConversationRequest {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// At most 50.
+        limit: u32,
+        /// The `operator_nonce` from this connection's `Welcome`; the verb is
+        /// refused without it (and the answer-time peer re-check).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Mark a conversation (or thread) read up to `up_to_ts`. Only a person
+    /// asks: answered with `SlackResult`.
+    SlackMarkRead {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        up_to_ts: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Sign in with a user token (and an optional app token). The tokens are
+    /// secrets: `Debug` prints `<redacted>`, and they are never logged, echoed
+    /// or retained.
+    SlackSignIn {
+        request_id: String,
+        user_token: crate::data::slack::wire::SignInToken,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_token: Option<crate::data::slack::wire::SignInToken>,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// `auth.revoke`, delete the Keychain item, forget everything (and delete
+    /// the local marks file: an explicit sign-out is the person asking for it
+    /// all to go).
+    SlackSignOut {
+        request_id: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+
     // ── model switching ───────────────────────────────────────────────────────
     /// Ask for the model catalogue. Answered with `ServerMsg::ModelCatalog`.
     ModelCatalogRequest {},
@@ -4699,6 +4750,48 @@ pub enum ServerMsg {
         request_id: String,
         result: crate::data::work::WorkResult<crate::data::work::SendOutcome>,
     },
+    /// Slack's state: the source's status, the workspace, who he is and the
+    /// conversation list. Broadcast on change and retained (replaced, never
+    /// appended); never leaves this Mac.
+    SlackState {
+        status: crate::data::fred_needs_you::FredSourceStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<crate::data::slack::wire::SlackWorkspace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        me: Option<crate::data::slack::wire::SlackMe>,
+        /// The host the operator named as holding Slack, from this host's own
+        /// config; never learned from a peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elsewhere_host: Option<String>,
+        /// Mark read reaches Slack (the sign-in has write permission).
+        #[serde(default)]
+        mark_read_available: bool,
+        #[serde(default)]
+        conversations: Vec<crate::data::slack::wire::SlackConversationRow>,
+    },
+    /// Targeted answer to `SlackConversationRequest`; never broadcast, never retained.
+    SlackConversation {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        messages: Vec<crate::data::slack::wire::SlackMessageWire>,
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newest_shown_ts: Option<crate::data::slack::model::Ts>,
+    },
+    /// Targeted answer to a Slack verb; never broadcast, never retained.
+    SlackResult {
+        request_id: String,
+        op: crate::data::slack::wire::SlackOp,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::data::slack::wire::SlackRefusal>,
+        /// For `missing_scopes` / `unexpected_write_scopes`: the scope names
+        /// (not secret).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scopes: Vec<String>,
+    },
     /// Sent once to a network (TCP) peer after it subscribes: these topics are
     /// deliberately not delivered over this transport.
     Withheld {
@@ -5699,6 +5792,8 @@ impl ServerMsg {
             ServerMsg::FocusRegistryUpdated { .. } => Some(Topic::Focuses),
             ServerMsg::PerriState { .. } => Some(Topic::Perri),
             ServerMsg::FredState { .. } => Some(Topic::Fred),
+            // Slack's frames are numbered by no ring: `slack_state` is the
+            // retained latest (replayed on subscribe), the rest are targeted.
             ServerMsg::FocusLayout { .. }
             | ServerMsg::PaneContent { .. }
             | ServerMsg::FocusCreated { .. }

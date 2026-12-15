@@ -15564,3 +15564,427 @@ mod device_decision_card {
         }
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Slack (S1d): the Mac app's alone. A network peer (TCP, a paired device, a
+// satellite) is refused every Slack verb with no call to Slack, is never sent
+// `slack_state`, `slack_conversation` or `slack_result`, and is replayed none
+// of them; the Mac app is replayed the latest `slack_state` (one, replaced, never
+// appended) and never a conversation or a result.
+//
+// The Mac app and the other local process are in `tests/slack_wire.rs`; log and
+// frame privacy is in `tests/slack_privacy.rs`.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[path = "support/fake_slack.rs"]
+mod fake_slack;
+#[path = "support/slack_source_rig.rs"]
+mod rig;
+#[path = "support/slack_world.rs"]
+mod world;
+
+mod slack_gating {
+    use super::world::{seed_unread_pair, Setup, SlackWorld, FAKE_APP_TOKEN, FAKE_USER_TOKEN};
+    use super::*;
+
+    const MARKER: &str = "secret-marker";
+
+    fn planted_state(workspace: &str, conversations: usize) -> ServerMsg {
+        let rows: Vec<Value> = (0..conversations)
+            .map(|i| {
+                json!({
+                    "id": format!("C{i}"), "kind": "public",
+                    "name": format!("SECRET-MARKER-channel-{i}"),
+                    "unread": 1, "mentions": 0, "section": "unread"
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "type": "slack_state",
+            "status": {"source": "slack", "state": "checked", "has_data": true},
+            "workspace": {"name": workspace, "domain": "secret-marker-domain", "team_id": "T0FAKE"},
+            "me": {"user_id": "U0ME", "name": "SECRET-MARKER-me"},
+            "mark_read_available": true,
+            "conversations": rows
+        }))
+        .unwrap()
+    }
+
+    fn planted_conversation() -> ServerMsg {
+        serde_json::from_value(json!({
+            "type": "slack_conversation", "request_id": "stray", "conversation": "C0",
+            "messages": [{
+                "ts": "1796914800.000100", "user_name": "SECRET-MARKER-person",
+                "at": "2026-12-10T15:00:00Z",
+                "segments": [{"t": "text", "text": "SECRET-MARKER-text"}],
+                "files": [{"name": "SECRET-MARKER-file.pdf", "filetype": "pdf"}]
+            }],
+            "has_more": false
+        }))
+        .unwrap()
+    }
+
+    fn planted_result() -> ServerMsg {
+        serde_json::from_value(json!({
+            "type": "slack_result", "request_id": "stray", "op": "sign_in", "ok": false,
+            "reason": "missing_scopes", "scopes": ["SECRET-MARKER-scope"]
+        }))
+        .unwrap()
+    }
+
+    fn slack_broadcasts() -> Vec<ServerMsg> {
+        vec![
+            planted_state("SECRET-MARKER-workspace", 2),
+            planted_conversation(),
+            planted_result(),
+        ]
+    }
+
+    fn is_slack(m: &ServerMsg) -> bool {
+        matches!(
+            m,
+            ServerMsg::SlackState { .. }
+                | ServerMsg::SlackConversation { .. }
+                | ServerMsg::SlackResult { .. }
+        )
+    }
+
+    fn slack_states(frames: &[ServerMsg]) -> Vec<&ServerMsg> {
+        frames
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::SlackState { .. }))
+            .collect()
+    }
+
+    fn assert_no_slack(who: &str, frames: &[ServerMsg]) {
+        let leaked: Vec<&ServerMsg> = frames.iter().filter(|m| is_slack(m)).collect();
+        assert!(leaked.is_empty(), "{who} was sent Slack frames: {leaked:?}");
+        assert!(
+            !json_of(frames).to_lowercase().contains(MARKER),
+            "{who}: Slack content on the wire: {}",
+            json_of(frames)
+        );
+    }
+
+    /// The four verbs, each with fake tokens and a planted conversation id.
+    fn verbs() -> Vec<(&'static str, ClientMsg)> {
+        use nostromo::data::slack::wire::SignInToken;
+        vec![
+            (
+                "slack_sign_in",
+                ClientMsg::SlackSignIn {
+                    request_id: "net-1".into(),
+                    user_token: SignInToken::new(FAKE_USER_TOKEN.into()),
+                    app_token: Some(SignInToken::new(FAKE_APP_TOKEN.into())),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_sign_out",
+                ClientMsg::SlackSignOut {
+                    request_id: "net-2".into(),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_mark_read",
+                ClientMsg::SlackMarkRead {
+                    request_id: "net-3".into(),
+                    conversation: "C1".into(),
+                    thread_ts: None,
+                    up_to_ts: super::rig::ts(2),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_conversation_request",
+                ClientMsg::SlackConversationRequest {
+                    request_id: "net-4".into(),
+                    conversation: "C1".into(),
+                    thread_ts: None,
+                    before: None,
+                    limit: 20,
+                    operator_nonce: None,
+                },
+            ),
+        ]
+    }
+
+    async fn signed_in_world() -> SlackWorld {
+        let fake = super::fake_slack::FakeSlack::start().await;
+        seed_unread_pair(&fake);
+        let w = SlackWorld::build(fake, Setup::signed_in()).await;
+        w.settled().await;
+        w
+    }
+
+    fn assert_slack_untouched(w: &SlackWorld, before: usize, who: &str) {
+        assert_eq!(
+            w.requests_seen(),
+            before,
+            "{who}: a refused verb reached Slack"
+        );
+        assert!(
+            w.fake.marks().is_empty(),
+            "{who}: something was marked read"
+        );
+        assert_eq!(w.fake.requests("auth.revoke"), 0, "{who}: signed out");
+        assert!(w.store.saved().is_some(), "{who}: the sign-in was touched");
+        assert_eq!(
+            w.state(),
+            nostromo::data::fred_needs_you::FredSourceState::Checked,
+            "{who}"
+        );
+    }
+
+    // ── a network peer's verbs ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_tcp_peer_sending_any_slack_verb_is_refused_and_slack_is_never_called() {
+        let w = signed_in_world().await;
+        let h = spawn_server().await;
+        let (mut tcp, _) = h.tcp(vec![]).await;
+        let before = w.requests_seen();
+
+        for (what, verb) in verbs() {
+            let frames = attack(&mut tcp, verb).await;
+            assert_refused(&frames, what);
+            assert!(
+                !frames.iter().any(is_slack),
+                "{what}: a Slack frame answered a network peer: {frames:?}"
+            );
+            let text = json_of(&frames);
+            assert!(
+                !text.contains("xoxp-") && !text.contains("xapp-"),
+                "{what}: the refusal echoed a token: {text}"
+            );
+        }
+        assert_slack_untouched(&w, before, "a TCP peer");
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_sending_any_slack_verb_is_refused_and_slack_is_never_called() {
+        let w = signed_in_world().await;
+        let h = spawn_paired_server().await;
+        let (mut ws, _) = h.paired(vec![]).await;
+        let before = w.requests_seen();
+
+        for (what, verb) in verbs() {
+            let frames = attack(&mut ws, verb).await;
+            assert_refused(&frames, what);
+            assert!(!frames.iter().any(is_slack), "{what}: {frames:?}");
+        }
+        assert_slack_untouched(&w, before, "a paired device");
+    }
+
+    #[test]
+    fn a_satellite_may_send_no_slack_verb_and_the_network_policy_refuses_them_all() {
+        use nostromo::ipc::devices::SatelliteAdmin;
+        let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+        for (what, verb) in verbs() {
+            assert!(
+                !nostromo::ipc::peer::satellite_allowed(&verb),
+                "{what}: a satellite may send it"
+            );
+            assert_eq!(
+                nostromo::ipc::peer::network_policy(&verb),
+                nostromo::ipc::peer::NetworkPolicy::Refused,
+                "{what}"
+            );
+            assert!(refuse_for_network(&verb, &tags), "{what}");
+        }
+        // No admin level changes that.
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            assert!(PeerTrust::Satellite { admin }.is_network(), "{admin:?}");
+        }
+    }
+
+    // ── what a network peer is sent ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_tcp_peer_is_never_sent_slack_state_conversations_or_results() {
+        for topics in [vec![], vec![Topic::Fred]] {
+            let h = spawn_server().await;
+            let (mut tcp, mut seen) = h.tcp(topics.clone()).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            seen.extend(recv_until(&mut tcp, |m| matches!(m, ServerMsg::Pong)).await);
+            assert_no_slack(&format!("a TCP peer on {topics:?}"), &seen);
+
+            // Control: the Mac app is sent the very same broadcasts.
+            let (mut app, mut app_seen) = h.unix(topics).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            app_seen.extend(recv_until(&mut app, |m| matches!(m, ServerMsg::Pong)).await);
+            assert!(
+                app_seen
+                    .iter()
+                    .any(|m| matches!(m, ServerMsg::SlackConversation { .. })),
+                "control: the Mac app is sent the conversation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_is_never_sent_slack_state_conversations_or_results() {
+        for topics in [vec![], vec![Topic::Fred]] {
+            let h = spawn_paired_server().await;
+            let (mut ws, mut seen) = h.paired(topics.clone()).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            seen.extend(recv_until(&mut ws, |m| matches!(m, ServerMsg::Pong)).await);
+            assert_no_slack(&format!("a paired device on {topics:?}"), &seen);
+        }
+    }
+
+    #[test]
+    fn no_network_trust_may_receive_a_slack_frame_and_a_satellite_neither() {
+        use nostromo::ipc::devices::SatelliteAdmin;
+        let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+        let mut trusts = vec![PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed];
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            trusts.push(PeerTrust::Satellite { admin });
+        }
+        for msg in slack_broadcasts() {
+            assert!(
+                matches!(classify_server_msg(&msg), ServerClass::Sensitive),
+                "{msg:?}"
+            );
+            for trust in &trusts {
+                assert!(
+                    !nostromo::ipc::peer::may_receive(*trust, &msg, &tags),
+                    "{trust:?} may receive {msg:?}"
+                );
+                assert!(outbound(*trust, msg.clone(), &tags).is_none(), "{trust:?}");
+            }
+        }
+    }
+
+    // ── retained replay ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_mac_app_is_replayed_the_latest_slack_state_only_replaced_never_appended() {
+        let h = spawn_server().await;
+        h.broadcast(fred_state(7));
+        h.broadcast(planted_state("SECRET-MARKER-first", 1));
+        h.broadcast(planted_state("SECRET-MARKER-second", 3));
+        let_retention_settle().await;
+
+        // No new broadcast from here on: whatever arrives is a replay.
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_app, replay) = h.unix(topics.clone()).await;
+            let states = slack_states(&replay);
+            assert_eq!(states.len(), 1, "{topics:?}: one slack_state: {replay:?}");
+            match states[0] {
+                ServerMsg::SlackState {
+                    conversations,
+                    workspace,
+                    ..
+                } => {
+                    assert_eq!(
+                        conversations.len(),
+                        3,
+                        "{topics:?}: the latest replaced the first"
+                    );
+                    assert_eq!(
+                        workspace.as_ref().map(|w| w.name.as_str()),
+                        Some("SECRET-MARKER-second")
+                    );
+                }
+                _ => unreachable!(),
+            }
+            // fred_state is its own retained key: still exactly one.
+            assert_eq!(fred_unread_counts(&replay), vec![7], "{topics:?}");
+            assert!(!json_of(&replay).contains("SECRET-MARKER-first"));
+        }
+
+        // A subscriber to another topic is not replayed it.
+        let (_teri, replay) = h.unix(vec![Topic::Teri]).await;
+        assert!(slack_states(&replay).is_empty(), "{replay:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slack_conversation_and_a_slack_result_are_never_retained_or_replayed() {
+        let h = spawn_server().await;
+        h.broadcast(planted_conversation());
+        h.broadcast(planted_result());
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 1));
+        let_retention_settle().await;
+
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_app, replay) = h.unix(topics.clone()).await;
+            assert_eq!(slack_states(&replay).len(), 1, "control: {topics:?}");
+            assert_eq!(
+                count(&replay, |m| matches!(
+                    m,
+                    ServerMsg::SlackConversation { .. } | ServerMsg::SlackResult { .. }
+                )),
+                0,
+                "{topics:?}: a targeted frame was replayed: {replay:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_peer_that_subscribes_late_is_replayed_no_slack_state() {
+        let h = spawn_paired_server().await;
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 2));
+        let_retention_settle().await;
+
+        // Control: the Mac app is replayed it.
+        let (_app, replay) = h.unix(vec![]).await;
+        assert_eq!(slack_states(&replay).len(), 1, "control: {replay:?}");
+
+        let (_tcp, replay) = h.tcp(vec![]).await;
+        assert_no_slack("a late TCP peer", &replay);
+        let (mut ws, replay) = h.paired(vec![]).await;
+        assert_no_slack("a late paired device", &replay);
+
+        // Adding the topic later replays what it would have held: still nothing.
+        send(
+            &mut ws,
+            &ClientMsg::Subscribe {
+                topics: vec![Topic::Fred],
+                renders_decisions: false,
+                renders_approvals: false,
+                capabilities: vec![],
+                operator_nonce: None,
+                resume: Default::default(),
+                seq_epoch: None,
+            },
+        )
+        .await;
+        assert_no_slack("a paired device that added the topic", &sync(&mut ws).await);
+    }
+
+    #[tokio::test]
+    async fn a_local_process_that_is_not_the_mac_app_is_replayed_no_slack_state() {
+        let h = spawn_server_with_verifier(Arc::new(FakePeerVerifier::always_script())).await;
+        h.broadcast(fred_state(7));
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 2));
+        let_retention_settle().await;
+
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_other, replay) = h.unix(topics.clone()).await;
+            assert_no_slack(&format!("another local process on {topics:?}"), &replay);
+            // Control: it is still replayed Fred's own retained state.
+            assert_eq!(fred_unread_counts(&replay), vec![7], "{topics:?}");
+        }
+    }
+}

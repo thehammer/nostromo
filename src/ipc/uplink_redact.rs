@@ -664,6 +664,11 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::TeriState { .. }
         | ServerMsg::MotherAwaitDetected(..)
         | ServerMsg::FredState { .. }
+        // Slack never leaves the Mac that holds the sign-in: not a satellite's
+        // uplink either.
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::SessionSpawned { .. }
