@@ -1,13 +1,23 @@
 //! Read-only Slack Web API client, its credential store and the limiter that
-//! keeps it inside Slack's rate tiers. No source loop and no wire live here.
+//! keeps it inside Slack's rate tiers, and Fred's Slack source (`source.rs`:
+//! the in-memory model, the unread and mention rules, Mark read and the
+//! request-budgeted engine). No wire lives here; the daemon does not start the
+//! source yet.
 //!
 //! The only methods this module can call are the variants of
 //! [`client::SlackMethod`]; a source-scan test keeps it that way.
 
 pub mod client;
 pub mod credentials;
+pub mod emoji;
 pub mod error;
+pub mod facts;
 pub mod limiter;
+pub mod local_state;
+pub mod model;
+pub mod render;
+pub mod rules;
+pub mod source;
 
 #[cfg(target_os = "macos")]
 pub mod keychain;

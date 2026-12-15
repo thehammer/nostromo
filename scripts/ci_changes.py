@@ -197,6 +197,7 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "presence",
         "push-items",
         "sensitive_text",
+        "slack",
         "terminal_text",
         "transcript",
         "watch",
