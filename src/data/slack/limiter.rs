@@ -68,6 +68,11 @@ impl Clock {
         self.base_utc + chrono::Duration::milliseconds(ms as i64)
     }
 
+    /// A test clock that only moves when told to.
+    pub fn is_manual(&self) -> bool {
+        matches!(self.kind, ClockKind::Manual(_))
+    }
+
     pub async fn sleep(&self, d: Duration) {
         match &self.kind {
             ClockKind::System(_) => tokio::time::sleep(d).await,

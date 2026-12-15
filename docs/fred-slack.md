@@ -258,3 +258,48 @@ user id or file. The reference is an opaque hash with a per-process key. The typ
 `Debug` prints neither the reference nor the timestamp, a lagging receiver drops (never blocks the source),
 and with no receiver it costs one `receiver_count` check. Nothing consumes it yet: the push engine, the device
 hub, the wire, logs and MCP tools do not touch it (a policy test greps for that). A consumer arrives with S2.
+
+## Live updates over Socket Mode (S1c)
+
+`src/data/slack/socket.rs`. Slack's Socket Mode is an **outbound** WebSocket (no public endpoint): the
+app-level token (`xapp-…`, `connections:write`) calls `apps.connections.open` (Tier 1) for a single-use
+`wss://` URL. The operator's probe confirmed that user-scope events (`message.channels`, `.groups`, `.im`,
+`.mpim`) arrive over it. Read-marker events did **not** (VERDICT C: none), so "read elsewhere" is still found by
+the reconcile mode's `info` poll (60 s on power / 120 s on battery); `channel_marked` and friends are acked and
+ignored. `start_live(handle, client, creds, wake, clock)` starts the channel under the Fred supervisor when the
+credential has an app token (`None` otherwise: the source keeps polling).
+
+**Lifecycle.** open, `hello` within 10 s, then `GoLive` to the engine: it switches to reconcile mode and runs a
+reconcile pass at once; the state says `live` only once that pass succeeded (until then it stays `live_off`). A
+read deadline of 60 s with no frame (pings included) means the socket is dead (a silent drop). Pings are
+answered. `disconnect` `warning` / `refresh_requested` (and any unknown reason) opens a new connection first,
+then closes the old one. `link_disabled` is `live_off` with reason `socket_mode_off` ("Live updates off ·
+Socket Mode is off in the Slack app's settings · checking every minute"), waiting for Retry or a wake. A
+revoked app token (`apps.connections.open` answers an auth error) is `live_off` with reason `app_token_invalid`
+("Live updates off · the Slack app token was revoked · Sign in again"); polling goes on with the user token. A
+revoked **user** token is the source's `signed_out`: the socket closes and stays closed.
+
+**Backoff.** After a drop of a healthy session the first reconnect waits 2 s; each failed attempt then waits
+4, 8, 16 and 32 s (± 20 % jitter); after five failures in a row one try every 5 minutes (no jitter) until Retry
+or a wake, which reset the count. A wake drops the socket and reconnects at once and is not a failure. Every
+open is also subject to the Tier 1 budget (1 per minute), so reconnects are in practice at least 60 s apart.
+While the channel is down the engine polls (`live_off`).
+
+**Envelopes.** Every envelope with an `envelope_id` is acked before it is processed. `events_api` payloads
+with `authorizations[0].is_bot == true` are ignored. `message` (no subtype, `thread_broadcast`, `file_share`,
+`me_message`) becomes `SlackEvent::Message`, `message_changed` and `message_deleted` become
+`MessageChanged` / `MessageDeleted`; a message in a conversation the model does not list yet first adds it
+(`SlackEvent::Opened`, kind from `channel_type`). Everything else is counted and dropped. Duplicates (Slack
+resends unacked envelopes) are dropped by envelope id for 10 minutes and by message `ts`. A gap (reconnect,
+wake, an event that could not be queued) means a reconcile (`Resync`).
+
+**Request budget while Live.** The reconcile row above (≤ 200 requests/h idle on power) plus one
+`apps.connections.open` per (re)connect. Exactly one connection is held.
+
+**Logging.** The socket URL carries a ticket and is never logged by this code. `tungstenite` and
+`tokio-tungstenite` would log the request line and frames at TRACE, so the daemon keeps them at `error`
+(`quiet_wire_libraries` in `src/ipc/tls.rs`); `tests/slack_socket_log_guard.rs` checks a TRACE capture under that
+filter for tokens, the URL, names and text.
+
+Tests: `tests/slack_socket.rs` runs the channel against the fake Slack plus the fake Socket Mode server in
+`tests/support/fake_slack.rs`, on a manual clock shared by client, engine and channel.

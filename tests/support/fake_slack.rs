@@ -111,7 +111,13 @@ pub struct FakeWorkspace {
     /// What the fake refused as a protocol breach (wrong verb, token in the
     /// URL or form body), one line each. Never holds a token or a value.
     violations: Vec<String>,
-    // --- Socket Mode (S1c) extends this struct and `FakeResponder::handle` here. ---
+    /// Socket Mode (S1c): where `apps.connections.open` points.
+    socket_url: String,
+    /// The next this many `apps.connections.open` calls answer a Slack error.
+    refuse_opens: usize,
+    /// Every `apps.connections.open` answers this error code (the app token
+    /// was revoked at Slack).
+    app_open_error: Option<String>,
 }
 
 impl FakeWorkspace {
@@ -162,6 +168,9 @@ impl FakeWorkspace {
             forced_error: HashMap::new(),
             redirects: HashMap::new(),
             violations: vec![],
+            socket_url: String::new(),
+            refuse_opens: 0,
+            app_open_error: None,
         }
     }
 
@@ -279,11 +288,14 @@ fn message_json_in(c: &FakeConversation, m: &FakeMessage) -> Value {
 pub struct FakeSlack {
     pub server: MockServer,
     state: Arc<Mutex<FakeWorkspace>>,
+    socket: Arc<SocketShared>,
 }
 
 impl FakeSlack {
     pub async fn start() -> Self {
         let state = Arc::new(Mutex::new(FakeWorkspace::new()));
+        let socket = SocketShared::start().await;
+        state.lock().unwrap().socket_url = socket.url.clone();
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(FakeResponder {
@@ -291,7 +303,11 @@ impl FakeSlack {
             })
             .mount(&server)
             .await;
-        Self { server, state }
+        Self {
+            server,
+            state,
+            socket,
+        }
     }
 
     /// `base_url` for `SlackOptions` (ends with `/`).
@@ -709,8 +725,296 @@ fn handle(w: &mut FakeWorkspace, method: &str, p: &HashMap<String, String>) -> R
                 w.emoji.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
             ok(json!({"emoji": map}))
         }
-        // Socket Mode (S1c) replaces the ticket URL with one that points at its fake websocket.
-        "apps.connections.open" => ok(json!({"url": "wss://wss.invalid/link/?ticket=fake"})),
+        // The ticket URL points at the fake Socket Mode server below.
+        "apps.connections.open" => {
+            if w.refuse_opens > 0 {
+                w.refuse_opens -= 1;
+                return err("internal_error");
+            }
+            if let Some(code) = &w.app_open_error {
+                return err(code);
+            }
+            ok(json!({"url": w.socket_url.clone()}))
+        }
         _ => err("unknown_method"),
     }
+}
+
+// ── Socket Mode (S1c) ──────────────────────────────────────────────────────
+//
+// An in-process `tokio-tungstenite` acceptor on 127.0.0.1. `apps.connections.open`
+// hands out its `ws://` URL. Each accepted connection is greeted with `hello`
+// (unless `withhold_hello`), carries the envelopes `deliver_event` queues, and
+// counts the acks it reads.
+
+use futures::{SinkExt, StreamExt};
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+/// A scripted action for one connection.
+enum ConnCmd {
+    Send(String),
+    Ping,
+    /// Drop the connection without a closing handshake.
+    Drop,
+    /// Stop sending and stop answering, but keep the connection open.
+    Silent,
+}
+
+#[derive(Default)]
+struct SocketState {
+    conns: Vec<mpsc::UnboundedSender<ConnCmd>>,
+    accepted: usize,
+    acks: usize,
+    acked: HashSet<String>,
+    next_envelope: usize,
+    /// Every delivered envelope, in order: `(envelope_id, json text)`.
+    sent: Vec<(String, String)>,
+    last_sent: HashMap<String, std::time::Instant>,
+    /// `Some(after)`: resend an envelope not acked within `after`.
+    require_ack: Option<Duration>,
+    withhold_hello: bool,
+}
+
+struct SocketShared {
+    url: String,
+    st: Mutex<SocketState>,
+}
+
+impl SocketShared {
+    async fn start() -> Arc<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake socket");
+        let url = format!(
+            "ws://{}/link/?ticket=FAKE-TICKET",
+            listener.local_addr().unwrap()
+        );
+        let shared = Arc::new(SocketShared {
+            url,
+            st: Mutex::new(SocketState::default()),
+        });
+        let me = shared.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let me = me.clone();
+                tokio::spawn(async move {
+                    if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+                        me.serve(ws).await;
+                    }
+                });
+            }
+        });
+        shared
+    }
+
+    async fn serve(self: Arc<Self>, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+        let (mut tx, mut rx) = ws.split();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let withhold = {
+            let mut st = self.st.lock().unwrap();
+            st.accepted += 1;
+            st.conns.push(cmd_tx);
+            st.withhold_hello
+        };
+        if !withhold {
+            let hello = json!({"type": "hello", "num_connections": 1, "debug_info": {}});
+            if tx.send(WsMessage::Text(hello.to_string())).await.is_err() {
+                return;
+            }
+        }
+        let mut silent = false;
+        let mut resend = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                cmd = cmd_rx.recv() => match cmd {
+                    None | Some(ConnCmd::Drop) => return,
+                    Some(ConnCmd::Silent) => silent = true,
+                    Some(ConnCmd::Send(text)) if !silent => {
+                        if tx.send(WsMessage::Text(text)).await.is_err() { return; }
+                    }
+                    Some(ConnCmd::Ping) if !silent => {
+                        if tx.send(WsMessage::Ping(vec![])).await.is_err() { return; }
+                    }
+                    Some(_) => {}
+                },
+                frame = rx.next() => match frame {
+                    None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                    Some(Ok(WsMessage::Text(t))) => {
+                        if let Some(id) = serde_json::from_str::<Value>(&t)
+                            .ok()
+                            .and_then(|v| v["envelope_id"].as_str().map(str::to_owned))
+                        {
+                            let mut st = self.st.lock().unwrap();
+                            st.acks += 1;
+                            st.acked.insert(id);
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                },
+                _ = resend.tick(), if !silent => {
+                    let due: Vec<String> = {
+                        let mut st = self.st.lock().unwrap();
+                        let Some(after) = st.require_ack else { continue };
+                        let now = std::time::Instant::now();
+                        let due: Vec<(String, String)> = st.sent.iter()
+                            .filter(|(id, _)| !st.acked.contains(id))
+                            .filter(|(id, _)| st.last_sent.get(id).is_some_and(|t| now.duration_since(*t) >= after))
+                            .cloned()
+                            .collect();
+                        for (id, _) in &due {
+                            st.last_sent.insert(id.clone(), now);
+                        }
+                        due.into_iter().map(|(_, t)| t).collect()
+                    };
+                    for text in due {
+                        if tx.send(WsMessage::Text(text)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn each(&self, make: impl Fn() -> ConnCmd) {
+        let mut st = self.st.lock().unwrap();
+        st.conns.retain(|c| c.send(make()).is_ok());
+    }
+}
+
+impl FakeSlack {
+    /// Queue an `events_api` envelope carrying `event` (authorised as the
+    /// person, not a bot) to the live connections. Returns its envelope id.
+    pub fn deliver_event(&self, event: Value) -> String {
+        self.deliver_event_authorized(event, false)
+    }
+
+    /// As `deliver_event`, with `is_bot` as Slack's `authorizations[0].is_bot`.
+    pub fn deliver_event_authorized(&self, event: Value, is_bot: bool) -> String {
+        let id = {
+            let mut st = self.socket.st.lock().unwrap();
+            st.next_envelope += 1;
+            format!("env-{}", st.next_envelope)
+        };
+        let envelope = json!({
+            "envelope_id": id,
+            "type": "events_api",
+            "accepts_response_payload": false,
+            "payload": {
+                "type": "event_callback",
+                "authorizations": [{"is_bot": is_bot, "user_id": "U0ME", "team_id": "T0FAKE"}],
+                "event": event,
+            }
+        });
+        self.send_envelope(&id, envelope.to_string());
+        id
+    }
+
+    /// Send the same envelope again, as Slack does when it saw no ack.
+    pub fn resend_envelope(&self, envelope_id: &str) {
+        let text = {
+            let st = self.socket.st.lock().unwrap();
+            st.sent
+                .iter()
+                .find(|(id, _)| id == envelope_id)
+                .map(|(_, t)| t.clone())
+                .expect("an envelope that was sent")
+        };
+        self.socket.each(|| ConnCmd::Send(text.clone()));
+    }
+
+    fn send_envelope(&self, id: &str, text: String) {
+        {
+            let mut st = self.socket.st.lock().unwrap();
+            st.sent.push((id.to_owned(), text.clone()));
+            st.last_sent
+                .insert(id.to_owned(), std::time::Instant::now());
+        }
+        self.socket.each(|| ConnCmd::Send(text.clone()));
+    }
+
+    /// Slack asks the client to reconnect (`warning`, `refresh_requested`,
+    /// `link_disabled`).
+    pub fn disconnect(&self, reason: &str) {
+        let text = json!({"type": "disconnect", "reason": reason, "debug_info": {}}).to_string();
+        self.socket.each(|| ConnCmd::Send(text.clone()));
+    }
+
+    /// Close every connection at once, with no closing handshake.
+    pub fn drop_connection(&self) {
+        self.socket.each(|| ConnCmd::Drop);
+    }
+
+    /// Every connection open now stops sending and answering but stays open
+    /// (connections opened later behave normally).
+    pub fn silent_drop(&self) {
+        self.socket.each(|| ConnCmd::Silent);
+    }
+
+    /// A ping frame to every connection (keeps a quiet socket alive).
+    pub fn ping(&self) {
+        self.socket.each(|| ConnCmd::Ping);
+    }
+
+    /// The next `n` `apps.connections.open` calls answer a Slack error.
+    pub fn refuse_opens(&self, n: usize) {
+        self.with(|w| w.refuse_opens = n);
+    }
+
+    /// Every `apps.connections.open` answers `code` (`invalid_auth`: the app
+    /// token was revoked); `None` restores it.
+    pub fn app_token_error(&self, code: Option<&str>) {
+        self.with(|w| w.app_open_error = code.map(str::to_owned));
+    }
+
+    /// Resend envelopes not acked within `after`.
+    pub fn require_ack(&self, after: Duration) {
+        self.socket.st.lock().unwrap().require_ack = Some(after);
+    }
+
+    /// Accept connections but never send `hello` (while `true`).
+    pub fn withhold_hello(&self, on: bool) {
+        self.socket.st.lock().unwrap().withhold_hello = on;
+    }
+
+    /// Calls to `apps.connections.open`, refused ones included.
+    pub fn opens(&self) -> usize {
+        self.requests("apps.connections.open")
+    }
+
+    /// WebSocket connections accepted so far.
+    pub fn connections(&self) -> usize {
+        self.socket.st.lock().unwrap().accepted
+    }
+
+    /// Connections still open.
+    pub fn open_connections(&self) -> usize {
+        let mut st = self.socket.st.lock().unwrap();
+        st.conns.retain(|c| !c.is_closed());
+        st.conns.len()
+    }
+
+    /// Acks read from the client (one per envelope it answered).
+    pub fn acks(&self) -> usize {
+        self.socket.st.lock().unwrap().acks
+    }
+
+    /// Distinct envelope ids the client acked.
+    pub fn acked_envelopes(&self) -> usize {
+        self.socket.st.lock().unwrap().acked.len()
+    }
+
+    /// The socket URL (it carries a ticket: tests plant it as a log marker).
+    pub fn socket_url(&self) -> String {
+        self.socket.url.clone()
+    }
+}
+
+/// A `message` event as Slack's Events API carries it.
+pub fn message_event(channel: &str, channel_type: &str, user: &str, text: &str, ts: &str) -> Value {
+    json!({
+        "type": "message", "channel": channel, "channel_type": channel_type,
+        "user": user, "text": text, "ts": ts, "event_ts": ts,
+    })
 }
