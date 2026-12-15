@@ -74,12 +74,12 @@ final class SlackWireTests: XCTestCase {
         guard case .slackConversation(let c) = ServerMsg.decode(from: all[0]) else { return XCTFail() }
         XCTAssertEqual(c.conversation, "C0GENERAL")
         XCTAssertTrue(c.hasMore)
-        XCTAssertEqual(c.messages.count, 5)
+        XCTAssertEqual(c.messages.count, 4)
         XCTAssertEqual(c.messages[0].segments[1], .mention("Olive Other"))
         XCTAssertTrue(c.messages[0].segments.contains(.emoji(unicode: nil, name: "sample_parrot")))
         XCTAssertEqual(c.messages[2].files.map(\.name), ["release-notes.pdf", "diagram.png"])
         XCTAssertTrue(c.messages[1].edited)
-        XCTAssertEqual(c.messages[4].replyCount, 2)
+        XCTAssertEqual(c.messages[3].replyCount, 2)
         guard case .slackConversation(let t) = ServerMsg.decode(from: all[1]) else { return XCTFail() }
         XCTAssertEqual(t.threadTs, "1796914500.000100")
     }
