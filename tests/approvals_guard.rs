@@ -3527,6 +3527,8 @@ const G1_EVASIONS: &[&str] = &[
     "typeset F=ecs_shell",
     // a marker written to a file that a later command runs, or fed to a non-data program
     "echo ecs_connect > x.sh; ./x.sh",
+    "./x.sh & echo ecs_connect > x.sh",
+    "./x.sh | echo ecs_connect > x.sh",
     "echo ecs_connect | tee x.sh; ./x.sh",
     "echo ecs_connect | ./filter",
     "echo ecs_connect | aws ecs list-tasks",

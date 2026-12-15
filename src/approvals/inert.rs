@@ -1197,6 +1197,7 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
         let Some(mut pos) = tops.iter().position(|&i| i == holder) else {
             return false;
         };
+        let start = pos;
         let mut chain = vec![holder];
         loop {
             let cur = &cmds[tops[pos]];
@@ -1237,6 +1238,33 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
             pos += 1;
         }
         if chain.iter().any(|&i| writes_files(&cmds[i])) {
+            // A job in the background, or an earlier stage of the same pipeline, runs
+            // while the file is written: it could read it as well as a later command.
+            if parsed
+                .separators
+                .iter()
+                .any(|s| s.kind == shell::SepKind::Background)
+            {
+                return false;
+            }
+            let mut at = start;
+            while at > 0 {
+                let (prev, cur) = (&cmds[tops[at - 1]], &cmds[tops[at]]);
+                let piped = parsed
+                    .separators
+                    .iter()
+                    .find(|s| s.span.start >= prev.span.end)
+                    .is_some_and(|s| {
+                        s.kind == shell::SepKind::Pipe && s.span.end <= cur.span.start
+                    });
+                if !piped {
+                    break;
+                }
+                if programs[tops[at - 1]].is_none() {
+                    return false;
+                }
+                at -= 1;
+            }
             let end = chain.iter().map(|&i| cmds[i].span.end).max().unwrap_or(0);
             let later_runs = cmds
                 .iter()
