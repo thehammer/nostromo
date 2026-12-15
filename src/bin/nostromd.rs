@@ -1958,6 +1958,7 @@ const FRED_REBROADCAST: std::time::Duration = std::time::Duration::from_secs(30)
 /// again now rather than at the next poll).
 ///
 /// After a wake a source reports `catching_up` until it next publishes.
+#[allow(clippy::too_many_arguments)]
 async fn run_fred_broadcaster(
     tx: broadcast::Sender<ServerMsg>,
     mut mailbox_rx: tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
