@@ -350,6 +350,7 @@ async fn every_envelope_is_acked_exactly_once_whether_or_not_it_is_used() {
     real_ms(250).await;
     assert_eq!(f.acked_envelopes(), n);
     assert_eq!(f.acks(), n, "an envelope was acked more than once");
+    assert_eq!(f.bad_acks(), 0, "an ack was more than the envelope id");
 }
 
 #[tokio::test]
@@ -565,15 +566,20 @@ async fn a_dropped_connection_comes_back_within_seconds_and_events_flow_again() 
             .is_some(),
         "never LiveOff"
     );
+    // A reconnect is within seconds; Live waits for a reconcile pass, which a
+    // socket that just reconnected spaces two minutes from the last one.
+    assert!(
+        live.advance_until(|| live.fake.connections() == 2, 30)
+            .await
+            .is_some(),
+        "no second connection within 30 s"
+    );
     let back = live
-        .advance_until(
-            || live.fake.connections() == 2 && live.state() == FredSourceState::Live,
-            30,
-        )
+        .advance_until(|| live.state() == FredSourceState::Live, 150)
         .await;
     assert!(
         back.is_some(),
-        "no second connection / Live within 30 s: connections {}, state {:?}",
+        "not Live within 150 s: connections {}, state {:?}",
         live.fake.connections(),
         live.state()
     );
@@ -981,6 +987,8 @@ async fn a_refused_app_token_is_reported_as_such_and_polling_carries_on_until_re
 /// after still arrives.
 async fn a_refresh_is_a_seamless_handover(reason: &str) {
     let live = Live::up(standard().await).await;
+    // Slack refreshes long after the first open: the Tier-1 window has passed.
+    live.advance(61).await;
     let log = live.record();
     live.fake.disconnect(reason);
     assert!(
@@ -1020,6 +1028,7 @@ async fn a_refresh_requested_by_slack_is_handled_by_a_seamless_handover() {
 #[tokio::test]
 async fn the_old_connection_stays_open_until_the_new_one_has_said_hello() {
     let live = Live::up(standard().await).await;
+    live.advance(61).await;
     live.fake.withhold_hello(true);
     live.fake.disconnect("warning");
     assert!(
@@ -1186,6 +1195,460 @@ async fn an_idle_hour_while_live_costs_no_more_than_the_reconcile_budget_plus_th
         "exactly one open connection"
     );
     assert_eq!(live.state(), FredSourceState::Live);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 10. Perri round 1: where the socket may connect, whose events, shutdown
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The channel is handed `url` by `apps.connections.open`; it must not connect.
+async fn refuses_socket_url(url: String) {
+    let fake = standard().await;
+    fake.set_socket_url(Some(&url));
+    let mut live = Live::engine(fake, Opts::default()).await;
+    live.start_channel(live::fast_timing());
+    assert!(
+        until(|| live.fake.opens() >= 1, 8_000).await,
+        "the channel never asked Slack for a socket"
+    );
+    real_ms(200).await;
+    assert_eq!(
+        live.fake.connections(),
+        0,
+        "the channel connected to a URL it should have refused"
+    );
+    assert_ne!(live.state(), FredSourceState::Live);
+    // nothing was left half open either
+    assert_eq!(live.fake.open_connections(), 0);
+}
+
+macro_rules! refused_urls {
+    ($($name:ident: $url:expr,)*) => {$(
+        #[tokio::test]
+        async fn $name() {
+            refuses_socket_url($url).await;
+        }
+    )*};
+}
+
+fn port_of(fake: &FakeSlack) -> String {
+    fake.socket_addr().rsplit(':').next().unwrap().to_owned()
+}
+
+refused_urls! {
+    a_host_that_only_ends_in_slack_is_refused: "wss://evilslack.com/link/?ticket=T".to_owned(),
+    slack_com_as_the_start_of_another_domain_is_refused: "wss://wss-primary.slack.com.evil.example/link/?ticket=T".to_owned(),
+    a_trailing_dot_host_is_refused: "wss://wss-primary.slack.com./link/?ticket=T".to_owned(),
+    a_slack_name_in_the_userinfo_of_another_host_is_refused: "wss://wss-primary.slack.com@evil.example/link/?ticket=T".to_owned(),
+    userinfo_on_a_slack_host_is_refused: "wss://user:pw@wss-primary.slack.com/link/?ticket=T".to_owned(),
+    a_slack_host_on_another_port_is_refused: "wss://wss-primary.slack.com:8443/link/?ticket=T".to_owned(),
+    plain_ws_to_a_slack_host_is_refused: "ws://wss-primary.slack.com/link/?ticket=T".to_owned(),
+    an_idn_lookalike_of_slack_is_refused: "wss://wss-primary.sl\u{0430}ck.com/link/?ticket=T".to_owned(),
+    the_bare_apex_is_refused: "wss://slack.com/link/?ticket=T".to_owned(),
+    an_ip_address_is_refused: "wss://34.1.1.1/link/?ticket=T".to_owned(),
+    a_non_websocket_scheme_is_refused: "https://wss-primary.slack.com/link/?ticket=T".to_owned(),
+    garbage_is_refused: "not a url".to_owned(),
+}
+
+#[tokio::test]
+async fn a_localhost_name_is_refused_even_in_tests_only_the_loopback_address_is_let_through() {
+    let fake = standard().await;
+    let url = format!("ws://localhost:{}/link/?ticket=T", port_of(&fake));
+    fake.set_socket_url(Some(&url));
+    let mut live = Live::engine(fake, Opts::default()).await;
+    live.start_channel(live::fast_timing());
+    assert!(until(|| live.fake.opens() >= 1, 8_000).await);
+    real_ms(200).await;
+    assert_eq!(live.fake.connections(), 0);
+}
+
+#[tokio::test]
+async fn a_userinfo_trick_pointing_at_the_fake_is_refused_and_never_connects() {
+    let fake = standard().await;
+    let url = format!("ws://127.0.0.1@localhost:{}/link/?ticket=T", port_of(&fake));
+    fake.set_socket_url(Some(&url));
+    let mut live = Live::engine(fake, Opts::default()).await;
+    live.start_channel(live::fast_timing());
+    assert!(until(|| live.fake.opens() >= 1, 8_000).await);
+    real_ms(200).await;
+    assert_eq!(
+        live.fake.connections(),
+        0,
+        "the userinfo trick reached the fake"
+    );
+    assert_ne!(live.state(), FredSourceState::Live);
+}
+
+#[tokio::test]
+async fn the_fake_own_loopback_url_is_accepted_in_tests() {
+    let live = Live::up(standard().await).await;
+    assert_eq!(live.fake.connections(), 1);
+}
+
+// ── whose events ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_envelope_for_another_user_or_another_team_or_with_no_authorisation_is_acked_but_not_applied(
+) {
+    let live = Live::up(standard().await).await;
+    let f = &live.fake;
+    let infos = f.requests("conversations.info");
+    f.deliver_event_for(dm(10, "another user's DM"), "U0SOMEONEELSE", "T0FAKE");
+    f.deliver_event_for(dm(11, "another team's DM"), "U0ME", "T0OTHER");
+    f.deliver_event_unauthorized(dm(12, "nobody's DM"));
+    // an unknown conversation of someone else's: no lookup, no row
+    f.deliver_event_for(
+        message_event("D9", "im", "U0PEER", "elsewhere", &ts(13)),
+        "U0SOMEONEELSE",
+        "T0OTHER",
+    );
+    assert!(
+        until(|| f.acked_envelopes() == 4, 3_000).await,
+        "only {} of 4 were acked",
+        f.acked_envelopes()
+    );
+    live.advance(10).await;
+    assert!(live.rows().is_empty(), "{:?}", live.rows());
+    assert_eq!(live.conv("D1").map(|c| c.unread), Some(0));
+    assert!(
+        live.conv("D9").is_none(),
+        "another user's conversation was opened"
+    );
+    assert_eq!(f.requests("conversations.info"), infos);
+    assert_eq!(f.bad_acks(), 0);
+    assert_eq!(live.state(), FredSourceState::Live);
+
+    // the signed-in user's own delivery goes through
+    f.deliver_event_for(dm(14, "mine"), "U0ME", "T0FAKE");
+    assert!(live
+        .advance_until(|| live.has_row("slack:D1"), 5)
+        .await
+        .is_some());
+}
+
+// ── the ack ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn every_ack_is_exactly_the_envelope_id_and_nothing_else() {
+    let live = Live::up(standard().await).await;
+    let f = &live.fake;
+    f.deliver_event(dm(10, "hello"));
+    f.deliver_event(changed("D1", "im", "U0PEER", "hello again", 10));
+    f.deliver_event_authorized(dm(11, "a bot's"), true);
+    f.deliver_event_for(dm(12, "someone else's"), "U0SOMEONEELSE", "T0FAKE");
+    f.deliver_event(
+        json!({"type": "channel_marked", "channel": "D1", "ts": ts(5), "event_ts": ts(13)}),
+    );
+    assert!(until(|| f.acks() == 5, 3_000).await, "{} acks", f.acks());
+    real_ms(200).await;
+    assert_eq!(f.acks(), 5);
+    assert_eq!(
+        f.bad_acks(),
+        0,
+        "an ack carried something besides the envelope id"
+    );
+}
+
+// ── duplicates by event id ───────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_retried_event_in_a_new_envelope_is_not_applied_again() {
+    let live = Live::up(standard().await).await;
+    let f = &live.fake;
+    let auth = json!([{"is_bot": false, "user_id": "U0ME", "team_id": "T0FAKE"}]);
+    let edit = |event_id: &str, text: &str| {
+        json!({"type": "event_callback", "event_id": event_id, "authorizations": auth,
+            "event": changed("D1", "im", "U0PEER", text, 10)})
+    };
+    f.deliver_event(dm(10, "v0"));
+    assert!(live
+        .advance_until(|| live.has_row("slack:D1"), 5)
+        .await
+        .is_some());
+    f.deliver_payload(edit("Ev-EDIT-1", "v1"));
+    f.deliver_payload(edit("Ev-EDIT-2", "v2"));
+    assert!(live
+        .advance_until(|| live.row_title("slack:D1").as_deref() == Some("v2"), 5)
+        .await
+        .is_some());
+
+    // Slack retries the first edit under a NEW envelope id: same `event_id`.
+    let acks = f.acks();
+    f.deliver_payload(edit("Ev-EDIT-1", "v1"));
+    assert!(
+        until(|| f.acks() > acks, 2_000).await,
+        "the retry was not acked"
+    );
+    live.advance(5).await;
+    assert_eq!(
+        live.row_title("slack:D1").as_deref(),
+        Some("v2"),
+        "a retried event was applied again and undid the later edit"
+    );
+}
+
+// ── the frame size ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_oversize_frame_closes_the_link_and_the_channel_comes_back() {
+    let live = Live::up(standard().await).await;
+    let big = format!(
+        "{{\"type\":\"events_api\",\"envelope_id\":\"env-big\",\"pad\":\"{}\"}}",
+        "x".repeat(2 << 20)
+    );
+    live.fake.send_text(big);
+    assert!(
+        live.advance_until(|| live.fake.connections() == 2, 150)
+            .await
+            .is_some(),
+        "the channel did not drop an oversize frame and reconnect"
+    );
+    assert!(live.fake.open_connections() <= 1);
+    assert_eq!(
+        live.fake.acked_envelopes(),
+        0,
+        "the oversize frame was read"
+    );
+}
+
+// ── shutdown ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_engine_going_away_ends_the_channel_for_good() {
+    let live = Live::up(standard().await).await;
+    let opens = live.fake.opens();
+    live.kill_engine();
+    assert!(
+        until(|| live.channel_finished(), 3_000).await,
+        "the channel task kept running after its engine was gone"
+    );
+    assert!(
+        until(|| live.fake.open_connections() == 0, 3_000).await,
+        "the connection stayed open"
+    );
+    live.advance_by(900, 30).await;
+    assert_eq!(live.fake.opens(), opens, "the channel reconnected");
+    assert_eq!(live.fake.connections(), 1);
+}
+
+/// The engine as production starts it (`SlackSource::spawn`) and the live
+/// channel as production starts it (`start_live_with`).
+async fn spawned(
+    fake: &FakeSlack,
+) -> (
+    nostromo::data::slack::source::SlackHandle,
+    nostromo::data::slack::limiter::Clock,
+    nostromo::data::slack::credentials::SlackCredentials,
+) {
+    use nostromo::data::power_source::PowerSource;
+    use nostromo::data::slack::credentials::{MemoryStore, SlackCredentialStore};
+    use nostromo::data::slack::source::{SlackConfig, SlackSource};
+    let clock = nostromo::data::slack::limiter::Clock::manual();
+    let creds = rig::creds();
+    let store = MemoryStore::new();
+    store.save(&creds).unwrap();
+    let mut cfg = SlackConfig::new(clock.clone());
+    cfg.power = PowerSource::fixed(false).0;
+    let handle = SlackSource::spawn(
+        std::sync::Arc::new(store),
+        rig::factory(fake.base_url(), clock.clone()),
+        cfg,
+    );
+    (handle, clock, creds)
+}
+
+async fn tick_clock(clock: &nostromo::data::slack::limiter::Clock, fake: &FakeSlack, secs: u64) {
+    for _ in 0..secs {
+        clock.advance(Duration::from_secs(1));
+        fake.ping();
+        real_ms(8).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_channel_started_by_start_live_stops_it_and_nothing_reconnects() {
+    let fake = standard().await;
+    let (handle, clock, creds) = spawned(&fake).await;
+    let client = (rig::factory(fake.base_url(), clock.clone()))(creds.clone());
+    let channel = nostromo::data::slack::socket::start_live_with(
+        &handle,
+        client,
+        &creds,
+        None,
+        clock.clone(),
+        live::fast_timing(),
+    )
+    .expect("the credentials have an app token");
+    for _ in 0..400 {
+        if handle.rx.borrow().input.status.state == FredSourceState::Live {
+            break;
+        }
+        tick_clock(&clock, &fake, 1).await;
+    }
+    assert_eq!(
+        handle.rx.borrow().input.status.state,
+        FredSourceState::Live,
+        "start_live never went Live"
+    );
+    assert_eq!(fake.connections(), 1);
+    let opens = fake.opens();
+
+    drop(channel);
+    assert!(
+        until(|| fake.open_connections() == 0, 3_000).await,
+        "the connection stayed open after the channel was dropped"
+    );
+    tick_clock(&clock, &fake, 300).await;
+    assert_eq!(fake.opens(), opens, "the dropped channel opened a socket");
+    assert_eq!(fake.connections(), 1, "the dropped channel reconnected");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn dropping_the_source_handle_ends_the_channel_started_by_start_live() {
+    let fake = standard().await;
+    let (handle, clock, creds) = spawned(&fake).await;
+    let client = (rig::factory(fake.base_url(), clock.clone()))(creds.clone());
+    let _channel = nostromo::data::slack::socket::start_live_with(
+        &handle,
+        client,
+        &creds,
+        None,
+        clock.clone(),
+        live::fast_timing(),
+    )
+    .unwrap();
+    for _ in 0..400 {
+        if handle.rx.borrow().input.status.state == FredSourceState::Live {
+            break;
+        }
+        tick_clock(&clock, &fake, 1).await;
+    }
+    assert_eq!(fake.connections(), 1);
+    let opens = fake.opens();
+
+    drop(handle);
+    assert!(
+        until(|| fake.open_connections() == 0, 3_000).await,
+        "the connection outlived its source"
+    );
+    tick_clock(&clock, &fake, 300).await;
+    assert_eq!(fake.opens(), opens);
+    assert_eq!(fake.connections(), 1);
+}
+
+// ── a flapping socket ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_socket_that_says_hello_and_drops_does_not_buy_a_reconcile_per_connection() {
+    let live = Live::up(standard().await).await;
+    let passes_before = live.fake.requests("users.conversations");
+    let t0 = live.clock.now_ms();
+    let flaps = 6;
+    for n in 0..flaps {
+        live.fake.drop_connection();
+        let back = live
+            .advance_until_by(|| live.fake.connections() == n + 2, 400, 5)
+            .await;
+        assert!(back.is_some(), "flap {n}: no new connection");
+    }
+    let passes = live.fake.requests("users.conversations") - passes_before;
+    let elapsed_ms = live.clock.now_ms() - t0;
+    // One pass per two minutes at the most, plus the one that may be running.
+    let bound = (elapsed_ms / 120_000) as usize + 1;
+    assert!(
+        passes <= bound,
+        "{passes} reconcile passes in {} s of flapping (bound {bound})",
+        elapsed_ms / 1000
+    );
+}
+
+// ── a handover keeps reading and acking the old connection ───────────────────
+
+#[tokio::test]
+async fn during_a_handover_the_old_connection_is_still_read_and_acked() {
+    let live = Live::up(standard().await).await;
+    live.advance(61).await;
+    // The new connection never says hello: the handover stays open.
+    live.fake.withhold_hello(true);
+    live.fake.disconnect("warning");
+    assert!(until(|| live.fake.connections() == 2, 3_000).await);
+    let acked = live.fake.acked_envelopes();
+    live.fake.deliver_event(dm(10, "mid-handover"));
+    assert!(
+        until(|| live.fake.acked_envelopes() > acked, 2_000).await,
+        "an envelope on the old connection was not acked during the handover"
+    );
+    assert!(live
+        .advance_until(|| live.has_row("slack:D1"), 5)
+        .await
+        .is_some());
+}
+
+#[tokio::test]
+async fn a_sign_out_during_a_handover_closes_everything_and_nothing_reopens() {
+    let live = Live::up(standard().await).await;
+    live.advance(61).await;
+    live.fake.withhold_hello(true);
+    live.fake.disconnect("refresh_requested");
+    assert!(until(|| live.fake.connections() == 2, 3_000).await);
+    live.fake.revoke();
+    let out = live
+        .advance_until_by(|| live.state() == FredSourceState::SignedOut, 150, 5)
+        .await;
+    assert!(out.is_some(), "never signed out, state {:?}", live.state());
+    assert!(
+        until(|| live.fake.open_connections() == 0, 3_000).await,
+        "a connection stayed open after the sign-out during the handover"
+    );
+    live.advance_by(300, 30).await;
+    assert_eq!(live.fake.open_connections(), 0);
+    assert_eq!(live.fake.connections(), 2);
+}
+
+// ── a flood ──────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_flood_of_events_for_unknown_conversations_then_an_hour_stays_inside_the_request_budget()
+{
+    let fake = FakeSlack::start().await;
+    seed_idle(&fake);
+    let mut live = Live::engine(fake, Opts::default()).await;
+    live.advance_by(70, 10).await;
+    live.start_channel(live::fast_timing());
+    assert!(until(|| live.state() == FredSourceState::Live, 8_000).await);
+
+    let before = rig::counts(&live.fake);
+    for i in 0..2_000u64 {
+        live.fake.deliver_event(message_event(
+            &format!("D9{i:04}"),
+            "im",
+            "U0PEER",
+            "flood",
+            &ts_at(BASE + i),
+        ));
+        if i % 200 == 199 {
+            real_ms(20).await;
+        }
+    }
+    live.advance_by(3_600, 10).await;
+    real_ms(300).await;
+    let after = rig::counts(&live.fake);
+    let total: usize = (0..after.len()).map(|i| after[i] - before[i]).sum();
+    let opens = live.fake.requests("apps.connections.open") - before[11];
+    // S1b's reconcile row, busy, on power: 800 requests an hour.
+    let per_method: Vec<String> = rig::METHODS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| after[*i] > before[*i])
+        .map(|(i, m)| format!("{m}={}", after[i] - before[i]))
+        .collect();
+    assert!(
+        total <= 800 + opens,
+        "{total} requests in an hour after a flood (cap 800 + {opens} opens): {}",
+        per_method.join(", ")
+    );
+    assert_eq!(live.fake.open_connections(), 1);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

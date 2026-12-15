@@ -38,4 +38,4 @@ pub fn default_store() -> Box<dyn credentials::SlackCredentialStore> {
     }
 }
 
-pub use socket::start_live;
+pub use socket::{start_live, LiveChannel};

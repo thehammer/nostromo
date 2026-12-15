@@ -85,6 +85,10 @@ pub struct SlackTiming {
     pub tick_power: Duration,
     pub tick_battery: Duration,
     pub reconcile_every: Duration,
+    /// A reconcile asked for by a (re)connected socket (`GoLive`) waits until
+    /// this long after the last one, so a socket that says `hello` and drops
+    /// again cannot make a pass per connection. A wake or Retry is exempt.
+    pub golive_min_gap: Duration,
     /// An unread conversation's `info` while reconciling, on power / battery.
     pub unread_check_power: Duration,
     pub unread_check_battery: Duration,
@@ -101,6 +105,7 @@ impl Default for SlackTiming {
             tick_power: Duration::from_secs(60),
             tick_battery: Duration::from_secs(120),
             reconcile_every: Duration::from_secs(5 * 60),
+            golive_min_gap: Duration::from_secs(2 * 60),
             unread_check_power: Duration::from_secs(60),
             unread_check_battery: Duration::from_secs(120),
             auth_heartbeat: Duration::from_secs(60),
@@ -321,6 +326,9 @@ pub struct SlackView {
     /// Why `live_off`, when Slack said so (see [`LiveOffReason`]).
     pub live_reason: Option<LiveOffReason>,
     pub team: Option<Team>,
+    /// The signed-in user's id (never printed: see the `Debug` below). The
+    /// live channel drops envelopes authorised for anyone else.
+    pub me_user_id: Option<String>,
     pub conversations: Vec<ConversationSummary>,
 }
 
@@ -423,6 +431,8 @@ pub struct SlackSource {
     // schedule, all in clock milliseconds
     next_tick: u64,
     next_reconcile: u64,
+    /// When the last reconcile pass began (not a catch-up or a poll).
+    last_reconcile: Option<u64>,
     next_unread_check: u64,
     next_emoji: u64,
     next_power: u64,
@@ -486,6 +496,7 @@ impl SlackSource {
             last_saved: Some(local),
             next_tick: now,
             next_reconcile: now,
+            last_reconcile: None,
             next_unread_check: now,
             next_emoji: now,
             next_power: now,
@@ -796,7 +807,11 @@ impl SlackSource {
                 self.live_pending = true;
                 self.live_reason = None;
                 let now = self.clock.now_ms();
-                self.next_reconcile = now;
+                // Right away, unless a pass ran lately: a socket that flaps
+                // does not buy a pass per connection.
+                self.next_reconcile = self
+                    .last_reconcile
+                    .map_or(now, |at| now.max(at + ms(self.timing.golive_min_gap)));
                 self.next_unread_check = now + ms(self.unread_interval());
             }
             SlackCommand::LiveOff(reason) => {
@@ -886,6 +901,9 @@ impl SlackSource {
     fn start_catch_up(&mut self) {
         let now = self.clock.now_ms();
         self.catch_resume_at = now;
+        // A wake, a Retry or a sign-in is on purpose: a socket coming back
+        // after one reconciles at once.
+        self.last_reconcile = None;
         self.catch = Some(CatchUp {
             listed: false,
             queue: VecDeque::new(),
@@ -1212,6 +1230,7 @@ impl SlackSource {
 
     async fn run_reconcile(&mut self, now: u64) {
         if now >= self.next_reconcile {
+            self.last_reconcile = Some(now);
             self.next_reconcile = now + ms(self.timing.reconcile_every);
             self.next_unread_check = now + ms(self.unread_interval());
             let ok = self.reconcile_membership().await
@@ -1880,6 +1899,7 @@ impl SlackSource {
                 _ => None,
             },
             team: self.model.team.clone(),
+            me_user_id: self.model.me.as_ref().map(|m| m.user_id.clone()),
             conversations,
         }
     }
@@ -2087,6 +2107,7 @@ fn empty_view() -> SlackView {
         mark_read_available: false,
         live_reason: None,
         team: None,
+        me_user_id: None,
         conversations: Vec::new(),
     }
 }

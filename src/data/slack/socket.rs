@@ -17,12 +17,21 @@
 //!   a wake, which reset the count. A drop after a healthy session and a wake
 //!   are not failures.
 //! * The socket URL carries a ticket and is never logged, nor is any error that
-//!   might quote it. Log lines carry closed words and counts only.
+//!   might quote it. Log lines carry closed words and counts only. It is also
+//!   parsed and checked before anything connects: `wss`, no userinfo, no port,
+//!   a host under `slack.com` ([`socket_url_ok`]).
+//! * An envelope is applied only when its authorised user and team are the
+//!   signed-in ones; any other is acked and dropped.
+//! * When the engine goes away (its view sender or command receiver closed) the
+//!   channel ends for good, and so does the channel when its owner drops the
+//!   [`LiveChannel`].
 //!
 //! The channel reads time from the same [`Clock`] as the source, so a manual
 //! test clock drives it.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,8 +40,10 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info};
+use url::{Host, Url};
 
 use crate::data::fred_needs_you::FredSourceState;
 use crate::data::fred_supervisor::{self, Heartbeat, Supervision};
@@ -61,9 +72,16 @@ pub struct SocketTiming {
     pub slow_retry: Duration,
     /// An envelope id (and a message ts) seen again within this is a duplicate.
     pub dedupe_ttl: Duration,
+    /// An event that could not be queued (a flood) owes the engine one
+    /// `Resync` (a catch-up); at most one is sent per this interval.
+    pub resync_gap: Duration,
     /// With a manual clock, how often (real time) a wait looks at it.
     pub manual_poll: Duration,
     pub supervision: Supervision,
+    /// Tests only: accept a `ws://127.0.0.1` socket URL (the fake Slack). The
+    /// field does not exist in a release build, so neither can the exception.
+    #[cfg(any(test, feature = "test-support"))]
+    pub allow_loopback_ws: bool,
 }
 
 impl Default for SocketTiming {
@@ -76,10 +94,66 @@ impl Default for SocketTiming {
             jitter: 0.2,
             slow_retry: Duration::from_secs(5 * 60),
             dedupe_ttl: Duration::from_secs(10 * 60),
+            resync_gap: Duration::from_secs(5 * 60),
             manual_poll: Duration::from_millis(2),
             supervision: Supervision::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            allow_loopback_ws: false,
         }
     }
+}
+
+/// The largest message or frame read from the socket. Slack's envelopes are a
+/// few kilobytes; tungstenite's defaults (64 MiB, 16 MiB) are not for us.
+pub const MAX_SOCKET_BYTES: usize = 1 << 20;
+
+fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_SOCKET_BYTES),
+        max_frame_size: Some(MAX_SOCKET_BYTES),
+        ..WebSocketConfig::default()
+    }
+}
+
+/// `Some(url)` when `raw` is a socket URL we may connect to, parsed (never by
+/// string prefix):
+///
+/// * scheme `wss`, no userinfo, the default port, and a host that is a domain
+///   name `<label>.slack.com` (labels of letters, digits, `-`) (a dot boundary: `evilslack.com`,
+///   `slack.com.evil.com` and a trailing-dot host are refused; the URL parser
+///   turns an IDN lookalike into its `xn--` form, which does not match);
+/// * with `loopback` (tests only: the argument does nothing in a release
+///   build), a plain `ws` URL to the IPv4 loopback address itself, no userinfo.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(unused_variables))]
+pub fn socket_url_ok(raw: &str, loopback: bool) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    match url.scheme() {
+        "wss" => (url.port().is_none() && slack_host(&url)).then_some(url),
+        #[cfg(any(test, feature = "test-support"))]
+        "ws" if loopback => {
+            matches!(url.host(), Some(Host::Ipv4(ip)) if ip.is_loopback()).then_some(url)
+        }
+        _ => None,
+    }
+}
+
+fn slack_host(url: &Url) -> bool {
+    let Some(Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    let Some(sub) = host.strip_suffix(".slack.com") else {
+        return false;
+    };
+    !sub.is_empty()
+        && sub.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 /// Failures in a row before the channel falls back to `slow_retry`.
@@ -114,28 +188,61 @@ impl LiveLink {
     }
 }
 
+/// The running live channel. Dropping it stops the supervisor and the loop under
+/// it: nothing reconnects afterwards and no connection stays open.
+pub struct LiveChannel {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveChannel {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Aborts a task when dropped (a dropped tokio `JoinHandle` only detaches).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Start the live channel for a running source, under the Fred supervisor.
 /// `None` when the credentials carry no app token (Socket Mode is not set up:
-/// the source simply keeps polling). The caller keeps the handle; aborting it
-/// stops the channel.
+/// the source simply keeps polling). The caller keeps the [`LiveChannel`]:
+/// dropping it stops the channel, and so does the source going away.
+///
+/// The app token is read from `client` once, here: after a credential change
+/// the caller must drop this channel and start a new one with the new client.
 pub fn start_live(
     handle: &SlackHandle,
     client: SlackClient,
     creds: &SlackCredentials,
     wake: Option<watch::Receiver<u64>>,
     clock: Clock,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<LiveChannel> {
+    start_live_with(handle, client, creds, wake, clock, SocketTiming::default())
+}
+
+/// [`start_live`] with its pacing given (tests shrink it).
+pub fn start_live_with(
+    handle: &SlackHandle,
+    client: SlackClient,
+    creds: &SlackCredentials,
+    wake: Option<watch::Receiver<u64>>,
+    clock: Clock,
+    timing: SocketTiming,
+) -> Option<LiveChannel> {
     creds.app_token.as_ref()?;
-    let timing = SocketTiming::default();
     let client = Arc::new(client);
     let link = LiveLink::of(handle);
     let supervision = timing.supervision.clone();
     let poll = timing.read_deadline;
-    Some(fred_supervisor::supervise(
-        "slack-socket",
-        poll,
-        supervision,
-        move |heartbeat| {
+    let gone = (link.cmd.clone(), link.view.clone());
+    let supervisor =
+        fred_supervisor::supervise("slack-socket", poll, supervision, move |heartbeat| {
             SocketChannel::run(
                 client.clone(),
                 link.clone(),
@@ -144,14 +251,26 @@ pub fn start_live(
                 clock.clone(),
                 Some(heartbeat),
             )
-        },
-    ))
+        });
+    let task = tokio::spawn(async move {
+        // The supervisor restarts a loop that ends, so "the engine is gone"
+        // is decided here: stop the supervisor (and with it the loop) for good.
+        let _stop = AbortOnDrop(supervisor.abort_handle());
+        let (cmd, mut view) = gone;
+        tokio::select! {
+            () = cmd.closed() => {}
+            () = async { while view.changed().await.is_ok() {} } => {}
+            _ = supervisor => {}
+        }
+    });
+    Some(LiveChannel { task })
 }
 
 pub struct SocketChannel;
 
 impl SocketChannel {
-    /// Keep the socket up until the task is aborted.
+    /// Keep the socket up until the task is aborted, or for good once the
+    /// engine is gone (its view sender or command receiver closed).
     pub async fn run(
         client: Arc<SlackClient>,
         link: LiveLink,
@@ -161,8 +280,14 @@ impl SocketChannel {
         heartbeat: Option<Heartbeat>,
     ) {
         let LiveLink { cmd, view, retry } = link;
-        let mut ctx = Ctx {
+        let dial = Dialer {
             client,
+            timing: timing.clone(),
+            clock: clock.clone(),
+            heartbeat: heartbeat.clone(),
+        };
+        let mut ctx = Ctx {
+            dial,
             cmd,
             view,
             timing,
@@ -179,7 +304,7 @@ impl SocketChannel {
 // ── the loop ──────────────────────────────────────────────────────────────
 
 struct Ctx {
-    client: Arc<SlackClient>,
+    dial: Dialer,
     cmd: mpsc::Sender<SlackCommand>,
     view: watch::Receiver<SlackView>,
     timing: SocketTiming,
@@ -234,6 +359,9 @@ struct Conn {
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// A connection being opened beside the one being served (a handover).
+type Dialing = Pin<Box<dyn Future<Output = Result<Conn, OpenFailure>> + Send>>;
+
 enum OpenFailure {
     /// Slack refused the app token.
     AppToken,
@@ -248,6 +376,8 @@ enum End {
     Dropped,
     LinkDisabled,
     SignedOut,
+    /// The engine is gone: nothing left to serve.
+    EngineGone,
 }
 
 impl Ctx {
@@ -255,9 +385,14 @@ impl Ctx {
         let mut failures: u32 = 0;
         let mut wait: Option<Duration> = None;
         loop {
+            if self.engine_gone() {
+                return;
+            }
             self.beat(self.timing.slow_retry);
             if !self.signed_in() {
-                self.wait_for_sign_in().await;
+                if !self.wait_for_sign_in().await {
+                    return;
+                }
                 continue;
             }
             if let Some(d) = wait.take() {
@@ -268,11 +403,14 @@ impl Ctx {
                     continue;
                 }
             }
-            match self.establish().await {
+            match self.dial.clone().establish().await {
                 Ok(conn) => {
                     failures = 0;
                     self.sent_off = None;
-                    let _ = self.cmd.send(SlackCommand::GoLive).await;
+                    if self.cmd.send(SlackCommand::GoLive).await.is_err() {
+                        close(conn).await;
+                        return;
+                    }
                     info!("slack live channel up");
                     match self.serve(conn).await {
                         End::Wake => {
@@ -290,6 +428,7 @@ impl Ctx {
                             self.park().await;
                         }
                         End::SignedOut => {}
+                        End::EngineGone => return,
                     }
                 }
                 Err(OpenFailure::AppToken) => {
@@ -306,6 +445,11 @@ impl Ctx {
                 }
             }
         }
+    }
+
+    /// The engine dropped its view sender or its command receiver.
+    fn engine_gone(&self) -> bool {
+        self.cmd.is_closed() || self.view.has_changed().is_err()
     }
 
     /// [`delay_after`] with jitter on the backoff steps (never on the slow
@@ -334,18 +478,21 @@ impl Ctx {
     }
 
     /// The user token is gone: nothing to be live for until the view moves on.
-    async fn wait_for_sign_in(&mut self) {
+    /// False when the engine went away meanwhile.
+    async fn wait_for_sign_in(&mut self) -> bool {
         self.beat(Duration::from_secs(24 * 3600));
         while !self.signed_in() {
             if self.view.changed().await.is_err() {
-                std::future::pending::<()>().await;
+                return false;
             }
         }
+        true
     }
 
     async fn tell_off(&mut self, reason: Option<LiveOffReason>) {
         if self.sent_off != Some(reason) {
             self.sent_off = Some(reason);
+            // A gone engine is noticed at the top of the loop.
             let _ = self.cmd.send(SlackCommand::LiveOff(reason)).await;
         }
     }
@@ -353,7 +500,10 @@ impl Ctx {
     /// Wait for a retry or a wake (the operator can fix the cause meanwhile).
     async fn park(&mut self) {
         self.beat(Duration::from_secs(24 * 3600));
-        self.signals.next().await;
+        tokio::select! {
+            _ = self.signals.next() => {}
+            () = self.cmd.closed() => {}
+        }
     }
 
     /// Sleep `d` on the shared clock; `Some` when a retry or wake cut it short.
@@ -363,13 +513,246 @@ impl Ctx {
         tokio::select! {
             () = wait_until(&self.clock, until, self.timing.manual_poll) => None,
             s = self.signals.next() => Some(s),
+            () = self.cmd.closed() => None,
         }
     }
 
-    // ── opening ───────────────────────────────────────────────────────────
+    // ── serving ───────────────────────────────────────────────────────────
+
+    async fn serve(&mut self, mut conn: Conn) -> End {
+        let read_ms = self.timing.read_deadline.as_millis() as u64;
+        // A handover in progress: the old connection is read and acked as
+        // usual until the new one has said `hello`.
+        let mut dialing: Option<Dialing> = None;
+        loop {
+            self.beat(self.timing.read_deadline);
+            let dead_at = conn.last_frame + read_ms;
+            let event = tokio::select! {
+                biased;
+                s = self.signals.next() => Event::Signal(s),
+                r = self.view.changed() => Event::View(r.is_ok()),
+                next = async {
+                    match dialing.as_mut() {
+                        Some(d) => d.await,
+                        None => std::future::pending().await,
+                    }
+                } => Event::Dialed(next),
+                () = wait_until(&self.clock, dead_at, self.timing.manual_poll) => Event::Silent,
+                f = conn.ws.next() => Event::Frame(f),
+            };
+            let frame = match event {
+                Event::Signal(Signal::Wake) => {
+                    close(conn).await;
+                    return End::Wake;
+                }
+                Event::Signal(Signal::Retry) => continue,
+                Event::View(false) => {
+                    close(conn).await;
+                    return End::EngineGone;
+                }
+                Event::View(true) => {
+                    if !self.signed_in() {
+                        close(conn).await;
+                        return End::SignedOut;
+                    }
+                    continue;
+                }
+                Event::Dialed(Ok(next)) => {
+                    dialing = None;
+                    let old = std::mem::replace(&mut conn, next);
+                    close(old).await;
+                    debug!("slack live channel handed over to a new connection");
+                    continue;
+                }
+                Event::Dialed(Err(_)) => {
+                    close(conn).await;
+                    return End::Dropped;
+                }
+                // Silent for the whole deadline: dead, whatever TCP says.
+                Event::Silent => return End::Dropped,
+                Event::Frame(f) => f,
+            };
+            let msg = match frame {
+                Some(Ok(m)) => m,
+                _ => return End::Dropped,
+            };
+            conn.last_frame = self.clock.now_ms();
+            match msg {
+                WsMessage::Text(text) => match self.handle_text(&mut conn, &text).await {
+                    Flow::Continue => {}
+                    Flow::Handoff => {
+                        if dialing.is_none() {
+                            dialing = Some(Box::pin(self.dial.clone().establish()));
+                        }
+                    }
+                    Flow::LinkDisabled => {
+                        close(conn).await;
+                        return End::LinkDisabled;
+                    }
+                    Flow::Broken => return End::Dropped,
+                    Flow::EngineGone => {
+                        close(conn).await;
+                        return End::EngineGone;
+                    }
+                },
+                WsMessage::Ping(d) => {
+                    if conn.ws.send(WsMessage::Pong(d)).await.is_err() {
+                        return End::Dropped;
+                    }
+                    // An owed resync does not wait for the next event.
+                    if !self.send_owed_resync() {
+                        close(conn).await;
+                        return End::EngineGone;
+                    }
+                }
+                WsMessage::Close(_) => return End::Dropped,
+                _ => {}
+            }
+        }
+    }
+
+    /// Is this payload for the signed-in user in the signed-in workspace?
+    fn is_for_me(&self, payload: &Value) -> bool {
+        let view = self.view.borrow();
+        match (&view.me_user_id, &view.team) {
+            (Some(user), Some(team)) => authorized_for(payload, user, &team.id),
+            _ => false,
+        }
+    }
+
+    async fn handle_text(&mut self, conn: &mut Conn, text: &str) -> Flow {
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            return Flow::Continue;
+        };
+        match v["type"].as_str() {
+            Some("hello") => return Flow::Continue,
+            Some("disconnect") => {
+                return match v["reason"].as_str() {
+                    Some("link_disabled") => Flow::LinkDisabled,
+                    // `warning`, `refresh_requested` and anything newer: a new
+                    // connection first, then the old one closes.
+                    _ => Flow::Handoff,
+                };
+            }
+            _ => {}
+        }
+        let Some(id) = v["envelope_id"].as_str() else {
+            return Flow::Continue;
+        };
+        // Acked before anything else happens to it: Slack retries after 3 s.
+        // The ack is the id and nothing else, whatever the envelope carried.
+        let ack = json!({ "envelope_id": id }).to_string();
+        if conn.ws.send(WsMessage::Text(ack)).await.is_err() {
+            return Flow::Broken;
+        }
+        if v["type"].as_str() != Some("events_api") {
+            return Flow::Continue;
+        }
+        let payload = &v["payload"];
+        if !self.is_for_me(payload) {
+            debug!("slack live: envelope not for the signed-in user dropped");
+            return Flow::Continue;
+        }
+        let now = self.clock.now_ms();
+        let ttl = self.timing.dedupe_ttl.as_millis() as u64;
+        // A resend can carry the same envelope id, or (a retry) the same event.
+        let dup_envelope = self.seen.envelope(id, now, ttl);
+        let dup_event = payload["event_id"]
+            .as_str()
+            .is_some_and(|e| self.seen.event(e, now, ttl));
+        if dup_envelope || dup_event {
+            debug!("slack live: duplicate envelope");
+            return Flow::Continue;
+        }
+        let events = {
+            let view = self.view.borrow();
+            translate(payload, |c| view.conversations.iter().any(|x| x.id == c))
+        };
+        if events.is_empty() {
+            debug!("slack live: envelope ignored");
+        }
+        for e in events {
+            if let SlackEvent::Message {
+                conversation,
+                message,
+            } = &e
+            {
+                if self.seen.message(conversation, message.ts, now, ttl) {
+                    continue;
+                }
+            }
+            match self.cmd.try_send(SlackCommand::Event(e)) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => self.seen.need_resync = true,
+                Err(mpsc::error::TrySendError::Closed(_)) => return Flow::EngineGone,
+            }
+        }
+        if self.send_owed_resync() {
+            Flow::Continue
+        } else {
+            Flow::EngineGone
+        }
+    }
+
+    /// Send the `Resync` an overflowing queue owes, if the last one is long
+    /// enough ago. False when the engine is gone.
+    fn send_owed_resync(&mut self) -> bool {
+        if !self.seen.need_resync {
+            return true;
+        }
+        let now = self.clock.now_ms();
+        let gap = self.timing.resync_gap.as_millis() as u64;
+        if self
+            .seen
+            .last_resync
+            .is_some_and(|at| now.saturating_sub(at) < gap)
+        {
+            return true;
+        }
+        match self.cmd.try_send(SlackCommand::Event(SlackEvent::Resync)) {
+            Ok(()) => {
+                self.seen.need_resync = false;
+                self.seen.last_resync = Some(now);
+                true
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
+
+// ── opening ───────────────────────────────────────────────────────────────
+
+/// What it takes to open a connection, apart from the loop that serves it, so a
+/// handover can be dialled while the old connection keeps being read.
+#[derive(Clone)]
+struct Dialer {
+    client: Arc<SlackClient>,
+    timing: SocketTiming,
+    clock: Clock,
+    heartbeat: Option<Heartbeat>,
+}
+
+impl Dialer {
+    fn beat(&self, pause: Duration) {
+        if let Some(h) = &self.heartbeat {
+            h.beat(pause);
+        }
+    }
+
+    fn loopback_ok(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.timing.allow_loopback_ws
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            false
+        }
+    }
 
     /// `apps.connections.open`, the WebSocket and `hello`.
-    async fn establish(&mut self) -> Result<Conn, OpenFailure> {
+    async fn establish(self) -> Result<Conn, OpenFailure> {
         #[derive(Deserialize)]
         struct Opened {
             url: String,
@@ -383,13 +766,14 @@ impl Ctx {
                 SlackError::RateLimited { retry_in, .. } => OpenFailure::Other(retry_in),
                 _ => OpenFailure::Other(Duration::ZERO),
             })?;
-        // The URL carries a ticket: it goes to the connector and nowhere else.
-        if !(opened.url.starts_with("wss://") || opened.url.starts_with("ws://127.0.0.1")) {
+        // The URL carries a ticket: it goes to the connector and nowhere else,
+        // and only when it is a Slack host (never a string-prefix check).
+        let Some(url) = socket_url_ok(&opened.url, self.loopback_ok()) else {
             return Err(OpenFailure::Other(Duration::ZERO));
-        }
+        };
         let ws = match tokio::time::timeout(
             self.timing.connect_timeout,
-            tokio_tungstenite::connect_async(opened.url.as_str()),
+            tokio_tungstenite::connect_async_with_config(url.as_str(), Some(ws_config()), false),
         )
         .await
         {
@@ -430,145 +814,12 @@ impl Ctx {
             }
         }
     }
-
-    // ── serving ───────────────────────────────────────────────────────────
-
-    async fn serve(&mut self, mut conn: Conn) -> End {
-        let read_ms = self.timing.read_deadline.as_millis() as u64;
-        loop {
-            self.beat(self.timing.read_deadline);
-            let dead_at = conn.last_frame + read_ms;
-            let event = tokio::select! {
-                biased;
-                s = self.signals.next() => Event::Signal(s),
-                r = self.view.changed() => Event::View(r.is_ok()),
-                () = wait_until(&self.clock, dead_at, self.timing.manual_poll) => Event::Silent,
-                f = conn.ws.next() => Event::Frame(f),
-            };
-            let frame = match event {
-                Event::Signal(Signal::Wake) => {
-                    close(conn).await;
-                    return End::Wake;
-                }
-                Event::Signal(Signal::Retry) => continue,
-                Event::View(open) => {
-                    if open && !self.signed_in() {
-                        close(conn).await;
-                        return End::SignedOut;
-                    }
-                    continue;
-                }
-                // Silent for the whole deadline: dead, whatever TCP says.
-                Event::Silent => return End::Dropped,
-                Event::Frame(f) => f,
-            };
-            let msg = match frame {
-                Some(Ok(m)) => m,
-                _ => return End::Dropped,
-            };
-            conn.last_frame = self.clock.now_ms();
-            match msg {
-                WsMessage::Text(text) => match self.handle_text(&mut conn, &text).await {
-                    Flow::Continue => {}
-                    Flow::Handoff => match self.establish().await {
-                        Ok(next) => {
-                            let old = std::mem::replace(&mut conn, next);
-                            close(old).await;
-                            debug!("slack live channel handed over to a new connection");
-                        }
-                        Err(_) => {
-                            close(conn).await;
-                            return End::Dropped;
-                        }
-                    },
-                    Flow::LinkDisabled => {
-                        close(conn).await;
-                        return End::LinkDisabled;
-                    }
-                    Flow::Broken => return End::Dropped,
-                },
-                WsMessage::Ping(d) => {
-                    if conn.ws.send(WsMessage::Pong(d)).await.is_err() {
-                        return End::Dropped;
-                    }
-                }
-                WsMessage::Close(_) => return End::Dropped,
-                _ => {}
-            }
-        }
-    }
-
-    async fn handle_text(&mut self, conn: &mut Conn, text: &str) -> Flow {
-        let Ok(v) = serde_json::from_str::<Value>(text) else {
-            return Flow::Continue;
-        };
-        match v["type"].as_str() {
-            Some("hello") => return Flow::Continue,
-            Some("disconnect") => {
-                return match v["reason"].as_str() {
-                    Some("link_disabled") => Flow::LinkDisabled,
-                    // `warning`, `refresh_requested` and anything newer: a new
-                    // connection first, then the old one closes.
-                    _ => Flow::Handoff,
-                };
-            }
-            _ => {}
-        }
-        let Some(id) = v["envelope_id"].as_str() else {
-            return Flow::Continue;
-        };
-        // Acked before anything else happens to it: Slack retries after 3 s.
-        let ack = json!({ "envelope_id": id }).to_string();
-        if conn.ws.send(WsMessage::Text(ack)).await.is_err() {
-            return Flow::Broken;
-        }
-        if v["type"].as_str() != Some("events_api") {
-            return Flow::Continue;
-        }
-        let now = self.clock.now_ms();
-        let ttl = self.timing.dedupe_ttl.as_millis() as u64;
-        if self.seen.envelope(id, now, ttl) {
-            debug!("slack live: duplicate envelope");
-            return Flow::Continue;
-        }
-        let events = {
-            let view = self.view.borrow();
-            translate(&v["payload"], |c| {
-                view.conversations.iter().any(|x| x.id == c)
-            })
-        };
-        if events.is_empty() {
-            debug!("slack live: envelope ignored");
-        }
-        for e in events {
-            if let SlackEvent::Message {
-                conversation,
-                message,
-            } = &e
-            {
-                if self.seen.message(conversation, message.ts, now, ttl) {
-                    continue;
-                }
-            }
-            if self.cmd.try_send(SlackCommand::Event(e)).is_err() {
-                self.seen.need_resync = true;
-            }
-        }
-        if self.seen.need_resync
-            && self
-                .cmd
-                .try_send(SlackCommand::Event(SlackEvent::Resync))
-                .is_ok()
-        {
-            self.seen.need_resync = false;
-        }
-        Flow::Continue
-    }
 }
 
 enum Event {
     Signal(Signal),
     View(bool),
+    Dialed(Result<Conn, OpenFailure>),
     Silent,
     Frame(Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>),
 }
@@ -578,6 +829,7 @@ enum Flow {
     Handoff,
     LinkDisabled,
     Broken,
+    EngineGone,
 }
 
 async fn close(mut conn: Conn) {
@@ -607,31 +859,78 @@ async fn wait_until(clock: &Clock, until_ms: u64, poll: Duration) {
 
 // ── duplicates ────────────────────────────────────────────────────────────
 
-/// What was seen lately: envelope ids and message timestamps, by clock time.
+/// What was seen lately, by clock time: envelope ids, event ids and message
+/// timestamps.
 #[derive(Default)]
 struct Seen {
-    envelopes: HashMap<String, u64>,
-    messages: HashMap<(String, Ts), u64>,
+    envelopes: Recent<String>,
+    events: Recent<String>,
+    messages: Recent<(String, Ts)>,
     /// An event could not be queued: a resync is owed.
     need_resync: bool,
+    /// When the last owed resync was sent.
+    last_resync: Option<u64>,
 }
 
 impl Seen {
     /// Record an envelope id; true when it was already seen within `ttl`.
     fn envelope(&mut self, id: &str, now: u64, ttl: u64) -> bool {
-        self.envelopes.retain(|_, at| now.saturating_sub(*at) < ttl);
-        self.envelopes.insert(id.to_owned(), now).is_some()
+        self.envelopes.seen(id.to_owned(), now, ttl)
+    }
+
+    /// Slack's `event_id`: the same event in a retried envelope has it too.
+    fn event(&mut self, id: &str, now: u64, ttl: u64) -> bool {
+        self.events.seen(id.to_owned(), now, ttl)
     }
 
     fn message(&mut self, conversation: &str, ts: Ts, now: u64, ttl: u64) -> bool {
-        self.messages.retain(|_, at| now.saturating_sub(*at) < ttl);
-        self.messages
-            .insert((conversation.to_owned(), ts), now)
-            .is_some()
+        self.messages.seen((conversation.to_owned(), ts), now, ttl)
+    }
+}
+
+/// Keys with the clock time they were last seen. Old keys are pruned when the
+/// map outgrows `limit` (then the limit doubles if they are all fresh), so a
+/// busy socket does not scan the whole map on every event.
+struct Recent<K> {
+    at: HashMap<K, u64>,
+    limit: usize,
+}
+
+const PRUNE_AT: usize = 512;
+
+impl<K> Default for Recent<K> {
+    fn default() -> Self {
+        Self {
+            at: HashMap::new(),
+            limit: PRUNE_AT,
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Recent<K> {
+    /// Record `key` at `now`; true when it was seen within `ttl` before.
+    fn seen(&mut self, key: K, now: u64, ttl: u64) -> bool {
+        let dup = self
+            .at
+            .insert(key, now)
+            .is_some_and(|before| now.saturating_sub(before) < ttl);
+        if self.at.len() > self.limit {
+            self.at.retain(|_, at| now.saturating_sub(*at) < ttl);
+            self.limit = (self.at.len() * 2).max(PRUNE_AT);
+        }
+        dup
     }
 }
 
 // ── envelopes to events ───────────────────────────────────────────────────
+
+/// Is the delivery authorised for this user in this workspace? Slack names who
+/// the event was delivered for in `authorizations[0]`; a missing or different
+/// user or team is someone else's (another install of the app).
+pub fn authorized_for(payload: &Value, user_id: &str, team_id: &str) -> bool {
+    let auth = &payload["authorizations"][0];
+    auth["user_id"].as_str() == Some(user_id) && auth["team_id"].as_str() == Some(team_id)
+}
 
 /// Turn an `events_api` payload into model events. `known` says whether the
 /// model already lists a conversation. Bot-authorised deliveries, other event
@@ -711,6 +1010,88 @@ mod tests {
         let t = SocketTiming::default();
         let secs: Vec<u64> = (0..7).map(|n| delay_after(n, &t).as_secs()).collect();
         assert_eq!(secs, [2, 4, 8, 16, 32, 300, 300]);
+    }
+
+    #[test]
+    fn slack_socket_hosts_are_accepted() {
+        for u in [
+            "wss://wss-primary.slack.com/link/?ticket=abc&app_id=A1",
+            "wss://wss-backup.slack.com/link/?ticket=abc",
+            "wss://WSS-PRIMARY.Slack.COM/link/?ticket=abc",
+            "wss://a.b.slack.com/link/",
+        ] {
+            assert!(socket_url_ok(u, false).is_some(), "{u}");
+        }
+    }
+
+    #[test]
+    fn hostile_socket_urls_are_refused_with_and_without_the_test_loopback() {
+        for u in [
+            "wss://evilslack.com/link/",
+            "wss://slack.com/link/",
+            "wss://slack.com.evil.example/link/",
+            "wss://wss-primary.slack.com.evil.example/link/",
+            "wss://wss-primary.slack.com./link/",
+            "wss://wss-primary.slack.com@evil.example/link/",
+            "wss://user:pw@wss-primary.slack.com/link/",
+            "wss://wss-primary.slack.com:8443/link/",
+            "wss://wss-primary.slack.com:443@evil.example/link/",
+            "ws://wss-primary.slack.com/link/",
+            "wss://wss-primary.sl\u{0430}ck.com/link/",
+            "wss://.slack.com/link/",
+            "wss://a..slack.com/link/",
+            "wss://34.1.1.1/link/",
+            "wss://127.0.0.1/link/",
+            "https://wss-primary.slack.com/link/",
+            "ws://127.0.0.1@localhost:9/link/",
+            "ws://localhost:9/link/",
+            "ws://127.0.0.1.evil.example:9/link/",
+            "ws://[::1]:9/link/",
+            "not a url",
+            "",
+        ] {
+            assert!(socket_url_ok(u, false).is_none(), "accepted {u}");
+            assert!(socket_url_ok(u, true).is_none(), "accepted {u} for tests");
+        }
+    }
+
+    #[test]
+    fn a_loopback_ws_url_is_for_tests_and_has_to_be_asked_for() {
+        assert!(!SocketTiming::default().allow_loopback_ws);
+        assert!(socket_url_ok("ws://127.0.0.1:4010/link/?ticket=t", false).is_none());
+        assert!(socket_url_ok("ws://127.0.0.1:4010/link/?ticket=t", true).is_some());
+    }
+
+    #[test]
+    fn only_the_signed_in_user_and_team_are_authorised() {
+        let p = |user: &str, team: &str| json!({"authorizations": [{"is_bot": false, "user_id": user, "team_id": team}]});
+        assert!(authorized_for(&p("U1", "T1"), "U1", "T1"));
+        assert!(!authorized_for(&p("U2", "T1"), "U1", "T1"));
+        assert!(!authorized_for(&p("U1", "T2"), "U1", "T1"));
+        assert!(!authorized_for(&json!({}), "U1", "T1"));
+        assert!(!authorized_for(&json!({"authorizations": []}), "U1", "T1"));
+        assert!(!authorized_for(
+            &json!({"authorizations": [{"user_id": "U1"}]}),
+            "U1",
+            "T1"
+        ));
+    }
+
+    #[test]
+    fn a_key_seen_again_within_the_ttl_is_a_duplicate_and_old_keys_are_pruned() {
+        let mut r: Recent<u32> = Recent::default();
+        assert!(!r.seen(1, 0, 100));
+        assert!(r.seen(1, 50, 100));
+        // seen again at 50: the ttl runs from there
+        assert!(r.seen(1, 140, 100));
+        assert!(!r.seen(1, 300, 100));
+        let mut r: Recent<u32> = Recent::default();
+        for k in 0..PRUNE_AT as u32 {
+            r.seen(k, 0, 100);
+        }
+        // one more, long after: the stale ones go
+        r.seen(99_999, 10_000, 100);
+        assert!(r.at.len() <= 2, "{}", r.at.len());
     }
 
     #[test]

@@ -113,6 +113,7 @@ pub struct FakeWorkspace {
     violations: Vec<String>,
     /// Socket Mode (S1c): where `apps.connections.open` points.
     socket_url: String,
+    own_socket_url: String,
     /// The next this many `apps.connections.open` calls answer a Slack error.
     refuse_opens: usize,
     /// Every `apps.connections.open` answers this error code (the app token
@@ -169,6 +170,7 @@ impl FakeWorkspace {
             redirects: HashMap::new(),
             violations: vec![],
             socket_url: String::new(),
+            own_socket_url: String::new(),
             refuse_opens: 0,
             app_open_error: None,
         }
@@ -295,7 +297,11 @@ impl FakeSlack {
     pub async fn start() -> Self {
         let state = Arc::new(Mutex::new(FakeWorkspace::new()));
         let socket = SocketShared::start().await;
-        state.lock().unwrap().socket_url = socket.url.clone();
+        {
+            let mut w = state.lock().unwrap();
+            w.socket_url = socket.url.clone();
+            w.own_socket_url = socket.url.clone();
+        }
         let server = MockServer::start().await;
         Mock::given(any())
             .respond_with(FakeResponder {
@@ -774,6 +780,8 @@ struct SocketState {
     /// `Some(after)`: resend an envelope not acked within `after`.
     require_ack: Option<Duration>,
     withhold_hello: bool,
+    /// Acks that were not exactly `{"envelope_id":"<id>"}`.
+    bad_acks: usize,
 }
 
 struct SocketShared {
@@ -841,12 +849,21 @@ impl SocketShared {
                 frame = rx.next() => match frame {
                     None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
                     Some(Ok(WsMessage::Text(t))) => {
-                        if let Some(id) = serde_json::from_str::<Value>(&t)
-                            .ok()
+                        let parsed = serde_json::from_str::<Value>(&t).ok();
+                        if let Some(id) = parsed
+                            .as_ref()
                             .and_then(|v| v["envelope_id"].as_str().map(str::to_owned))
                         {
                             let mut st = self.st.lock().unwrap();
                             st.acks += 1;
+                            // The ack is the envelope id and nothing else:
+                            // no payload, no echo, no extra key.
+                            let exact = parsed.as_ref().is_some_and(|v| {
+                                v == &json!({ "envelope_id": id })
+                            });
+                            if !exact {
+                                st.bad_acks += 1;
+                            }
                             st.acked.insert(id);
                         }
                     }
@@ -892,23 +909,82 @@ impl FakeSlack {
 
     /// As `deliver_event`, with `is_bot` as Slack's `authorizations[0].is_bot`.
     pub fn deliver_event_authorized(&self, event: Value, is_bot: bool) -> String {
+        let (user, team) = self.with(|w| (w.me.clone(), w.team_id.clone()));
+        self.deliver_authorization(
+            event,
+            json!({"is_bot": is_bot, "user_id": user, "team_id": team}),
+        )
+    }
+
+    /// An envelope delivered for another user and/or team (`authorizations[0]`).
+    pub fn deliver_event_for(&self, event: Value, user_id: &str, team_id: &str) -> String {
+        self.deliver_authorization(
+            event,
+            json!({"is_bot": false, "user_id": user_id, "team_id": team_id}),
+        )
+    }
+
+    /// An envelope whose payload has no `authorizations` at all.
+    pub fn deliver_event_unauthorized(&self, event: Value) -> String {
+        self.deliver_payload(json!({"type": "event_callback", "event": event}))
+    }
+
+    fn deliver_authorization(&self, event: Value, authorization: Value) -> String {
+        self.deliver_payload(json!({
+            "type": "event_callback",
+            "authorizations": [authorization],
+            "event": event,
+        }))
+    }
+
+    /// Wrap `payload` (as given, plus a unique `event_id` unless it has one) in
+    /// a new `events_api` envelope. Returns its envelope id.
+    pub fn deliver_payload(&self, mut payload: Value) -> String {
         let id = {
             let mut st = self.socket.st.lock().unwrap();
             st.next_envelope += 1;
             format!("env-{}", st.next_envelope)
         };
+        if payload.get("event_id").is_none() {
+            payload["event_id"] = json!(format!("Ev-{id}"));
+        }
         let envelope = json!({
             "envelope_id": id,
             "type": "events_api",
             "accepts_response_payload": false,
-            "payload": {
-                "type": "event_callback",
-                "authorizations": [{"is_bot": is_bot, "user_id": "U0ME", "team_id": "T0FAKE"}],
-                "event": event,
-            }
+            "payload": payload,
         });
         self.send_envelope(&id, envelope.to_string());
         id
+    }
+
+    /// Send `text` to every connection as one text frame, as it is.
+    pub fn send_text(&self, text: String) {
+        self.socket.each(|| ConnCmd::Send(text.clone()));
+    }
+
+    /// Acks that were not exactly `{"envelope_id":"<id>"}`.
+    pub fn bad_acks(&self) -> usize {
+        self.socket.st.lock().unwrap().bad_acks
+    }
+
+    /// `apps.connections.open` answers `url` instead of the fake's own socket
+    /// (`None`: the fake's again).
+    pub fn set_socket_url(&self, url: Option<&str>) {
+        self.with(|w| {
+            w.socket_url = url.map_or_else(|| w.own_socket_url.clone(), str::to_owned);
+        });
+    }
+
+    /// The fake's own `host:port` (to build hostile URLs that point at it).
+    pub fn socket_addr(&self) -> String {
+        self.socket
+            .url
+            .trim_start_matches("ws://")
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned()
     }
 
     /// Send the same envelope again, as Slack does when it saw no ack.

@@ -47,6 +47,7 @@ pub fn fast_timing() -> SocketTiming {
     SocketTiming {
         jitter: 0.0,
         manual_poll: Duration::from_millis(2),
+        allow_loopback_ws: true,
         ..SocketTiming::default()
     }
 }
@@ -199,6 +200,16 @@ impl Live {
                 .collect::<Vec<_>>()
         );
         live
+    }
+
+    /// The engine task ends: its view sender and command receiver drop.
+    pub fn kill_engine(&self) {
+        self.engine.abort();
+    }
+
+    /// Has the channel task ended (never started counts as ended)?
+    pub fn channel_finished(&self) -> bool {
+        self.channel.as_ref().is_none_or(|c| c.is_finished())
     }
 
     // ── what the view says ────────────────────────────────────────────────
