@@ -1495,6 +1495,16 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
     if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
         return false;
     }
+    // Slack's state and conversations go to the installed, pinned Mac app and to
+    // no other process, local or not (a `slack_result` refusal still reaches
+    // whoever asked, so a local client learns it is not the operator app).
+    if matches!(
+        msg,
+        ServerMsg::SlackState { .. } | ServerMsg::SlackConversation { .. }
+    ) && trust != PeerTrust::OperatorApp
+    {
+        return false;
+    }
     if !trust.is_network() || is_refusal(msg) {
         return true;
     }
