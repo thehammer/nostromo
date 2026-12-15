@@ -379,7 +379,10 @@ pub struct SlackConversationInput {
 
 /// Handle `fred.read_slack_conversation`: the latest messages of a
 /// conversation (or thread), oldest first, as plain text.
-pub async fn read_slack_conversation(input: &SlackConversationInput, pty_id: Option<&str>) -> Value {
+pub async fn read_slack_conversation(
+    input: &SlackConversationInput,
+    pty_id: Option<&str>,
+) -> Value {
     use crate::data::slack::service::ConversationRead;
     use crate::data::slack::wire::SegmentWire;
     if !slack_caller_allowed(pty_id) {

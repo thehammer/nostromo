@@ -1,0 +1,15 @@
+[
+  {
+    "type": "slack_mark_read",
+    "request_id": "req-mark-1",
+    "conversation": "C0GENERAL",
+    "up_to_ts": "1796914500.000100"
+  },
+  {
+    "type": "slack_mark_read",
+    "request_id": "req-mark-2",
+    "conversation": "C0GENERAL",
+    "thread_ts": "1796914500.000100",
+    "up_to_ts": "1796914620.000100"
+  }
+]

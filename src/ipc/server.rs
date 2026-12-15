@@ -35,8 +35,8 @@ use super::{
     device_hub::{DeviceHub, Dispatched, HubCell, HubSlot},
     devices::SatelliteInfo,
     peer::{
-        outbound, refuse_for_network, satellite_allowed, withheld_msg, withheld_msg_for,
-        within_work_send, PeerTrust, SensitiveTags, Transport,
+        may_receive, outbound, refuse_for_network, satellite_allowed, withheld_msg,
+        withheld_msg_for, within_work_send, PeerTrust, SensitiveTags, Transport,
     },
     peer_verify::{
         claim_diagnostic, classify_peer, still_same_operator, PeerInfo, PeerVerifier,
@@ -2066,9 +2066,11 @@ where
             replay_messages(&mut writer, frames).await;
         }
         PeerTrust::OperatorApp | PeerTrust::LocalOther => {
+            // Slack's retained state is the Mac app's alone (`may_receive`).
             let frames = retained_matching(&retained, &topics, None)
                 .into_iter()
-                .filter(|m| !covered_by_resume(&resume_covered, m));
+                .filter(|m| !covered_by_resume(&resume_covered, m))
+                .filter(|m| may_receive(trust, m, &sensitive));
             replay_messages(&mut writer, frames).await
         }
     }
@@ -2506,6 +2508,9 @@ where
                                     .collect(),
                                 PeerTrust::OperatorApp | PeerTrust::LocalOther => {
                                     retained_matching(&retained, &new_topics, Some(&topics))
+                                        .into_iter()
+                                        .filter(|m| may_receive(trust, m, &sensitive))
+                                        .collect()
                                 }
                             };
                             if wants_model(&new_topics) && !wants_model(&topics) {

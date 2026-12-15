@@ -1685,9 +1685,8 @@ impl RealAgentSpawner {
             Arc::new(|creds| SlackClient::new(SlackOptions::default(), creds));
         let handle = (hosting == SlackHosting::Here).then(|| {
             let mut cfg = SlackConfig::new(nostromo::data::slack::limiter::Clock::system());
-            cfg.state_path = dirs_next::home_dir().map(|h| {
-                h.join(".nostromo").join("fred").join("slack-local.json")
-            });
+            cfg.state_path = dirs_next::home_dir()
+                .map(|h| h.join(".nostromo").join("fred").join("slack-local.json"));
             cfg.wake = Some(fred_wake::subscribe());
             SlackSource::spawn(Arc::clone(&store), Arc::clone(&factory), cfg)
         });
@@ -1980,6 +1979,9 @@ async fn run_fred_broadcaster(
     // `slack_state` is sent at the start, on a Slack change, a republish and a
     // wake; not on the 30 s tick (nothing in it ages).
     let mut slack_due = true;
+    // The Slack view's sender is gone (the source stopped): keep its last view,
+    // stop waiting for changes.
+    let mut slack_live = slack.is_some();
     loop {
         *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
         let slack_input = slack.as_ref().map(|f| {
@@ -2002,11 +2004,11 @@ async fn run_fred_broadcaster(
         tokio::select! {
             r = async {
                 match slack.as_mut() {
-                    Some(f) => f.rx.changed().await,
-                    None => std::future::pending().await,
+                    Some(f) if slack_live => f.rx.changed().await,
+                    _ => std::future::pending().await,
                 }
             } => {
-                if r.is_err() { slack = None; }
+                slack_live = r.is_ok();
                 slack_due = true;
             }
             r = mailbox_rx.changed() => {
@@ -2306,6 +2308,79 @@ mod tests {
                 .is_err(),
             "no frame was expected"
         );
+    }
+
+    /// A broadcaster with a Slack feed that does not run Slack here: Fred's
+    /// state lists a `slack` source that says why, and `slack_state` is sent once
+    /// at the start and again only on a Slack change, never on the quiet tick.
+    #[tokio::test]
+    async fn the_fred_broadcaster_says_slack_is_elsewhere_from_this_hosts_own_config() {
+        use nostromo::data::fred_needs_you::{FredSourceKind, FredSourceState, FredStateReason};
+        use nostromo::data::slack::wire::SlackHosting;
+        let (tx, mut rx) = broadcast::channel(16);
+        let (_mailbox_tx, mailbox_rx) = watch::channel(None::<MailboxSnapshot>);
+        let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
+        let (_republish_tx, republish_rx) = watch::channel(0u64);
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        // The view of a host that does not run the source: its status is the
+        // default "not set up", and the hosting decides what the frames say.
+        let svc = nostromo::data::slack::service::SlackService::new(
+            SlackHosting::Elsewhere("kobe".into()),
+            Arc::new(nostromo::data::slack::credentials::MemoryStore::new()),
+            Arc::new(|creds| {
+                nostromo::data::slack::client::SlackClient::new(
+                    nostromo::data::slack::client::SlackOptions::default(),
+                    creds,
+                )
+            }),
+            None,
+        );
+        let feed = SlackFeed {
+            rx: svc.view_rx(),
+            hosting: svc.hosting().clone(),
+        };
+        tokio::spawn(run_fred_broadcaster(
+            tx,
+            mailbox_rx,
+            calendar_rx,
+            Some(feed),
+            republish_rx,
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
+        ));
+
+        let ServerMsg::FredState {
+            sources, needs_you, ..
+        } = next_frame(&mut rx).await
+        else {
+            panic!("expected FredState first");
+        };
+        let slack = sources
+            .iter()
+            .find(|s| s.source == FredSourceKind::Slack)
+            .expect("a slack source entry");
+        assert_eq!(slack.state, FredSourceState::NotSetUp);
+        assert_eq!(slack.reason, Some(FredStateReason::Elsewhere));
+        assert!(needs_you
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| !format!("{:?}", r.kind).contains("Slack")));
+        match next_frame(&mut rx).await {
+            ServerMsg::SlackState {
+                status,
+                elsewhere_host,
+                conversations,
+                ..
+            } => {
+                assert_eq!(status.reason, Some(FredStateReason::Elsewhere));
+                assert_eq!(elsewhere_host.as_deref(), Some("kobe"));
+                assert!(conversations.is_empty());
+            }
+            other => panic!("expected SlackState, got {other:?}"),
+        }
+        nothing_for_a_moment(&mut rx).await;
     }
 
     #[tokio::test]

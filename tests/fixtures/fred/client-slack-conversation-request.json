@@ -1,0 +1,16 @@
+[
+  {
+    "type": "slack_conversation_request",
+    "request_id": "req-conversation-1",
+    "conversation": "C0GENERAL",
+    "limit": 50
+  },
+  {
+    "type": "slack_conversation_request",
+    "request_id": "req-conversation-2",
+    "conversation": "C0GENERAL",
+    "thread_ts": "1796914500.000100",
+    "before": "1796914700.000100",
+    "limit": 20
+  }
+]

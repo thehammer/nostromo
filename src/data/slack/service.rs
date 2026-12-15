@@ -17,9 +17,7 @@ use super::credentials::{
 };
 use super::error::SlackError;
 use super::model::Ts;
-use super::source::{
-    ClientFactory, MarkError, SlackCommand, SlackHandle, SlackView, MESSAGES_MAX,
-};
+use super::source::{ClientFactory, MarkError, SlackCommand, SlackHandle, SlackView, MESSAGES_MAX};
 use super::wire::{
     state_body, SignInToken, SlackHosting, SlackMessageWire, SlackRefusal, SlackStateBody,
 };
@@ -75,6 +73,8 @@ pub struct SlackService {
     rx: watch::Receiver<SlackView>,
     /// Keeps the engine alive (dropping the handle stops it).
     _handle: Option<SlackHandle>,
+    /// A host without a source keeps its (never updated) view channel open.
+    _idle: Option<watch::Sender<SlackView>>,
 }
 
 impl SlackService {
@@ -86,9 +86,12 @@ impl SlackService {
         factory: ClientFactory,
         handle: Option<SlackHandle>,
     ) -> Arc<Self> {
-        let (cmd, rx) = match &handle {
-            Some(h) => (Some(h.cmd.clone()), h.rx.clone()),
-            None => (None, watch::channel(idle_view()).1),
+        let (cmd, rx, idle) = match &handle {
+            Some(h) => (Some(h.cmd.clone()), h.rx.clone(), None),
+            None => {
+                let (tx, rx) = watch::channel(idle_view());
+                (None, rx, Some(tx))
+            }
         };
         Arc::new(Self {
             hosting,
@@ -97,6 +100,7 @@ impl SlackService {
             cmd,
             rx,
             _handle: handle,
+            _idle: idle,
         })
     }
 
@@ -188,9 +192,7 @@ impl SlackService {
         .await;
         match saved {
             Ok(()) => {}
-            Err(StoreError::Denied) => {
-                return SlackOutcome::refused(SlackRefusal::KeychainDenied)
-            }
+            Err(StoreError::Denied) => return SlackOutcome::refused(SlackRefusal::KeychainDenied),
             Err(_) => return SlackOutcome::refused(SlackRefusal::KeychainUnavailable),
         }
         match cmd.send(SlackCommand::CredentialsChanged).await {
@@ -326,9 +328,7 @@ fn refusal_of(e: &SlackError) -> SlackRefusal {
         SlackError::Auth(_) => SlackRefusal::AuthFailed,
         SlackError::MissingScope => SlackRefusal::MissingScopes,
         SlackError::RateLimited { .. } | SlackError::Budget { .. } => SlackRefusal::RateLimited,
-        SlackError::Network(_) | SlackError::Timeout | SlackError::Http(_) => {
-            SlackRefusal::Network
-        }
+        SlackError::Network(_) | SlackError::Timeout | SlackError::Http(_) => SlackRefusal::Network,
         SlackError::ChannelNotFound | SlackError::ThreadNotFound | SlackError::NotInChannel => {
             SlackRefusal::NotFound
         }

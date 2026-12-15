@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::credentials::SlackSecret;
@@ -509,7 +509,13 @@ pub fn message_wire(m: &Message, model: &Model) -> SlackMessageWire {
             .user_name(&m.user)
             .map(str::to_owned)
             .unwrap_or_else(|| "someone".to_owned()),
-        at: m.ts.to_utc(),
+        // Whole seconds, like every other instant on the wire (a Swift decoder
+        // without fractional seconds would refuse the frame).
+        at: m
+            .ts
+            .to_utc()
+            .with_nanosecond(0)
+            .unwrap_or_else(|| m.ts.to_utc()),
         segments,
         edited: m.edited,
         thread_ts: m.thread_ts,
@@ -542,7 +548,10 @@ mod tests {
     #[test]
     fn token_debug_is_redacted_and_round_trips() {
         let t = SignInToken::new("xoxp-FAKE-1".into());
-        assert_eq!(format!("{t:?} {:?}", Some(&t)), "<redacted> Some(<redacted>)");
+        assert_eq!(
+            format!("{t:?} {:?}", Some(&t)),
+            "<redacted> Some(<redacted>)"
+        );
         let json = serde_json::to_string(&t).unwrap();
         let back: SignInToken = serde_json::from_str(&json).unwrap();
         assert_eq!(back.expose(), "xoxp-FAKE-1");

@@ -1,0 +1,12 @@
+{
+  "type": "slack_state",
+  "status": {
+    "source": "slack",
+    "state": "not_set_up",
+    "has_data": false,
+    "reason": "elsewhere"
+  },
+  "elsewhere_host": "kobe",
+  "mark_read_available": false,
+  "conversations": []
+}

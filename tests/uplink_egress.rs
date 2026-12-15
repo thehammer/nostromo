@@ -925,6 +925,57 @@ fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
             },
         ),
         ("session_autostart_state", autostart_state_frame()),
+        // Slack (S1d): his Slack stays on the Mac that holds the sign-in, so
+        // none of these may leave a work host. Slack content in every new place
+        // it can appear: the workspace, who he is, a channel, a person, message
+        // text, a link, a mention, a file name, and a scope name.
+        (
+            "slack_state",
+            frame(json!({
+                "type": "slack_state",
+                "status": {"source": "slack", "state": "checked", "has_data": true,
+                           "checked_at": "2026-12-10T14:55:00Z",
+                           "failing_accounts": [mk("slack_status_account")]},
+                "workspace": {"name": mk("slack_workspace"), "domain": mk("slack_domain"),
+                              "team_id": mk("slack_team_id")},
+                "me": {"user_id": mk("slack_me_id"), "name": mk("slack_me")},
+                "elsewhere_host": mk("slack_host"),
+                "mark_read_available": true,
+                "conversations": [{
+                    "id": mk("slack_conversation_id"), "kind": "public",
+                    "name": mk("slack_channel"), "unread": 1, "mentions": 1,
+                    "latest_at": "1796914800.000100", "section": "unread"
+                }]
+            })),
+        ),
+        (
+            "slack_conversation",
+            frame(json!({
+                "type": "slack_conversation",
+                "request_id": "r",
+                "conversation": mk("slack_conversation_id"),
+                "thread_ts": "1796914800.000100",
+                "messages": [{
+                    "ts": "1796914800.000100", "user_name": mk("slack_user"),
+                    "at": "2026-12-10T15:00:00Z",
+                    "segments": [
+                        {"t": "text", "text": mk("slack_text")},
+                        {"t": "link", "url": mk("slack_url"), "label": mk("slack_label")},
+                        {"t": "mention", "name": mk("slack_mention")},
+                        {"t": "bold", "children": [{"t": "code", "text": mk("slack_code")}]}
+                    ],
+                    "files": [{"name": mk("slack_file"), "filetype": "pdf"}]
+                }],
+                "has_more": false
+            })),
+        ),
+        (
+            "slack_result",
+            frame(json!({
+                "type": "slack_result", "request_id": "r", "op": "sign_in", "ok": false,
+                "reason": "missing_scopes", "scopes": [mk("slack_scope")]
+            })),
+        ),
     ]);
     v
 }
@@ -1174,8 +1225,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // local shell's, never published), then `device_decisions_state` (the
         // decisions switch's state: never published), then
         // `device_decision_card` (a work host's decision in full: its own
-        // carrier, never published)
-        148,
+        // carrier, never published), then the three Slack frames (S1d:
+        // `slack_state`, `slack_conversation`, `slack_result`: Sensitive,
+        // never published)
+        151,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -1485,6 +1538,115 @@ fn the_fred_frame_carries_markers_in_needs_you_and_sources_and_none_leave() {
         redact_for_uplink_metadata(msg, &KEY).is_none(),
         "no Fred frame is published by a satellite"
     );
+}
+
+/// Slack (S1d): the three frames carry planted markers in every place Slack
+/// content can appear, and none of it reaches a network peer, a satellite's
+/// uplink, or any local process that is not the one it is for.
+#[test]
+fn personal_egress_slack_frames_are_withheld_from_every_network_peer_and_every_satellite() {
+    use nostromo::ipc::devices::SatelliteAdmin;
+    let tags = SensitiveTags::in_memory();
+    let planted = [
+        ("slack_state", 9usize),
+        ("slack_conversation", 8),
+        ("slack_result", 1),
+    ];
+    for (name, markers) in planted {
+        let (_, msg) = dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name} is in dropped_frames"));
+        // Not vacuous: the markers are really in the frame.
+        let json = json_of(&msg);
+        assert!(
+            leaked(&json).len() >= markers,
+            "{name}: expected at least {markers} planted markers: {json}"
+        );
+        assert!(
+            matches!(classify_server_msg(&msg), ServerClass::Sensitive),
+            "{name} is Sensitive"
+        );
+
+        let mut network = vec![PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed];
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            network.push(PeerTrust::Satellite { admin });
+        }
+        for trust in network {
+            assert!(!may_receive(trust, &msg, &tags), "{name} to {trust:?}");
+            assert!(
+                outbound(trust, msg.clone(), &tags).is_none(),
+                "{name} to {trust:?}"
+            );
+        }
+        assert!(
+            redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+            "{name}: a satellite never publishes it"
+        );
+        assert!(!is_uplink_metadata_shape(&msg), "{name}");
+        assert!(
+            outbound(PeerTrust::OperatorApp, msg, &tags).is_some(),
+            "{name}: the Mac app"
+        );
+    }
+}
+
+/// Among local processes the Mac app alone is sent Slack's state and
+/// conversations; a `slack_result` still reaches whoever asked, so another
+/// local client learns it is not the operator app.
+#[test]
+fn slack_state_and_conversations_go_to_the_mac_app_alone_among_local_peers() {
+    let tags = SensitiveTags::in_memory();
+    let get = |name: &str| {
+        dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1
+    };
+    for name in ["slack_state", "slack_conversation"] {
+        assert!(
+            outbound(PeerTrust::LocalOther, get(name), &tags).is_none(),
+            "{name} to another local process"
+        );
+        assert!(
+            outbound(PeerTrust::OperatorApp, get(name), &tags).is_some(),
+            "{name} to the Mac app"
+        );
+    }
+    assert!(outbound(PeerTrust::LocalOther, get("slack_result"), &tags).is_some());
+}
+
+/// The unit assertion on the uplink redaction itself, one frame at a time and
+/// at the work path's other doors: a metadata shape check, a personal-host
+/// relay and the pseudonymising redaction all say no.
+#[test]
+fn the_uplink_redaction_drops_each_slack_frame_and_none_has_a_published_shape() {
+    for name in ["slack_state", "slack_conversation", "slack_result"] {
+        let (_, msg) = dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        assert!(
+            redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+            "{name}"
+        );
+        assert!(
+            redact_with_tags(msg.clone(), &KEY, &sensitive_tags()).is_none(),
+            "{name}: with a sensitive tag list too"
+        );
+        assert!(!is_uplink_metadata_shape(&msg), "{name}");
+        assert!(
+            nostromo::ipc::peer::outbound_for_personal_host(msg, &SensitiveTags::in_memory())
+                .is_none(),
+            "{name}: a personal satellite relays nothing of Slack"
+        );
+    }
 }
 
 #[test]
