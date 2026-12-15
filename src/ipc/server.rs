@@ -4764,6 +4764,15 @@ fn handle_client_msg(
             });
         }
 
+        // Slack's verbs: the operator app's alone (checked inside, so the one
+        // gate is the one place); a network peer was refused above.
+        ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. } => {
+            crate::ipc::slack_verbs::handle(msg, trust, targeted_tx.clone());
+        }
+
         ClientMsg::WorkRefresh {
             source,
             fred,
@@ -7325,6 +7334,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
     match msg {
         ServerMsg::Hosts { .. } => Some("hosts".to_string()),
         ServerMsg::FredState { .. } => Some("fred".to_string()),
+        // The latest Slack state is replayed to a late local subscriber; the
+        // targeted conversation and result frames are never retained.
+        ServerMsg::SlackState { .. } => Some("fred:slack".to_string()),
         ServerMsg::TeriState { .. } => Some("teri".to_string()),
         ServerMsg::WorkSourceStatus { status } => {
             Some(format!("status:{}", status.source.as_str()))
@@ -7660,7 +7672,9 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
         ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),
-        ServerMsg::FredState { .. } => subscribed(topics, Topic::Fred),
+        ServerMsg::FredState { .. } | ServerMsg::SlackState { .. } => {
+            subscribed(topics, Topic::Fred)
+        }
         // Agent-authored pane layout broadcasts (Phase 1). `Notification`
         // (W5 — current-pr-collision) reuses this topic rather than adding
         // a new one, deliberately: every client that already renders

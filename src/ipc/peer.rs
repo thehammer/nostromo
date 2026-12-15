@@ -1081,6 +1081,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Teri/Fred/work data itself.
         ServerMsg::TeriState { .. }
         | ServerMsg::FredState { .. }
+        // Slack's state, a conversation's messages and a verb's result: his
+        // Slack stays on the Mac that holds the sign-in.
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
@@ -1792,6 +1797,11 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        // Slack: the operator app's alone (the daemon checks the trust again).
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::SessionModelSet { .. }
         | ClientMsg::ModelDefaultSet { .. }
@@ -2072,6 +2082,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRequest {}
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::ModelDefaultsRequest {}
@@ -2498,6 +2512,27 @@ mod tests {
             ClientMsg::FredSeed {
                 request_id: "r".into(),
                 text: "t".into(),
+            },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
             },
         ];
         for msg in &sensitive {
@@ -3686,6 +3721,27 @@ mod tests {
                 request_id: "r".into(),
                 text: "t".into(),
             },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
+            },
             ClientMsg::ModelCatalogRequest {},
             ClientMsg::ModelCatalogRefresh {},
             ClientMsg::SessionModelGet {
@@ -4242,7 +4298,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 142;
+    const CLIENT_MSG_VARIANTS: usize = 146;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4392,6 +4448,10 @@ mod tests {
             ClientMsg::DeviceRotateToken { .. } => 136,
             ClientMsg::PushAdminStatus { .. } => 137,
             ClientMsg::PushAdminTest { .. } => 138,
+            ClientMsg::SlackConversationRequest { .. } => 142,
+            ClientMsg::SlackMarkRead { .. } => 143,
+            ClientMsg::SlackSignIn { .. } => 144,
+            ClientMsg::SlackSignOut { .. } => 145,
         }
     }
 
@@ -4454,8 +4514,9 @@ mod tests {
         // 137 with `DeviceRotateToken` (TLS token rotation).
         // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
         // 142 with `DeviceActDecide` and the decisions switch's two verbs.
-        assert_eq!(CLIENT_MSG_VARIANTS, 142);
-        assert_eq!(every_client_msg().len(), 142);
+        // 146 with the four Slack verbs (S1d), all the operator app's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 146);
+        assert_eq!(every_client_msg().len(), 146);
     }
 
     #[test]

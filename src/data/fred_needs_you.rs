@@ -115,6 +115,23 @@ impl FredSourceState {
     }
 }
 
+/// Why a source is in its state, when the state alone does not say (a closed
+/// list; `Unknown` is a newer sender's word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FredStateReason {
+    SignInEnded,
+    KeychainDenied,
+    SocketModeOff,
+    AppTokenInvalid,
+    /// Slack is held by another Mac (named from this host's own config).
+    Elsewhere,
+    /// This host cannot hold the source (no Keychain).
+    Unsupported,
+    #[serde(other)]
+    Unknown,
+}
+
 /// One source's state in the closed vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FredSourceStatus {
@@ -133,6 +150,9 @@ pub struct FredSourceStatus {
     /// Rows from a past success are present.
     #[serde(default)]
     pub has_data: bool,
+    /// Why, for the states that need a word (Slack's; absent for mail and calendar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FredStateReason>,
 }
 
 /// What a row asks of the operator. `Unknown` is a newer sender's kind.
@@ -432,6 +452,7 @@ fn source_status(
             retry_at: None,
             failing_accounts: Vec::new(),
             has_data: false,
+            reason: None,
         };
     };
     // A wake does not end a rate-limit pause: the loop is waiting, and says so.
@@ -451,6 +472,7 @@ fn source_status(
             .filter(|_| view.state() == SourceState::RateLimited),
         failing_accounts: failing_accounts(view.accounts()),
         has_data: view.updated_at().is_some(),
+        reason: None,
     }
 }
 

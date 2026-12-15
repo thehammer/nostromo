@@ -251,6 +251,15 @@ pub enum SlackCommand {
         limit: usize,
         reply: oneshot::Sender<Vec<Message>>,
     },
+    /// [`Messages`](Self::Messages), rendered for the wire (names resolved from
+    /// the model). S1d's `slack_conversation` and the Fred agent's read tool.
+    Conversation {
+        conversation: String,
+        thread: Option<Ts>,
+        before: Option<Ts>,
+        limit: usize,
+        reply: oneshot::Sender<Vec<super::wire::SlackMessageWire>>,
+    },
     CredentialsChanged,
     /// `auth.revoke`, delete the stored sign-in, drop everything.
     SignOut {
@@ -287,6 +296,8 @@ pub struct SlackView {
     pub reason: Option<SignedOutReason>,
     pub mark_read_available: bool,
     pub team: Option<Team>,
+    /// The operator's user id and, once known, his name.
+    pub me: Option<(String, Option<String>)>,
     pub conversations: Vec<ConversationSummary>,
 }
 
@@ -747,6 +758,20 @@ impl SlackSource {
             } => {
                 let msgs = self.messages(&conversation, thread, before, limit).await;
                 let _ = reply.send(msgs);
+            }
+            SlackCommand::Conversation {
+                conversation,
+                thread,
+                before,
+                limit,
+                reply,
+            } => {
+                let msgs = self.messages(&conversation, thread, before, limit).await;
+                let wire = msgs
+                    .iter()
+                    .map(|m| super::wire::message_wire(m, &self.model))
+                    .collect();
+                let _ = reply.send(wire);
             }
             SlackCommand::SignOut { reply } => {
                 if self.client.is_some() {
@@ -1747,6 +1772,7 @@ impl SlackSource {
             retry_at,
             failing_accounts: Vec::new(),
             has_data: self.last_good.is_some() && !self.model.conversations.is_empty(),
+            reason: None,
         };
         let conversations = self
             .model
@@ -1780,6 +1806,12 @@ impl SlackSource {
             },
             mark_read_available: self.mark_read_available,
             team: self.model.team.clone(),
+            me: self.model.me.as_ref().map(|m| {
+                (
+                    m.user_id.clone(),
+                    self.model.user_name(&m.user_id).map(str::to_owned),
+                )
+            }),
             conversations,
         }
     }
@@ -1980,12 +2012,14 @@ fn empty_view() -> SlackView {
                 retry_at: None,
                 failing_accounts: Vec::new(),
                 has_data: false,
+                reason: None,
             },
             rows: Vec::new(),
         },
         reason: None,
         mark_read_available: false,
         team: None,
+        me: None,
         conversations: Vec::new(),
     }
 }

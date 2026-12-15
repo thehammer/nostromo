@@ -218,6 +218,7 @@ fn every_source_state() -> Vec<FredSourceStatus> {
                 Vec::new()
             },
             has_data: with_checked_at,
+            reason: None,
         })
     })
     .collect()

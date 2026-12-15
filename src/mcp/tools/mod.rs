@@ -146,6 +146,24 @@ pub fn tool_descriptors() -> Vec<Value> {
             "description": "Returns Fred's composite state: { unread_count, today_event_count, mailbox, calendar }.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
+        json!({
+            "name": "fred.list_slack",
+            "description": "Fred's own session only: Slack's state, the conversations with their unread and mention counts, and the Slack rows of Needs you. Read only.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "fred.read_slack_conversation",
+            "description": "Fred's own session only: the latest messages of a Slack conversation (or one thread), oldest first, as plain text. Read only: it cannot mark read or post.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conversation": { "type": "string", "description": "A conversation id from fred.list_slack" },
+                    "thread_ts": { "type": "string", "description": "Read this thread instead of the channel" },
+                    "limit": { "type": "integer", "description": "Messages to return (default 20, at most 50)" }
+                },
+                "required": ["conversation"]
+            }
+        }),
         // ── Phase 2: Mother ───────────────────────────────────────────────
         json!({
             "name": "mother.list_jobs",
@@ -1186,6 +1204,13 @@ async fn dispatch_inner(
             fred::list_calendar_events(state, &input)
         }
         "fred.get_state" => fred::get_state(state),
+        "fred.list_slack" => fred::list_slack(pty_id),
+        "fred.read_slack_conversation" => {
+            match parse_args::<fred::SlackConversationInput>(arguments) {
+                Ok(inp) => fred::read_slack_conversation(&inp, pty_id).await,
+                Err(e) => e,
+            }
+        }
 
         // ── Huey ──────────────────────────────────────────────────────────
         "huey.get_state" => huey::get_state(state),

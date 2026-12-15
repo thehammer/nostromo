@@ -52,6 +52,7 @@ pub mod router;
 pub mod scrollback;
 pub mod seq;
 pub mod server;
+pub mod slack_verbs;
 pub mod session_autostart;
 pub mod session_autostart_runner;
 pub mod session_manager;

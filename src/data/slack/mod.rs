@@ -1,8 +1,9 @@
 //! Read-only Slack Web API client, its credential store and the limiter that
 //! keeps it inside Slack's rate tiers, and Fred's Slack source (`source.rs`:
 //! the in-memory model, the unread and mention rules, Mark read and the
-//! request-budgeted engine). No wire lives here; the daemon does not start the
-//! source yet.
+//! request-budgeted engine). `wire.rs` and `service.rs` put it on the local
+//! wire: state, conversations, Mark read, sign-in and sign-out, for the
+//! operator app on this Mac alone.
 //!
 //! The only methods this module can call are the variants of
 //! [`client::SlackMethod`]; a source-scan test keeps it that way.
@@ -17,7 +18,9 @@ pub mod local_state;
 pub mod model;
 pub mod render;
 pub mod rules;
+pub mod service;
 pub mod source;
+pub mod wire;
 
 #[cfg(target_os = "macos")]
 pub mod keychain;

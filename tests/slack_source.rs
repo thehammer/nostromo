@@ -2171,6 +2171,7 @@ fn debug_of_slack_input_prints_no_row_title_or_sender() {
             retry_at: None,
             failing_accounts: vec![],
             has_data: true,
+            reason: None,
         },
         rows: vec![row],
     };
