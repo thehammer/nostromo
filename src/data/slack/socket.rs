@@ -536,7 +536,7 @@ impl Ctx {
                         Some(d) => d.await,
                         None => std::future::pending().await,
                     }
-                } => Event::Dialed(next),
+                } => Event::Dialed(Box::new(next)),
                 () = wait_until(&self.clock, dead_at, self.timing.manual_poll) => Event::Silent,
                 f = conn.ws.next() => Event::Frame(f),
             };
@@ -557,16 +557,20 @@ impl Ctx {
                     }
                     continue;
                 }
-                Event::Dialed(Ok(next)) => {
+                Event::Dialed(next) => {
                     dialing = None;
-                    let old = std::mem::replace(&mut conn, next);
-                    close(old).await;
-                    debug!("slack live channel handed over to a new connection");
-                    continue;
-                }
-                Event::Dialed(Err(_)) => {
-                    close(conn).await;
-                    return End::Dropped;
+                    match *next {
+                        Ok(next) => {
+                            let old = std::mem::replace(&mut conn, next);
+                            close(old).await;
+                            debug!("slack live channel handed over to a new connection");
+                            continue;
+                        }
+                        Err(_) => {
+                            close(conn).await;
+                            return End::Dropped;
+                        }
+                    }
                 }
                 // Silent for the whole deadline: dead, whatever TCP says.
                 Event::Silent => return End::Dropped,
@@ -819,7 +823,7 @@ impl Dialer {
 enum Event {
     Signal(Signal),
     View(bool),
-    Dialed(Result<Conn, OpenFailure>),
+    Dialed(Box<Result<Conn, OpenFailure>>),
     Silent,
     Frame(Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>>),
 }

@@ -265,6 +265,36 @@ async fn a_trace_log_of_every_live_channel_flow_holds_no_token_ticket_name_or_te
     live.advance(2).await;
     assert!(until(|| live.state() == FredSourceState::Live, 5_000).await);
 
+    // An envelope for someone else, an oversize frame, a hostile socket URL.
+    live.fake.deliver_event_for(
+        message_event(
+            "D0LEAKDM",
+            "im",
+            "U0LEAKZED",
+            "LEAKTEXT for someone else",
+            &ts(16),
+        ),
+        "U0LEAKOTHER",
+        "T0LEAKOTHER",
+    );
+    live.advance(3).await;
+    live.fake.send_text(format!(
+        "{{\"type\":\"events_api\",\"envelope_id\":\"LEAKENV\",\"pad\":\"LEAKOVERSIZE{}\"}}",
+        "x".repeat(2 << 20)
+    ));
+    live.advance_until_by(|| live.state() == FredSourceState::Live, 400, 5)
+        .await
+        .expect("back to Live after the oversize frame");
+    live.fake
+        .set_socket_url(Some("wss://LEAKHOST.evil.example/link/?ticket=LEAKTICKET"));
+    live.fake.drop_connection();
+    live.advance_by(200, 5).await;
+    live.fake.set_socket_url(None);
+    live.retry().await;
+    live.advance_until_by(|| live.state() == FredSourceState::Live, 400, 5)
+        .await
+        .expect("back to Live after the hostile URL");
+
     // The sign-in ends.
     live.fake.revoke();
     live.advance_until_by(|| live.state() == FredSourceState::SignedOut, 150, 5)
