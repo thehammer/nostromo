@@ -51,6 +51,9 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
     @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?
+    /// Bumped when a notification asks for the Waiting on you list: the app shows the Queue tab.
+    @Published private(set) var waitingListTick = 0
+    private var tapWatches: [AnyCancellable] = []
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
     /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
@@ -151,6 +154,16 @@ final class AppSession: ObservableObject, PairingSideEffects {
             push?.approvalTapped = nil
             Task { await self?.routeApproval(payload) }
         }
+        tapWatches = [
+            push.$decisionTapped.compactMap { $0 }.sink { [weak self, weak push] tap in
+                push?.decisionTapped = nil
+                self?.openDecision(host: tap.host, requestId: tap.requestId)
+            },
+            push.$listRequested.filter { $0 }.sink { [weak self, weak push] _ in
+                push?.listRequested = false
+                self?.waitingListTick += 1
+            },
+        ]
         stateWatch = client.$state.sink { [weak self] state in
             if case .serverKeyChanged = state { self?.serverKeyChanged = true }
             else if state == .connected { self?.serverKeyChanged = false }
@@ -299,6 +312,14 @@ final class AppSession: ObservableObject, PairingSideEffects {
         }
     }
 
+    /// Asks the primary for one item's detail, with the credential's current token and pin read now
+    /// (pinned `wss://` for a secured pairing). `nil` when there is no pairing or no answer.
+    private func fetchPushDetail(itemRef: String) async -> PushDetailWire? {
+        guard let address = SharedPushState.app.address, let credential = credentials.load() else { return nil }
+        let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
+        return await PushDetailFetcher(transport: transport).fetch(itemRef: itemRef)
+    }
+
     /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
     /// then open that session's chat on that host or the Queue tab. A host the phone does not know (yet)
     /// gets a few seconds to appear; after that the item sheet says the machines are unreachable. The
@@ -306,12 +327,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
     func routeApproval(_ payload: PushPayload) async {
         approvalOpening = true
         defer { approvalOpening = false }
-        var detail: PushDetailWire?
-        if !payload.resolved, let address = SharedPushState.app.address, let credential = credentials.load() {
-            // The credential's current token and pin, read now: pinned `wss://` for a secured pairing.
-            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
-            detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
-        }
+        let detail = payload.resolved ? nil : await fetchPushDetail(itemRef: payload.item)
         // The host (and the session the primary named) get a few seconds to appear in the store.
         var route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
         var waits = 0

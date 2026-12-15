@@ -711,7 +711,8 @@ SCOPE_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final
 SCOPE_PROTOCOLS = {"View", "ViewModifier", "App", "Scene"}
 # These are drawn in a VStack above or inside content, so they push content and cover nothing. A banner
 # drawn OVER content (an overlay, a ZStack) must register with `.appCover(...)` like any presentation.
-IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner"}
+IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner",
+                  "WaitingBanner"}
 _CONDITION_WORDS = {"if", "else", "let", "var", "case", "nil", "true", "false", "self", "in", "guard"}
 
 
