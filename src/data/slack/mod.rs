@@ -1,8 +1,9 @@
 //! Read-only Slack Web API client, its credential store and the limiter that
 //! keeps it inside Slack's rate tiers, and Fred's Slack source (`source.rs`:
 //! the in-memory model, the unread and mention rules, Mark read and the
-//! request-budgeted engine). No wire lives here; the daemon does not start the
-//! source yet.
+//! request-budgeted engine) and its live channel over Socket Mode
+//! (`socket.rs`). No wire lives here; the daemon does not start the source
+//! yet.
 //!
 //! The only methods this module can call are the variants of
 //! [`client::SlackMethod`]; a source-scan test keeps it that way.
@@ -17,6 +18,7 @@ pub mod local_state;
 pub mod model;
 pub mod render;
 pub mod rules;
+pub mod socket;
 pub mod source;
 
 #[cfg(target_os = "macos")]
@@ -35,3 +37,5 @@ pub fn default_store() -> Box<dyn credentials::SlackCredentialStore> {
         Box::new(credentials::UnsupportedStore)
     }
 }
+
+pub use socket::{start_live, LiveChannel};
