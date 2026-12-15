@@ -101,6 +101,9 @@ these holds:
 - the text has a function definition, `alias`, `trap`, `source`, `.`, `eval`, `exec`, `xargs`,
   `env`, `sudo`, `nohup`, `timeout`, `nice`, `time`, `watch`, `builtin`, a shell or an interpreter
   (`sh bash zsh dash ksh fish python* perl ruby node osascript awk sed` and kin) as a command word;
+- a command that holds a marker is `git` and another `git` command in the text prints back what git
+  stores (`log`, `show`, `tag`, `notes`, `status`, `diff`, `branch`, `config`, `ls-files`, …): the
+  marker in a commit message comes back through `$(git log -1 --format=%s)`;
 - the text reads state that an earlier command left behind, so a word blanked as data could come
   back as a command word: `$_` or `${_…}` (the last argument of the previous command: `echo
   ecs_connect; "$_" ap` runs `ecs_connect ap`), `$OLDPWD`, `$BASH_…` (`BASH_COMMAND`, `BASH_ARGV`),
@@ -142,7 +145,7 @@ commands, even ones that are not data programs, as long as nothing above sends i
   (`eval "$(base64 -d <<< …)"`, `bash -c "$(echo … | base64 -d)_connect"`). The rule id is `command`
   and the detail `decoded text is run`.
 - **Decoded text written to a file and run in the same call.** A decoder (`base64 -d`, `xxd -r`,
-  `openssl enc -d`, `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `python -c` with a decoder in
+  `openssl enc -d` (also with `-out`), `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `python -c` with a decoder in
   it; not `tr`, `rev` or `printf`) in a text where a redirect or `tee` writes a file at or after it,
   followed by any command that is not a data program (`base64 -d <<< … > x; sh x`,
   `… | base64 -d > x; . ./x`, `gunzip -c f.gz > x; sh x`). A noisy rule: `gunzip -c a.gz > a; make`
@@ -151,7 +154,9 @@ commands, even ones that are not data programs, as long as nothing above sends i
   (`X=$(base64 -d <<< …); eval "$X"`, `…; $X`), whatever comes next.
 - **An `aws ssm` / `aws ecs` operation from an expansion.** `aws ssm "$_" --target i-0`,
   `aws ssm "$(cat f)" …`, `aws ecs $A`: the operation (or a flag name) is not literal, and may be
-  `start-session` / `execute-command`. A flag's value (`--cluster $C`) is fine.
+  `start-session` / `execute-command`. The value of a known value-taking flag (`--cluster $C`,
+  `--target $T`, `--region`, `--profile`, `--query`, …) is fine; the word after any other flag may be
+  a positional, so `aws ssm --no-paginate $OP` is blocked.
 - **A marker in an assigned value.** A standalone, prefix, `export`, `declare`, `local`, `readonly`,
   `typeset` or `env` assignment whose value holds a marker word (`X=ecs_connect; $X ap`,
   `export S=start-session`, `a=execute-command; aws ecs $a`).

@@ -898,7 +898,12 @@ fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
         .min()
         .unwrap_or(0);
     cmds.iter()
-        .filter(|w| w.span.end >= first_decoder && (writes_files(w) || is_uudecode(w)))
+        .filter(|w| {
+            w.span.end >= first_decoder
+                && (writes_files(w)
+                    || is_uudecode(w)
+                    || (is_file_decoder(&w.words) && names_output(w)))
+        })
         .any(|writer| {
             cmds.iter().any(|later| {
                 later.span.start >= writer.span.end
@@ -907,6 +912,14 @@ fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
                         || loads_config(later))
             })
         })
+}
+
+/// `openssl enc -d -out x`, `xxd -r in out`, `base64 -d -o x`: the decoder writes its
+/// own output file.
+fn names_output(cmd: &SimpleCommand) -> bool {
+    cmd.words.iter().any(|w| {
+        matches!(w.text.as_str(), "-o" | "-out" | "--output") || w.text.starts_with("--output=")
+    })
 }
 
 fn is_uudecode(cmd: &SimpleCommand) -> bool {
@@ -1360,6 +1373,16 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
     let cmds = &parsed.commands;
     let mut tops: Vec<usize> = (0..cmds.len()).filter(|&i| cmds[i].nest == 0).collect();
     tops.sort_by_key(|&i| cmds[i].span.start);
+    // Text a holder stored in git comes back through `git log` and kin.
+    let git_holder = holders.iter().any(|&i| loads_config(&cmds[i]));
+    if git_holder
+        && cmds
+            .iter()
+            .enumerate()
+            .any(|(i, c)| !holders.contains(&i) && reads_git_history(c))
+    {
+        return false;
+    }
     for &holder in holders {
         let Some(mut pos) = tops.iter().position(|&i| i == holder) else {
             return false;
@@ -1449,6 +1472,47 @@ fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &
         }
     }
     true
+}
+
+/// A command that prints back what git stores: a commit message, a tag, a note, a
+/// ref or a file name written earlier in the same call (`git commit -m ecs_connect;
+/// find . -exec "$(git log -1 --format=%s)" ap \;`).
+fn reads_git_history(cmd: &SimpleCommand) -> bool {
+    let Some(at) = shell::command_word_index(&cmd.words) else {
+        return false;
+    };
+    if shell::basename(&cmd.words[at].text) != "git" {
+        return false;
+    }
+    cmd.words[at + 1..].iter().any(|w| {
+        matches!(
+            w.text.as_str(),
+            "log"
+                | "show"
+                | "tag"
+                | "notes"
+                | "for-each-ref"
+                | "rev-list"
+                | "cat-file"
+                | "reflog"
+                | "describe"
+                | "shortlog"
+                | "ls-files"
+                | "ls-tree"
+                | "status"
+                | "diff"
+                | "grep"
+                | "branch"
+                | "config"
+                | "var"
+                | "whatchanged"
+                | "blame"
+                | "stash"
+                | "show-ref"
+                | "name-rev"
+                | "rev-parse"
+        )
+    })
 }
 
 /// `git` and `gh` load hooks, config and aliases from disk: a file written in

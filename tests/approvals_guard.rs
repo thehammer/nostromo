@@ -3601,6 +3601,14 @@ const G1_EVASIONS: &[&str] = &[
     r#"aws ecs "$(cat f)" --cluster c"#,
     "aws ssm $OP --target i-0",
     "aws ecs $A --cluster c",
+    // a switch before the operation: the word after it is not a flag value
+    "aws ssm --no-paginate $OP --target i-0",
+    "aws ecs --no-cli-pager \"$(cat f)\" --cluster c",
+    // text stored in git comes back through `git log` in the same call
+    "git commit -m ecs_connect; find . -maxdepth 0 -exec \"$(git log -1 --format=%s)\" ap \\;",
+    "git commit -m ecs_connect; git log -1 --format=%s > f; ./f",
+    // a decoder that names its own output file
+    "openssl enc -d -base64 -in f -out x; bash x",
 ];
 
 #[test]

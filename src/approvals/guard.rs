@@ -1309,6 +1309,41 @@ fn aws_remote_shell(words: &[Word]) -> Option<String> {
         .or_else(|| aws_operation_from_expansion(words))
 }
 
+/// The `aws` flags that take a value, so the word after one is no operation
+/// (`--cluster $C`). Any other flag may be a switch (`--no-paginate "$_"`), and
+/// the word after a switch is a positional.
+const AWS_VALUE_FLAGS: &[&str] = &[
+    "--cluster",
+    "--region",
+    "--profile",
+    "--task",
+    "--tasks",
+    "--service",
+    "--services",
+    "--target",
+    "--instance-id",
+    "--instance-ids",
+    "--query",
+    "--output",
+    "--filter",
+    "--filters",
+    "--max-items",
+    "--page-size",
+    "--endpoint-url",
+    "--document-name",
+    "--parameters",
+    "--name",
+    "--names",
+    "--container",
+    "--task-definition",
+    "--family",
+    "--launch-type",
+    "--desired-status",
+    "--started-by",
+    "--resource-id",
+    "--resource-ids",
+];
+
 /// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`: the operation (or a flag
 /// name) of `aws ssm` / `aws ecs` comes from an expansion the guard can't
 /// evaluate, and it may be `start-session` / `execute-command`. A flag's value
@@ -1330,10 +1365,8 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
             .split_once('=')
             .map_or(w.text.as_str(), |(name, _)| name)
             .contains(['$', '`']);
-        let value_of_flag = i > 0
-            && !after[i - 1].dynamic
-            && after[i - 1].text.starts_with("--")
-            && !after[i - 1].text.contains('=');
+        let value_of_flag =
+            i > 0 && !after[i - 1].dynamic && AWS_VALUE_FLAGS.contains(&after[i - 1].text.as_str());
         name_dynamic && !value_of_flag
     });
     bad.then(|| {
