@@ -70,9 +70,7 @@ async fn read_system() -> Power {
         .kill_on_drop(true);
     let run = async { cmd.output().await };
     match tokio::time::timeout(PMSET_TIMEOUT, run).await {
-        Ok(Ok(out)) if out.status.success() => {
-            parse_pmset(&String::from_utf8_lossy(&out.stdout))
-        }
+        Ok(Ok(out)) if out.status.success() => parse_pmset(&String::from_utf8_lossy(&out.stdout)),
         _ => Power::Ac,
     }
 }

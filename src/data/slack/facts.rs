@@ -10,7 +10,7 @@
 //! source and never grows memory (a lagging receiver drops the oldest facts).
 
 use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 
 use tokio::sync::broadcast;
 
@@ -87,9 +87,7 @@ impl FactBus {
     }
 
     pub fn conversation_ref(&self, conversation: &str) -> ConversationRef {
-        let mut h = self.key.build_hasher();
-        conversation.hash(&mut h);
-        ConversationRef(h.finish())
+        ConversationRef(self.key.hash_one(conversation))
     }
 
     pub fn publish(&self, conversation: &str, kind: FactKind, ts: Ts) {
@@ -135,7 +133,10 @@ mod tests {
             ts: "9.000000".into(),
         };
         let shown = format!("{fact:?} {:?}", fact.conversation_ref);
-        assert!(!shown.contains("SECRET") && !shown.contains("9.000000"), "{shown}");
+        assert!(
+            !shown.contains("SECRET") && !shown.contains("9.000000"),
+            "{shown}"
+        );
     }
 
     #[test]

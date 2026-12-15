@@ -1,8 +1,9 @@
 # Fred and Slack: the read-only client
 
 This is the foundation under Fred's Slack source (slice S1): a Slack Web API client that can only read
-and mark read, a place for the tokens, and a fake Slack for tests. There is no source loop and no wire
-message yet. Nothing here calls the real Slack in a test.
+and mark read, a place for the tokens, and a fake Slack for tests. The source that uses it is described
+further down ("the source"); the daemon does not start it and there is no wire message yet. Nothing here
+calls the real Slack in a test.
 
 Code: `src/data/slack/` (`client.rs`, `limiter.rs`, `error.rs`, `credentials.rs`, `keychain.rs`).
 Fake: `tests/support/fake_slack.rs`. Tests: `tests/slack_client.rs` and, for the log guard,
@@ -129,3 +130,115 @@ subtypes and files, and a per-conversation `last_read`. `unread_count_display` a
 under either answer. Controls: `deliver`, `edit`, `delete`, `mark_read_elsewhere`, `revoke`,
 `rate_limit` (429 plus `Retry-After`), `ratelimited_body`, `fail_with`, `stall`, `requests`, `marks`,
 `revoked_at_slack`. Socket Mode is added to the same file by S1c.
+
+# Fred and Slack: the source (S1b)
+
+The source keeps an in-memory model of his conversations, decides what is unread and what needs him,
+marks things read, and keeps itself current inside a request budget. **The daemon does not start it
+yet**: `nostromd` wires it (with the frames, the IPC verbs and the MCP tools) in S1d. Everything here is
+exercised by tests against the fake Slack.
+
+Code: `src/data/slack/{model,rules,render,emoji,source,local_state,facts}.rs`, `src/data/power_source.rs`,
+the Slack input of `src/data/fred_needs_you.rs`, and the Slack refresh hook of `src/data/fred_refresh.rs`.
+Tests: unit tests in each module, `tests/slack_source.rs` and `tests/slack_source_log_guard.rs`.
+
+## The model (memory only)
+
+Conversations (`Im`, `Mpim`, `Public`, `Private`) with their `last_read`, a Nostromo-local mark, the newest
+message seen, unread and mention counts and at most 200 recent messages; tracked threads (at most 300);
+his groups; a user-name cache (at most 5,000, `users.info` at most 30 a minute); the team; custom emoji
+names (refreshed every 6 h). It is never written to disk. A revoked sign-in drops all of it at once.
+
+## Rules (pure functions in `rules.rs`)
+
+* **Unread.** A DM or group DM uses Slack's `unread_count_display` when given (never less than the messages
+  the model holds). A channel counts messages newer than its cursor except his own, thread replies that were
+  not also sent to the channel, and the subtypes `channel_join channel_leave group_join group_leave
+  channel_topic channel_purpose bot_add bot_remove`.
+* **Cursor.** Slack's `last_read` when Slack exposes it for the conversation (`channels_last_read = yes` in
+  step 0, the case for this workspace); otherwise a Nostromo-local marker, set by Mark read and by the first
+  sight of the channel (so a new sign-in does not flood Needs you with history). Unread is always the
+  messages after `max(Slack's last_read, local mark)`: a local mark never hides a message newer than it.
+* **Mentions.** Unread messages containing `<@ME>` or `<!subteam^G>` for one of his groups (with or without a
+  `|label`). `@here`, `@channel` and `@everyone` never count.
+* **Needs-you rows.** `slack_dm`: one per DM or group DM with unread (title: the newest unread message,
+  first 140 characters without markup; `from`: its sender; `at`: its ts; id `slack:<conv>`).
+  `slack_mention`: one per unread mentioning channel message (`slack:<conv>:<ts>`). `slack_thread`: one per
+  tracked thread with a reply, not his, newer than its local marker (`slack:<conv>:<thread_ts>:thread`).
+  Never his own messages, never channel activity without a mention. Rows leave when the cursor passes them.
+* **Order** (R5 in `fred_needs_you`): `meeting_soon`, `vip_mail`, then `slack_mention` and `slack_dm`
+  together (newest first), then `slack_thread`, then `invite`, then `unread_mail`. Mail and calendar rules
+  are untouched; `needs_you_with_slack` takes the Slack input, `needs_you` is `needs_you_with_slack(.., None, ..)`.
+  Rows of a `stale` or `rate_limited` Slack are dimmed.
+* **Text** (`render.rs`): Slack `mrkdwn` to `Text | Mention | Group | Channel | Link | Emoji | Code | Pre |
+  Bold | Italic | Strike`. Only `http`, `https` and `mailto` links survive. Unknown users show as "someone".
+  Standard emoji short codes become Unicode from a built-in table; other names stay `:name:`.
+
+## What Slack does not tell us
+
+* **Muted conversations are not known.** A mention in a channel he muted in Slack still appears.
+* **Sidebar sections and "threads I follow" are not known.** "Followed threads" are threads he started or
+  replied in (found through the `reply_users` of a parent, his own messages, or live events) and threads
+  where he is mentioned. A thread that has been quiet for more than 24 hours is looked at again only at
+  catch-up (and by live events once S1c exists); a mention inside a thread he never replied in is found
+  only through live events or because the parent itself mentions him.
+* **Thread read state is Nostromo-local.** Mark read on a thread moves a local marker; Slack's own thread
+  state is not changed (the UI says so).
+* **Read markers are not pushed** outside the closed RTM API, so reading elsewhere is found by polling:
+  within 60 s on power and 120 s on battery.
+
+## Modes and request budget
+
+| Mode | What runs |
+|---|---|
+| Catching up (start, wake, Retry, sign-in) | While the conversation queue is not empty no polling tick runs (the first tick is one interval after the queue empties), so no conversation is read twice. `auth.test` (scopes), `team.info`, `usergroups.list`, `users.conversations`; then per conversation `info` and `history`. DMs first, then the 20 most recently active channels (state `catching_up` until those are read, target ≤ 30 s), then `checked` while the rest complete within the Tier 3 budget (100 conversations ≈ 4-5 minutes). |
+| Polling (branch P always; branch L while Socket Mode is down, `live_off`) | A tick every 60 s on power, 120 s on battery. Hot set H (at most 30, newest first): DMs with a message in 7 days, every conversation unread now, channels he posted in or was mentioned in during 24 h, tracked threads active in 24 h. Each tick: `history` (threads: `replies`) for H, `info` for every unread conversation, a cold sweep of the next 10 channels outside H (round robin, so every channel is seen about every 10 minutes on power). |
+| Reconcile (branch L while Live; S1c switches it in) | Every 5 minutes `users.conversations`, `history` for the 5 most active of H and a sweep of 5; plus `info` for each unread conversation every 60 s on power / 120 s on battery. Live events feed `SlackSource::apply_event`. |
+| Heartbeat | When no user-token call succeeded in 60 s, one `auth.test`, so a revoked credential is seen within about 60 s. On battery the tick (every 120 s) is itself the heartbeat: the heartbeat waits as long as a tick, so a revoked sign-in is seen within one tick (120 s). Without that, the heartbeat would add 30 requests an hour and push a busy battery hour to 1,530. |
+
+| Mode | Idle (nothing unread, nothing changing) | Busy (10 unread conversations, H = 30) | Hard cap |
+|---|---|---|---|
+| Polling, on power | ≤ 1,100 requests/h | ≤ 3,000/h | 45 per method per minute (S1a limiter) |
+| Polling, on battery | ≤ 550/h | ≤ 1,500/h | same |
+| Reconcile (Live), on power | ≤ 200/h | ≤ 800/h | same |
+| Catching up | ≤ 2 × conversations, spread over ≤ 5 min | | same |
+
+`tests/slack_source.rs` asserts these with the fake's request counters over simulated hours (a manual
+clock; no wall-clock hour). Power comes from `pmset -g ps` (5 s timeout, re-read every 60 s; any failure, or
+a non-macOS host, counts as power).
+
+## States
+
+`not_set_up` (no credential), `signed_out` (reason `sign_in_ended` when Slack refuses the token: all
+content is dropped at once, the engine stops calling Slack until a new credential is saved; `keychain_denied`
+when the Keychain refuses, Retry reads the store again; `scopes_refused`), `catching_up`, `checked`
+(`live` while reconciling, `live_off` while polling because the live channel is down), `rate_limited` (with
+`retry_at`; the blocked method waits, other work continues), `stale` (a tick could not reach Slack; data
+kept, `checked_at` is the last good tick). Every loop runs under the Fred supervisor with a 60 s iteration
+deadline, so a stuck call never parks the source.
+
+## Mark read
+
+`mark_read(conv, thread, up_to)` refuses `up_to` newer than the newest message the model holds.
+A conversation: `conversations.mark(channel, up_to)` when the sign-in has the four `*:write` scopes
+(`mark_read_available`), then the cursor moves. **Without them Slack is never asked**: the call returns
+`MarkError::Unavailable`, a Nostromo-local mark is kept (so the row leaves) and the Mac hides or disables the
+control with a plain reason. A thread: a local marker only, never a Slack call. Opening a conversation
+(`Messages`) never marks. Only code inside the daemon can call it (S1d gates the IPC verb).
+
+## What is stored locally
+
+`~/.nostromo/fred/slack-local.json` (0600, directory 0700, written atomically with a unique temp name): local
+marks per conversation and the tracked threads' ids, flags and markers. Ids and timestamps only; never a name,
+a channel name or any text (a test plants names and text and greps the file). Message content is never written
+to disk and never logged: log lines carry counts and closed words only (a TRACE capture test plants strings and
+looks for them).
+
+## The internal fact stream
+
+`SlackSource` publishes a closed fact per new message it handles on a small bounded `broadcast` channel:
+`{ conversation_ref, kind (dm | mention | thread_reply | channel_message), ts }`. No text, name, channel name,
+user id or file. The reference is an opaque hash with a per-process key. The type is not `Serialize`, its
+`Debug` prints neither the reference nor the timestamp, a lagging receiver drops (never blocks the source),
+and with no receiver it costs one `receiver_count` check. Nothing consumes it yet: the push engine, the device
+hub, the wire, logs and MCP tools do not touch it (a policy test greps for that). A consumer arrives with S2.

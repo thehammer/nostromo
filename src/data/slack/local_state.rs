@@ -129,9 +129,15 @@ mod tests {
     fn a_missing_or_corrupt_file_is_empty() {
         let dir = tmp();
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(LocalState::load(&dir.join("none.json")), LocalState::default());
+        assert_eq!(
+            LocalState::load(&dir.join("none.json")),
+            LocalState::default()
+        );
         std::fs::write(dir.join("bad.json"), "{not json").unwrap();
-        assert_eq!(LocalState::load(&dir.join("bad.json")), LocalState::default());
+        assert_eq!(
+            LocalState::load(&dir.join("bad.json")),
+            LocalState::default()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

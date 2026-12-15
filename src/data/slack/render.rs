@@ -179,7 +179,11 @@ fn span(rest: &str, marker: char, prev: Option<char>) -> Option<(&str, usize)> {
         return None;
     }
     let body = &rest[1..];
-    if body.chars().next().is_none_or(|c| c.is_whitespace() || c == marker) {
+    if body
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || c == marker)
+    {
         return None;
     }
     let mut search_from = 0;
@@ -242,13 +246,11 @@ fn token(inner: &str, names: &dyn Fn(&str) -> Option<String>) -> Option<Segment>
             _ => label.map(|l| Segment::Text(l.to_owned())),
         };
     }
-    let scheme_ok = ["http://", "https://", "mailto:"]
-        .iter()
-        .any(|p| {
-            head.as_bytes()
-                .get(..p.len())
-                .is_some_and(|h| h.eq_ignore_ascii_case(p.as_bytes()))
-        });
+    let scheme_ok = ["http://", "https://", "mailto:"].iter().any(|p| {
+        head.as_bytes()
+            .get(..p.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(p.as_bytes()))
+    });
     if scheme_ok {
         let shown = label
             .filter(|l| !l.is_empty())

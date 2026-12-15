@@ -54,9 +54,12 @@ impl Ts {
     }
 
     pub fn to_utc(self) -> DateTime<Utc> {
-        Utc.timestamp_opt(self.secs.min(i64::MAX as u64 / 1000) as i64, self.micros * 1000)
-            .single()
-            .unwrap_or_default()
+        Utc.timestamp_opt(
+            self.secs.min(i64::MAX as u64 / 1000) as i64,
+            self.micros * 1000,
+        )
+        .single()
+        .unwrap_or_default()
     }
 
     /// The timestamp just before this one (a microsecond earlier).
@@ -72,11 +75,6 @@ impl Ts {
                 micros: m - 1,
             },
         }
-    }
-
-    /// Whole seconds from `earlier` to `self` (0 when `earlier` is later).
-    pub fn secs_since(self, earlier: Ts) -> u64 {
-        self.secs.saturating_sub(earlier.secs)
     }
 }
 
@@ -161,11 +159,6 @@ impl Message {
     pub fn is_hidden_thread_reply(&self) -> bool {
         self.thread_ts.is_some_and(|t| t != self.ts)
             && self.subtype.as_deref() != Some("thread_broadcast")
-    }
-
-    /// The message starts a thread or sits in one.
-    pub fn thread_root(&self) -> Option<Ts> {
-        self.thread_ts
     }
 
     /// Decode one message of a `history` / `replies` answer.

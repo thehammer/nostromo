@@ -86,6 +86,9 @@ pub struct FakeWorkspace {
     pub emoji: Vec<(String, String)>,
     /// Both step-0 answers: do channels carry `last_read` in `conversations.info`?
     pub channels_expose_last_read: bool,
+    /// Slack's `updated` (milliseconds) per conversation id, in listings and
+    /// `conversations.info`. A conversation with no entry carries no `updated`.
+    pub updated: HashMap<String, u64>,
     pub scopes: Vec<String>,
     pub user_token: String,
     pub app_token: String,
@@ -144,6 +147,7 @@ impl FakeWorkspace {
             conversations: vec![],
             emoji: vec![("party".into(), "https://emoji.invalid/party.png".into())],
             channels_expose_last_read: true,
+            updated: HashMap::new(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
             user_token: USER_TOKEN.into(),
             app_token: APP_TOKEN.into(),
@@ -183,6 +187,9 @@ impl FakeWorkspace {
             o.insert("user".into(), json!(c.peer));
         } else {
             o.insert("name".into(), json!(c.name));
+        }
+        if let Some(u) = self.updated.get(&c.id) {
+            o.insert("updated".into(), json!(u));
         }
         if detail {
             if c.kind == ConvKind::Im {
@@ -253,7 +260,11 @@ fn message_json_in(c: &FakeConversation, m: &FakeMessage) -> Value {
             let latest = replies
                 .iter()
                 .map(|r| r.ts.clone())
-                .max_by(|a, b| a.parse::<f64>().unwrap_or(0.0).total_cmp(&b.parse::<f64>().unwrap_or(0.0)))
+                .max_by(|a, b| {
+                    a.parse::<f64>()
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.parse::<f64>().unwrap_or(0.0))
+                })
                 .unwrap_or_default();
             let o = v.as_object_mut().unwrap();
             o.insert("thread_ts".into(), json!(m.ts));
@@ -331,6 +342,11 @@ impl FakeSlack {
     /// Every call now answers the given auth error code (e.g. `invalid_auth`).
     pub fn revoke_with(&self, code: &str) {
         self.with(|w| w.revoked_error = Some(code.into()));
+    }
+
+    /// Undo `revoke` / `revoke_with`: the stored token is good again.
+    pub fn restore(&self) {
+        self.with(|w| w.revoked_error = None);
     }
 
     /// Next call to `method` answers HTTP 429 with `Retry-After: <secs>`.

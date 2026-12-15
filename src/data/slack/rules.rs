@@ -33,9 +33,8 @@ const SKIPPED_SUBTYPES: [&str; 8] = [
 /// Does `text` mention him, directly or through one of his user groups?
 /// `@here`, `@channel` and `@everyone` never do.
 pub fn mentions_me(text: &str, me: &Me) -> bool {
-    let direct = |id: &str| {
-        text.contains(&format!("<@{id}>")) || text.contains(&format!("<@{id}|"))
-    };
+    let direct =
+        |id: &str| text.contains(&format!("<@{id}>")) || text.contains(&format!("<@{id}|"));
     let group = |g: &str| {
         text.contains(&format!("<!subteam^{g}>")) || text.contains(&format!("<!subteam^{g}|"))
     };
@@ -47,7 +46,8 @@ pub fn mentions_me(text: &str, me: &Me) -> bool {
 pub fn counts_as_unread(m: &Message, me: &Me) -> bool {
     m.user != me.user_id
         && !m.is_hidden_thread_reply()
-        && !m.subtype
+        && !m
+            .subtype
             .as_deref()
             .is_some_and(|s| SKIPPED_SUBTYPES.contains(&s))
 }
@@ -68,7 +68,9 @@ pub fn counts(c: &Conversation, me: &Me) -> (u32, u32) {
         .count() as u32;
     let unread = if c.kind.is_dm() {
         // Slack's own count, unless a local mark has moved past what it knew.
-        let slack_count_valid = c.local_mark.is_none_or(|m| c.last_read.is_some_and(|l| m <= l));
+        let slack_count_valid = c
+            .local_mark
+            .is_none_or(|m| c.last_read.is_some_and(|l| m <= l));
         match c.info_unread {
             Some(n) if slack_count_valid => n.max(held),
             _ => held,
@@ -79,13 +81,16 @@ pub fn counts(c: &Conversation, me: &Me) -> (u32, u32) {
     (unread, mentions)
 }
 
+/// Refresh `unread` and `mentions` of one conversation.
+pub fn recount(c: &mut Conversation, me: &Me) {
+    (c.unread, c.mentions) = counts(c, me);
+}
+
 /// Refresh `unread` and `mentions` of every conversation.
 pub fn recompute(model: &mut Model) {
     let Some(me) = model.me.clone() else { return };
     for c in model.conversations.values_mut() {
-        let (u, m) = counts(c, &me);
-        c.unread = u;
-        c.mentions = m;
+        recount(c, &me);
     }
 }
 
@@ -104,13 +109,7 @@ fn sender_of(m: &Message, model: &Model) -> String {
         .unwrap_or_else(|| "someone".to_owned())
 }
 
-fn row(
-    id: String,
-    kind: NeedsYouKind,
-    title: String,
-    from: String,
-    at: Ts,
-) -> NeedsYouRow {
+fn row(id: String, kind: NeedsYouKind, title: String, from: String, at: Ts) -> NeedsYouRow {
     NeedsYouRow {
         id,
         source: FredSourceKind::Slack,
@@ -175,16 +174,12 @@ pub fn needs_you_rows(model: &Model) -> Vec<NeedsYouRow> {
         let Some(c) = model.conversations.get(&t.conversation) else {
             continue;
         };
-        let newest = c
-            .recent
-            .iter()
-            .filter(|m| {
-                m.thread_ts == Some(t.thread_ts)
-                    && m.ts != t.thread_ts
-                    && m.ts > t.marker
-                    && m.user != me.user_id
-            })
-            .last();
+        let newest = c.recent.iter().rfind(|m| {
+            m.thread_ts == Some(t.thread_ts)
+                && m.ts != t.thread_ts
+                && m.ts > t.marker
+                && m.user != me.user_id
+        });
         if let Some(m) = newest {
             rows.push(row(
                 format!("slack:{}:{}:thread", t.conversation, t.thread_ts),

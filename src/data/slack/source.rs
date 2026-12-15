@@ -14,7 +14,9 @@
 //!   each 60 / 120 s.
 //! * **Catching up**: at start, on wake, on Retry and on sign-in.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,14 +26,12 @@ use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 use tracing::{debug, warn};
 
-use crate::data::fred_needs_you::{
-    FredSourceKind, FredSourceState, FredSourceStatus, SlackInput,
-};
+use crate::data::fred_needs_you::{FredSourceKind, FredSourceState, FredSourceStatus, SlackInput};
 use crate::data::fred_refresh::FredRefreshReason;
 use crate::data::fred_supervisor::{self, Heartbeat, Supervision};
 use crate::data::power_source::{Power, PowerSource, REREAD_EVERY};
 
-use super::client::{check_s1_scopes, SlackClient, SlackMethod};
+use super::client::{check_s1_scopes, AuthTestInfo, SlackClient, SlackMethod};
 use super::credentials::{
     run_blocking, SlackCredentialStore, SlackCredentials, StoreError, KEYCHAIN_TIMEOUT,
 };
@@ -109,7 +109,7 @@ pub type ClientFactory = Arc<dyn Fn(SlackCredentials) -> SlackClient + Send + Sy
 pub struct SlackConfig {
     pub timing: SlackTiming,
     /// `~/.nostromo/fred/slack-local.json`; `None` keeps local state in memory.
-    pub state_path: Option<std::path::PathBuf>,
+    pub state_path: Option<PathBuf>,
     /// The clock the source and its client share (tests pass a manual one).
     pub clock: Clock,
     pub power: PowerSource,
@@ -208,9 +208,18 @@ impl std::error::Error for MarkError {}
 /// What S1c's live channel feeds the model.
 #[derive(Debug, Clone)]
 pub enum SlackEvent {
-    Message { conversation: String, message: Message },
-    MessageChanged { conversation: String, message: Message },
-    MessageDeleted { conversation: String, ts: Ts },
+    Message {
+        conversation: String,
+        message: Message,
+    },
+    MessageChanged {
+        conversation: String,
+        message: Message,
+    },
+    MessageDeleted {
+        conversation: String,
+        ts: Ts,
+    },
     /// Something was missed: catch up again.
     Resync,
 }
@@ -234,7 +243,9 @@ pub enum SlackCommand {
     },
     CredentialsChanged,
     /// `auth.revoke`, delete the stored sign-in, drop everything.
-    SignOut { reply: Option<oneshot::Sender<()>> },
+    SignOut {
+        reply: Option<oneshot::Sender<()>>,
+    },
     SetMode(SlackMode),
 }
 
@@ -316,6 +327,12 @@ enum Flow {
     Abort,
 }
 
+impl Flow {
+    fn is_abort(&self) -> bool {
+        matches!(self, Flow::Abort)
+    }
+}
+
 #[derive(Default)]
 struct Hot {
     conversations: Vec<String>,
@@ -325,7 +342,8 @@ struct Hot {
 pub struct SlackSource {
     store: Arc<dyn SlackCredentialStore>,
     factory: ClientFactory,
-    cfg: SlackConfig,
+    timing: SlackTiming,
+    state_path: Option<PathBuf>,
     clock: Clock,
     power: PowerSource,
     client: Option<Arc<SlackClient>>,
@@ -366,11 +384,14 @@ impl SlackSource {
         factory: ClientFactory,
         cfg: SlackConfig,
     ) -> (Self, watch::Receiver<SlackView>) {
-        let clock = cfg.clock.clone();
-        let power = cfg.power.clone();
-        let wake = cfg.wake.clone();
-        let local = cfg
-            .state_path
+        let SlackConfig {
+            timing,
+            state_path,
+            clock,
+            power,
+            wake,
+        } = cfg;
+        let local = state_path
             .as_deref()
             .map(LocalState::load)
             .unwrap_or_default();
@@ -380,7 +401,8 @@ impl SlackSource {
         let src = SlackSource {
             store,
             factory,
-            cfg,
+            timing,
+            state_path,
             clock,
             power,
             client: None,
@@ -451,7 +473,7 @@ impl SlackSource {
     /// Run whatever is due, under the iteration deadline, and publish the view.
     pub async fn step(&mut self) {
         let progress = self.progress.clone();
-        let limit = self.cfg.timing.supervision.iteration_timeout;
+        let limit = self.timing.supervision.iteration_timeout;
         let outcome = fred_supervisor::within_deadline(limit, &progress, self.run_due()).await;
         if outcome.is_err() {
             warn!("slack iteration exceeded its deadline");
@@ -463,8 +485,9 @@ impl SlackSource {
     /// Run one command, under the same deadline.
     pub async fn handle(&mut self, cmd: SlackCommand) {
         let progress = self.progress.clone();
-        let limit = self.cfg.timing.supervision.iteration_timeout;
-        let outcome = fred_supervisor::within_deadline(limit, &progress, self.run_command(cmd)).await;
+        let limit = self.timing.supervision.iteration_timeout;
+        let outcome =
+            fred_supervisor::within_deadline(limit, &progress, self.run_command(cmd)).await;
         if outcome.is_err() {
             warn!("slack command exceeded its deadline");
         }
@@ -478,12 +501,12 @@ impl SlackSource {
             Phase::Starting => now,
             Phase::NotSetUp | Phase::SignedOut(_) => now + 60_000,
             Phase::Active => {
-                if self.catch.as_ref().is_some_and(|c| !c.listed || !c.queue.is_empty()) {
+                if self.catching_up() {
                     self.catch_resume_at
                 } else {
                     let mut due = self
                         .next_tick
-                        .min(self.last_user_ok + ms(self.cfg.timing.auth_heartbeat))
+                        .min(self.last_user_ok + ms(self.heartbeat_interval()))
                         .min(self.next_power)
                         .min(self.next_emoji);
                     if self.mode == SlackMode::Reconcile {
@@ -502,10 +525,16 @@ impl SlackSource {
             return;
         }
         match event {
-            SlackEvent::Message { conversation, message } => {
+            SlackEvent::Message {
+                conversation,
+                message,
+            } => {
                 self.ingest(&conversation, vec![Parsed::plain(message)], true);
             }
-            SlackEvent::MessageChanged { conversation, message } => {
+            SlackEvent::MessageChanged {
+                conversation,
+                message,
+            } => {
                 if let Some(c) = self.model.conversations.get_mut(&conversation) {
                     c.absorb([message]);
                 }
@@ -546,9 +575,7 @@ impl SlackSource {
                 .iter()
                 .filter(|m| m.thread_ts == Some(t))
                 .map(|m| m.ts)
-                .max()
-                .map(|n| n.max(t))
-                .unwrap_or(t),
+                .fold(t, Ts::max),
             None => conv.newest_held().unwrap_or(Ts::ZERO),
         };
         if up_to > newest {
@@ -567,14 +594,16 @@ impl SlackSource {
             self.after_local_change();
             return Err(MarkError::Unavailable);
         } else {
-            let params = [("channel", conversation.to_owned()), ("ts", up_to.to_string())];
-            if let Err(e) = self.api(SlackMethod::ConversationsMark, &params).await {
-                return Err(MarkError::Slack(e));
-            }
+            let params = [
+                ("channel", conversation.to_owned()),
+                ("ts", up_to.to_string()),
+            ];
+            self.api(SlackMethod::ConversationsMark, &params)
+                .await
+                .map_err(MarkError::Slack)?;
             if let Some(c) = self.model.conversations.get_mut(conversation) {
-                match c.cursor {
-                    ReadCursor::Slack => c.last_read = Some(c.last_read.map_or(up_to, |l| l.max(up_to))),
-                    ReadCursor::Local => {}
+                if c.cursor == ReadCursor::Slack {
+                    c.last_read = Some(c.last_read.map_or(up_to, |l| l.max(up_to)));
                 }
             }
             self.set_local_mark(conversation, up_to);
@@ -586,21 +615,12 @@ impl SlackSource {
     // ── engine ─────────────────────────────────────────────────────────────
 
     async fn run_due(&mut self) {
-        let now = self.clock.now_ms();
-        if now >= self.next_power {
-            self.on_battery = self.power.read().await == Power::Battery;
-            self.next_power = now + ms(self.cfg.timing.power_reread);
-        }
+        self.reread_power().await;
         if self.phase == Phase::Starting {
             self.load_credentials().await;
         }
-        if let Some(rx) = &mut self.wake {
-            if rx.has_changed().unwrap_or(false) {
-                rx.borrow_and_update();
-                if self.phase == Phase::Active {
-                    self.start_catch_up();
-                }
-            }
+        if self.woke() && self.phase == Phase::Active {
+            self.start_catch_up();
         }
         if self.phase != Phase::Active || self.client.is_none() {
             return;
@@ -610,8 +630,9 @@ impl SlackSource {
             return;
         }
         let now = self.clock.now_ms();
-        let catching = self.catch.as_ref().is_some_and(|c| !c.listed);
-        if !catching {
+        // Reading the conversations once is the catch-up's job; ticks wait for it
+        // so the two never read the same conversations twice.
+        if !self.catching_up() {
             match self.mode {
                 SlackMode::Reconcile => self.run_reconcile(now).await,
                 _ if now >= self.next_tick => self.run_tick().await,
@@ -622,19 +643,38 @@ impl SlackSource {
             return;
         }
         let now = self.clock.now_ms();
-        if now.saturating_sub(self.last_user_ok) >= ms(self.cfg.timing.auth_heartbeat) {
-            let r = self.api(SlackMethod::AuthTest, &[]).await;
-            if let Err(e) = r {
+        if now.saturating_sub(self.last_user_ok) >= ms(self.heartbeat_interval()) {
+            if let Err(e) = self.api(SlackMethod::AuthTest, &[]).await {
                 self.classify(&e);
             }
         }
         if now >= self.next_emoji {
-            self.next_emoji = now + ms(self.cfg.timing.emoji_every);
+            self.next_emoji = now + ms(self.timing.emoji_every);
             self.load_emoji().await;
         }
         self.resolve_users().await;
         rules::recompute(&mut self.model);
         self.persist();
+    }
+
+    async fn reread_power(&mut self) {
+        let now = self.clock.now_ms();
+        if now >= self.next_power {
+            self.on_battery = self.power.read().await == Power::Battery;
+            self.next_power = now + ms(self.timing.power_reread);
+        }
+    }
+
+    /// Did the machine wake since the last look?
+    fn woke(&mut self) -> bool {
+        let Some(rx) = &mut self.wake else {
+            return false;
+        };
+        let changed = rx.has_changed().unwrap_or(false);
+        if changed {
+            rx.borrow_and_update();
+        }
+        changed
     }
 
     async fn run_command(&mut self, cmd: SlackCommand) {
@@ -643,12 +683,10 @@ impl SlackSource {
                 RefreshReason::Opened => self.next_tick = self.clock.now_ms(),
                 RefreshReason::Retry
                     if matches!(self.phase, Phase::SignedOut(SignedOutReason::SignInEnded)) => {}
-                _ => {
-                    match self.phase {
-                        Phase::Active => self.start_catch_up(),
-                        _ => self.phase = Phase::Starting,
-                    }
-                }
+                _ => match self.phase {
+                    Phase::Active => self.start_catch_up(),
+                    _ => self.phase = Phase::Starting,
+                },
             },
             SlackCommand::CredentialsChanged => {
                 self.client = None;
@@ -659,14 +697,25 @@ impl SlackSource {
                 self.mode = mode;
                 let now = self.clock.now_ms();
                 self.next_tick = now;
-                self.next_reconcile = now + ms(self.cfg.timing.reconcile_every);
+                self.next_reconcile = now + ms(self.timing.reconcile_every);
                 self.next_unread_check = now;
             }
-            SlackCommand::MarkRead { conversation, thread, up_to, reply } => {
+            SlackCommand::MarkRead {
+                conversation,
+                thread,
+                up_to,
+                reply,
+            } => {
                 let r = self.mark_read(&conversation, thread, up_to).await;
                 let _ = reply.send(r);
             }
-            SlackCommand::Messages { conversation, thread, before, limit, reply } => {
+            SlackCommand::Messages {
+                conversation,
+                thread,
+                before,
+                limit,
+                reply,
+            } => {
                 let msgs = self.messages(&conversation, thread, before, limit).await;
                 let _ = reply.send(msgs);
             }
@@ -713,6 +762,13 @@ impl SlackSource {
         self.phase = phase;
     }
 
+    /// The catch-up still has conversations to list or read.
+    fn catching_up(&self) -> bool {
+        self.catch
+            .as_ref()
+            .is_some_and(|c| !c.listed || !c.queue.is_empty())
+    }
+
     fn start_catch_up(&mut self) {
         let now = self.clock.now_ms();
         self.catch_resume_at = now;
@@ -723,7 +779,7 @@ impl SlackSource {
             threads_done: false,
         });
         self.next_tick = now;
-        self.next_reconcile = now + ms(self.cfg.timing.reconcile_every);
+        self.next_reconcile = now + ms(self.timing.reconcile_every);
         self.next_unread_check = now;
         self.next_emoji = now;
     }
@@ -735,45 +791,56 @@ impl SlackSource {
         if self.clock.now_ms() < self.catch_resume_at {
             return;
         }
-        if !catch.listed {
-            if self.list_everything().await.is_err() {
-                // Try again after a tick; the state says why.
-                self.catch_resume_at = self.clock.now_ms() + ms(self.tick_interval());
-                return;
-            }
+        if !catch.listed && self.list_everything().await.is_err() {
+            // Try again after a tick; the state says why.
+            self.retry_catch_up_after_tick();
+            return;
         }
         for _ in 0..CATCH_UP_CHUNK {
-            let Some(id) = self.catch.as_mut().and_then(|c| c.queue.pop_front()) else {
+            let Some(catch) = &mut self.catch else { return };
+            let Some(id) = catch.queue.pop_front() else {
                 break;
             };
-            if let Some(c) = &mut self.catch {
-                c.priority_left = c.priority_left.saturating_sub(1);
-            }
-            if matches!(self.load_conversation(&id).await, Flow::Abort) {
+            catch.priority_left = catch.priority_left.saturating_sub(1);
+            if self.load_conversation(&id).await.is_abort() {
                 if let Some(c) = &mut self.catch {
                     c.queue.push_front(id);
                 }
-                self.catch_resume_at = self.clock.now_ms() + ms(self.tick_interval());
+                self.retry_catch_up_after_tick();
                 return;
             }
             if self.client.is_none() {
                 return;
             }
         }
-        if self.catch.as_ref().is_some_and(|c| c.queue.is_empty() && c.listed) {
-            if !self.catch.as_ref().is_some_and(|c| c.threads_done) {
+        let Some(catch) = &self.catch else { return };
+        let (drained, threads_done, priority_left) = (
+            catch.queue.is_empty() && catch.listed,
+            catch.threads_done,
+            catch.priority_left,
+        );
+        if drained {
+            if !threads_done {
                 self.refresh_tracked_threads().await;
                 if let Some(c) = &mut self.catch {
                     c.threads_done = true;
                 }
             }
             if self.client.is_some() {
+                // Everything was just read: the first tick is one interval away.
+                let now = self.clock.now_ms();
+                self.next_tick = now + ms(self.tick_interval());
+                self.next_unread_check = now + ms(self.unread_interval());
                 self.catch = None;
                 self.mark_good();
             }
-        } else if self.catch.as_ref().is_some_and(|c| c.priority_left == 0) {
+        } else if priority_left == 0 {
             self.mark_good();
         }
+    }
+
+    fn retry_catch_up_after_tick(&mut self) {
+        self.catch_resume_at = self.clock.now_ms() + ms(self.tick_interval());
     }
 
     /// `auth.test`, `team.info`, `usergroups.list`, `users.conversations`.
@@ -792,48 +859,10 @@ impl SlackSource {
         }
         self.mark_read_available = scopes.mark_read_available;
 
-        let team = match self.api(SlackMethod::TeamInfo, &[]).await {
-            Ok(v) => {
-                let t = &v["team"];
-                Some(Team {
-                    id: str_of(t, "id"),
-                    name: str_of(t, "name"),
-                    domain: str_of(t, "domain"),
-                })
-            }
-            Err(e) => {
-                if matches!(self.classify(&e), Flow::Abort) {
-                    return Err(());
-                }
-                None
-            }
-        };
-        let groups = match self
-            .api(SlackMethod::UsergroupsList, &[("include_users", "true".into())])
-            .await
-        {
-            Ok(v) => v["usergroups"]
-                .as_array()
-                .map(|gs| {
-                    gs.iter()
-                        .filter(|g| {
-                            g["users"]
-                                .as_array()
-                                .is_some_and(|us| us.iter().any(|u| u.as_str() == Some(info.user_id.as_str())))
-                        })
-                        .map(|g| str_of(g, "id"))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Err(e) => {
-                if matches!(self.classify(&e), Flow::Abort) {
-                    return Err(());
-                }
-                self.model.me.as_ref().map(|m| m.groups.clone()).unwrap_or_default()
-            }
-        };
+        let team = self.fetch_team().await?;
+        let groups = self.fetch_groups(&info.user_id).await?;
         self.model.me = Some(Me {
-            user_id: info.user_id.clone(),
+            user_id: info.user_id,
             groups,
         });
         if team.is_some() {
@@ -847,10 +876,69 @@ impl SlackSource {
                 return Err(());
             }
         };
+        let (queue, priority_left) = self.adopt_listing(&listed);
+        if let Some(c) = &mut self.catch {
+            c.listed = true;
+            c.queue = queue;
+            c.priority_left = priority_left;
+        }
+        Ok(())
+    }
+
+    /// The workspace; `None` when Slack would not say but the sign-in is fine.
+    async fn fetch_team(&mut self) -> Result<Option<Team>, ()> {
+        match self.api(SlackMethod::TeamInfo, &[]).await {
+            Ok(v) => {
+                let t = &v["team"];
+                Ok(Some(Team {
+                    id: str_of(t, "id"),
+                    name: str_of(t, "name"),
+                    domain: str_of(t, "domain"),
+                }))
+            }
+            Err(e) if self.classify(&e).is_abort() => Err(()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The user groups `user_id` belongs to; the known ones when Slack would not say.
+    async fn fetch_groups(&mut self, user_id: &str) -> Result<Vec<String>, ()> {
+        match self
+            .api(
+                SlackMethod::UsergroupsList,
+                &[("include_users", "true".into())],
+            )
+            .await
+        {
+            Ok(v) => Ok(v["usergroups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| {
+                    g["users"]
+                        .as_array()
+                        .is_some_and(|us| us.iter().any(|u| u.as_str() == Some(user_id)))
+                })
+                .map(|g| str_of(g, "id"))
+                .collect()),
+            Err(e) if self.classify(&e).is_abort() => Err(()),
+            Err(_) => Ok(self
+                .model
+                .me
+                .as_ref()
+                .map(|m| m.groups.clone())
+                .unwrap_or_default()),
+        }
+    }
+
+    /// Make the model's conversations the listed ones, and return the read
+    /// order (every DM, then the channels, most recently updated first) with
+    /// how many of them are read before the state says `checked`.
+    fn adopt_listing(&mut self, listed: &[Value]) -> (VecDeque<String>, usize) {
         let mut dms: Vec<(u64, String)> = Vec::new();
         let mut channels: Vec<(u64, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for v in &listed {
+        for v in listed {
             let id = str_of(v, "id");
             if id.is_empty() {
                 continue;
@@ -862,13 +950,7 @@ impl SlackSource {
                 .conversations
                 .entry(id.clone())
                 .or_insert_with(|| Conversation::new(&id, kind));
-            conv.kind = kind;
-            conv.is_ext_shared = v["is_ext_shared"].as_bool().unwrap_or(conv.is_ext_shared);
-            if kind == ConvKind::Im {
-                conv.peer = v["user"].as_str().map(str::to_owned);
-            } else if let Some(n) = v["name"].as_str() {
-                conv.name = n.to_owned();
-            }
+            apply_listing(conv, v);
             if conv.local_mark.is_none() {
                 conv.local_mark = self.local_cursors.get(&id).copied();
             }
@@ -883,31 +965,16 @@ impl SlackSource {
         dms.sort_by(|a, b| b.cmp(a));
         channels.sort_by(|a, b| b.cmp(a));
         let priority = dms.len() + channels.len().min(PRIORITY_CHANNELS);
-        let queue: VecDeque<String> = dms
-            .into_iter()
-            .chain(channels)
-            .map(|(_, id)| id)
-            .collect();
-        if let Some(c) = &mut self.catch {
-            c.listed = true;
-            c.queue = queue;
-            c.priority_left = priority;
-        }
-        Ok(())
+        let queue = dms.into_iter().chain(channels).map(|(_, id)| id).collect();
+        (queue, priority)
     }
 
-    async fn api_auth_test(&mut self) -> Result<super::client::AuthTestInfo, SlackError> {
+    async fn api_auth_test(&mut self) -> Result<AuthTestInfo, SlackError> {
         let Some(client) = self.client.clone() else {
             return Err(SlackError::Auth(AuthFailure::NotAuthed));
         };
         let r = client.auth_test().await;
-        match &r {
-            Ok(_) => self.note_ok(),
-            Err(SlackError::Auth(_)) => {
-                self.drop_content(Phase::SignedOut(SignedOutReason::SignInEnded))
-            }
-            Err(_) => {}
-        }
+        self.note_outcome(&r);
         r
     }
 
@@ -940,7 +1007,7 @@ impl SlackSource {
 
     /// `info` and the messages a conversation needs to be current.
     async fn load_conversation(&mut self, id: &str) -> Flow {
-        if let Flow::Abort = self.refresh_info(id).await {
+        if self.refresh_info(id).await.is_abort() {
             return Flow::Abort;
         }
         let Some(conv) = self.model.conversations.get(id) else {
@@ -951,9 +1018,7 @@ impl SlackSource {
             // First sight of a conversation Slack gives no cursor for: the
             // newest message becomes the local mark, so history is not unread.
             (ReadCursor::Local, _, None) => self.first_sight(id).await,
-            (_, Some(read), _) => {
-                self.fetch_history(id, Some(read), false).await
-            }
+            (_, Some(read), _) => self.fetch_history(id, Some(read), false).await,
             _ => self.fetch_history(id, None, false).await,
         }
     }
@@ -980,10 +1045,10 @@ impl SlackSource {
             .filter(|t| self.model.conversations.contains_key(&t.conversation))
             .map(|t| (t.conversation.clone(), t.thread_ts))
             .collect();
-        threads.sort_by(|a, b| b.1.cmp(&a.1));
+        threads.sort_by_key(|t| Reverse(t.1));
         threads.truncate(CATCH_UP_THREADS);
         for (conv, ts) in threads {
-            if matches!(self.poll_replies(&conv, ts, false).await, Flow::Abort) {
+            if self.poll_replies(&conv, ts, false).await.is_abort() {
                 return;
             }
         }
@@ -993,17 +1058,28 @@ impl SlackSource {
 
     fn tick_interval(&self) -> Duration {
         if self.on_battery {
-            self.cfg.timing.tick_battery
+            self.timing.tick_battery
         } else {
-            self.cfg.timing.tick_power
+            self.timing.tick_power
+        }
+    }
+
+    /// How long without a successful call before one `auth.test`. On battery a
+    /// tick is already a call every 120 s, so the heartbeat never fires between
+    /// ticks (a revoked sign-in is then seen within one tick).
+    fn heartbeat_interval(&self) -> Duration {
+        if self.on_battery {
+            self.timing.auth_heartbeat.max(self.timing.tick_battery)
+        } else {
+            self.timing.auth_heartbeat
         }
     }
 
     fn unread_interval(&self) -> Duration {
         if self.on_battery {
-            self.cfg.timing.unread_check_battery
+            self.timing.unread_check_battery
         } else {
-            self.cfg.timing.unread_check_power
+            self.timing.unread_check_power
         }
     }
 
@@ -1018,12 +1094,14 @@ impl SlackSource {
 
     async fn run_reconcile(&mut self, now: u64) {
         if now >= self.next_reconcile {
-            self.next_reconcile = now + ms(self.cfg.timing.reconcile_every);
+            self.next_reconcile = now + ms(self.timing.reconcile_every);
             self.next_unread_check = now + ms(self.unread_interval());
-            let ok = self.reconcile_membership().await && {
-                let hot = self.hot_set(RECONCILE_HOT);
-                self.read_hot(&hot).await && self.sweep(SWEEP_RECONCILE, &hot).await
-            } && self.refresh_unread().await;
+            let ok = self.reconcile_membership().await
+                && {
+                    let hot = self.hot_set(RECONCILE_HOT);
+                    self.read_hot(&hot).await && self.sweep(SWEEP_RECONCILE, &hot).await
+                }
+                && self.refresh_unread().await;
             self.finish_pass(ok);
         } else if now >= self.next_unread_check {
             self.next_unread_check = now + ms(self.unread_interval());
@@ -1052,24 +1130,21 @@ impl SlackSource {
     fn hot_set(&self, max: usize) -> Hot {
         let now = self.now_ts().secs();
         let me = self.model.me.as_ref();
-        let mut scored: Vec<(u64, Result<String, (String, Ts)>)> = Vec::new();
-        for c in self.model.conversations.values() {
-            if !c.informed {
-                continue;
-            }
+        // (latest activity, conversation, the thread's root when it is a thread)
+        let mut scored: Vec<(u64, String, Option<Ts>)> = Vec::new();
+        for c in self.model.conversations.values().filter(|c| c.informed) {
             let latest = c.latest_seen.map_or(0, Ts::secs);
-            let hot = if c.kind.is_dm() && now.saturating_sub(latest) <= DM_HOT_DAYS * DAY_SECS {
-                true
-            } else if c.unread > 0 {
-                true
-            } else {
+            let recent_dm = c.kind.is_dm() && now.saturating_sub(latest) <= DM_HOT_DAYS * DAY_SECS;
+            let involves_me = || {
                 c.recent.iter().any(|m| {
                     now.saturating_sub(m.ts.secs()) <= DAY_SECS
-                        && me.is_some_and(|me| m.user == me.user_id || rules::mentions_me(&m.text, me))
+                        && me.is_some_and(|me| {
+                            m.user == me.user_id || rules::mentions_me(&m.text, me)
+                        })
                 })
             };
-            if hot {
-                scored.push((latest, Ok(c.id.clone())));
+            if recent_dm || c.unread > 0 || involves_me() {
+                scored.push((latest, c.id.clone(), None));
             }
         }
         for t in &self.model.threads {
@@ -1078,16 +1153,16 @@ impl SlackSource {
                 && now.saturating_sub(active) <= DAY_SECS
                 && self.model.conversations.contains_key(&t.conversation)
             {
-                scored.push((active, Err((t.conversation.clone(), t.thread_ts))));
+                scored.push((active, t.conversation.clone(), Some(t.thread_ts)));
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|s| Reverse(s.0));
         scored.truncate(max);
         let mut hot = Hot::default();
-        for (_, item) in scored {
-            match item {
-                Ok(id) => hot.conversations.push(id),
-                Err(t) => hot.threads.push(t),
+        for (_, id, thread) in scored {
+            match thread {
+                None => hot.conversations.push(id),
+                Some(ts) => hot.threads.push((id, ts)),
             }
         }
         hot
@@ -1099,7 +1174,7 @@ impl SlackSource {
             if self.client.is_none() {
                 return false;
             }
-            if matches!(self.poll_history(id).await, Flow::Abort) {
+            if self.poll_history(id).await.is_abort() {
                 return false;
             }
         }
@@ -1107,7 +1182,7 @@ impl SlackSource {
             if self.client.is_none() {
                 return false;
             }
-            if matches!(self.poll_replies(conv, *ts, true).await, Flow::Abort) {
+            if self.poll_replies(conv, *ts, true).await.is_abort() {
                 return false;
             }
         }
@@ -1128,7 +1203,7 @@ impl SlackSource {
             if self.client.is_none() {
                 return false;
             }
-            if matches!(self.refresh_info(&id).await, Flow::Abort) {
+            if self.refresh_info(&id).await.is_abort() {
                 return false;
             }
         }
@@ -1157,7 +1232,7 @@ impl SlackSource {
             if self.client.is_none() {
                 return false;
             }
-            if matches!(self.poll_history(&id).await, Flow::Abort) {
+            if self.poll_history(&id).await.is_abort() {
                 return false;
             }
         }
@@ -1167,7 +1242,7 @@ impl SlackSource {
     async fn reconcile_membership(&mut self) -> bool {
         let listed = match self.list_conversations().await {
             Ok(l) => l,
-            Err(e) => return matches!(self.classify(&e), Flow::Continue),
+            Err(e) => return !self.classify(&e).is_abort(),
         };
         let mut seen = HashSet::new();
         let mut added = Vec::new();
@@ -1178,14 +1253,8 @@ impl SlackSource {
             }
             seen.insert(id.clone());
             if !self.model.conversations.contains_key(&id) {
-                let kind = kind_of(v);
-                let mut c = Conversation::new(&id, kind);
-                c.is_ext_shared = v["is_ext_shared"].as_bool().unwrap_or(false);
-                if kind == ConvKind::Im {
-                    c.peer = v["user"].as_str().map(str::to_owned);
-                } else {
-                    c.name = str_of(v, "name");
-                }
+                let mut c = Conversation::new(&id, kind_of(v));
+                apply_listing(&mut c, v);
                 c.local_mark = self.local_cursors.get(&id).copied();
                 self.model.conversations.insert(id.clone(), c);
                 added.push(id);
@@ -1193,7 +1262,7 @@ impl SlackSource {
         }
         self.model.conversations.retain(|id, _| seen.contains(id));
         for id in added {
-            if matches!(self.load_conversation(&id).await, Flow::Abort) {
+            if self.load_conversation(&id).await.is_abort() {
                 return false;
             }
         }
@@ -1204,7 +1273,10 @@ impl SlackSource {
 
     async fn refresh_info(&mut self, id: &str) -> Flow {
         match self
-            .api(SlackMethod::ConversationsInfo, &[("channel", id.to_owned())])
+            .api(
+                SlackMethod::ConversationsInfo,
+                &[("channel", id.to_owned())],
+            )
             .await
         {
             Ok(v) => {
@@ -1244,12 +1316,8 @@ impl SlackSource {
             .as_u64()
             .map(|n| n.min(u32::MAX as u64) as u32);
         c.informed = true;
-        if let Some(me) = self.model.me.clone() {
-            if let Some(c) = self.model.conversations.get_mut(id) {
-                let (u, m) = rules::counts(c, &me);
-                c.unread = u;
-                c.mentions = m;
-            }
+        if let Some(me) = &self.model.me {
+            rules::recount(c, me);
         }
     }
 
@@ -1326,70 +1394,81 @@ impl SlackSource {
 
     /// Put messages into the model: track threads, publish facts for what is new.
     fn ingest(&mut self, id: &str, msgs: Vec<Parsed>, emit: bool) {
-        let Some(me) = self.model.me.clone() else { return };
-        if !self.model.conversations.contains_key(id) {
-            self.model
-                .conversations
-                .insert(id.to_owned(), Conversation::new(id, ConvKind::Public));
-        }
+        let Some(me) = self.model.me.clone() else {
+            return;
+        };
+        self.model
+            .conversations
+            .entry(id.to_owned())
+            .or_insert_with(|| Conversation::new(id, ConvKind::Public));
         let mut fresh: Vec<(Ts, FactKind)> = Vec::new();
         for p in &msgs {
             let m = &p.msg;
-            let known = self
-                .model
-                .conversations
-                .get(id)
-                .is_some_and(|c| c.recent.iter().any(|x| x.ts == m.ts));
-            let mine = m.user == me.user_id;
-            let mentions = rules::mentions_me(&m.text, &me);
-            // Thread tracking: threads he started or replied in, and threads
-            // where he is mentioned.
-            if let Some(root) = m.thread_ts {
-                let is_parent = root == m.ts;
-                let replied = p.reply_users.iter().any(|u| *u == me.user_id);
-                if mine || (is_parent && replied) {
-                    let marker = p.latest_reply.unwrap_or(m.ts).max(m.ts);
-                    self.model.track_thread(id, root, true, false, marker);
-                }
-                if mentions && !mine {
-                    let marker = if is_parent {
-                        p.latest_reply.unwrap_or(m.ts).max(m.ts)
-                    } else {
-                        m.ts.prev()
-                    };
-                    self.model.track_thread(id, root, false, true, marker);
-                }
-                if let Some(t) = self.model.thread_mut(id, root) {
-                    if !is_parent {
-                        t.latest_reply = t.latest_reply.max(m.ts);
-                    } else if let Some(l) = p.latest_reply {
-                        t.latest_reply = t.latest_reply.max(l);
-                    }
-                }
-            }
-            if emit && !known && !mine {
-                let tracked = m
-                    .thread_ts
-                    .is_some_and(|t| m.ts != t && self.model.threads.iter().any(|x| x.conversation == id && x.thread_ts == t));
-                let kind = match self.model.conversations.get(id).map(|c| c.kind) {
-                    Some(k) if k.is_dm() => FactKind::Dm,
-                    _ if tracked => FactKind::ThreadReply,
-                    _ if mentions && !m.is_hidden_thread_reply() => FactKind::Mention,
-                    _ => FactKind::ChannelMessage,
-                };
-                fresh.push((m.ts, kind));
+            let known = self.model.conversations[id]
+                .recent
+                .iter()
+                .any(|x| x.ts == m.ts);
+            self.track_threads(id, p, &me);
+            if emit && !known && m.user != me.user_id {
+                fresh.push((m.ts, self.fact_kind(id, m, &me)));
             }
         }
         if let Some(c) = self.model.conversations.get_mut(id) {
             c.absorb(msgs.into_iter().map(|p| p.msg));
+            rules::recount(c, &me);
         }
         for (ts, kind) in fresh {
             self.facts.publish(id, kind, ts);
         }
-        if let Some(c) = self.model.conversations.get_mut(id) {
-            let (u, m) = rules::counts(c, &me);
-            c.unread = u;
-            c.mentions = m;
+    }
+
+    /// Track the threads he started or replied in, and those that mention him.
+    fn track_threads(&mut self, id: &str, p: &Parsed, me: &Me) {
+        let m = &p.msg;
+        let Some(root) = m.thread_ts else { return };
+        let mine = m.user == me.user_id;
+        let is_parent = root == m.ts;
+        let newest_hint = p.latest_reply.unwrap_or(m.ts).max(m.ts);
+        if mine || (is_parent && p.reply_users.contains(&me.user_id)) {
+            self.model.track_thread(id, root, true, false, newest_hint);
+        }
+        if !mine && rules::mentions_me(&m.text, me) {
+            let marker = if is_parent { newest_hint } else { m.ts.prev() };
+            self.model.track_thread(id, root, false, true, marker);
+        }
+        // `latest_reply` is the newest reply actually read. A parent's own
+        // `latest_reply` is only a hint and must not move it, or the reply it
+        // points at would never be asked for.
+        if !is_parent {
+            if let Some(t) = self.model.thread_mut(id, root) {
+                t.latest_reply = t.latest_reply.max(m.ts);
+            }
+        }
+    }
+
+    /// What a new message from someone else is, for the facts.
+    fn fact_kind(&self, id: &str, m: &Message, me: &Me) -> FactKind {
+        let in_dm = self
+            .model
+            .conversations
+            .get(id)
+            .is_some_and(|c| c.kind.is_dm());
+        let in_tracked_thread = m.thread_ts.is_some_and(|t| {
+            m.ts != t
+                && self
+                    .model
+                    .threads
+                    .iter()
+                    .any(|x| x.conversation == id && x.thread_ts == t)
+        });
+        if in_dm {
+            FactKind::Dm
+        } else if in_tracked_thread {
+            FactKind::ThreadReply
+        } else if rules::mentions_me(&m.text, me) && !m.is_hidden_thread_reply() {
+            FactKind::Mention
+        } else {
+            FactKind::ChannelMessage
         }
     }
 
@@ -1449,13 +1528,40 @@ impl SlackSource {
 
     /// Names for the people that rows and DM titles need, at most 30 a minute.
     async fn resolve_users(&mut self) {
-        let Some(me) = self.model.me.clone() else { return };
+        for id in self.unnamed_users() {
+            let now = self.clock.now_ms();
+            while self.user_calls.front().is_some_and(|t| now >= t + 60_000) {
+                self.user_calls.pop_front();
+            }
+            if self.user_calls.len() >= USERS_INFO_PER_MINUTE || self.client.is_none() {
+                break;
+            }
+            self.user_calls.push_back(now);
+            match self
+                .api(SlackMethod::UsersInfo, &[("user", id.clone())])
+                .await
+            {
+                Ok(v) => self.model.cache_user(&id, &display_name(&v["user"])),
+                Err(SlackError::UserNotFound) => self.model.cache_user(&id, "someone"),
+                Err(e) => {
+                    if self.classify(&e).is_abort() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The people unread rows, DM titles and tracked threads show, whose names
+    /// are not cached yet.
+    fn unnamed_users(&self) -> Vec<String> {
+        let Some(me) = &self.model.me else {
+            return Vec::new();
+        };
         let mut wanted: Vec<String> = Vec::new();
         for c in self.model.conversations.values().filter(|c| c.unread > 0) {
-            if let Some(p) = &c.peer {
-                wanted.push(p.clone());
-            }
-            wanted.extend(rules::unread_messages(c, &me).map(|m| m.user.clone()));
+            wanted.extend(c.peer.clone());
+            wanted.extend(rules::unread_messages(c, me).map(|m| m.user.clone()));
         }
         for t in &self.model.threads {
             if let Some(c) = self.model.conversations.get(&t.conversation) {
@@ -1469,38 +1575,7 @@ impl SlackSource {
         }
         let mut seen = HashSet::new();
         wanted.retain(|u| !u.is_empty() && !self.model.has_user(u) && seen.insert(u.clone()));
-        for id in wanted {
-            let now = self.clock.now_ms();
-            while self.user_calls.front().is_some_and(|t| now >= t + 60_000) {
-                self.user_calls.pop_front();
-            }
-            if self.user_calls.len() >= USERS_INFO_PER_MINUTE || self.client.is_none() {
-                break;
-            }
-            self.user_calls.push_back(now);
-            match self.api(SlackMethod::UsersInfo, &[("user", id.clone())]).await {
-                Ok(v) => {
-                    let u = &v["user"];
-                    let name = [
-                        u["profile"]["display_name"].as_str(),
-                        u["real_name"].as_str(),
-                        u["name"].as_str(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .find(|s| !s.is_empty())
-                    .unwrap_or("someone")
-                    .to_owned();
-                    self.model.cache_user(&id, &name);
-                }
-                Err(SlackError::UserNotFound) => self.model.cache_user(&id, "someone"),
-                Err(e) => {
-                    if matches!(self.classify(&e), Flow::Abort) {
-                        break;
-                    }
-                }
-            }
-        }
+        wanted
     }
 
     async fn load_emoji(&mut self) {
@@ -1518,22 +1593,31 @@ impl SlackSource {
 
     // ── calls, errors, state ───────────────────────────────────────────────
 
-    async fn api(&mut self, m: SlackMethod, params: &[(&str, String)]) -> Result<Value, SlackError> {
+    async fn api(
+        &mut self,
+        m: SlackMethod,
+        params: &[(&str, String)],
+    ) -> Result<Value, SlackError> {
         let Some(client) = self.client.clone() else {
             return Err(SlackError::Auth(AuthFailure::NotAuthed));
         };
         let r = client.call::<Value>(m, params).await;
-        match &r {
-            Ok(_) => self.note_ok(),
-            Err(SlackError::Auth(_)) => self.drop_content(Phase::SignedOut(SignedOutReason::SignInEnded)),
-            Err(_) => {}
-        }
+        self.note_outcome(&r);
         r
     }
 
-    fn note_ok(&mut self) {
-        self.last_user_ok = self.clock.now_ms();
-        self.progress.fetch_add(1, Ordering::Relaxed);
+    /// A success is a sign of life; a sign-in Slack refuses ends the session.
+    fn note_outcome<T>(&mut self, r: &Result<T, SlackError>) {
+        match r {
+            Ok(_) => {
+                self.last_user_ok = self.clock.now_ms();
+                self.progress.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(SlackError::Auth(_)) => {
+                self.drop_content(Phase::SignedOut(SignedOutReason::SignInEnded))
+            }
+            Err(_) => {}
+        }
     }
 
     fn blocked(&self, m: SlackMethod) -> bool {
@@ -1589,7 +1673,11 @@ impl SlackSource {
                     (FredSourceState::Stale, None)
                 } else if retry_at.is_some() {
                     (FredSourceState::RateLimited, retry_at)
-                } else if self.catch.as_ref().is_some_and(|c| !c.listed || c.priority_left > 0) {
+                } else if self
+                    .catch
+                    .as_ref()
+                    .is_some_and(|c| !c.listed || c.priority_left > 0)
+                {
                     (FredSourceState::CatchingUp, None)
                 } else {
                     (
@@ -1673,7 +1761,7 @@ impl SlackSource {
 
     /// Write the local file when it changed. Ids and timestamps only.
     fn persist(&mut self) {
-        let Some(path) = self.cfg.state_path.clone() else {
+        let Some(path) = self.state_path.clone() else {
             return;
         };
         let mut state = LocalState::of(&self.model);
@@ -1749,7 +1837,11 @@ fn parse_messages(v: &Value) -> Vec<Parsed> {
                         msg: Message::from_json(m)?,
                         reply_users: m["reply_users"]
                             .as_array()
-                            .map(|a| a.iter().filter_map(|u| u.as_str().map(str::to_owned)).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|u| u.as_str().map(str::to_owned))
+                                    .collect()
+                            })
                             .unwrap_or_default(),
                         latest_reply: m["latest_reply"].as_str().and_then(Ts::parse),
                     })
@@ -1759,8 +1851,34 @@ fn parse_messages(v: &Value) -> Vec<Parsed> {
         .unwrap_or_default()
 }
 
+/// The name to show for a `users.info` user: display name, real name, handle.
+fn display_name(u: &Value) -> String {
+    [
+        u["profile"]["display_name"].as_str(),
+        u["real_name"].as_str(),
+        u["name"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.is_empty())
+    .unwrap_or("someone")
+    .to_owned()
+}
+
 fn str_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_owned()
+}
+
+/// What `users.conversations` says about a conversation: kind, whether it is
+/// shared with another workspace, and its name (or, for a 1:1 DM, its peer).
+fn apply_listing(c: &mut Conversation, v: &Value) {
+    c.kind = kind_of(v);
+    c.is_ext_shared = v["is_ext_shared"].as_bool().unwrap_or(c.is_ext_shared);
+    if c.kind == ConvKind::Im {
+        c.peer = v["user"].as_str().map(str::to_owned);
+    } else if let Some(n) = v["name"].as_str() {
+        c.name = n.to_owned();
+    }
 }
 
 fn kind_of(v: &Value) -> ConvKind {
