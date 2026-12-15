@@ -91,7 +91,7 @@ def did_receive_violations(source):
         return ["no didReceive response handler in PushAppDelegate.swift"]
     body = _balanced(src, m.end() - 1, "{", "}") or ""
     violations = []
-    if not re.search(r"\.tap\(\s*payload\s*\)", body):
+    if not re.search(r"\.tap\(\s*payload\s*(,\s*action:\s*\w+\s*)?\)", body):
         violations.append("didReceive does not call .tap(payload)")
     if re.search(r"\.tapped\b", body):
         violations.append("didReceive touches .tapped")

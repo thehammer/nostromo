@@ -629,7 +629,9 @@ SEND_STATE = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "Nostro
 # (`ActGrantCopy.alert(...)` is words, not a presentation).
 PRESENTATION = re.compile(r"\.(sheet|popover|photosPicker|fullScreenCover|confirmationDialog|inspector)\(|"
                           r"(?<![\w])\.(alert)\(")
-BOUND_NAME = re.compile(r"\b(?:isPresented|item)\s*:\s*\$([A-Za-z_]\w*)")
+# The bound state, DOTTED when it is (`$session.denyRequest`): registering `session.securingNotice` must not
+# satisfy a sheet bound to `session.denyRequest`.
+BOUND_NAME = re.compile(r"\b(?:isPresented|item)\s*:\s*\$([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
 VIEW_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final)\s+)*(?:struct|class)\s+(\w+)[^{\n]*:"
                        r"[^{\n]*\b(?:View|UIViewRepresentable)\b", re.M)
 # The one presentation in the tree that is not a cover to register: the approval card's own paged
@@ -1259,6 +1261,7 @@ PROMPT_FACTS = (
     ("pairingConfirmation", r"session\.pendingLink\s*!=\s*nil"),
     ("decisionSheet", r"decisionSheetUp"),
     ("pushItemTapped", r"session\.push\?\.tapped\s*!=\s*nil"),
+    ("denySheet", r"session\.denyRequest\s*!=\s*nil"),
 )
 
 
@@ -1797,6 +1800,28 @@ class AppCoverBitesTests(unittest.TestCase):
         self.assertTrue(any("ScreenshotOfferSheetHost" in v and "offers.offer.isChoosing" in v for v in violations), violations)
         self.assertTrue(offer_root_violations(mutated))
 
+    def test_REQUIRED_MUTATION_bites_when_the_deny_sheets_registration_is_removed(self):
+        # The Deny sheet is bound to a DOTTED state (`$session.denyRequest`); the sibling registration
+        # `.appCover(session.securingNotice != nil)` must not satisfy it by sharing the `session` prefix.
+        self.assertIn("$session.denyRequest", _read(APP_FILE))
+        mutated = self.removed(APP_FILE, "session.denyRequest != nil")
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(any("session.denyRequest" in v for v in violations), violations)
+
+    def test_bites_on_an_unregistered_sheet_bound_to_a_dotted_state_next_to_a_registered_sibling(self):
+        mutated = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                         '.sheet(item: $session.somethingElse) { _ in Text("x") }\n        .fullScreenCover(isPresented:')
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(any("session.somethingElse" in v for v in violations), violations)
+        registered = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                            '.sheet(item: $session.somethingElse) { _ in Text("x") }\n'
+                            '        .appCover(session.somethingElse != nil)\n        .fullScreenCover(isPresented:')
+        self.assertEqual(app_cover_violations(self.files(**{"NostromoApp.swift": registered})), [])
+
+    def test_the_bound_name_is_the_dotted_state(self):
+        self.assertEqual(BOUND_NAME.search("item: $session.denyRequest) { r in").group(1), "session.denyRequest")
+        self.assertEqual(BOUND_NAME.search("isPresented: $showSettings)").group(1), "showSettings")
+
     def test_the_scope_reaches_the_views_an_in_scope_modifier_names(self):
         types = {t for _f, t, _s, _e in app_cover_scope(self.files())}
         for needed in ("ScreenshotOfferPresenter", "ScreenshotOfferSheetHost", "ScreenshotHandoffWatcher"):
@@ -2141,8 +2166,8 @@ class ScreenshotPromptBitesTests(unittest.TestCase):
             self.assertTrue(any(label in v for v in screenshot_prompt_violations(mutated)), label)
         mutated = mutate_re(APP_FILE, r"ScreenCaptureEligibility\.promptUp\(", "ScreenCaptureEligibility.other(")
         self.assertTrue(screenshot_prompt_violations(mutated))
-        self.assertTrue(screenshot_prompt_violations(real.replace("pushItemTapped: session.push?.tapped != nil)",
-                                                                  "pushItemTapped: session.push?.tapped != nil, extra: true)")))
+        self.assertTrue(screenshot_prompt_violations(real.replace("denySheet: session.denyRequest != nil)",
+                                                                  "denySheet: session.denyRequest != nil, extra: true)")))
 
 
 class ScreenshotFollowupBitesTests(unittest.TestCase):
