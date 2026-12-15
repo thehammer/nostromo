@@ -498,6 +498,16 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// The activity facts, only while they describe the PR's current state
+    /// (read at the same `updated_at`).  Older facts may say "no" about a PR
+    /// the author has since answered, so they are never trusted.
+    pub fn fresh_activity(&self) -> Option<&ActivityFacts> {
+        match (&self.activity_updated_at, &self.updated_at) {
+            (Some(read_at), Some(now)) if read_at == now => self.activity.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Record a PR discovered by a search, if it isn't in the ledger already.
     ///
     /// First discovery wins for the descriptive fields *and* for `seq`, so a PR
@@ -568,7 +578,7 @@ pub fn classify_bucket(c: &Candidate, me: &str) -> Option<(&'static str, bool)> 
     //    changes and the author has since responded.
     let qualifies_b3 = c.my_review.as_ref().is_some_and(|(state, submitted_at)| {
         state == "CHANGES_REQUESTED"
-            && match &c.activity {
+            && match c.fresh_activity() {
                 Some(facts) => facts.author_responded,
                 // No facts: unknown is shown.
                 None => has_new_activity(submitted_at.as_deref(), c.updated_at.as_deref()),
@@ -599,11 +609,19 @@ pub fn classify(
     let (bucket, _) = classify_bucket(c, me)?;
     // Without facts only a `changes_req` row has "responded" (the coarse rule
     // put it there).
-    let author_responded = match &c.activity {
-        Some(facts) => facts.author_responded,
-        None => bucket == "changes_req",
-    };
-    let others_reviewed = c.activity.as_ref().is_some_and(|f| f.others_reviewed);
+    // Outside `changes_req` (and a bot PR we asked changes on) nothing
+    // "responded": facts carried between polls can sit on a row that moved to
+    // `requested`.
+    let asked_changes = c
+        .my_review
+        .as_ref()
+        .is_some_and(|(state, _)| state == "CHANGES_REQUESTED");
+    let author_responded = (bucket == "changes_req" || (bucket == "dependabot" && asked_changes))
+        && match c.fresh_activity() {
+            Some(facts) => facts.author_responded,
+            None => true,
+        };
+    let others_reviewed = c.fresh_activity().is_some_and(|f| f.others_reviewed);
 
     // Approval suppression, applied last.  An unresolved (empty) head_sha never
     // matches a recorded entry.
@@ -1443,10 +1461,11 @@ impl PerriQueueNativeSource {
                     }
 
                     // The activity read: once per changed `updated_at`, within the
-                    // poll's budget.  A failed or skipped read keeps whatever
-                    // facts the candidate already had.
+                    // poll's budget.  A failed or skipped read clears the facts
+                    // (older ones may say "no"), so the coarse rule shows the row.
                     let (set_activity, activity) = match (cached_activity, &item.updated_at) {
-                        (Some(_), _) | (None, None) => (false, None),
+                        (Some(_), _) => (false, None),
+                        (None, None) => (true, None),
                         (None, Some(stamp)) => {
                             let allowed = activity_budget
                                 .try_update(
@@ -1458,10 +1477,10 @@ impl PerriQueueNativeSource {
                             if allowed {
                                 match fetch_activity(&client, &repo, item.number, &me).await {
                                     Some(facts) => (true, Some((facts, stamp.clone()))),
-                                    None => (false, None),
+                                    None => (true, None),
                                 }
                             } else {
-                                (false, None)
+                                (true, None)
                             }
                         }
                     };

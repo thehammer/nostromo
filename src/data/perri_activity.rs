@@ -26,12 +26,11 @@ pub const PR_ACTIVITY_QUERY: &str = r#"query PrActivity($owner: String!, $name: 
       reviews(last: 100) {
         nodes { state submittedAt author { login __typename } commit { oid } }
       }
-      timelineItems(last: 100, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+      timelineItems(last: 100, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, HEAD_REF_FORCE_PUSHED_EVENT]) {
         nodes {
           __typename
           ... on IssueComment { author { login __typename } createdAt }
           ... on PullRequestReview { author { login __typename } submittedAt }
-          ... on PullRequestCommit { commit { committedDate author { user { login } } } }
           ... on HeadRefForcePushedEvent { actor { login __typename } createdAt }
         }
       }
@@ -62,7 +61,6 @@ pub struct ActivityFacts {
 pub enum TimelineKind {
     IssueComment,
     Review,
-    Commit,
     ForcePush,
 }
 
@@ -95,7 +93,10 @@ fn epoch(ts: &str) -> Option<i64> {
 impl ActivityFacts {
     /// Derive the facts.  `me` is the operator, `author` the PR's author, and
     /// `head_oid` the PR's current head commit.  With no review by `me` both
-    /// answers are false.
+    /// answers are false.  Comparisons are strict (`>`): a comment in the same
+    /// second as the review does not count; a push in that second is still
+    /// caught by the head check.  Comments are judged by `createdAt` only, so
+    /// an edit of an old comment never counts.
     pub fn compute(
         timeline: &[TimelineEvent],
         reviews: &[ReviewEntry],
@@ -171,7 +172,7 @@ pub async fn fetch_activity(
     parse_activity(&body, me)
 }
 
-fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
+pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
     let parsed: GqlResponse = serde_json::from_str(body)
         .map_err(|_| debug!("perri activity: unparseable"))
         .ok()?;
@@ -209,6 +210,18 @@ fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
         .filter_map(timeline_event)
         .collect();
 
+    // The reviews window is the last 100 entries, and every reply in a review
+    // thread counts as one.  The read only runs once the reviews API said we
+    // requested changes, so finding no review of ours means the window missed
+    // it: the facts are unknown, never "no activity".
+    if !reviews
+        .iter()
+        .any(|r| logins_match(&r.author, me) && r.submitted_at.as_deref().and_then(epoch).is_some())
+    {
+        debug!("perri activity: no review by the operator in the window");
+        return None;
+    }
+
     Some(ActivityFacts::compute(
         &timeline,
         &reviews,
@@ -234,14 +247,6 @@ fn timeline_event(n: GqlTimelineNode) -> Option<TimelineEvent> {
             n.author.as_ref().map(actor_login),
             n.submitted_at,
         ),
-        "PullRequestCommit" => {
-            let c = n.commit?;
-            (
-                TimelineKind::Commit,
-                c.author.and_then(|a| a.user).map(|u| u.login),
-                c.committed_date,
-            )
-        }
         "HeadRefForcePushedEvent" => (
             TimelineKind::ForcePush,
             n.actor.as_ref().map(actor_login),
@@ -338,26 +343,4 @@ struct GqlTimelineNode {
     created_at: Option<String>,
     #[serde(default, rename = "submittedAt")]
     submitted_at: Option<String>,
-    #[serde(default)]
-    commit: Option<GqlTimelineCommit>,
-}
-
-#[derive(Deserialize)]
-struct GqlTimelineCommit {
-    #[serde(default, rename = "committedDate")]
-    committed_date: Option<String>,
-    #[serde(default)]
-    author: Option<GqlGitActor>,
-}
-
-#[derive(Deserialize)]
-struct GqlGitActor {
-    #[serde(default)]
-    user: Option<GqlUser>,
-}
-
-#[derive(Deserialize)]
-struct GqlUser {
-    #[serde(default)]
-    login: String,
 }

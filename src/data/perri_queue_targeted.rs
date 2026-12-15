@@ -470,6 +470,9 @@ fn apply_leave_buckets_12(
     c.in_requested = false;
     c.in_needs_review = false;
     c.my_review = Some(("CHANGES_REQUESTED".to_owned(), Some(submitted_at.clone())));
+    // A new review of mine starts "author responded since my review" over.
+    c.activity = None;
+    c.activity_updated_at = None;
 
     caches.review_state_cache.insert(
         key.clone(),
@@ -769,22 +772,25 @@ pub(crate) fn upsert_from_probe(
     });
 
     // Activity facts: a head that differs from the one our last review was made
-    // on is new commits, so the author responded — no timeline read needed.
-    // Anything else keeps the cached facts.
-    let (mut activity, activity_updated_at) = match caches.candidates.get(&key) {
-        Some(existing) => (
+    // on is new commits, so the author responded: no timeline read needed.  A
+    // new review by the operator resets "author responded since my review", so
+    // the cached facts are dropped.  Facts read at an older `updated_at` are
+    // never trusted by the classifier (see `Candidate::fresh_activity`).
+    let (mut activity, mut activity_updated_at) = match caches.candidates.get(&key) {
+        Some(existing) if existing.my_review == probed.my_review => (
             existing.activity.clone(),
             existing.activity_updated_at.clone(),
         ),
-        None => (None, None),
+        _ => (None, None),
     };
     let new_commits = !probed.my_review_commit.is_empty()
         && !probed.head_sha.is_empty()
         && probed.head_sha != probed.my_review_commit;
-    if new_commits && !activity.as_ref().is_some_and(|f| f.author_responded) {
+    if new_commits {
         let mut facts = activity.unwrap_or_default();
         facts.author_responded = true;
         activity = Some(facts);
+        activity_updated_at = Some(probed.updated_at.clone());
     }
 
     caches.candidates.insert(

@@ -28,7 +28,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use nostromo::config::Config;
 use nostromo::data::github_client::GithubClient;
 use nostromo::data::perri_activity::{
-    ActivityFacts, ReviewEntry, TimelineEvent, TimelineKind, PR_ACTIVITY_QUERY,
+    parse_activity, ActivityFacts, ReviewEntry, TimelineEvent, TimelineKind, PR_ACTIVITY_QUERY,
 };
 use nostromo::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
@@ -222,15 +222,6 @@ fn activity_facts_table() {
         },
         // (f) pushing.
         Case {
-            label: "(f) the author's commit appears on the timeline",
-            timeline: vec![event(Commit, AUTHOR, AFTER)],
-            reviews: vec![my_review()],
-            head: HEAD,
-            author: AUTHOR,
-            author_responded: true,
-            others_reviewed: false,
-        },
-        Case {
             label: "(f) the head moved past the commit the review was made on",
             timeline: vec![],
             reviews: vec![my_review()],
@@ -300,7 +291,6 @@ fn activity_facts_table() {
             label: "(j) author activity before the review",
             timeline: vec![
                 event(IssueComment, AUTHOR, BEFORE),
-                event(Commit, AUTHOR, BEFORE),
                 event(ForcePush, AUTHOR, BEFORE),
                 event(Review, AUTHOR, BEFORE),
             ],
@@ -405,10 +395,7 @@ fn without_a_review_by_the_operator_nothing_responded_and_no_baseline() {
     use TimelineKind::*;
 
     let facts = compute(
-        &[
-            event(IssueComment, AUTHOR, AFTER),
-            event(Commit, AUTHOR, AFTER),
-        ],
+        &[event(IssueComment, AUTHOR, AFTER)],
         &[review("APPROVED", "bob", AFTER, HEAD)],
         "sha-newer",
         AUTHOR,
@@ -420,6 +407,109 @@ fn without_a_review_by_the_operator_nothing_responded_and_no_baseline() {
     let empty = compute(&[], &[], HEAD, AUTHOR);
     assert_eq!(empty.my_last_review, None);
     assert!(!empty.author_responded && !empty.others_reviewed);
+}
+
+/// Nit: the comparison is strict.  An author comment in the very second of the
+/// review does not count; a push in that second still does (head check).
+#[test]
+fn a_comment_in_the_same_second_as_the_review_does_not_count_but_a_push_does() {
+    use TimelineKind::*;
+
+    let same_second = compute(
+        &[event(IssueComment, AUTHOR, REVIEWED)],
+        &[my_review()],
+        HEAD,
+        AUTHOR,
+    );
+    assert!(!same_second.author_responded, "{same_second:?}");
+
+    let pushed = compute(&[], &[my_review()], "sha-newer", AUTHOR);
+    assert!(pushed.author_responded, "{pushed:?}");
+}
+
+/// Item 5: a bot never counts for `others_reviewed`, for reviews as for comments.
+#[test]
+fn a_bot_review_after_mine_is_not_others_reviewed() {
+    let facts = compute(
+        &[],
+        &[
+            my_review(),
+            bot_review("COMMENTED", "review-bot", AFTER, HEAD),
+        ],
+        HEAD,
+        AUTHOR,
+    );
+    assert!(!facts.others_reviewed, "{facts:?}");
+    assert!(!facts.author_responded, "{facts:?}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// parse_activity: what a GraphQL answer means
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Item 3: the reviews window is the last 100 entries, and thread replies
+/// count as reviews.  When the operator's review fell out of it the facts are
+/// unknown (`None`, so the row is shown), not "nothing happened".
+#[test]
+fn an_operator_review_outside_the_reviews_window_means_unknown_facts() {
+    let replies: Vec<Value> = (0..100)
+        .map(|_| gql_review(AUTHOR, "User", "COMMENTED", AFTER))
+        .collect();
+    let body = activity_answer(
+        (AUTHOR, "User"),
+        replies,
+        vec![gql_comment(AUTHOR, "User", AFTER)],
+    )
+    .to_string();
+
+    assert_eq!(parse_activity(&body, ME), None);
+}
+
+#[test]
+fn an_operator_review_inside_the_window_gives_facts() {
+    let body = activity_answer(
+        (AUTHOR, "User"),
+        vec![gql_my_review()],
+        vec![gql_comment(ME, "User", AFTER)],
+    )
+    .to_string();
+
+    let facts = parse_activity(&body, ME).expect("facts");
+    assert!(
+        !facts.author_responded && !facts.others_reviewed,
+        "{facts:?}"
+    );
+    assert!(facts.my_last_review.is_some());
+}
+
+/// Item 4: an edit of an old comment is not a response.  Only `createdAt` is
+/// read, and the query never asks for `updatedAt`.
+#[test]
+fn an_edited_old_comment_does_not_count() {
+    let edited = json!({
+        "__typename": "IssueComment", "author": gql_actor(AUTHOR, "User"),
+        "createdAt": BEFORE, "updatedAt": AFTER
+    });
+    let body = activity_answer((AUTHOR, "User"), vec![gql_my_review()], vec![edited]).to_string();
+
+    let facts = parse_activity(&body, ME).expect("facts");
+    assert!(!facts.author_responded, "{facts:?}");
+}
+
+#[test]
+fn activity_query_never_asks_for_updated_at() {
+    assert!(
+        !PR_ACTIVITY_QUERY.contains("updatedAt"),
+        "{PR_ACTIVITY_QUERY}"
+    );
+}
+
+/// The timeline's commit dates are git dates (skew-prone); the head check is
+/// the push signal, so the query no longer asks for them.
+#[test]
+fn activity_query_does_not_read_timeline_commits() {
+    assert!(!PR_ACTIVITY_QUERY.contains("PULL_REQUEST_COMMIT"));
+    assert!(!PR_ACTIVITY_QUERY.contains("committedDate"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1099,4 +1189,215 @@ async fn a_candidate_failing_the_thirty_second_gate_costs_no_activity_request() 
     assert!(reads[0].contains("\"number\":2"), "{reads:?}");
     assert!(find(&items, 1).is_none(), "got {items:?}");
     assert!(find(&items, 2).is_some(), "got {items:?}");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Perri round 1: an error never hides a row
+// ═════════════════════════════════════════════════════════════════════════════
+
+const LATER: &str = "2026-06-07T12:30:00Z";
+
+/// Poll 1 reads "only the operator commented" at `updated_at` 12:00; the poll
+/// then moves to 12:30 with the fake GitHub as given by `second`.
+async fn poll_then_author_replies(
+    server: &MockServer,
+    h: &mut Harness,
+    head_after: &str,
+    second: impl FnOnce(&MockServer) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>,
+) -> Vec<PrQueueItem> {
+    mount_searches(server, vec![], vec![], vec![reviewed_pr(42, AUTHOR)]).await;
+    mount_rest_for_all_prs(server).await;
+    mount_activity_any(
+        server,
+        activity_answer(
+            (AUTHOR, "User"),
+            vec![gql_my_review()],
+            vec![gql_comment(ME, "User", AFTER)],
+        ),
+    )
+    .await;
+    let first = h.fetch().await.items;
+    assert!(find(&first, 42).is_none(), "poll 1 sees only the operator");
+
+    server.reset().await;
+    mount_searches(server, vec![], vec![], vec![search_item(42, AUTHOR, LATER)]).await;
+    mount_rest_for_all_prs(server).await;
+    if head_after != HEAD {
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/repos/example-org/app/pulls/\d+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"head": {"sha": head_after}, "state": "open", "merged_at": null}),
+            ))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+    second(server).await;
+    h.fetch().await.items
+}
+
+async fn mount_activity_failing(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("PrActivity"))
+        .respond_with(ResponseTemplate::new(502))
+        .mount(server)
+        .await;
+}
+
+/// Item 1 repro: facts read at an older `updated_at` said "no"; the author
+/// replied; the new read fails.  The row must be shown.
+#[tokio::test]
+async fn a_failed_read_after_stale_no_facts_shows_the_row() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+
+    let items = poll_then_author_replies(&server, &mut h, HEAD, |s| {
+        Box::pin(mount_activity_failing(s))
+    })
+    .await;
+
+    let row = find(&items, 42).unwrap_or_else(|| panic!("row expected; got {items:?}"));
+    assert_eq!(row.bucket, "changes_req");
+    assert!(row.new_activity, "{row:?}");
+}
+
+/// The same with a head that moved since the stale facts were read.
+#[tokio::test]
+async fn a_failed_read_after_stale_facts_with_a_changed_head_shows_the_row() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+
+    let items = poll_then_author_replies(&server, &mut h, "sha-new", |s| {
+        Box::pin(mount_activity_failing(s))
+    })
+    .await;
+
+    assert!(find(&items, 42).is_some(), "got {items:?}");
+}
+
+/// Over budget with stale facts: 42 has stale "no" facts, 20 other PRs use the
+/// whole budget first, so 42's read never happens.  42 must still be shown.
+#[tokio::test]
+async fn an_over_budget_pr_with_stale_no_facts_is_shown() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    mount_searches(&server, vec![], vec![], vec![reviewed_pr(42, AUTHOR)]).await;
+    mount_rest_for_all_prs(&server).await;
+    mount_activity_any(
+        &server,
+        activity_answer(
+            (AUTHOR, "User"),
+            vec![gql_my_review()],
+            vec![gql_comment(ME, "User", AFTER)],
+        ),
+    )
+    .await;
+    assert!(find(&h.fetch().await.items, 42).is_none());
+
+    server.reset().await;
+    let mut reviewed = vec![search_item(42, AUTHOR, LATER)];
+    reviewed.extend(
+        (100..100 + MAX_ACTIVITY_READS_PER_POLL as u64).map(|n| search_item(n, AUTHOR, LATER)),
+    );
+    mount_searches(&server, vec![], vec![], reviewed).await;
+    // 42's review lookup is slow, so the others take the whole budget first.
+    Mock::given(method("GET"))
+        .and(path("/repos/example-org/app/pulls/42/reviews"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1500))
+                .set_body_json(json!([
+                    {"state": "CHANGES_REQUESTED", "submitted_at": REVIEWED, "user": {"login": ME}}
+                ])),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_rest_for_all_prs(&server).await;
+    mount_activity_any(
+        &server,
+        activity_answer(
+            (AUTHOR, "User"),
+            vec![gql_my_review()],
+            vec![gql_comment(ME, "User", AFTER)],
+        ),
+    )
+    .await;
+
+    let items = h.fetch().await.items;
+
+    assert_eq!(
+        activity_requests(&server).await.len(),
+        MAX_ACTIVITY_READS_PER_POLL,
+        "the budget was spent, 42 not among the reads"
+    );
+    assert!(
+        find(&items, 42).is_some(),
+        "over budget means unknown, and unknown is shown; got {items:?}"
+    );
+}
+
+/// Item 3 at poll level: the answer has no review by the operator (outside the
+/// window), so the row is shown.
+#[tokio::test]
+async fn an_activity_answer_without_the_operators_review_shows_the_row() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    mount_searches(&server, vec![], vec![], vec![reviewed_pr(42, AUTHOR)]).await;
+    mount_rest_for_all_prs(&server).await;
+    mount_activity_any(
+        &server,
+        activity_answer(
+            (AUTHOR, "User"),
+            (0..100)
+                .map(|_| gql_review(AUTHOR, "User", "COMMENTED", AFTER))
+                .collect(),
+            vec![gql_comment(AUTHOR, "User", AFTER)],
+        ),
+    )
+    .await;
+
+    let items = h.fetch().await.items;
+
+    assert!(find(&items, 42).is_some(), "got {items:?}");
+}
+
+/// Nit: facts carried between polls must not light the star on a row that
+/// moved to `requested`.
+#[tokio::test]
+async fn carried_facts_never_set_author_responded_outside_changes_req() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    mount_searches(&server, vec![], vec![], vec![reviewed_pr(42, AUTHOR)]).await;
+    mount_rest_for_all_prs(&server).await;
+    mount_activity_any(
+        &server,
+        activity_answer(
+            (AUTHOR, "User"),
+            vec![gql_my_review()],
+            vec![gql_comment(AUTHOR, "User", AFTER)],
+        ),
+    )
+    .await;
+    let first = h.fetch().await.items;
+    assert!(find(&first, 42).is_some_and(|r| r.bucket == "changes_req"));
+
+    // The operator is asked to review again: the PR is in `requested`, same
+    // `updated_at`, so the carried facts are still "fresh".
+    server.reset().await;
+    mount_searches(
+        &server,
+        vec![reviewed_pr(42, AUTHOR)],
+        vec![],
+        vec![reviewed_pr(42, AUTHOR)],
+    )
+    .await;
+    mount_rest_for_all_prs(&server).await;
+
+    let second = h.fetch().await.items;
+
+    let row = find(&second, 42).unwrap_or_else(|| panic!("row expected; got {second:?}"));
+    assert_eq!(row.bucket, "requested");
+    assert!(!row.author_responded && !row.new_activity, "{row:?}");
 }

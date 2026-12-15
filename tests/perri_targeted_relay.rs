@@ -1936,9 +1936,10 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
         others_reviewed: true,
         my_last_review: None,
     });
-    earlier.activity_updated_at = Some("2026-06-07T12:01:00Z".to_owned());
+    earlier.activity_updated_at = Some("2026-06-07T12:01:30Z".to_owned());
     seed(&mut h.caches, earlier);
 
+    // `updated_at` has not moved since the facts were read (a CI event, say).
     let mut probe = Probe::new(42, "sha-1");
     probe.review_decision = None;
     probe.updated_at = "2026-06-07T12:01:30Z".to_owned();
@@ -1958,6 +1959,154 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
     assert!(items[0].author_responded, "{:?}", items[0]);
     assert!(items[0].others_reviewed, "{:?}", items[0]);
     assert_eq!(activity_reads(&server).await, 0);
+}
+
+/// Facts read at an older `updated_at` are not trusted: the probe moved
+/// `updated_at`, so the cached "author responded: false" no longer describes
+/// the PR, and the coarse rule (updated after the review) shows the row.
+#[tokio::test]
+async fn synchronize_with_a_moved_updated_at_does_not_trust_older_facts() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    let mut earlier = candidate(42, "sha-1");
+    earlier.in_needs_review = false;
+    earlier.my_review = Some((
+        "CHANGES_REQUESTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    earlier.activity = Some(ActivityFacts::default());
+    earlier.activity_updated_at = Some("2026-06-07T12:01:00Z".to_owned());
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-1");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T12:05:00Z".to_owned();
+    probe.reviews = vec![(
+        "CHANGES_REQUESTED".to_owned(),
+        "2026-06-07T12:00:00Z".to_owned(),
+        ME.to_owned(),
+    )];
+    probe.review_commit = Some("sha-1".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-1", "success").await;
+
+    h.apply(&ev("pr.synchronize").num(42)).await;
+
+    let items = h.items();
+    assert_eq!(bucket_of(&items, 42), Some("changes_req"), "got {items:?}");
+}
+
+/// The operator requests changes again at the current head: "author responded
+/// since my review" starts over.  The cached `author_responded: true` belongs
+/// to the old review and must go, so the row leaves at once, as the coarse
+/// rule did, and the relay and the poll agree.
+#[tokio::test]
+async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    let mut earlier = candidate(42, "sha-2");
+    earlier.in_needs_review = false;
+    earlier.my_review = Some((
+        "CHANGES_REQUESTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    earlier.activity = Some(ActivityFacts {
+        author_responded: true,
+        others_reviewed: false,
+        my_last_review: None,
+    });
+    earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
+    earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-2");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T12:20:10Z".to_owned();
+    probe.reviews = vec![
+        (
+            "CHANGES_REQUESTED".to_owned(),
+            "2026-06-07T12:00:00Z".to_owned(),
+            ME.to_owned(),
+        ),
+        (
+            "CHANGES_REQUESTED".to_owned(),
+            "2026-06-07T12:20:00Z".to_owned(),
+            ME.to_owned(),
+        ),
+    ];
+    probe.review_commit = Some("sha-2".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-2", "success").await;
+
+    h.apply(
+        &ev("pr.review_submitted")
+            .num(42)
+            .reviewer(ME)
+            .review_state("changes_requested")
+            .delivered(at(2026, 6, 7, 12, 20, 0)),
+    )
+    .await;
+
+    let items = h.items();
+    assert!(
+        items.is_empty(),
+        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
+    );
+    assert!(h.candidate(42).unwrap().activity.is_none());
+}
+
+/// Same, through a probe: the probe sees a newer review of mine at the current
+/// head, so "author responded since my review" starts over.  The cached `author_responded: true` belongs
+/// to the old review and must go, so the row leaves at once, as the coarse
+/// rule did, and the relay and the poll agree.
+#[tokio::test]
+async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts()
+{
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    let mut earlier = candidate(42, "sha-2");
+    earlier.in_needs_review = false;
+    earlier.my_review = Some((
+        "CHANGES_REQUESTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    earlier.activity = Some(ActivityFacts {
+        author_responded: true,
+        others_reviewed: false,
+        my_last_review: None,
+    });
+    earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
+    earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-2");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T12:20:10Z".to_owned();
+    probe.reviews = vec![
+        (
+            "CHANGES_REQUESTED".to_owned(),
+            "2026-06-07T12:00:00Z".to_owned(),
+            ME.to_owned(),
+        ),
+        (
+            "CHANGES_REQUESTED".to_owned(),
+            "2026-06-07T12:20:00Z".to_owned(),
+            ME.to_owned(),
+        ),
+    ];
+    probe.review_commit = Some("sha-2".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-2", "success").await;
+
+    h.apply(&ev("pr.review_requested").num(42).reviewer(ME))
+        .await;
+
+    let items = h.items();
+    assert!(
+        items.is_empty(),
+        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
+    );
+    assert!(h.candidate(42).unwrap().activity.is_none());
 }
 
 /// The cache-coherence footgun, pinned.

@@ -153,11 +153,19 @@ Each row also carries two booleans about what happened after the operator's last
 - `author_responded`: the PR author pushed new commits (a force-push included), commented, or
   replied in a review thread. The operator's own comments, other reviewers and bots that are not the
   author do not count.
-- `others_reviewed`: another human (not a bot, not the author) submitted a review.
+- `others_reviewed`: another human (not a bot, not the author) submitted a review. Bots do not
+  count, for reviews as for comments (the operator's noise rule).
+
+Comparisons are strict: an author comment in the same second as the operator's review does not
+count (a push in that second still does, through the head check). Editing an old comment does not
+count: only creation times are read.
 
 `new_activity` is deprecated and equals `author_responded`. A `changes_req` row appears only when the
-author responded. If the activity read fails or is over the per-poll budget (20 reads), the older
-"the PR was updated after the review" rule applies, so the row shows.
+author responded. If the activity read fails, is over the per-poll budget (20 reads), or does not
+find the operator's review in the last 100 reviews, the older "the PR was updated after the review"
+rule applies, so the row shows. Facts are trusted only while they were read at the PR's current
+`updated_at`. On a github-relay event the head commit is the push signal (no timeline read), and a
+new review by the operator drops the cached facts. Outside `changes_req` both fields are false.
 
 `needs_review` (and `dependabot`, for bot-authored PRs) also includes PRs the repo's own review
 rules say are still waiting on this user: a PR with a required-reviewers team rule that is unmet,
