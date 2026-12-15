@@ -137,6 +137,8 @@ time = "0.3"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 serde_yaml = "0.9"
 url = "2"
+# Zero Slack tokens on drop (already in the lock graph).
+zeroize = "1"
 # Huey news feeds (Atom/RSS)
 feed-rs = "2"
 unicode-normalization = "0.1.25"
