@@ -71,8 +71,10 @@ public enum ScreenCaptureEligibility {
     /// Whether a prompt the screen must not be photographed under is up: any ONE of these facts is
     /// enough. The app's call site passes every fact from live state (a policy rule keeps it so).
     public static func promptUp(unlocking: Bool, faceIDPromptUp: Bool, grantOffered: Bool,
-                                pairingConfirmation: Bool, decisionSheet: Bool, pushItemTapped: Bool) -> Bool {
+                                pairingConfirmation: Bool, decisionSheet: Bool, pushItemTapped: Bool,
+                                denySheet: Bool = false) -> Bool {
         unlocking || faceIDPromptUp || grantOffered || pairingConfirmation || decisionSheet || pushItemTapped
+            || denySheet
     }
 
     /// Whether THIS window answers a screenshot. The system's notification names no scene, and on an iPad

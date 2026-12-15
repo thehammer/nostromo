@@ -13,7 +13,8 @@
 //     an unknown host counts as work;
 //   - a `personal` host: on by default, a per-host switch turns it off.
 //
-// Decisions are enriched like the other kinds: read-only, ending " · answer on your Mac" (S8).
+// Decisions are enriched like the other kinds, ending " · answer on your Mac" (S8) unless the primary says
+// this device may answer (`may_answer`): the composer drops the suffix then (N1).
 
 import Foundation
 

@@ -7,7 +7,8 @@
 //     (`resolved`) or a Summary: the contract content, unchanged. There is no code path that
 //     produces a placeholder, an error or a spinner (W16-4);
 //   - a detail line: it becomes the body and the contract body moves to the subtitle; for a decision
-//     the body ends " · answer on your Mac" and the notification still has no choice actions (S8, B10).
+//     the body ends " · answer on your Mac" unless this device may answer it (`detail.mayAnswer`), and
+//     the extension never adds actions: the categories' own actions are the app's (`NotificationActions`).
 //
 // The text is what a repository's own people wrote, so it is flattened to one printable line first.
 
@@ -27,7 +28,7 @@ public struct NotificationContent: Equatable, Sendable {
 }
 
 public enum NotificationContentComposer {
-    /// What a decision's body ends with: the phone only reads it.
+    /// What a decision's body ends with when this device may not answer it: the phone only reads it.
     public static let decisionSuffix = " · answer on your Mac"
 
     public static func compose(contract: NotificationContent, payload: PushPayload,
@@ -38,7 +39,7 @@ public enum NotificationContentComposer {
         else { return contract }
         var out = contract
         out.subtitle = contract.body
-        out.body = payload.kind == .decision ? line + decisionSuffix : line
+        out.body = payload.kind == .decision && !detail.mayAnswer ? line + decisionSuffix : line
         return out
     }
 

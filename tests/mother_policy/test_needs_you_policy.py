@@ -19,6 +19,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MAC = os.path.join("macOS", "Nostromo")
 APP_STORE = os.path.join(MAC, "Data", "AppStore.swift")
 APP_DELEGATE = os.path.join(MAC, "AppDelegate.swift")
+# The phone's own local notices after a Deny (N1): plain text, no actions, no payload; built only there.
+IOS_DENY_NOTICE = os.path.join("iOS", "Nostromo", "Views", "DenyConfirmView.swift")
 BROKER_CLIENT = os.path.join(MAC, "Data", "MotherBrokerClient.swift")
 MOTHER_VIEW = os.path.join(MAC, "UI", "Views", "MotherView.swift")
 TERI_BINDINGS = os.path.join(MAC, "UI", "Views", "TeriBindings.swift")
@@ -246,7 +248,7 @@ class NeedsYouPolicyTests(unittest.TestCase):
         self.assertEqual(delegate_activation_problems(read(APP_DELEGATE)), [])
 
     def test_the_notification_content_is_built_only_in_the_kit_notifier(self):
-        self.assertEqual(mutable_content_files(), sorted([KIT_NOTIFIER, NOTIFICATION_SERVICE_EXTENSION]))
+        self.assertEqual(mutable_content_files(), sorted([KIT_NOTIFIER, NOTIFICATION_SERVICE_EXTENSION, IOS_DENY_NOTICE]))
 
     def test_only_the_notifier_the_delegate_and_the_app_store_import_user_notifications(self):
         allowed = {APP_DELEGATE, APP_STORE}

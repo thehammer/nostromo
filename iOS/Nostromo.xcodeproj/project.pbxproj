@@ -83,6 +83,7 @@
 		B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000203 /* PairLinkRoutingTests.swift */; };
 		B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000301 /* PushSheetEnvironmentTests.swift */; };
 		B10000000000000000000F12 /* WaitingOnYouTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F11 /* WaitingOnYouTests.swift */; };
+		B10000000000000000000F32 /* DenyConfirmViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F31 /* DenyConfirmViewTests.swift */; };
 		B20000000000000000000206 /* ContentCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000205 /* ContentCacheProtectionTests.swift */; };
 		B20000000000000000000222 /* HostedChatCacheProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */; };
 		B1000000000000000000E0A8 /* ScreenCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A7 /* ScreenCaptureTests.swift */; };
@@ -90,6 +91,7 @@
 		B10000000000000000000B02 /* PushAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B01 /* PushAppDelegate.swift */; };
 		B10000000000000000000B04 /* PushItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B03 /* PushItemView.swift */; };
 		B10000000000000000000F02 /* WaitingOnYouSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F01 /* WaitingOnYouSection.swift */; };
+		B10000000000000000000F22 /* DenyConfirmView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000F21 /* DenyConfirmView.swift */; };
 		B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B05 /* NotificationSettingsView.swift */; };
 		B10000000000000000000B08 /* SentNotificationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000B07 /* SentNotificationsView.swift */; };
 /* End PBXBuildFile section */
@@ -206,6 +208,7 @@
 		B20000000000000000000203 /* PairLinkRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairLinkRoutingTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000301 /* PushSheetEnvironmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushSheetEnvironmentTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000F11 /* WaitingOnYouTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingOnYouTests.swift; sourceTree = "<group>"; };
+		B10000000000000000000F31 /* DenyConfirmViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DenyConfirmViewTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000205 /* ContentCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCacheProtectionTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000221 /* HostedChatCacheProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedChatCacheProtectionTests.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0A7 /* ScreenCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureTests.swift; sourceTree = "<group>"; };
@@ -213,6 +216,7 @@
 		B10000000000000000000B01 /* PushAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushAppDelegate.swift; sourceTree = "<group>"; };
 		B10000000000000000000B03 /* PushItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PushItemView.swift; sourceTree = "<group>"; };
 		B10000000000000000000F01 /* WaitingOnYouSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingOnYouSection.swift; sourceTree = "<group>"; };
+		B10000000000000000000F21 /* DenyConfirmView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DenyConfirmView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B05 /* NotificationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationSettingsView.swift; sourceTree = "<group>"; };
 		B10000000000000000000B07 /* SentNotificationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SentNotificationsView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -292,6 +296,7 @@
 				B10000000000000000000B05 /* NotificationSettingsView.swift */,
 				B10000000000000000000B03 /* PushItemView.swift */,
 				B10000000000000000000F01 /* WaitingOnYouSection.swift */,
+				B10000000000000000000F21 /* DenyConfirmView.swift */,
 				B10000000000000000000A10 /* MissedUpdatesBanner.swift */,
 				B100000000000000000010F1 /* HostScopePicker.swift */,
 				B1000000000000000000C001 /* TranscriptBlocks.swift */,
@@ -381,6 +386,7 @@
 				B20000000000000000000203 /* PairLinkRoutingTests.swift */,
 				B20000000000000000000301 /* PushSheetEnvironmentTests.swift */,
 				B10000000000000000000F11 /* WaitingOnYouTests.swift */,
+				B10000000000000000000F31 /* DenyConfirmViewTests.swift */,
 				B20000000000000000000401 /* DescribedInterfacePaneViewTests.swift */,
 				B20000000000000000000201 /* KeychainCredentialStoreTests.swift */,
 				AC0000010000000000000003 /* NostromoSmokeTests.swift */,
@@ -575,6 +581,7 @@
 				B10000000000000000000B06 /* NotificationSettingsView.swift in Sources */,
 				B10000000000000000000B04 /* PushItemView.swift in Sources */,
 				B10000000000000000000F02 /* WaitingOnYouSection.swift in Sources */,
+				B10000000000000000000F22 /* DenyConfirmView.swift in Sources */,
 				B10000000000000000000B02 /* PushAppDelegate.swift in Sources */,
 				B10000000000000000000117 /* MergedQueueList.swift in Sources */,
 				B10000000000000000000115 /* DeviceSettingsView.swift in Sources */,
@@ -649,6 +656,7 @@
 				B20000000000000000000204 /* PairLinkRoutingTests.swift in Sources */,
 				B20000000000000000000302 /* PushSheetEnvironmentTests.swift in Sources */,
 				B10000000000000000000F12 /* WaitingOnYouTests.swift in Sources */,
+				B10000000000000000000F32 /* DenyConfirmViewTests.swift in Sources */,
 				B20000000000000000000402 /* DescribedInterfacePaneViewTests.swift in Sources */,
 				B20000000000000000000202 /* KeychainCredentialStoreTests.swift in Sources */,
 				AC0000010000000000000002 /* HostedHarnessTests.swift in Sources */,

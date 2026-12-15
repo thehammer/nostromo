@@ -570,6 +570,52 @@ public final class HostedChatActions: ObservableObject {
         return .started
     }
 
+    /// The operator pressed the Deny-only screen's one button: Deny for every card of `cards` (the cards that
+    /// screen drew), behind ONE fresh authentication (never the open Act session's). Each card is
+    /// signed on its own over `localDigest`, the digest of what was drawn, after the card is checked once more
+    /// against the store: one that ended, or is gone, is not signed and says why. Deny only: there is no
+    /// Allow counterpart, and a card of `cards` that is Deny-only is as deniable as any other.
+    @discardableResult
+    public func denyAll(cards: [ApprovalCardModel]) -> ApprovalStart {
+        guard canSend == .ok else { return .unavailable }
+        let open = cards.filter { $0.gate == .open }
+        guard !open.isEmpty else { return .unavailable }
+        let batch = open.filter { approvalProgress[$0.card.cardId]?.isInFlight != true }
+        guard !batch.isEmpty else { return .busy }
+        for card in batch { approvalProgress[card.card.cardId] = .authenticating }
+        Task { [weak self] in await self?.deny(batch: batch) }
+        return .started
+    }
+
+    /// A fresh authentication (never the open Act session's: a Deny from a notification always asks), a
+    /// signer for that context alone, one signature per card, then the context is dropped.
+    private func deny(batch: [ApprovalCardModel]) async {
+        func clearAll() { for card in batch { clearAuthenticating(card.card.cardId) } }
+        guard let context = await session.authenticateForAllow(reason: ActCopy.denyReason(host: host, count: batch.count)) else { clearAll(); return }
+        defer { context.invalidate() }
+        guard await session.waitUntilActive(), !retired else { clearAll(); return }
+        guard let signer = session.signer(with: context) else { clearAll(); return }
+        for card in batch { denyAfterAuthentication(card, signer: signer) }
+    }
+
+    private func denyAfterAuthentication(_ card: ApprovalCardModel, signer: any ActSigner) {
+        let id = card.card.cardId
+        if let end = approvalStallEnd?(id) {
+            approvalProgress[id] = clock.createdAtMs() >= card.card.deadlineAtMs ? .refused(.timedOut)
+                : (end == .approved ? .answeredElsewhere(by: host) : .refused(.notPending))
+            return
+        }
+        guard approvalSource?().cards.contains(where: { $0.cardId == id }) == true else {
+            approvalProgress[id] = .refused(.notPending)
+            return
+        }
+        if clock.createdAtMs() >= card.card.deadlineAtMs {
+            approvalProgress[id] = .refused(.timedOut)
+            return
+        }
+        signAndSend(card: card, answer: .deny, signer: signer)
+    }
+
     /// What the approval card's haptics watch: the current card's id, the cards already seen, whether the
     /// app is active and this phone's own answers. Ids and answer phases only; no request text.
     public func approvalFeedbackSnapshot(currentCardId: String?, seenCardIds: Set<String>,
