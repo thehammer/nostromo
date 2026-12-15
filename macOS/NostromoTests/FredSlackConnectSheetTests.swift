@@ -10,7 +10,7 @@ import NostromoKit
 // sign-in completion so a test can answer it as the daemon would. No window is shown, no network, no
 // Keychain. Tokens are the obvious fakes.
 
-final class FredSlackConnectSheetTests: XCTestCase {
+final class FredSlackConnectSheetTests: MouseQueueTestCase {
 
     private let userToken = "xoxp-FAKE-0000-user"
     private let appToken = "xapp-FAKE-0000-app"
@@ -32,7 +32,7 @@ final class FredSlackConnectSheetTests: XCTestCase {
     func testTheSheetNamesWhatFredCanAndCannotDoWithoutAnyWriteWords() {
         XCTAssertEqual(FredSlackConnectModel.title, "Connect Slack")
         XCTAssertEqual(FredSlackConnectModel.explanation,
-                       "Fred will be able to: read your channels, direct messages and threads; mark conversations read when you choose. Fred cannot post, react, upload or change anything else in Slack.")
+                       "Fred will be able to: read your channels, direct messages and threads; mark conversations read when you choose, if the app has that permission. Fred cannot post, react, upload or change anything else in Slack.")
         // The sheet never asks for a permission that writes.
         for word in ["chat:write", "reactions:write", "files:write", "write scope"] {
             XCTAssertFalse(FredSlackConnectModel.explanation.contains(word), word)
@@ -171,13 +171,60 @@ final class FredSlackConnectSheetTests: XCTestCase {
         }
     }
 
-    private let fake = Fake()
-    private var closed = 0
+    /// A clock the tests advance: `schedule` keeps what the sheet asked to run later.
+    private final class FakeClock {
+        var pending: [(seconds: TimeInterval, fire: () -> Void)] = []
+        func schedule(_ seconds: TimeInterval, _ fire: @escaping () -> Void) { pending.append((seconds, fire)) }
+        func fireAll() { let due = pending; pending = []; due.forEach { $0.fire() } }
+    }
 
-    private func makeSheet() -> FredSlackConnectController {
-        let c = FredSlackConnectController(actions: fake.actions)
+    private let fake = Fake()
+    private let clock = FakeClock()
+    private var closed = 0
+    private var windows: [NSWindow] = []
+
+    override func tearDown() {
+        for w in windows { w.contentView = nil; w.close() }
+        windows = []
+        super.tearDown()
+    }
+
+    /// The sheet's window parked offscreen, so an event can be "in" it.
+    private func makeSheet(voiceOver: Bool = false, actions: FredSlackActions? = nil) -> FredSlackConnectController {
+        let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false })
+        let c = FredSlackConnectController(actions: actions ?? fake.actions, gate: gate, schedule: clock.schedule)
         c.onClose = { [unowned self] in self.closed += 1 }
+        c.window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        c.window.orderFrontRegardless()
+        windows.append(c.window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         return c
+    }
+
+    /// A person clicks Connect (AppKit's `mouseDown` blocks until the mouse-up, so the event is stood in for).
+    private func personClicksConnect(_ c: FredSlackConnectController) {
+        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
+        c.connectButton.whileHandling(event) { c.connectButton.performClick(nil) }
+    }
+
+    /// A person presses Return with the sheet up.
+    private func personPressesReturn(_ c: FredSlackConnectController) {
+        let event = GestureFixtures.key(in: c.window, characters: "\r", keyCode: 36)
+        c.connectButton.whileHandling(event) { c.connectButton.performClick(nil) }
+    }
+
+    /// Another process presses Connect through Accessibility while a person's recent click is the current event.
+    private func pressThroughAccessibility(_ c: FredSlackConnectController) {
+        _ = NSApplication.shared
+        NSApp.postEvent(GestureFixtures.mouse(.leftMouseUp, in: c.window), atStart: true)
+        _ = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true)
+        _ = c.connectButton.accessibilityPerformPress()
+    }
+
+    /// Fill both fields and click Connect as a person.
+    private func connect(_ c: FredSlackConnectController, user: String? = nil, app: String = "") {
+        enter(c, user: user ?? userToken, app: app)
+        personClicksConnect(c)
     }
 
     private func enter(_ c: FredSlackConnectController, user: String, app: String = "") {
@@ -221,7 +268,7 @@ final class FredSlackConnectSheetTests: XCTestCase {
         let c = makeSheet()
         enter(c, user: "  \(userToken)\n", app: " \(appToken) ")
 
-        c.connectPressed()
+        personClicksConnect(c)
 
         XCTAssertEqual(fake.signIns.count, 1)
         XCTAssertEqual(fake.signIns.first?.user, userToken)
@@ -234,7 +281,7 @@ final class FredSlackConnectSheetTests: XCTestCase {
     func testPressingConnectWithNoAppTokenSendsNone() {
         let c = makeSheet()
         enter(c, user: userToken)
-        c.connectPressed()
+        personClicksConnect(c)
         XCTAssertEqual(fake.signIns.count, 1)
         XCTAssertNil(fake.signIns.first?.app)
     }
@@ -242,14 +289,14 @@ final class FredSlackConnectSheetTests: XCTestCase {
     func testPressingConnectDoesNothingWhileConnectIsNotOffered() {
         let c = makeSheet()
         enter(c, user: "not-a-token")
-        c.connectPressed()
+        personClicksConnect(c)
         XCTAssertTrue(fake.signIns.isEmpty)
     }
 
     func testASuccessEmptiesBothFieldsForgetsTheTokensAndClosesTheSheetOnce() throws {
         let c = makeSheet()
         enter(c, user: userToken, app: appToken)
-        c.connectPressed()
+        personClicksConnect(c)
 
         try XCTUnwrap(fake.signIns.first).done(ok())
 
@@ -273,11 +320,11 @@ final class FredSlackConnectSheetTests: XCTestCase {
         ]
         for reason in SlackRefusal.allCases {
             let local = Fake()
-            let c = FredSlackConnectController(actions: local.actions)
+            let c = makeSheet(actions: local.actions)
             var closes = 0
             c.onClose = { closes += 1 }
             enter(c, user: userToken, app: appToken)
-            c.connectPressed()
+            personClicksConnect(c)
 
             try XCTUnwrap(local.signIns.first).done(refused(reason))
 
@@ -294,13 +341,162 @@ final class FredSlackConnectSheetTests: XCTestCase {
     func testEditingAfterARefusalClearsTheMessage() throws {
         let c = makeSheet()
         enter(c, user: userToken)
-        c.connectPressed()
+        personClicksConnect(c)
         try XCTUnwrap(fake.signIns.first).done(refused(.authFailed))
         XCTAssertFalse(c.messageLabel.stringValue.isEmpty)
 
         enter(c, user: userToken + "x")
 
         XCTAssertTrue(c.messageLabel.isHidden || c.messageLabel.stringValue.isEmpty)
+    }
+
+    // MARK: - Only a person sends the tokens
+
+    func testAnAccessibilityPressWithVoiceOverOffSendsNothingEvenRightAfterAPersonsClick() {
+        let c = makeSheet(voiceOver: false)
+        enter(c, user: userToken, app: appToken)
+
+        pressThroughAccessibility(c)
+
+        XCTAssertTrue(fake.signIns.isEmpty, "no person gate on Connect: an Accessibility press sent the tokens")
+        XCTAssertFalse(c.model.isConnecting)
+        XCTAssertEqual(c.messageLabel.stringValue, FredSlackConnectModel.gateWords)
+    }
+
+    func testAnAccessibilityPressWithVoiceOverOnSendsTheTokens() {
+        let c = makeSheet(voiceOver: true)
+        enter(c, user: userToken, app: appToken)
+
+        pressThroughAccessibility(c)
+
+        XCTAssertEqual(fake.signIns.count, 1)
+    }
+
+    func testAPersonsClickOnConnectSendsTheTokens() {
+        let c = makeSheet()
+        connect(c, app: appToken)
+        XCTAssertEqual(fake.signIns.count, 1)
+        XCTAssertEqual(fake.signIns.first?.user, userToken)
+    }
+
+    func testAPersonsReturnKeySendsTheTokens() {
+        let c = makeSheet()
+        enter(c, user: userToken)
+        XCTAssertEqual(c.connectButton.keyEquivalent, "\r")
+        personPressesReturn(c)
+        XCTAssertEqual(fake.signIns.count, 1)
+    }
+
+    func testAProgrammaticClickSendsNothingEvenWhenAFreshClickIsCurrent() {
+        let c = makeSheet()
+        enter(c, user: userToken)
+        _ = NSApplication.shared
+        NSApp.postEvent(GestureFixtures.mouse(.leftMouseUp, in: c.window), atStart: true)
+        _ = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true)
+
+        c.connectButton.performClick(nil)
+
+        XCTAssertTrue(fake.signIns.isEmpty, "no person gate on Connect: a programmatic click sent the tokens")
+    }
+
+    func testAnAppControlClickSendsNothing() throws {
+        let c = makeSheet(voiceOver: true)
+        enter(c, user: userToken)
+        let marked = try GestureFixtures.marked(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        c.connectButton.whileHandling(marked) { c.connectButton.performClick(nil) }
+        XCTAssertTrue(fake.signIns.isEmpty)
+    }
+
+    func testARefusedPressDoesNotStopAPersonsNextClick() {
+        let c = makeSheet()
+        enter(c, user: userToken)
+        c.connectButton.performClick(nil)
+        XCTAssertTrue(fake.signIns.isEmpty)
+        personClicksConnect(c)
+        XCTAssertEqual(fake.signIns.count, 1)
+        XCTAssertNotEqual(c.messageLabel.stringValue, FredSlackConnectModel.gateWords)
+    }
+
+    // MARK: - Cancel and the wait
+
+    func testCancelIsDisabledWhileASignInIsOutAndDoesNothing() throws {
+        let c = makeSheet()
+        connect(c)
+
+        XCTAssertFalse(c.cancelButton.isEnabled, "Cancel enabled while connecting: a late ok would leave the daemon signed in")
+        c.cancelPressed()
+        XCTAssertEqual(closed, 0)
+
+        try XCTUnwrap(fake.signIns.first).done(ok())
+        XCTAssertEqual(closed, 1)
+    }
+
+    func testCancelIsBackAfterARefusal() throws {
+        let c = makeSheet()
+        connect(c)
+        try XCTUnwrap(fake.signIns.first).done(refused(.authFailed))
+        XCTAssertTrue(c.cancelButton.isEnabled)
+    }
+
+    func testWithNoAnswerInTimeTheSheetSaysItCouldNotTellAndOffersClose() throws {
+        let c = makeSheet()
+        connect(c, app: appToken)
+        XCTAssertEqual(clock.pending.map { $0.seconds }, [FredSlackConnectModel.answerTimeout])
+
+        clock.fireAll()
+
+        XCTAssertEqual(c.messageLabel.stringValue, "Couldn't tell whether Slack connected. Close this and check the Slack tab.")
+        XCTAssertTrue(c.spinner.isHidden)
+        XCTAssertEqual(c.cancelButton.title, "Close")
+        XCTAssertTrue(c.cancelButton.isEnabled)
+        XCTAssertFalse(c.connectButton.isEnabled, "no second request while the first may still land")
+
+        c.cancelPressed()
+        XCTAssertEqual(closed, 1)
+        XCTAssertEqual(c.userField.stringValue, "")
+        XCTAssertEqual(c.model.userToken, "")
+        // The answer arriving after Close changes nothing.
+        try XCTUnwrap(fake.signIns.first).done(ok())
+        XCTAssertEqual(closed, 1)
+    }
+
+    func testAnAnswerBeforeTheTimeoutMakesTheTimeoutDoNothing() throws {
+        let c = makeSheet()
+        connect(c)
+        try XCTUnwrap(fake.signIns.first).done(refused(.network))
+
+        clock.fireAll()
+
+        XCTAssertEqual(c.messageLabel.stringValue, FredSlackConnectModel.refusalWords(.network))
+        XCTAssertEqual(c.cancelButton.title, "Cancel")
+    }
+
+    func testALateOkAfterTheTimeoutStillClosesTheSheet() throws {
+        let c = makeSheet()
+        connect(c)
+        clock.fireAll()
+        try XCTUnwrap(fake.signIns.first).done(ok())
+        XCTAssertEqual(closed, 1)
+    }
+
+    // MARK: - After a refusal
+
+    func testClosingTheSheetAfterARefusalWipesTheTokensThatStayedForTheRetry() throws {
+        let c = makeSheet()
+        connect(c, app: appToken)
+        try XCTUnwrap(fake.signIns.first).done(refused(.authFailed))
+        XCTAssertEqual(c.userField.stringValue, userToken, "kept for a retry")
+
+        c.cancelPressed()
+
+        XCTAssertEqual(c.userField.stringValue, "")
+        XCTAssertEqual(c.appField.stringValue, "")
+        XCTAssertEqual(c.model.userToken, "")
+        XCTAssertEqual(c.model.appToken, "")
+    }
+
+    func testTheSheetWindowIsNotRestorable() {
+        XCTAssertFalse(makeSheet().window.isRestorable)
     }
 
     func testCancelClearsTheFieldsAndTheModelClosesAndSendsNothing() {
@@ -315,5 +511,40 @@ final class FredSlackConnectSheetTests: XCTestCase {
         XCTAssertEqual(c.model.appToken, "")
         XCTAssertEqual(closed, 1)
         XCTAssertTrue(fake.signIns.isEmpty, "cancel never sends")
+    }
+
+    // MARK: - Nothing logs the tokens
+
+    /// A source scan: the only evidence that no log call carries a token field would otherwise be reading
+    /// the code. Every Swift file that handles the tokens is checked line by line.
+    func testNoLoggingCallMentionsTheTokenFields() throws {
+        let root = URL(fileURLWithPath: #filePath)   // …/macOS/NostromoTests/FredSlackConnectSheetTests.swift
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        var files: [URL] = []
+        for dir in ["macOS/Nostromo", "Shared/NostromoKit/Sources"] {
+            let base = root.appendingPathComponent(dir)
+            let walker = try XCTUnwrap(FileManager.default.enumerator(at: base, includingPropertiesForKeys: nil))
+            for case let url as URL in walker where url.pathExtension == "swift" { files.append(url) }
+        }
+        let logging = try NSRegularExpression(
+            pattern: #"\b(log|logger|os_log|NSLog|print|debugPrint|dump|Logger)\b\s*[.(]|\blog\.[a-z]+\("#)
+        let tokens = try NSRegularExpression(pattern: #"userToken|appToken|userField|appField|xoxp-|xapp-"#)
+        var handled = 0
+        var offenders: [String] = []
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            guard tokens.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil else { continue }
+            handled += 1
+            for (n, line) in text.components(separatedBy: "\n").enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") { continue }
+                let range = NSRange(line.startIndex..., in: line)
+                if logging.firstMatch(in: line, range: range) != nil, tokens.firstMatch(in: line, range: range) != nil {
+                    offenders.append("\(file.lastPathComponent):\(n + 1): \(trimmed)")
+                }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(handled, 3, "the scan found no files that handle the tokens: is it looking in the right place?")
+        XCTAssertEqual(offenders, [])
     }
 }

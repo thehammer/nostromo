@@ -268,8 +268,13 @@ final class FredSlackTabTests: XCTestCase {
     private let fake = Fake()
     private var window: NSWindow?
     private var surface: FredSurfaceView?
+    private var tabs: [FredSlackTabView] = []
 
     override func tearDown() {
+        for sheetWindow in tabs.compactMap({ $0.window }) {
+            if let sheet = sheetWindow.attachedSheet { sheetWindow.endSheet(sheet) }
+        }
+        tabs = []
         window?.contentView = nil
         window = nil
         surface = nil
@@ -277,22 +282,26 @@ final class FredSlackTabTests: XCTestCase {
     }
 
     /// A tab not in any window (so a sheet is built but never shown).
-    private func makeTab(_ state: SlackState? = nil, source: FredSourceStatus? = nil) -> FredSlackTabView {
-        let tab = FredSlackTabView(actions: fake.actions)
+    private func makeTab(_ state: SlackState? = nil, source: FredSourceStatus? = nil,
+                         voiceOver: Bool = false) -> FredSlackTabView {
+        let tab = FredSlackTabView(actions: fake.actions,
+                                   gate: PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false }))
         tab.render(state: state, source: source, in: zone, now: now)
         return tab
     }
 
     /// A tab in a window, laid out, for reading the list's cells.
-    private func makeListedTab(_ state: SlackState?) -> FredSlackTabView {
-        let tab = makeTab(state)
+    private func makeListedTab(_ state: SlackState?, voiceOver: Bool = false) -> FredSlackTabView {
+        let tab = makeTab(state, voiceOver: voiceOver)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 420), styleMask: [.titled],
                          backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         w.contentView = tab
         tab.frame = NSRect(x: 0, y: 0, width: 600, height: 420)
         tab.layoutSubtreeIfNeeded()
+        window?.contentView = nil
         window = w
+        tabs.append(tab)
         return tab
     }
 
@@ -439,6 +448,13 @@ final class FredSlackTabTests: XCTestCase {
         XCTAssertEqual(tab.placeholderText, "Conversation view arrives in the next update")
     }
 
+    func testSelectingAConversationThatIsNotInTheListShowsNoPlaceholder() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+        tab.select(conversationId: "C0GONE")
+        XCTAssertNil(tab.placeholderText)
+        XCTAssertEqual(tab.selectedConversationId, "C0GONE")
+    }
+
     func testClickingARowSelectsThatConversationButClickingASectionHeaderDoesNot() throws {
         let tab = makeListedTab(try slackState("slack-state.json"))
 
@@ -452,16 +468,16 @@ final class FredSlackTabTests: XCTestCase {
     // MARK: The button
 
     func testConnectAndSignInOpenTheConnectSheet() throws {
-        let connect = makeTab(SlackState(status: status(.notSetUp)))
+        let connect = makeListedTab(SlackState(status: status(.notSetUp)))
         XCTAssertNil(connect.connectSheet)
         connect.actionPressed()
         XCTAssertNotNil(connect.connectSheet)
 
-        let signIn = makeTab(try slackState("slack-state-signed-out-ended.json"))
+        let signIn = makeListedTab(try slackState("slack-state-signed-out-ended.json"))
         signIn.actionPressed()
         XCTAssertNotNil(signIn.connectSheet)
 
-        let appToken = makeTab(SlackState(status: status(.liveOff, .appTokenInvalid), workspace: workspace, me: me))
+        let appToken = makeListedTab(SlackState(status: status(.liveOff, .appTokenInvalid), workspace: workspace, me: me))
         XCTAssertEqual(appToken.actionTitle, "Sign in…")
         appToken.actionPressed()
         XCTAssertNotNil(appToken.connectSheet)
@@ -493,6 +509,13 @@ final class FredSlackTabTests: XCTestCase {
         XCTAssertNil(tab.connectSheet)
     }
 
+    func testAConnectPressWithNoWindowBuildsNoSheetSoTheNextPressCanOpenOne() {
+        let tab = makeTab(SlackState(status: status(.notSetUp)))
+        tab.actionPressed()
+        XCTAssertNil(tab.connectSheet)
+        XCTAssertNil(tab.connectSheet, "nothing left behind to block the next press")
+    }
+
     func testAnUnconfiguredTabWithNoActionsOpensNoSheet() {
         let tab = FredSlackTabView(actions: nil)
         tab.render(state: SlackState(status: status(.notSetUp)), source: nil, in: zone, now: now)
@@ -521,6 +544,45 @@ final class FredSlackTabTests: XCTestCase {
         let info = find("fred.slack.info", in: tab) as? NSTextField
         XCTAssertEqual(info?.stringValue, revokeNote)
         XCTAssertEqual(info?.isHidden, false)
+    }
+
+    func testASecondSignOutWhileOneIsOutSendsNothing() throws {
+        let tab = makeTab(try slackState("slack-state.json"))
+        tab.confirmSignOut = { decide in decide(true) }
+
+        tab.signOutChosen()
+        tab.signOutChosen()
+
+        XCTAssertEqual(fake.signOutDone.count, 1, "a second click sent a second slack_sign_out")
+        fake.signOutDone[0](SlackResult(requestId: "r", op: .signOut, ok: false, reason: .keychainUnavailable))
+        tab.signOutChosen()
+        XCTAssertEqual(fake.signOutDone.count, 2, "after the answer, signing out can be tried again")
+    }
+
+    func testTheDefaultConfirmationSignsOutOnlyForAPerson() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+        tab.signOutChosen()
+        let confirmation = try XCTUnwrap(tab.signOutConfirmation, "the default asks first")
+
+        _ = confirmation.confirmButton.accessibilityPerformPress()   // VoiceOver is off
+
+        XCTAssertTrue(fake.signOutDone.isEmpty, "no person gate on Sign out: an Accessibility press signed out")
+        XCTAssertNotNil(tab.signOutConfirmation, "the question stays up")
+
+        confirmation.cancelPressed()
+        XCTAssertNil(tab.signOutConfirmation)
+        XCTAssertTrue(fake.signOutDone.isEmpty)
+    }
+
+    func testTheDefaultConfirmationSignsOutForAnAccessibilityPressWithVoiceOverOn() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"), voiceOver: true)
+        tab.signOutChosen()
+        let confirmation = try XCTUnwrap(tab.signOutConfirmation)
+
+        _ = confirmation.confirmButton.accessibilityPerformPress()
+
+        XCTAssertEqual(fake.signOutDone.count, 1)
+        XCTAssertNil(tab.signOutConfirmation)
     }
 
     func testDecliningTheConfirmationSignsNothingOut() throws {
@@ -677,6 +739,63 @@ final class FredSlackTabTests: XCTestCase {
                        "Reply in thread: Anyone free to review?")
     }
 
+    // MARK: Hostile text
+
+    private let hostileName = "Pat\u{202E}evil\u{7}\u{1B}[31m\u{200B}Peer"
+
+    private func assertClean(_ text: String, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        for scalar in text.unicodeScalars {
+            XCTAssertFalse(AgentDisplayText.isInvisible(scalar) || CharacterSet.controlCharacters.contains(scalar),
+                           "\(what) holds U+\(String(scalar.value, radix: 16)): \(text.debugDescription)",
+                           file: file, line: line)
+        }
+    }
+
+    func testAHostileConversationNameIsCleanedInTheModelTheRowAndItsSpokenLabel() throws {
+        let hostile = conv("D0EVIL", .im, hostileName, .dms, unread: 1)
+        XCTAssertEqual(FredSlackTabModel.displayName(hostile), "Patevil [31mPeer")
+        assertClean(FredSlackTabModel.displayName(hostile), "display name")
+        assertClean(FredSlackTabModel.spokenLabel(hostile), "spoken label")
+
+        let tab = makeListedTab(SlackState(status: status(.live), workspace: workspace, me: me, conversations: [hostile]))
+        let cell = try cell(tab, 1)
+        assertClean(try label("fred.slack.row.name", in: cell), "row name")
+        assertClean(cell.accessibilityLabel() ?? "", "row accessibility label")
+    }
+
+    func testAnEmojiNameSurvivesCleaning() {
+        let name = "Team 🚀 Launch 👩‍💻"
+        XCTAssertEqual(FredSlackTabModel.displayName(conv("C1", .public, name, .channels)), "#\(name)")
+    }
+
+    func testAVeryLongNameIsCutAtTheLimitWithAnEllipsis() {
+        let shown = FredSlackTabModel.displayName(conv("D1", .im, String(repeating: "N", count: 5_000), .dms))
+        XCTAssertEqual(shown.count, FredSlackText.nameLimit)
+        XCTAssertTrue(shown.hasSuffix("…"))
+    }
+
+    func testANameThatIsOnlyHiddenCharactersGetsAPlainFallback() {
+        XCTAssertEqual(FredSlackTabModel.displayName(conv("D1", .im, "\u{202E}\u{200B}", .dms)), "Direct message")
+        XCTAssertEqual(FredSlackTabModel.displayName(conv("C1", .public, "\u{7}", .channels)), "Channel")
+    }
+
+    func testHostileSenderTitleAndChannelAreCleanedInSlackNeedsYouRows() {
+        let channel = conv("C0GENERAL", .public, "gen\u{202E}eral\u{7}", .channels)
+        let mention = row("slack:C0GENERAL:1796914740.000100", .slackMention,
+                          title: "look\u{202E}\u{7}\nat \(String(repeating: "t", count: 2_000)) 🙂", from: hostileName)
+        let line = FredNeedsYouPresentation.slackTitle(mention, conversations: [channel])
+        assertClean(line, "needs-you line")
+        XCTAssertTrue(line.hasPrefix("Patevil [31mPeer in #general: look at ttt"), line)
+        XCTAssertLessThanOrEqual(line.count, FredSlackText.nameLimit * 2 + FredSlackText.titleLimit + 12)
+
+        let dm = row("slack:D0EVIL", .slackDm, title: "hi\u{202E}", from: hostileName)
+        assertClean(FredNeedsYouPresentation.slackTitle(dm, conversations: []), "dm line")
+        let thread = row("slack:C0:1.0:thread", .slackThread, title: "t\u{202E}x", from: nil)
+        assertClean(FredNeedsYouPresentation.slackTitle(thread, conversations: []), "thread line")
+        let spoken = FredNeedsYouPresentation.spokenLabel(mention, now: now, zone: zone, slackConversations: [channel])
+        assertClean(spoken, "spoken label")
+    }
+
     func testTheConversationIdIsPulledOutOfASlackRowsId() {
         XCTAssertEqual(FredNeedsYouPresentation.slackConversationId(row("slack:D0PAT", .slackDm, title: "x")), "D0PAT")
         XCTAssertEqual(FredNeedsYouPresentation.slackConversationId(
@@ -725,5 +844,92 @@ final class FredSlackTabTests: XCTestCase {
         XCTAssertEqual(view.slackTabView.statusText, "Slack sign-in ended")
         XCTAssertFalse(view.slackTabView.showsList)
         XCTAssertEqual(view.slackTabView.actionTitle, "Sign in…")
+    }
+}
+
+// MARK: - The sign-out confirmation's person gate
+
+/// "Sign out of Slack?": its Sign out button acts only for a person, the same rule as the device approvals
+/// switch (see `DevicesSettingsSwitchTests`). Driven the way AppKit and Accessibility drive a real button.
+final class FredSlackSignOutGateTests: MouseQueueTestCase {
+
+    private var windows: [NSWindow] = []
+    private var decisions: [Bool] = []
+
+    override func tearDown() {
+        for w in windows { w.contentView = nil; w.close() }
+        windows = []
+        decisions = []
+        super.tearDown()
+    }
+
+    private func makeConfirmation(voiceOver: Bool = false) -> FredSlackSignOutConfirmation {
+        let gate = PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false })
+        let c = FredSlackSignOutConfirmation(gate: gate)
+        c.onDecision = { [unowned self] in decisions.append($0) }
+        c.window.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        c.window.orderFrontRegardless()
+        windows.append(c.window)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        return c
+    }
+
+    private func makeCurrent(_ event: NSEvent) {
+        _ = NSApplication.shared
+        NSApp.postEvent(event, atStart: true)
+        _ = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 1), inMode: .default, dequeue: true)
+        XCTAssertEqual(NSApp.currentEvent?.type, event.type, "could not make the event current")
+    }
+
+    func testAnAccessibilityPressWithVoiceOverOffDoesNotSignOutEvenRightAfterAPersonsClick() {
+        let c = makeConfirmation(voiceOver: false)
+        makeCurrent(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+
+        _ = c.confirmButton.accessibilityPerformPress()
+
+        XCTAssertEqual(decisions, [], "no person gate on Sign out: an Accessibility press confirmed it")
+    }
+
+    func testAnAccessibilityPressWithVoiceOverOnSignsOut() {
+        let c = makeConfirmation(voiceOver: true)
+        makeCurrent(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        _ = c.confirmButton.accessibilityPerformPress()
+        XCTAssertEqual(decisions, [true])
+    }
+
+    func testAPersonsClickSignsOut() {
+        let c = makeConfirmation()
+        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
+        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+        XCTAssertEqual(decisions, [true])
+    }
+
+    func testAProgrammaticClickDoesNotSignOutEvenWhenAFreshClickIsCurrent() {
+        let c = makeConfirmation()
+        makeCurrent(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        c.confirmButton.performClick(nil)
+        XCTAssertEqual(decisions, [], "no person gate on Sign out: a programmatic click confirmed it")
+    }
+
+    func testAnAppControlClickDoesNotSignOutEvenWithVoiceOverOn() throws {
+        let c = makeConfirmation(voiceOver: true)
+        let marked = try GestureFixtures.marked(GestureFixtures.mouse(.leftMouseUp, in: c.window))
+        c.confirmButton.whileHandling(marked) { c.confirmButton.performClick(nil) }
+        XCTAssertEqual(decisions, [])
+    }
+
+    func testCancelDeclinesAndAnAccessibilityPressOnItNeedsNoGate() {
+        let c = makeConfirmation()
+        _ = c.cancelButton.accessibilityPerformPress()
+        XCTAssertEqual(decisions, [false])
+    }
+
+    func testTheDecisionIsReportedOnce() {
+        let c = makeConfirmation()
+        let event = GestureFixtures.mouse(.leftMouseUp, in: c.window)
+        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+        c.confirmButton.whileHandling(event) { c.confirmButton.performClick(nil) }
+        c.cancelPressed()
+        XCTAssertEqual(decisions, [true])
     }
 }

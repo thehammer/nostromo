@@ -64,21 +64,25 @@ enum FredNeedsYouPresentation {
     /// (the conversation named only when `slack_state` has it), a thread "Reply in thread: <title>".
     /// Other kinds show their title as is.
     static func slackTitle(_ row: NeedsYouRow, conversations: [SlackConversationRow]) -> String {
-        let from = row.from.flatMap { $0.isEmpty ? nil : $0 }
+        // Names and titles come from other people: cleaned of control and bidi characters and capped.
+        let from = row.from.flatMap { FredSlackText.clean($0, limit: FredSlackText.nameLimit) }
+        let title = FredSlackText.clean(row.title, limit: FredSlackText.titleLimit) ?? ""
         switch row.kind {
         case .slackDm:
-            return from.map { "\($0): \(row.title)" } ?? row.title
+            return from.map { "\($0): \(title)" } ?? title
         case .slackMention:
-            let channel = slackConversationId(row).flatMap { id in conversations.first { $0.id == id }?.name }
+            let channel = slackConversationId(row).flatMap { id in
+                conversations.first { $0.id == id }.flatMap { FredSlackText.clean($0.name, limit: FredSlackText.nameLimit) }
+            }
             switch (from, channel) {
-            case let (from?, channel?): return "\(from) in #\(channel): \(row.title)"
-            case let (from?, nil): return "\(from): \(row.title)"
-            default: return row.title
+            case let (from?, channel?): return "\(from) in #\(channel): \(title)"
+            case let (from?, nil): return "\(from): \(title)"
+            default: return title
             }
         case .slackThread:
-            return "Reply in thread: \(row.title)"
+            return "Reply in thread: \(title)"
         case .meetingSoon, .invite, .unreadMail, .vipMail, .unknown:
-            return row.title
+            return title
         }
     }
 

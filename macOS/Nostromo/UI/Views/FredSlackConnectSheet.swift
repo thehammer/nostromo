@@ -11,7 +11,7 @@ struct FredSlackConnectModel: CustomStringConvertible, CustomDebugStringConverti
     static let title = "Connect Slack"
     /// S1's scopes: reading and marking read. S2 changes this text.
     static let explanation = "Fred will be able to: read your channels, direct messages and threads; mark conversations "
-        + "read when you choose. Fred cannot post, react, upload or change anything else in Slack."
+        + "read when you choose, if the app has that permission. Fred cannot post, react, upload or change anything else in Slack."
     static let appSettingsStep = "1. Open your Slack app's settings"
     static let userTokenStep = "2. Install App → copy the User OAuth Token (starts xoxp-)"
     static let appTokenStep = "3. Basic Information → App-Level Tokens → copy the token with connections:write (starts xapp-)"
@@ -20,11 +20,17 @@ struct FredSlackConnectModel: CustomStringConvertible, CustomDebugStringConverti
     static let appTokenHelp = "Needed for live updates. Without it Fred checks every minute."
     static let appSettingsURL = URL(string: "https://api.slack.com/apps")!
     static let userTokenPrefix = "xoxp-"
+    /// How long the sheet waits for the daemon's answer before it says it could not tell.
+    static let answerTimeout: TimeInterval = 30
+    static let gateWords = "Click Connect (or press Return) yourself to send the tokens."
+    static let unknownWords = "Couldn't tell whether Slack connected. Close this and check the Slack tab."
 
     enum Phase: Equatable {
         case editing
         case connecting
         case refused(SlackRefusal)
+        /// No answer in time: the daemon may still connect.
+        case unknown
     }
 
     var userToken = ""
@@ -39,14 +45,31 @@ struct FredSlackConnectModel: CustomStringConvertible, CustomDebugStringConverti
     private static func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     /// Connect is offered once the user token starts `xoxp-`, and not while a request is out.
-    var canConnect: Bool { phase != .connecting && Self.trimmed(userToken).hasPrefix(Self.userTokenPrefix) }
+    var canConnect: Bool { phase != .connecting && phase != .unknown && Self.trimmed(userToken).hasPrefix(Self.userTokenPrefix) }
 
     var isConnecting: Bool { phase == .connecting }
 
+    /// The fields and Connect are locked while a request is out and after it went unanswered.
+    var locksFields: Bool { phase == .connecting || phase == .unknown }
+
+    /// Cancel is not offered while a request is out: a late `ok` would leave the daemon signed in.
+    var canCancel: Bool { phase != .connecting }
+
+    /// What the button that closes the sheet says.
+    var closeTitle: String { phase == .unknown ? "Close" : "Cancel" }
+
     /// The words under the fields after a refusal; nil otherwise.
     var message: String? {
-        if case .refused(let reason) = phase { return Self.refusalWords(reason) }
-        return nil
+        switch phase {
+        case .refused(let reason): return Self.refusalWords(reason)
+        case .unknown: return Self.unknownWords
+        case .editing, .connecting: return nil
+        }
+    }
+
+    /// The wait for an answer ran out.
+    mutating func timeOut() {
+        if phase == .connecting { phase = .unknown }
     }
 
     /// Press Connect: the tokens to send (the app token only when one was pasted), or nil when Connect is
@@ -111,23 +134,36 @@ final class FredSlackConnectController: NSObject, NSTextFieldDelegate {
     let window: NSWindow
     let userField = NSSecureTextField(frame: .zero)
     let appField = NSSecureTextField(frame: .zero)
-    let connectButton = NSButton(title: "Connect", target: nil, action: nil)
+    let connectButton = PersonPressButton(title: "Connect", target: nil, action: nil)
     let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     let openSettingsButton = NSButton(title: FredSlackConnectModel.appSettingsStep, target: nil, action: nil)
     let messageLabel = NSTextField(wrappingLabelWithString: "")
     let spinner = NSProgressIndicator()
 
     private let actions: FredSlackActions
+    private let gate: PersonGate
+    /// Runs `fire` after `seconds` on the main thread. Tests replace it with a clock they advance.
+    private let schedule: (_ seconds: TimeInterval, _ fire: @escaping () -> Void) -> Void
+    private var attempt = 0
+    private var isClosed = false
+    /// Set when Connect was pressed by something other than a person.
+    private var gateNotice: String?
     /// Called when the sheet closes (success or cancel); the presenter ends the sheet.
     var onClose: (() -> Void)?
 
-    init(actions: FredSlackActions) {
+    init(actions: FredSlackActions, gate: PersonGate = PersonGate(),
+         schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void = { seconds, fire in
+             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: fire)
+         }) {
         self.actions = actions
+        self.gate = gate
+        self.schedule = schedule
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 420),
                           styleMask: [.titled], backing: .buffered, defer: true)
         super.init()
         window.title = FredSlackConnectModel.title
         window.isReleasedWhenClosed = false
+        window.isRestorable = false
         buildContent()
         refresh()
     }
@@ -139,18 +175,35 @@ final class FredSlackConnectController: NSObject, NSTextFieldDelegate {
         model.userToken = userField.stringValue
         model.appToken = appField.stringValue
         model.noteEdited()
+        gateNotice = nil
         refresh()
     }
 
     func controlTextDidChange(_ obj: Notification) { fieldsChanged() }
 
     @objc func connectPressed() {
+        // Only a person sends the tokens: a click, or Return (a key event on the button). An Accessibility
+        // press with VoiceOver off, and a programmatic click, send nothing.
+        guard gate.permit(button: connectButton) != nil else {
+            gateNotice = FredSlackConnectModel.gateWords
+            refresh()
+            return
+        }
+        gateNotice = nil
         model.userToken = userField.stringValue
         model.appToken = appField.stringValue
         guard let tokens = model.beginConnect() else { return }
+        attempt += 1
+        let mine = attempt
         refresh()
+        schedule(FredSlackConnectModel.answerTimeout) { [weak self] in
+            guard let self, !self.isClosed, self.attempt == mine else { return }
+            self.model.timeOut()
+            self.refresh()
+        }
         actions.signIn(tokens.userToken, tokens.appToken) { [weak self] result in
-            guard let self else { return }
+            // After Close the sheet has forgotten the tokens: the daemon's state shows the outcome.
+            guard let self, !self.isClosed, self.attempt == mine else { return }
             if self.model.apply(result) {
                 self.close()
             } else {
@@ -159,12 +212,16 @@ final class FredSlackConnectController: NSObject, NSTextFieldDelegate {
         }
     }
 
-    @objc func cancelPressed() { close() }
+    @objc func cancelPressed() {
+        guard model.canCancel else { return }
+        close()
+    }
 
     @objc private func openSettingsPressed() { actions.openURL(FredSlackConnectModel.appSettingsURL) }
 
     /// Clear the fields and the model, then tell the presenter.
     private func close() {
+        isClosed = true
         userField.stringValue = ""
         appField.stringValue = ""
         model.clear()
@@ -176,13 +233,16 @@ final class FredSlackConnectController: NSObject, NSTextFieldDelegate {
 
     private func refresh() {
         connectButton.isEnabled = model.canConnect
-        userField.isEnabled = !model.isConnecting
-        appField.isEnabled = !model.isConnecting
+        userField.isEnabled = !model.locksFields
+        appField.isEnabled = !model.locksFields
+        cancelButton.isEnabled = model.canCancel
+        cancelButton.title = model.closeTitle
         spinner.isHidden = !model.isConnecting
         if model.isConnecting { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-        messageLabel.stringValue = model.message ?? ""
-        messageLabel.isHidden = model.message == nil
-        messageLabel.setAccessibilityLabel(model.message)
+        let words = model.message ?? gateNotice
+        messageLabel.stringValue = words ?? ""
+        messageLabel.isHidden = words == nil
+        messageLabel.setAccessibilityLabel(words)
     }
 
     private func label(_ text: String, size: CGFloat = 12, muted: Bool = false, wraps: Bool = true) -> NSTextField {

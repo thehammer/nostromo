@@ -13,6 +13,18 @@ struct FredSlackActions {
     var openURL: (URL) -> Void
 }
 
+// MARK: - Hostile text
+
+/// Slack names and titles are set by other people (a DM or external-channel name, a message): one plain line,
+/// no control, bidi or invisible characters, and a length cap. Everything drawn or spoken goes through here.
+enum FredSlackText {
+    static let nameLimit = 80
+    static let titleLimit = 200
+
+    /// Nil when nothing visible is left.
+    static func clean(_ text: String, limit: Int) -> String? { AgentDisplayText.plain(text, limit: limit) }
+}
+
 // MARK: - Presentation (pure)
 
 /// Everything the Slack tab draws, from the daemon's `slack_state` and the source's status. Pure.
@@ -93,9 +105,10 @@ struct FredSlackTabModel: Equatable {
 
     /// DMs show their names; channels show "#name".
     static func displayName(_ row: SlackConversationRow) -> String {
+        let name = FredSlackText.clean(row.name, limit: FredSlackText.nameLimit)
         switch row.kind {
-        case .im, .mpim: return row.name
-        case .public, .private, .unknown: return "#\(row.name)"
+        case .im, .mpim: return name ?? "Direct message"
+        case .public, .private, .unknown: return name.map { "#\($0)" } ?? "Channel"
         }
     }
 
@@ -140,6 +153,10 @@ final class FredSlackTabView: NSView {
     /// Asks "Sign out of Slack?"; the default is an alert sheet on the window. Tests replace it.
     var confirmSignOut: (_ decide: @escaping (Bool) -> Void) -> Void = { $0(false) }
     private(set) var connectSheet: FredSlackConnectController?
+    /// The default sign-out confirmation while it is open.
+    private(set) var signOutConfirmation: FredSlackSignOutConfirmation?
+    private var signOutInFlight = false
+    private let gate: PersonGate
     /// The note shown after signing out (where to revoke the app-level token) or after a failed sign-out.
     private(set) var infoText: String?
 
@@ -162,8 +179,9 @@ final class FredSlackTabView: NSView {
     var menuTitles: [String] { menuButton.isHidden ? [] : menuButton.itemArray.dropFirst().map(\.title) }
     var showsList: Bool { !scroll.isHidden }
 
-    init(actions: FredSlackActions?) {
+    init(actions: FredSlackActions?, gate: PersonGate = PersonGate()) {
         self.actions = actions
+        self.gate = gate
         self.model = FredSlackTabModel(state: nil, source: nil, in: .current)
         super.init(frame: .zero)
         setAccessibilityIdentifier("fred.slack.pane")
@@ -259,8 +277,7 @@ final class FredSlackTabView: NSView {
         rows.items = next.items
         scroll.isHidden = next.items.isEmpty
         table.reloadData()
-        if let id = selectedConversationId { select(conversationId: id) }
-        placeholder.isHidden = selectedConversationId == nil || next.items.isEmpty
+        if let id = selectedConversationId { select(conversationId: id) } else { placeholder.isHidden = true }
         needsLayout = true
     }
 
@@ -268,12 +285,15 @@ final class FredSlackTabView: NSView {
     /// is S1f's; until then the tab says so.
     func select(conversationId id: String) {
         selectedConversationId = id
-        placeholder.isHidden = false
+        // A conversation the list does not hold (not loaded yet, or gone) gets no placeholder.
         if let row = rows.items.firstIndex(where: {
             if case .conversation(let c) = $0 { return c.id == id } else { return false }
         }) {
+            placeholder.isHidden = false
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             table.scrollRowToVisible(row)
+        } else {
+            placeholder.isHidden = true
         }
         needsLayout = true
     }
@@ -295,13 +315,14 @@ final class FredSlackTabView: NSView {
         }
     }
 
-    /// Open the Connect Slack sheet on the window (or just build it, with no window).
+    /// Open the Connect Slack sheet on the window. With no window there is nothing to attach it to: nothing is
+    /// built, so the next press can open it.
     func presentConnectSheet() {
-        guard let actions, connectSheet == nil else { return }
-        let sheet = FredSlackConnectController(actions: actions)
+        guard let actions, connectSheet == nil, let window else { return }
+        let sheet = FredSlackConnectController(actions: actions, gate: gate)
         connectSheet = sheet
         sheet.onClose = { [weak self] in self?.connectSheetClosed() }
-        window?.beginSheet(sheet.window)
+        window.beginSheet(sheet.window)
     }
 
     private func connectSheetClosed() {
@@ -311,13 +332,15 @@ final class FredSlackTabView: NSView {
         connectSheet = nil
     }
 
-    /// The "⋯" menu's Sign out of Slack…: asks first.
+    /// The "⋯" menu's Sign out of Slack…: asks first. A second request while one is out is ignored.
     @objc func signOutChosen() {
-        guard let actions else { return }
+        guard let actions, !signOutInFlight else { return }
         confirmSignOut { [weak self] confirmed in
-            guard confirmed, let self else { return }
+            guard confirmed, let self, !self.signOutInFlight else { return }
+            self.signOutInFlight = true
             actions.signOut { [weak self] result in
                 guard let self else { return }
+                self.signOutInFlight = false
                 self.infoText = result.ok ? FredSlackTabModel.revokeNotice : FredSlackTabModel.signOutFailedWords
                 self.infoLabel.stringValue = self.infoText ?? ""
                 self.infoLabel.isHidden = false
@@ -326,15 +349,17 @@ final class FredSlackTabView: NSView {
         }
     }
 
-    /// The default confirmation: an alert sheet on the window.
+    /// The default confirmation: a sheet on the window whose Sign out button acts only for a person.
     func presentSignOutConfirmation(_ decide: @escaping (Bool) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = FredSlackTabModel.signOutConfirmTitle
-        alert.informativeText = FredSlackTabModel.signOutConfirmText
-        alert.addButton(withTitle: "Sign out")
-        alert.addButton(withTitle: "Cancel")
-        guard let window else { decide(false); return }
-        alert.beginSheetModal(for: window) { decide($0 == .alertFirstButtonReturn) }
+        guard let window, signOutConfirmation == nil else { decide(false); return }
+        let confirmation = FredSlackSignOutConfirmation(gate: gate)
+        signOutConfirmation = confirmation
+        confirmation.onDecision = { [weak self, weak confirmation] confirmed in
+            if let confirmation, let parent = confirmation.window.sheetParent { parent.endSheet(confirmation.window) }
+            self?.signOutConfirmation = nil
+            decide(confirmed)
+        }
+        window.beginSheet(confirmation.window)
     }
 
     // MARK: Layout
@@ -362,6 +387,77 @@ final class FredSlackTabView: NSView {
         let placeholderHeight: CGFloat = placeholder.isHidden ? 0 : 28
         scroll.frame = NSRect(x: 0, y: y, width: w, height: scroll.isHidden ? 0 : max(0, bounds.height - y - placeholderHeight))
         placeholder.frame = NSRect(x: 10, y: bounds.height - placeholderHeight + 6, width: max(0, w - 20), height: placeholderHeight == 0 ? 0 : 16)
+    }
+}
+
+// MARK: - Sign-out confirmation
+
+/// "Sign out of Slack?": its Sign out button is a `PersonPressButton` behind the person gate, so an
+/// Accessibility press with VoiceOver off or a programmatic click decides nothing. Cancel and Esc decline.
+final class FredSlackSignOutConfirmation: NSObject {
+    let window: NSWindow
+    let confirmButton = PersonPressButton(title: "Sign out", target: nil, action: nil)
+    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    /// Called once with the decision.
+    var onDecision: ((Bool) -> Void)?
+
+    private let gate: PersonGate
+    private var decided = false
+
+    init(gate: PersonGate = PersonGate()) {
+        self.gate = gate
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 130),
+                          styleMask: [.titled], backing: .buffered, defer: true)
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        let title = NSTextField(labelWithString: FredSlackTabModel.signOutConfirmTitle)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.setAccessibilityIdentifier("fred.slack.signout.title")
+        let text = NSTextField(wrappingLabelWithString: FredSlackTabModel.signOutConfirmText)
+        text.font = .systemFont(ofSize: 12)
+        text.setAccessibilityIdentifier("fred.slack.signout.text")
+        confirmButton.hasDestructiveAction = true
+        confirmButton.target = self
+        confirmButton.action = #selector(confirmPressed)
+        confirmButton.setAccessibilityIdentifier("fred.slack.signout.confirm")
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelPressed)
+        cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.setAccessibilityIdentifier("fred.slack.signout.cancel")
+        let buttons = NSStackView(views: [cancelButton, confirmButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        let stack = NSStackView(views: [title, text, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 130))
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
+            text.widthAnchor.constraint(equalToConstant: 320),
+        ])
+        window.contentView = content
+    }
+
+    /// Only a person's click or key press on the button signs out; anything else does nothing.
+    @objc func confirmPressed() {
+        guard gate.permit(button: confirmButton) != nil else { return }
+        decide(true)
+    }
+
+    @objc func cancelPressed() { decide(false) }
+
+    private func decide(_ confirmed: Bool) {
+        guard !decided else { return }
+        decided = true
+        onDecision?(confirmed)
     }
 }
 

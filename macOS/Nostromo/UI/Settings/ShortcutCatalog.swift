@@ -193,6 +193,7 @@ enum ShortcutCatalog {
         "UI/Settings/ShortcutRecorderView.swift": "Records a key the person presses in Settings ▸ Keyboard; binds no key",
         "UI/Settings/KeyboardSettingsViewController.swift": sheetButtons,
         "UI/Views/FredSlackConnectSheet.swift": sheetButtons,
+        "UI/Views/FredSlackTabView.swift": sheetButtons,
         "UI/Settings/ShortcutList.swift": "Reads menu key equivalents to list them and parses search text as keys; binds no key",
         "UI/Settings/KeyboardShortcutsSheet.swift": "This sheet: Esc and ⌘H close it, ↑/↓ move; listed under Help",
         "UI/Approvals/SessionRulesChip.swift": "Gesture bookkeeping for the chip's buttons: " + "Space and Return press them",
