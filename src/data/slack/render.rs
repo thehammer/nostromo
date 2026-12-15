@@ -244,7 +244,11 @@ fn token(inner: &str, names: &dyn Fn(&str) -> Option<String>) -> Option<Segment>
     }
     let scheme_ok = ["http://", "https://", "mailto:"]
         .iter()
-        .any(|p| head.len() >= p.len() && head[..p.len()].eq_ignore_ascii_case(p));
+        .any(|p| {
+            head.as_bytes()
+                .get(..p.len())
+                .is_some_and(|h| h.eq_ignore_ascii_case(p.as_bytes()))
+        });
     if scheme_ok {
         let shown = label
             .filter(|l| !l.is_empty())
@@ -331,6 +335,7 @@ mod tests {
             ]
         );
         for bad in [
+            "<é://x|y> <ééééé>",
             "<javascript:alert(1)|click>",
             "<file:///etc/passwd>",
             "<slack://channel?id=1|x>",
