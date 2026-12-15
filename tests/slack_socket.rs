@@ -377,19 +377,26 @@ async fn an_envelope_is_acked_at_once_even_when_the_engine_is_busy_so_slack_neve
         "the engine never made the call that stalls it"
     );
 
-    live.fake.deliver_event(dm(10, "while the engine is busy"));
+    // More envelopes than the engine's command queue holds (32): acking must not
+    // wait for the engine to take them.
+    const N: usize = 40;
+    for i in 0..N {
+        live.fake
+            .deliver_event(dm(10 + i as u64, "while the engine is busy"));
+    }
     assert!(
-        until(|| live.fake.acks() >= 1, 1_000).await,
-        "the envelope was not acked while the engine was busy"
+        until(|| live.fake.acks() >= N, 1_500).await,
+        "only {} of {N} envelopes were acked while the engine was busy",
+        live.fake.acks()
     );
     // Three resend intervals (100 ms tick, 300 ms patience) and more pass.
     real_ms(900).await;
     assert_eq!(
         live.fake.acks(),
-        1,
+        N,
         "Slack resent an envelope that had been acked"
     );
-    assert_eq!(live.fake.acked_envelopes(), 1);
+    assert_eq!(live.fake.acked_envelopes(), N);
     live.fake.unstall("conversations.history");
 }
 

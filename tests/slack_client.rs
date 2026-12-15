@@ -126,7 +126,8 @@ async fn every_allowed_method_round_trips() {
 
     // Socket Mode's open call uses the app token.
     let v: Value = c.call(SlackMethod::AppsConnectionsOpen, &[]).await.unwrap();
-    assert!(v["url"].as_str().unwrap().starts_with("wss://"));
+    // The fake's URL points at its in-process Socket Mode server (plain ws on loopback).
+    assert!(v["url"].as_str().unwrap().starts_with("ws://127.0.0.1:"));
 
     let v: Value = c.call(SlackMethod::AuthRevoke, &[]).await.unwrap();
     assert_eq!(v["revoked"], true);
