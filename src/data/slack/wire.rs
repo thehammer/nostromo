@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::credentials::SlackSecret;
 use super::model::{ConvKind, FileRef, Message, Model, Ts};
 use super::render::{self, Segment};
-use super::source::{SignedOutReason, SlackView};
+use super::source::{LiveOffReason, SignedOutReason, SlackView};
 use crate::data::fred_needs_you::{
     FredSourceKind, FredSourceState, FredSourceStatus, FredStateReason, SlackInput,
 };
