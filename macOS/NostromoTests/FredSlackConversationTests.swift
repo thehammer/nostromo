@@ -210,6 +210,13 @@ class FredSlackViewTestCase: MouseQueueTestCase {
             return XCTFail("no conversation request #\(at) to answer", file: file, line: line)
         }
         fake.conversationCalls[at].done(.frame(frame))
+        layOutWindows()
+    }
+
+    /// A conversation opened from the tab has not been laid out when its answer arrives; only rows near the
+    /// visible part of the list have views, so lay the windows out before a test looks at them.
+    func layOutWindows() {
+        for w in windows { w.contentView?.layoutSubtreeIfNeeded() }
     }
 
     func refuse(_ reason: SlackRefusal, call index: Int? = nil) {

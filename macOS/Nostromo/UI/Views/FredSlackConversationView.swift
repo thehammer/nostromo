@@ -273,6 +273,7 @@ final class FredSlackConversationView: NSView {
     private var olderStartedAt: Date?
     private var loadDone: ((Bool) -> Void)?
     private var didScrollToBottom = false
+    private var needsInitialPosition = false
     private var seedShownAt: TimeInterval?
     private var isSeeding = false
     private var rows: [FredSlackConversationRow] = []
@@ -444,6 +445,7 @@ final class FredSlackConversationView: NSView {
         rowHeights = []
         rowKeys = []
         heightCache = [:]
+        needsInitialPosition = false
         isConfirmingSeed = false
         promptView.string = ""
         confirmBox.isHidden = true
@@ -622,12 +624,18 @@ final class FredSlackConversationView: NSView {
         layoutRows(sync: false)
         if let anchor, let index = messageRowIndex(ts: anchor.ts) {
             scrollTo(y: rowTops[index] + anchor.delta)
-        } else if let ts = highlightedTs, messageRowIndex(ts: ts) != nil {
-            applyHighlight()
+        } else if scroll.contentSize.height <= 0 {
+            // Not laid out yet (an answer that beat the first layout pass): position once it has a height.
+            needsInitialPosition = true
         } else {
-            scrollToBottom()
+            positionAfterLoad()
         }
         syncVisibleRows()
+    }
+
+    /// A newly loaded conversation shows its highlighted message, else its newest end.
+    private func positionAfterLoad() {
+        if let ts = highlightedTs, messageRowIndex(ts: ts) != nil { applyHighlight() } else { scrollToBottom() }
     }
 
     private static func key(_ row: FredSlackConversationRow) -> String {
@@ -900,6 +908,11 @@ final class FredSlackConversationView: NSView {
             sendButton.frame = NSRect(x: w - 10 - 70 - 6 - 100, y: by, width: 100, height: 22)
         }
         layoutRows()
+        if needsInitialPosition, scroll.contentSize.height > 0 {
+            needsInitialPosition = false
+            positionAfterLoad()
+            syncVisibleRows()
+        }
     }
 }
 
