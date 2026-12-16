@@ -585,3 +585,41 @@ pub(crate) fn note_path_ok(path: &str) -> bool {
         && NOTE_EXTENSIONS.contains(&ext)
         && !matches!(*name, "package.json" | "makefile")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_mention;
+
+    #[test]
+    fn a_control_character_inside_quotes_is_refused_here_not_only_by_the_lexer() {
+        // Unquoted, the lexer refuses them; quoted, only the up-front check does.
+        for c in ['\r', '\u{0b}', '\u{0c}', '\0', '\u{1b}', '\u{7f}'] {
+            let text = format!("echo 'ecs_connect {c} x' | nl");
+            assert!(!is_allowed_mention(&text), "{text:?}");
+        }
+        assert!(is_allowed_mention("echo 'ecs_connect \t x' | nl"));
+    }
+
+    #[test]
+    fn a_look_alike_character_is_refused_here_not_only_by_the_caller() {
+        for c in ['\u{ff1b}', '\u{ff5c}', '\u{200b}', '\u{202e}', '\u{2028}'] {
+            let text = format!("echo 'ecs_connect {c} x' | nl");
+            assert!(!is_allowed_mention(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_pipe_checks_are_belt_and_braces() {
+        // `||` and `|&` are refused by the empty-stage and redirect-word checks as well as
+        // by the explicit one; all three must agree.
+        for text in [
+            "echo a || nl",
+            "echo a |& nl",
+            "echo a | | nl",
+            "| nl",
+            "echo a |",
+        ] {
+            assert!(!is_allowed_mention(text), "{text:?}");
+        }
+    }
+}
