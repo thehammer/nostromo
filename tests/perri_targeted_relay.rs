@@ -30,6 +30,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use nostromo::config::Config;
 use nostromo::data::github_client::GithubClient;
 use nostromo::data::perri_activity::ActivityFacts;
+use nostromo::data::perri_curation::QueueReason;
 use nostromo::data::perri_queue::{CiState, PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
     prefetch_targets, render_with_suppression, wait_for_wake, Candidate, PerriQueueNativeSource,
@@ -1014,11 +1015,11 @@ async fn my_changes_requested_leaves_buckets_1_and_2_without_entering_bucket_3()
         .await;
 
     assert_eq!(outcome, Outcome::Changed);
-    assert!(
-        h.items().is_empty(),
-        "the PR must leave the snapshot; got {:?}",
-        h.items()
-    );
+    // No facts have been read since the review, and nothing says it is the
+    // author's turn: it is shown (`facts_missing`) until the next poll reads
+    // them, then it waits.
+    assert_eq!(h.items().len(), 1, "got {:?}", h.items());
+    assert_eq!(h.items()[0].reason, Some(QueueReason::FactsMissing));
     assert!(
         h.candidate(42).is_some(),
         "but stay a candidate — it comes back when the author responds"
@@ -2000,8 +2001,8 @@ async fn synchronize_with_a_moved_updated_at_does_not_trust_older_facts() {
 
 /// The operator requests changes again at the current head: "author responded
 /// since my review" starts over.  The cached `author_responded: true` belongs
-/// to the old review and must go, so the row leaves at once, as the coarse
-/// rule did, and the relay and the poll agree.
+/// to the old review and must go, so the row is judged on no facts (shown
+/// as `facts_missing`) until the next poll reads them.
 #[tokio::test]
 async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts() {
     let server = MockServer::start().await;
@@ -2050,18 +2051,18 @@ async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts
     )
     .await;
 
+    // The facts of the old review are gone and none are read yet: shown, as
+    // `facts_missing`, until the next poll reads them.
     let items = h.items();
-    assert!(
-        items.is_empty(),
-        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
-    );
+    assert_eq!(items.len(), 1, "got {items:?}");
+    assert_eq!(items[0].reason, Some(QueueReason::FactsMissing));
     assert!(h.candidate(42).unwrap().activity.is_none());
 }
 
 /// Same, through a probe: the probe sees a newer review of mine at the current
 /// head, so "author responded since my review" starts over.  The cached `author_responded: true` belongs
-/// to the old review and must go, so the row leaves at once, as the coarse
-/// rule did, and the relay and the poll agree.
+/// to the old review and must go, so the row is judged on no facts (shown
+/// as `facts_missing`) until the next poll reads them.
 #[tokio::test]
 async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts()
 {
@@ -2105,11 +2106,11 @@ async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drop
     h.apply(&ev("pr.review_requested").num(42).reviewer(ME))
         .await;
 
+    // The facts of the old review are gone and none are read yet: shown, as
+    // `facts_missing`, until the next poll reads them.
     let items = h.items();
-    assert!(
-        items.is_empty(),
-        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
-    );
+    assert_eq!(items.len(), 1, "got {items:?}");
+    assert_eq!(items[0].reason, Some(QueueReason::FactsMissing));
     assert!(h.candidate(42).unwrap().activity.is_none());
 }
 

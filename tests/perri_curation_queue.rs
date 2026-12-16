@@ -38,6 +38,8 @@ struct World {
     prs: Vec<Value>,
     /// Every GraphQL read fails.
     no_facts: bool,
+    /// The GraphQL read of these PR numbers fails.
+    failing_reads: Vec<u64>,
 }
 
 impl World {
@@ -46,6 +48,7 @@ impl World {
         World {
             prs: v["prs"].as_array().unwrap().clone(),
             no_facts: false,
+            failing_reads: Vec::new(),
         }
     }
 
@@ -161,7 +164,7 @@ impl World {
                 })))
                 .mount(server)
                 .await;
-            let answer = if self.no_facts {
+            let answer = if self.no_facts || self.failing_reads.contains(&n) {
                 ResponseTemplate::new(502)
             } else {
                 ResponseTemplate::new(200).set_body_json(self.activity(p))
@@ -198,12 +201,10 @@ impl World {
         let mut pr = json!({
             "headRefOid": p["head"],
             "headRefName": p["head_ref"],
-            "title": p["title"],
             "isDraft": false,
             "state": "OPEN",
             "merged": false,
             "author": {"login": login, "__typename": p["author_type"]},
-            "reviewRequests": {"nodes": []},
             "reviews": {"nodes": reviews},
             "timelineItems": {"nodes": p["timeline"]},
         });
@@ -215,10 +216,21 @@ impl World {
             let nodes: Vec<Value> = commits
                 .iter()
                 .map(|c| {
+                    // `login` null is the shape GitHub probably gives a bot:
+                    // no resolved `user`, only a name and an email.
+                    let user = if c["login"].is_null() {
+                        Value::Null
+                    } else {
+                        json!({"login": c["login"]})
+                    };
                     json!({"commit": {
                         "oid": "c",
                         "signature": {"isValid": true, "wasSignedByGitHub": c["signed_by_github"]},
-                        "authors": {"totalCount": 1, "nodes": [{"user": {"login": c["login"]}}]},
+                        "authors": {"totalCount": 1, "nodes": [{
+                            "user": user,
+                            "name": c.get("name").cloned().unwrap_or(Value::Null),
+                            "email": c.get("email").cloned().unwrap_or(Value::Null),
+                        }]},
                     }})
                 })
                 .collect();
@@ -287,6 +299,25 @@ impl Harness {
             .await
             .expect("fetch");
         Rendered::new(snap, &self.world)
+    }
+
+    /// The PR numbers whose activity was read in the last poll.
+    async fn activity_read_numbers(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = self
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/graphql")
+            .filter_map(|r| {
+                let v: Value = serde_json::from_slice(&r.body).ok()?;
+                v["query"].as_str()?.contains("PrActivity").then_some(())?;
+                v["variables"]["number"].as_u64()
+            })
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     async fn activity_reads(&self) -> usize {
@@ -456,6 +487,27 @@ async fn approved_at_the_current_head_is_absent_until_a_new_head() {
     let r = h.poll().await;
     assert_eq!(r.placed("A"), Some((NeedsYou, NewCommits)));
     assert!(r.row("B").is_none());
+}
+
+#[tokio::test]
+async fn a_failed_read_cannot_hide_an_approved_pr_that_has_since_moved() {
+    let mut h = Harness::new().await;
+    let head = h.world.pr("A")["head"].as_str().unwrap().to_owned();
+    let p = h.world.pr("A");
+    p["reviews"] = json!([{"author": ME, "state": "APPROVED",
+                           "at": "2026-12-15T09:30:00Z", "commit": head}]);
+    p["search"] = json!(["needs", "reviewed"]);
+    p["updated_at"] = json!("2026-12-15T09:30:05Z");
+    let r = h.poll().await;
+    assert!(r.row("A").is_none(), "approved at its head: absent");
+
+    // It moves to a new head, GitHub still lists it, and every read of the
+    // activity (and so the facts) fails from now on.
+    h.world.pr("A")["head"] = json!("sha-a-next");
+    h.world.touch("A");
+    h.world.no_facts = true;
+    let r = h.poll().await;
+    assert_eq!(r.placed("A").map(|p| p.0), Some(NeedsYou));
 }
 
 // ── Q2a-3: what brings a waiting PR back ─────────────────────────────────────
@@ -648,7 +700,7 @@ async fn a_closed_pr_is_absent() {
 // ── Q2a-5: unknown is shown ──────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_candidate_with_no_facts_is_shown_and_a_clean_bump_is_held() {
+async fn a_candidate_with_no_facts_is_shown_and_a_clean_bump_is_not_offered() {
     let mut h = Harness::new().await;
     h.world.pr("R1")["head"] = json!("sha-r1-fixed");
     h.world.pr("R1")["ci"] = json!("success");
@@ -658,21 +710,21 @@ async fn a_candidate_with_no_facts_is_shown_and_a_clean_bump_is_held() {
     assert_eq!(r.placed("B"), Some((NeedsYou, NewPr)));
     assert_eq!(
         r.placed("R1"),
-        Some((Held, HeldRuleOurCommits)),
-        "not known to be dependabot's alone, so not offered for approval"
+        Some((NeedsYou, FactsMissing)),
+        "not known to be dependabot's alone: not offered for approval, not held"
     );
     // W1 is waiting on its author, but with no facts nothing says so: shown.
     assert_eq!(r.placed("W1").map(|p| p.0), Some(NeedsYou));
 }
 
 #[tokio::test]
-async fn more_than_100_commits_counts_as_foreign() {
+async fn more_than_100_commits_is_unknown_and_shown() {
     let mut h = Harness::new().await;
     h.world.pr("R1")["head"] = json!("sha-r1-fixed");
     h.world.pr("R1")["ci"] = json!("success");
     h.world.pr("R1")["commit_total"] = json!(150);
     let r = h.poll().await;
-    assert_eq!(r.placed("R1"), Some((Held, HeldRuleOurCommits)));
+    assert_eq!(r.placed("R1"), Some((NeedsYou, FactsMissing)));
     assert_eq!(
         r.row("R1")
             .unwrap()
@@ -692,6 +744,168 @@ async fn an_unsigned_commit_by_the_bots_name_is_foreign() {
     h.world.pr("R1")["commits"] = json!([{"login": "dependabot", "signed_by_github": false}]);
     let r = h.poll().await;
     assert_eq!(r.placed("R1"), Some((Held, HeldRuleOurCommits)));
+}
+
+/// A fresh bot PR (patch bump, npm) with one commit shaped as given.
+fn bump_with_commit(h: &mut Harness, commit: Value) {
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.pr("R1")["commits"] = json!([commit]);
+}
+
+#[tokio::test]
+async fn a_bot_commit_is_recognised_whether_github_gives_a_user_an_email_or_nothing_else() {
+    let bot_email = "49699333+dependabot[bot]@users.noreply.github.com";
+    // (the commit as the fake gives it, expected placement)
+    let cases = [
+        (
+            "a resolved login",
+            json!({"login": "dependabot", "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, the noreply email only",
+            json!({"login": null, "email": bot_email, "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, email and name",
+            json!({"login": null, "email": bot_email, "name": "dependabot[bot]",
+                   "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, the bot's name only",
+            json!({"login": null, "name": "dependabot[bot]", "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, a person's email, the bot's name",
+            json!({"login": null, "email": "carol@example.test", "name": "dependabot[bot]",
+                   "signed_by_github": true}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "a person's login",
+            json!({"login": "carol", "signed_by_github": true}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "the bot's email on an unsigned commit",
+            json!({"login": null, "email": bot_email, "signed_by_github": false}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "no user, no name, no email: unknown",
+            json!({"login": null, "signed_by_github": true}),
+            (NeedsYou, FactsMissing),
+        ),
+    ];
+    for (label, commit, want) in cases {
+        let mut h = Harness::new().await;
+        bump_with_commit(&mut h, commit);
+        let r = h.poll().await;
+        assert_eq!(r.placed("R1"), Some(want), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_hold_survives_a_rebase_on_a_pr_i_reviewed() {
+    let mut h = Harness::new().await;
+    // I commented on H1 (a held major) at its old head; dependabot rebased and
+    // commented since.
+    let p = h.world.pr("H1");
+    p["reviews"] = json!([{"author": ME, "state": "COMMENTED",
+                           "at": "2026-12-14T10:00:00Z", "commit": "sha-h1-old"}]);
+    p["search"] = json!(["needs", "reviewed"]);
+    h.world.push_timeline(
+        "H1",
+        json!({"__typename": "IssueComment",
+               "author": {"login": "dependabot", "__typename": "Bot"}, "createdAt": AFTER_REVIEW}),
+    );
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    // A mention of me lifts it.
+    h.world.push_timeline(
+        "H1",
+        json!({"__typename": "MentionedEvent",
+               "actor": {"login": ME, "__typename": "User"}, "createdAt": AFTER_REVIEW}),
+    );
+    h.world.pr("H1")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((NeedsYou, MentionedYou)));
+}
+
+#[tokio::test]
+async fn a_bump_whose_branch_was_not_read_is_shown_not_ready() {
+    let mut h = Harness::new().await;
+    h.world.pr("R1")["head_ref"] = json!("");
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    let r = h.poll().await;
+    assert_eq!(r.placed("R1"), Some((NeedsYou, FactsMissing)));
+    let d = r.row("R1").unwrap().dependabot.clone().unwrap();
+    assert_eq!(d.ecosystem, Ecosystem::Unknown);
+    assert!(!d.batch_ready);
+}
+
+#[tokio::test]
+async fn a_review_request_shows_a_pr_with_red_checks_and_it_pushes_as_requested() {
+    let mut h = Harness::new().await;
+    h.world.pr("A")["ci"] = json!("failure");
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((NeedsYou, ReviewRequested)));
+    assert_eq!(r.row("A").unwrap().bucket, "requested");
+}
+
+#[tokio::test]
+async fn a_pr_whose_read_always_fails_does_not_starve_the_others() {
+    let mut h = Harness::new().await;
+    // Read the fixture's own PRs first, so the budget below is the X PRs'.
+    h.poll().await;
+    let template = h.world.pr("B").clone();
+    let total = MAX_ACTIVITY_READS_PER_POLL as u64 + 1;
+    for n in 0..total {
+        let mut p = template.clone();
+        p["id"] = json!(format!("X{n}"));
+        p["number"] = json!(500 + n);
+        p["head"] = json!(format!("sha-x{n}"));
+        h.world.prs.push(p);
+    }
+    let last = 500 + total - 1;
+    h.world.failing_reads = (500..last).collect();
+
+    // Poll 1: the budget goes to 40 PRs that all fail; the 41st waits.
+    h.poll().await;
+    let first = h.activity_read_numbers().await;
+    assert_eq!(first.len(), MAX_ACTIVITY_READS_PER_POLL);
+    assert!(!first.contains(&last));
+
+    // Poll 2: they are backed off, so the 41st gets its read.
+    h.poll().await;
+    assert_eq!(h.activity_read_numbers().await, vec![last]);
+
+    // Poll 3: the first back-off is over; the failing ones are tried again.
+    h.poll().await;
+    let third = h.activity_read_numbers().await;
+    assert_eq!(third.len(), MAX_ACTIVITY_READS_PER_POLL);
+    assert!(!third.contains(&last), "its facts are fresh");
+
+    // Poll 4: backed off for longer (2 polls).
+    h.poll().await;
+    assert!(h.activity_read_numbers().await.is_empty());
+
+    // Poll 5: a PR whose `updated_at` moves is read again at once.
+    h.world.touch("X0");
+    h.poll().await;
+    assert_eq!(h.activity_read_numbers().await, vec![500]);
+
+    // Every row stayed shown throughout.
+    let r = h.poll().await;
+    for n in 0..total {
+        assert_eq!(r.placed(&format!("X{n}")), Some((NeedsYou, NewPr)), "X{n}");
+    }
 }
 
 #[tokio::test]
@@ -757,10 +971,20 @@ fn no_query_asks_for_a_comment_or_review_body() {
     use nostromo::data::perri_activity::PR_ACTIVITY_QUERY;
     use nostromo::data::perri_queue_targeted::PR_PROBE_QUERY;
     for q in [PR_ACTIVITY_QUERY, PR_PROBE_QUERY] {
-        for word in ["bodyText", "bodyHTML", "comments(", "message", "email"] {
+        for word in ["bodyText", "bodyHTML", "comments(", "message"] {
             assert!(!q.contains(word), "{word} in {q}");
         }
     }
+    // A commit author's name and email are read, on a bot PR only, to tell the
+    // bot's commits from a person's; they are reduced to a yes or no and never
+    // stored or sent.  Nothing else asks for either.
+    let line = PR_ACTIVITY_QUERY
+        .lines()
+        .find(|l| l.contains("email"))
+        .expect("the commit-author line");
+    assert!(line.contains("authors(first: 5)"));
+    assert_eq!(PR_ACTIVITY_QUERY.matches("email").count(), 1);
+    assert!(!PR_PROBE_QUERY.contains("email"));
     assert!(!PR_ACTIVITY_QUERY.contains("body"));
     // The probe's one `body` is the PR description the ticket scan reads (not a
     // comment or a review), as it was before this change.

@@ -814,13 +814,6 @@ pub fn redact_for_uplink_metadata(
     }
 }
 
-/// Does `msg` have the shape [`redact_for_uplink_metadata`] produces (host
-/// tag aside: the `f-` hashes cannot be recomputed here)? A pure check on
-/// what the primary received from a `work` satellite: every field the
-/// metadata function blanks is absent or empty, every focus tag is `f-` and
-/// eight hex, every job ref is eight hex, every enum is in its vocabulary
-/// (or `other`), counts are bounded. Variants outside the metadata set are
-/// `false`.
 /// One queue row for a work-satellite uplink: the closed words (`group`,
 /// `reason`, `also_reviewed`, `my_last_verdict`) and the dependabot flags pass;
 /// every text field, version, package name and the reviewed head is dropped.
@@ -888,6 +881,13 @@ fn queue_item_shape_ok(q: &crate::data::perri_queue::PrQueueItem) -> bool {
         })
 }
 
+/// Does `msg` have the shape [`redact_for_uplink_metadata`] produces (host
+/// tag aside: the `f-` hashes cannot be recomputed here)? A pure check on
+/// what the primary received from a `work` satellite: every field the
+/// metadata function blanks is absent or empty, every focus tag is `f-` and
+/// eight hex, every job ref is eight hex, every enum is in its vocabulary
+/// (or `other`), counts are bounded. Variants outside the metadata set are
+/// `false`.
 pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
     match msg {
         ServerMsg::MotherJobs { jobs, .. } => {

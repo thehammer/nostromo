@@ -912,7 +912,13 @@ async fn a_dependabot_pr_with_a_dependabot_comment_after_the_review_has_author_r
         vec![],
         vec![
             reviewed_pr(10, "dependabot[bot]"),
-            reviewed_pr(11, "dependabot[bot]"),
+            // A held major whose facts were read: a person's comment does not
+            // lift the hold, and facts that cannot be read are shown instead.
+            {
+                let mut p = reviewed_pr(11, "dependabot[bot]");
+                p["title"] = json!("Bump x from 1.0.0 to 2.0.0");
+                p
+            },
         ],
     )
     .await;
@@ -930,16 +936,13 @@ async fn a_dependabot_pr_with_a_dependabot_comment_after_the_review_has_author_r
     )
     .await;
     // 11: only a human commented on the bot's PR.
-    mount_activity_for(
-        &server,
-        11,
-        activity_answer(
-            ("dependabot", "Bot"),
-            vec![gql_my_review()],
-            vec![gql_comment("bob", "User", AFTER)],
-        ),
-    )
-    .await;
+    let mut answer = activity_answer(
+        ("dependabot", "Bot"),
+        vec![gql_my_review()],
+        vec![gql_comment("bob", "User", AFTER)],
+    );
+    answer["data"]["repository"]["pullRequest"]["headRefName"] = json!("dependabot/npm_and_yarn/x");
+    mount_activity_for(&server, 11, answer).await;
 
     let items = h.fetch().await.items;
 

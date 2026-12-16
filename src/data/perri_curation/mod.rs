@@ -54,6 +54,8 @@ pub enum QueueReason {
     HeldRuleUnknownUpdate,
     ChecksFailing,
     ChecksRunning,
+    /// A fact the rules need could not be read: shown, never held or offered.
+    FactsMissing,
     #[default]
     #[serde(other)]
     Unknown,

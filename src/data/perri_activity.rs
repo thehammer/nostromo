@@ -26,15 +26,10 @@ pub const PR_ACTIVITY_QUERY: &str = r#"query PrActivity($owner: String!, $name: 
     pullRequest(number: $number) {
       headRefOid
       headRefName
-      title
       isDraft
       state
       merged
-      reviewDecision
       author { login __typename }
-      reviewRequests(first: 100) {
-        nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } }
-      }
       reviews(last: 100) {
         nodes { state submittedAt author { login __typename } commit { oid } }
       }
@@ -56,7 +51,7 @@ pub const PR_ACTIVITY_QUERY: &str = r#"query PrActivity($owner: String!, $name: 
       }
       commits(last: 100) @include(if: $bot) {
         totalCount
-        nodes { commit { oid signature { isValid wasSignedByGitHub } authors(first: 5) { totalCount nodes { user { login } } } } }
+        nodes { commit { oid signature { isValid wasSignedByGitHub } authors(first: 5) { totalCount nodes { name email user { login } } } } }
       }
     }
   }
@@ -105,10 +100,6 @@ pub struct ActivityFacts {
     pub is_draft: bool,
     pub closed_or_merged: bool,
     pub head_ref: String,
-    /// Who a review is requested of right now: logins and team database ids,
-    /// lowercased.
-    pub requested_users: Vec<String>,
-    pub requested_teams: Vec<String>,
 }
 
 /// The operator's newest verdict, as the review says it.
@@ -351,57 +342,112 @@ pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
     facts.is_draft = pr.is_draft;
     facts.closed_or_merged = pr.state.as_deref().is_some_and(|s| s != "OPEN") || pr.merged;
     facts.head_ref = pr.head_ref_name;
-    for r in pr
-        .review_requests
-        .and_then(|r| r.nodes)
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.requested_reviewer)
-    {
-        if let Some(login) = r.login.filter(|l| !l.is_empty()) {
-            facts.requested_users.push(login.to_ascii_lowercase());
-        }
-        if let Some(id) = r.database_id {
-            facts.requested_teams.push(id.to_string());
-        }
-    }
     facts.foreign_commits = pr.commits.and_then(foreign_commits);
     Some(facts)
 }
 
-/// Is someone other than dependabot on the branch?  `None` past 100 commits
-/// (the window cannot show them all) or when the answer carries none.
+/// Is someone other than dependabot on the branch?  `None` when it cannot be
+/// told: past 100 commits (the window cannot show them all), an answer with no
+/// commits, or a commit whose author is not identifiable at all.
 ///
-/// A commit counts as dependabot's only when GitHub resolved every author to
-/// the dependabot account **and** GitHub itself signed it.  A commit's author
-/// name and email are whatever its pusher typed (GitHub resolves the dependabot
-/// no-reply address to the bot's account), and a contributor's own valid
-/// signature proves nothing about the author, so neither is enough on its own;
-/// an unsigned commit, or one with more authors than were read, is foreign,
-/// which holds the row.
+/// A commit counts as dependabot's only when its author is identifiable as the
+/// bot **and** GitHub itself signed it.  The author is read from whichever the
+/// answer carries (`GitActor.user` is probably null for a bot, so the login is
+/// not the only way): the resolved login, else the commit's email (the
+/// dependabot no-reply address), else its name.  A login or an email that is
+/// somebody else's makes the commit foreign whatever the name says.  Names and
+/// emails are whatever the pusher typed, so the signature is what stops a
+/// contributor passing as the bot; an unsigned commit is foreign, which holds
+/// the row.  A commit with nothing to identify its author makes the answer
+/// unknown, which shows the row.
 fn foreign_commits(c: GqlCommits) -> Option<bool> {
     let nodes = c.nodes?;
     if c.total_count > 100 || nodes.len() < c.total_count as usize {
         return None;
     }
-    let foreign = nodes.into_iter().flatten().any(|n| {
-        let Some(commit) = n.commit else { return true };
-        let signed = commit
-            .signature
-            .is_some_and(|s| s.is_valid && s.was_signed_by_github);
-        let authors_total = commit.authors.as_ref().map_or(0, |a| a.total_count);
-        let authors = commit.authors.and_then(|a| a.nodes).unwrap_or_default();
-        let all_dependabot = !authors.is_empty()
-            && authors.len() as u64 >= authors_total
-            && authors.into_iter().flatten().all(|a| {
-                a.user.as_ref().is_some_and(|u| {
-                    crate::data::perri_curation::dependabot::is_dependabot(&u.login)
-                })
-            });
-        !(signed && all_dependabot)
-    });
-    Some(foreign)
+    let mut unknown = false;
+    for n in nodes {
+        match commit_kind(n.and_then(|n| n.commit)) {
+            CommitKind::Foreign => return Some(true),
+            CommitKind::Unknown => unknown = true,
+            CommitKind::Bot => {}
+        }
+    }
+    (!unknown).then_some(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitKind {
+    Bot,
+    Foreign,
+    Unknown,
+}
+
+fn commit_kind(commit: Option<GqlCommit>) -> CommitKind {
+    let Some(commit) = commit else {
+        return CommitKind::Unknown;
+    };
+    let authors_total = commit.authors.as_ref().map_or(0, |a| a.total_count);
+    let authors = commit.authors.and_then(|a| a.nodes).unwrap_or_default();
+    if authors.is_empty() || (authors.len() as u64) < authors_total {
+        return CommitKind::Unknown;
+    }
+    let mut kind = CommitKind::Bot;
+    for a in authors {
+        match a.map_or(CommitKind::Unknown, |a| author_kind(&a)) {
+            CommitKind::Foreign => return CommitKind::Foreign,
+            CommitKind::Unknown => kind = CommitKind::Unknown,
+            CommitKind::Bot => {}
+        }
+    }
+    let signed = commit
+        .signature
+        .is_some_and(|s| s.is_valid && s.was_signed_by_github);
+    match kind {
+        CommitKind::Bot if !signed => CommitKind::Foreign,
+        k => k,
+    }
+}
+
+fn author_kind(a: &GqlGitActor) -> CommitKind {
+    fn said(s: &Option<String>) -> Option<&str> {
+        s.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let verdict = |is_bot: bool| {
+        if is_bot {
+            CommitKind::Bot
+        } else {
+            CommitKind::Foreign
+        }
+    };
+    if let Some(login) = a
+        .user
+        .as_ref()
+        .map(|u| u.login.trim())
+        .filter(|l| !l.is_empty())
+    {
+        return verdict(crate::data::perri_curation::dependabot::is_dependabot(
+            login,
+        ));
+    }
+    if let Some(email) = said(&a.email) {
+        return verdict(is_dependabot_email(email));
+    }
+    if let Some(name) = said(&a.name) {
+        return verdict(crate::data::perri_curation::dependabot::is_dependabot(name));
+    }
+    CommitKind::Unknown
+}
+
+/// `dependabot[bot]@users.noreply.github.com`, with or without GitHub's
+/// `<id>+` prefix.
+fn is_dependabot_email(email: &str) -> bool {
+    let email = email.to_ascii_lowercase();
+    let Some(local) = email.strip_suffix("@users.noreply.github.com") else {
+        return false;
+    };
+    let name = local.split_once('+').map_or(local, |(_, n)| n);
+    name == "dependabot[bot]" || name == "dependabot"
 }
 
 fn actor_login(a: &GqlActor) -> String {
@@ -486,8 +532,6 @@ struct GqlPr {
     state: Option<String>,
     #[serde(default)]
     merged: bool,
-    #[serde(default, rename = "reviewRequests")]
-    review_requests: Option<GqlRequests>,
     #[serde(default)]
     commits: Option<GqlCommits>,
     #[serde(default)]
@@ -561,18 +605,6 @@ struct GqlDismissedReview {
 }
 
 #[derive(Deserialize)]
-struct GqlRequests {
-    #[serde(default)]
-    nodes: Option<Vec<Option<GqlRequestNode>>>,
-}
-
-#[derive(Deserialize)]
-struct GqlRequestNode {
-    #[serde(default, rename = "requestedReviewer")]
-    requested_reviewer: Option<GqlRequested>,
-}
-
-#[derive(Deserialize)]
 struct GqlRequested {
     #[serde(default)]
     login: Option<String>,
@@ -622,6 +654,10 @@ struct GqlGitActors {
 struct GqlGitActor {
     #[serde(default)]
     user: Option<GqlGitUser>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 #[derive(Deserialize)]

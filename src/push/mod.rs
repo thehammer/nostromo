@@ -1623,13 +1623,13 @@ fn put_mother_texts(st: &mut State, host: &str, jobs: &[MotherJob]) {
     }
 }
 
-/// Replace the texts kept for `host`'s requested reviews.
 /// Every row of the queue, visible or hidden: review pushes are keyed by the
 /// PR, not by the group it sits in.
 fn review_rows(queue: &[PrQueueItem], hidden: &[PrQueueItem]) -> Vec<PrQueueItem> {
     queue.iter().chain(hidden).cloned().collect()
 }
 
+/// Replace the texts kept for `host`'s requested reviews.
 fn put_review_texts(st: &mut State, host: &str, queue: &[PrQueueItem]) {
     st.texts
         .retain(|k, _| !matches!(k, ItemKey::Review { host: h, .. } if h == host));

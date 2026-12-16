@@ -7,20 +7,26 @@
 //! Precedence, in order (the order *is* the behaviour):
 //!
 //! 1. Closed, merged, draft, or the operator's own PR: absent.
-//! 2. A **re-surface event** since my last review (new head, author replied,
-//!    mentioned, dismissed, ready again, re-requested) forces `needs_you`.
-//! 3. My newest verdict is an approval at the current head and nothing
-//!    re-surfaced: absent.
+//! 2. My newest verdict is an approval and the PR is *known* to be at the head
+//!    I approved (fresh facts, or a known head equal to the reviewed one) with
+//!    nothing re-surfaced: absent.  A doubtful head shows the row.
+//! 3. A review request of me on a human's PR: `needs_you`, over failing checks.
 //! 4. Failing checks (any PR), or unfinished checks on a dependabot PR:
 //!    `ci_not_ready`.
-//! 5. Dependabot: held by rule, else `bumps_ready`.
-//! 6. My newest review is a comment or a change request at this head:
+//! 5. Dependabot: a **hold** (major, GitHub Actions, our commits, a group
+//!    update) applies only on known facts and survives rebases and the bot's
+//!    own comments; only a re-request or a mention lifts it.
+//!    Known-clean: `bumps_ready`.  Facts that cannot be read: `needs_you`
+//!    (`facts_missing`), never held and never ready.
+//! 6. A **re-surface event** since my last review (new head, author replied,
+//!    mentioned, dismissed, ready again, re-requested): `needs_you`.
+//! 7. My newest review is a comment or a change request at this head:
 //!    `awaiting_author`.
-//! 7. GitHub lists the PR for me: `needs_you`.
+//! 8. GitHub lists the PR for me, or I asked changes and no facts were read:
+//!    `needs_you`.
 //!
-//! Unknown is shown: a candidate with no facts is `needs_you` when GitHub
-//! lists it for me; an unreadable update type, or a branch not known to be
-//! dependabot's alone, is held by rule rather than offered for approval.
+//! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
+//! update type, ecosystem or commit author is `facts_missing`, not a hold.
 
 use crate::data::{
     perri_activity::{ActivityFacts, MyLastVerdict},
@@ -61,7 +67,8 @@ pub struct CandidateFacts<'a> {
     pub facts_stale: bool,
     /// A commit by someone other than dependabot is on a dependabot PR's
     /// branch.  `None` unless the facts that say so are fresh and describe the
-    /// current head: anything but a known `false` holds the row.
+    /// current head, and the commit authors were identifiable: anything but a
+    /// known answer shows the row as `facts_missing`.
     pub foreign_commits: Option<bool>,
 }
 
@@ -115,12 +122,26 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         None
     };
 
-    // 3. Approved at this head, and nothing since: not on the queue at all.
-    if verdict == MyLastVerdict::Approved && resurface.is_none() && !new_head {
+    // 2. Approved at this head, and nothing since: not on the queue at all.
+    // Only when the head is known: the facts were read at the PR's current
+    // `updated_at`, or the PR's own head is known and is the one I approved.
+    let facts_fresh = act.is_some() && !f.facts_stale;
+    let head_known_same = same_head && (facts_fresh || !f.head_sha.is_empty());
+    if verdict == MyLastVerdict::Approved && resurface.is_none() && !new_head && head_known_same {
         return None;
     }
 
     let is_dependabot = dependabot::is_dependabot(f.author);
+
+    // 3. A new review request wins over failing checks on a human's PR.
+    if f.requested && !is_dependabot {
+        let reason = if reviewed {
+            QueueReason::ReviewRequestedAgain
+        } else {
+            QueueReason::ReviewRequested
+        };
+        return Some(needs_you(reason, also_reviewed));
+    }
 
     // 4. Checks.
     let ci_not_ready = match f.ci_state {
@@ -136,31 +157,47 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         });
     }
 
-    // 2. Something happened since I last looked.
+    // 5. Dependabot.
+    let mut dependabot_ready = false;
+    if is_dependabot {
+        let d = dependabot::facts(f.title, f.head_ref, f.foreign_commits);
+        match bump_verdict(&d, dependabot::is_group_title(f.title)) {
+            Bump::Held(reason) => {
+                // A hold survives a rebase and the bot's own comments, even on
+                // a PR I reviewed; only these lift it.
+                if reviewed {
+                    if let Some(lift) = hold_lift_reason(f, act, my_teams) {
+                        return Some(needs_you(lift, also_reviewed));
+                    }
+                }
+                return Some(Curated {
+                    group: QueueGroup::Held,
+                    reason,
+                    also_reviewed,
+                });
+            }
+            Bump::Missing => {
+                let reason = resurface.unwrap_or(QueueReason::FactsMissing);
+                return Some(needs_you(reason, also_reviewed));
+            }
+            Bump::Ready => dependabot_ready = true,
+        }
+    }
+
+    // 6. Something happened since I last looked.
     if let Some(reason) = resurface {
         return Some(needs_you(reason, also_reviewed));
     }
 
-    // 5. Dependabot.
-    if is_dependabot {
-        let d = dependabot::facts(f.title, f.head_ref, f.foreign_commits);
-        if let Some(reason) = held_by_rule(&d) {
-            return Some(Curated {
-                group: QueueGroup::Held,
-                reason,
-                also_reviewed,
-            });
-        }
-        if !(reviewed && same_head) {
-            return Some(Curated {
-                group: QueueGroup::BumpsReady,
-                reason: QueueReason::BumpReady,
-                also_reviewed,
-            });
-        }
+    if dependabot_ready && !(reviewed && same_head) {
+        return Some(Curated {
+            group: QueueGroup::BumpsReady,
+            reason: QueueReason::BumpReady,
+            also_reviewed,
+        });
     }
 
-    // 6. I reviewed this head and said something: the author's turn.
+    // 7. I reviewed this head and said something: the author's turn.
     if same_head {
         match verdict {
             MyLastVerdict::ChangesRequested => {
@@ -181,21 +218,18 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         }
     }
 
-    // The coarse rule, for a PR I asked changes on whose facts are missing: the
-    // author's `updated_at` has moved (shown), or has not (their turn).
+    // I asked changes and no facts were read: nothing says it is the author's
+    // turn, so it is shown.
     if act.is_none() && verdict == MyLastVerdict::ChangesRequested {
-        return Some(if f.coarse_author_responded {
-            needs_you(QueueReason::AuthorReplied, also_reviewed)
+        let reason = if f.coarse_author_responded {
+            QueueReason::AuthorReplied
         } else {
-            Curated {
-                group: QueueGroup::AwaitingAuthor,
-                reason: QueueReason::WaitingChangesRequested,
-                also_reviewed,
-            }
-        });
+            QueueReason::FactsMissing
+        };
+        return Some(needs_you(reason, also_reviewed));
     }
 
-    // 7. Does GitHub list it for me?
+    // 8. Does GitHub list it for me?
     if f.requested {
         return Some(needs_you(QueueReason::ReviewRequested, also_reviewed));
     }
@@ -254,13 +288,63 @@ fn resurface_reason(
     }
 }
 
-/// Why a dependabot PR is held on purpose, if it is.
-pub fn held_by_rule(d: &DependabotFacts) -> Option<QueueReason> {
+/// What the dependabot rules say about a bump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bump {
+    /// Held on purpose, on known facts.
+    Held(QueueReason),
+    /// Known clean: safe to approve in a sweep.
+    Ready,
+    /// A fact could not be read: never held, never ready.
+    Missing,
+}
+
+/// Judge a dependabot PR.  `group` is a title the daemon recognises as a group
+/// update, which is a known shape with no single version.
+pub fn bump_verdict(d: &DependabotFacts, group: bool) -> Bump {
+    if d.ecosystem == Ecosystem::Unknown {
+        return Bump::Missing;
+    }
+    if d.update_type == Some(UpdateType::Major) {
+        return Bump::Held(QueueReason::HeldRuleMajor);
+    }
+    if d.ecosystem == Ecosystem::Actions {
+        return Bump::Held(QueueReason::HeldRuleActions);
+    }
     match d.update_type {
-        Some(UpdateType::Major) => Some(QueueReason::HeldRuleMajor),
-        None | Some(UpdateType::Unknown) => Some(QueueReason::HeldRuleUnknownUpdate),
-        _ if d.ecosystem == Ecosystem::Actions => Some(QueueReason::HeldRuleActions),
-        _ if d.has_foreign_commits != Some(false) => Some(QueueReason::HeldRuleOurCommits),
-        _ => None,
+        None if group => return Bump::Held(QueueReason::HeldRuleUnknownUpdate),
+        None | Some(UpdateType::Unknown) => return Bump::Missing,
+        _ => {}
+    }
+    match d.has_foreign_commits {
+        Some(true) => Bump::Held(QueueReason::HeldRuleOurCommits),
+        Some(false) => Bump::Ready,
+        None => Bump::Missing,
+    }
+}
+
+/// What lifts a hold on a PR I reviewed: a request of me (or my team) or a
+/// mention.  Not a push, a rebase or the bot's own comment: a dependabot PR has
+/// no human author to reply, and a new target version is judged again by the
+/// rule itself.
+fn hold_lift_reason(
+    f: &CandidateFacts<'_>,
+    act: Option<&ActivityFacts>,
+    my_teams: &[String],
+) -> Option<QueueReason> {
+    if f.requested {
+        return Some(QueueReason::ReviewRequestedAgain);
+    }
+    let a = act?;
+    let team_asked = a
+        .rerequested_teams
+        .iter()
+        .any(|t| my_teams.iter().any(|m| m.eq_ignore_ascii_case(t)));
+    if a.rerequested || team_asked {
+        Some(QueueReason::ReviewRequestedAgain)
+    } else if a.mentioned_me {
+        Some(QueueReason::MentionedYou)
+    } else {
+        None
     }
 }

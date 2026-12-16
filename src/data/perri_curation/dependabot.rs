@@ -13,18 +13,30 @@ pub fn is_dependabot(author: &str) -> bool {
     )
 }
 
-/// The ecosystem the head branch names (`dependabot/<ecosystem>/…`).
+/// The ecosystem the head branch names (`dependabot/<ecosystem>/…`).  A branch
+/// that is empty or does not follow that shape is `Unknown`, never `Other`:
+/// `Other` is an ecosystem that was read and is none of the named ones.
 pub fn ecosystem_from_head_ref(head_ref: &str) -> Ecosystem {
     let mut parts = head_ref.split('/');
     if parts.next() != Some("dependabot") {
-        return Ecosystem::Other;
+        return Ecosystem::Unknown;
     }
     match parts.next() {
         Some("npm_and_yarn") => Ecosystem::Npm,
         Some("github_actions") => Ecosystem::Actions,
         Some("composer") => Ecosystem::Composer,
-        _ => Ecosystem::Other,
+        Some(e) if !e.is_empty() && parts.next().is_some() => Ecosystem::Other,
+        _ => Ecosystem::Unknown,
     }
+}
+
+/// Is this title dependabot's group update (`Bump the … group …`)?  A group
+/// has no single from and to version, which is a known shape, not a missing one.
+pub fn is_group_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower
+        .find("bump the ")
+        .is_some_and(|i| lower[i..].contains("group") || lower[i..].contains(" updates"))
 }
 
 /// `(package, from, to)` from `Bump <pkg> from <a> to <b>`, with the
@@ -148,6 +160,22 @@ mod tests {
             ecosystem_from_head_ref("dependabot/composer/symfony/console-6.4"),
             Ecosystem::Composer
         );
-        assert_eq!(ecosystem_from_head_ref("feature/x"), Ecosystem::Other);
+        assert_eq!(
+            ecosystem_from_head_ref("dependabot/pip/requests-2.0"),
+            Ecosystem::Other
+        );
+        for unknown in ["", "feature/x", "dependabot", "dependabot/"] {
+            assert_eq!(ecosystem_from_head_ref(unknown), Ecosystem::Unknown);
+        }
+    }
+
+    #[test]
+    fn group_titles() {
+        assert!(is_group_title(
+            "Bump the npm_and_yarn group across 1 directory with 3 updates"
+        ));
+        assert!(is_group_title("Bump the group with 3 updates"));
+        assert!(!is_group_title("Bump left-pad from 1.0.0 to 1.0.1"));
+        assert!(!is_group_title("Fix the thing"));
     }
 }

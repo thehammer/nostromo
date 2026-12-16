@@ -888,12 +888,13 @@ async fn a_dependabot_pr_in_the_same_position_goes_to_the_dependabot_bucket() {
 
     let snap = rig.fetch().await;
 
-    // The title names no update, so the rule holds it: hidden, in the
-    // dependabot bucket for an older client.
-    assert!(snap.items.is_empty());
-    assert_eq!(numbers(&snap.hidden), vec![42]);
-    assert_eq!(snap.hidden[0].bucket, "dependabot");
-    assert!(snap.hidden[0].is_bot);
+    // The title names no update and no branch was read: its facts are missing,
+    // so it is shown rather than held, in the dependabot bucket for an older
+    // client.
+    assert!(snap.hidden.is_empty());
+    assert_eq!(numbers(&snap.items), vec![42]);
+    assert_eq!(snap.items[0].bucket, "dependabot");
+    assert!(snap.items[0].is_bot);
 }
 
 /// File patterns are not read: the rule is treated as applying to every PR.
@@ -2470,13 +2471,13 @@ async fn a_listed_dependabot_pr_with_an_unsettled_re_evaluation_stays_in_the_dep
     rig.approved[0].author = "dependabot[bot]".to_owned();
     rig.publish_approved().await;
     let snap = rig.fetch().await;
-    assert_eq!(bucket_of(&snap.hidden, 42), Some("dependabot"), "setup");
+    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"), "setup");
 
     rig.reviews_fail(REPO, 42).await;
     rig.bump().await;
     let snap = rig.fetch().await;
 
-    assert_eq!(bucket_of(&snap.hidden, 42), Some("dependabot"));
+    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

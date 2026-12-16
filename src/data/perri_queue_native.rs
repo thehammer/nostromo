@@ -390,7 +390,24 @@ pub struct QueueCaches {
     pub rule_verdicts: HashMap<(String, u64), CachedVerdict>,
     /// The curated queue's revision; persisted when built with a state root.
     pub revision: RevisionTracker,
+    /// Polls that have run an activity pass: the back-off's clock.  A counter
+    /// rather than the wall clock, so tests drive it.
+    pub activity_polls: u64,
+    /// Candidates whose activity read keeps failing, and when to try again.
+    pub activity_backoff: HashMap<(String, u64), ReadBackoff>,
 }
+
+/// A PR whose activity read failed: skipped until the poll counter reaches
+/// `retry_at`, or until its `updated_at` moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadBackoff {
+    pub updated_at: String,
+    pub failures: u32,
+    pub retry_at: u64,
+}
+
+/// A PR whose read failed is skipped for 1, 2, 4, … polls, at most this many.
+pub const MAX_READ_BACKOFF_POLLS: u64 = 8;
 
 /// How long a targeted probe's verdict outlives a search that doesn't confirm
 /// it: two poll cycles.  Long enough for GitHub's index to catch up, short
@@ -507,18 +524,18 @@ pub struct Candidate {
 }
 
 impl Candidate {
-    /// The activity facts, only while they describe the PR's current state
-    /// (read at the same `updated_at`).  Older facts may say "no" about a PR
-    /// the author has since answered, so they are never trusted.
     /// Whether a commit by someone other than dependabot is on the branch, only
     /// while the fact is fresh (read at this `updated_at`) and describes the
-    /// current head.  Anything else is `None`, which the rules treat as "yes".
+    /// current head.  Anything else is `None`: unknown, which shows the row.
     pub fn foreign_commits(&self) -> Option<bool> {
         let facts = self.fresh_activity()?;
         let same_head = self.head_sha.is_empty() || facts.head_oid == self.head_sha;
         same_head.then_some(facts.foreign_commits).flatten()
     }
 
+    /// The activity facts, only while they describe the PR's current state
+    /// (read at the same `updated_at`).  Older facts may say "no" about a PR
+    /// the author has since answered, so they are never trusted.
     pub fn fresh_activity(&self) -> Option<&ActivityFacts> {
         match (&self.activity_updated_at, &self.updated_at) {
             (Some(read_at), Some(now)) if read_at == now => self.activity.as_ref(),
@@ -661,7 +678,8 @@ pub fn classify(
 ) -> Option<PrQueueItem> {
     let curated = curate_candidate(c, me, my_teams)?;
 
-    // Approval suppression, applied last.  An unresolved (empty) head_sha never
+    // The short-lived approval suppression (a bridge over search-index lag) is
+    // checked after the curated rules.  An unresolved (empty) head_sha never
     // matches a recorded entry.
     if suppress.is_suppressed(&c.repo, c.number, &c.head_sha, now_secs) {
         return None;
@@ -1744,8 +1762,10 @@ fn is_closed_marker(filter_flag: bool, head_sha: &str) -> bool {
 /// their `updated_at`: at most [`MAX_ACTIVITY_READS_PER_POLL`], never-read
 /// first and then the longest-unchanged, concurrently.  A draft, a PR of the
 /// operator's own and a closed PR cost nothing.  A read that fails or is over
-/// budget leaves the previous facts in place.
-async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
+/// budget leaves the previous facts in place; a PR whose read fails is skipped
+/// for a growing number of polls (see [`ReadBackoff`]) so it cannot take a read
+/// slot every poll and starve the others.
+pub async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
     /// One candidate due a read.  Sorts never-read first, then oldest stamp.
     #[derive(PartialEq, Eq, PartialOrd, Ord)]
     struct Due {
@@ -1754,13 +1774,24 @@ async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut Queue
         key: (String, u64),
         bot: bool,
     }
+    caches.activity_polls += 1;
+    let poll = caches.activity_polls;
+    // Forget the back-off of a PR the searches no longer return.
+    let candidates = &caches.candidates;
+    caches
+        .activity_backoff
+        .retain(|key, _| candidates.contains_key(key));
+    let backoff = &caches.activity_backoff;
     let mut due: Vec<Due> = caches
         .candidates
         .iter()
         .filter(|(_, c)| !c.draft && !c.closed_or_merged && c.author != me)
         .filter_map(|(key, c)| {
             let stamp = c.updated_at.clone()?;
-            (c.activity_updated_at.as_deref() != Some(stamp.as_str())).then(|| Due {
+            let backed_off = backoff
+                .get(key)
+                .is_some_and(|b| b.updated_at == stamp && b.retry_at > poll);
+            (!backed_off && c.activity_updated_at.as_deref() != Some(stamp.as_str())).then(|| Due {
                 read_at: c.activity_updated_at.clone(),
                 updated_at: stamp,
                 key: key.clone(),
@@ -1780,7 +1811,26 @@ async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut Queue
         }
     });
     for (key, stamp, facts) in futures::future::join_all(reads).await {
-        let (Some(facts), Some(c)) = (facts, caches.candidates.get_mut(&key)) else {
+        let Some(facts) = facts else {
+            let failures = caches
+                .activity_backoff
+                .get(&key)
+                .filter(|b| b.updated_at == stamp)
+                .map_or(0, |b| b.failures)
+                + 1;
+            let skip = (1u64 << (failures - 1).min(16)).min(MAX_READ_BACKOFF_POLLS);
+            caches.activity_backoff.insert(
+                key,
+                ReadBackoff {
+                    updated_at: stamp,
+                    failures,
+                    retry_at: poll + skip + 1,
+                },
+            );
+            continue;
+        };
+        caches.activity_backoff.remove(&key);
+        let Some(c) = caches.candidates.get_mut(&key) else {
             continue;
         };
         if facts.closed_or_merged {

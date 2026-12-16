@@ -3439,6 +3439,39 @@ async fn a_daemon_restart_does_not_re_push_the_reviews_that_were_already_request
     assert!(posts[0]["body"].as_str().unwrap().starts_with("PR #4823"));
 }
 
+#[tokio::test]
+async fn a_requested_review_with_failing_checks_is_hidden_but_still_pushed_and_counted() {
+    // Before the curated queue a requested PR with failing checks was dropped, so
+    // it pushed nothing until the checks went green.  It is now a hidden row in
+    // the `requested` bucket (`ci_not_ready`), and a hidden request still counts:
+    // it pushes when it first appears, while red, and is in the badge.
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    rig.engine.ingest(fetched_frame(None, vec![]), t0 + secs(5));
+    rig.engine.step_at(t0 + secs(5)).await;
+    assert!(rig.posts().await.is_empty());
+
+    rig.engine
+        .ingest(grouped_frame(vec![], vec![requested(4821)]), t0 + secs(400));
+    rig.engine.step_at(t0 + secs(400)).await;
+    rig.engine.step_at(t0 + secs(520)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert!(posts[0]["body"].as_str().unwrap().starts_with("PR #4821"));
+    assert_eq!(rig.waiting("dev-1").1, 1, "and it is in the badge");
+
+    // Going green moves it to the visible list: not news again.
+    rig.engine
+        .ingest(grouped_frame(vec![requested(4821)], vec![]), t0 + secs(900));
+    rig.engine.step_at(t0 + secs(900)).await;
+    rig.engine.step_at(t0 + secs(1100)).await;
+    assert_eq!(rig.posts().await.len(), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1);
+}
+
 /// What `perri_queue_native` publishes when GitHub fails before its first
 /// successful fetch (client init, auth check, first search): an empty queue,
 /// `stale`, an `error`, and no `generated_at`.

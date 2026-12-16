@@ -365,8 +365,8 @@ fn dependabot_is_held_by_rule_or_ready_to_batch() {
             "Bump x from 1.2.3 to 1.2.4",
             npm,
             None,
-            QueueGroup::Held,
-            HeldRuleOurCommits,
+            QueueGroup::NeedsYou,
+            FactsMissing,
         ),
         (
             "Bump x from 1.2.3 to 1.3.0",
@@ -453,19 +453,267 @@ fn stale_facts_cannot_hide_a_pr_the_author_may_have_answered() {
 }
 
 #[test]
-fn a_change_request_with_no_facts_follows_the_coarse_rule() {
+fn a_change_request_with_no_facts_is_shown() {
     let f = CandidateFacts {
         my_review: Some(("CHANGES_REQUESTED", Some("2026-12-14T10:00:00Z"))),
         listed: false,
         coarse_author_responded: true,
         ..base()
     };
-    assert_eq!(verdict(&f).unwrap().0, QueueGroup::NeedsYou);
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::AuthorReplied))
+    );
     let f = CandidateFacts {
         coarse_author_responded: false,
         ..f
     };
-    assert_eq!(verdict(&f).unwrap().0, QueueGroup::AwaitingAuthor);
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing)),
+        "an unmoved updated_at is not evidence that it is the author's turn"
+    );
+}
+
+// ── Perri round 1 ────────────────────────────────────────────────────────────
+
+fn stale<'a>(a: &'a ActivityFacts) -> CandidateFacts<'a> {
+    CandidateFacts {
+        activity: Some(a),
+        facts_stale: true,
+        ..base()
+    }
+}
+
+#[test]
+fn an_approval_hides_only_when_the_head_is_known() {
+    let approved = reviewed(MyLastVerdict::Approved, HEAD);
+
+    // Fresh facts at the reviewed head: hidden, even with the head unknown.
+    let f = CandidateFacts {
+        activity: Some(&approved),
+        head_sha: "",
+        ..base()
+    };
+    assert_eq!(verdict(&f), None, "head unknown, facts fresh");
+
+    // Stale facts, head unknown: the PR may have moved since.
+    let f = CandidateFacts {
+        head_sha: "",
+        ..stale(&approved)
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits)),
+        "stale facts and an unknown head"
+    );
+
+    // Stale facts, but the PR's own head is known and is the approved one.
+    assert_eq!(verdict(&stale(&approved)), None, "head known and equal");
+
+    // Head known and different: back, whatever the facts' age.
+    let f = CandidateFacts {
+        head_sha: "sha-moved",
+        ..stale(&approved)
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits)),
+        "head known and different"
+    );
+}
+
+#[test]
+fn an_approval_known_only_from_the_reviews_api_is_not_trusted_to_hide() {
+    // No facts: no reviewed head to compare, so a listed PR is shown.
+    let f = CandidateFacts {
+        my_review: Some(("APPROVED", Some("2026-12-14T10:00:00Z"))),
+        activity: None,
+        head_sha: "",
+        ..base()
+    };
+    assert_eq!(verdict(&f).map(|v| v.0), Some(QueueGroup::NeedsYou));
+    // Even with a known head: nothing says which head was approved.
+    let f = CandidateFacts {
+        head_sha: HEAD,
+        ..f
+    };
+    assert_eq!(verdict(&f).map(|v| v.0), Some(QueueGroup::NeedsYou));
+    // Not listed by GitHub: it was approved, nothing asks for it.
+    let f = CandidateFacts { listed: false, ..f };
+    assert_eq!(verdict(&f), None);
+}
+
+#[test]
+fn a_new_review_request_beats_failing_checks_on_a_human_pr() {
+    let f = CandidateFacts {
+        requested: true,
+        ci_state: CiState::Failure,
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequested))
+    );
+    let a = reviewed(MyLastVerdict::Commented, HEAD);
+    let f = CandidateFacts {
+        activity: Some(&a),
+        ..f
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain))
+    );
+    // Without the request the checks win, as before.
+    let f = CandidateFacts {
+        requested: false,
+        ..f
+    };
+    assert_eq!(verdict(&f).unwrap().0, QueueGroup::CiNotReady);
+}
+
+#[test]
+fn a_re_request_on_a_dependabot_pr_with_red_checks_keeps_the_checks_rule() {
+    let a = reviewed(MyLastVerdict::Commented, HEAD);
+    let f = CandidateFacts {
+        requested: true,
+        ci_state: CiState::Failure,
+        activity: Some(&a),
+        ..bot(
+            "Bump x from 1.2.3 to 1.2.4",
+            "dependabot/npm_and_yarn/x",
+            Some(false),
+        )
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::CiNotReady, QueueReason::ChecksFailing))
+    );
+}
+
+fn held_major<'a>() -> CandidateFacts<'a> {
+    bot(
+        "Bump x from 1.2.3 to 3.0.0",
+        "dependabot/npm_and_yarn/x",
+        Some(false),
+    )
+}
+
+#[test]
+fn a_hold_survives_a_rebase_and_the_bots_comments_even_after_i_reviewed_it() {
+    let mut a = reviewed(MyLastVerdict::Commented, "sha-older");
+    a.author_responded = true; // dependabot rebased and commented
+    let f = CandidateFacts {
+        activity: Some(&a),
+        ..held_major()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::HeldRuleMajor))
+    );
+    // Also when the stale-facts fallback would have said the author replied.
+    let f = CandidateFacts {
+        activity: Some(&a),
+        facts_stale: true,
+        coarse_author_responded: true,
+        ..held_major()
+    };
+    assert_eq!(verdict(&f).unwrap().0, QueueGroup::Held);
+}
+
+#[test]
+fn only_a_request_or_a_mention_lifts_a_hold() {
+    let lifted = |edit: &dyn Fn(&mut ActivityFacts), requested: bool| {
+        let mut a = reviewed(MyLastVerdict::Commented, HEAD);
+        edit(&mut a);
+        verdict(&CandidateFacts {
+            activity: Some(&a),
+            requested,
+            ..held_major()
+        })
+    };
+    assert_eq!(
+        lifted(&|_| {}, true),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain))
+    );
+    assert_eq!(
+        lifted(&|a| a.rerequested = true, false),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain))
+    );
+    assert_eq!(
+        lifted(&|a| a.mentioned_me = true, false),
+        Some((QueueGroup::NeedsYou, QueueReason::MentionedYou))
+    );
+    // Not lifts: a dismissal, a ready-again event, a new head, the bot's own
+    // reply.
+    for edit in [
+        (&|a: &mut ActivityFacts| a.review_dismissed = true) as &dyn Fn(&mut ActivityFacts),
+        &|a| a.ready_again = true,
+        &|a| a.author_responded = true,
+        &|a| a.head_oid = "sha-new".into(),
+    ] {
+        assert_eq!(lifted(edit, false).unwrap().0, QueueGroup::Held);
+    }
+}
+
+#[test]
+fn a_hold_needs_known_facts() {
+    // The rule never matched on known facts, so there is nothing to hold.
+    for (title, head_ref, foreign) in [
+        (
+            "Bump x from 1.2.3 to 1.2.4",
+            "dependabot/npm_and_yarn/x",
+            None,
+        ),
+        ("Bump x from 1.2.3 to 1.2.4", "", Some(false)),
+        ("Bump x from 1.2.3 to 3.0.0", "", Some(false)),
+        ("Bump x from 1.2.3 to 3.0.0", "feature/x", Some(false)),
+        (
+            "Bump x from 1a2b3c4 to 9f8e7d6",
+            "dependabot/npm_and_yarn/x",
+            Some(false),
+        ),
+        ("Fix the thing", "dependabot/npm_and_yarn/x", Some(false)),
+    ] {
+        assert_eq!(
+            verdict(&bot(title, head_ref, foreign)),
+            Some((QueueGroup::NeedsYou, QueueReason::FactsMissing)),
+            "{title} {head_ref:?} {foreign:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_ecosystem_is_never_ready() {
+    // An Actions patch bump whose branch name was not read.
+    let f = bot(
+        "Bump actions/checkout from v4.1.0 to v4.1.1",
+        "",
+        Some(false),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing))
+    );
+    // Read, it is held as Actions.
+    let f = bot(
+        "Bump actions/checkout from v4.1.0 to v4.1.1",
+        "dependabot/github_actions/actions/checkout-4.1.1",
+        Some(false),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::HeldRuleActions))
+    );
+}
+
+#[test]
+fn an_unknown_author_is_not_a_bot_and_is_shown() {
+    let f = CandidateFacts {
+        author: "",
+        ..base()
+    };
+    assert_eq!(verdict(&f).map(|v| v.0), Some(QueueGroup::NeedsYou));
 }
 
 #[test]
