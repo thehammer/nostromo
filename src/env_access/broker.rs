@@ -487,64 +487,18 @@ impl EnvAccessBroker {
             .map_err(|r| self.refuse(&facts, r))?;
 
         // 5. Approval.
-        if let Some((request_id, rx)) = asked {
-            let mut pending = PendingGuard {
-                broker: self,
-                request_id: &request_id,
-                armed: true,
-            };
-            let answer = tokio::select! {
-                answer = tokio::time::timeout(self.cfg.prompt_timeout, rx) => answer,
-                () = gone => {
-                    pending.end("requester_gone");
-                    return Err(self.refuse(&facts, TunnelRefusal::RequesterGone));
-                }
-            };
-            pending.armed = false;
-            match answer {
-                Ok(Ok(Answer::Approved(conn))) => {
-                    self.resolve(&request_id, "approved");
-                    self.audit(Event::EnvTunnelApproved {
-                        facts: facts.clone(),
-                        approver: approver(&conn),
-                    });
-                }
-                Ok(Ok(Answer::Denied(conn))) => {
-                    self.resolve(&request_id, "denied");
-                    self.lock()
-                        .cooldowns
-                        .insert(entry.id.to_string(), Instant::now() + DENIAL_COOLDOWN);
-                    self.audit(Event::EnvTunnelDenied {
-                        facts: facts.clone(),
-                        approver: approver(&conn),
-                    });
-                    return Err(TunnelRefusal::Denied);
-                }
-                Ok(Ok(Answer::OperatorGone)) | Ok(Err(_)) => {
-                    self.resolve(&request_id, "operator_gone");
-                    return Err(self.refuse(&facts, TunnelRefusal::NoOperator));
-                }
-                Err(_) => {
-                    pending.armed = true;
-                    pending.end("timed_out");
-                    self.audit(Event::EnvTunnelTimedOut {
-                        facts: facts.clone(),
-                    });
-                    return Err(TunnelRefusal::TimedOut);
-                }
+        match asked {
+            Some((request_id, rx)) => {
+                self.await_approval(&entry, &facts, &request_id, rx, gone)
+                    .await?;
             }
-        } else {
-            self.audit(Event::EnvTunnelAutoAllowed {
+            None => self.audit(Event::EnvTunnelAutoAllowed {
                 facts: facts.clone(),
-            });
+            }),
         }
 
         // The policy may have been reloaded while the person decided.
-        let still = match &self.lock().policy {
-            PolicyState::Loaded(p) => p.tunnel(entry.id.as_str()) == Some(&entry),
-            _ => false,
-        };
-        if !still {
+        if !self.entry_unchanged(&entry) {
             return Err(self.refuse(&facts, TunnelRefusal::UnknownTunnel));
         }
 
@@ -599,6 +553,73 @@ impl EnvAccessBroker {
             port,
             expires_at,
         })
+    }
+
+    /// Step 5: wait for the person's answer on the sheet `reserve` raised.
+    /// `Ok` means approved; every other outcome is the refusal to return. If
+    /// this future is dropped while waiting, the guard ends the prompt.
+    async fn await_approval(
+        &self,
+        entry: &TunnelEntry,
+        facts: &EnvTunnelFacts,
+        request_id: &str,
+        rx: oneshot::Receiver<Answer>,
+        gone: impl Future<Output = ()>,
+    ) -> Result<(), TunnelRefusal> {
+        let mut pending = PendingGuard {
+            broker: self,
+            request_id,
+            armed: true,
+        };
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(self.cfg.prompt_timeout, rx) => answer,
+            () = gone => {
+                pending.end("requester_gone");
+                return Err(self.refuse(facts, TunnelRefusal::RequesterGone));
+            }
+        };
+        pending.armed = false;
+        match answer {
+            Ok(Ok(Answer::Approved(conn))) => {
+                self.resolve(request_id, "approved");
+                self.audit(Event::EnvTunnelApproved {
+                    facts: facts.clone(),
+                    approver: approver(&conn),
+                });
+                Ok(())
+            }
+            Ok(Ok(Answer::Denied(conn))) => {
+                self.resolve(request_id, "denied");
+                self.lock()
+                    .cooldowns
+                    .insert(entry.id.to_string(), Instant::now() + DENIAL_COOLDOWN);
+                self.audit(Event::EnvTunnelDenied {
+                    facts: facts.clone(),
+                    approver: approver(&conn),
+                });
+                Err(TunnelRefusal::Denied)
+            }
+            Ok(Ok(Answer::OperatorGone)) | Ok(Err(_)) => {
+                self.resolve(request_id, "operator_gone");
+                Err(self.refuse(facts, TunnelRefusal::NoOperator))
+            }
+            Err(_) => {
+                pending.armed = true;
+                pending.end("timed_out");
+                self.audit(Event::EnvTunnelTimedOut {
+                    facts: facts.clone(),
+                });
+                Err(TunnelRefusal::TimedOut)
+            }
+        }
+    }
+
+    /// Whether the loaded policy still holds exactly this entry.
+    fn entry_unchanged(&self, entry: &TunnelEntry) -> bool {
+        match &self.lock().policy {
+            PolicyState::Loaded(p) => p.tunnel(entry.id.as_str()) == Some(entry),
+            _ => false,
+        }
     }
 
     /// Step 4: the limits, the slot and (for a prompt) the sheet, under one lock.
