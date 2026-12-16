@@ -11,8 +11,9 @@
 //!    (`launcher_hash_mismatch`);
 //! 4. limits: one production and two staging tunnels at once, the same id not
 //!    twice (`limit_reached`); one pending prompt per daemon
-//!    (`request_pending`); 60 s after a denial the same id is refused
-//!    (`request_cooldown`);
+//!    (`request_pending`); the same id is refused (`request_cooldown`) for
+//!    60 s after a denial or a requester that left its prompt, and for 5 min
+//!    after a prompt nobody answered;
 //! 5. approval: production always, staging writes or reads without a
 //!    read-only database user, prompt the operator connections that declared
 //!    [`ENV_TUNNEL_CONFIRM`] and only them (none: `no_operator`; deny or
@@ -59,8 +60,13 @@ pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// SIGTERM, then SIGKILL this much later.
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
-/// After a denial, the same tunnel id is refused for this long.
+/// After a denial, the same tunnel id is refused for this long. A requester
+/// that went away while its prompt was up waits as long.
 pub const DENIAL_COOLDOWN: Duration = Duration::from_secs(60);
+/// After a prompt nobody answered, the same tunnel id is refused for this
+/// long, so an agent cannot put a prompt up every [`PROMPT_TIMEOUT`] to wear
+/// the operator down.
+pub const TIMEOUT_COOLDOWN: Duration = Duration::from_secs(300);
 /// A reload confirm must follow its preview within this long.
 pub const PREVIEW_WINDOW: Duration = Duration::from_secs(120);
 /// At most this many production tunnels at once.
@@ -610,7 +616,9 @@ impl EnvAccessBroker {
                 Err(_) => Ok((&mut rx).await),
             },
             () = gone => {
-                pending.end("requester_gone");
+                if pending.end("requester_gone") {
+                    self.cool_down(entry, DENIAL_COOLDOWN);
+                }
                 return Err(self.refuse(facts, TunnelRefusal::RequesterGone));
             }
         };
@@ -626,9 +634,7 @@ impl EnvAccessBroker {
             }
             Ok(Ok(Answer::Denied(conn))) => {
                 self.resolve(request_id, "denied", asked);
-                self.lock()
-                    .cooldowns
-                    .insert(entry.id.to_string(), Instant::now() + DENIAL_COOLDOWN);
+                self.cool_down(entry, DENIAL_COOLDOWN);
                 self.audit(Event::EnvTunnelDenied {
                     facts: facts.clone(),
                     approver: approver(&conn),
@@ -640,12 +646,20 @@ impl EnvAccessBroker {
                 Err(self.refuse(facts, TunnelRefusal::NoOperator))
             }
             Err(_) => {
+                self.cool_down(entry, TIMEOUT_COOLDOWN);
                 self.audit(Event::EnvTunnelTimedOut {
                     facts: facts.clone(),
                 });
                 Err(TunnelRefusal::TimedOut)
             }
         }
+    }
+
+    /// Refuse new requests for `entry` (`request_cooldown`) for `how_long`.
+    fn cool_down(&self, entry: &TunnelEntry, how_long: Duration) {
+        self.lock()
+            .cooldowns
+            .insert(entry.id.to_string(), Instant::now() + how_long);
     }
 
     /// `None` while the daemon is not stopping and the loaded policy still

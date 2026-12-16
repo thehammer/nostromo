@@ -40,8 +40,19 @@ cause) loads whatever root-owned file is there, so an edit made with `sudo` is i
 restart whether or not it was confirmed.
 
 `NOSTROMO_ENV_POLICY_PATH` and `NOSTROMO_ENV_POLICY_UID` (a uid, or `self`) move the file and its
-expected owner for a QA daemon (`NOSTROMO_QA_DAEMON=1`) only. Anywhere else they are ignored, with
-a warning in the daemon log.
+expected owner, for tests only. Both conditions must hold:
+
+- the build carries them: only test builds do (`cargo test`, or the `test-support` feature).
+  `make daemon`, `make install-daemon` and the QA harness build without it, so a daemon you
+  install refuses them whatever its environment says;
+- the daemon is an isolated QA instance: `NOSTROMO_QA_DAEMON=1`, **and** a `HOME` that is not your
+  account's home directory (read from the user database, which a same-user process cannot change),
+  **and** a socket that is not the default `~/.nostromo/nostromd.sock` under that home.
+
+The flag alone counts for nothing, because it comes from the daemon's launchd plist, which you
+own and so can an agent. A daemon on the default `HOME` or socket refuses both overrides, logs a
+warning and reads the root-owned file. The same rule applies to the flag's other effect: such a
+daemon does not accept the QA app as the operator app either.
 
 ### Schema
 
@@ -129,7 +140,9 @@ connection counts. Until the Mac app declares the capability (G3), every prompt 
 
 - At most one production and two staging tunnels at once; the same id never twice.
 - One prompt waits at a time (per daemon).
-- After a denial, the same tunnel id is refused for 60 s.
+- After a denial, the same tunnel id is refused for 60 s; the same after the asker went away while
+  its prompt was up. After a prompt nobody answered within 120 s, it is refused for 5 min, so an
+  agent cannot put a production prompt up every two minutes to wear you down.
 - A tunnel closes at its TTL. Nothing extends it; ask again for a new one (and a new click).
 - On close (TTL, `tunnel close`, daemon shutdown, a policy change that alters or removes its entry,
   or the CLI exiting) the daemon sends SIGTERM to the tunnel's process group and SIGKILL 5 s later.
@@ -176,7 +189,7 @@ reason `policy_changed`.
 | `launcher_hash_mismatch` | It is, but its file no longer hashes to the pin. |
 | `limit_reached` | Too many tunnels of that class open, or this one is open already. |
 | `request_pending` | Another prompt is waiting. |
-| `request_cooldown` | This tunnel was denied less than 60 s ago. |
+| `request_cooldown` | This tunnel was denied (or its asker left the prompt) less than 60 s ago, or its last prompt went unanswered less than 5 min ago. |
 | `no_operator` | No app that can show the prompt is connected (or it went away). |
 | `denied` | The person said no (or dismissed the prompt). |
 | `timed_out` | Nobody answered within 120 s. |
@@ -237,10 +250,27 @@ These are yours; nothing in Nostromo does them:
 - **The CLI's own surroundings are the user's.** The daemon runs the CLI with the user's `HOME`
   (it needs the SSO token cache in `~/.aws/sso`), so the CLI's per-user files (for example its
   alias file) apply; the CLI itself can be named in `~/.config/nostromo/config.toml`, and the
-  session-manager plugin is found on a `PATH` that includes `/opt/homebrew/bin`. The QA overrides
-  above are switched by the daemon's environment, which comes from a launchd plist the user owns.
-  None of this gives an agent more than running the AWS CLI itself would, but the audit's
-  "opened" line records what the daemon asked for, not what such a file made the CLI do.
+  session-manager plugin is found on a `PATH` that includes `/opt/homebrew/bin`. None of this
+  gives an agent more than running the AWS CLI itself would, but the audit's "opened" line records
+  what the daemon asked for, not what such a file made the CLI do.
+- **The daemon and its launchd plist are the user's files.** An installed daemon refuses the QA
+  overrides (see "The policy file"), so editing the plist no longer points it at a policy an agent
+  wrote. But a same-user process can still replace the daemon binary in `~/.local/bin`, or write a
+  launchd job of its own that runs the AWS CLI. The root-owned policy binds the daemon you
+  installed; it is not a boundary against code that replaces that daemon. What stays out of
+  reach is what AWS enforces: your SSO session and the IAM role's permissions.
+- **The TTL is enforced by the daemon alone.** Once a production tunnel is approved, its process
+  group lives until the daemon stops it. A same-user process that stops the daemon
+  (`kill -STOP`), or kills it and unloads its launchd job, keeps the tunnel open past its TTL until
+  a daemon starts again and sweeps the ledger. The sweep is skipped while the pid the ledger names
+  for the old daemon is alive, and the ledger is a same-user file. The tunnel's own process is not
+  bounded: an in-group watchdog or a timeout wrapper would be one more same-user process that the
+  same agent can stop or kill, macOS ships no `timeout`, and an `alarm` in the CLI does not reach
+  the session-manager plugin it starts. The backstop is on the AWS side, and it is yours to set
+  by hand: a short maximum session duration on the production role, and Session Manager
+  preferences with a short idle timeout and maximum session duration. Whether those end a
+  port-forwarding session that is already open is **unverified**. Check with a staging tunnel
+  before you rely on it.
 - **A same-user process can start its own port-forward** with the user's own AWS config. The guard
   blocks typed `aws ssm start-session` in agent sessions; the process watcher (G2w) kills
   unsanctioned tunnels it can attribute to agents.

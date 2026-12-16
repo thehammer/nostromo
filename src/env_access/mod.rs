@@ -23,7 +23,7 @@ pub mod launcher;
 pub mod policy;
 
 pub use broker::{BrokerConfig, EnvAccessBroker, OpenRequest, Opened, TunnelRefusal};
-pub use policy::{Policy, PolicyLocation, PolicyState, RejectReason};
+pub use policy::{InstanceFacts, Policy, PolicyLocation, PolicyState, RejectReason};
 
 /// The capability an operator connection declares when it can show the
 /// tunnel confirm sheet: the only connections a prompt goes to.

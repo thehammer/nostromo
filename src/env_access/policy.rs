@@ -10,8 +10,9 @@
 //! root-owned sticky directory such as `/tmp` excepted). Anything else is
 //! [`PolicyState::Rejected`], and then no tunnel of any class can open.
 //!
-//! The location and expected uid can be overridden only by a QA daemon
-//! (`NOSTROMO_QA_DAEMON=1`); anywhere else the overrides are ignored loudly.
+//! The location and expected uid can be overridden only in a test build, and
+//! there only by an isolated QA instance (see [`InstanceFacts`]); anywhere else
+//! the overrides are refused loudly.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -30,10 +31,12 @@ use super::{Access, EnvClass, TunnelId};
 pub const MACOS_POLICY_PATH: &str = "/Library/Application Support/Nostromo/environments.toml";
 /// Where the policy lives on Linux.
 pub const LINUX_POLICY_PATH: &str = "/etc/nostromo/environments.toml";
-/// QA only: another policy path. Ignored (with a warning) unless `NOSTROMO_QA_DAEMON=1`.
+/// QA only: another policy path. Refused (with a warning) unless
+/// [`PolicyLocation::from_env_values`] allows it.
 pub const POLICY_PATH_ENV: &str = "NOSTROMO_ENV_POLICY_PATH";
 /// QA only: the uid the policy file and its directories must be owned by,
-/// instead of root. Ignored (with a warning) unless `NOSTROMO_QA_DAEMON=1`.
+/// instead of root. Refused (with a warning) unless
+/// [`PolicyLocation::from_env_values`] allows it.
 pub const POLICY_UID_ENV: &str = "NOSTROMO_ENV_POLICY_UID";
 /// The env switch that marks a QA daemon.
 pub const QA_DAEMON_ENV: &str = "NOSTROMO_QA_DAEMON";
@@ -165,23 +168,31 @@ impl PolicyLocation {
     }
 
     /// The location from the given environment values: the platform default,
-    /// with `path_override` and `uid_override` honoured only for a QA daemon
-    /// (`qa_daemon`). Anywhere else a set override is ignored with a warning.
-    /// A `uid_override` of `"self"` means the daemon's own uid.
+    /// with `path_override` and `uid_override` honoured only when this build
+    /// carries the overrides at all ([`OVERRIDES_COMPILED`]) **and** the
+    /// daemon is an isolated QA instance ([`InstanceFacts::is_qa_instance`]).
+    /// Anywhere else a set override is refused with a warning and the
+    /// root-owned platform file is used. A `uid_override` of `"self"` means
+    /// the daemon's own uid.
     pub fn from_env_values(
-        qa_daemon: bool,
+        instance: &InstanceFacts,
         path_override: Option<&str>,
         uid_override: Option<&str>,
     ) -> Self {
         let mut loc = Self::platform_default();
         let path_override = path_override.filter(|p| !p.is_empty());
         let uid_override = uid_override.filter(|u| !u.is_empty());
-        if !qa_daemon {
-            if path_override.is_some() {
-                warn!("{POLICY_PATH_ENV} ignored: it is honoured only when {QA_DAEMON_ENV}=1");
-            }
-            if uid_override.is_some() {
-                warn!("{POLICY_UID_ENV} ignored: it is honoured only when {QA_DAEMON_ENV}=1");
+        if path_override.is_none() && uid_override.is_none() {
+            return loc;
+        }
+        if let Some(why) = override_refusal(instance) {
+            for (set, name) in [
+                (path_override.is_some(), POLICY_PATH_ENV),
+                (uid_override.is_some(), POLICY_UID_ENV),
+            ] {
+                if set {
+                    warn!("{name} refused: {why}; the root-owned policy file is used");
+                }
             }
             return loc;
         }
@@ -207,12 +218,127 @@ impl PolicyLocation {
 
     /// [`Self::from_env_values`] from the process environment.
     pub fn from_env() -> Self {
-        let qa = std::env::var(QA_DAEMON_ENV).is_ok_and(|v| v == "1");
         Self::from_env_values(
-            qa,
+            &InstanceFacts::from_process(),
             std::env::var(POLICY_PATH_ENV).ok().as_deref(),
             std::env::var(POLICY_UID_ENV).ok().as_deref(),
         )
+    }
+}
+
+/// Whether this build carries the policy location overrides at all. Only test
+/// builds do (`cfg(test)`, or the `test-support` feature the crate's own tests
+/// enable): `make daemon` and the QA harness build without it, so a release
+/// daemon refuses the overrides whatever its environment says.
+pub const OVERRIDES_COMPILED: bool = cfg!(any(test, feature = "test-support"));
+
+/// Why the overrides are refused for `instance` (a closed phrase), or `None`
+/// when they may be honoured.
+fn override_refusal(instance: &InstanceFacts) -> Option<&'static str> {
+    if !OVERRIDES_COMPILED {
+        Some("not compiled into this build")
+    } else if !instance.qa_flag {
+        Some("honoured only when NOSTROMO_QA_DAEMON=1")
+    } else if !instance.is_qa_instance() {
+        Some("this daemon runs on the default HOME or socket, not as an isolated QA instance")
+    } else {
+        None
+    }
+}
+
+/// The facts that decide whether this daemon is an isolated QA instance, the
+/// only kind that may move the policy or its expected owner.
+///
+/// `NOSTROMO_QA_DAEMON=1` alone proves nothing: it comes from the daemon's
+/// environment, and the user's launchd plist is user-writable. A QA instance
+/// (`scripts/qa/lib/qa_instance.py`) also runs with its own `HOME` and its own
+/// socket. So the overrides need the flag **and** a `HOME` that is not the
+/// account's home directory (read from the user database, which a same-user
+/// process cannot change) **and** a socket that is not the account's default
+/// one. A daemon that the operator's app can reach (default socket, default
+/// `HOME`) never qualifies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceFacts {
+    /// `NOSTROMO_QA_DAEMON=1` is set.
+    pub qa_flag: bool,
+    /// `$HOME` as the daemon sees it.
+    pub home: Option<PathBuf>,
+    /// The daemon's IPC socket (`NOSTROMD_SOCKET`, else under `$HOME`).
+    pub socket: PathBuf,
+    /// The account's home directory from the user database (`getpwuid`).
+    pub account_home: Option<PathBuf>,
+}
+
+impl InstanceFacts {
+    /// The facts for this process.
+    pub fn from_process() -> Self {
+        Self {
+            qa_flag: std::env::var(QA_DAEMON_ENV).is_ok_and(|v| v == "1"),
+            home: std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from),
+            socket: crate::ipc::protocol::default_socket_path(),
+            account_home: account_home(),
+        }
+    }
+
+    /// True when the QA flag is set and neither `HOME` nor the socket is the
+    /// account's default. Unknown facts (no `HOME`, no user-database entry)
+    /// count against it.
+    pub fn is_qa_instance(&self) -> bool {
+        let (Some(home), Some(account_home)) = (&self.home, &self.account_home) else {
+            return false;
+        };
+        let default_socket = account_home.join(".nostromo").join("nostromd.sock");
+        self.qa_flag
+            && !same_place(home, account_home)
+            && !same_place(&self.socket, &default_socket)
+    }
+}
+
+/// The account's home directory from the user database, or `None`.
+fn account_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: an all-zero `passwd` is a valid out-parameter for getpwuid_r.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; `buf` outlives `pwd`'s
+    // borrowed strings, which are copied out before it is dropped.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut pwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r succeeded, so `pw_dir` is a NUL-terminated string in `buf`.
+    let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+    let dir = std::ffi::OsStr::from_bytes(dir.to_bytes());
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// Whether `a` and `b` name the same place: both resolved through symlinks
+/// as far as they exist (the leaf need not), compared component by component.
+fn same_place(a: &Path, b: &Path) -> bool {
+    resolved(a) == resolved(b)
+}
+
+fn resolved(p: &Path) -> PathBuf {
+    if let Ok(full) = p.canonicalize() {
+        return full;
+    }
+    match (p.parent(), p.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            resolved(parent).join(name)
+        }
+        _ => p.components().collect(),
     }
 }
 

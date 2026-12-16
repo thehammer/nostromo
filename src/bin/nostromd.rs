@@ -356,7 +356,17 @@ async fn main() -> Result<()> {
     let socket_path = nostromo::ipc::default_socket_path();
     // Only the verified Mac app may answer decisions. In QA mode the isolated
     // QA instance's bundle id is accepted too; the user's daemon never sets it.
-    let qa_mode = std::env::var("NOSTROMO_QA_DAEMON").is_ok_and(|v| v == "1");
+    // The flag alone comes from the (user-writable) launchd plist, so it counts
+    // only for an isolated QA instance: its own HOME and socket, never the
+    // operator's (see `InstanceFacts`).
+    let instance = nostromo::env_access::InstanceFacts::from_process();
+    let qa_mode = instance.qa_flag && instance.is_qa_instance();
+    if instance.qa_flag && !qa_mode {
+        warn!(
+            "NOSTROMO_QA_DAEMON=1 refused for the operator-app check: this daemon runs on the default \
+             HOME or socket, not as an isolated QA instance; only the installed app is accepted"
+        );
+    }
     if qa_mode {
         warn!(
             "NOSTROMO_QA_DAEMON=1: QA MODE. The QA app bundle ({}) is accepted as the operator app. \
