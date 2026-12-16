@@ -1610,6 +1610,25 @@ class NostromodClient {
         }
     }
 
+    /// Read a conversation or thread (newest page, or the page older than `before`). Reading only.
+    @discardableResult
+    func slackConversationRequest(requestId: String, conversation: String, threadTs: String?, before: String?,
+                                  limit: Int = SlackConversationRequest.maxLimit) -> Bool {
+        sendOperatorNonceVerb("slack_conversation_request", requiring: nil) {
+            SlackConversationRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                     before: before, limit: limit, operatorNonce: $0)
+        }
+    }
+
+    /// Mark a conversation (Slack's own read cursor) or a thread (kept in Fred only) read up to `upToTs`.
+    @discardableResult
+    func slackMarkRead(requestId: String, conversation: String, threadTs: String?, upToTs: String) -> Bool {
+        sendOperatorNonceVerb("slack_mark_read", requiring: nil) {
+            SlackMarkReadRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                 upToTs: upToTs, operatorNonce: $0)
+        }
+    }
+
     /// Whether the operator is at this Mac. Written only to a daemon that advertised `presence`.
     func sendOperatorPresence(state: String) {
         guard daemonAdvertisesPresence else { return }

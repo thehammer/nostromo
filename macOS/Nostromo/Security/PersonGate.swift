@@ -51,4 +51,13 @@ struct PersonGate {
            event.clickCount > 1 { return nil }
         return permit(button: button)
     }
+
+    /// The gesture for Return typed in a confirmation's prompt, which went on screen at `shownAt`. Nil unless a
+    /// person typed it: a key-down (not a key-up), not a held key repeating, after `armDelay`, and a real key
+    /// event for this window (`permit`: not app-control's, not stale, not another window's).
+    func permitConfirmation(returnKey event: NSEvent, control: NSView, shownAt: TimeInterval?) -> SharingGesture? {
+        guard event.type == .keyDown, !event.isARepeat,
+              let shownAt, now() - shownAt >= Self.armDelay else { return nil }
+        return permit(event: event, control: control)
+    }
 }
