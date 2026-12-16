@@ -240,7 +240,8 @@ final class FredSlackConversationView: NSView {
         statusText = state.isLoaded ? "" : FredSlackConversationWording.loading
         refreshStatus()
         actions.conversation(context.conversationId, context.threadTs, nil) { [weak self] outcome in
-            guard let self, self.generation == mine else { return }
+            guard let self else { return done(false) }
+            guard self.generation == mine else { return done(false) }
             switch outcome {
             case .frame(let frame):
                 guard frame.conversation == self.context.conversationId, frame.threadTs == self.context.threadTs else {
@@ -265,8 +266,9 @@ final class FredSlackConversationView: NSView {
         isLoadingOlder = true
         let mine = generation
         actions.conversation(context.conversationId, context.threadTs, before) { [weak self] outcome in
-            guard let self, self.generation == mine else { return }
+            guard let self else { return }
             self.isLoadingOlder = false
+            guard self.generation == mine else { return }
             if case .frame(let frame) = outcome,
                frame.conversation == self.context.conversationId, frame.threadTs == self.context.threadTs {
                 self.state.prepend(frame)

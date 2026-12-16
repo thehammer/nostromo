@@ -134,9 +134,13 @@ enum FredSlackSegments {
     /// say one thing and point elsewhere).
     private static func linkText(url: String, label: String) -> String {
         let shownLabel = FredSlackText.clean(label, limit: 200) ?? ""
-        let cleanURL = FredSlackText.clean(url, limit: 200) ?? ""
+        // The whole address, not the cut one: a label equal to the first 200 characters of a longer address
+        // must still show where the link goes.
+        let cleanURL = FredSlackText.clean(url, limit: FredSlackLinks.maxMessageLinkLength) ?? ""
         guard let safe = FredSlackLinks.safeMessageURL(url) else { return shownLabel.isEmpty ? cleanURL : shownLabel }
-        if shownLabel.isEmpty || shownLabel == cleanURL { return cleanURL }
+        if shownLabel.isEmpty || shownLabel == cleanURL {
+            return cleanURL.count > 200 ? String(cleanURL.prefix(199)) + "\u{2026}" : cleanURL
+        }
         let host = safe.host.flatMap { FredSlackText.clean($0, limit: 100) } ?? safe.scheme ?? ""
         return host.isEmpty ? shownLabel : "\(shownLabel) (\(host))"
     }
