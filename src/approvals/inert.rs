@@ -1177,6 +1177,8 @@ mod tests {
         // `tr` and `rev` count a later shell, interpreter or program run by path.
         assert!(runs_decoded("rev f > x; chmod +x x; ./x"));
         assert!(runs_decoded("rev f > x; /bin/sh x"));
-        assert!(runs_decoded("echo x | tr a-z n-za-m > x; chmod +x x; /tmp/x"));
+        assert!(runs_decoded(
+            "echo x | tr a-z n-za-m > x; chmod +x x; /tmp/x"
+        ));
     }
 }
