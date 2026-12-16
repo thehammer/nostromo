@@ -232,9 +232,7 @@ fn resurface_reason(
     if f.requested {
         return Some(QueueReason::ReviewRequestedAgain);
     }
-    let Some(a) = act else {
-        return None;
-    };
+    let a = act?;
     let team_asked = a
         .rerequested_teams
         .iter()

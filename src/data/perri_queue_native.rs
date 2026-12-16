@@ -1746,32 +1746,37 @@ fn is_closed_marker(filter_flag: bool, head_sha: &str) -> bool {
 /// operator's own and a closed PR cost nothing.  A read that fails or is over
 /// budget leaves the previous facts in place.
 async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
-    let mut targets: Vec<(Option<String>, String, (String, u64), bool, String)> = caches
+    /// One candidate due a read.  Sorts never-read first, then oldest stamp.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Due {
+        read_at: Option<String>,
+        updated_at: String,
+        key: (String, u64),
+        bot: bool,
+    }
+    let mut due: Vec<Due> = caches
         .candidates
         .iter()
         .filter(|(_, c)| !c.draft && !c.closed_or_merged && c.author != me)
         .filter_map(|(key, c)| {
             let stamp = c.updated_at.clone()?;
-            (c.activity_updated_at.as_deref() != Some(stamp.as_str())).then(|| {
-                (
-                    c.activity_updated_at.clone(),
-                    stamp,
-                    key.clone(),
-                    c.is_bot,
-                    c.author.clone(),
-                )
+            (c.activity_updated_at.as_deref() != Some(stamp.as_str())).then(|| Due {
+                read_at: c.activity_updated_at.clone(),
+                updated_at: stamp,
+                key: key.clone(),
+                bot: c.is_bot,
             })
         })
         .collect();
-    targets.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-    targets.truncate(MAX_ACTIVITY_READS_PER_POLL);
+    due.sort();
+    due.truncate(MAX_ACTIVITY_READS_PER_POLL);
 
-    let reads = targets.into_iter().map(|(_, stamp, key, bot, _)| {
+    let reads = due.into_iter().map(|d| {
         let client = client.clone();
         let me = me.to_owned();
         async move {
-            let facts = fetch_activity(&client, &key.0, key.1, &me, bot).await;
-            (key, stamp, facts)
+            let facts = fetch_activity(&client, &d.key.0, d.key.1, &me, d.bot).await;
+            (d.key, d.updated_at, facts)
         }
     });
     for (key, stamp, facts) in futures::future::join_all(reads).await {

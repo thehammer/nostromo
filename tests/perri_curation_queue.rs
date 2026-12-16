@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use wiremock::matchers::{body_string_contains, method, path, path_regex, query_param};
+use wiremock::matchers::{body_string_contains, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use nostromo::config::Config;
@@ -54,12 +54,6 @@ impl World {
             .iter_mut()
             .find(|p| p["id"] == id)
             .unwrap_or_else(|| panic!("no PR {id}"))
-    }
-
-    fn number(&self, id: &str) -> u64 {
-        self.prs.iter().find(|p| p["id"] == id).unwrap()["number"]
-            .as_u64()
-            .unwrap()
     }
 
     fn id_of(&self, number: u64) -> String {
