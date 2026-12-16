@@ -1359,7 +1359,8 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
     // An unquoted expansion splits into words in bash and zsh, a plain `$R` too (`$=R`
     // and `${R}` as well); a quoted `"$R"` is one word.
     // zsh's `$=R` is a splitting expansion the tokenizer reads as literal text.
-    let splits = |text: &str, split: bool| split || text.contains(['@', '*']) || text.contains("$=");
+    let splits =
+        |text: &str, split: bool| split || text.contains(['@', '*']) || text.contains("$=");
     // A split value is only a risk beside `ssm` / `ecs`: it could supply `start-session`.
     let has_service = words
         .iter()
@@ -1385,7 +1386,10 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
             } else if AWS_VALUE_FLAGS.contains(&text) {
                 i += 1;
                 if let Some(v) = words.get(i) {
-                    if has_service && (v.dynamic || v.text.contains("$=")) && splits(&v.text, v.split) {
+                    if has_service
+                        && (v.dynamic || v.text.contains("$="))
+                        && splits(&v.text, v.split)
+                    {
                         return Some(
                             "`aws` takes a flag value that splits from an expansion".to_owned(),
                         );

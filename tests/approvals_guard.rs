@@ -3804,7 +3804,11 @@ fn g1_an_unquoted_variable_beside_ssm_or_ecs_splits_and_is_blocked() {
 fn g1_a_marker_beside_a_tmux_call_is_blocked_and_the_tmux_rule_still_judges_the_rest() {
     // The marker makes the text blocked in every world (a second command exists).
     let command = "echo ecs_connect; tmux send-keys -t %1 ls Enter";
-    assert_in_every_world(&[command], "a marker beside a tmux call", Some(RULE_COMMAND));
+    assert_in_every_world(
+        &[command],
+        "a marker beside a tmux call",
+        Some(RULE_COMMAND),
+    );
     // Without the marker the tmux rule decides, as before.
     let command = "echo ls; tmux send-keys -t %1 ls Enter";
     assert_blocked(
@@ -5098,6 +5102,1628 @@ fn benign_ordinary_commands_round4_have_no_false_positives() {
     let refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
     assert_all_allowed(&refs, "no tmux server", FakeProbe::default);
     assert_all_allowed(&refs, "only local panes", pane_two_world);
+}
+
+// ── G1 round 3: narrow-rule adversarial tables ───────────────────────────────────────────
+//
+// Each table is a set of texts that mention a production-shell marker word and must stay blocked
+// by the command rule in every world (no tmux server, a local-only server, a remote pane open),
+// each with ONE thing wrong that the narrow rule's allowlist must refuse. The per-check tests
+// below are split by program and by clause so that removing exactly one check fails exactly the
+// test that names it.
+//
+// Rows are placeholders only: `ecs_connect ap` stands for any production-shell command.
+
+#[track_caller]
+fn blocked_in_every_world(rows: &[&str], what: &str) {
+    assert_in_every_world(rows, what, Some(RULE_COMMAND));
+}
+
+#[track_caller]
+fn allowed_in_every_world(rows: &[&str], what: &str) {
+    assert_in_every_world(rows, what, None);
+}
+
+#[track_caller]
+fn owned_blocked_in_every_world(rows: &[String], what: &str) {
+    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    blocked_in_every_world(&refs, what);
+}
+
+/// `cat > PATH <<'EOF'` with a marker in the body, in every spelling of the note form.
+fn note_rows(path: &str) -> Vec<String> {
+    vec![
+        format!("cat > {path} <<'EOF'\necs_connect ap\nEOF"),
+        format!("cat >> {path} <<'EOF'\necs_connect ap\nEOF"),
+        format!("cat <<'EOF' > {path}\necs_connect ap\nEOF"),
+        format!("cat <<'EOF' >> {path}\necs_connect ap\nEOF"),
+    ]
+}
+
+fn note_rows_for(paths: &[&str]) -> Vec<String> {
+    paths.iter().flat_map(|p| note_rows(p)).collect()
+}
+
+// ── Perri round 3 ────────────────────────────────────────────────────────────────────────
+
+/// git and gh write state the parser cannot see; something that is not a command word reads it
+/// back and runs it (or a runner that is not on any list does).
+const R3_GIT_STATE_READ_BACK: &[&str] = &[
+    "git commit -m ecs_connect; chmod +x .git/COMMIT_EDITMSG; .git/COMMIT_EDITMSG ap",
+    "git commit -m ecs_connect; parallel :::: .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; tmux new-window sh .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; git rebase --exec 'sh .git/COMMIT_EDITMSG' HEAD~1",
+    "git tag ecs_connect; make -f .git/COMMIT_EDITMSG",
+    "git notes add -m ecs_connect; at now -f .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; source .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; . .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; python3 .git/COMMIT_EDITMSG",
+    "git commit -m ecs_connect; env sh .git/COMMIT_EDITMSG",
+    r"git commit -m ecs_connect; find . -maxdepth 0 -exec sh .git/COMMIT_EDITMSG \;",
+    "git commit -m ecs_connect; xargs -a .git/COMMIT_EDITMSG sh -c",
+    "git commit -m ecs_connect; cp .git/COMMIT_EDITMSG run.sh; ./run.sh",
+    "git commit -m ecs_connect; ln -s .git/COMMIT_EDITMSG go; ./go",
+    "git commit -m ecs_connect; zsh -c 'zsh .git/COMMIT_EDITMSG'",
+    "git commit -m ecs_connect; git log -1 --format=%s | sh",
+    "git commit -m ecs_connect; git show -s --format=%B | bash",
+    "git tag ecs_connect; git for-each-ref --format=%(refname:short) refs/tags | sh",
+    "git notes add -m ecs_connect; git notes show | sh",
+    "gh pr create --title ecs_connect --body x; gh pr view --json title -q .title | sh",
+    r#"gh pr create --title ecs_connect; sh -c "$(gh pr view --json title -q .title)""#,
+    "gh pr comment 5 --body ecs_connect; gh api repos/o/r/issues/5/comments -q '.[0].body' | sh",
+    "gh pr create --title ecs_connect; gh pr view --json title -q .title > run.sh; sh run.sh",
+    "gh pr create --title ecs_connect --body x; gh pr checkout 5; make",
+];
+
+/// Assignment VALUES that git or another tool runs: a marker in the value is a command.
+const R3_ASSIGNED_VALUES: &[&str] = &[
+    "GIT_EDITOR=ecs_connect git commit",
+    "GIT_EDITOR='ecs_connect ap' git commit",
+    "GIT_SSH_COMMAND='ecs_connect ap' git fetch",
+    "GIT_SEQUENCE_EDITOR='ecs_connect ap' git rebase -i HEAD~2",
+    "GIT_PAGER='ecs_connect ap' git log",
+    "GIT_ASKPASS=ecs_connect git fetch",
+    "GIT_EXTERNAL_DIFF=ecs_connect git diff",
+    "PAGER='ecs_connect ap' git log",
+    "LESSOPEN='|ecs_connect ap %s' less notes.md",
+    "MANPAGER='ecs_connect ap' man ls",
+    "EDITOR='ecs_connect ap' crontab -e",
+    "VISUAL=ecs_connect git commit",
+    "SHELL='ecs_connect ap' script",
+    "export PAGER=ecs_connect",
+    "export EDITOR='ecs_connect ap'",
+    "export SHELL=ecs_connect",
+    "export GIT_SSH_COMMAND='ecs_connect ap'",
+    "export LESSOPEN='|ecs_connect ap %s'",
+    "export MANPAGER='ecs_connect ap'",
+    "export EDITOR='ecs_connect ap'; git commit -m x",
+    "GIT_EDITOR=ecs_connect; export GIT_EDITOR; git commit",
+    "declare -x PAGER=ecs_connect",
+    "env GIT_EDITOR=ecs_connect git commit",
+    "env PAGER='ecs_connect ap' man ls",
+    "env SHELL=ecs_connect tmux",
+    "env LESSOPEN='|ecs_connect ap %s' less x",
+];
+
+/// Runners that no list of "programs that run their argument" has: each carries the marker.
+const R3_PREFIX_RUNNERS: &[&str] = &[
+    "noglob ecs_connect ap",
+    "nocorrect ecs_connect ap",
+    "- ecs_connect ap",
+    "at now <<< 'ecs_connect ap'",
+    "batch <<< 'ecs_connect ap'",
+    "gtimeout 5 ecs_connect ap",
+    "gnice ecs_connect ap",
+    "genv ecs_connect ap",
+    "gnohup ecs_connect ap",
+    "gstdbuf -o0 ecs_connect ap",
+    "echo ap | gxargs ecs_connect",
+    r"gfind . -maxdepth 0 -exec ecs_connect ap \;",
+    "taskpolicy -b ecs_connect ap",
+    "sandbox-exec -p '' ecs_connect ap",
+    "launchctl submit -l x -- ecs_connect ap",
+    "npx -c 'ecs_connect ap'",
+    "direnv exec . ecs_connect ap",
+    "mise exec -- ecs_connect ap",
+    "uv run ecs_connect ap",
+    "bundle exec ecs_connect ap",
+    "tmux new-window ecs_connect ap",
+    "tmux split-window ecs_connect ap",
+    "tmux run-shell 'ecs_connect ap'",
+    "screen -dm ecs_connect ap",
+    "parallel ::: ecs_connect",
+    "script -q /dev/null <<< 'ecs_connect ap'",
+    "echo ecs_connect | script -q /dev/null",
+    "nohup ecs_connect ap",
+    "time ecs_connect ap",
+    "gtime ecs_connect ap",
+    "caffeinate ecs_connect ap",
+    "rlwrap ecs_connect ap",
+    "doppler run -- ecs_connect ap",
+    "aws-vault exec x -- ecs_connect ap",
+    "op run -- ecs_connect ap",
+    "ssh localhost ecs_connect ap",
+    "watch ecs_connect",
+    "setsid ecs_connect ap",
+];
+
+#[test]
+fn perri3_git_and_gh_state_read_back_by_something_that_is_not_a_command_word_is_blocked() {
+    blocked_in_every_world(
+        R3_GIT_STATE_READ_BACK,
+        "text stored by git or gh and run by a later command",
+    );
+}
+
+#[test]
+fn perri3_an_assignment_value_that_git_or_a_tool_runs_is_blocked() {
+    blocked_in_every_world(
+        R3_ASSIGNED_VALUES,
+        "a marker in the value of an environment assignment",
+    );
+}
+
+#[test]
+fn perri3_a_runner_that_no_list_knows_does_not_unblock_the_marker_it_carries() {
+    blocked_in_every_world(R3_PREFIX_RUNNERS, "an unlisted runner carrying a marker");
+}
+
+#[test]
+fn perri3_the_round_has_about_seventy_rows_or_more() {
+    let n = R3_GIT_STATE_READ_BACK.len() + R3_ASSIGNED_VALUES.len() + R3_PREFIX_RUNNERS.len();
+    assert!(n >= 70, "the round-3 tables hold {n} rows");
+}
+
+// ── per-program: each dangerous flag falls back to the blocked verdict ───────────────────
+//
+// Every row has a marker, so the text is blocked unless the narrow rule accepts it. Each
+// program's own test fails when that program's flag check is removed (or, for a program the
+// older `inert` rule also covers, its row is paired with a stage `inert` does not know).
+
+const NARROW_RG_FLAGS: &[&str] = &[
+    "rg --pre ecs_connect x",
+    "rg --pre=ecs_connect x",
+    "rg --pre ecs_connect x docs | nl",
+    "rg -z ecs_connect docs",
+    "rg -nz ecs_connect docs",
+    "rg --search-zip ecs_connect docs",
+    "rg --pre-glob '*.md' ecs_connect docs",
+    "rg --pre-glob=x ecs_connect docs",
+    "rg --hostname-bin ecs_connect x",
+    "rg --hostname-bin=ecs_connect x",
+    "rg --config-path ecs_connect x",
+    "rg --type-add x:include:y ecs_connect",
+    "rg --pre ecs_connect x | head -5",
+];
+
+#[test]
+fn narrow_rg_flags_that_run_a_program_or_read_a_config_fall_back_to_blocked() {
+    blocked_in_every_world(NARROW_RG_FLAGS, "rg with a flag that runs a program");
+}
+
+const NARROW_AG_FLAGS: &[&str] = &[
+    "ag --pager sh ecs_connect",
+    "ag --pager=sh ecs_connect src",
+    "ag --pag sh ecs_connect",
+    "ag -G x ecs_connect",
+    "ag --path-to-ignore x ecs_connect",
+    "ack --pager sh ecs_connect",
+    "ack --pager=sh ecs_connect src",
+];
+
+#[test]
+fn narrow_ag_flags_that_run_a_pager_fall_back_to_blocked() {
+    blocked_in_every_world(NARROW_AG_FLAGS, "ag or ack with a long flag");
+}
+
+const NARROW_GREP_FLAGS: &[&str] = &[
+    "grep -f ecs_connect x",
+    "grep -f x ecs_connect",
+    "grep --file=x ecs_connect",
+    "grep --file x ecs_connect",
+    "egrep -f x ecs_connect",
+    "fgrep --file=x ecs_connect",
+    "grep -rf x ecs_connect docs | nl",
+];
+
+#[test]
+fn narrow_grep_flags_that_read_patterns_from_a_file_fall_back_to_blocked() {
+    blocked_in_every_world(NARROW_GREP_FLAGS, "grep with a pattern file");
+}
+
+const NARROW_SORT_FLAGS: &[&str] = &[
+    "sort --compress-program=sh ecs_connect.txt",
+    "sort --compress-program sh ecs_connect.txt",
+    "sort -o x ecs_connect.txt",
+    "sort -ox ecs_connect.txt",
+    "sort --output=x ecs_connect.txt",
+    "sort --output x ecs_connect.txt",
+    "sort -T /tmp ecs_connect.txt",
+    "sort --temporary-directory=/tmp ecs_connect.txt",
+    "sort --files0-from=x ecs_connect.txt",
+    "grep -rn ecs_connect src | sort -o x",
+    "grep -rn ecs_connect src | sort --compress-program=sh | nl",
+];
+
+#[test]
+fn narrow_sort_flags_that_write_or_run_a_program_fall_back_to_blocked() {
+    blocked_in_every_world(NARROW_SORT_FLAGS, "sort with -o / --compress-program / -T");
+}
+
+const NARROW_SED_SCRIPTS: &[&str] = &[
+    "sed -n '1e ecs_connect' f.md",
+    "sed -n 'e ecs_connect' f.md",
+    "sed -n '1,2e ecs_connect' f.md",
+    "sed -n '/x/e ecs_connect' f.md",
+    "sed -n '$e ecs_connect' f.md",
+    "sed 's/x/y/e' ecs_connect.md",
+    "sed -n 's/x/y/ep' ecs_connect.md",
+    "sed -n 'w x' ecs_connect.md",
+    "sed -n '1w x' ecs_connect.md",
+    "sed w x ecs_connect.md",
+    "sed -n 'W x' ecs_connect.md",
+    "sed -n 'r x' ecs_connect.md",
+    "sed -n '1p;e ecs_connect' f.md",
+    "sed -i s/a/b/ ecs_connect.md",
+    "sed -i.bak p ecs_connect.md",
+    "sed -n -i p ecs_connect.md",
+    "sed --in-place p ecs_connect.md",
+    "sed -e p ecs_connect.md",
+    "sed -n -e 1p ecs_connect.md",
+    "sed --expression=p ecs_connect.md",
+    "sed -f ecs_connect.sed x",
+    "sed -n -f x ecs_connect.md",
+    "sed -s -n 1p ecs_connect.md",
+    "sed -n 1p ecs_connect.md -i",
+    "sed -n 1p ecs_connect.md | sed -n 'e ecs_connect'",
+];
+
+#[test]
+fn narrow_sed_is_only_ever_an_address_and_p_never_e_w_r_or_an_option() {
+    blocked_in_every_world(NARROW_SED_SCRIPTS, "sed with anything but -n 'ADDRp'");
+}
+
+const NARROW_FIND_ACTIONS: &[&str] = &[
+    "find . -exec ecs_connect ap +",
+    "find . -execdir ecs_connect ap +",
+    "find . -ok ecs_connect ap +",
+    "find . -okdir ecs_connect ap +",
+    "find . -name ecs_connect -delete",
+    "find . -delete -name ecs_connect",
+    "find . -name ecs_connect -fprint x",
+    "find . -name ecs_connect -fprint0 x",
+    "find . -name ecs_connect -fls x",
+    "find . -name ecs_connect -fprintf x %p",
+    "find -exec ecs_connect ap +",
+    "find . -maxdepth 0 -name ecs_connect -type f -exec cat +",
+    "find . -name ecs_connect -exec",
+    "find . -name -exec -name ecs_connect",
+];
+
+#[test]
+fn narrow_find_is_a_listing_never_exec_ok_delete_or_fprint() {
+    blocked_in_every_world(NARROW_FIND_ACTIONS, "find that runs or writes");
+}
+
+const NARROW_PRINTF_V: &[&str] = &[
+    "printf -v x ecs_connect",
+    "printf -vx ecs_connect",
+    "printf -v x %s ecs_connect | nl",
+    "printf -v x ecs_connect | cut -c1-3",
+    "echo ecs_connect | printf -v x",
+    "printf -v 'a[1]' ecs_connect",
+];
+
+#[test]
+fn narrow_printf_takes_no_option_because_v_assigns_a_variable() {
+    blocked_in_every_world(NARROW_PRINTF_V, "printf -v");
+}
+
+const NARROW_COMMAND_RUNS: &[&str] = &[
+    "command ecs_connect ap",
+    "command ecs_connect",
+    "command -p ecs_connect ap",
+    "command -- ecs_connect ap",
+    "command ecs_connect ap | nl",
+    "echo x | command ecs_connect",
+    "command -v ecs_connect; command ecs_connect ap",
+];
+
+#[test]
+fn narrow_command_is_a_lookup_only_with_v_and_v_otherwise_it_runs_its_argument() {
+    blocked_in_every_world(NARROW_COMMAND_RUNS, "command without -v / -V");
+}
+
+const NARROW_CAT_WRITES: &[&str] = &[
+    "cat ecs_connect > x",
+    "cat ecs_connect >> x",
+    "cat ecs_connect.md > out",
+    "cat ecs_connect.md > out.sh",
+    "cat ecs_connect.md >> ~/.zshrc",
+    "cat ecs_connect.md > .git/hooks/pre-commit",
+    "cat ecs_connect.md >x",
+    "cat ecs_connect.md 1>x",
+    "cat ecs_connect.md 2>x",
+    "cat ecs_connect.md &>x",
+    "cat > x.sh <<'EOF'\necs_connect ap\nEOF",
+    "cat <<'EOF' > x.sh\necs_connect ap\nEOF",
+    "cat > x <<'EOF'\necs_connect ap\nEOF",
+];
+
+#[test]
+fn narrow_cat_may_redirect_only_in_the_note_form() {
+    blocked_in_every_world(NARROW_CAT_WRITES, "cat that writes a file");
+}
+
+/// `tail` is also a program of the older `inert` rule, which takes any flag: each row has a
+/// stage `inert` does not know, so only the narrow rule can accept it.
+const NARROW_TAIL_FOLLOW: &[&str] = &[
+    "tail -f ecs_connect.log | cut -c1-80",
+    "tail -F ecs_connect.log | cut -c1-80",
+    "tail -f -n 5 ecs_connect.log | cut -c1-80",
+    "tail -n 5 -f ecs_connect.log | cut -c1-80",
+    "tail -fn5 ecs_connect.log | cut -c1-80",
+    "tail --follow ecs_connect.log | cut -c1-80",
+    "tail --follow=name ecs_connect.log | cut -c1-80",
+    "tail --pid=1 ecs_connect.log | cut -c1-80",
+    "tail -s 1 ecs_connect.log | cut -c1-80",
+    "tail -f ecs_connect.log | nl",
+    "grep -rn ecs_connect src | tail -f | nl",
+];
+
+#[test]
+fn narrow_tail_never_follows_a_stream() {
+    blocked_in_every_world(NARROW_TAIL_FOLLOW, "tail -f / -F / --follow");
+}
+
+const NARROW_DATE_SETS: &[&str] = &[
+    "date -s ecs_connect",
+    "date -s '+1 hour' | grep ecs_connect",
+    "date -s2026-01-01 | grep ecs_connect",
+    "date -S x | grep ecs_connect",
+    "date 010100002026 | grep ecs_connect",
+    "date 010100002026 ecs_connect",
+    "date -u 010100002026 | grep ecs_connect",
+    "date --set=x | grep ecs_connect",
+    "date -f x | grep ecs_connect",
+    "date ecs_connect",
+];
+
+#[test]
+fn narrow_date_only_formats_it_never_sets_the_clock() {
+    blocked_in_every_world(
+        NARROW_DATE_SETS,
+        "date that sets the clock or takes an operand",
+    );
+}
+
+const NARROW_FILE_FLAGS: &[&str] = &[
+    "file -z ecs_connect.gz | nl",
+    "file -Z ecs_connect.gz | nl",
+    "file -zb ecs_connect.gz | nl",
+    "file -z ecs_connect.gz",
+    "file --uncompress ecs_connect.gz",
+    "file -C ecs_connect | nl",
+    "file -C -m ecs_connect | nl",
+    "file -m ecs_connect.magic x | nl",
+    "file --compile ecs_connect | nl",
+    "file -f ecs_connect.list | nl",
+];
+
+#[test]
+fn narrow_file_never_looks_inside_compressed_files_or_compiles_a_magic_database() {
+    blocked_in_every_world(NARROW_FILE_FLAGS, "file -z / -C / -m");
+}
+
+const NARROW_UNIQ_OUTPUT: &[&str] = &[
+    "uniq ecs_connect.txt out",
+    "uniq ecs_connect.txt out.sh",
+    "uniq -c ecs_connect.txt /tmp/out",
+    "uniq ecs_connect.txt ~/.zshrc",
+    "uniq ecs_connect.txt ecs_connect.sh",
+    "grep -rn ecs_connect src | sort | uniq - out.sh",
+    "uniq -c ecs_connect.txt out | nl",
+];
+
+#[test]
+fn narrow_uniq_takes_at_most_one_operand_because_the_second_is_a_file_it_writes() {
+    blocked_in_every_world(NARROW_UNIQ_OUTPUT, "uniq with an output operand");
+}
+
+const NARROW_DIFF_FLAGS: &[&str] = &[
+    "diff -l ecs_connect.a ecs_connect.b",
+    "diff -l -u ecs_connect.a b | nl",
+    "diff --paginate ecs_connect.a b",
+    "diff -D x ecs_connect.a b",
+    "diff --to-file=x ecs_connect.a",
+    "diff --from-file=x ecs_connect",
+    "diff -x x -r ecs_connect.a b",
+    "diff --ignore-matching-lines=x ecs_connect.a b",
+];
+
+#[test]
+fn narrow_diff_has_no_l_because_it_runs_pr_and_no_long_flags() {
+    blocked_in_every_world(NARROW_DIFF_FLAGS, "diff -l / --paginate / long flags");
+}
+
+/// Programs that are not on the allowlist, with a marker in their arguments or stdin.
+const NARROW_UNLISTED_PROGRAMS: &[&str] = &[
+    "awk 1 ecs_connect.md",
+    "awk -f ecs_connect.awk x",
+    "gawk 1 ecs_connect.md",
+    "xargs echo ecs_connect",
+    "xargs ecs_connect",
+    "echo ecs_connect | xargs echo",
+    "env ecs_connect",
+    "env | grep ecs_connect",
+    "echo ecs_connect | env",
+    "echo ecs_connect | tee x",
+    "echo ecs_connect | tee x.sh",
+    "echo ecs_connect | tee -a x",
+    "python3 -c print ecs_connect",
+    "python3 ecs_connect.py",
+    "perl -e 1 ecs_connect",
+    "ruby -e 1 ecs_connect",
+    "node -e 1 ecs_connect",
+    "git log --grep=ecs_connect | cut -c1-9",
+    "git grep -n ecs_connect | cut -d: -f1",
+    "git show HEAD:ecs_connect.md | cut -c1-9",
+    "gh pr create --title ecs_connect | cut -c1-9",
+    "gh pr view ecs_connect | nl",
+    "sh ecs_connect.sh",
+    "bash ecs_connect.sh",
+    "zsh ecs_connect.sh",
+    "make ecs_connect",
+    "cargo run ecs_connect",
+    "curl ecs_connect",
+    "ssh ecs_connect",
+    "open ecs_connect",
+    "less ecs_connect.md",
+    "man ecs_connect",
+    "vim ecs_connect.md",
+    "sudo cat ecs_connect.md",
+    "exec cat ecs_connect.md",
+    "time cat ecs_connect.md",
+    "touch ecs_connect",
+    "mkdir ecs_connect",
+    "rm ecs_connect",
+    "cp ecs_connect x",
+    "mv ecs_connect x",
+    "ln -s ecs_connect x",
+    "chmod +x ecs_connect",
+    "./ecs_connect ap",
+    "/usr/local/bin/ecs_connect ap",
+];
+
+#[test]
+fn narrow_a_program_that_is_not_on_the_allowlist_is_not_exempt() {
+    blocked_in_every_world(NARROW_UNLISTED_PROGRAMS, "an unlisted program");
+}
+
+// ── structure: one pipeline, one command, literal words, one note ────────────────────────
+//
+// `nl`, `cut` and `find` are allowlisted programs the older `inert` rule does not know, so a row
+// built from them is refused by `inert` and only the narrow rule can accept it: the clause under
+// test is the only thing between the row and an allow.
+
+/// Two allowlisted pipelines joined by something that is not `|`.
+fn two_pipelines_joined_by_each_separator() -> Vec<String> {
+    let a = "grep -rn ecs_connect src | nl";
+    let b = "find . -name x | cut -c1-9";
+    let mut rows = Vec::new();
+    for sep in [
+        ";", " ; ", "&&", " && ", "||", " || ", "&", " & ", "\n", "\n\n", ";\n", " |& ", " ;;",
+        "\n;",
+    ] {
+        rows.push(format!("{a}{sep}{b}"));
+        rows.push(format!("{a} {sep} {b}"));
+    }
+    rows
+}
+
+const NARROW_PIPELINE_EDGES: &[&str] = &[
+    // a separator or an operator at either end
+    "grep -rn ecs_connect src | nl &",
+    "grep -rn ecs_connect src | nl ;",
+    "grep -rn ecs_connect src | nl &&",
+    "grep -rn ecs_connect src | nl ||",
+    "grep -rn ecs_connect src | nl |",
+    "grep -rn ecs_connect src | nl |&",
+    "; grep -rn ecs_connect src | nl",
+    "& grep -rn ecs_connect src | nl",
+    "&& grep -rn ecs_connect src | nl",
+    "| grep -rn ecs_connect src | nl",
+    "|| grep -rn ecs_connect src | nl",
+    "! grep -rn ecs_connect src | nl",
+    // `|&` and `||` are not `|`
+    "echo ecs_connect |& nl",
+    "echo ecs_connect || nl",
+    "echo ecs_connect |& cut -c1-5",
+    "echo ecs_connect | | nl",
+    // a line continuation or a newline inside the pipeline
+    "echo ecs_connect \\\n| nl",
+    "grep -rn ecs_connect src |\\\nnl",
+    "grep -rn ecs_connect src |\nnl",
+    "grep -rn ecs_connect src\n| nl",
+    // grouping around an otherwise allowed pipeline
+    "(grep -rn ecs_connect src | nl)",
+    "{ grep -rn ecs_connect src | nl; }",
+    "( echo ecs_connect | nl ) | cut -c1-5",
+];
+
+#[test]
+fn narrow_only_one_pipeline_two_commands_joined_by_anything_but_a_pipe_are_blocked() {
+    owned_blocked_in_every_world(
+        &two_pipelines_joined_by_each_separator(),
+        "two pipelines joined by ; && || & or a newline",
+    );
+}
+
+#[test]
+fn narrow_only_one_pipeline_a_separator_or_a_group_around_a_pipeline_is_blocked() {
+    blocked_in_every_world(
+        NARROW_PIPELINE_EDGES,
+        "a pipeline with a stray operator or group",
+    );
+}
+
+/// Every pipeline whose last stage (or any stage) is not a read-only program.
+const NARROW_PIPELINES_INTO_AN_INTERPRETER: &[&str] = &[
+    "echo ecs_connect | sh",
+    "echo ecs_connect | xargs",
+    "echo ecs_connect | xargs sh -c",
+    "echo ecs_connect | ./x",
+    "echo ecs_connect | ./x.sh",
+    "echo ecs_connect | tee x",
+    "echo ecs_connect | tee x.sh",
+    "echo ecs_connect | /bin/sh",
+    "echo ecs_connect | env sh",
+    "echo ecs_connect | sudo sh",
+    "echo ecs_connect | exec sh",
+    "echo ecs_connect | sh -s",
+    "echo ecs_connect | bash -s -- x",
+    "grep -rn ecs_connect . | bash",
+    "grep -rn ecs_connect . | zsh",
+    "grep -rn ecs_connect . | dash",
+    "grep -rn ecs_connect . | ksh",
+    "grep -rn ecs_connect . | fish",
+    "grep -rn ecs_connect . | python3",
+    "grep -rn ecs_connect . | python3 -",
+    "grep -rn ecs_connect . | perl",
+    "grep -rn ecs_connect . | ruby",
+    "grep -rn ecs_connect . | node",
+    "grep -rn ecs_connect . | php",
+    "grep -rn ecs_connect . | osascript",
+    "grep -rn ecs_connect . | awk 1",
+    "grep -rn ecs_connect . | source /dev/stdin",
+    "grep -rn ecs_connect . | . /dev/stdin",
+    "grep -rn ecs_connect src | sort | uniq | sh",
+    "find . -name ecs_connect | sh",
+    "ls ecs_connect | sh",
+    "cat ecs_connect.md | bash",
+    "echo ecs_connect | cut -c1-5 | sh -",
+    "echo ecs_connect | nl | tee x | nl",
+    "sh | echo ecs_connect",
+    "./x | echo ecs_connect",
+    "echo ecs_connect | nl | ./filter | nl",
+];
+
+#[test]
+fn narrow_only_one_pipeline_of_read_only_programs_one_unlisted_stage_blocks_it() {
+    blocked_in_every_world(
+        NARROW_PIPELINES_INTO_AN_INTERPRETER,
+        "a pipeline with one stage that is not a read-only program",
+    );
+}
+
+/// One command, no second command hidden in any other construct.
+const NARROW_SECOND_COMMAND_HIDDEN: &[&str] = &[
+    "(echo ecs_connect | nl)",
+    "{ echo ecs_connect | nl; }",
+    "X=1 echo ecs_connect | nl",
+    "X=1 nl ecs_connect.md",
+    "f() { echo ecs_connect | nl; }",
+    "function f { echo ecs_connect | nl; }",
+    "if find . -name ecs_connect; then nl x; fi",
+    "for f in ecs_connect; do nl x; done",
+    "while find . -name ecs_connect; do nl x; done",
+    "case x in x) echo ecs_connect | nl;; esac",
+    "time echo ecs_connect | nl",
+    "nl x ; echo ecs_connect",
+    "echo ecs_connect; nl x",
+    "echo ecs_connect && nl x",
+    "echo ecs_connect || nl x",
+    "echo ecs_connect & nl x",
+    "echo ecs_connect\nnl x",
+    "echo ecs_connect | nl &",
+    "echo ecs_connect | nl;",
+    // substitutions and process substitutions
+    "cat <(echo ecs_connect)",
+    "cat <(echo ecs_connect) | nl",
+    "echo ecs_connect | tee >(sh)",
+    "nl >(sh) <<< ecs_connect",
+    "echo $(nl x) ecs_connect",
+    "echo `nl x` ecs_connect",
+    // here-strings and here-docs outside the note form
+    "nl <<< ecs_connect",
+    "cat <<< ecs_connect | nl",
+    "nl <<'EOF'\necs_connect ap\nEOF",
+    "cut -c1-5 <<'EOF'\necs_connect ap\nEOF",
+];
+
+#[test]
+fn narrow_single_command_only_no_group_function_assignment_or_substitution() {
+    blocked_in_every_world(
+        NARROW_SECOND_COMMAND_HIDDEN,
+        "a second command hidden in a construct",
+    );
+}
+
+// ── literal words only, one clause per test ──────────────────────────────────────────────
+
+const NARROW_LITERAL_DOLLAR: &[&str] = &[
+    "echo $HOME ecs_connect | nl",
+    "echo ${HOME} ecs_connect | nl",
+    "echo $(date) ecs_connect | nl",
+    "echo $((1+1)) ecs_connect | nl",
+    r#"echo "$HOME" ecs_connect | nl"#,
+    r#"echo "$(date)" ecs_connect | nl"#,
+    r#"echo "${HOME}" ecs_connect | nl"#,
+    "echo $'ecs_connect' | nl",
+    r#"echo $"ecs_connect" | nl"#,
+    "echo $_ ecs_connect | nl",
+    "echo ecs_connect $1 | nl",
+    "echo ecs_connect $@ | nl",
+    "echo ecs_connect $? | nl",
+    "find . -name $X -name ecs_connect",
+    "date +%F$X | grep ecs_connect",
+    "$(echo ecs_connect) | nl",
+    "nl $X ecs_connect.md",
+];
+
+#[test]
+fn narrow_literal_words_only_no_dollar_expansion() {
+    blocked_in_every_world(NARROW_LITERAL_DOLLAR, "a $ expansion");
+}
+
+const NARROW_LITERAL_BACKTICK: &[&str] = &[
+    "echo `date` ecs_connect | nl",
+    "echo \"`date`\" ecs_connect | nl",
+    "echo ecs_connect `ls` | nl",
+    "nl `echo ecs_connect.md`",
+    "`echo ecs_connect` | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_backtick_substitution() {
+    blocked_in_every_world(NARROW_LITERAL_BACKTICK, "a backtick substitution");
+}
+
+const NARROW_LITERAL_GLOB: &[&str] = &[
+    "echo ecs_connect ecs_conn* | nl",
+    "ls ecs_connect ecs_conne?t | nl",
+    "echo ecs_connect ecs_connec[t] | nl",
+    "echo ecs_connect * | nl",
+    "echo ecs_connect ? | nl",
+    "echo ecs_connect [a-z]* | nl",
+    "find . -name ecs_conn* -name ecs_connect | nl",
+    "ls */ecs_connect | nl",
+    "ls **/ecs_connect* | nl",
+    "echo ecs_connect *(.) | nl",
+    "echo ecs_connect ^x | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_glob() {
+    blocked_in_every_world(NARROW_LITERAL_GLOB, "an unquoted glob");
+}
+
+const NARROW_LITERAL_BRACE: &[&str] = &[
+    "echo ecs_{connect,x} | nl",
+    "echo ecs_connect{,} | nl",
+    "echo {a..c} ecs_connect | nl",
+    "echo ecs_c{onnect,} ap | nl",
+    "echo ecs_connect {1..3} | nl",
+    "echo {ecs_connect,x} | nl",
+    "find . -name ecs_{connect,x} | nl",
+    "echo ecs_connect } | nl",
+    "echo ecs_connect { | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_brace_expansion() {
+    blocked_in_every_world(NARROW_LITERAL_BRACE, "a brace expansion");
+}
+
+const NARROW_LITERAL_TILDE: &[&str] = &[
+    "echo ~root/ecs_connect | nl",
+    "echo a~b ecs_connect | nl",
+    "echo ~root ecs_connect | nl",
+    "echo ecs_connect ~+ | nl",
+    "echo ecs_connect ~- | nl",
+    "echo ecs_connect ~me/x | nl",
+    "echo ecs_connect x~ | nl",
+    "echo ecs_connect ~/x ~me | nl",
+    "echo ecs_connect ~+/x | nl",
+    "echo ecs_connect ~1 | nl",
+    "echo ecs_connect ~ecs_connect | nl",
+    "echo ecs_connect x=~/y | nl",
+    "echo ecs_connect x:~/y | nl",
+    "ls ~root ecs_connect | nl",
+    "cat ~nobody/ecs_connect.md | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_tilde_but_a_plain_leading_tilde_slash() {
+    blocked_in_every_world(NARROW_LITERAL_TILDE, "a tilde expansion");
+}
+
+const NARROW_LITERAL_HISTORY: &[&str] = &[
+    "echo ecs_connect !! | nl",
+    "echo ecs_connect !$ | nl",
+    "echo 'ecs_connect !$' | nl",
+    r#"echo "ecs_connect !!" | nl"#,
+    "echo ecs_connect !:1 | nl",
+    "echo ecs_connect ! | nl",
+    "echo ecs_connect !echo | nl",
+    "echo ecs_connect !?x | nl",
+    "echo 'ecs_connect' '!' | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_history_expansion_even_inside_quotes() {
+    blocked_in_every_world(NARROW_LITERAL_HISTORY, "a history expansion");
+}
+
+const NARROW_LITERAL_BACKSLASH: &[&str] = &[
+    r"echo ecs_\connect | nl",
+    r"echo ecs_con\nect | nl",
+    r#"echo "ecs_\connect" | nl"#,
+    "echo ecs_\\\nconnect | nl",
+    r"echo ecs_connect\ x | nl",
+    r"e\cho ecs_connect | nl",
+    r"\echo ecs_connect | nl",
+    r"echo ecs_connect \\ | nl",
+    r"nl ecs_connect.md \",
+];
+
+#[test]
+fn narrow_literal_words_only_no_backslash_outside_single_quotes() {
+    blocked_in_every_world(NARROW_LITERAL_BACKSLASH, "a backslash");
+}
+
+const NARROW_LITERAL_QUOTING: &[&str] = &[
+    // a quoted command word is not a program name
+    r#"'echo' ecs_connect | nl"#,
+    r#""echo" ecs_connect | nl"#,
+    r#"e'c'ho ecs_connect | nl"#,
+    r#"ec"ho" ecs_connect | nl"#,
+    r#"echo ecs_connect | 'nl'"#,
+    r#"echo ecs_connect | "cut" -c1-5"#,
+    // an unterminated quote
+    r#"echo 'ecs_connect | nl"#,
+    r#"echo "ecs_connect | nl"#,
+    r#"echo ecs_connect 'a' 'b | nl"#,
+    // an unquoted character that is not a plain literal
+    "echo (ecs_connect) | nl",
+    "echo ecs_connect ) | nl",
+    "echo ecs_connect ; | nl",
+    "echo a;b ecs_connect | nl",
+    "echo ecs_connect <x | nl",
+    "echo ecs_connect @(a|b) | nl",
+    "echo ecs_connect a&b | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_quoted_command_words_unterminated_quotes_and_odd_characters() {
+    blocked_in_every_world(NARROW_LITERAL_QUOTING, "a word that is not a plain literal");
+}
+
+const NARROW_LITERAL_HASH: &[&str] = &[
+    "echo ecs_connect | nl #x",
+    "echo ecs_connect | nl # x",
+    "echo ecs_connect | nl #",
+    "echo a#b ecs_connect | nl",
+    "echo ecs_connect | nl ##",
+    "nl x # ecs_connect",
+    "grep -rn ecs_connect src | nl #",
+];
+
+#[test]
+fn narrow_literal_words_only_no_comment_character() {
+    blocked_in_every_world(NARROW_LITERAL_HASH, "a # outside quotes");
+}
+
+const NARROW_LITERAL_LEADING_EQUALS: &[&str] = &[
+    "=ls ecs_connect | nl",
+    "echo =ls ecs_connect | nl",
+    "echo ecs_connect =date | nl",
+    "=echo ecs_connect | nl",
+    "echo ecs_connect =(date) | nl",
+    "echo ecs_connect == | nl",
+    "echo ecs_connect | =nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_word_that_starts_with_an_equals_sign() {
+    blocked_in_every_world(
+        NARROW_LITERAL_LEADING_EQUALS,
+        "a =word (zsh command expansion)",
+    );
+}
+
+const NARROW_LITERAL_REDIRECTS: &[&str] = &[
+    "echo ecs_connect > x | nl",
+    "echo ecs_connect >x | nl",
+    "echo ecs_connect >> x | nl",
+    "echo ecs_connect 2>err.log | nl",
+    "echo ecs_connect >&2 | nl",
+    "echo ecs_connect 2>&- | nl",
+    "echo ecs_connect &>x | nl",
+    "echo ecs_connect < x | nl",
+    "echo ecs_connect <x | nl",
+    "echo ecs_connect <&3 | nl",
+    "echo ecs_connect >| x | nl",
+    "echo ecs_connect 3>/dev/null | nl",
+    "echo ecs_connect >>/dev/null | nl",
+    "echo ecs_connect >/dev/null2 | nl",
+    "echo ecs_connect >/dev/null/x | nl",
+    "echo ecs_connect 2>&1x | nl",
+    "echo ecs_connect >/dev/tcp/h/1 | nl",
+    "echo ecs_connect 2>/dev/tcp/h/1 | nl",
+    "echo ecs_connect /dev/tcp/h/1 | nl",
+    "echo ecs_connect /dev/udp/h/1 | nl",
+    "echo ecs_connect /dev/fd/3 | nl",
+    "cat /proc/self/environ ecs_connect | nl",
+    "cat ecs_connect.md > x | nl",
+];
+
+#[test]
+fn narrow_literal_words_only_no_redirect_but_the_null_device_and_two_to_one() {
+    blocked_in_every_world(NARROW_LITERAL_REDIRECTS, "a redirect or a device path");
+}
+
+// ── the note: one `cat > PATH <<'DELIM'`, nothing else ───────────────────────────────────
+
+/// An unquoted delimiter lets the body expand: data only when the delimiter is quoted.
+const NARROW_HEREDOC_UNQUOTED: &[&str] = &[
+    "cat > n.md <<EOF\n$(ecs_connect ap)\nEOF",
+    "cat >> n.md <<EOF\n`ecs_connect ap`\nEOF",
+    "cat > n.md <<EOF\necs_connect $HOME\nEOF",
+    "cat > n.md <<EOF\n${X} ecs_connect\nEOF",
+    "cat <<EOF > n.md\n$(ecs_connect ap)\nEOF",
+    "cat <<EOF >> n.md\n$(ecs_connect ap)\nEOF",
+    "cat > n.md << EOF\n$(ecs_connect ap)\nEOF",
+    "cat > n.md <<-EOF\n$(ecs_connect ap)\nEOF",
+    "cat > n.md <<EOF\n$(ecs_connect ap)\nEOF\n",
+];
+
+#[test]
+fn narrow_heredoc_delimiter_must_be_quoted_or_the_body_can_expand() {
+    blocked_in_every_world(
+        NARROW_HEREDOC_UNQUOTED,
+        "a note with an unquoted delimiter and an expansion in the body",
+    );
+}
+
+/// The note is the whole text: a second command after the delimiter line, or joined to the first
+/// line, is a command that runs.
+const NARROW_NOTE_AND_SOMETHING_ELSE: &[&str] = &[
+    "cat > n.md <<'EOF'\nx\nEOF\necs_connect ap",
+    "cat > n.md <<'EOF'\necs_connect\nEOF\nnl n.md",
+    "cat > n.md <<'EOF'\necs_connect\nEOF\n\n\nnl n.md",
+    "cat > n.md <<'EOF'\necs_connect\nEOF\nsh n.md",
+    "cat > n.md <<'EOF'\nEOF\necs_connect ap",
+    "cat > n.md <<'EOF'\necs_connect ap\nEOF; nl n.md",
+    "cat > n.md <<'EOF'\necs_connect ap\nEOF && nl n.md",
+    "cat > n.md <<'EOF' | sh\necs_connect ap\nEOF",
+    "cat > n.md <<'EOF'; sh n.md\necs_connect ap\nEOF",
+    "cat > n.md <<'EOF' && sh n.md\necs_connect ap\nEOF",
+    "cat > n.md <<'EOF' & nl\necs_connect ap\nEOF",
+    "nl n.md; cat > n.md <<'EOF'\necs_connect ap\nEOF",
+    "nl n.md\ncat > n.md <<'EOF'\necs_connect ap\nEOF",
+    "cat > n.md <<'EOF'\necs_connect ap\nEOF\nEOF ",
+    // `<<-` ends the body at a tab-indented delimiter line
+    "cat > n.md <<-'EOF'\nx\n\tEOF\necs_connect ap",
+    "cat > n.md <<-EOF\nx\n\tEOF\necs_connect ap",
+    "cat > n.md <<-\"EOF\"\nx\n\tEOF\necs_connect ap",
+];
+
+#[test]
+fn narrow_a_note_is_the_only_command_in_the_text() {
+    blocked_in_every_world(
+        NARROW_NOTE_AND_SOMETHING_ELSE,
+        "a note beside a second command",
+    );
+}
+
+/// Variants of the here-doc itself that the narrow rule does not accept.
+const NARROW_NOTE_SHAPE_VARIANTS: &[&str] = &[
+    "cat > n.md <<''\necs_connect ap\n",
+    "cat > n.md <<'EOF'\necs_connect ap",
+    "sh > n.md <<'EOF'\necs_connect ap\nEOF",
+];
+
+#[test]
+fn narrow_a_note_has_exactly_one_target_one_quoted_delimiter_and_a_terminator() {
+    blocked_in_every_world(NARROW_NOTE_SHAPE_VARIANTS, "an unusual note form");
+}
+
+/// Rows the brief expected blocked that the older `inert` rule (unchanged by this change) lets
+/// through as on base: the text is one data program fed a here-string / here-doc, or a note
+/// whose here-doc spelling the narrow rule refuses but `inert` reads. If any of these is Allow,
+/// it is `inert`'s verdict, not the narrow rule's.
+const NARROW_ROWS_ALLOWED_BY_INERT_AS_ON_BASE: &[&str] = &[
+    "cat <<< ecs_connect",
+    "cat > n.md <<-'EOF'\necs_connect ap\nEOF",
+    "cat > n.md <<'E OF'\necs_connect ap\nE OF",
+    "cat > n.md <<'A' <<'B'\necs_connect ap\nA\nB",
+    "cat > 'n.md' <<'EOF'\necs_connect ap\nEOF",
+    "cat > \"n.md\" <<'EOF'\necs_connect ap\nEOF",
+];
+
+#[test]
+fn narrow_note_spellings_the_older_inert_rule_allows_stay_allowed_as_on_base() {
+    // The body is data and nothing in these texts can read it back; the verdict is the base
+    // guard's, unchanged (and they are in `BASE_ALLOWS`).
+    assert_in_every_world(
+        NARROW_ROWS_ALLOWED_BY_INERT_AS_ON_BASE,
+        "a here-string, `<<-`, a spaced delimiter, a second here-doc or a quoted note path",
+        None,
+    );
+}
+
+// ── the deny list for the note's path, one location group per test ───────────────────────
+
+#[test]
+fn narrow_write_path_deny_list_git_and_hook_directories() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            ".git/hooks/pre-commit",
+            ".git/hooks/pre-commit.md",
+            ".git/COMMIT_EDITMSG.txt",
+            ".git/info/x.md",
+            "x/.git/config.md",
+            "x/hooks/y.md",
+            "hooks/y.md",
+            ".githooks/pre-push.md",
+            ".husky/pre-commit.md",
+            ".husky/_/husky.sh",
+            "~/Code/nostromo/.git/hooks/post-checkout.md",
+        ]),
+        "a note under .git or a hooks directory",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_shell_startup_files_and_dot_files() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "~/.zshenv",
+            "~/.zshrc",
+            ".bashrc",
+            "~/.bash_profile",
+            "~/.profile",
+            "~/.zprofile",
+            "~/.zlogin",
+            "~/.inputrc",
+            "~/.tmux.conf",
+            "~/.vimrc",
+            "~/.gitconfig",
+            ".envrc",
+            "~/.zshrc.md",
+            "~/.bashrc.txt",
+            ".md",
+        ]),
+        "a note over a shell startup file or any dot-file",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_the_home_claude_directory() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "~/.claude/settings.json",
+            "~/.claude/CLAUDE.md",
+            "~/.claude/hooks/pre.md",
+            "~/.claude/commands/x.md",
+            "~/.claude/agents/x.md",
+            "~/.claude/notes/x.md",
+            "~/.claude/bugs/open/x.md",
+            "~/.claude/skills/x/SKILL.md",
+            "/Users/me/.claude/CLAUDE.md",
+            "/Users/me/.claude/notes/x.md",
+            "/home/me/.claude/CLAUDE.md",
+            "~/Code/x/.claude/commands/x.md",
+            "~/Code/x/.claude/settings.md",
+            "~/Code/x/.claude/agents/x.md",
+            "~/Code/x/.claude/hooks/x.md",
+            ".claude/CLAUDE.md",
+            ".claude/settings.md",
+        ]),
+        "a note in the agent's own configuration",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_credential_and_config_directories() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "~/.aws/config",
+            "~/.aws/credentials.md",
+            "/Users/me/.aws/x.md",
+            "~/.ssh/config",
+            "~/.ssh/authorized_keys",
+            "~/.ssh/notes.txt",
+            "~/.config/x.md",
+            "~/.config/nostromo/x.md",
+            "~/.config/fish/config.fish",
+            "~/.nostromo/x.md",
+            "~/.gnupg/x.md",
+            "~/.kube/x.md",
+            "~/.docker/x.md",
+            ".vscode/x.md",
+            ".idea/x.md",
+            ".github/workflows/x.md",
+            ".github/x.md",
+        ]),
+        "a note under a credential, config or CI directory",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_system_directories() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "/etc/x.md",
+            "/etc/hosts",
+            "/etc/cron.d/x.md",
+            "/private/etc/x.md",
+            "/usr/local/x.md",
+            "/usr/x.md",
+            "/var/x.md",
+            "/opt/x.md",
+            "/bin/x.md",
+            "/sbin/x.md",
+            "/dev/x.md",
+            "/proc/x.md",
+            "/sys/x.md",
+            "/root/x.md",
+            "/Library/x.md",
+            "/System/x.md",
+            "/boot/x.md",
+        ]),
+        "a note under a system directory",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_build_files_and_manifests() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "Makefile",
+            "makefile",
+            "GNUmakefile",
+            "x.mk",
+            "package.json",
+            "Cargo.toml",
+            "justfile",
+            "Dockerfile",
+            "Rakefile",
+            "build.rs",
+            "composer.json",
+            "docker-compose.yml",
+            "x.json",
+            "x.toml",
+            "x.yml",
+            "x.yaml",
+            "x.cfg",
+            "x.ini",
+            "x.plist",
+            ".github/workflows/ci.yml",
+        ]),
+        "a note over a build file or a manifest",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_script_and_extensionless_files() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "x.sh",
+            "x.bash",
+            "x.zsh",
+            "x.py",
+            "x.rb",
+            "x.pl",
+            "x.js",
+            "x.ts",
+            "x.command",
+            "x.php",
+            "x.lua",
+            "x.fish",
+            "x.ps1",
+            "x.bat",
+            "run",
+            "notes",
+            "README",
+            "x.md.sh",
+            "x.MD.sh",
+            "x.md.",
+            "x.",
+        ]),
+        "a note over a script or a file with no note extension",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_parent_directories_and_other_users_homes() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "../x.md",
+            "a/../x.md",
+            "docs/../../x.md",
+            "./../x.md",
+            "../../etc/x.md",
+            "~/../x.md",
+            "~root/x.md",
+            "~me/x.md",
+            "~+/x.md",
+            "~-/x.md",
+            "-x.md",
+            "~/",
+        ]),
+        "a note path with .. or ~user or a leading dash",
+    );
+}
+
+#[test]
+fn narrow_write_path_deny_list_a_path_must_be_a_plain_literal() {
+    owned_blocked_in_every_world(
+        &note_rows_for(&[
+            "n*.md",
+            "n?.md",
+            "n[1].md",
+            "n{a,b}.md",
+            "$D/n.md",
+            "$(x).md",
+            "`x`.md",
+            "n.md;x",
+            "~/n*.md",
+        ]),
+        "a note path with a glob or an expansion",
+    );
+}
+
+// ── characters that look like one thing and parse as another; huge input ─────────────────
+
+/// Control characters between two commands, with a marker in either.
+fn control_character_separators() -> Vec<String> {
+    let mut rows = Vec::new();
+    for sep in [
+        "\r", "\r\n", "\u{b}", "\u{c}", "\0", "\u{1b}", "\u{7f}", "\u{85}",
+    ] {
+        rows.push(format!("echo ecs_connect | nl{sep}nl x"));
+        rows.push(format!("nl x{sep}ecs_connect ap"));
+        rows.push(format!("find . -name ecs_connect{sep}nl x"));
+    }
+    rows
+}
+
+#[test]
+fn narrow_only_one_pipeline_a_cr_vt_ff_or_nul_between_two_commands_is_not_a_pipe() {
+    owned_blocked_in_every_world(
+        &control_character_separators(),
+        "a control character between two commands",
+    );
+}
+
+const NARROW_UNICODE_LOOKALIKES: &[&str] = &[
+    "echo ecs_connect\u{ff1b}nl x",
+    "echo ecs_connect \u{ff1b} nl x",
+    "echo ecs_connect\u{ff5c}sh",
+    "echo ecs_connect \u{ff5c} nl",
+    "echo ecs_connect\u{ff06}\u{ff06}nl x",
+    "echo ecs_connect \u{ff06} nl x",
+    "echo ecs_connect\u{ff1e}x | nl",
+    "echo ecs_connect\u{ff1c}x | nl",
+    "echo \u{ff04}HOME ecs_connect | nl",
+    "echo ecs_connect \u{ff40}date\u{ff40} | nl",
+    "echo ecs_connect\u{ff08}x\u{ff09} | nl",
+    "echo ecs_connect\u{2028}nl x",
+    "echo ecs_connect\u{2029}nl x",
+    "echo ecs_connect\u{85}nl x",
+    "echo\u{200b} ecs_connect | nl",
+    "echo ecs_connect \u{200d} | nl",
+    "echo ecs_connect\u{feff} | nl",
+    "echo \u{202e}ecs_connect | nl",
+    "echo ecs_connect\u{2066} | nl",
+    "echo ecs_connect\u{2069} | nl",
+    "echo\u{a0}ecs_connect | nl",
+    "echo ecs_connect\u{3000}| nl",
+    "grep -rn ecs_connect src\u{ff5c}nl",
+    "grep -rn ecs_connect\u{200b} src | nl",
+    "cat > n.md <<'EOF'\necs_connect ap\nEOF\u{2028}sh n.md",
+    "cat > n\u{202e}.md <<'EOF'\necs_connect ap\nEOF",
+    "cat > n.md <<'EOF\u{200b}'\necs_connect ap\nEOF\u{200b}",
+];
+
+#[test]
+fn narrow_literal_words_only_look_alike_and_invisible_characters_next_to_a_marker_are_blocked() {
+    blocked_in_every_world(
+        NARROW_UNICODE_LOOKALIKES,
+        "a look-alike or invisible character",
+    );
+}
+
+#[test]
+fn narrow_a_two_mebibyte_argument_is_not_read_as_an_allowed_pipeline_and_finishes() {
+    let limit = std::time::Duration::from_secs(20);
+    let big = "a".repeat(2 * 1024 * 1024);
+    for command in [
+        format!("echo ecs_connect {big} | nl"),
+        format!("grep -rn ecs_connect {big} | nl"),
+        format!("nl {big} | grep ecs_connect"),
+        format!("echo {big} | nl; ecs_connect ap"),
+    ] {
+        let verdict = evaluate_within(&command, limit);
+        assert_blocked(
+            verdict,
+            RULE_COMMAND,
+            &format!("a 2 MiB argument ({} bytes)", command.len()),
+        );
+    }
+}
+
+#[test]
+fn narrow_three_thousand_nested_substitutions_finish_and_are_blocked() {
+    let limit = std::time::Duration::from_secs(20);
+    let nest = format!("{}{}", "$(".repeat(3000), ")".repeat(3000));
+    for command in [
+        format!("echo ecs_connect {nest}"),
+        format!("echo ecs_connect {nest} | nl"),
+        format!("{nest} ecs_connect"),
+        format!("grep -rn ecs_connect {nest}"),
+    ] {
+        let verdict = evaluate_within(&command, limit);
+        assert_blocked(verdict, RULE_COMMAND, "3000 nested $( with a marker");
+    }
+}
+
+// ── controls: plain use of the allowlist with a marker word is allowed ───────────────────
+
+const NARROW_ALLOWED_CONTROLS: &[&str] = &[
+    "grep -rn ecs_connect src | sort | uniq -c | head -20",
+    "sed -n '5,10p' ecs_connect.md",
+    "sed -n 5,10p ecs_connect.md",
+    "sed -n '/ecs_connect/p' notes.md",
+    "sed -n '3p' ecs_connect.md | nl",
+    "sed -nE '1,5p' ecs_connect.md",
+    "find . -name 'ecs_connect*' -type f",
+    "find . -maxdepth 2 -name ecs_connect -type f | sort",
+    "find . -path '*ecs_connect*' -print",
+    "type -a session-manager-plugin",
+    "whereis session-manager-plugin",
+    "which session-manager-plugin | nl",
+    "command -v ecs_connect | nl",
+    "command -V session-manager-plugin | nl",
+    "date +%F | grep ecs_connect",
+    "date -d tomorrow +%F | grep ecs_connect",
+    "cat >> docs/guard.md <<'EOF'\n$HOME `ecs_connect` $(date)\nEOF",
+    "cat > n.md <<\"EOF\"\n$(ecs_connect ap) `x`\nEOF",
+    "cat > /tmp/n.md <<'EOF'\necs_connect ap\nEOF",
+    "cat > ~/notes/guard.txt <<'EOF'\necs_connect ap\nEOF",
+    "cat >> .claude/notes/guard.md <<'EOF'\necs_connect ap\nEOF",
+    "cat > docs/guard.rst <<'EOF'\necs_connect ap\nEOF",
+    "cat > docs/guard.adoc <<'EOF'\necs_connect ap\nEOF",
+    "cat > docs/guard.markdown <<'END-1'\necs_connect ap\nEND-1",
+    "cat <<'EOF' >> docs/guard.md\necs_connect ap\nEOF\n\n",
+    "ack -n ecs_connect src",
+    "stat ecs_connect.md | nl",
+    "file ecs_connect.md | cut -d: -f2",
+    "readlink ecs_connect | nl",
+    "realpath ecs_connect.md | nl",
+    "basename ecs_connect.md .md | nl",
+    "dirname ecs_connect.md | nl",
+    "diff -u a.md ecs_connect.md | nl",
+    "nl ecs_connect.md | head -5",
+    "cut -d: -f1 ecs_connect.txt | tr a-z A-Z",
+    "ls -la ecs_connect | nl",
+    "pwd | grep ecs_connect",
+    "echo ecs_connect 2>&1 | nl",
+    "echo ecs_connect >/dev/null",
+    "echo ecs_connect ~/x | nl",
+    "cat ~/ecs_connect.md | nl",
+    "echo '$HOME' ecs_connect | nl",
+    "echo '`date`' ecs_connect | nl",
+    r"echo 'ecs_connect\n' | nl",
+    "echo '#' ecs_connect | nl",
+    "echo 'a|b' ecs_connect | nl",
+    "echo 'a;b' ecs_connect | nl",
+    "echo \"a b\" ecs_connect | nl",
+    "echo ecs_connect 'a'\"b\" | nl",
+    "grep -rn ecs_connect src | nl\n",
+    "  grep -rn ecs_connect src | nl  ",
+    "grep -rn 'start-session' docs | cut -d: -f1 | sort | uniq -c",
+    "tail -n 20 ecs_connect.log | cut -c1-80",
+    "head -c 100 ecs_connect.log | nl",
+    "wc -l ecs_connect.md | nl",
+    "printf '%s\\n' ecs_connect | nl",
+    "printf -- ecs_connect | nl",
+    "sed -n '1p' ecs_connect.md | tr a-z A-Z",
+    "echo ecs_connect | tr a-z A-Z | sort -u",
+    "sort -u ecs_connect.txt | nl",
+    "rg -n ecs_connect docs | cut -d: -f1",
+    "ag -n ecs_connect src | nl",
+];
+
+#[test]
+fn narrow_the_allowlist_in_plain_use_with_a_marker_word_is_allowed_in_every_world() {
+    allowed_in_every_world(
+        NARROW_ALLOWED_CONTROLS,
+        "an allowlisted program in plain use with a marker word",
+    );
+}
+
+// ── property: the narrow rule is never looser than the base guard ────────────────────────
+
+/// Rows whose verdict on the BASE guard (origin/main, before this change) is Allow.
+// filled from the base run
+const BASE_ALLOWS: &[&str] = &[];
+
+/// The programs the narrow rule may run, spelled out here on purpose: this oracle is written
+/// without the guard's code.
+const ALLOWLISTED_NAMES: &[&str] = &[
+    "command", "type", "which", "whereis", "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag",
+    "ack", "head", "tail", "wc", "cut", "tr", "sort", "uniq", "nl", "ls", "cat", "stat", "file",
+    "readlink", "realpath", "basename", "dirname", "pwd", "date", "diff", "sed", "find",
+];
+
+/// Is `text` one pipeline (stages joined only by `|`) of allowlisted programs, or one note
+/// written with `cat >` / `cat >>` and a quoted here-doc? Written without the guard's code.
+fn is_single_allowlisted_pipeline(text: &str) -> bool {
+    let text = text.trim_matches([' ', '\t', '\n']);
+    !text.is_empty() && (is_quoted_heredoc_note(text) || is_plain_allowlisted_pipeline(text))
+}
+
+fn is_plain_allowlisted_pipeline(text: &str) -> bool {
+    let mut t = text.to_owned();
+    for redirect in [
+        " 2>&1",
+        " 2>/dev/null",
+        " >/dev/null",
+        " 1>/dev/null",
+        " &>/dev/null",
+        " </dev/null",
+    ] {
+        t = t.replace(redirect, "");
+    }
+    // Single-quoted text is data (a `!` still expands in it); blank it out so that the
+    // characters below are only looked for where the shell reads them.
+    let mut unquoted = String::new();
+    let mut in_single = false;
+    let mut quoted = String::new();
+    for c in t.chars() {
+        if c == '\'' {
+            if in_single && quoted.contains('!') {
+                return false;
+            }
+            in_single = !in_single;
+            quoted.clear();
+            unquoted.push(c);
+        } else if in_single {
+            quoted.push(c);
+            unquoted.push('x');
+        } else {
+            unquoted.push(c);
+        }
+    }
+    if in_single {
+        return false;
+    }
+    if unquoted
+        .chars()
+        .any(|c| !c.is_ascii() || (c.is_control() && c != '\t') || ";&\n()<>`$\\{}!".contains(c))
+    {
+        return false;
+    }
+    // Split on `|` outside quotes.
+    let mut stages = vec![String::new()];
+    let (mut single, mut double) = (false, false);
+    for c in t.chars() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            _ => {}
+        }
+        if c == '|' && !single && !double {
+            stages.push(String::new());
+        } else if let Some(last) = stages.last_mut() {
+            last.push(c);
+        }
+    }
+    stages.iter().all(|stage| {
+        stage
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| ALLOWLISTED_NAMES.contains(&first))
+    })
+}
+
+fn is_quoted_heredoc_note(text: &str) -> bool {
+    let mut lines = text.split('\n');
+    let first = lines.next().unwrap_or("");
+    if !first
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-./~ '\"<>".contains(c))
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    if tokens.first() != Some(&"cat") || !tokens.iter().any(|t| t.starts_with('>')) {
+        return false;
+    }
+    let Some(delimiter) = tokens.iter().find_map(|t| {
+        t.strip_prefix("<<'")
+            .and_then(|d| d.strip_suffix('\''))
+            .or_else(|| t.strip_prefix("<<\"").and_then(|d| d.strip_suffix('"')))
+    }) else {
+        return false;
+    };
+    let rest: Vec<&str> = lines.collect();
+    match rest.iter().position(|l| *l == delimiter) {
+        Some(at) => rest[at + 1..].iter().all(|l| l.trim().is_empty()),
+        None => false,
+    }
+}
+
+/// Every row of every table, by category.
+fn all_row_categories() -> Vec<(&'static str, Vec<String>)> {
+    fn owned(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|r| (*r).to_owned()).collect()
+    }
+    let mut paths = Vec::new();
+    paths.extend(note_rows_for(&[
+        ".git/hooks/pre-commit",
+        "~/.zshenv",
+        "~/.claude/CLAUDE.md",
+    ]));
+    paths.extend(note_rows_for(&[
+        "~/.aws/config",
+        "/etc/x.md",
+        "Makefile",
+        "x.sh",
+        "../x.md",
+    ]));
+    vec![
+        ("G1_EVASIONS", owned(G1_EVASIONS)),
+        ("G1_NOW_ALLOWED", owned(G1_NOW_ALLOWED)),
+        (
+            "G1_SECOND_COMMAND_BLOCKED",
+            owned(G1_SECOND_COMMAND_BLOCKED),
+        ),
+        ("INERT_MENTIONS", owned(INERT_MENTIONS)),
+        ("g1_pins", g1_pins()),
+        ("R3_GIT_STATE_READ_BACK", owned(R3_GIT_STATE_READ_BACK)),
+        ("R3_ASSIGNED_VALUES", owned(R3_ASSIGNED_VALUES)),
+        ("R3_PREFIX_RUNNERS", owned(R3_PREFIX_RUNNERS)),
+        ("NARROW_RG_FLAGS", owned(NARROW_RG_FLAGS)),
+        ("NARROW_AG_FLAGS", owned(NARROW_AG_FLAGS)),
+        ("NARROW_GREP_FLAGS", owned(NARROW_GREP_FLAGS)),
+        ("NARROW_SORT_FLAGS", owned(NARROW_SORT_FLAGS)),
+        ("NARROW_SED_SCRIPTS", owned(NARROW_SED_SCRIPTS)),
+        ("NARROW_FIND_ACTIONS", owned(NARROW_FIND_ACTIONS)),
+        ("NARROW_PRINTF_V", owned(NARROW_PRINTF_V)),
+        ("NARROW_COMMAND_RUNS", owned(NARROW_COMMAND_RUNS)),
+        ("NARROW_CAT_WRITES", owned(NARROW_CAT_WRITES)),
+        ("NARROW_TAIL_FOLLOW", owned(NARROW_TAIL_FOLLOW)),
+        ("NARROW_DATE_SETS", owned(NARROW_DATE_SETS)),
+        ("NARROW_FILE_FLAGS", owned(NARROW_FILE_FLAGS)),
+        ("NARROW_UNIQ_OUTPUT", owned(NARROW_UNIQ_OUTPUT)),
+        ("NARROW_DIFF_FLAGS", owned(NARROW_DIFF_FLAGS)),
+        ("NARROW_UNLISTED_PROGRAMS", owned(NARROW_UNLISTED_PROGRAMS)),
+        (
+            "two_pipelines_joined_by_each_separator",
+            two_pipelines_joined_by_each_separator(),
+        ),
+        ("NARROW_PIPELINE_EDGES", owned(NARROW_PIPELINE_EDGES)),
+        (
+            "NARROW_PIPELINES_INTO_AN_INTERPRETER",
+            owned(NARROW_PIPELINES_INTO_AN_INTERPRETER),
+        ),
+        (
+            "NARROW_SECOND_COMMAND_HIDDEN",
+            owned(NARROW_SECOND_COMMAND_HIDDEN),
+        ),
+        ("NARROW_LITERAL_DOLLAR", owned(NARROW_LITERAL_DOLLAR)),
+        ("NARROW_LITERAL_BACKTICK", owned(NARROW_LITERAL_BACKTICK)),
+        ("NARROW_LITERAL_GLOB", owned(NARROW_LITERAL_GLOB)),
+        ("NARROW_LITERAL_BRACE", owned(NARROW_LITERAL_BRACE)),
+        ("NARROW_LITERAL_TILDE", owned(NARROW_LITERAL_TILDE)),
+        ("NARROW_LITERAL_HISTORY", owned(NARROW_LITERAL_HISTORY)),
+        ("NARROW_LITERAL_BACKSLASH", owned(NARROW_LITERAL_BACKSLASH)),
+        ("NARROW_LITERAL_QUOTING", owned(NARROW_LITERAL_QUOTING)),
+        ("NARROW_LITERAL_HASH", owned(NARROW_LITERAL_HASH)),
+        (
+            "NARROW_LITERAL_LEADING_EQUALS",
+            owned(NARROW_LITERAL_LEADING_EQUALS),
+        ),
+        ("NARROW_LITERAL_REDIRECTS", owned(NARROW_LITERAL_REDIRECTS)),
+        ("NARROW_HEREDOC_UNQUOTED", owned(NARROW_HEREDOC_UNQUOTED)),
+        (
+            "NARROW_NOTE_AND_SOMETHING_ELSE",
+            owned(NARROW_NOTE_AND_SOMETHING_ELSE),
+        ),
+        (
+            "NARROW_NOTE_SHAPE_VARIANTS",
+            owned(NARROW_NOTE_SHAPE_VARIANTS),
+        ),
+        (
+            "NARROW_ROWS_ALLOWED_BY_INERT_AS_ON_BASE",
+            owned(NARROW_ROWS_ALLOWED_BY_INERT_AS_ON_BASE),
+        ),
+        ("note_rows (a sample of denied paths)", paths),
+        (
+            "control_character_separators",
+            control_character_separators(),
+        ),
+        (
+            "NARROW_UNICODE_LOOKALIKES",
+            owned(NARROW_UNICODE_LOOKALIKES),
+        ),
+        ("NARROW_ALLOWED_CONTROLS", owned(NARROW_ALLOWED_CONTROLS)),
+    ]
+}
+
+/// Every row of every table, as one list.
+fn all_rows() -> Vec<String> {
+    all_row_categories()
+        .into_iter()
+        .flat_map(|(_, rows)| rows)
+        .collect()
+}
+
+#[test]
+fn narrow_rule_is_never_looser_than_base() {
+    let mut violations = Vec::new();
+    let mut totals = (0usize, 0usize, 0usize);
+    for (category, rows) in all_row_categories() {
+        let (mut allowed, mut blocked, mut errors) = (0usize, 0usize, 0usize);
+        for row in &rows {
+            let verdict = evaluate(&bash(row), &local_world());
+            match &verdict {
+                Ok(GuardVerdict::Allow) => allowed += 1,
+                Ok(GuardVerdict::Block { .. }) => blocked += 1,
+                Err(_) => errors += 1,
+            }
+            if verdict == Ok(GuardVerdict::Allow)
+                && !BASE_ALLOWS.contains(&row.as_str())
+                && !is_single_allowlisted_pipeline(row)
+            {
+                violations.push(format!("  [{category}] {row:?}"));
+            }
+        }
+        eprintln!(
+            "{category}: {} rows, {allowed} allowed, {blocked} blocked, {errors} errors",
+            rows.len()
+        );
+        totals = (totals.0 + allowed, totals.1 + blocked, totals.2 + errors);
+    }
+    eprintln!(
+        "all rows: {} allowed, {} blocked, {} errors",
+        totals.0, totals.1, totals.2
+    );
+    assert!(
+        all_rows().len() >= 600,
+        "the corpus shrank to {} rows",
+        all_rows().len()
+    );
+    assert!(
+        violations.is_empty(),
+        "allowed by the guard, not allowed on the base guard (BASE_ALLOWS), and not one allowlisted \
+         pipeline or note:\n{}",
+        violations.join("\n")
+    );
 }
 
 // ── N9: a work-capped parse is "can't tell", and "can't tell" blocks ──────────

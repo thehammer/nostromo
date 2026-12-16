@@ -219,7 +219,9 @@ fn stage_ok(words: &[Word]) -> bool {
         // Print their arguments. `printf -v` assigns a variable (and evaluates a
         // subscript in it): no option at all.
         "echo" => true,
-        "printf" => args.first().is_none_or(|a| !a.starts_with('-') || *a == "--"),
+        "printf" => args
+            .first()
+            .is_none_or(|a| !a.starts_with('-') || *a == "--"),
         // Searches. The flag lists leave out every option that runs a program or
         // reads a config (`rg --pre`, `--pre-glob`, `-z`, `--hostname-bin`,
         // `--config`, `ag --pager`, `--exec`).
@@ -251,7 +253,12 @@ fn stage_ok(words: &[Word]) -> bool {
         "dirname" => flags_allowed(&args, &DIRNAME),
         "pwd" => flags_allowed(&args, &PWD) && args.iter().all(|a| a.starts_with('-')),
         // `date MMDDhhmm` sets the clock and `-s` / `-S` do: only `+FORMAT` operands.
-        "date" => flags_allowed(&args, &DATE) && args.iter().all(|a| a.starts_with(['-', '+']) || is_flag_value(&args, a)),
+        "date" => {
+            flags_allowed(&args, &DATE)
+                && args
+                    .iter()
+                    .all(|a| a.starts_with(['-', '+']) || is_flag_value(&args, a))
+        }
         // No `-l` (it runs `pr`), no `--paginate`, no long flags.
         "diff" => flags_allowed(&args, &DIFF),
         "sed" => sed_print_only(&args),
@@ -381,7 +388,11 @@ fn sed_print_only(args: &[&str]) -> bool {
     let Some(program) = args.get(i) else {
         return false;
     };
-    quiet && script.is_match(program) && args[i + 1..].iter().all(|a| !a.starts_with('-') || *a == "-")
+    quiet
+        && script.is_match(program)
+        && args[i + 1..]
+            .iter()
+            .all(|a| !a.starts_with('-') || *a == "-")
 }
 
 /// `find` as a listing: starting points, then only the tests on the list. Never
@@ -389,8 +400,17 @@ fn sed_print_only(args: &[&str]) -> bool {
 /// (anywhere in the arguments, even where a value would be).
 fn find_listing(args: &[&str]) -> bool {
     const WITH_VALUE: &[&str] = &[
-        "-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-size",
-        "-mtime", "-mmin", "-newer",
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-type",
+        "-maxdepth",
+        "-mindepth",
+        "-size",
+        "-mtime",
+        "-mmin",
+        "-newer",
     ];
     const ALONE: &[&str] = &["-print", "-empty"];
     if args.iter().any(|a| {
@@ -532,7 +552,11 @@ pub(crate) fn note_path_ok(path: &str) -> bool {
     if components.contains(&"..") {
         return false;
     }
-    if path.starts_with('/') && components.first().is_some_and(|c| NOT_NOTE_ROOTS.contains(c)) {
+    if path.starts_with('/')
+        && components
+            .first()
+            .is_some_and(|c| NOT_NOTE_ROOTS.contains(c))
+    {
         return false;
     }
     if dirs.iter().any(|d| NOT_NOTE_DIRS.contains(d)) {
@@ -546,7 +570,9 @@ pub(crate) fn note_path_ok(path: &str) -> bool {
             || (path.starts_with('/')
                 && matches!(dirs.first(), Some(&("users" | "home")))
                 && at == 2);
-        let notes = ["bugs", "features", "ideas", "notes", "todos", "wip", "plans"];
+        let notes = [
+            "bugs", "features", "ideas", "notes", "todos", "wip", "plans",
+        ];
         if home || !dirs.get(at + 1).is_some_and(|d| notes.contains(d)) {
             return false;
         }
