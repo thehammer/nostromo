@@ -416,8 +416,14 @@ final class FredSlackTabView: NSView {
         guard model.isSignedIn, !isHiddenOrHasHiddenAncestor, let window, window.isKeyWindow,
               event.window === window else { return false }
         var target = conversationView
-        if let thread = threadView, let responder = window.firstResponder as? NSView, responder.isDescendant(of: thread) {
-            target = thread
+        if let thread = threadView {
+            if let responder = window.firstResponder as? NSView, responder.isDescendant(of: thread) {
+                target = thread
+            } else if thread.hasDroppedFocus {
+                // The keyboard was in a thread message that scrolled away: do not fall back to the conversation.
+                thread.refuseMarkReadFocusGone()
+                return true
+            }
         }
         return target?.markReadFromKeystroke(event) ?? false
     }

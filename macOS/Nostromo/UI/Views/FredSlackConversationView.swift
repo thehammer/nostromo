@@ -18,6 +18,7 @@ enum FredSlackConversationWording {
     static let rateLimited = "Slack asked Fred to slow down; try again in a minute."
     static let network = "Couldn't reach Slack."
     static let couldNotMark = "Couldn't mark read."
+    static let focusGone = "The message you were in scrolled out of view. Click in this thread, then press ⌘⇧M again."
     static let loading = "Loading…"
     static let couldNotLoad = "Couldn't load this conversation."
     static let noMessages = "No messages."
@@ -55,7 +56,10 @@ struct FredSlackConversationState: Equatable {
     private(set) var hasMore = false
     /// Newer messages were dropped from the window to make room for older ones.
     private(set) var hasNewer = false
-    /// The newest message the daemon says it showed: what Mark read sends as `up_to_ts`.
+    /// The high-water mark of what this load has shown: what Mark read sends as `up_to_ts`. Trimming the window
+    /// never lowers it (Slack moves its read mark to whatever it is given, so a lower ts would make newer
+    /// messages unread); only a reload of the newest page sets it again, and a message that arrives later does
+    /// not raise it until a load shows it.
     private(set) var newestShownTs: String?
     private(set) var isLoaded = false
 
@@ -72,7 +76,7 @@ struct FredSlackConversationState: Equatable {
     }
 
     /// An older page goes above what is shown; a message already shown is not repeated. Beyond `windowSize` the
-    /// newest messages are dropped, and Mark read then reaches only the newest one still held.
+    /// newest messages are dropped; Mark read still reaches the high-water mark (the newest ever shown).
     mutating func prepend(_ frame: SlackConversationFrame) {
         let known = Set(messages.map(\.ts))
         messages = frame.messages.filter { !known.contains($0.ts) } + messages
@@ -80,7 +84,6 @@ struct FredSlackConversationState: Equatable {
         if messages.count > Self.windowSize {
             messages.removeLast(messages.count - Self.windowSize)
             hasNewer = true
-            newestShownTs = messages.last?.ts
         }
     }
 
@@ -219,6 +222,9 @@ final class FredSlackConversationView: NSView {
     private(set) var statusText = ""
     private(set) var isMarkingRead = false
     private(set) var isLoadingOlder = false
+    /// The keyboard was in a message that scrolled off screen (its view was dropped): ⌘⇧M must not guess.
+    /// Holds the responder focus fell to; it counts only while that is still the first responder.
+    private weak var droppedFocusResponder: NSResponder?
     private(set) var isConfirmingSeed = false
     private(set) var seedErrorText: String?
     /// When the newest page was last loaded (the injected clock): the conversation is a snapshot from then.
@@ -325,6 +331,10 @@ final class FredSlackConversationView: NSView {
 
     private func loadNewest(then done: @escaping (Bool) -> Void) {
         loadToken += 1
+        // An older page still in flight must not land on the page this load replaces (a silent gap).
+        olderToken += 1
+        isLoadingOlder = false
+        olderStartedAt = nil
         let mine = loadToken, gen = generation
         loadStartedAt = clock()
         loadDone = done
@@ -342,6 +352,8 @@ final class FredSlackConversationView: NSView {
                     return done(false)
                 }
                 self.state.replace(with: frame)
+                // A message may have gained replies or been edited: no height from before this load is trusted.
+                self.heightCache = [:]
                 self.loadedAt = self.clock()
                 self.statusText = frame.messages.isEmpty ? FredSlackConversationWording.noMessages : ""
                 self.didScrollToBottom = false
@@ -466,6 +478,17 @@ final class FredSlackConversationView: NSView {
     /// ⌘⇧M, for the conversation or thread on screen. False when there was nothing to mark or the key was typed
     /// in another window (so the key falls through); true when the key was this view's, even if a person check
     /// refused it.
+    var hasDroppedFocus: Bool {
+        guard let dropped = droppedFocusResponder, let window else { return false }
+        return window.firstResponder === dropped
+    }
+
+    /// ⌘⇧M when the keyboard had been in a message here that scrolled away: say so, mark nothing.
+    func refuseMarkReadFocusGone() {
+        noteText = FredSlackConversationWording.focusGone
+        refreshHeader()
+    }
+
     func markReadFromKeystroke(_ event: NSEvent) -> Bool {
         guard state.newestShownTs != nil, let window, event.window === window else { return false }
         guard gate.permit(event: event, control: self) != nil else { return true }
@@ -741,7 +764,13 @@ final class FredSlackConversationView: NSView {
         for i in rows.indices where rowTops[i] + rowHeights[i] >= low && rowTops[i] <= high { wanted.insert(i) }
         let wantedKeys = Set(wanted.map { rowKeys[$0] })
         for (key, v) in liveViews where !wantedKeys.contains(key) {
-            v.removeFromSuperview()
+            if let window, let responder = window.firstResponder as? NSView, responder.isDescendant(of: v) {
+                // Removing the view moves focus to the window: remember that it was in a message.
+                v.removeFromSuperview()
+                droppedFocusResponder = window.firstResponder
+            } else {
+                v.removeFromSuperview()
+            }
             liveViews[key] = nil
         }
         let w = max(0, scroll.contentSize.width)
@@ -823,6 +852,12 @@ final class FredSlackConversationView: NSView {
         promptView.isAutomaticDataDetectionEnabled = false
         promptView.isAutomaticLinkDetectionEnabled = false
         promptView.limitsMenu = true
+        FredSlackTextSafety.turnOffWritingTools(promptView)
+        promptView.isAutomaticTextCompletionEnabled = false
+        promptView.isAutomaticSpellingCorrectionEnabled = false
+        promptView.isContinuousSpellCheckingEnabled = false
+        promptView.isAutomaticTextReplacementEnabled = false
+        promptView.isGrammarCheckingEnabled = false
         promptView.onConfirmKey = { [weak self] event in self?.promptReturnPressed(event) }
         promptView.onCancel = { [weak self] in self?.cancelSeed() }
         promptView.setAccessibilityIdentifier("fred.slack.seed.prompt")
@@ -1043,6 +1078,19 @@ final class FredSlackMessageView: NSView {
     }
 }
 
+/// Slack text must not reach Apple Intelligence or a spelling/replacement service that can leave this Mac.
+enum FredSlackTextSafety {
+    static let showWritingToolsSelector = Selector(("showWritingTools:"))
+
+    static func turnOffWritingTools(_ v: NSTextView) {
+        if #available(macOS 15.0, *) { v.writingToolsBehavior = .none }
+    }
+
+    static func refusesWritingTools(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        item.action == showWritingToolsSelector
+    }
+}
+
 /// A single-line non-interactive text (the sender line): no selection, no menu.
 final class FredSlackLabelText: NSTextView {
     static func make() -> FredSlackLabelText {
@@ -1054,7 +1102,12 @@ final class FredSlackLabelText: NSTextView {
         v.textContainer?.lineFragmentPadding = 0
         v.textContainer?.maximumNumberOfLines = 1
         v.textContainer?.lineBreakMode = .byTruncatingTail
+        FredSlackTextSafety.turnOffWritingTools(v)
         return v
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        FredSlackTextSafety.refusesWritingTools(item) ? false : super.validateUserInterfaceItem(item)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? { nil }
@@ -1081,7 +1134,12 @@ final class FredSlackBodyTextView: NSTextView {
         v.isAutomaticDataDetectionEnabled = false
         v.isAutomaticTextReplacementEnabled = false
         v.setAccessibilityIdentifier("fred.slack.message.body")
+        FredSlackTextSafety.turnOffWritingTools(v)
         return v
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        FredSlackTextSafety.refusesWritingTools(item) ? false : super.validateUserInterfaceItem(item)
     }
 
     /// The height the text needs at `width`.

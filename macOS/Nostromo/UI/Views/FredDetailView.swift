@@ -658,4 +658,8 @@ final class FredPromptTextView: NSTextView {
     }
 
     override func quickLook(with event: NSEvent) { if !limitsMenu { super.quickLook(with: event) } }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        limitsMenu && FredSlackTextSafety.refusesWritingTools(item) ? false : super.validateUserInterfaceItem(item)
+    }
 }

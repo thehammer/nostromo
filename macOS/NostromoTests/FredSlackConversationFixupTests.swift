@@ -217,15 +217,9 @@ final class FredSlackBoundedWindowTests: FredSlackViewTestCase {
             let fetched = Array((base - 50 * k)..<(base + 30))
             XCTAssertEqual(state.messages.map(\.ts), fetched.prefix(window).map(ts), "after \(k) pages")
             XCTAssertEqual(state.oldestTs, ts(base - 50 * k))
-            if fetched.count > window {
-                XCTAssertTrue(state.hasNewer, "after \(k) pages newer messages were dropped")
-                XCTAssertEqual(state.newestShownTs, state.messages.last?.ts,
-                               "Mark read must reach only the newest message still held")
-                XCTAssertNotEqual(state.newestShownTs, originalNewest)
-            } else {
-                XCTAssertFalse(state.hasNewer, "after \(k) pages nothing was dropped")
-                XCTAssertEqual(state.newestShownTs, originalNewest)
-            }
+            XCTAssertEqual(state.hasNewer, fetched.count > window, "after \(k) pages")
+            XCTAssertEqual(state.newestShownTs, originalNewest,
+                           "after \(k) pages the high-water mark moved: Mark read would move Slack's mark backwards")
         }
         XCTAssertEqual(state.messages.count, window)
     }
@@ -291,7 +285,7 @@ final class FredSlackBoundedWindowTests: FredSlackViewTestCase {
         XCTAssertEqual(view.messageViews.count + view.dateHeaderTexts.count, view.liveRowCount)
     }
 
-    func testMarkReadAfterPagingAwayFromTheNewestMarksTheNewestMessageStillHeld() throws {
+    func testMarkReadAfterPagingBackKeepsUpToAtTheHighWaterMark() throws {
         let view = makeView()
         try loadBusyNewestPage(view)
         try pageBack(view, pages: 8)   // 30 + 400 messages fetched: the newest 130 were dropped
@@ -300,9 +294,73 @@ final class FredSlackBoundedWindowTests: FredSlackViewTestCase {
 
         click(view.markReadButton)
 
-        XCTAssertEqual(fake.markReadCalls.map(\.upToTs), [newestHeld])
+        XCTAssertEqual(fake.markReadCalls.map(\.upToTs), [ts(base + 29)],
+                       "Slack's read mark must never be moved below what the person was shown")
     }
 
+    func testAReloadResetsTheHighWaterMarkToTheNewNewest() throws {
+        let view = makeView()
+        try loadBusyNewestPage(view)
+        try pageBack(view, pages: 8)
+
+        view.load()
+        answer(try page(from: base + 5, count: 30))   // five newer messages arrived
+        click(view.markReadButton)
+
+        XCTAssertEqual(fake.markReadCalls.map(\.upToTs), [ts(base + 34)])
+    }
+
+    func testANewMessageDoesNotRaiseTheHighWaterMarkUntilItIsShown() throws {
+        var state = FredSlackConversationState()
+        state.replace(with: try page(from: base, count: 30))
+
+        // An older page whose frame says newer messages exist: only a load of the newest page shows them.
+        state.prepend(try SlackTestFixtures.frame(
+            messages: (base - 50..<base).map { SlackTestFixtures.message(ts: ts($0), text: "m \($0)") },
+            hasMore: true, newest: ts(base + 99)))
+
+        XCTAssertEqual(state.newestShownTs, ts(base + 29))
+        state.replace(with: try page(from: base + 5, count: 30))
+        XCTAssertEqual(state.newestShownTs, ts(base + 34), "a load that shows it raises it")
+    }
+
+    // MARK: A late older page
+
+    func testAnOlderPageStillInFlightWhenTheNewestPageReloadsIsDropped() throws {
+        let view = makeView()
+        try loadBusyNewestPage(view)
+        view.loadOlder()
+        let olderIndex = fake.conversationCalls.count - 1
+        XCTAssertTrue(view.isLoadingOlder)
+
+        view.load()   // Reload
+        XCTAssertFalse(view.isLoadingOlder, "the reload retires the older request")
+        answer(try page(from: base + 100, count: 30))
+        XCTAssertEqual(view.state.messages.map(\.ts), (base + 100..<base + 130).map(ts))
+
+        answer(try page(from: base - 50, count: 50), call: olderIndex)   // the late older page
+
+        XCTAssertEqual(view.state.messages.map(\.ts), (base + 100..<base + 130).map(ts),
+                       "a late older page left a silent gap between it and the reloaded page")
+        view.loadOlder()
+        XCTAssertEqual(fake.conversationCalls.last?.before, ts(base + 100), "paging works again after the reload")
+    }
+
+    // MARK: Row heights across a reload
+
+    func testAMessageThatGainedRepliesGetsItsNewHeightAfterAReload() throws {
+        let view = makeView()
+        let first = try SlackTestFixtures.frame(messages: [SlackTestFixtures.message(ts: ts(base), text: "one line")])
+        load(view, first)
+        let before = try XCTUnwrap(view.messageViews.first).frame.height
+
+        view.load()
+        answer(try SlackTestFixtures.frame(messages: [
+            SlackTestFixtures.message(ts: ts(base), text: "one line", threadTs: ts(base), replyCount: 3)]))
+
+        let after = try XCTUnwrap(view.messageViews.first).frame.height
+        XCTAssertGreaterThan(after, before, "the old cached height was kept, so the replies line is clipped")
+    }
     func testBeforeAnythingWasDroppedMarkReadStillMarksTheNewestShown() throws {
         let view = makeView()
         try loadBusyNewestPage(view)
@@ -362,6 +420,88 @@ final class FredSlackBoundedWindowTests: FredSlackViewTestCase {
         let clip = scroll.contentView
         clip.scroll(to: NSPoint(x: 0, y: max(0, document.frame.height - clip.bounds.height)))
         scroll.reflectScrolledClipView(clip)
+    }
+}
+
+// MARK: - Writing Tools and the focused message
+
+final class FredSlackWritingToolsTests: FredSlackViewTestCase {
+
+    private func assertNoWritingTools(_ view: NSTextView, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
+        if #available(macOS 15.0, *) {
+            XCTAssertEqual(view.writingToolsBehavior, NSWritingToolsBehavior.none, "\(what) offers Writing Tools",
+                           file: file, line: line)
+        }
+        let item = NSMenuItem(title: "Writing Tools", action: Selector(("showWritingTools:")), keyEquivalent: "")
+        XCTAssertFalse(view.validateUserInterfaceItem(item), "\(what): the Edit menu offers Writing Tools",
+                       file: file, line: line)
+    }
+
+    func testTheMessageBodyOffersNoWritingTools() throws {
+        let view = try makeLoadedView()
+        assertNoWritingTools(try XCTUnwrap(view.messageViews.first).body, "the message body")
+    }
+
+    func testTheSenderLineOffersNoWritingTools() {
+        assertNoWritingTools(FredSlackLabelText.make(), "the sender line")
+    }
+
+    func testTheAskFredPromptOffersNoWritingToolsAndNoSpellingOrReplacementServices() throws {
+        let view = try makeLoadedView()
+        let prompt = view.promptTextView
+        assertNoWritingTools(prompt, "the prompt")
+        XCTAssertFalse(prompt.isAutomaticTextCompletionEnabled)
+        XCTAssertFalse(prompt.isAutomaticSpellingCorrectionEnabled)
+        XCTAssertFalse(prompt.isContinuousSpellCheckingEnabled)
+        XCTAssertFalse(prompt.isAutomaticTextReplacementEnabled)
+        XCTAssertFalse(prompt.isGrammarCheckingEnabled)
+    }
+
+    func testOtherEditMenuItemsStillValidateOnTheBody() throws {
+        let view = try makeLoadedView()
+        let body = try XCTUnwrap(view.messageViews.first).body
+        let copy = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        let selectAll = NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
+        XCTAssertTrue(body.validateUserInterfaceItem(selectAll))
+        _ = body.validateUserInterfaceItem(copy)
+    }
+}
+
+final class FredSlackFocusGoneKeyTests: FredSlackViewTestCase {
+
+    private func longThread(_ n: Int) throws -> SlackConversationFrame {
+        try SlackTestFixtures.frame(thread: SlackTestFixtures.parent, messages: (0..<n).map {
+            SlackTestFixtures.message(ts: "\(1_796_914_500 + $0).000100", text: "reply \($0)",
+                                      threadTs: SlackTestFixtures.parent)
+        })
+    }
+
+    func testCommandShiftMDoesNotFallBackToTheConversationWhenTheFocusedThreadMessageScrolledAway() throws {
+        let tab = try makeTab()
+        tab.select(conversationId: "C0GENERAL")
+        answer(try SlackTestFixtures.goldenFrames()[0])
+        tab.openThread(SlackTestFixtures.parent)
+        answer(try longThread(80))
+        let window = try XCTUnwrap(tab.window)
+        let thread = try XCTUnwrap(tab.threadView)
+        let focused = try XCTUnwrap(thread.messageViews.last)
+        window.makeFirstResponder(focused.body)
+
+        // Scroll the thread to its top: the focused (newest) message's view is dropped.
+        var scroll: NSScrollView?
+        func find(_ v: NSView) { if let s = v as? NSScrollView, s.documentView is FredSlackFlippedView { scroll = s }
+                                 v.subviews.forEach(find) }
+        find(thread)
+        let s = try XCTUnwrap(scroll)
+        s.contentView.scroll(to: .zero)
+        s.reflectScrolledClipView(s.contentView)
+        XCTAssertFalse(thread.messageViews.contains { $0 === focused }, "harness: the focused message is gone")
+
+        let used = tab.handleMarkReadKey(markReadKey(in: window))
+
+        XCTAssertTrue(used, "the key was the tab's")
+        XCTAssertTrue(fake.markReadCalls.isEmpty, "marked the conversation (or thread) with the focus gone")
+        XCTAssertEqual(thread.noteText, FredSlackConversationWording.focusGone)
     }
 }
 
