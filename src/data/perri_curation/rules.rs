@@ -262,15 +262,15 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         }
     }
 
-    // I asked changes or commented and no facts were read (the read failed or
-    // was skipped): nothing says it is the author's turn, so it is shown.
-    if act.is_none()
-        && matches!(
-            verdict,
-            MyLastVerdict::ChangesRequested | MyLastVerdict::Commented
-        )
-    {
-        let reason = if f.coarse_author_responded {
+    // I reviewed it (any verdict but an approval, which rule 2 and the
+    // doubtful-approval case above own) and no facts were read (the read
+    // failed or was skipped): nothing says it is the author's turn, so it is
+    // shown.  Deliberately every verdict, so a state GitHub adds later cannot
+    // reopen the hole.
+    if act.is_none() && reviewed && verdict != MyLastVerdict::Approved {
+        let reason = if verdict == MyLastVerdict::Dismissed {
+            QueueReason::ReviewDismissed
+        } else if f.coarse_author_responded {
             QueueReason::AuthorReplied
         } else {
             QueueReason::FactsMissing

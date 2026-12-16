@@ -1312,8 +1312,19 @@ async fn a_reviewed_pr_whose_reads_all_failed_is_shown_until_a_read_succeeds() {
 /// hour passed.  `read_fails`: its activity read fails; otherwise 41 older
 /// PRs take the whole read budget and it is never read.
 async fn commented_pr_without_facts(read_fails: bool, listed: bool) -> (Rendered, Vec<u64>) {
+    pr_i_reviewed_without_facts("COMMENTED", read_fails, listed).await
+}
+
+/// The same, with my newest review in `state` (the reviews API's own word).
+async fn pr_i_reviewed_without_facts(
+    state: &str,
+    read_fails: bool,
+    listed: bool,
+) -> (Rendered, Vec<u64>) {
     let mut h = Harness::new().await;
     let p = h.world.pr("W2");
+    p["reviews"] = json!([{"author": ME, "state": state,
+                           "at": "2026-12-14T10:00:00Z", "commit": "sha-w2"}]);
     p["search"] = json!(if listed {
         vec!["needs", "reviewed"]
     } else {
@@ -1352,6 +1363,20 @@ async fn a_pr_i_only_commented_on_is_shown_when_its_activity_read_fails_or_is_sk
         // A PR GitHub lists is not asked about my review, so it reads as new;
         // one only the reviewed-by search returns has the review and moved.
         let reason = if listed { NewPr } else { AuthorReplied };
+        assert_eq!(r.placed("W2"), Some((NeedsYou, reason)), "{label}");
+        assert!(r.visible_ids().contains(&"W2".to_owned()), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_pr_whose_newest_review_of_mine_was_dismissed_is_shown_when_its_activity_read_fails_or_is_skipped(
+) {
+    for (read_fails, listed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let label = format!("read_fails={read_fails} listed={listed}");
+        let (r, reads) = pr_i_reviewed_without_facts("DISMISSED", read_fails, listed).await;
+        assert_eq!(reads.contains(&112), read_fails, "{label}");
+        // A PR GitHub lists is not asked about my review, so it reads as new.
+        let reason = if listed { NewPr } else { ReviewDismissed };
         assert_eq!(r.placed("W2"), Some((NeedsYou, reason)), "{label}");
         assert!(r.visible_ids().contains(&"W2".to_owned()), "{label}");
     }

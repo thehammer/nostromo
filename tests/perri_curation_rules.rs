@@ -509,6 +509,51 @@ fn a_comment_with_no_facts_is_shown_listed_or_not() {
     }
 }
 
+#[test]
+fn a_dismissed_review_with_no_facts_is_shown_listed_or_not() {
+    for listed in [true, false] {
+        for coarse in [true, false] {
+            let f = CandidateFacts {
+                my_review: Some(("DISMISSED", Some("2026-12-14T10:00:00Z"))),
+                listed,
+                coarse_author_responded: coarse,
+                ..base()
+            };
+            let (group, reason) = verdict(&f).expect("shown");
+            assert_eq!(group, QueueGroup::NeedsYou);
+            // A listed PR is not asked about my review in production; the
+            // rules, given the review, name the dismissal either way.
+            assert_eq!(reason, QueueReason::ReviewDismissed, "listed={listed}");
+        }
+    }
+}
+
+#[test]
+fn no_verdict_of_mine_can_hide_a_pr_when_no_facts_were_read() {
+    // Every state the reviews API reports, and one GitHub has not told us of.
+    for state in [
+        "CHANGES_REQUESTED",
+        "COMMENTED",
+        "DISMISSED",
+        "PENDING",
+        "SOMETHING_NEW",
+    ] {
+        for coarse in [true, false] {
+            let f = CandidateFacts {
+                my_review: Some((state, Some("2026-12-14T10:00:00Z"))),
+                listed: false,
+                coarse_author_responded: coarse,
+                reviewed_by_me: true,
+                ..base()
+            };
+            assert!(
+                verdict(&f).is_some_and(|(g, _)| g == QueueGroup::NeedsYou),
+                "{state} coarse={coarse}: a PR I reviewed, with no facts read, must be shown"
+            );
+        }
+    }
+}
+
 // ── Perri round 1 ────────────────────────────────────────────────────────────
 
 fn stale<'a>(a: &'a ActivityFacts) -> CandidateFacts<'a> {

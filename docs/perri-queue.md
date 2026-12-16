@@ -100,7 +100,12 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `new_pr`, `new_commits`). A change request or a comment with no facts read
    (the read failed, or the 40-read budget skipped it) is `needs_you` as well
    (`author_replied`, or `facts_missing`): nothing says it is the author's
-   turn. So is a PR that GitHub's `reviewed-by:@me` search
+   turn. So is one whose newest review of the operator's was dismissed
+   (`review_dismissed`): whatever the operator's verdict was, a PR the
+   operator reviewed and no facts were read for is never absent. A PR GitHub
+   lists for the operator is not asked about the operator's review, so with
+   no facts it shows as `new_pr` end to end, whatever its review state.
+   So is a PR that GitHub's `reviewed-by:@me` search
    returns while no read has told the daemon the operator's verdict (the
    reviews read failed, and the activity facts are missing, older than the PR
    or do not include the review; for instance both reads failed on the first
