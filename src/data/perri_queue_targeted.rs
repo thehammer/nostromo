@@ -470,6 +470,9 @@ fn apply_leave_buckets_12(
     c.in_requested = false;
     c.in_needs_review = false;
     c.my_review = Some(("CHANGES_REQUESTED".to_owned(), Some(submitted_at.clone())));
+    // A new review of mine starts "author responded since my review" over.
+    c.activity = None;
+    c.activity_updated_at = None;
 
     caches.review_state_cache.insert(
         key.clone(),
@@ -768,6 +771,28 @@ pub(crate) fn upsert_from_probe(
             .is_some_and(|existing| existing.rule_review)
     });
 
+    // Activity facts: a head that differs from the one our last review was made
+    // on is new commits, so the author responded: no timeline read needed.  A
+    // new review by the operator resets "author responded since my review", so
+    // the cached facts are dropped.  Facts read at an older `updated_at` are
+    // never trusted by the classifier (see `Candidate::fresh_activity`).
+    let (mut activity, mut activity_updated_at) = match caches.candidates.get(&key) {
+        Some(existing) if existing.my_review == probed.my_review => (
+            existing.activity.clone(),
+            existing.activity_updated_at.clone(),
+        ),
+        _ => (None, None),
+    };
+    let new_commits = !probed.my_review_commit.is_empty()
+        && !probed.head_sha.is_empty()
+        && probed.head_sha != probed.my_review_commit;
+    if new_commits {
+        let mut facts = activity.unwrap_or_default();
+        facts.author_responded = true;
+        activity = Some(facts);
+        activity_updated_at = Some(probed.updated_at.clone());
+    }
+
     caches.candidates.insert(
         key.clone(),
         Candidate {
@@ -791,6 +816,8 @@ pub(crate) fn upsert_from_probe(
             changed_lines: probed.changed_lines,
             body_keys: probed.body_keys.clone(),
             rule_review,
+            activity,
+            activity_updated_at,
         },
     );
 
@@ -840,6 +867,8 @@ pub struct ProbedPr {
     pub in_needs_review: bool,
     /// Our most recent review, as `(state, submitted_at)`.
     pub my_review: Option<(String, Option<String>)>,
+    /// The commit our most recent review was made on; empty when unknown.
+    pub my_review_commit: String,
     /// Base branch name (the rules cache key).
     pub base_ref: String,
     /// `reviewDecision == APPROVED` — the per-PR equivalent of the
@@ -1051,14 +1080,16 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
             })
         })
         .collect();
-    let my_review = review_nodes
-        .into_iter()
-        .rfind(|node| {
-            node.author
-                .as_ref()
-                .is_some_and(|a| logins_match(&a.login, me))
-        })
-        .map(|node| (node.state, node.submitted_at));
+    let my_review_node = review_nodes.into_iter().rfind(|node| {
+        node.author
+            .as_ref()
+            .is_some_and(|a| logins_match(&a.login, me))
+    });
+    let my_review_commit = my_review_node
+        .as_ref()
+        .and_then(|node| node.commit.as_ref().map(|c| c.oid.clone()))
+        .unwrap_or_default();
+    let my_review = my_review_node.map(|node| (node.state, node.submitted_at));
 
     ProbeResult::Open(Box::new(ProbedPr {
         repo: repo.to_owned(),
@@ -1080,6 +1111,7 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
         // The per-PR equivalent of the `review:required` search qualifier.
         in_needs_review: pr.review_decision.as_deref() == Some("REVIEW_REQUIRED"),
         my_review,
+        my_review_commit,
         base_ref: pr.base_ref_name,
         approved: pr.review_decision.as_deref() == Some("APPROVED"),
         review_facts,
@@ -1233,7 +1265,8 @@ struct GqlCommit {
 pub struct Divergence {
     pub repo: String,
     pub number: u64,
-    /// `presence` | `bucket` | `new_activity` | `ci_state` | `head_sha`.
+    /// `presence` | `bucket` | `new_activity` | `author_responded` |
+    /// `others_reviewed` | `ci_state` | `head_sha`.
     pub field: &'static str,
     pub poll: String,
     pub targeted: String,
@@ -1289,6 +1322,20 @@ pub fn diff_snapshots(
             (Some(t), Some(p)) => {
                 if t.bucket != p.bucket {
                     push("bucket", p.bucket.clone(), t.bucket.clone());
+                }
+                if t.author_responded != p.author_responded {
+                    push(
+                        "author_responded",
+                        p.author_responded.to_string(),
+                        t.author_responded.to_string(),
+                    );
+                }
+                if t.others_reviewed != p.others_reviewed {
+                    push(
+                        "others_reviewed",
+                        p.others_reviewed.to_string(),
+                        t.others_reviewed.to_string(),
+                    );
                 }
                 if t.new_activity != p.new_activity {
                     push(

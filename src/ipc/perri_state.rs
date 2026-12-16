@@ -186,6 +186,8 @@ mod tests {
                 author: "alice".into(),
                 bucket: "requested".into(),
                 new_activity: false,
+                author_responded: false,
+                others_reviewed: false,
                 url: "https://github.com/acme/web/pull/42".into(),
                 ci_state: Default::default(),
                 head_sha: "abc123".into(),

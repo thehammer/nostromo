@@ -108,6 +108,7 @@ use crate::{
     data::{
         dirty_file,
         github_client::GithubClient,
+        perri_activity::{fetch_activity, ActivityFacts},
         perri_pr_native::prefetch_into_cache,
         perri_queue::{CiState, PrQueueItem, PrQueueSnapshot},
         perri_queue_targeted::{
@@ -487,9 +488,26 @@ pub struct Candidate {
     /// A reviewer rule the operator can satisfy is unmet; set by the rule path,
     /// see `perri_review_rules`.
     pub rule_review: bool,
+    /// What happened after our last review, when the activity read has run.
+    /// `None` (read failed, over budget, not yet read) falls back to the
+    /// coarse [`has_new_activity`] rule: unknown means shown.
+    pub activity: Option<ActivityFacts>,
+    /// The `updated_at` `activity` was read at; the cache key.  A new
+    /// `updated_at` makes the facts stale.
+    pub activity_updated_at: Option<String>,
 }
 
 impl Candidate {
+    /// The activity facts, only while they describe the PR's current state
+    /// (read at the same `updated_at`).  Older facts may say "no" about a PR
+    /// the author has since answered, so they are never trusted.
+    pub fn fresh_activity(&self) -> Option<&ActivityFacts> {
+        match (&self.activity_updated_at, &self.updated_at) {
+            (Some(read_at), Some(now)) if read_at == now => self.activity.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Record a PR discovered by a search, if it isn't in the ledger already.
     ///
     /// First discovery wins for the descriptive fields *and* for `seq`, so a PR
@@ -531,6 +549,8 @@ impl Candidate {
                 changed_lines: None,
                 body_keys: item.body_keys.clone(),
                 rule_review: false,
+                activity: None,
+                activity_updated_at: None,
             }
         })
     }
@@ -558,7 +578,11 @@ pub fn classify_bucket(c: &Candidate, me: &str) -> Option<(&'static str, bool)> 
     //    changes and the author has since responded.
     let qualifies_b3 = c.my_review.as_ref().is_some_and(|(state, submitted_at)| {
         state == "CHANGES_REQUESTED"
-            && has_new_activity(submitted_at.as_deref(), c.updated_at.as_deref())
+            && match c.fresh_activity() {
+                Some(facts) => facts.author_responded,
+                // No facts: unknown is shown.
+                None => has_new_activity(submitted_at.as_deref(), c.updated_at.as_deref()),
+            }
     });
     if c.is_bot && (c.in_requested || c.in_needs_review || c.rule_review || qualifies_b3) {
         Some(("dependabot", false))
@@ -582,7 +606,22 @@ pub fn classify(
     now_secs: u64,
     scope: &TicketScope,
 ) -> Option<PrQueueItem> {
-    let (bucket, new_activity) = classify_bucket(c, me)?;
+    let (bucket, _) = classify_bucket(c, me)?;
+    // Without facts only a `changes_req` row has "responded" (the coarse rule
+    // put it there).
+    // Outside `changes_req` (and a bot PR we asked changes on) nothing
+    // "responded": facts carried between polls can sit on a row that moved to
+    // `requested`.
+    let asked_changes = c
+        .my_review
+        .as_ref()
+        .is_some_and(|(state, _)| state == "CHANGES_REQUESTED");
+    let author_responded = (bucket == "changes_req" || (bucket == "dependabot" && asked_changes))
+        && match c.fresh_activity() {
+            Some(facts) => facts.author_responded,
+            None => true,
+        };
+    let others_reviewed = c.fresh_activity().is_some_and(|f| f.others_reviewed);
 
     // Approval suppression, applied last.  An unresolved (empty) head_sha never
     // matches a recorded entry.
@@ -596,7 +635,9 @@ pub fn classify(
         title: c.title.clone(),
         author: c.author.clone(),
         bucket: bucket.to_owned(),
-        new_activity,
+        new_activity: author_responded,
+        author_responded,
+        others_reviewed,
         url: c.url.clone(),
         ci_state: c.ci_state,
         head_sha: c.head_sha.clone(),
@@ -619,7 +660,14 @@ struct B3Outcome {
     ci: Option<(CiState, bool, String)>,
     /// A review-state cache entry to write back, when the API was called.
     new_cache_entry: Option<(String, Option<String>)>,
+    /// Write `activity` (and its `updated_at` stamp) onto the candidate.
+    /// `false` leaves the previous facts as they are.
+    set_activity: bool,
+    activity: Option<(ActivityFacts, String)>,
 }
+
+/// Activity reads one poll may spend; the rest keep their previous facts.
+pub const MAX_ACTIVITY_READS_PER_POLL: usize = 20;
 
 /// Render the ledger with the live suppression store: prune expired entries
 /// (persisting if anything went), then render.
@@ -1172,6 +1220,15 @@ impl PerriQueueNativeSource {
 
         // The ledger describes *this* fetch's search results — a PR the searches
         // no longer return is gone, not stale.  Replace, don't merge.
+        // The activity facts survive the replace: they are keyed by the
+        // `updated_at` they were read at, and re-reading each poll is what the
+        // cache exists to avoid.
+        let prior_activity: Vec<_> = caches
+            .candidates
+            .iter()
+            .filter(|(_, c)| c.activity.is_some())
+            .map(|(k, c)| (k.clone(), c.activity.clone(), c.activity_updated_at.clone()))
+            .collect();
         caches.candidates.clear();
 
         // ── Record bucket 1 & 2 candidates in the ledger ─────────────────────
@@ -1304,10 +1361,19 @@ impl PerriQueueNativeSource {
                 b3_candidates.push(item);
             }
         }
+        for (key, activity, stamp) in prior_activity {
+            if let Some(c) = caches.candidates.get_mut(&key) {
+                c.activity = activity;
+                c.activity_updated_at = stamp;
+            }
+        }
 
         // For each candidate, snapshot the cache state synchronously before spawning
         // futures.  The futures run concurrently via join_all and cannot hold &mut refs
         // to the caches, so we hand each future its own pre-computed Option.
+        let activity_budget = Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_ACTIVITY_READS_PER_POLL,
+        ));
         let b3_futures: Vec<_> = b3_candidates
             .into_iter()
             .map(|item| {
@@ -1323,6 +1389,15 @@ impl PerriQueueNativeSource {
                     &caches.review_state_cache,
                 );
 
+                // Facts valid at this `updated_at` need no read.
+                let cached_activity = caches.candidates.get(&key).and_then(|c| {
+                    (c.activity_updated_at.is_some()
+                        && c.activity_updated_at.as_deref() == item.updated_at.as_deref())
+                    .then(|| c.activity.clone())
+                    .flatten()
+                });
+
+                let activity_budget = Arc::clone(&activity_budget);
                 let head_sha_cache = Arc::clone(&head_sha_cache);
                 let ci_state_cache = Arc::clone(&ci_state_cache);
                 let endpoint_etags = Arc::clone(&endpoint_etags);
@@ -1367,6 +1442,10 @@ impl PerriQueueNativeSource {
                         my_review: my_review.clone(),
                         ci: None,
                         new_cache_entry: new_cache_entry.clone(),
+                        // Facts about activity after a review that is no
+                        // longer the gate's subject must not linger.
+                        set_activity: true,
+                        activity: None,
                     };
 
                     if state != "CHANGES_REQUESTED" {
@@ -1380,6 +1459,31 @@ impl PerriQueueNativeSource {
                     if !has_new_activity(submitted_at.as_deref(), item.updated_at.as_deref()) {
                         return unresolved;
                     }
+
+                    // The activity read: once per changed `updated_at`, within the
+                    // poll's budget.  A failed or skipped read clears the facts
+                    // (older ones may say "no"), so the coarse rule shows the row.
+                    let (set_activity, activity) = match (cached_activity, &item.updated_at) {
+                        (Some(_), _) => (false, None),
+                        (None, None) => (true, None),
+                        (None, Some(stamp)) => {
+                            let allowed = activity_budget
+                                .try_update(
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    |n| n.checked_sub(1),
+                                )
+                                .is_ok();
+                            if allowed {
+                                match fetch_activity(&client, &repo, item.number, &me).await {
+                                    Some(facts) => (true, Some((facts, stamp.clone()))),
+                                    None => (true, None),
+                                }
+                            } else {
+                                (true, None)
+                            }
+                        }
+                    };
 
                     let (ci_state, failed, head_sha) = ci_state_cached(
                         &client,
@@ -1397,6 +1501,8 @@ impl PerriQueueNativeSource {
                         my_review,
                         ci: Some((ci_state, failed, head_sha)),
                         new_cache_entry,
+                        set_activity,
+                        activity,
                     }
                 }
             })
@@ -1413,6 +1519,18 @@ impl PerriQueueNativeSource {
             };
             if let Some(review) = outcome.my_review {
                 c.my_review = Some(review);
+            }
+            if outcome.set_activity {
+                match outcome.activity {
+                    Some((facts, stamp)) => {
+                        c.activity = Some(facts);
+                        c.activity_updated_at = Some(stamp);
+                    }
+                    None => {
+                        c.activity = None;
+                        c.activity_updated_at = None;
+                    }
+                }
             }
             if let Some((ci_state, failed, head_sha)) = outcome.ci {
                 c.ci_state = ci_state;

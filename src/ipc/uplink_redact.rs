@@ -847,6 +847,8 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
                         && q.head_sha.is_empty()
                         && q.tickets.is_empty()
                         && !q.new_activity
+                        && !q.author_responded
+                        && !q.others_reviewed
                         && !q.is_bot
                 })
         }
