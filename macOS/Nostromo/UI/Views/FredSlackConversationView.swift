@@ -502,7 +502,9 @@ final class FredSlackConversationView: NSView {
     }
 
     @objc private func scrolled() {
-        guard didScrollToBottom, scroll.contentView.bounds.origin.y <= 1 else { return }
+        // Only a list taller than the view can be scrolled to its top.
+        guard didScrollToBottom, document.frame.height > scroll.contentSize.height + 1,
+              scroll.contentView.bounds.origin.y <= 1 else { return }
         loadOlder()
     }
 
@@ -673,10 +675,10 @@ final class FredSlackMessageView: NSView {
     var fileLines: [String] { fileLabels.map(\.stringValue) }
     var repliesButtonTitle: String? { repliesButton.isHidden ? nil : repliesButton.title }
     var showsEdited: Bool { bodyText.hasSuffix("(edited)") }
-    let body = FredSlackBodyTextView()
+    let body = FredSlackBodyTextView.make()
     let repliesButton = NSButton(title: "", target: nil, action: nil)
 
-    private let header = FredSlackLabelText()
+    private let header = FredSlackLabelText.make()
     private var fileLabels: [NSTextField] = []
     private static let padding: CGFloat = 10
 
@@ -759,30 +761,19 @@ final class FredSlackMessageView: NSView {
 }
 
 
-/// A text view's own storage, layout manager and container (`NSTextView.init(frame:)` is not designated).
-private func makeTextContainer() -> NSTextContainer {
-    let storage = NSTextStorage()
-    let layout = NSLayoutManager()
-    storage.addLayoutManager(layout)
-    let container = NSTextContainer(size: NSSize(width: 100, height: CGFloat.greatestFiniteMagnitude))
-    layout.addTextContainer(container)
-    return container
-}
-
 /// A single-line non-interactive text (the sender line).
 final class FredSlackLabelText: NSTextView {
-    init() {
-        super.init(frame: .zero, textContainer: makeTextContainer())
-        isEditable = false
-        isSelectable = false
-        drawsBackground = false
-        textContainerInset = .zero
-        textContainer?.lineFragmentPadding = 0
-        textContainer?.maximumNumberOfLines = 1
-        textContainer?.lineBreakMode = .byTruncatingTail
+    static func make() -> FredSlackLabelText {
+        let v = FredSlackLabelText(frame: .zero)
+        v.isEditable = false
+        v.isSelectable = false
+        v.drawsBackground = false
+        v.textContainerInset = .zero
+        v.textContainer?.lineFragmentPadding = 0
+        v.textContainer?.maximumNumberOfLines = 1
+        v.textContainer?.lineBreakMode = .byTruncatingTail
+        return v
     }
-
-    required init?(coder: NSCoder) { fatalError("FredSlackLabelText is built in code") }
 }
 
 /// The message text: selectable plain text. A safe link is acted on only by a person's click (a real mouse
@@ -791,22 +782,21 @@ final class FredSlackBodyTextView: NSTextView {
     var onLink: ((URL) -> Void)?
     var gate: PersonGate?
 
-    init() {
-        super.init(frame: .zero, textContainer: makeTextContainer())
-        isEditable = false
-        isSelectable = true
-        isRichText = false
-        drawsBackground = false
-        textContainerInset = .zero
-        textContainer?.lineFragmentPadding = 0
-        textContainer?.widthTracksTextView = true
-        isAutomaticLinkDetectionEnabled = false
-        isAutomaticDataDetectionEnabled = false
-        isAutomaticTextReplacementEnabled = false
-        setAccessibilityIdentifier("fred.slack.message.body")
+    static func make() -> FredSlackBodyTextView {
+        let v = FredSlackBodyTextView(frame: .zero)
+        v.isEditable = false
+        v.isSelectable = true
+        v.isRichText = false
+        v.drawsBackground = false
+        v.textContainerInset = .zero
+        v.textContainer?.lineFragmentPadding = 0
+        v.textContainer?.widthTracksTextView = true
+        v.isAutomaticLinkDetectionEnabled = false
+        v.isAutomaticDataDetectionEnabled = false
+        v.isAutomaticTextReplacementEnabled = false
+        v.setAccessibilityIdentifier("fred.slack.message.body")
+        return v
     }
-
-    required init?(coder: NSCoder) { fatalError("FredSlackBodyTextView is built in code") }
 
     /// The height the text needs at `width`.
     func textHeight(width: CGFloat) -> CGFloat {
