@@ -584,6 +584,7 @@ final class FredSlackMarkReadTests: FredSlackViewTestCase {
             (.notSignedIn, "Couldn't mark read."),
             (.markReadUnavailable, "Marked read in Fred."),   // Slack was not asked; Fred kept its own mark
             (.notFound, "Couldn't mark read."),
+            (.markReadOlder, "That is older than what Slack already shows as read."),
         ]
         for (reason, expected) in words {
             let view = try makeLoadedView()
