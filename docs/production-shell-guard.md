@@ -15,12 +15,24 @@ installs `nostromo-guard pre-tool-use` as a PreToolUse hook on every tool (`"mat
   prompted. A permission mode, an allow rule or the bypass flag can't skip it.
 - `"disableAllHooks":false` in the inline settings overrides a `disableAllHooks: true` that
   an agent could write into user settings mid-session.
-- There is no config file, env switch or UI that turns a block into an allow. The guard's
-  only inputs are the hook payload and what tmux and `ps` report.
+- The guard's only inputs are the hook payload and what tmux and `ps` report.
+
+**What no configuration can change.** No config file, env switch, permission mode, rule list or policy entry lets an agent: open or type into a production interactive shell (ECS exec, SSM shell session, `ecs_connect` and kin); open any tunnel that writes to production; use a role the policy forbids (`production-admin`); write the environment policy, or have a changed policy take effect without a person (sudo to edit, a click in the Nostromo app to load); or open any SSM/ECS session that the daemon did not open for a launcher pinned in the policy. Typed `aws ssm start-session`, `aws ecs execute-command` and `run-task` stay blocked by this guard in every environment.
+
+**What is conditional.** The daemon opens a database port-forward for a policy tunnel when a pinned launcher asks: a production *read* tunnel only after a person clicks Open in the Nostromo app, each time, for at most its TTL; a staging tunnel without a prompt for reads through a read-only database user, after a click otherwise. The policy is root-owned; absent or invalid, nothing is conditional and everything above is blocked.
 
 Mother jobs, your own terminal `claude` sessions, and `claude` started in a TUI agent view
 (through `PtySpawn`) are **not** covered. The TUI gap is tracked in
 `.claude/bugs/open/2026-10-16-tui-agent-views-spawn-claude-via-ptyspawn-without-the-production-shell-guard.md`.
+
+## Sanctioned tunnels
+
+The guard does not open tunnels and has no allow path for them. A database port-forward is opened
+by the daemon itself, through `nostromo tunnel open <id>`, for a launcher script pinned (path and
+SHA-256) in the root-owned environment policy. `nostromo tunnel …` runs nothing the guard looks for,
+so the guard lets it through; the daemon then checks the policy, the asker's process ancestry, the
+limits and (where the policy says so) the person's click. See
+[environment-access.md](environment-access.md).
 
 ## What is blocked
 

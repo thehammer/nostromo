@@ -216,6 +216,84 @@ pub enum Event {
         enabled: bool,
         by: String,
     },
+    // ── environment access (closed facts only: never a query, row, command,
+    // credential, account id, host, remote port or path) ─────────────────────
+    /// The daemon loaded the environment policy.
+    EnvPolicyLoaded {},
+    /// The environment policy failed a check; no tunnel can open.
+    EnvPolicyRejected {
+        reason: String,
+    },
+    /// The operator app asked what a reload would load.
+    EnvPolicyReloadPreviewed {
+        approver: String,
+    },
+    /// The operator app confirmed a reload; `reason` when what was loaded is a
+    /// rejected file.
+    EnvPolicyReloadConfirmed {
+        approver: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    EnvTunnelRequested {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+    },
+    EnvTunnelAutoAllowed {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+    },
+    /// `approver`: `operator_app:<connection id>`.
+    EnvTunnelApproved {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+        approver: String,
+    },
+    EnvTunnelDenied {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+        approver: String,
+    },
+    EnvTunnelTimedOut {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+    },
+    EnvTunnelRefused {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+        code: String,
+    },
+    EnvTunnelOpened {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+    },
+    /// `reason`: `ttl`, `closed`, `shutdown`, `exited` or `policy_changed`.
+    EnvTunnelClosed {
+        #[serde(flatten)]
+        facts: EnvTunnelFacts,
+        reason: String,
+    },
+}
+
+/// The closed facts every tunnel audit event carries, as far as they are known
+/// when it is written (a request for an unknown tunnel has only its id; one
+/// whose id is not even well-formed has none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvTunnelFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_tag: Option<String>,
 }
 
 impl Event {
@@ -238,6 +316,18 @@ impl Event {
             Event::DeviceApprovalRefused { .. } => "device_approval_refused",
             Event::DeviceApprovalsSwitched { .. } => "device_approvals_switched",
             Event::DeviceDecisionsSwitched { .. } => "device_decisions_switched",
+            Event::EnvPolicyLoaded { .. } => "env_policy_loaded",
+            Event::EnvPolicyRejected { .. } => "env_policy_rejected",
+            Event::EnvPolicyReloadPreviewed { .. } => "env_policy_reload_previewed",
+            Event::EnvPolicyReloadConfirmed { .. } => "env_policy_reload_confirmed",
+            Event::EnvTunnelRequested { .. } => "env_tunnel_requested",
+            Event::EnvTunnelAutoAllowed { .. } => "env_tunnel_auto_allowed",
+            Event::EnvTunnelApproved { .. } => "env_tunnel_approved",
+            Event::EnvTunnelDenied { .. } => "env_tunnel_denied",
+            Event::EnvTunnelTimedOut { .. } => "env_tunnel_timed_out",
+            Event::EnvTunnelRefused { .. } => "env_tunnel_refused",
+            Event::EnvTunnelOpened { .. } => "env_tunnel_opened",
+            Event::EnvTunnelClosed { .. } => "env_tunnel_closed",
         }
     }
 }

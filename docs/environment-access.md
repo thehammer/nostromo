@@ -1,0 +1,228 @@
+# Environment access: daemon-owned database tunnels
+
+Agent sessions may **read production databases** (read-only, a person's click each time,
+time-limited, audited, never the `production-admin` role) and **read and write staging**.
+Production interactive shells stay hard-blocked by the
+[production-shell guard](production-shell-guard.md).
+
+Only the daemon (`nostromd`) opens a tunnel. It opens one when a **launcher script pinned in a
+root-owned policy file** asks, through `nostromo tunnel open <id>`. Which environment a tunnel
+reaches, with which AWS identity, for how long and through which database user is fixed by that
+file, never by a profile name, `AWS_PROFILE`, `~/.aws/config` or anything else an agent can write.
+
+Code: `src/env_access/`. Wire: `env_tunnel_*` and `env_policy_*` in `src/ipc/protocol.rs`.
+
+## The policy file
+
+| Platform | Path |
+|---|---|
+| macOS | `/Library/Application Support/Nostromo/environments.toml` |
+| Linux | `/etc/nostromo/environments.toml` |
+
+The daemon trusts the file only when all of these hold. Anything else is **rejected**, and then no
+tunnel of any class can open:
+
+- it is opened without following a symlink (`symlink`) and is a regular file (`not_regular_file`);
+- it is owned by root (`owner_not_root`) and not group- or other-writable (`writable_by_others`);
+- it is at most 64 KiB (`too_large`);
+- every directory above it, up to `/`, is owned by root and not group- or other-writable
+  (`parent_insecure`; a root-owned sticky directory such as `/tmp` is accepted);
+- it parses as TOML (`parse_error`) and matches the schema below (`schema_error`), with no tunnel
+  that uses a forbidden role (`forbidden_role`) and no production tunnel that could write
+  (`production_write`).
+
+A missing file is **absent**: no tunnel opens. Any other failure to open it is `not_found`.
+
+The file is read at daemon start, and after that only when the operator confirms a reload in the
+Nostromo app (see "Reloading"). Editing it needs `sudo`; having the edit take effect needs a click.
+
+`NOSTROMO_ENV_POLICY_PATH` and `NOSTROMO_ENV_POLICY_UID` (a uid, or `self`) move the file and its
+expected owner for a QA daemon (`NOSTROMO_QA_DAEMON=1`) only. Anywhere else they are ignored, with
+a warning in the daemon log.
+
+### Schema
+
+Unknown keys are a schema error. Every value below is a **placeholder**.
+
+```toml
+version = 1
+forbidden_roles = ["example-admin-role"]   # a tunnel naming one is rejected (production-admin always is)
+watcher = "enforce"                        # for the process watcher (G2w): "observe" | "enforce"
+
+[[tunnel]]
+id = "staging-portal-read"                 # [a-z0-9-]{3,40}
+class = "staging"                          # staging | production
+access = "read"                            # read | write; production + write is rejected
+host_class = "portal database"             # shown in prompts and audit; ≤ 40 of [A-Za-z0-9 -]
+read_only_db_user = true                   # you attest the launcher's DB user can only SELECT
+sso_start_url = "https://example.awsapps.com/start"
+sso_region = "us-east-2"
+sso_session = "example"                    # must match the session you `aws sso login` with
+account_id = "000000000000"
+role_name = "example-readonly"
+region = "us-east-2"
+target = "i-00000000000000000"             # the bastion instance
+remote_host = "db.example.internal"
+remote_port = 3306
+ttl_secs = 3600                            # staging ≤ 14400 (default 3600); production ≤ 3600 (default 900)
+
+[[launcher]]
+name = "staging-db"                        # shown in prompts and audit
+path = "/Users/example/.claude/lib/launchers/staging-db.sh"
+sha256 = "<64 lowercase hex>"              # from `nostromo policy hash <path>`
+tunnels = ["staging-portal-read"]
+
+[ports]
+first = 33100                              # local ports for tunnels: ≥ 1024, at most 200
+last = 33199
+```
+
+Every production tunnel needs `access = "read"` and `read_only_db_user = true`.
+
+## Launchers
+
+A launcher is a script you own that asks the daemon for a tunnel and then connects through it with
+its database user. To enrol one:
+
+1. Write the script, then pin it: `nostromo policy hash /path/to/launcher.sh`.
+2. Add a `[[launcher]]` entry with its absolute path, that hash and the tunnel ids it may ask for.
+3. `sudo` to write the policy, then load it (daemon restart, or reload in the app).
+
+Any change to the script changes its hash, and the daemon refuses it (`launcher_hash_mismatch`)
+until you pin it again.
+
+When `nostromo tunnel open` asks, the daemon reads one `ps` snapshot and walks up from the asking
+process through at most 8 parents. A launcher matches when one of them runs the launcher's path as
+`argv[0]`, or as the first non-option argument of `bash`, `sh` or `zsh` (how both `bash <path>` and
+a shebang script show up). It then hashes the file **now** and compares it with the pin.
+
+## The command line
+
+| Command | What it does |
+|---|---|
+| `nostromo tunnel open <id>` | Asks the daemon and waits (up to the prompt's 120 s plus the start). Prints one line: `{"ok":true,"tunnel":"<id>","port":33100,"expires_at":"2026-01-01T00:00:00Z"}` and exits 0, or `{"ok":false,"error":"<code>"}` and exits 3. |
+| `nostromo tunnel close <id>` | Closes it now. |
+| `nostromo tunnel list` | The open tunnels (id, class, access, label, port, expiry). |
+| `nostromo policy hash <path>` | The SHA-256 of that file. Reads only it; needs no daemon. |
+| `nostromo policy check` | Judges the file the daemon would read and prints `{"state":"loaded"}`, `{"state":"absent"}` or `{"state":"rejected","reason":"<code>"}`. Changes nothing; exit 0 only when it would load. |
+
+The tunnel listens on `127.0.0.1:<port>`; connect to it with the launcher's database user.
+
+## Approval
+
+| Tunnel | Approval |
+|---|---|
+| production (always `read`) | A person clicks Open in the Nostromo app, every time. |
+| staging `read` with `read_only_db_user = true` | Auto-allowed (audited, no prompt). |
+| staging `write`, or `read` without a read-only user | A person clicks Open. |
+
+The prompt (`env_tunnel_confirm_request`) goes only to verified operator-app connections that
+declared the `env_tunnel_confirm` capability. It shows the tunnel id, class, access, the
+`host_class` label, the launcher's name, the TTL and the agent session the daemon found in the
+asker's ancestry (`focus_tag`; never something the asker says). Only an answer from such a
+connection counts. Until the Mac app declares the capability (G3), every prompt ends `no_operator`.
+
+## Limits and TTLs
+
+- At most one production and two staging tunnels at once; the same id never twice.
+- One prompt waits at a time (per daemon).
+- After a denial, the same tunnel id is refused for 60 s.
+- A tunnel closes at its TTL. Nothing extends it; ask again for a new one (and a new click).
+- On close (TTL, `tunnel close`, daemon shutdown, a policy change that alters or removes its entry,
+  or the CLI exiting) the daemon sends SIGTERM to the tunnel's process group and SIGKILL 5 s later.
+- Tunnels are ledgered in `~/.nostromo/env-access/tunnel-processes.json`; a daemon that died
+  without closing them has them swept at its next start.
+
+## How the daemon runs the AWS CLI
+
+Before every spawn the daemon rewrites `~/.nostromo/env-access/aws-config` (directory 0700, file
+0600) with one `[profile nostromo-<id>]` and its `[sso-session …]` from the policy entry, and keeps
+an empty `aws-credentials` (0600) beside it. It runs, by argv and without a shell:
+
+```
+aws ssm start-session --target <target> --document-name AWS-StartPortForwardingSessionToRemoteHost \
+  --parameters host=<remote_host>,portNumber=<remote_port>,localPortNumber=<port> \
+  --profile nostromo-<id> --region <region>
+```
+
+with an allowlisted environment (`HOME`, `USER`, `LANG`, `TMPDIR`, a fixed `PATH`) plus
+`AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` pointing at those two files. No `AWS_PROFILE`,
+no `NOSTROMO_*`. The tunnel is ready when the port accepts within 15 s. The daemon never runs
+`aws sso login`: an expired session is reported (`aws_session_expired`) and you log in yourself.
+
+## Reloading
+
+The operator app asks for a preview (`env_policy_reload_preview`): the daemon validates the file as
+at start and answers with closed facts only (tunnel ids, classes, access, labels, TTLs, launcher
+names and whether each launcher's pin changed), never account ids, hosts, paths or URLs. Confirming
+(`env_policy_reload_confirm`) works only from the same connection, within 120 s, with the file
+unchanged since the preview (else `preview_unknown`, `preview_expired` or `preview_stale`). Open
+tunnels keep running to their own expiry unless their entry changed or vanished; those close with
+reason `policy_changed`.
+
+## Refusal codes
+
+| Code | Meaning |
+|---|---|
+| `policy_absent` | No policy file (or no broker: the daemon could not open its audit log). |
+| `policy_rejected` | The policy failed a check (`nostromo policy check` says which). |
+| `unknown_tunnel` | No such tunnel id (or its entry changed while the prompt waited). |
+| `launcher_not_sanctioned` | No launcher pinned for this tunnel is in the asker's ancestry. |
+| `launcher_hash_mismatch` | It is, but its file no longer hashes to the pin. |
+| `limit_reached` | Too many tunnels of that class open, or this one is open already. |
+| `request_pending` | Another prompt is waiting. |
+| `request_cooldown` | This tunnel was denied less than 60 s ago. |
+| `no_operator` | No app that can show the prompt is connected (or it went away). |
+| `denied` | The person said no (or dismissed the prompt). |
+| `timed_out` | Nobody answered within 120 s. |
+| `requester_gone` | The asker disconnected while the prompt waited. |
+| `tunnel_failed` | The AWS CLI was missing, failed, or the port did not open within 15 s. |
+| `aws_session_expired` | Your SSO session has expired: log in and ask again. |
+| `not_open` | `tunnel close` for a tunnel that is not open. |
+
+## Audit
+
+Every step is a line in the approvals audit log (`~/.nostromo/approvals/audit-YYYY-MM-DD.jsonl`,
+the same files and permissions as `guard_blocked`):
+
+| Event | Fields besides `v`, `id`, `ts`, `event` |
+|---|---|
+| `env_policy_loaded` | none |
+| `env_policy_rejected` | `reason` |
+| `env_policy_reload_previewed` | `approver` |
+| `env_policy_reload_confirmed` | `approver`, `reason` (when what loaded is rejected) |
+| `env_tunnel_requested`, `env_tunnel_auto_allowed`, `env_tunnel_timed_out`, `env_tunnel_opened` | the tunnel facts |
+| `env_tunnel_approved`, `env_tunnel_denied` | the tunnel facts, `approver` |
+| `env_tunnel_refused` | the tunnel facts, `code` |
+| `env_tunnel_closed` | the tunnel facts, `reason` (`ttl`, `closed`, `shutdown`, `exited`, `policy_changed`) |
+
+The tunnel facts are `tunnel_id`, `class`, `access`, `host_class`, `ttl_secs`, `launcher` and
+`focus_tag`, as far as they are known when the line is written. `approver` is
+`operator_app:<connection id>`. The log never holds a query, a row, a command, a credential, an
+account id, a host, a remote port or a path; the daemon log holds the same closed facts.
+
+## The operator's by-hand steps
+
+These are yours; nothing in Nostromo does them:
+
+1. Create a database user per environment that can only `SELECT` (production, and staging where
+   you set `read_only_db_user = true`), and give its credentials to the launcher only.
+2. Make sure sessions can't reach write credentials: no write DB user in files an agent can read,
+   and an IAM role for the tunnel that can only start port-forwarding sessions to the bastion.
+3. Write the launchers, pin them (`nostromo policy hash`), write the policy with `sudo`
+   (`chown root`, mode 0644, in a root-owned directory), check it (`nostromo policy check`), and
+   restart the daemon or reload in the app.
+4. Keep `production-admin` (and any other admin role) out of every tunnel.
+
+## Residual risks
+
+- **The launcher hash is client identity, not a boundary.** A same-user process can name any argv
+  (and `BASH_ENV` or `PATH` can change what a pinned script runs). The person's click (production)
+  and the database user's grants are what the access rests on.
+- **"Read-only" relies on the database user** and on write credentials being unreachable to
+  sessions: your IAM and network steps above.
+- **Any local process can use an open port** during its TTL, not only the launcher that asked.
+- **Metabase and VPN-direct helpers are outside this gate.**
+- **A same-user process can start its own port-forward** with the user's own AWS config. The guard
+  blocks typed `aws ssm start-session` in agent sessions; the process watcher (G2w) kills
+  unsanctioned tunnels it can attribute to agents.

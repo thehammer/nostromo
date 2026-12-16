@@ -318,6 +318,13 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::RunCommandRunError { .. }
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. }
         | ServerMsg::DaemonReconnected
         | ServerMsg::AuthoredPrPreview { .. }
         | ServerMsg::AuthoredPrNotifyResult { .. }

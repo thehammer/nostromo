@@ -366,6 +366,9 @@ pub struct TerminalManager {
     ecs_paths: EcsPaths,
     /// Agent follow, once the IPC server has wired it.
     follow: Option<Arc<follow::FollowManager>>,
+    /// The environment tunnel broker, once the daemon has started it. It is
+    /// told about every operator connection (and its capabilities) here.
+    env_access: Option<Arc<crate::env_access::EnvAccessBroker>>,
     /// When an idle remote shell is warned and closed.
     idle_policy: IdlePolicy,
     /// Each terminal's staging list (memory only; see [`staging`]).
@@ -504,6 +507,7 @@ impl TerminalManager {
                 remote_launcher: Arc::new(UnavailableLauncher),
                 ecs_paths: EcsPaths::from_config(&crate::config::TerminalConfig::default()),
                 follow: None,
+                env_access: None,
                 idle_policy: IdlePolicy::default(),
                 staging: StagingStore::new(),
                 runs,
@@ -546,6 +550,40 @@ impl TerminalManager {
     /// Agent follow for these terminals, if wired ([`follow::FollowManager::install`]).
     pub fn follow(&self) -> Option<Arc<follow::FollowManager>> {
         self.follow.clone()
+    }
+
+    /// The environment tunnel broker, if the daemon started one.
+    pub fn env_access(&self) -> Option<Arc<crate::env_access::EnvAccessBroker>> {
+        self.env_access.clone()
+    }
+
+    /// Wire the environment tunnel broker (daemon start), and tell it about
+    /// the operator connections already registered.
+    pub fn set_env_access(&mut self, broker: Arc<crate::env_access::EnvAccessBroker>) {
+        for (key, conn) in &self.operator_conns {
+            broker.set_operator(
+                crate::ipc::peer::PeerTrust::OperatorApp,
+                key,
+                &conn.capabilities,
+                conn.targeted.clone(),
+            );
+        }
+        self.env_access = Some(broker);
+    }
+
+    /// Tell the tunnel broker about an operator connection (the cap proves it
+    /// is the verified app).
+    fn sync_env_access_conn(&self, _cap: &OperatorCap, conn_key: &str) {
+        let (Some(broker), Some(conn)) = (&self.env_access, self.operator_conns.get(conn_key))
+        else {
+            return;
+        };
+        broker.set_operator(
+            crate::ipc::peer::PeerTrust::OperatorApp,
+            conn_key,
+            &conn.capabilities,
+            conn.targeted.clone(),
+        );
     }
 
     /// Register every Run Command shell in the orphan `ledger` (see
@@ -701,17 +739,19 @@ impl TerminalManager {
 
     // ── operator connections ─────────────────────────────────────────────────
 
-    pub fn register_conn(&mut self, _cap: &OperatorCap, conn_key: &str, conn: OperatorConn) {
+    pub fn register_conn(&mut self, cap: &OperatorCap, conn_key: &str, conn: OperatorConn) {
         self.operator_conns.insert(conn_key.to_string(), conn);
+        self.sync_env_access_conn(cap, conn_key);
         self.sync_run_conn(conn_key);
         self.sync_offers_conn(conn_key);
         self.replay_staging_to(conn_key);
     }
 
-    pub fn set_capabilities(&mut self, _cap: &OperatorCap, conn_key: &str, caps: Vec<String>) {
+    pub fn set_capabilities(&mut self, cap: &OperatorCap, conn_key: &str, caps: Vec<String>) {
         if let Some(conn) = self.operator_conns.get_mut(conn_key) {
             conn.capabilities = caps;
         }
+        self.sync_env_access_conn(cap, conn_key);
         self.sync_run_conn(conn_key);
         self.sync_offers_conn(conn_key);
         self.end_remote_request_if_unanswerable();
@@ -732,6 +772,9 @@ impl TerminalManager {
         }
         let before = self.staging_global();
         self.operator_conns.remove(conn_key);
+        if let Some(broker) = &self.env_access {
+            broker.remove_operator(conn_key);
+        }
         self.runs.detach_conn(conn_key);
         self.offers.detach_conn(conn_key);
         self.sync_offers_operators();
