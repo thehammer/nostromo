@@ -1,5 +1,4 @@
-#!/bin/sh
-"exec" "python3" "-I" "$0" "$@"
+#!/usr/bin/env -S python3 -I
 """A fake `aws` for the terminal pane's ECS tests (and the QA instance, which
 passes NOSTROMO_AWS_CLI through to its daemon). It talks to nothing: Python
 standard library only, no network, no credentials.
