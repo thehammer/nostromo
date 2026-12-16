@@ -335,9 +335,7 @@ fn resolved(p: &Path) -> PathBuf {
         return full;
     }
     match (p.parent(), p.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            resolved(parent).join(name)
-        }
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => resolved(parent).join(name),
         _ => p.components().collect(),
     }
 }
