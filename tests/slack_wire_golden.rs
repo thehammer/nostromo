@@ -321,6 +321,7 @@ fn every_refusal() -> Vec<(SlackRefusal, SlackOp)> {
             | R::NotFound
             | R::Network
             | R::MarkReadUnavailable
+            | R::MarkReadOlder
             | R::Other
             | R::Unknown => {}
         }
@@ -340,6 +341,7 @@ fn every_refusal() -> Vec<(SlackRefusal, SlackOp)> {
         (R::NotFound, O::Conversation),
         (R::Network, O::SignIn),
         (R::MarkReadUnavailable, O::MarkRead),
+        (R::MarkReadOlder, O::MarkRead),
         (R::Other, O::SignOut),
     ];
     all.iter().for_each(|(r, _)| listed(*r));
@@ -724,6 +726,7 @@ fn the_golden_refusals_name_every_reason_and_every_op_once_with_scopes_where_the
             "not_found",
             "network",
             "mark_read_unavailable",
+            "mark_read_older",
             "other",
         ]
         .into_iter()
@@ -1032,6 +1035,10 @@ fn the_wire_words_of_slack_are_the_documented_snake_case() {
         (
             serde_json::to_value(SlackRefusal::MarkReadUnavailable).unwrap(),
             "mark_read_unavailable",
+        ),
+        (
+            serde_json::to_value(SlackRefusal::MarkReadOlder).unwrap(),
+            "mark_read_older",
         ),
         (
             serde_json::to_value(FredStateReason::SignInEnded).unwrap(),

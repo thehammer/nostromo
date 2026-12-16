@@ -425,6 +425,7 @@ fn mark_refusal(e: &MarkError) -> SlackRefusal {
         MarkError::NotSignedIn => SlackRefusal::NotSignedIn,
         MarkError::UnknownConversation => SlackRefusal::NotFound,
         MarkError::BeyondNewest => SlackRefusal::BeyondNewest,
+        MarkError::Older => SlackRefusal::MarkReadOlder,
         MarkError::Slack(e) => refusal_of(e),
     }
 }

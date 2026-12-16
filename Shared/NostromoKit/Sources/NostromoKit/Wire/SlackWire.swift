@@ -145,6 +145,7 @@ public enum SlackRefusal: String, Codable, Equatable, CaseIterable {
     case notFound              = "not_found"
     case network
     case markReadUnavailable   = "mark_read_unavailable"
+    case markReadOlder         = "mark_read_older"
     case other
 
     public init(from decoder: Decoder) throws {

@@ -2280,3 +2280,139 @@ async fn a_change_of_credentials_keeps_the_local_marks_file() {
         "a credential change must not touch the marks"
     );
 }
+
+// ── 3c. never backwards ─────────────────────────────────────────────────────
+
+/// A channel with four messages, the first read, and a rig that has settled.
+async fn four_in_a_channel(read_only: bool, expose_last_read: bool) -> Rig {
+    let fake = FakeSlack::start().await;
+    fake.with(|w| {
+        w.channels_expose_last_read = expose_last_read;
+        if read_only {
+            w.scopes.retain(|s| !s.ends_with(":write"));
+        }
+    });
+    seed(
+        &fake,
+        "C1",
+        ConvKind::Public,
+        "general",
+        vec![
+            msg(1, "U0PEER", "read"),
+            msg(2, "U0PEER", "two"),
+            msg(3, "U0PEER", "<@U0ME> three"),
+            msg(4, "U0PEER", "four"),
+        ],
+        &ts(1),
+    );
+    let mut rig = Rig::new(fake).await;
+    rig.settle().await;
+    rig
+}
+
+#[tokio::test]
+async fn marking_older_than_the_read_mark_is_refused_with_no_slack_call_and_the_local_mark_stays() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(4)).await.expect("marked");
+    assert_eq!(rig.fake.marks(), vec![("C1".to_string(), ts(4))]);
+
+    let r = rig.src.mark_read("C1", None, t(2)).await;
+    assert_eq!(r, Err(MarkError::Older));
+    assert_eq!(rig.fake.requests("conversations.mark"), 1, "no new call");
+    assert_eq!(rig.fake.last_read("C1"), ts(4));
+    assert_eq!(rig.conv("C1").unread, 0, "the local mark was not lowered");
+    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+    rig.minute().await;
+    assert!(rig.rows().is_empty());
+}
+
+#[tokio::test]
+async fn marking_older_than_slacks_last_read_is_refused_even_with_no_local_mark() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.fake.mark_read_elsewhere("C1", &ts(3));
+    rig.minute().await;
+    let r = rig.src.mark_read("C1", None, t(2)).await;
+    assert_eq!(r, Err(MarkError::Older));
+    assert_eq!(rig.fake.requests("conversations.mark"), 0);
+}
+
+#[tokio::test]
+async fn marking_older_than_the_local_mark_is_refused_when_slack_gives_no_last_read() {
+    // The first sight set the local mark at 4; 5 and 6 arrive after it.
+    let mut rig = four_in_a_channel(false, false).await;
+    rig.fake.deliver("C1", msg(5, "U0PEER", "five"));
+    rig.fake.deliver("C1", msg(6, "U0PEER", "six"));
+    rig.minute().await;
+    rig.src.mark_read("C1", None, t(6)).await.expect("marked");
+    let r = rig.src.mark_read("C1", None, t(5)).await;
+    assert_eq!(r, Err(MarkError::Older));
+    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+    assert_eq!(rig.conv("C1").unread, 0);
+}
+
+#[tokio::test]
+async fn marking_exactly_the_read_mark_succeeds_without_calling_slack() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(3)).await.expect("marked");
+    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+
+    rig.src
+        .mark_read("C1", None, t(3))
+        .await
+        .expect("equal is a no-op success");
+    assert_eq!(rig.fake.requests("conversations.mark"), 1, "nothing to do");
+    assert_eq!(rig.fake.last_read("C1"), ts(3));
+}
+
+#[tokio::test]
+async fn marking_newer_calls_slack_once_and_a_refusal_does_not_block_a_later_newer_mark() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(3)).await.expect("marked");
+    assert_eq!(rig.conv("C1").unread, 1);
+
+    assert_eq!(
+        rig.src.mark_read("C1", None, t(1)).await,
+        Err(MarkError::Older)
+    );
+    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+
+    rig.src
+        .mark_read("C1", None, t(4))
+        .await
+        .expect("newer works");
+    assert_eq!(rig.fake.requests("conversations.mark"), 2);
+    assert_eq!(rig.fake.last_read("C1"), ts(4));
+    assert_eq!(rig.conv("C1").unread, 0);
+}
+
+#[tokio::test]
+async fn a_read_only_app_still_answers_unavailable_not_older() {
+    let mut rig = four_in_a_channel(true, true).await;
+    let r = rig.src.mark_read("C1", None, t(3)).await;
+    assert_eq!(r, Err(MarkError::Unavailable));
+    let r = rig.src.mark_read("C1", None, t(2)).await;
+    assert_eq!(r, Err(MarkError::Unavailable), "not Older");
+    assert_eq!(rig.fake.requests("conversations.mark"), 0);
+    assert_eq!(rig.conv("C1").unread, 1, "the local mark stayed at 3");
+}
+
+#[tokio::test]
+async fn beyond_the_newest_still_wins_over_the_older_check() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(4)).await.expect("marked");
+    let r = rig.src.mark_read("C1", None, t(9_999)).await;
+    assert_eq!(r, Err(MarkError::BeyondNewest));
+    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+}
+
+#[tokio::test]
+async fn a_conversation_with_only_a_first_sight_mark_accepts_a_newer_mark() {
+    let mut rig = four_in_a_channel(false, false).await;
+    rig.fake.deliver("C1", msg(5, "U0PEER", "five"));
+    rig.minute().await;
+    rig.src
+        .mark_read("C1", None, t(5))
+        .await
+        .expect("newer than the first-sight mark");
+    assert_eq!(rig.fake.marks(), vec![("C1".to_string(), ts(5))]);
+}

@@ -242,6 +242,12 @@ A conversation: `conversations.mark(channel, up_to)` when the sign-in has the fo
 control with a plain reason. A thread: a local marker only, never a Slack call. Opening a conversation
 (`Messages`) never marks. Only code inside the daemon can call it (S1d gates the IPC verb).
 
+**Fred never moves Slack's read mark backwards.** Slack moves its mark to whatever ts it is given, so an older one would
+make newer messages unread again. A conversation mark older than the current one (the greater of Slack's `last_read`
+and the local mark) is refused with `MarkError::Older` (`mark_read_older` on the wire): Slack is not called and the
+local mark is unchanged. A mark equal to the current one is a success with no Slack call. A read-only app still
+answers `Unavailable`, and `BeyondNewest` is checked first.
+
 ## What is stored locally
 
 `~/.nostromo/fred/slack-local.json` (0600; the directory is 0700 when Nostromo creates it, an existing `~/.nostromo/fred` keeps its mode because the shared token store never changes a directory it did not create; written atomically with a unique temp name): local
@@ -298,7 +304,7 @@ Server to client, all `ServerClass::Sensitive`, topic `fred`:
   `FredSourceStatus` (source `slack`) whose `reason` is one of `sign_in_ended | keychain_denied |
   socket_mode_off | app_token_invalid | elsewhere | unsupported` (`Unknown` on decode).
   `mark_read_available` is false on a read-only app: Mark read is then refused with
-  `mark_read_unavailable` (a local mark is still kept where S1b says so).
+  `mark_read_unavailable` (a local mark is still kept where S1b says so). `mark_read_older`: see "never backwards".
 * `slack_conversation { request_id, conversation, thread_ts?, messages[], has_more, newest_shown_ts? }`:
   the targeted reply to a request; never broadcast, never retained. A message is
   `{ ts, user_name, at, segments[{ "t": text|mention|group|channel|link|emoji|code|pre|bold|italic|strike, ... }],
@@ -306,7 +312,7 @@ Server to client, all `ServerClass::Sensitive`, topic `fred`:
 * `slack_result { request_id, op: mark_read|sign_in|sign_out|conversation, ok, reason?, scopes[] }`. `reason` is
   closed: `not_operator_app | not_signed_in | bad_token_format | auth_failed | missing_scopes |
   unexpected_write_scopes | keychain_denied | keychain_unavailable | unsupported_host | rate_limited |
-  beyond_newest | not_found | network | mark_read_unavailable | other`. `scopes` names the scopes of the two
+  beyond_newest | not_found | network | mark_read_unavailable | mark_read_older | other`. `scopes` names the scopes of the two
   scope refusals (scope names are not secret).
 * `fred_state.needs_you` and `.sources` include Slack (`slack_dm`, `slack_mention`, `slack_thread`; a `slack`
   source entry). A host that does not run Slack still lists a `slack` source (`not_set_up` and its reason) and

@@ -107,6 +107,13 @@
   {
     "type": "slack_result",
     "request_id": "req-refused-15",
+    "op": "mark_read",
+    "ok": false,
+    "reason": "mark_read_older"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-16",
     "op": "sign_out",
     "ok": false,
     "reason": "other"

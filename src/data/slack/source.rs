@@ -222,6 +222,10 @@ pub enum MarkError {
     UnknownConversation,
     /// `up_to` is newer than the newest message the source holds.
     BeyondNewest,
+    /// `up_to` is older than the conversation's current read mark. Slack moves
+    /// its mark to whatever it is given, so this would make newer messages
+    /// unread; nothing was sent and the local mark is unchanged.
+    Older,
     Slack(SlackError),
 }
 
@@ -232,6 +236,7 @@ impl std::fmt::Display for MarkError {
             Self::NotSignedIn => f.write_str("not signed in to Slack"),
             Self::UnknownConversation => f.write_str("that conversation is not known"),
             Self::BeyondNewest => f.write_str("that is newer than the newest message shown"),
+            Self::Older => f.write_str("that is older than what is already marked read"),
             Self::Slack(e) => e.fmt(f),
         }
     }
@@ -670,6 +675,12 @@ impl SlackSource {
     /// cursor moves. Without write permission Slack is never asked: the mark is
     /// kept locally and `Unavailable` comes back. A thread: Nostromo's own
     /// marker only; Slack's thread state is never touched.
+    ///
+    /// Never backwards: Slack moves its read mark to whatever ts it is given, so
+    /// an `up_to` older than the conversation's current mark (the greater of
+    /// Slack's `last_read` and the local mark) is refused with `Older`, with no
+    /// Slack call and the local mark unchanged. An `up_to` equal to the current
+    /// mark has nothing to do: success, no Slack call.
     pub async fn mark_read(
         &mut self,
         conversation: &str,
@@ -707,6 +718,14 @@ impl SlackSource {
             self.after_local_change();
             return Err(MarkError::Unavailable);
         } else {
+            if let Some(current) = self.current_read_mark(conversation) {
+                if up_to < current {
+                    return Err(MarkError::Older);
+                }
+                if up_to == current {
+                    return Ok(());
+                }
+            }
             let params = [
                 ("channel", conversation.to_owned()),
                 ("ts", up_to.to_string()),
@@ -723,6 +742,12 @@ impl SlackSource {
         }
         self.after_local_change();
         Ok(())
+    }
+
+    /// The greater of Slack's `last_read` (as last read) and the local mark.
+    fn current_read_mark(&self, conversation: &str) -> Option<Ts> {
+        let c = self.model.conversations.get(conversation)?;
+        c.last_read.into_iter().chain(c.local_mark).max()
     }
 
     // ── engine ─────────────────────────────────────────────────────────────
