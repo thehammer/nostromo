@@ -103,6 +103,10 @@ pub struct Word {
     /// True if the word contains an expansion the tokenizer can't evaluate
     /// (`$VAR`, `${…}`, `$( )`, backticks, `$(( ))`) outside single quotes.
     pub dynamic: bool,
+    /// True if an expansion sits outside double quotes (`$x`, `$(…)`, a backtick):
+    /// the shell splits its result into words, so it can supply several. Always
+    /// true for a process substitution.
+    pub split: bool,
     /// [`Word::text`] with each unexpanded expansion (`$VAR`, `${…}`, `$( )`,
     /// backticks, `$(( ))`) replaced by [`WILDCARD`], so a quote boundary
     /// survives (`"ecs_"$U"connect"` is `ecs_␀connect`, not `ecs_$Uconnect`).
@@ -523,6 +527,7 @@ impl<'a> Parser<'a> {
                 text,
                 span,
                 dynamic: true,
+                split: true,
             });
             return Ok(());
         }
@@ -594,9 +599,10 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let mut text: Vec<u8> = Vec::new();
         let mut dynamic = false;
+        let mut split = false;
         // A nested word (inside `$( )`) must not see this word's ranges.
         let outer_wild = std::mem::take(&mut self.wild);
-        let word = self.read_word_parts(&mut text, &mut dynamic);
+        let word = self.read_word_parts(&mut text, &mut dynamic, &mut split);
         let wild = std::mem::replace(&mut self.wild, outer_wild);
         word?;
         let pattern = pattern_of(&text, &wild);
@@ -604,11 +610,17 @@ impl<'a> Parser<'a> {
             text: String::from_utf8_lossy(&text).into_owned(),
             span: start..self.pos,
             dynamic,
+            split,
             pattern,
         })
     }
 
-    fn read_word_parts(&mut self, text: &mut Vec<u8>, dynamic: &mut bool) -> Step<()> {
+    fn read_word_parts(
+        &mut self,
+        text: &mut Vec<u8>,
+        dynamic: &mut bool,
+        split: &mut bool,
+    ) -> Step<()> {
         while let Some(c) = self.peek() {
             self.tick()?;
             match c {
@@ -643,7 +655,11 @@ impl<'a> Parser<'a> {
                     self.pos += 2;
                     *dynamic |= self.read_double_quoted(text)?;
                 }
-                b'$' | b'`' => *dynamic |= self.read_dollar_or_backtick(text)?,
+                b'$' | b'`' => {
+                    let expands = self.read_dollar_or_backtick(text)?;
+                    *dynamic |= expands;
+                    *split |= expands;
+                }
                 _ => self.copy_char(text),
             }
         }

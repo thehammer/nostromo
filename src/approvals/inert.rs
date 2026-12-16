@@ -62,6 +62,13 @@ pub fn is_inert_mention(raw: &str, parsed: &ShellParse) -> bool {
     if raw.contains("\\\n") || !literal_text(raw, parsed) {
         return false;
     }
+    // `git` and `gh` load hooks, config and aliases from disk: a file written in
+    // the same call can be what they run.
+    let writes = parsed.commands.iter().any(writes_files);
+    let loads = parsed.commands.iter().any(loads_config);
+    if writes && loads {
+        return false;
+    }
     parsed.commands.iter().all(|c| inert_command(raw, c))
 }
 
@@ -744,22 +751,32 @@ fn is_decoder(words: &[Word]) -> bool {
             short("d") || long("--decompress") || long("--uncompress")
         }
         "printf" => args.iter().any(|a| a.contains("%b") || a.contains('\\')),
-        // `python3 -c 'import base64; …'`
-        _ if name.starts_with("python") => {
-            args.contains(&"-c")
-                && args.iter().any(|a| {
-                    [
-                        "base64",
-                        "b64",
-                        "unhexlify",
-                        "zlib",
-                        "codecs",
-                        "decompress",
-                        "decode",
-                    ]
-                    .iter()
-                    .any(|d| a.contains(d))
-                })
+        // `python3 -c 'import base64; …'`, `perl -MMIME::Base64 -e …`, `ruby -rbase64 -e …`
+        _ if name.starts_with("python") || matches!(name, "perl" | "ruby" | "php" | "node") => {
+            args.iter().any(|a| {
+                matches!(*a, "-c" | "-e" | "-E" | "-r" | "-p" | "-n")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains(['e', 'c']))
+                    || a.starts_with("-M")
+                    || a.starts_with("-r")
+            }) && args.iter().any(|a| {
+                [
+                    "base64",
+                    "Base64",
+                    "b64",
+                    "unhexlify",
+                    "zlib",
+                    "codecs",
+                    "decompress",
+                    "decode",
+                    "unpack",
+                    "inflate",
+                    "gunzip",
+                    "atob",
+                    "Buffer.from",
+                ]
+                .iter()
+                .any(|d| a.contains(d))
+            })
         }
         _ => false,
     }
@@ -882,35 +899,61 @@ fn decoded_text_held(parsed: &ShellParse) -> bool {
 }
 
 /// A decoder whose output reaches a file (a redirect on it or on a later stage of
-/// its pipeline, or `tee`), followed later in the same text by any command that
-/// is not a data program: the decoded file is run in the same call
-/// (`base64 -d <<< … > x; sh x`, `… | base64 -d > x; . ./x`).
+/// its pipeline, `tee`, or its own output operand), followed later in the same
+/// text by any command that is not a data program: the decoded file is run in the
+/// same call (`base64 -d <<< … > x; sh x`, `… | base64 -d > x; . ./x`,
+/// `gunzip f.gz; sh f`). `tr` and `rev` also rewrite text, and a file they write is
+/// everyday work: only a later shell, interpreter or `git` / `gh` counts.
 fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
     let cmds = &parsed.commands;
-    let decodes = cmds.iter().any(|c| is_file_decoder(&c.words));
-    if !decodes {
-        return false;
-    }
-    let first_decoder = cmds
+    let any_later = |later: &SimpleCommand| {
+        later.depth > 0 || data_program(raw, later).is_none() || loads_config(later)
+    };
+    let runs_script = |later: &SimpleCommand| {
+        later.depth > 0
+            || loads_config(later)
+            || shell::command_word_index(&later.words).is_some_and(|at| {
+                let name = shell::basename(&later.words[at].text);
+                is_interpreter(name)
+                    || matches!(name, "source" | "." | "eval" | "exec")
+                    || SHELL_NAMES.contains(&name)
+            })
+    };
+    file_written_then_run(cmds, is_file_decoder, &any_later)
+        || file_written_then_run(cmds, is_filter_decoder, &runs_script)
+}
+
+const SHELL_NAMES: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
+
+/// `tr` and `rev`: they decode, but writing their output to a file is everyday work.
+fn is_filter_decoder(words: &[Word]) -> bool {
+    shell::command_word_index(words)
+        .is_some_and(|at| matches!(shell::basename(&words[at].text), "tr" | "rev"))
+}
+
+fn file_written_then_run(
+    cmds: &[SimpleCommand],
+    is_decoder_of_kind: fn(&[Word]) -> bool,
+    runs_it: &dyn Fn(&SimpleCommand) -> bool,
+) -> bool {
+    let Some(first_decoder) = cmds
         .iter()
-        .filter(|c| is_file_decoder(&c.words))
+        .filter(|c| is_decoder_of_kind(&c.words))
         .map(|c| c.span.start)
         .min()
-        .unwrap_or(0);
+    else {
+        return false;
+    };
     cmds.iter()
         .filter(|w| {
             w.span.end >= first_decoder
                 && (writes_files(w)
                     || is_uudecode(w)
-                    || (is_file_decoder(&w.words) && names_output(w)))
+                    || (is_decoder_of_kind(&w.words) && names_output(w)))
         })
         .any(|writer| {
-            cmds.iter().any(|later| {
-                later.span.start >= writer.span.end
-                    && (later.depth > 0
-                        || data_program(raw, later).is_none()
-                        || loads_config(later))
-            })
+            cmds.iter()
+                .any(|later| later.span.start >= writer.span.end && runs_it(later))
         })
 }
 
@@ -929,7 +972,33 @@ fn names_output(cmd: &SimpleCommand) -> bool {
                 .count()
                 >= 2
     });
-    named || xxd_out
+    // `gunzip f.gz` writes `f` (unless `-c` / `--stdout`, or it only lists or tests).
+    let in_place = shell::command_word_index(&cmd.words).is_some_and(|at| {
+        let args = &cmd.words[at + 1..];
+        matches!(
+            shell::basename(&cmd.words[at].text),
+            "gunzip"
+                | "bunzip2"
+                | "unxz"
+                | "uncompress"
+                | "unzstd"
+                | "gzip"
+                | "bzip2"
+                | "xz"
+                | "zstd"
+        ) && args
+            .iter()
+            .any(|w| w.text == "-" || !w.text.starts_with('-'))
+            && !args.iter().any(|w| {
+                matches!(
+                    w.text.as_str(),
+                    "--stdout" | "--to-stdout" | "--test" | "--list"
+                ) || (w.text.starts_with('-')
+                    && !w.text.starts_with("--")
+                    && w.text.contains(['c', 't', 'l']))
+            })
+    });
+    named || xxd_out || in_place
 }
 
 fn is_uudecode(cmd: &SimpleCommand) -> bool {
@@ -1214,6 +1283,9 @@ pub(crate) fn data_word_spans(
     }
     let cmds = &parsed.commands;
     let programs: Vec<Option<&[Word]>> = cmds.iter().map(|c| data_program(raw, c)).collect();
+    if !command_words_literal(raw, cmds, &programs) {
+        return None;
+    }
     if has_payload_command(cmds) || runner_in_text(cmds, &programs) {
         return None;
     }
@@ -1278,6 +1350,127 @@ pub(crate) fn data_word_spans(
     }
     spans.sort_by_key(|r| r.start);
     Some(spans)
+}
+
+/// Programs that run a command given as their arguments (or on a host, in a
+/// pane, in a container): with one of these, every word is in a command position.
+const PAYLOAD_PROGRAMS: &[&str] = &[
+    "find",
+    "ssh",
+    "stdbuf",
+    "arch",
+    "script",
+    "unbuffer",
+    "flock",
+    "watch",
+    "parallel",
+    "tmux",
+    "xargs",
+    "nice",
+    "nohup",
+    "sudo",
+    "doas",
+    "env",
+    "command",
+    "builtin",
+    "exec",
+    "time",
+    "timeout",
+    "setsid",
+    "ionice",
+    "su",
+    "chroot",
+    "nsenter",
+    "sshpass",
+    "kubectl",
+    "docker",
+    "eval",
+    "caffeinate",
+    "screen",
+    "expect",
+    "busybox",
+    "strace",
+    "ltrace",
+    "gdb",
+];
+
+/// The structural rule behind the per-word exemption: is every command word in
+/// the text a literal word? A word that is not (an expansion, a glob, a `~user`)
+/// can be built from anything an earlier command left behind (a commit message,
+/// a tag, a file, `$_`, a nameref), so one such word anywhere gives every marker
+/// in the text back its meaning. Anything not known to be literal is not.
+///
+/// A command word is the first word that is not an assignment, after the prefix
+/// words (`env`, `sudo`, `then`, `{`, …). For a program that runs a command from
+/// its arguments (see [`PAYLOAD_PROGRAMS`]), and for any command that is not a
+/// data program, every word counts; so does a `-n` flag after `declare`, `local`
+/// or `typeset` (a nameref: the next word may be whatever it points at).
+fn command_words_literal(raw: &str, cmds: &[SimpleCommand], programs: &[Option<&[Word]>]) -> bool {
+    cmds.iter().zip(programs).all(|(c, program)| {
+        // A value that is `_` hands back the last argument of the previous command.
+        if c.words.iter().any(|w| assigns_underscore(&w.text)) {
+            return false;
+        }
+        let Some(at) = shell::command_word_index(&c.words) else {
+            return true;
+        };
+        let name = shell::basename(&c.words[at].text);
+        if matches!(name, "declare" | "local" | "typeset")
+            && c.words[at + 1..]
+                .iter()
+                .any(|w| names_nameref_flag(&w.text))
+        {
+            return false;
+        }
+        let command_region = c.words[..=at]
+            .iter()
+            .filter(|w| !shell::is_assignment(&w.text));
+        let payload = if program.is_none() && PAYLOAD_PROGRAMS.contains(&name) {
+            &c.words[at + 1..]
+        } else {
+            &[]
+        };
+        command_region
+            .chain(payload.iter())
+            .all(|w| literal_word(raw, w))
+    })
+}
+
+/// `x=_`, `x==_`: the value is the last argument of the previous command.
+fn assigns_underscore(text: &str) -> bool {
+    shell::is_assignment(text) && text.ends_with("=_")
+}
+
+/// `-n`, `-rn`, `+n`: `declare`'s nameref flag.
+fn names_nameref_flag(text: &str) -> bool {
+    text.starts_with(['-', '+']) && !text.starts_with("--") && text.contains('n')
+}
+
+/// A word with nothing the shell would expand: no `$` (parameter, command or
+/// arithmetic expansion, `$'…'`), no backtick, no glob character, no `{` (brace
+/// expansion), no `!` (history), no `~` except a lone `~`, no leading `=`
+/// (zsh's `=cmd`), and nothing the tokenizer marked as an expansion. Quoted or
+/// escaped characters are literal, except `$` and the backtick, which count
+/// even in single quotes (a false positive is only noise).
+fn literal_word(raw: &str, w: &Word) -> bool {
+    // The `[` of `[ -f x ]` is the `test` program's name.
+    if w.text == "[" && raw.get(w.span.clone()) == Some("[") {
+        return true;
+    }
+    if w.dynamic || w.split || w.text.contains(['$', '`']) {
+        return false;
+    }
+    let Some(written) = raw.get(w.span.clone()) else {
+        return false;
+    };
+    let outside = unquoted(written);
+    if outside.contains([
+        '*', '?', '[', '{', '}', '!', '#', '$', '`', '(', ')', '<', '>',
+    ]) || outside.starts_with('=')
+    {
+        return false;
+    }
+    !outside.starts_with('~') || outside == "~"
 }
 
 /// Is a command a word of another text (a `-c` / `eval` payload, a here-doc fed to
@@ -1521,6 +1714,14 @@ fn reads_git_history(cmd: &SimpleCommand) -> bool {
                 | "show-ref"
                 | "name-rev"
                 | "rev-parse"
+                | "show-branch"
+                | "cherry"
+                | "format-patch"
+                | "range-diff"
+                | "annotate"
+                | "archive"
+                | "bundle"
+                | "mailinfo"
         )
     })
 }

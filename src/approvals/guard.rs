@@ -1344,36 +1344,61 @@ const AWS_VALUE_FLAGS: &[&str] = &[
     "--resource-ids",
 ];
 
-/// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`: the operation (or a flag
-/// name) of `aws ssm` / `aws ecs` comes from an expansion the guard can't
-/// evaluate, and it may be `start-session` / `execute-command`. A flag's value
-/// (`--cluster $C`, `--cluster=$C`) is no operation.
+/// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`, `aws $SVC $OP`: the service
+/// or the operation of `aws` comes from an expansion the guard can't evaluate,
+/// and it may be `ssm start-session` / `ecs execute-command`. A flag's value
+/// (`--cluster "$C"`, `--cluster $C`, `--cluster=$C`) is no operation, unless it
+/// is an unquoted `$( )`, backtick or `$@`: that splits into several words in
+/// bash and zsh and can supply the operation.
 fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
     let aws = words
         .iter()
         .position(|w| shell::basename(&w.text) == "aws")?;
-    let service_at = words[aws..].iter().position(|w| {
-        !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "ssm" | "ecs")
-    })? + aws;
-    let after = &words[service_at + 1..];
-    let bad = after.iter().enumerate().any(|(i, w)| {
-        if !w.dynamic {
-            return false;
+    let splits =
+        |text: &str, split: bool| (split || text.contains(['@', '*'])) && !plain_variable(text);
+    let mut positional = 0;
+    let mut i = aws + 1;
+    while i < words.len() {
+        let w = &words[i];
+        let text = w.text.as_str();
+        if (text.starts_with('-') && !text.contains(['$', '`'])) || text.starts_with("--") {
+            if let Some((_, value)) = text.split_once('=') {
+                if w.dynamic && splits(value, w.split) {
+                    return Some(
+                        "`aws` takes a flag value that splits from an expansion".to_owned(),
+                    );
+                }
+            } else if AWS_VALUE_FLAGS.contains(&text) {
+                i += 1;
+                if let Some(v) = words.get(i) {
+                    if v.dynamic && splits(&v.text, v.split) {
+                        return Some(
+                            "`aws` takes a flag value that splits from an expansion".to_owned(),
+                        );
+                    }
+                }
+            }
+        } else {
+            positional += 1;
+            if positional <= 2 && w.dynamic {
+                return Some("`aws` takes its service or operation from an expansion".to_owned());
+            }
         }
-        let name_dynamic = w
-            .text
-            .split_once('=')
-            .map_or(w.text.as_str(), |(name, _)| name)
-            .contains(['$', '`']);
-        let value_of_flag =
-            i > 0 && !after[i - 1].dynamic && AWS_VALUE_FLAGS.contains(&after[i - 1].text.as_str());
-        name_dynamic && !value_of_flag
-    });
-    bad.then(|| {
-        format!(
-            "`aws {}` takes its operation from an expansion",
-            words[service_at].text
-        )
+        i += 1;
+    }
+    None
+}
+
+/// `$NAME` or `${NAME}` and nothing else.
+fn plain_variable(text: &str) -> bool {
+    let name = text
+        .strip_prefix("${")
+        .and_then(|t| t.strip_suffix('}'))
+        .or_else(|| text.strip_prefix('$'));
+    name.is_some_and(|n| {
+        !n.is_empty()
+            && !n.starts_with(|c: char| c.is_ascii_digit())
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
 }
 
