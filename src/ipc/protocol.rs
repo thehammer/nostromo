@@ -7409,6 +7409,51 @@ mod tests {
     }
 
     #[test]
+    fn perri_state_round_trips_hidden_rows_and_curation() {
+        use crate::data::perri_curation::{QueueCounts, QueueCuration, QueueGroup, QueueReason};
+        use crate::data::perri_queue::PrQueueItem;
+        let hidden = PrQueueItem {
+            repo: "acme/web".into(),
+            number: 7,
+            group: Some(QueueGroup::AwaitingAuthor),
+            reason: Some(QueueReason::WaitingCommented),
+            ..Default::default()
+        };
+        round_trip_server(ServerMsg::PerriState {
+            tag: "perri".into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: None,
+            queue_unfetched: false,
+            queue_hidden: vec![hidden],
+            curation: Some(QueueCuration {
+                revision: 3,
+                counts: QueueCounts {
+                    awaiting_author: 1,
+                    ..Default::default()
+                },
+            }),
+        });
+    }
+
+    #[test]
+    fn perri_state_without_hidden_rows_or_curation_decodes_and_omits_them() {
+        let frame = r#"{"type":"perri_state","tag":"perri","queue":[],"current":null}"#;
+        match serde_json::from_str::<ServerMsg>(frame).unwrap() {
+            ServerMsg::PerriState {
+                queue_hidden,
+                curation,
+                ..
+            } => {
+                assert!(queue_hidden.is_empty());
+                assert_eq!(curation, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn perri_state_type_tag_is_perri_state() {
         let v = serde_json::to_value(ServerMsg::PerriState {
             tag: "perri".into(),

@@ -4518,3 +4518,64 @@ async fn a_decision_resolved_in_the_same_step_it_started_is_withdrawn_without_wa
     assert_eq!(posts[1]["body"], "Fred no longer needs you");
     assert_eq!(posts[1]["badge"], 0);
 }
+
+// ── a row moving between groups is not news ──────────────────────────────────
+
+/// A frame whose queue is split into the rows that need the operator and the
+/// hidden ones, as the curated queue publishes it.
+fn grouped_frame(visible: Vec<PrQueueItem>, hidden: Vec<PrQueueItem>) -> ServerMsg {
+    frame_of(
+        &nostromo::data::perri_queue::PrQueueSnapshot {
+            generated_at: Some(base()),
+            items: visible,
+            stale: false,
+            error: None,
+            review_rules: Default::default(),
+            hidden,
+            curation: None,
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+async fn moving_a_review_between_needs_you_and_awaiting_author_pushes_nothing_and_withdraws_nothing(
+) {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    let w1 = requested(4821);
+    let other = requested(4822);
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(1),
+    );
+    // W1 goes to awaiting author, then comes back.
+    rig.engine.ingest(
+        grouped_frame(vec![other.clone()], vec![w1.clone()]),
+        t0 + secs(60),
+    );
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(120),
+    );
+    for t in [1, 60, 120, 125, 600, 3600] {
+        rig.engine.step_at(t0 + secs(t)).await;
+    }
+
+    assert!(
+        rig.posts().await.is_empty(),
+        "no push for a row that only changed group: {:#?}",
+        rig.posts().await
+    );
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2), "and nothing was withdrawn");
+
+    // While hidden it is still the same item: counted, not withdrawn.
+    rig.engine
+        .ingest(grouped_frame(vec![other], vec![w1]), t0 + secs(3700));
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2));
+}

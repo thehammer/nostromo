@@ -166,6 +166,37 @@ mod tests {
     }
 
     #[test]
+    fn list_pr_queue_returns_every_row_visible_first_then_hidden() {
+        use crate::data::perri_curation::QueueGroup;
+        use crate::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
+        let row = |number, group| PrQueueItem {
+            repo: "acme/web".into(),
+            number,
+            group: Some(group),
+            ..Default::default()
+        };
+        let snap = PrQueueSnapshot {
+            items: vec![row(1, QueueGroup::NeedsYou)],
+            hidden: vec![row(2, QueueGroup::AwaitingAuthor), row(3, QueueGroup::Held)],
+            ..Default::default()
+        };
+        let mut state = McpSharedState::for_test();
+        let (_tx, rx) = tokio::sync::watch::channel(Some(snap));
+        state.perri_queue_rx = rx;
+
+        let out = list_pr_queue(&state);
+        let rows = out.as_array().unwrap();
+        let seen: Vec<(u64, &str)> = rows
+            .iter()
+            .map(|r| (r["number"].as_u64().unwrap(), r["group"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(1, "needs_you"), (2, "awaiting_author"), (3, "held")]
+        );
+    }
+
+    #[test]
     fn get_state_current_pin_reflects_a_fully_loaded_pr() {
         let state = state_with_pr(Some(full_pr_snapshot()));
         let out = get_state(&state, Some("perri"));

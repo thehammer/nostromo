@@ -230,6 +230,44 @@ mod tests {
     }
 
     #[test]
+    fn build_perri_state_carries_the_hidden_rows_and_the_curation() {
+        use crate::data::perri_curation::{QueueCounts, QueueCuration};
+        let mut q = queue();
+        q.hidden = vec![PrQueueItem {
+            repo: "acme/api".into(),
+            number: 9,
+            ..Default::default()
+        }];
+        q.curation = Some(QueueCuration {
+            revision: 5,
+            counts: QueueCounts {
+                held: 1,
+                ..Default::default()
+            },
+        });
+        match build_perri_state("perri", Some(&q), None, None) {
+            ServerMsg::PerriState {
+                queue_hidden,
+                curation,
+                ..
+            } => {
+                assert_eq!(queue_hidden.len(), 1);
+                assert_eq!(queue_hidden[0].number, 9);
+                assert_eq!(curation, q.curation);
+            }
+            other => panic!("{other:?}"),
+        }
+        match build_perri_state("perri", None, None, None) {
+            ServerMsg::PerriState {
+                queue_hidden,
+                curation,
+                ..
+            } => assert!(queue_hidden.is_empty() && curation.is_none()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn build_perri_state_addresses_the_frame_to_its_tag_and_carries_that_focus_s_pr() {
         let q = queue();
         let snap = pr("acme/api", 7);
