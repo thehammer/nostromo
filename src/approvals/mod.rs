@@ -38,6 +38,7 @@ pub mod wire;
 mod expand;
 mod inert;
 mod keys;
+mod narrow;
 mod tmux_bin;
 
 use std::path::{Path, PathBuf};

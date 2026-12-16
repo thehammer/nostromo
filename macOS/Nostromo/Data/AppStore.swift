@@ -1942,12 +1942,15 @@ class AppStore: ObservableObject {
 
         case .slackState(let state):
             slackState = state
+            // Signed out or not set up: nothing is kept for a conversation, and an answer still on its way is dropped.
+            if !FredSlackTabModel.isSignedIn(state.status) { slackRequests.dropConversations() }
 
         case .slackResult(let result):
             slackRequests.deliver(result)
 
-        case .slackConversation:
-            break   // The conversation view arrives with S1f.
+        case .slackConversation(let frame):
+            // Handed to the view that asked (by `request_id`); the store keeps no message.
+            slackRequests.deliver(frame)
 
         case .sessionExited(let tag, _):
             sessionStoppedRunning(tag: tag)
@@ -2591,6 +2594,29 @@ extension AppStore {
         slackRequests.register(requestId: requestId, completion: completion)
         if !client.slackSignOut(requestId: requestId) {
             slackRequests.fail(requestId: requestId, op: .signOut, reason: .other)
+        }
+    }
+
+    /// Ask for a conversation's newest messages (or a thread's, or the page older than `before`). The answer
+    /// goes to `completion` only; the store keeps no message. Reads only: nothing is marked read.
+    func slackConversation(_ conversation: String, threadTs: String?, before: String?,
+                           completion: @escaping (SlackConversationOutcome) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.registerConversation(requestId: requestId, completion: completion)
+        if !client.slackConversationRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                            before: before) {
+            slackRequests.fail(requestId: requestId, op: .conversation, reason: .notSignedIn)
+        }
+    }
+
+    /// Send `slack_mark_read`; only a person's press reaches here (the view's gate decides).
+    func slackMarkRead(conversation: String, threadTs: String?, upToTs: String,
+                       completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackMarkRead(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                 upToTs: upToTs) {
+            slackRequests.fail(requestId: requestId, op: .markRead, reason: .notSignedIn)
         }
     }
 }

@@ -11,6 +11,22 @@ struct FredSlackActions {
     var signOut: (_ completion: @escaping (SlackResult) -> Void) -> Void
     /// Open a link in the default browser (only ever the Slack apps page).
     var openURL: (URL) -> Void
+    /// Read a conversation (`thread_ts` for a thread) or the page older than `before`. Reading only.
+    var conversation: (_ conversation: String, _ threadTs: String?, _ before: String?,
+                       _ completion: @escaping (SlackConversationOutcome) -> Void) -> Void = { _, _, _, completion in
+        completion(.refused(SlackResult(requestId: "", op: .conversation, ok: false, reason: .notSignedIn)))
+    }
+    /// Send `slack_mark_read`. Called only after a person's press.
+    var markRead: (_ conversation: String, _ threadTs: String?, _ upToTs: String,
+                   _ completion: @escaping (SlackResult) -> Void) -> Void = { _, _, _, completion in
+        completion(SlackResult(requestId: "", op: .markRead, ok: false, reason: .notSignedIn))
+    }
+    /// Hand an Open in Slack link (`FredSlackLinks.isSlackDeepLink`) to the system.
+    var openSlack: (URL) -> Void = { _ in }
+    /// Send text into Fred's own session. `nil` = accepted.
+    var seedFred: (_ text: String, _ completion: @escaping (WorkError?) -> Void) -> Void = { _, completion in
+        completion(WorkError(code: "fred_not_running", message: "Fred's session isn't running"))
+    }
 }
 
 // MARK: - Hostile text
@@ -47,7 +63,6 @@ struct FredSlackTabModel: Equatable {
     /// Said when the daemon never answered a sign-out in `signOutTimeout`.
     static let signOutUnknownWords = "Couldn't tell whether Slack signed out. Check the status above, then try again."
     static let signOutTimeout: TimeInterval = 30
-    static let selectionPlaceholder = "Conversation view arrives in the next update"
 
     /// The header's words, without the action's own word (the header draws a real button for it).
     let words: String
@@ -154,6 +169,13 @@ final class FredSlackTabView: NSView {
     var onRetry: (() -> Void)?
     /// The conversation chosen in the list (the Needs you row, or a click).
     private(set) var selectedConversationId: String?
+    /// The open conversation and, beside it, the open thread.
+    private(set) var conversationView: FredSlackConversationView?
+    private(set) var threadView: FredSlackConversationView?
+    /// Ask Fred finished (nil = accepted): the surface announces it.
+    var onSeedResult: ((WorkError?) -> Void)?
+    private var lastState: SlackState?
+    private var zone: TimeZone = .current
     /// Asks "Sign out of Slack?"; the default is an alert sheet on the window. Tests replace it.
     var confirmSignOut: (_ decide: @escaping (Bool) -> Void) -> Void = { $0(false) }
     private(set) var connectSheet: FredSlackConnectController?
@@ -175,14 +197,12 @@ final class FredSlackTabView: NSView {
     private let workspaceLabel = NSTextField(labelWithString: "")
     private let noteLabel = NSTextField(wrappingLabelWithString: "")
     private let infoLabel = NSTextField(wrappingLabelWithString: "")
-    private let placeholder = NSTextField(labelWithString: "")
     private let scroll = NSScrollView()
     let table = FredTable()
 
     var statusText: String { statusLabel.stringValue }
     var workspaceText: String { workspaceLabel.stringValue }
     var actionTitle: String? { actionButton.isHidden ? nil : actionButton.title }
-    var placeholderText: String? { placeholder.isHidden ? nil : placeholder.stringValue }
     var menuTitles: [String] { menuButton.isHidden ? [] : menuButton.itemArray.dropFirst().map(\.title) }
     var showsList: Bool { !scroll.isHidden }
 
@@ -196,6 +216,11 @@ final class FredSlackTabView: NSView {
         self.model = FredSlackTabModel(state: nil, source: nil, in: .current)
         super.init(frame: .zero)
         setAccessibilityIdentifier("fred.slack.pane")
+        // An accessibility element of its own, so app-control meets it and reads one fixed entry
+        // (`AppControlAX.isWithheldRoot`) instead of the conversation names and messages inside.
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Slack")
         wantsLayer = true
         layer?.backgroundColor = nil
 
@@ -225,11 +250,6 @@ final class FredSlackTabView: NSView {
         }
         noteLabel.setAccessibilityIdentifier("fred.slack.markread-note")
         infoLabel.setAccessibilityIdentifier("fred.slack.info")
-        placeholder.font = .systemFont(ofSize: 11)
-        placeholder.textColor = Theme.fgMuted
-        placeholder.stringValue = FredSlackTabModel.selectionPlaceholder
-        placeholder.setAccessibilityIdentifier("fred.slack.placeholder")
-        placeholder.isHidden = true
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("fred.slack.col"))
         column.resizingMask = .autoresizingMask
@@ -251,7 +271,7 @@ final class FredSlackTabView: NSView {
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
 
-        for v in [statusLabel, actionButton, menuButton, workspaceLabel, noteLabel, infoLabel, placeholder, scroll] {
+        for v in [statusLabel, actionButton, menuButton, workspaceLabel, noteLabel, infoLabel, scroll] {
             addSubview(v)
         }
         confirmSignOut = { [weak self] decide in self?.presentSignOutConfirmation(decide) }
@@ -267,6 +287,8 @@ final class FredSlackTabView: NSView {
     /// Redraw from the daemon's state. The list is replaced whole: a signed-out or not-set-up state shows none.
     func render(state: SlackState?, source: FredSourceStatus?, in zone: TimeZone, now: Date) {
         let next = FredSlackTabModel(state: state, source: source, in: zone, now: now)
+        lastState = state
+        self.zone = zone
         // A signed-in state ends the "revoke the app-level token" note: it was about the sign-out before.
         if next.isSignedIn { infoText = nil }
         apply(next)
@@ -288,32 +310,122 @@ final class FredSlackTabView: NSView {
         rows.items = next.items
         scroll.isHidden = next.items.isEmpty
         table.reloadData()
-        if let id = selectedConversationId { select(conversationId: id) } else { placeholder.isHidden = true }
+        if !next.isSignedIn {
+            // Signed out or not set up: no conversation content stays in memory.
+            closeConversation()
+        } else if let id = selectedConversationId {
+            if let row = rows.rowIndex(of: id), table.selectedRow != row {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            refreshViews()
+        }
         needsLayout = true
     }
 
-    /// Select a conversation as the user would (a click, or Enter on a Needs you row). The conversation view
-    /// is S1f's; until then the tab says so.
-    func select(conversationId id: String) {
+    /// Drop the open conversation and thread, and every message they held.
+    func closeConversation() {
+        for view in [conversationView, threadView] { view?.discard(); view?.removeFromSuperview() }
+        conversationView = nil
+        threadView = nil
+        selectedConversationId = nil
+        table.deselectAll(nil)
+    }
+
+    /// Keep the open views' header facts current (name, workspace, whether Mark read exists).
+    private func refreshViews() {
+        for view in [conversationView, threadView] {
+            guard let view, let context = makeContext(conversationId: view.context.conversationId,
+                                                      threadTs: view.context.threadTs) else { continue }
+            view.update(context)
+        }
+    }
+
+    private func makeContext(conversationId: String, threadTs: String?) -> FredSlackConversationContext? {
+        guard let state = lastState else { return nil }
+        let title = state.conversations.first { $0.id == conversationId }.map(FredSlackTabModel.displayName) ?? "Conversation"
+        return FredSlackConversationContext(
+            conversationId: conversationId, title: title, threadTs: threadTs, workspace: state.workspace,
+            meName: state.me?.name, markReadAvailable: state.markReadAvailable, zone: zone)
+    }
+
+    /// Select a conversation as the user would (a click, or Enter on a Needs you row) and open it. `highlight`
+    /// scrolls to and marks one message (a mention's); `thread` opens that thread beside it. Opening only reads:
+    /// nothing is marked read.
+    func select(conversationId id: String, highlight: String? = nil, thread: String? = nil) {
+        guard model.isSignedIn else { return }
         selectedConversationId = id
-        // A conversation the list does not hold (not loaded yet, or gone) gets no placeholder.
-        if let row = rows.items.firstIndex(where: {
-            if case .conversation(let c) = $0 { return c.id == id } else { return false }
-        }) {
-            placeholder.isHidden = false
+        if let row = rows.rowIndex(of: id) {
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             table.scrollRowToVisible(row)
-        } else {
-            placeholder.isHidden = true
         }
-        needsLayout = true
+        openConversation(id, highlight: highlight)
+        if let thread { openThread(thread) }
     }
 
     private func selectionChanged(_ table: FredTable) {
         guard let item = rows.item(at: table.selectedRow), case .conversation(let c) = item else { return }
         selectedConversationId = c.id
-        placeholder.isHidden = false
+        openConversation(c.id, highlight: nil)
+    }
+
+    private func openConversation(_ id: String, highlight: String?) {
+        if let existing = conversationView, existing.context.conversationId == id {
+            if let highlight { existing.highlight(ts: highlight) }
+            return
+        }
+        guard let actions, let context = makeContext(conversationId: id, threadTs: nil) else { return }
+        closeThread()
+        conversationView?.discard()
+        conversationView?.removeFromSuperview()
+        let view = FredSlackConversationView(context: context, actions: actions, gate: gate, highlight: highlight)
+        view.onOpenThread = { [weak self] ts in self?.openThread(ts) }
+        view.onSeedResult = { [weak self] failure in self?.onSeedResult?(failure) }
+        addSubview(view)
+        conversationView = view
+        view.load()
         needsLayout = true
+    }
+
+    /// The thread whose parent is `ts`, in a split on the right.
+    func openThread(_ ts: String) {
+        guard let actions, let id = selectedConversationId, conversationView != nil,
+              let context = makeContext(conversationId: id, threadTs: ts) else { return }
+        if threadView?.context.threadTs == ts { return }
+        closeThread()
+        let view = FredSlackConversationView(context: context, actions: actions, gate: gate)
+        view.onClose = { [weak self] in self?.closeThread() }
+        view.onSeedResult = { [weak self] failure in self?.onSeedResult?(failure) }
+        addSubview(view)
+        threadView = view
+        view.load()
+        needsLayout = true
+    }
+
+    func closeThread() {
+        threadView?.discard()
+        threadView?.removeFromSuperview()
+        threadView = nil
+        needsLayout = true
+    }
+
+    /// ⌘⇧M: mark the thread read when the keyboard is in it, else the conversation on screen. True when the
+    /// key was used (a person check that refused it still uses it); false when nothing is open to mark.
+    /// A key typed in another window, or while this tab is hidden or its window is not the key one, is not
+    /// this tab's: false, so it falls through and is not swallowed.
+    func handleMarkReadKey(_ event: NSEvent) -> Bool {
+        guard model.isSignedIn, !isHiddenOrHasHiddenAncestor, let window, window.isKeyWindow,
+              event.window === window else { return false }
+        var target = conversationView
+        if let thread = threadView {
+            if let responder = window.firstResponder as? NSView, responder.isDescendant(of: thread) {
+                target = thread
+            } else if thread.hasDroppedFocus {
+                // The keyboard was in a thread message that scrolled away: do not fall back to the conversation.
+                thread.refuseMarkReadFocusGone()
+                return true
+            }
+        }
+        return target?.markReadFromKeystroke(event) ?? false
     }
 
     // MARK: Actions
@@ -406,9 +518,17 @@ final class FredSlackTabView: NSView {
         place(workspaceLabel, height: 16)
         place(noteLabel)
         place(infoLabel)
-        let placeholderHeight: CGFloat = placeholder.isHidden ? 0 : 28
-        scroll.frame = NSRect(x: 0, y: y, width: w, height: scroll.isHidden ? 0 : max(0, bounds.height - y - placeholderHeight))
-        placeholder.frame = NSRect(x: 10, y: bounds.height - placeholderHeight + 6, width: max(0, w - 20), height: placeholderHeight == 0 ? 0 : 16)
+        let contentHeight = max(0, bounds.height - y)
+        if conversationView == nil {
+            scroll.frame = NSRect(x: 0, y: y, width: w, height: scroll.isHidden ? 0 : contentHeight)
+        } else {
+            let listWidth = scroll.isHidden ? 0 : min(260, w * 0.3)
+            let threadWidth = threadView == nil ? 0 : min(380, max(260, w * 0.35))
+            scroll.frame = NSRect(x: 0, y: y, width: listWidth, height: contentHeight)
+            let conversationWidth = max(0, w - listWidth - threadWidth)
+            conversationView?.frame = NSRect(x: listWidth, y: y, width: conversationWidth, height: contentHeight)
+            threadView?.frame = NSRect(x: listWidth + conversationWidth, y: y, width: threadWidth, height: contentHeight)
+        }
     }
 }
 
@@ -493,6 +613,10 @@ final class FredSlackRows: NSObject, NSTableViewDataSource, NSTableViewDelegate 
     var items: [FredSlackTabModel.Item] = []
 
     func item(at row: Int) -> FredSlackTabModel.Item? { items.indices.contains(row) ? items[row] : nil }
+
+    func rowIndex(of conversationId: String) -> Int? {
+        items.firstIndex { if case .conversation(let c) = $0 { return c.id == conversationId } else { return false } }
+    }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 

@@ -60,6 +60,15 @@ enum FredNeedsYouPresentation {
         return String(parts[1])
     }
 
+    /// Where a Slack row points: its conversation, the message (a mention's) and whether it stands for a thread
+    /// ("slack:<conversation>:<ts>:thread"). The ts is dropped unless it looks like Slack's own.
+    static func slackTarget(_ row: NeedsYouRow) -> (conversation: String, ts: String?, isThread: Bool)? {
+        guard let conversation = slackConversationId(row) else { return nil }
+        let parts = row.id.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        let ts = parts.count >= 3 && parts[2].range(of: "^[0-9]+\\.[0-9]+$", options: .regularExpression) != nil ? parts[2] : nil
+        return (conversation, ts, row.kind == .slackThread || parts.last == "thread")
+    }
+
     /// The line a Slack row shows: a DM "<from>: <title>", a mention "<from> in #<conversation>: <title>"
     /// (the conversation named only when `slack_state` has it), a thread "Reply in thread: <title>".
     /// Other kinds show their title as is.

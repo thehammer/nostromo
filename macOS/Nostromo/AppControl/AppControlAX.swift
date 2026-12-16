@@ -31,9 +31,15 @@ enum AppControlAX {
     /// card's command, directory and output: the same fixed text for all of them.
     static let runOutputHiddenText = RunOutputView.hiddenText
 
+    /// What app-control reads in place of the Fred Slack tab and a Slack conversation (message text, sender and
+    /// conversation names, file names and the Ask Fred prompt): another person's words, for the person at
+    /// the keyboard only.
+    static let slackHiddenText = "slack hidden from app-control"
+
     /// Whether `view` itself is the root of a withheld region (not merely inside one).
     static func isWithheldRoot(_ view: NSView) -> Bool {
-        view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
+        view is FredSlackTabView || view is FredSlackConversationView
+            || view is StagingDrawerView || view is StagingConfirmContentView || view is ReviewSidePaneView
             || view is RunOutputView || view is RunCardRedactedView || view is CommandRunIconView
             || view is CommandOfferOutcomeView || view is CommandOfferHintBubbleView
     }
@@ -50,6 +56,7 @@ enum AppControlAX {
         var current: NSView? = view
         while let v = current {
             if v is ReviewSidePaneView { return reviewPaneHiddenText }
+            if v is FredSlackTabView || v is FredSlackConversationView { return slackHiddenText }
             if v is RunOutputView || v is RunCardRedactedView || v is CommandRunIconView || v is CommandOfferOutcomeView
                 || v is CommandOfferHintBubbleView {
                 return runOutputHiddenText

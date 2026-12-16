@@ -40,6 +40,22 @@ final class FredSlackTabTests: XCTestCase {
         return s
     }
 
+    /// Frame `index` of a fixture file that holds an array of frames.
+    private func fixtureObject(_ name: String, index: Int) throws -> [String: Any] {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("tests/fixtures/fred/\(name)"))
+        let array = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        return array[index]
+    }
+
+    private func slackConversation(_ object: [String: Any]) throws -> SlackConversationFrame? {
+        let raw = try JSONSerialization.data(withJSONObject: object)
+        let msg = NostromodClient(socketPath: "/dev/null").decode(type_: object["type"] as! String, json: object, raw: raw)
+        if case .slackConversation(let f) = msg { return f }
+        return nil
+    }
+
     private func status(_ state: FredSourceState, _ reason: FredStateReason? = nil) -> FredSourceStatus {
         FredSourceStatus(source: .slack, state: state, checkedAt: Self.t0, hasData: true, reason: reason)
     }
@@ -257,11 +273,19 @@ final class FredSlackTabTests: XCTestCase {
         var signIns = 0
         var signOutDone: [(SlackResult) -> Void] = []
         var opened: [URL] = []
+        /// What the conversation views asked to read; each keeps its completion so a test can answer it.
+        var conversationRequests: [(conversation: String, threadTs: String?, before: String?,
+                                    done: (SlackConversationOutcome) -> Void)] = []
+        var markReads = 0
         var actions: FredSlackActions {
             FredSlackActions(
                 signIn: { _, _, _ in self.signIns += 1 },
                 signOut: { done in self.signOutDone.append(done) },
-                openURL: { self.opened.append($0) })
+                openURL: { self.opened.append($0) },
+                conversation: { conversation, thread, before, done in
+                    self.conversationRequests.append((conversation, thread, before, done))
+                },
+                markRead: { _, _, _, _ in self.markReads += 1 })
         }
     }
 
@@ -348,7 +372,8 @@ final class FredSlackTabTests: XCTestCase {
         XCTAssertNil(tab.actionTitle)
         XCTAssertEqual(tab.menuTitles, [])
         XCTAssertFalse(tab.showsList)
-        XCTAssertNil(tab.placeholderText)
+        XCTAssertNil(tab.conversationView)
+        XCTAssertNil(tab.threadView)
         XCTAssertNil(tab.selectedConversationId)
         XCTAssertNil(tab.connectSheet)
     }
@@ -449,22 +474,100 @@ final class FredSlackTabTests: XCTestCase {
 
     // MARK: Selecting
 
-    func testSelectingAConversationSelectsItsRowAndSaysTheConversationViewIsComingNext() throws {
+    func testSelectingAConversationSelectsItsRowAndOpensItsConversationView() throws {
         let tab = makeListedTab(try slackState("slack-state.json"))
-        XCTAssertNil(tab.placeholderText)
+        XCTAssertNil(tab.conversationView)
 
         tab.select(conversationId: "D0PAT")
 
         XCTAssertEqual(tab.selectedConversationId, "D0PAT")
         XCTAssertEqual(tab.table.selectedRow, 2)
-        XCTAssertEqual(tab.placeholderText, "Conversation view arrives in the next update")
+        let view = try XCTUnwrap(tab.conversationView, "no conversation view for the chosen conversation")
+        XCTAssertEqual(view.context.conversationId, "D0PAT")
+        XCTAssertEqual(view.context.title, "Pat Peer")
+        XCTAssertNil(view.context.threadTs)
+        XCTAssertNil(tab.threadView)
+        XCTAssertNotNil(view.superview, "the view is on screen in the tab")
     }
 
-    func testSelectingAConversationThatIsNotInTheListShowsNoPlaceholder() throws {
+    func testOpeningAConversationAsksToReadItsNewestMessagesAndNothingElse() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+
+        tab.select(conversationId: "D0PAT")
+
+        XCTAssertEqual(fake.conversationRequests.count, 1)
+        XCTAssertEqual(fake.conversationRequests.first?.conversation, "D0PAT")
+        XCTAssertNil(fake.conversationRequests.first?.threadTs)
+        XCTAssertNil(fake.conversationRequests.first?.before, "the newest page")
+        XCTAssertEqual(fake.markReads, 0, "opening a conversation marks nothing read")
+    }
+
+    func testSelectingTheSameConversationAgainKeepsItsViewAndAsksAgainForNothing() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+        tab.select(conversationId: "D0PAT")
+        let first = tab.conversationView
+
+        tab.select(conversationId: "D0PAT")
+
+        XCTAssertTrue(tab.conversationView === first)
+        XCTAssertEqual(fake.conversationRequests.count, 1)
+    }
+
+    func testChoosingAnotherConversationReplacesTheViewAndDropsTheFirstOnesMessages() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+        tab.select(conversationId: "C0GENERAL")
+        let general = try XCTUnwrap(tab.conversationView)
+        let raw = try fixtureObject("slack-conversation.json", index: 0)
+        let frame = try XCTUnwrap(slackConversation(raw))
+        fake.conversationRequests[0].done(.frame(frame))
+        XCTAssertFalse(general.messageViews.isEmpty)
+
+        tab.select(conversationId: "D0PAT")
+
+        XCTAssertEqual(tab.conversationView?.context.conversationId, "D0PAT")
+        XCTAssertFalse(tab.conversationView === general)
+        XCTAssertTrue(general.messageViews.isEmpty, "the first conversation's messages were kept")
+        XCTAssertNil(general.superview)
+    }
+
+    func testAConversationNotInTheListStillGetsAViewAndTheSelectionIsRemembered() throws {
         let tab = makeListedTab(try slackState("slack-state.json"))
         tab.select(conversationId: "C0GONE")
-        XCTAssertNil(tab.placeholderText)
         XCTAssertEqual(tab.selectedConversationId, "C0GONE")
+        XCTAssertEqual(tab.table.selectedRow, -1, "no row to select for it")
+        XCTAssertEqual(tab.conversationView?.context.conversationId, "C0GONE")
+    }
+
+    func testSelectingWhileNotSignedInOpensNothing() throws {
+        let tab = makeListedTab(try slackState("slack-state-signed-out-ended.json"))
+        tab.select(conversationId: "D0PAT")
+        XCTAssertNil(tab.selectedConversationId)
+        XCTAssertNil(tab.conversationView)
+        XCTAssertTrue(fake.conversationRequests.isEmpty)
+    }
+
+    func testAnUnconfiguredTabOpensNoConversationView() throws {
+        let tab = FredSlackTabView(actions: nil)
+        tab.render(state: try slackState("slack-state.json"), source: nil, in: zone, now: now)
+        tab.select(conversationId: "D0PAT")
+        XCTAssertEqual(tab.selectedConversationId, "D0PAT")
+        XCTAssertNil(tab.conversationView, "nothing to read with")
+    }
+
+    func testTheConversationViewKeepsItsHeaderCurrentWhenANewStateArrives() throws {
+        let tab = makeListedTab(try slackState("slack-state.json"))
+        tab.select(conversationId: "D0PAT")
+        let view = try XCTUnwrap(tab.conversationView)
+        XCTAssertTrue(view.context.markReadAvailable)
+
+        tab.render(state: SlackState(status: status(.checked), workspace: workspace, me: me, markReadAvailable: false,
+                                     conversations: [conv("D0PAT", .im, "Pat Peer", .dms)]),
+                   source: nil, in: zone, now: now)
+
+        XCTAssertTrue(tab.conversationView === view, "a new state does not close the open conversation")
+        XCTAssertFalse(view.context.markReadAvailable)
+        XCTAssertTrue(view.markReadIsVisible, "Mark read in Fred stays on a read-only app")
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred")
     }
 
     func testClickingARowSelectsThatConversationButClickingASectionHeaderDoesNot() throws {
@@ -472,9 +575,12 @@ final class FredSlackTabTests: XCTestCase {
 
         tab.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)   // a header
         XCTAssertNil(tab.selectedConversationId)
+        XCTAssertNil(tab.conversationView, "a section header opens nothing")
 
         tab.table.selectRowIndexes(IndexSet(integer: 7), byExtendingSelection: false)   // #general
         XCTAssertEqual(tab.selectedConversationId, "C0GENERAL")
+        XCTAssertEqual(tab.conversationView?.context.conversationId, "C0GENERAL")
+        XCTAssertEqual(fake.conversationRequests.map { $0.conversation }, ["C0GENERAL"])
     }
 
     // MARK: The button

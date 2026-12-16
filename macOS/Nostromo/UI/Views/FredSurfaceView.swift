@@ -371,6 +371,7 @@ final class FredSurfaceView: NSView {
             pane.onStatusRetry = { [weak self] in self?.pressRetry(kind) }
         }
         slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
+        slackTab.onSeedResult = { [weak self] failure in self?.showSeedResult(failure) }
         buildHierarchy()
         render()
     }
@@ -555,7 +556,24 @@ final class FredSurfaceView: NSView {
     /// Enter (or a click) on a Slack row in Needs you: the Slack tab, with that conversation selected.
     private func openSlackConversation(for row: NeedsYouRow) {
         selectTab(.slack)
-        if let id = FredNeedsYouPresentation.slackConversationId(row) { slackTab.select(conversationId: id) }
+        guard let target = FredNeedsYouPresentation.slackTarget(row) else { return }
+        // A mention scrolls to and marks its message; a thread row opens that thread beside the conversation.
+        if target.isThread {
+            slackTab.select(conversationId: target.conversation, thread: target.ts)
+        } else {
+            slackTab.select(conversationId: target.conversation, highlight: target.ts)
+        }
+    }
+
+    /// ⌘⇧M in the Slack tab marks the conversation (or thread) on screen read, for a person's key press only.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
+           selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
+           event.window === window, slackTab.handleMarkReadKey(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     /// The Slack tab, for tests and bindings.
@@ -1381,4 +1399,12 @@ final class FredTodayCell: NSTableCellView {
 
         setAccessibilityLabel(FredPresentation.todaySpokenLabel(event, now: now, in: zone))
     }
+}
+
+// MARK: - Screenshots
+
+/// A picture of the window (app-control `screenshot`) paints this focus over, like a terminal: Fred's mail,
+/// calendar and Slack conversations must not leave the app as pixels.
+extension FredSurfaceView: TerminalPixelSource {
+    var pixelAreaLabel: String { "Fred hidden from app-control" }
 }

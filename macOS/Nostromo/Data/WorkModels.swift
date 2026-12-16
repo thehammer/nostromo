@@ -499,22 +499,109 @@ struct SlackSignOutRequest: Encodable, Equatable {
     }
 }
 
+/// `slack_conversation_request`: the newest `limit` messages of a conversation (or a thread), or the page
+/// older than `before`. Reading only: the daemon never marks anything read for it.
+struct SlackConversationRequest: Encodable, Equatable {
+    static let maxLimit = 50
+
+    let requestId: String
+    let conversation: String
+    let threadTs: String?
+    let before: String?
+    let limit: Int
+    var operatorNonce: String?
+
+    init(requestId: String, conversation: String, threadTs: String? = nil, before: String? = nil,
+         limit: Int = SlackConversationRequest.maxLimit, operatorNonce: String? = nil) {
+        self.requestId = requestId; self.conversation = conversation; self.threadTs = threadTs
+        self.before = before; self.limit = min(max(1, limit), Self.maxLimit); self.operatorNonce = operatorNonce
+    }
+
+    private enum K: String, CodingKey {
+        case type, conversation, before, limit
+        case requestId     = "request_id"
+        case threadTs      = "thread_ts"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("slack_conversation_request", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(conversation, forKey: .conversation)
+        try c.encodeIfPresent(threadTs, forKey: .threadTs)
+        try c.encodeIfPresent(before, forKey: .before)
+        try c.encode(limit, forKey: .limit)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// `slack_mark_read`: move the read cursor of a conversation (or, kept in Fred only, a thread) to `upToTs`.
+struct SlackMarkReadRequest: Encodable, Equatable {
+    let requestId: String
+    let conversation: String
+    let threadTs: String?
+    let upToTs: String
+    var operatorNonce: String?
+
+    private enum K: String, CodingKey {
+        case type, conversation
+        case requestId     = "request_id"
+        case threadTs      = "thread_ts"
+        case upToTs        = "up_to_ts"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("slack_mark_read", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(conversation, forKey: .conversation)
+        try c.encodeIfPresent(threadTs, forKey: .threadTs)
+        try c.encode(upToTs, forKey: .upToTs)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// What a conversation request came back as: the messages, or the daemon's refusal.
+enum SlackConversationOutcome {
+    case frame(SlackConversationFrame)
+    case refused(SlackResult)
+}
+
 /// Matches `slack_result` frames to the request that asked, by `request_id`. Each handler runs once, on
 /// the main thread (the caller's). Pure: nothing here touches the socket.
 final class SlackRequestRouter {
     private var pending: [String: (SlackResult) -> Void] = [:]
+    private var pendingConversations: [String: (SlackConversationOutcome) -> Void] = [:]
 
-    var pendingCount: Int { pending.count }
+    var pendingCount: Int { pending.count + pendingConversations.count }
 
     func register(requestId: String, completion: @escaping (SlackResult) -> Void) {
         pending[requestId] = completion
     }
 
+    func registerConversation(requestId: String, completion: @escaping (SlackConversationOutcome) -> Void) {
+        pendingConversations[requestId] = completion
+    }
+
     /// Deliver `result` to the request it answers; a result nobody asked for is dropped.
     func deliver(_ result: SlackResult) {
+        if let handler = pendingConversations.removeValue(forKey: result.requestId) {
+            handler(.refused(result))
+            return
+        }
         guard let handler = pending.removeValue(forKey: result.requestId) else { return }
         handler(result)
     }
+
+    /// Deliver a `slack_conversation` frame to the request it answers; one nobody asked for is dropped.
+    func deliver(_ frame: SlackConversationFrame) {
+        pendingConversations.removeValue(forKey: frame.requestId)?(.frame(frame))
+    }
+
+    /// Slack is signed out or not set up: nothing waiting for conversation content gets it any more.
+    func dropConversations() { pendingConversations = [:] }
 
     /// The request never left, or the connection dropped before it was answered: refuse it with `reason`.
     func fail(requestId: String, op: SlackOp, reason: SlackRefusal) {
@@ -523,7 +610,12 @@ final class SlackRequestRouter {
 
     func failAll(reason: SlackRefusal) {
         let all = pending
+        let conversations = pendingConversations
         pending = [:]
+        pendingConversations = [:]
         for (id, handler) in all { handler(SlackResult(requestId: id, op: .unknown, ok: false, reason: reason)) }
+        for (id, handler) in conversations {
+            handler(.refused(SlackResult(requestId: id, op: .conversation, ok: false, reason: reason)))
+        }
     }
 }
