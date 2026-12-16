@@ -4,7 +4,10 @@ Five groups, each a plain check function over file text returning a list of viol
 pass), a real-tree test, and "bites" tests that mutate the real text (or feed nothing) to prove
 the check can fail:
 
-1. ci.yml job `ios-simulator-build` keeps its identity: the required-check name, `needs`, runner.
+1. ci.yml job `ios-simulator-build` keeps its identity: the required-check name, `needs` (Kit, to share
+   one macOS slot, and `rust-fmt`, so a failed `Rust format` takes no macOS runner: the job then runs
+   on Linux and fails in its first step rather than being skipped, because a skipped required check
+   counts as passing), runner.
 2. Its steps: the generic simulator build stays, `make ios-test` follows it, every make / Xcode
    command-line step is gated on the Swift path classifier (so PRs that touch no Swift run
    nothing on the ubuntu fallback), nothing is `continue-on-error`, the failure log is uploaded.
@@ -37,7 +40,9 @@ SCHEME = os.path.join(ROOT, "iOS", "Nostromo.xcodeproj", "xcshareddata", "xcsche
 JOB = "ios-simulator-build"
 REQUIRED_NAME = "iOS simulator build"
 IOS_GATE = "needs.changes.outputs.ios == 'true'"
-IOS_RUNS_ON = "${{ needs.changes.outputs.ios == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
+IOS_RUNS_ON = (
+    "${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}"
+)
 DISPATCH_NAME_RE = re.compile(
     r"^\s*\$\{\{\s*github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*'(?P<dispatch>[^']*)'"
     r"\s*\|\|\s*'(?P<plain>[^']*)'\s*\}\}\s*$"
@@ -149,6 +154,8 @@ def check_job_identity(text):
     needs = re.findall(r"[A-Za-z0-9_-]+", _job_level(block, "needs") or "")
     if "swift-tests-kit" not in needs:
         out.append("job no longer `needs` swift-tests-kit (got %r)" % needs)
+    if "rust-fmt" not in needs:
+        out.append("job does not `need` rust-fmt, so a failed format would still take a macOS runner (got %r)" % needs)
     if _job_level(block, "runs-on") != IOS_RUNS_ON:
         out.append("runs-on is %r, expected the ubuntu-fallback expression %r"
                    % (_job_level(block, "runs-on"), IOS_RUNS_ON))
@@ -461,9 +468,21 @@ class JobIdentityBites(unittest.TestCase):
         self.assertTrue(check_job_identity(m))
 
     def test_dropped_kit_dependency(self):
-        m = _mutate(self.ci, "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
-                    "needs: [changes]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
+        m = _mutate(self.ci, "needs: [changes, rust-fmt, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
+                    "needs: [changes, rust-fmt]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
         self.assertTrue(check_job_identity(m))
+
+    def test_dropped_rust_fmt_dependency(self):
+        self.assertEqual(check_job_identity(self.ci), [])
+        m = _mutate(self.ci, "needs: [changes, rust-fmt, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')",
+                    "needs: [changes, swift-tests-kit]\n    if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('[\"all\",\"swift\",\"ios\"]')")
+        self.assertTrue(check_job_identity(m))
+
+    def test_runner_switch_without_the_rust_format_guard(self):
+        self.assertEqual(check_job_identity(self.ci), [])
+        j = self.ci.index("  ios-simulator-build:")
+        tail = _mutate(self.ci[j:], " && needs.rust-fmt.result != 'failure'", "")
+        self.assertTrue(check_job_identity(self.ci[:j] + tail))
 
     def test_runner_fixed_to_macos(self):
         j = self.ci.index("  ios-simulator-build:")
