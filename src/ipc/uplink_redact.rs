@@ -495,26 +495,29 @@ pub fn redact_for_uplink_metadata(
             queue,
             host,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => Some(ServerMsg::PerriState {
             tag: pseudonymous_tag(host_key, &tag),
             queue: queue
                 .iter()
                 .take(MAX_LIST)
-                .map(|q| crate::data::perri_queue::PrQueueItem {
-                    number: q.number,
-                    bucket: vocab(&q.bucket, BUCKETS),
-                    // The repository is pseudonymous (so two PRs with one number
-                    // in two repositories stay two items), and the size is a number.
-                    repo: pseudonymous_repo(host_key, &q.repo),
-                    changed_lines: cap64(q.changed_lines),
-                    ..Default::default()
-                })
+                .map(|q| metadata_queue_item(q, host_key))
                 .collect(),
             current: None,
             jira_site: None,
             host,
             queue_unfetched,
+            queue_hidden: queue_hidden
+                .iter()
+                .take(MAX_LIST)
+                .map(|q| metadata_queue_item(q, host_key))
+                .collect(),
+            curation: curation.map(|c| crate::data::perri_curation::QueueCuration {
+                revision: c.revision.min(MAX_COUNT),
+                counts: cap_counts(c.counts),
+            }),
         }),
         ServerMsg::SessionState { tag, state, host } => Some(ServerMsg::SessionState {
             tag: pseudonymous_tag(host_key, &tag),
@@ -818,6 +821,70 @@ pub fn redact_for_uplink_metadata(
 /// eight hex, every job ref is eight hex, every enum is in its vocabulary
 /// (or `other`), counts are bounded. Variants outside the metadata set are
 /// `false`.
+/// One queue row for a work-satellite uplink: the closed words (`group`,
+/// `reason`, `also_reviewed`, `my_last_verdict`) and the dependabot flags pass;
+/// every text field, version, package name and the reviewed head is dropped.
+fn metadata_queue_item(
+    q: &crate::data::perri_queue::PrQueueItem,
+    host_key: &[u8; 32],
+) -> crate::data::perri_queue::PrQueueItem {
+    crate::data::perri_queue::PrQueueItem {
+        number: q.number,
+        bucket: vocab(&q.bucket, BUCKETS),
+        // The repository is pseudonymous (so two PRs with one number
+        // in two repositories stay two items), and the size is a number.
+        repo: pseudonymous_repo(host_key, &q.repo),
+        changed_lines: cap64(q.changed_lines),
+        group: q.group,
+        reason: q.reason,
+        also_reviewed: q.also_reviewed,
+        my_last_verdict: q.my_last_verdict,
+        dependabot: q.dependabot.as_ref().map(|d| {
+            crate::data::perri_curation::DependabotFacts {
+                update_type: d.update_type,
+                ecosystem: d.ecosystem,
+                batch_ready: d.batch_ready,
+                has_foreign_commits: d.has_foreign_commits,
+                ..Default::default()
+            }
+        }),
+        ..Default::default()
+    }
+}
+
+fn cap_counts(c: crate::data::perri_curation::QueueCounts) -> crate::data::perri_curation::QueueCounts {
+    let cap = |n: u32| n.min(MAX_COUNT as u32);
+    crate::data::perri_curation::QueueCounts {
+        needs_you: cap(c.needs_you),
+        bumps_ready: cap(c.bumps_ready),
+        awaiting_author: cap(c.awaiting_author),
+        held: cap(c.held),
+        deferred: cap(c.deferred),
+        ignored: cap(c.ignored),
+        ci_not_ready: cap(c.ci_not_ready),
+    }
+}
+
+/// Is a queue row what [`metadata_queue_item`] makes?
+fn queue_item_shape_ok(q: &crate::data::perri_queue::PrQueueItem) -> bool {
+    in_vocab(&q.bucket, BUCKETS)
+        && q.changed_lines.is_none_or(|n| n <= MAX_COUNT)
+        && is_pseudonymous_repo(&q.repo)
+        && q.title.is_empty()
+        && q.author.is_empty()
+        && q.url.is_empty()
+        && q.head_sha.is_empty()
+        && q.tickets.is_empty()
+        && !q.new_activity
+        && !q.author_responded
+        && !q.others_reviewed
+        && !q.is_bot
+        && q.my_last_reviewed_head.is_none()
+        && q.dependabot.as_ref().is_none_or(|d| {
+            d.from_version.is_none() && d.to_version.is_none() && d.package.is_none()
+        })
+}
+
 pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
     match msg {
         ServerMsg::MotherJobs { jobs, .. } => {
@@ -831,25 +898,31 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             queue,
             current,
             jira_site,
+            queue_hidden,
+            curation,
             ..
         } => {
             is_focus_tag(tag)
                 && current.is_none()
                 && jira_site.is_none()
                 && queue.len() <= MAX_LIST
-                && queue.iter().all(|q| {
-                    in_vocab(&q.bucket, BUCKETS)
-                        && q.changed_lines.is_none_or(|n| n <= MAX_COUNT)
-                        && is_pseudonymous_repo(&q.repo)
-                        && q.title.is_empty()
-                        && q.author.is_empty()
-                        && q.url.is_empty()
-                        && q.head_sha.is_empty()
-                        && q.tickets.is_empty()
-                        && !q.new_activity
-                        && !q.author_responded
-                        && !q.others_reviewed
-                        && !q.is_bot
+                && queue.iter().all(queue_item_shape_ok)
+                && queue_hidden.len() <= MAX_LIST
+                && queue_hidden.iter().all(queue_item_shape_ok)
+                && curation.is_none_or(|c| {
+                    let k = c.counts;
+                    c.revision <= MAX_COUNT
+                        && [
+                            k.needs_you,
+                            k.bumps_ready,
+                            k.awaiting_author,
+                            k.held,
+                            k.deferred,
+                            k.ignored,
+                            k.ci_not_ready,
+                        ]
+                        .iter()
+                        .all(|n| u64::from(*n) <= MAX_COUNT)
                 })
         }
         ServerMsg::SessionState { tag, .. } | ServerMsg::SessionBridge { tag, .. } => {

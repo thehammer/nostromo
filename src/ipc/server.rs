@@ -9164,6 +9164,8 @@ mod satellite_retention_tests {
                 jira_site: None,
                 host: Some("kobe".into()),
                 queue_unfetched: false,
+                queue_hidden: vec![],
+                curation: None,
             },
         );
         apply_retention(&mut cache, jobs("kobe"));

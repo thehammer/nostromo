@@ -488,8 +488,8 @@ impl Rig {
     }
 
     /// The snapshot the queue would publish right now, from the ledger alone.
-    fn items(&self) -> Vec<PrQueueItem> {
-        render_with_suppression(&self.caches, ME, &self.suppress)
+    fn items(&mut self) -> Vec<PrQueueItem> {
+        render_with_suppression(&mut self.caches, ME, &self.suppress).visible
     }
 
     fn age(&mut self, secs: u64) {
@@ -888,9 +888,12 @@ async fn a_dependabot_pr_in_the_same_position_goes_to_the_dependabot_bucket() {
 
     let snap = rig.fetch().await;
 
-    assert_eq!(numbers(&snap.items), vec![42]);
-    assert_eq!(snap.items[0].bucket, "dependabot");
-    assert!(snap.items[0].is_bot);
+    // The title names no update, so the rule holds it: hidden, in the
+    // dependabot bucket for an older client.
+    assert!(snap.items.is_empty());
+    assert_eq!(numbers(&snap.hidden), vec![42]);
+    assert_eq!(snap.hidden[0].bucket, "dependabot");
+    assert!(snap.hidden[0].is_bot);
 }
 
 /// File patterns are not read: the rule is treated as applying to every PR.
@@ -2148,6 +2151,8 @@ async fn relay_review_then_poll(
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
@@ -2465,13 +2470,13 @@ async fn a_listed_dependabot_pr_with_an_unsettled_re_evaluation_stays_in_the_dep
     rig.approved[0].author = "dependabot[bot]".to_owned();
     rig.publish_approved().await;
     let snap = rig.fetch().await;
-    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"), "setup");
+    assert_eq!(bucket_of(&snap.hidden, 42), Some("dependabot"), "setup");
 
     rig.reviews_fail(REPO, 42).await;
     rig.bump().await;
     let snap = rig.fetch().await;
 
-    assert_eq!(bucket_of(&snap.items, 42), Some("dependabot"));
+    assert_eq!(bucket_of(&snap.hidden, 42), Some("dependabot"));
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

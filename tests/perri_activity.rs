@@ -1115,7 +1115,7 @@ async fn a_changed_updated_at_reads_activity_again() {
 /// Candidates beyond the cap keep the old rule's verdict, so they are shown.
 #[tokio::test]
 async fn one_poll_reads_activity_for_at_most_the_per_poll_cap() {
-    assert_eq!(MAX_ACTIVITY_READS_PER_POLL, 20, "the documented cap");
+    assert_eq!(MAX_ACTIVITY_READS_PER_POLL, 40, "the documented cap");
 
     let total = MAX_ACTIVITY_READS_PER_POLL as u64 + 5;
     let server = MockServer::start().await;
@@ -1153,20 +1153,21 @@ async fn one_poll_reads_activity_for_at_most_the_per_poll_cap() {
     );
 }
 
-/// Q1-6(iv): a candidate the cheap 30-second gate rejects costs nothing, and
-/// does not stop its neighbour that passes the gate from being read.
+/// Q2a: every candidate is read, but a draft and the operator's own PR cost
+/// nothing, and do not stop a neighbour from being read.
 #[tokio::test]
-async fn a_candidate_failing_the_thirty_second_gate_costs_no_activity_request() {
+async fn a_draft_and_an_own_pr_cost_no_activity_request() {
     let server = MockServer::start().await;
     let mut h = Harness::new(&server);
+    let mut draft = search_item(1, AUTHOR, "2026-06-07T12:00:00Z");
+    draft["draft"] = json!(true);
     mount_searches(
         &server,
         vec![],
         vec![],
         vec![
-            // Updated 10 seconds after the review: the review's own bump.
-            search_item(1, AUTHOR, "2026-06-07T11:00:10Z"),
-            // Updated an hour after.
+            draft,
+            search_item(3, ME, "2026-06-07T12:00:00Z"),
             search_item(2, AUTHOR, "2026-06-07T12:00:00Z"),
         ],
     )
@@ -1185,9 +1186,10 @@ async fn a_candidate_failing_the_thirty_second_gate_costs_no_activity_request() 
     let items = h.fetch().await.items;
 
     let reads = activity_requests(&server).await;
-    assert_eq!(reads.len(), 1, "only PR 2 passes the gate; got {reads:?}");
+    assert_eq!(reads.len(), 1, "only PR 2 is read; got {reads:?}");
     assert!(reads[0].contains("\"number\":2"), "{reads:?}");
     assert!(find(&items, 1).is_none(), "got {items:?}");
+    assert!(find(&items, 3).is_none(), "got {items:?}");
     assert!(find(&items, 2).is_some(), "got {items:?}");
 }
 

@@ -413,6 +413,8 @@ fn queue_frame(host: Option<&str>, queue: Vec<PrQueueItem>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 
@@ -2455,6 +2457,8 @@ fn unfetched_queue_frame(host: Option<&str>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: true,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 
@@ -3330,6 +3334,8 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             current,
             jira_site,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => ServerMsg::PerriState {
             tag,
@@ -3338,6 +3344,8 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_hidden,
+            curation,
         },
         other => panic!("{other:?}"),
     }
@@ -3351,6 +3359,8 @@ fn fetched_frame(host: Option<&str>, items: Vec<PrQueueItem>) -> ServerMsg {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     frame_of(&snapshot, host)
 }
@@ -3367,6 +3377,8 @@ fn frame_of(
             current,
             jira_site,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => ServerMsg::PerriState {
             tag,
@@ -3375,6 +3387,8 @@ fn frame_of(
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_hidden,
+            curation,
         },
         other => panic!("{other:?}"),
     }
@@ -3436,6 +3450,8 @@ fn failed_first_fetch_frame(host: Option<&str>) -> ServerMsg {
             stale: true,
             error: Some("GitHub auth check failed: connection refused".into()),
             review_rules: Default::default(),
+            hidden: vec![],
+            curation: None,
         },
         host,
     )
@@ -3486,6 +3502,8 @@ async fn a_failure_after_a_good_fetch_keeps_the_old_queue_and_is_not_unfetched()
         stale: true,
         error: Some("GitHub auth check failed: timed out".into()),
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     assert!(!flag(frame_of(&snapshot, None)));
 

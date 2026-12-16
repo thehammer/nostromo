@@ -910,10 +910,18 @@ impl PushEngine {
                 queue_unfetched: true,
                 ..
             } => false,
-            ServerMsg::PerriState { queue, host, .. } => {
+            ServerMsg::PerriState {
+                queue,
+                queue_hidden,
+                host,
+                ..
+            } => {
                 let host = self.label(host);
-                self.put_reviews(&mut st, &host, review_items(&host, &queue), now);
-                put_review_texts(&mut st, &host, &queue);
+                // Visible and hidden rows together: a row moving between
+                // groups never creates or withdraws a push.
+                let rows = review_rows(&queue, &queue_hidden);
+                self.put_reviews(&mut st, &host, review_items(&host, &rows), now);
+                put_review_texts(&mut st, &host, &rows);
                 true
             }
             ServerMsg::DecisionRequest {
@@ -1072,12 +1080,14 @@ impl PushEngine {
                     }
                     ServerMsg::PerriState {
                         queue,
+                        queue_hidden,
                         host: Some(host),
                         queue_unfetched: false,
                         ..
                     } if overwrite || !st.reviews.contains_key(&host) => {
-                        self.put_reviews(&mut st, &host, review_items(&host, &queue), now);
-                        put_review_texts(&mut st, &host, &queue);
+                        let rows = review_rows(&queue, &queue_hidden);
+                        self.put_reviews(&mut st, &host, review_items(&host, &rows), now);
+                        put_review_texts(&mut st, &host, &rows);
                     }
                     // What a lagged receiver may have missed of a session's
                     // approvals is what the retained frame says now.
@@ -1614,6 +1624,12 @@ fn put_mother_texts(st: &mut State, host: &str, jobs: &[MotherJob]) {
 }
 
 /// Replace the texts kept for `host`'s requested reviews.
+/// Every row of the queue, visible or hidden: review pushes are keyed by the
+/// PR, not by the group it sits in.
+fn review_rows(queue: &[PrQueueItem], hidden: &[PrQueueItem]) -> Vec<PrQueueItem> {
+    queue.iter().chain(hidden).cloned().collect()
+}
+
 fn put_review_texts(st: &mut State, host: &str, queue: &[PrQueueItem]) {
     st.texts
         .retain(|k, _| !matches!(k, ItemKey::Review { host: h, .. } if h == host));

@@ -1731,7 +1731,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
 
     fn start_perri(&mut self) -> nostromo::agents::PerriSources {
         let (queue_rx, queue_refresh_tx, queue_relay_tx) =
-            PerriQueueNativeSource::spawn(self.config.clone());
+            PerriQueueNativeSource::spawn(self.config.clone(), Some(self.state_root.clone()));
         // W7 — D8 backstop. The PR source serves a pin only while its focus still
         // exists, so a missed eviction cannot resurrect one. `None` until a client
         // has actually pushed a registry: an empty registry means "nobody has told

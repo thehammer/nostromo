@@ -4179,6 +4179,16 @@ pub enum ServerMsg {
         /// would otherwise push every requested review once the fetch lands).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_unfetched: bool,
+        /// Rows the curated queue keeps out of sight (waiting on the author,
+        /// held, checks not ready), each with its `group` and `reason`.
+        /// Additive: absent from an older daemon (read as none) and omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queue_hidden: Vec<PrQueueItem>,
+        /// Counts per group and the queue revision. Additive: absent from an
+        /// older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curation: Option<crate::data::perri_curation::QueueCuration>,
     },
 
     /// Broadcast snapshot of Fred's mailbox + calendar state. Re-sent whenever
@@ -7334,6 +7344,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
     }
 
@@ -7359,6 +7371,7 @@ mod tests {
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         };
         let snap = PrSnapshot {
             pr_number: Some(42),
@@ -7390,6 +7403,8 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
     }
 
@@ -7402,6 +7417,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["type"], "perri_state");
@@ -7426,6 +7443,8 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["jira_site"], "carefeed.atlassian.net");

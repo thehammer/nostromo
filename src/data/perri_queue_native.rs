@@ -108,7 +108,13 @@ use crate::{
     data::{
         dirty_file,
         github_client::GithubClient,
-        perri_activity::{fetch_activity, ActivityFacts},
+        perri_activity::{fetch_activity, ActivityFacts, MyLastVerdict},
+        perri_curation::{
+            dependabot,
+            revision::RevisionTracker,
+            rules::{curate, CandidateFacts},
+            Curated, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
+        },
         perri_pr_native::prefetch_into_cache,
         perri_queue::{CiState, PrQueueItem, PrQueueSnapshot},
         perri_queue_targeted::{
@@ -382,6 +388,8 @@ pub struct QueueCaches {
     /// versions are unchanged. Pruned to the PRs the latest approved search
     /// returned.
     pub rule_verdicts: HashMap<(String, u64), CachedVerdict>,
+    /// The curated queue's revision; persisted when built with a state root.
+    pub revision: RevisionTracker,
 }
 
 /// How long a targeted probe's verdict outlives a search that doesn't confirm
@@ -458,9 +466,10 @@ pub struct Candidate {
     /// Empty until a CI read resolves it.
     pub head_sha: String,
     pub ci_state: CiState,
-    /// The CI drop filter — a GitHub Actions run concluded `failure`, or the
-    /// PR turned out to be closed/merged.
-    pub actions_failed: bool,
+    /// The PR turned out to be closed or merged: the one thing that still drops
+    /// a row.  Failing checks no longer do; they place the row in
+    /// `ci_not_ready` (see [`curate`]).
+    pub closed_or_merged: bool,
     /// Seen in `review-requested:@me` (bucket 1).
     pub in_requested: bool,
     /// Seen in `review:required` (bucket 2).
@@ -540,7 +549,7 @@ impl Candidate {
                 updated_at: item.updated_at.clone(),
                 head_sha: String::new(),
                 ci_state: CiState::Unknown,
-                actions_failed: false,
+                closed_or_merged: false,
                 in_requested: false,
                 in_needs_review: false,
                 my_review: None,
@@ -556,45 +565,78 @@ impl Candidate {
     }
 }
 
-/// The bucket verdict for a ledger entry: `(bucket, new_activity)`, or `None`
-/// if the PR doesn't belong in the snapshot on its own merits.
+/// The legacy `bucket` an older client reads, for a row the curated rules
+/// placed.  Never `None`: curation decides presence, this only names the bucket.
+fn legacy_bucket(c: &Candidate) -> &'static str {
+    let asked_changes = c
+        .my_review
+        .as_ref()
+        .is_some_and(|(state, _)| state == "CHANGES_REQUESTED");
+    let responded = asked_changes
+        && match c.fresh_activity() {
+            Some(facts) => facts.author_responded,
+            None => has_new_activity(
+                c.my_review.as_ref().and_then(|(_, at)| at.as_deref()),
+                c.updated_at.as_deref(),
+            ),
+        };
+    if c.is_bot && (c.in_requested || c.in_needs_review || c.rule_review || responded) {
+        "dependabot"
+    } else if c.in_requested {
+        "requested"
+    } else if c.in_needs_review || c.rule_review {
+        "needs_review"
+    } else if responded {
+        "changes_req"
+    } else if c.is_bot {
+        "dependabot"
+    } else {
+        "needs_review"
+    }
+}
+
+/// The curated verdict for a ledger entry: its group, reason and whether
+/// another reviewer weighed in, or `None` when the PR is absent from the
+/// queue on its own merits (closed, draft, own, approved at this head).
 ///
 /// This is everything [`classify`] decides *except* approval suppression, which
-/// is time-dependent and therefore separable.  The order of the checks is the
-/// behaviour; changing it changes the queue.
-pub fn classify_bucket(c: &Candidate, me: &str) -> Option<(&'static str, bool)> {
-    // 1. Drafts and our own PRs are never ours to review (`is_filtered`).
-    //    Bots are deliberately *not* excluded here — they get their own bucket.
-    if c.draft || c.author == me {
-        return None;
-    }
-
-    // 2. The CI drop filter.
-    if c.actions_failed {
-        return None;
-    }
-
-    // 3. Bucket precedence.  `qualifies_b3` is the bucket-3 gate: we asked for
-    //    changes and the author has since responded.
-    let qualifies_b3 = c.my_review.as_ref().is_some_and(|(state, submitted_at)| {
-        state == "CHANGES_REQUESTED"
-            && match c.fresh_activity() {
-                Some(facts) => facts.author_responded,
-                // No facts: unknown is shown.
-                None => has_new_activity(submitted_at.as_deref(), c.updated_at.as_deref()),
-            }
-    });
-    if c.is_bot && (c.in_requested || c.in_needs_review || c.rule_review || qualifies_b3) {
-        Some(("dependabot", false))
-    } else if c.in_requested {
-        Some(("requested", false))
-    } else if c.in_needs_review || c.rule_review {
-        Some(("needs_review", false))
-    } else if qualifies_b3 {
-        Some(("changes_req", true))
-    } else {
-        None
-    }
+/// is time-dependent and therefore separable.  Both the full poll and the
+/// targeted path go through here, so they cannot disagree.
+pub fn curate_candidate(c: &Candidate, me: &str, my_teams: &[String]) -> Option<Curated> {
+    let my_review = c
+        .my_review
+        .as_ref()
+        .map(|(state, at)| (state.as_str(), at.as_deref()));
+    // The coarse rule runs off the newest review's time: the facts' if there
+    // are any (they know the newest), else the reviews API's.
+    let reviewed_at = c
+        .activity
+        .as_ref()
+        .and_then(|a| a.my_last_review.as_ref())
+        .map(|r| r.submitted_at.as_str())
+        .filter(|t| !t.is_empty())
+        .or_else(|| c.my_review.as_ref().and_then(|(_, at)| at.as_deref()));
+    let coarse_author_responded = reviewed_at
+        .is_some_and(|at| has_new_activity(Some(at), c.updated_at.as_deref()));
+    curate(
+        &CandidateFacts {
+            author: &c.author,
+            title: &c.title,
+            head_ref: &c.head_ref,
+            head_sha: &c.head_sha,
+            draft: c.draft,
+            closed_or_merged: c.closed_or_merged,
+            ci_state: c.ci_state,
+            requested: c.in_requested,
+            listed: c.in_needs_review || c.rule_review,
+            my_review,
+            activity: c.activity.as_ref(),
+            coarse_author_responded,
+            facts_stale: c.activity.is_some() && c.fresh_activity().is_none(),
+        },
+        me,
+        my_teams,
+    )
 }
 
 /// Render one ledger entry into a queue item, or `None` if it doesn't belong in
@@ -602,20 +644,27 @@ pub fn classify_bucket(c: &Candidate, me: &str) -> Option<(&'static str, bool)> 
 pub fn classify(
     c: &Candidate,
     me: &str,
+    my_teams: &[String],
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
 ) -> Option<PrQueueItem> {
-    let (bucket, _) = classify_bucket(c, me)?;
-    // Without facts only a `changes_req` row has "responded" (the coarse rule
-    // put it there).
-    // Outside `changes_req` (and a bot PR we asked changes on) nothing
-    // "responded": facts carried between polls can sit on a row that moved to
-    // `requested`.
+    let curated = curate_candidate(c, me, my_teams)?;
+
+    // Approval suppression, applied last.  An unresolved (empty) head_sha never
+    // matches a recorded entry.
+    if suppress.is_suppressed(&c.repo, c.number, &c.head_sha, now_secs) {
+        return None;
+    }
+
+    let bucket = legacy_bucket(c);
     let asked_changes = c
         .my_review
         .as_ref()
         .is_some_and(|(state, _)| state == "CHANGES_REQUESTED");
+    // Outside `changes_req` (and a bot PR we asked changes on) nothing
+    // "responded": facts carried between polls can sit on a row that moved to
+    // `requested`.
     let author_responded = (bucket == "changes_req" || (bucket == "dependabot" && asked_changes))
         && match c.fresh_activity() {
             Some(facts) => facts.author_responded,
@@ -623,11 +672,33 @@ pub fn classify(
         };
     let others_reviewed = c.fresh_activity().is_some_and(|f| f.others_reviewed);
 
-    // Approval suppression, applied last.  An unresolved (empty) head_sha never
-    // matches a recorded entry.
-    if suppress.is_suppressed(&c.repo, c.number, &c.head_sha, now_secs) {
-        return None;
-    }
+    let (my_last_verdict, my_last_reviewed_head) = match &c.activity {
+        Some(f) => (
+            Some(wire_verdict(f.my_last_verdict)),
+            Some(f.my_last_reviewed_head.clone()).filter(|h| !h.is_empty()),
+        ),
+        None => (
+            c.my_review.as_ref().map(|(state, _)| {
+                wire_verdict(match state.as_str() {
+                    "APPROVED" => MyLastVerdict::Approved,
+                    "CHANGES_REQUESTED" => MyLastVerdict::ChangesRequested,
+                    "COMMENTED" => MyLastVerdict::Commented,
+                    _ => MyLastVerdict::None,
+                })
+            }),
+            None,
+        ),
+    };
+
+    let dependabot = dependabot::is_dependabot(&c.author).then(|| {
+        let mut d = dependabot::facts(
+            &c.title,
+            &c.head_ref,
+            c.activity.as_ref().and_then(|a| a.foreign_commits),
+        );
+        d.batch_ready = curated.group == QueueGroup::BumpsReady;
+        d
+    });
 
     Some(PrQueueItem {
         repo: c.repo.clone(),
@@ -644,7 +715,22 @@ pub fn classify(
         is_bot: c.is_bot,
         tickets: scope.resolve(&c.title, &c.head_ref, &c.body_keys),
         changed_lines: c.changed_lines,
+        group: Some(curated.group),
+        reason: Some(curated.reason),
+        also_reviewed: Some(curated.also_reviewed),
+        my_last_verdict,
+        my_last_reviewed_head,
+        dependabot,
     })
+}
+
+fn wire_verdict(v: MyLastVerdict) -> MyVerdict {
+    match v {
+        MyLastVerdict::Approved => MyVerdict::Approved,
+        MyLastVerdict::ChangesRequested => MyVerdict::ChangesRequested,
+        MyLastVerdict::Commented => MyVerdict::Commented,
+        MyLastVerdict::Dismissed | MyLastVerdict::None => MyVerdict::None,
+    }
 }
 
 /// What one bucket-3 probe learned about a PR, folded back into the ledger
@@ -655,19 +741,27 @@ struct B3Outcome {
     /// Our last review on the PR, when the probe resolved one (from the cache
     /// or from the API).
     my_review: Option<(String, Option<String>)>,
-    /// `(ci_state, actions_failed, head_sha)` — present only when the probe got
-    /// far enough to read CI.
+    /// `(ci_state, closed_or_merged, head_sha)`; present only when the probe
+    /// got far enough to read CI.
     ci: Option<(CiState, bool, String)>,
     /// A review-state cache entry to write back, when the API was called.
     new_cache_entry: Option<(String, Option<String>)>,
-    /// Write `activity` (and its `updated_at` stamp) onto the candidate.
-    /// `false` leaves the previous facts as they are.
-    set_activity: bool,
-    activity: Option<(ActivityFacts, String)>,
 }
 
-/// Activity reads one poll may spend; the rest keep their previous facts.
-pub const MAX_ACTIVITY_READS_PER_POLL: usize = 20;
+/// Activity reads one poll may spend, oldest-changed first; the rest keep
+/// their previous facts.
+pub const MAX_ACTIVITY_READS_PER_POLL: usize = 40;
+
+/// The curated queue as one render produced it.
+#[derive(Debug, Default)]
+pub struct Rendered {
+    /// `needs_you` then `bumps_ready`, each in ledger order.
+    pub visible: Vec<PrQueueItem>,
+    /// `awaiting_author`, `held`, `ci_not_ready` (and, from the manual states,
+    /// `deferred` and `ignored`), in that order.
+    pub hidden: Vec<PrQueueItem>,
+    pub curation: QueueCuration,
+}
 
 /// Render the ledger with the live suppression store: prune expired entries
 /// (persisting if anything went), then render.
@@ -676,11 +770,12 @@ pub const MAX_ACTIVITY_READS_PER_POLL: usize = 20;
 /// a suppression the full fetch would have pruned, or hide a PR the full fetch
 /// would have shown.  One lock acquisition covers the prune and the render.
 pub fn render_with_suppression(
-    caches: &QueueCaches,
+    caches: &mut QueueCaches,
     me: &str,
     suppress: &Arc<Mutex<SuppressStore>>,
-) -> Vec<PrQueueItem> {
+) -> Rendered {
     let now = unix_now_secs();
+    let teams = caches.review_rules.my_team_ids(me);
     let mut store = suppress.lock().unwrap();
     if store.prune(now) {
         store.save();
@@ -689,30 +784,70 @@ pub fn render_with_suppression(
         .candidates
         .values()
         .filter(|c| {
-            classify_bucket(c, me).is_some()
+            curate_candidate(c, me, &teams).is_some()
                 && store.is_suppressed(&c.repo, c.number, &c.head_sha, now)
         })
         .count();
     if suppressed > 0 {
         debug!("perri suppress: hid {suppressed} just-approved PR(s) from snapshot");
     }
-    render_items(&caches.candidates, me, &store, now, &caches.ticket_scope)
+    let (visible, hidden, counts) = render_items(
+        &caches.candidates,
+        me,
+        &teams,
+        &store,
+        now,
+        &caches.ticket_scope,
+    );
+    let revision = caches.revision.observe(visible.iter().chain(&hidden), &counts);
+    Rendered {
+        visible,
+        hidden,
+        curation: QueueCuration { revision, counts },
+    }
 }
 
-/// Render the whole ledger, in insertion order, into the snapshot's item list.
+/// Render the whole ledger, in insertion order, into the visible and hidden
+/// item lists and the per-group counts.  An approved-at-head row is in
+/// neither.
 pub fn render_items(
     candidates: &HashMap<(String, u64), Candidate>,
     me: &str,
+    my_teams: &[String],
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
-) -> Vec<PrQueueItem> {
+) -> (Vec<PrQueueItem>, Vec<PrQueueItem>, QueueCounts) {
     let mut ordered: Vec<&Candidate> = candidates.values().collect();
     ordered.sort_by_key(|c| c.seq);
-    ordered
+    let items: Vec<PrQueueItem> = ordered
         .into_iter()
-        .filter_map(|c| classify(c, me, suppress, now_secs, scope))
-        .collect()
+        .filter_map(|c| classify(c, me, my_teams, suppress, now_secs, scope))
+        .collect();
+
+    let mut counts = QueueCounts::default();
+    for i in &items {
+        counts.add(i.group.unwrap_or_default());
+    }
+    let in_group = |i: &PrQueueItem, g: QueueGroup| i.group.unwrap_or_default() == g;
+    let pick = |groups: &[QueueGroup]| -> Vec<PrQueueItem> {
+        groups
+            .iter()
+            .flat_map(|g| items.iter().filter(move |i| in_group(i, *g)))
+            .cloned()
+            .collect()
+    };
+    // A group a client cannot place (`Unknown`) is shown with the rows that
+    // need the operator.
+    let visible = pick(&[QueueGroup::NeedsYou, QueueGroup::Unknown, QueueGroup::BumpsReady]);
+    let hidden = pick(&[
+        QueueGroup::AwaitingAuthor,
+        QueueGroup::Held,
+        QueueGroup::CiNotReady,
+        QueueGroup::Deferred,
+        QueueGroup::Ignored,
+    ]);
+    (visible, hidden, counts)
 }
 
 // ── Source ────────────────────────────────────────────────────────────────────
@@ -721,6 +856,8 @@ pub struct PerriQueueNativeSource {
     config: Config,
     /// Jira site and project list for ticket detection; no site by default.
     ticket_scope: TicketScope,
+    /// Where the queue revision is persisted; `None` keeps it in memory.
+    state_root: Option<std::path::PathBuf>,
 }
 
 impl PerriQueueNativeSource {
@@ -730,7 +867,15 @@ impl PerriQueueNativeSource {
         Self {
             config,
             ticket_scope: TicketScope::default(),
+            state_root: None,
         }
+    }
+
+    /// Persist the queue revision under `state_root` (the daemon's state
+    /// directory, where the verdict store lives).
+    pub fn with_state_root(mut self, state_root: std::path::PathBuf) -> Self {
+        self.state_root = Some(state_root);
+        self
     }
 
     /// Spawn the data source.
@@ -746,6 +891,7 @@ impl PerriQueueNativeSource {
     /// refresh.  See the module docs.
     pub fn spawn(
         config: Config,
+        state_root: Option<std::path::PathBuf>,
     ) -> (
         watch::Receiver<Option<PrQueueSnapshot>>,
         mpsc::UnboundedSender<()>,
@@ -786,6 +932,7 @@ impl PerriQueueNativeSource {
             let source = PerriQueueNativeSource {
                 config,
                 ticket_scope,
+                state_root,
             };
             source
                 .run(
@@ -826,6 +973,11 @@ impl PerriQueueNativeSource {
         // All cross-cycle mutable queue state lives here (see `QueueCaches`).
         let mut caches = QueueCaches {
             ticket_scope: self.ticket_scope.clone(),
+            revision: self
+                .state_root
+                .as_deref()
+                .map(RevisionTracker::load)
+                .unwrap_or_default(),
             ..Default::default()
         };
         // Dedup / ordering / audit bookkeeping for the targeted path.
@@ -1031,13 +1183,16 @@ impl PerriQueueNativeSource {
         }
 
         if changed {
+            let rendered = render_with_suppression(caches, me_login, suppress);
             let snap = PrQueueSnapshot {
                 generated_at: Some(Utc::now()),
-                items: render_with_suppression(caches, me_login, suppress),
+                items: rendered.visible,
                 stale: false,
                 error: None,
                 // A targeted update reads nothing the fact describes; keep it.
                 review_rules: current.review_rules.clone(),
+                hidden: rendered.hidden,
+                curation: Some(rendered.curation),
             };
             self.publish_snapshot(
                 tx,
@@ -1068,7 +1223,12 @@ impl PerriQueueNativeSource {
         let Some(prev) = prev.as_ref().filter(|p| !p.stale && p.error.is_none()) else {
             return;
         };
-        for d in diff_snapshots(&prev.items, &fresh.items, audit_set) {
+        // Visible and hidden rows together: a row moving between groups is a
+        // `group` divergence, not a presence one.
+        let all = |s: &PrQueueSnapshot| -> Vec<PrQueueItem> {
+            s.items.iter().chain(&s.hidden).cloned().collect()
+        };
+        for d in diff_snapshots(&all(prev), &all(fresh), audit_set) {
             let last = tstate.last_event.get(&(d.repo.clone(), d.number));
             warn!(
                 repo = %d.repo,
@@ -1306,11 +1466,11 @@ impl PerriQueueNativeSource {
         for (key, ci_state, failed, head_sha) in futures::future::join_all(b12_futures).await {
             if let Some(c) = caches.candidates.get_mut(&key) {
                 c.ci_state = ci_state;
-                c.actions_failed = failed;
+                c.closed_or_merged = is_closed_marker(failed, &head_sha);
                 c.head_sha = head_sha;
                 c.head_ref = cached_head_ref(&endpoint_body_cache, &key.0, key.1);
                 c.changed_lines = cached_changed_lines(&endpoint_body_cache, &key.0, key.1);
-                if !failed {
+                if !c.closed_or_merged {
                     known_urls.insert(c.url.clone());
                     b12_survivors += 1;
                 }
@@ -1345,10 +1505,10 @@ impl PerriQueueNativeSource {
                 .retain(|sha, _| current_shas.contains(sha));
         }
 
-        // ── Bucket 3: changes_req with new_activity ───────────────────────────
-        // For each reviewed-by-me PR not already in b1/b2:
-        //   - fetch our last review state via the reviews API
-        //   - include only if state == CHANGES_REQUESTED and updated_at > submitted_at + 30s
+        // ── Bucket 3: PRs I reviewed that buckets 1 & 2 don't cover ──────────
+        // For each reviewed-by-me PR not already in b1/b2: our last review
+        // state (reviews API, cached) and CI.  The activity facts are read for
+        // every candidate in one budgeted pass below.
         //
         // Every reviewed PR is recorded in the ledger first, including the ones
         // that don't qualify for a review lookup — the ledger is the record of
@@ -1371,9 +1531,6 @@ impl PerriQueueNativeSource {
         // For each candidate, snapshot the cache state synchronously before spawning
         // futures.  The futures run concurrently via join_all and cannot hold &mut refs
         // to the caches, so we hand each future its own pre-computed Option.
-        let activity_budget = Arc::new(std::sync::atomic::AtomicUsize::new(
-            MAX_ACTIVITY_READS_PER_POLL,
-        ));
         let b3_futures: Vec<_> = b3_candidates
             .into_iter()
             .map(|item| {
@@ -1389,28 +1546,19 @@ impl PerriQueueNativeSource {
                     &caches.review_state_cache,
                 );
 
-                // Facts valid at this `updated_at` need no read.
-                let cached_activity = caches.candidates.get(&key).and_then(|c| {
-                    (c.activity_updated_at.is_some()
-                        && c.activity_updated_at.as_deref() == item.updated_at.as_deref())
-                    .then(|| c.activity.clone())
-                    .flatten()
-                });
-
-                let activity_budget = Arc::clone(&activity_budget);
                 let head_sha_cache = Arc::clone(&head_sha_cache);
                 let ci_state_cache = Arc::clone(&ci_state_cache);
                 let endpoint_etags = Arc::clone(&endpoint_etags);
                 let endpoint_body_cache = Arc::clone(&endpoint_body_cache);
                 async move {
-                    let (state, submitted_at, new_cache_entry) = match cached {
+                    let (my_review, new_cache_entry) = match cached {
                         Some((s, sub)) => {
                             debug!(
                                 repo = %repo,
                                 number = item.number,
                                 "bucket-3 review-state cache hit — skipping get_our_last_review"
                             );
-                            (s, sub, None)
+                            (Some((s, sub)), None)
                         }
                         None => match get_our_last_review(
                             &client,
@@ -1424,68 +1572,13 @@ impl PerriQueueNativeSource {
                         {
                             Some((s, sub)) => {
                                 let entry = Some((s.clone(), sub.clone()));
-                                (s, sub, entry)
+                                (Some((s, sub)), entry)
                             }
-                            // No review of ours to speak of — nothing learned.
-                            None => {
-                                return B3Outcome {
-                                    key,
-                                    ..Default::default()
-                                }
-                            }
+                            None => (None, None),
                         },
                     };
 
-                    let my_review = Some((state.clone(), submitted_at.clone()));
-                    let unresolved = B3Outcome {
-                        key: key.clone(),
-                        my_review: my_review.clone(),
-                        ci: None,
-                        new_cache_entry: new_cache_entry.clone(),
-                        // Facts about activity after a review that is no
-                        // longer the gate's subject must not linger.
-                        set_activity: true,
-                        activity: None,
-                    };
-
-                    if state != "CHANGES_REQUESTED" {
-                        return unresolved;
-                    }
-
-                    // Only read CI once the author has actually responded since
-                    // our review (30s grace window to avoid self-triggering on
-                    // our own submission).  Skipping the read is the point: a
-                    // gate-failing candidate must cost zero GitHub requests.
-                    if !has_new_activity(submitted_at.as_deref(), item.updated_at.as_deref()) {
-                        return unresolved;
-                    }
-
-                    // The activity read: once per changed `updated_at`, within the
-                    // poll's budget.  A failed or skipped read clears the facts
-                    // (older ones may say "no"), so the coarse rule shows the row.
-                    let (set_activity, activity) = match (cached_activity, &item.updated_at) {
-                        (Some(_), _) => (false, None),
-                        (None, None) => (true, None),
-                        (None, Some(stamp)) => {
-                            let allowed = activity_budget
-                                .try_update(
-                                    std::sync::atomic::Ordering::SeqCst,
-                                    std::sync::atomic::Ordering::SeqCst,
-                                    |n| n.checked_sub(1),
-                                )
-                                .is_ok();
-                            if allowed {
-                                match fetch_activity(&client, &repo, item.number, &me).await {
-                                    Some(facts) => (true, Some((facts, stamp.clone()))),
-                                    None => (true, None),
-                                }
-                            } else {
-                                (true, None)
-                            }
-                        }
-                    };
-
-                    let (ci_state, failed, head_sha) = ci_state_cached(
+                    let (ci_state, closed, head_sha) = ci_state_cached(
                         &client,
                         &repo,
                         item.number,
@@ -1499,10 +1592,8 @@ impl PerriQueueNativeSource {
                     B3Outcome {
                         key,
                         my_review,
-                        ci: Some((ci_state, failed, head_sha)),
+                        ci: Some((ci_state, is_closed_marker(closed, &head_sha), head_sha)),
                         new_cache_entry,
-                        set_activity,
-                        activity,
                     }
                 }
             })
@@ -1520,27 +1611,17 @@ impl PerriQueueNativeSource {
             if let Some(review) = outcome.my_review {
                 c.my_review = Some(review);
             }
-            if outcome.set_activity {
-                match outcome.activity {
-                    Some((facts, stamp)) => {
-                        c.activity = Some(facts);
-                        c.activity_updated_at = Some(stamp);
-                    }
-                    None => {
-                        c.activity = None;
-                        c.activity_updated_at = None;
-                    }
-                }
-            }
-            if let Some((ci_state, failed, head_sha)) = outcome.ci {
+            if let Some((ci_state, closed, head_sha)) = outcome.ci {
                 c.ci_state = ci_state;
-                c.actions_failed = failed;
+                c.closed_or_merged = closed;
                 c.head_sha = head_sha;
                 c.head_ref = cached_head_ref(&endpoint_body_cache, &outcome.key.0, outcome.key.1);
                 c.changed_lines =
                     cached_changed_lines(&endpoint_body_cache, &outcome.key.0, outcome.key.1);
             }
         }
+
+        read_activity_facts(client, me, caches).await;
 
         // Record latest updated_at for every reviewed PR so future cycles can skip
         // unchanged ones (including PRs that fell into b1/b2 this cycle).
@@ -1561,14 +1642,16 @@ impl PerriQueueNativeSource {
         // entries is a side effect that rides along.  A PR whose current
         // head_sha exactly matches a live suppression entry is hidden — PRs with
         // an empty head_sha (unresolved) never match (is_suppressed() guards it).
-        let items = render_with_suppression(caches, me, suppress);
+        let rendered = render_with_suppression(caches, me, suppress);
 
         Ok(PrQueueSnapshot {
             generated_at: Some(Utc::now()),
-            items,
+            items: rendered.visible,
             stale: false,
             error: None,
             review_rules: caches.review_rules.fact(unix_now_secs()),
+            hidden: rendered.hidden,
+            curation: Some(rendered.curation),
         })
     }
 
@@ -1635,6 +1718,65 @@ impl PerriQueueNativeSource {
     fn build_client(&self) -> Result<GithubClient> {
         let hosts_path = self.config.github_token_path.as_deref();
         GithubClient::new(hosts_path)
+    }
+}
+
+/// `ci_state_cached` reports a closed or merged PR as `(Unknown, true, "")`:
+/// the filter flag set with no head to go with it.  A failed Actions run has
+/// a head.  (Failing checks no longer drop a row; they only change its group.)
+fn is_closed_marker(filter_flag: bool, head_sha: &str) -> bool {
+    filter_flag && head_sha.is_empty()
+}
+
+/// Read activity facts for the candidates whose facts are missing or older than
+/// their `updated_at`: at most [`MAX_ACTIVITY_READS_PER_POLL`], never-read
+/// first and then the longest-unchanged, concurrently.  A draft, a PR of the
+/// operator's own and a closed PR cost nothing.  A read that fails or is over
+/// budget leaves the previous facts in place.
+async fn read_activity_facts(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
+    let mut targets: Vec<(Option<String>, String, (String, u64), bool, String)> = caches
+        .candidates
+        .iter()
+        .filter(|(_, c)| !c.draft && !c.closed_or_merged && c.author != me)
+        .filter_map(|(key, c)| {
+            let stamp = c.updated_at.clone()?;
+            (c.activity_updated_at.as_deref() != Some(stamp.as_str())).then(|| {
+                (
+                    c.activity_updated_at.clone(),
+                    stamp,
+                    key.clone(),
+                    c.is_bot,
+                    c.author.clone(),
+                )
+            })
+        })
+        .collect();
+    targets.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    targets.truncate(MAX_ACTIVITY_READS_PER_POLL);
+
+    let reads = targets.into_iter().map(|(_, stamp, key, bot, _)| {
+        let client = client.clone();
+        let me = me.to_owned();
+        async move {
+            let facts = fetch_activity(&client, &key.0, key.1, &me, bot).await;
+            (key, stamp, facts)
+        }
+    });
+    for (key, stamp, facts) in futures::future::join_all(reads).await {
+        let (Some(facts), Some(c)) = (facts, caches.candidates.get_mut(&key)) else {
+            continue;
+        };
+        if facts.closed_or_merged {
+            c.closed_or_merged = true;
+        }
+        if facts.is_draft {
+            c.draft = true;
+        }
+        if c.head_ref.is_empty() {
+            c.head_ref = facts.head_ref.clone();
+        }
+        c.activity = Some(facts);
+        c.activity_updated_at = Some(stamp);
     }
 }
 
@@ -2056,7 +2198,8 @@ async fn fetch_approved(
 struct RuleEval {
     rule_review: bool,
     head_sha: String,
-    /// `(ci_state, actions_failed)`, read only when the PR is to be listed.
+    /// `(ci_state, actions_failed)`, read only when the PR is to be listed;
+    /// only the first is used.
     ci: Option<(CiState, bool)>,
     /// The rules and membership entries this verdict was judged from.
     sources: SourceStamp,
@@ -2274,13 +2417,13 @@ fn record_rule_candidate(
     );
     c.rule_review = true;
     c.ci_state = ci.0;
-    c.actions_failed = ci.1;
+    // The rule path only evaluates open PRs, and a failing run no longer drops
+    // a row: it places it in `ci_not_ready`.
+    c.closed_or_merged = false;
     c.head_sha = head_sha.to_owned();
     c.head_ref = head_ref;
     c.changed_lines = changed_lines;
-    if !ci.1 {
-        known_urls.insert(c.url.clone());
-    }
+    known_urls.insert(c.url.clone());
 }
 
 /// The rule pass: settle every approved PR the other buckets did not record.
@@ -3810,7 +3953,7 @@ mod tests {
             "the PR detail is read once: {a:?}"
         );
         assert!(
-            a.iter().all(|p| !p.ends_with("/files") && p != "/graphql"),
+            a.iter().all(|p| !p.ends_with("/files")),
             "{a:?}"
         );
     }
@@ -3958,12 +4101,11 @@ mod tests {
 
         let snap = run_fetch(&source, suppress).await;
 
-        assert_eq!(
-            snap.items.len(),
-            1,
-            "dependabot PR should appear in snapshot"
-        );
-        let item = &snap.items[0];
+        // Its title names no update, so it is held by rule: hidden, still in
+        // the snapshot.
+        let all: Vec<_> = snap.items.iter().chain(&snap.hidden).collect();
+        assert_eq!(all.len(), 1, "dependabot PR should appear in snapshot");
+        let item = all[0];
         assert_eq!(item.number, 100);
         assert_eq!(
             item.bucket, "dependabot",

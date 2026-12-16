@@ -20,14 +20,20 @@ use crate::mcp::state::McpSharedState;
 
 /// Handle `perri.list_pr_queue()`.
 ///
-/// Returns the items array from the live `PrQueueSnapshot`, or `[]` when no
-/// snapshot is available yet.  Fields match `PrQueueItem` field-for-field.
+/// Returns the items array from the live `PrQueueSnapshot` (the rows that need
+/// the operator, then the hidden ones), or `[]` when no snapshot is available
+/// yet.  Fields match `PrQueueItem` field-for-field; each row carries its
+/// `group`.  Interim: every row is returned as before; the curated default
+/// comes with the MCP slice.
 pub fn list_pr_queue(state: &McpSharedState) -> Value {
     state
         .perri_queue_rx
         .borrow()
         .as_ref()
-        .map(|s| serde_json::to_value(&s.items).unwrap_or(Value::Array(vec![])))
+        .map(|s| {
+            let rows: Vec<_> = s.items.iter().chain(&s.hidden).collect();
+            serde_json::to_value(rows).unwrap_or(Value::Array(vec![]))
+        })
         .unwrap_or(Value::Array(vec![]))
 }
 

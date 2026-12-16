@@ -43,6 +43,8 @@ pub fn build_perri_state(
         // a failure before the first fetch (client init, auth check, first
         // search) has none, and its empty queue is "unknown", not "nothing".
         queue_unfetched: queue_snap.is_none_or(|s| s.generated_at.is_none()),
+        queue_hidden: queue_snap.map(|s| s.hidden.clone()).unwrap_or_default(),
+        curation: queue_snap.and_then(|s| s.curation),
     }
 }
 
@@ -194,10 +196,13 @@ mod tests {
                 is_bot: false,
                 tickets: vec![],
                 changed_lines: None,
+                ..Default::default()
             }],
             stale: false,
             error: None,
             review_rules: Default::default(),
+            hidden: vec![],
+            curation: None,
         }
     }
 
@@ -386,6 +391,8 @@ mod tests {
             stale: false,
             error: None,
             review_rules: Default::default(),
+            hidden: vec![],
+            curation: None,
         };
         assert!(!flag(build_perri_state("perri", Some(&empty), None, None)));
     }

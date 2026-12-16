@@ -470,6 +470,8 @@ fn queue_frame(host: &str) -> ServerMsg {
         jira_site: None,
         host: Some(host.to_string()),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 

@@ -112,8 +112,14 @@ impl Harness {
     }
 
     /// The snapshot the queue would publish right now, from the ledger alone.
-    fn items(&self) -> Vec<PrQueueItem> {
-        render_with_suppression(&self.caches, ME, &self.suppress)
+    fn items(&mut self) -> Vec<PrQueueItem> {
+        render_with_suppression(&mut self.caches, ME, &self.suppress).visible
+    }
+
+    /// Visible and hidden rows.
+    fn all_items(&mut self) -> Vec<PrQueueItem> {
+        let r = render_with_suppression(&mut self.caches, ME, &self.suppress);
+        r.visible.into_iter().chain(r.hidden).collect()
     }
 
     fn candidate(&self, number: u64) -> Option<&Candidate> {
@@ -233,7 +239,7 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         updated_at: Some("2026-06-07T12:00:00Z".to_owned()),
         head_sha: head_sha.to_owned(),
         ci_state: CiState::Success,
-        actions_failed: false,
+        closed_or_merged: false,
         in_requested: false,
         in_needs_review: true,
         my_review: None,
@@ -715,6 +721,7 @@ fn item(number: u64, bucket: &str, ci: CiState, sha: &str, new_activity: bool) -
         is_bot: false,
         tickets: vec![],
         changed_lines: None,
+        ..Default::default()
     }
 }
 
@@ -1142,7 +1149,6 @@ async fn ci_completed_restores_candidate_hidden_only_by_red_ci() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-42");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty(), "starts hidden by the CI filter");
 
@@ -1177,7 +1183,6 @@ async fn ci_read_failure_defers_and_does_not_unhide_a_red_ci_pr() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-42");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty(), "starts hidden by the CI filter");
 
@@ -1198,10 +1203,6 @@ async fn ci_read_failure_defers_and_does_not_unhide_a_red_ci_pr() {
         h.candidate(42).unwrap().ci_state,
         CiState::Failure,
         "the red verdict must stand"
-    );
-    assert!(
-        h.candidate(42).unwrap().actions_failed,
-        "the Actions-failure flag must stand"
     );
     assert!(
         h.items().is_empty(),
@@ -1375,7 +1376,8 @@ async fn review_requested_for_me_routes_a_bot_pr_to_the_dependabot_bucket() {
     h.apply(&ev("pr.review_requested").num(100).reviewer(ME))
         .await;
 
-    let items = h.items();
+    // A title that names no update is held by rule, so the row is hidden.
+    let items = h.all_items();
     assert_eq!(items.len(), 1, "got {items:?}");
     assert_eq!(items[0].bucket, "dependabot");
     assert!(items[0].is_bot);
@@ -1509,7 +1511,6 @@ async fn synchronize_restores_candidate_that_only_red_ci_had_hidden() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-old");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty());
 
@@ -1935,6 +1936,7 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
         author_responded: true,
         others_reviewed: true,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:01:30Z".to_owned());
     seed(&mut h.caches, earlier);
@@ -2014,6 +2016,7 @@ async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts
         author_responded: true,
         others_reviewed: false,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
     earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
@@ -2074,6 +2077,7 @@ async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drop
         author_responded: true,
         others_reviewed: false,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
     earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
@@ -2330,6 +2334,8 @@ async fn targeted_publish_writes_queue_cache_and_bumps_generated_at() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     h.source
         .publish_snapshot(&tx, &h.client, snap, PrefetchScope::NewlyTopThree(&[]));
@@ -2778,6 +2784,8 @@ async fn divergence_warn_fires_on_disagreement() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Success, "sha-42", true)],
@@ -2850,6 +2858,8 @@ async fn divergence_audit_issues_no_github_request() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Failure, "other", true)],
@@ -2876,6 +2886,8 @@ async fn divergence_audit_stays_quiet_without_a_trustworthy_baseline() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let stale_prev = PrQueueSnapshot {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],
