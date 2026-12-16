@@ -28,6 +28,7 @@ fn base<'a>() -> CandidateFacts<'a> {
         facts_stale: false,
         foreign_commits: None,
         held_target: None,
+        reviewed_by_me: false,
     }
 }
 

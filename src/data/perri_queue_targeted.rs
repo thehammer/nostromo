@@ -804,6 +804,11 @@ pub(crate) fn upsert_from_probe(
         activity_updated_at = Some(probed.updated_at.clone());
     }
 
+    // A probe cannot see the reviewed-by search; the last poll's answer stands.
+    let in_reviewed_by = caches
+        .candidates
+        .get(&key)
+        .is_some_and(|existing| existing.in_reviewed_by);
     caches.candidates.insert(
         key.clone(),
         Candidate {
@@ -821,6 +826,7 @@ pub(crate) fn upsert_from_probe(
             closed_or_merged: false,
             in_requested: probed.in_requested,
             in_needs_review: probed.in_needs_review,
+            in_reviewed_by,
             my_review: probed.my_review.clone(),
             targeted_seen_at: Some(unix_now_secs()),
             head_ref: probed.head_ref.clone(),

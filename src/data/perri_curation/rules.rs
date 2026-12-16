@@ -55,6 +55,9 @@ pub struct CandidateFacts<'a> {
     pub requested: bool,
     /// GitHub lists it for me: it needs review, or the rule path says so.
     pub listed: bool,
+    /// GitHub's `reviewed-by:@me` search returned it: the operator reviewed
+    /// it, whether or not a read has told us the verdict.
+    pub reviewed_by_me: bool,
     /// My newest review from the reviews API, `(state, submitted_at)`; used
     /// only to place a row whose activity facts are missing.
     pub my_review: Option<(&'a str, Option<&'a str>)>,

@@ -243,6 +243,7 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         closed_or_merged: false,
         in_requested: false,
         in_needs_review: true,
+        in_reviewed_by: false,
         my_review: None,
         targeted_seen_at: None,
         head_ref: String::new(),

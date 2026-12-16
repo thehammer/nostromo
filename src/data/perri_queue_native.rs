@@ -495,6 +495,9 @@ pub struct Candidate {
     pub in_requested: bool,
     /// Seen in `review:required` (bucket 2).
     pub in_needs_review: bool,
+    /// Seen in `reviewed-by:@me`: GitHub says the operator reviewed it, even
+    /// when no read has told us the verdict.
+    pub in_reviewed_by: bool,
     /// Our most recent review on this PR, as `(state, submitted_at)`.
     pub my_review: Option<(String, Option<String>)>,
     /// Unix seconds of the last targeted probe that wrote this entry, or
@@ -585,6 +588,7 @@ impl Candidate {
                 closed_or_merged: false,
                 in_requested: false,
                 in_needs_review: false,
+                in_reviewed_by: false,
                 my_review: None,
                 targeted_seen_at: None,
                 head_ref: String::new(),
@@ -663,6 +667,7 @@ pub fn curate_candidate(c: &Candidate, me: &str, my_teams: &[String]) -> Option<
             ci_state: c.ci_state,
             requested: c.in_requested,
             listed: c.in_needs_review || c.rule_review,
+            reviewed_by_me: c.in_reviewed_by,
             my_review,
             activity: c.activity.as_ref(),
             coarse_author_responded,
@@ -1580,7 +1585,8 @@ impl PerriQueueNativeSource {
         let mut b3_candidates: Vec<&SearchIssueItem> = Vec::new();
         for item in &reviewed_items {
             let repo = repo_from_url(&item.repository_url);
-            Candidate::upsert(&mut caches.candidates, &mut caches.next_seq, repo, item);
+            Candidate::upsert(&mut caches.candidates, &mut caches.next_seq, repo, item)
+                .in_reviewed_by = true;
             if !known_urls.contains(&item.html_url) && !is_filtered(item, me) {
                 b3_candidates.push(item);
             }
