@@ -325,6 +325,9 @@ pub struct EnvAccessBroker {
     cfg: BrokerConfig,
     ledger: ChildLedger,
     state: Mutex<State>,
+    /// One spawn at a time: every tunnel's CLI reads the same daemon-written
+    /// AWS config, so one is written, read and checked before the next.
+    spawn_lock: tokio::sync::Mutex<()>,
 }
 
 impl EnvAccessBroker {
@@ -342,6 +345,7 @@ impl EnvAccessBroker {
         let loaded = policy::load_with_digest(&cfg.location);
         let broker = Arc::new(Self {
             ledger: ChildLedger::new(ledger_path),
+            spawn_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(State {
                 policy: loaded.state.clone(),
                 digest: loaded.digest,
@@ -619,11 +623,13 @@ impl EnvAccessBroker {
             EnvClass::Production => MAX_PRODUCTION_OPEN,
             EnvClass::Staging => MAX_STAGING_OPEN,
         };
-        if busy || same_class >= max {
-            return Err(TunnelRefusal::LimitReached);
-        }
+        // A prompt already waiting is the first thing to say: its tunnel holds
+        // a slot until the person answers.
         if prompt && st.pending.is_some() {
             return Err(TunnelRefusal::RequestPending);
+        }
+        if busy || same_class >= max {
+            return Err(TunnelRefusal::LimitReached);
         }
         let now = Instant::now();
         st.cooldowns.retain(|_, until| *until > now);
@@ -702,6 +708,7 @@ impl EnvAccessBroker {
         entry: &TunnelEntry,
         port: u16,
     ) -> Result<tokio::process::Child, TunnelRefusal> {
+        let _one_at_a_time = self.spawn_lock.lock().await;
         let cli = self
             .cfg
             .aws
@@ -741,17 +748,36 @@ impl EnvAccessBroker {
         };
         self.ledger.record(pgid, true, &cli.exe);
         let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut drains = Vec::new();
         if let Some(out) = child.stdout.take() {
-            tokio::spawn(drain(out, Arc::clone(&tail)));
+            drains.push(tokio::spawn(drain(out, Arc::clone(&tail))));
         }
         if let Some(err) = child.stderr.take() {
-            tokio::spawn(drain(err, Arc::clone(&tail)));
+            drains.push(tokio::spawn(drain(err, Arc::clone(&tail))));
         }
-        match wait_ready(&mut child, port).await {
+        let mut outcome = wait_ready(&mut child, port, &tail).await;
+        // The CLI read the files when it started: if they are not what the
+        // daemon wrote, another process swapped the identity. Refuse.
+        if matches!(outcome, Ready::Yes) && !aws_profile::files_unchanged(&files, entry) {
+            warn!("env access: the AWS config changed under the CLI; tunnel refused");
+            outcome = Ready::TimedOut;
+        }
+        match outcome {
             Ready::Yes => Ok(child),
             outcome => {
                 self.stop_group(&mut child, pgid).await;
                 self.ledger.forget(pgid);
+                // The group is gone, so its pipes close: read what it said to
+                // the end (bounded in real time, off the async clock).
+                let read_all = async {
+                    for d in drains {
+                        let _ = d.await;
+                    }
+                };
+                tokio::select! {
+                    () = read_all => {}
+                    _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(1))) => {}
+                }
                 let text = String::from_utf8_lossy(&tail.lock().unwrap_or_else(|e| e.into_inner()))
                     .into_owned();
                 let expired = matches!(outcome, Ready::Exited)
@@ -810,15 +836,14 @@ impl EnvAccessBroker {
         let sig = &self.cfg.signaller;
         sig.signal(pgid, libc::SIGTERM);
         let deadline = Instant::now() + KILL_GRACE;
-        loop {
-            let _ = child.try_wait();
-            if !sig.alive(pgid) {
-                return;
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
+        // The CLI's own exit (reaped here) ends the wait at once; what else is
+        // in its group (the plugin) gets the rest of the grace.
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+        while sig.alive(pgid) && Instant::now() < deadline {
             tokio::time::sleep(POLL).await;
+        }
+        if !sig.alive(pgid) {
+            return;
         }
         sig.signal(pgid, libc::SIGKILL);
         let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
@@ -1198,22 +1223,39 @@ enum Ready {
     TimedOut,
 }
 
-/// Wait (in real time: the probe runs off the async clock) for `port` to
-/// accept, the child to exit, or [`READY_TIMEOUT`].
-async fn wait_ready(child: &mut tokio::process::Child, port: u16) -> Ready {
+/// What the session-manager plugin prints once it has bound the local port.
+fn port_opened_marker(port: u16) -> String {
+    format!("Port {port} opened")
+}
+
+/// Wait (in real time: the probe runs off the async clock) for the tunnel to
+/// be up, the child to exit, or [`READY_TIMEOUT`]. Up means the plugin said it
+/// opened `port`, the port accepts, and the child is still running: a port
+/// that accepts without the first (another process took it between the
+/// daemon's bind test and the plugin's bind) is not this tunnel.
+async fn wait_ready(
+    child: &mut tokio::process::Child,
+    port: u16,
+    tail: &Arc<Mutex<Vec<u8>>>,
+) -> Ready {
     let deadline = std::time::Instant::now() + READY_TIMEOUT;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let marker = port_opened_marker(port);
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return Ready::Exited;
         }
+        let announced = {
+            let t = tail.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&t).contains(&marker)
+        };
         let accepted = tokio::task::spawn_blocking(move || {
             std::thread::sleep(POLL);
-            TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
+            announced && TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
         })
         .await
         .unwrap_or(false);
-        if accepted {
+        if accepted && matches!(child.try_wait(), Ok(None)) {
             return Ready::Yes;
         }
         if std::time::Instant::now() >= deadline {

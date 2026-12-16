@@ -1,0 +1,4 @@
+{
+  "type": "env_tunnel_close",
+  "tunnel_id": "staging-portal-read"
+}

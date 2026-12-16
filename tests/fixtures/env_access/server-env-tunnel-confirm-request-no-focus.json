@@ -1,0 +1,12 @@
+{
+  "type": "env_tunnel_confirm_request",
+  "request_id": "6b0f3c1e-8a52-4d7e-9c41-2f5e7a9d0b13",
+  "tunnel_id": "staging-portal-write",
+  "class": "staging",
+  "access": "write",
+  "host_class": "portal database",
+  "launcher": "staging-db",
+  "ttl_secs": 1800,
+  "focus_tag": null,
+  "expires_at": "2026-12-16T15:02:00Z"
+}

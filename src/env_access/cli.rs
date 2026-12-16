@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::json;
+use serde::Serialize;
 use tokio::sync::broadcast;
 
 use super::broker::{PROMPT_TIMEOUT, READY_TIMEOUT};
@@ -38,8 +38,12 @@ pub fn open_reply_line(msg: &ServerMsg) -> Option<(String, i32)> {
             port,
             expires_at,
         } => Some((
-            json!({"ok": true, "tunnel": tunnel_id, "port": port, "expires_at": expires_at})
-                .to_string(),
+            line(&OpenedLine {
+                ok: true,
+                tunnel: tunnel_id,
+                port: *port,
+                expires_at,
+            }),
             EXIT_OK,
         )),
         ServerMsg::EnvTunnelRefused { code } => Some((refused_line(code), EXIT_REFUSED)),
@@ -49,7 +53,42 @@ pub fn open_reply_line(msg: &ServerMsg) -> Option<(String, i32)> {
 
 /// `{"ok":false,"error":"<code>"}`.
 pub fn refused_line(code: &str) -> String {
-    json!({"ok": false, "error": code}).to_string()
+    line(&RefusedLine {
+        ok: false,
+        error: code,
+    })
+}
+
+// The printed lines are structs, so their keys come out in the documented order.
+#[derive(Serialize)]
+struct OpenedLine<'a> {
+    ok: bool,
+    tunnel: &'a str,
+    port: u16,
+    expires_at: &'a str,
+}
+
+#[derive(Serialize)]
+struct RefusedLine<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListLine<'a> {
+    ok: bool,
+    tunnels: &'a [EnvTunnelListEntry],
+}
+
+#[derive(Serialize)]
+struct StateLine<'a> {
+    state: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+}
+
+fn line(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("a printed line serializes")
 }
 
 /// `nostromo tunnel open <id>`.
@@ -80,7 +119,7 @@ pub async fn tunnel_close(
         tunnel_id: tunnel_id.to_owned(),
     })?;
     let (line, code) = wait_for(&mut rx, SHORT_WAIT, |m| match m {
-        ServerMsg::EnvTunnelList { .. } => Some((json!({"ok": true}).to_string(), EXIT_OK)),
+        ServerMsg::EnvTunnelList { .. } => Some((r#"{"ok":true}"#.to_owned(), EXIT_OK)),
         ServerMsg::EnvTunnelRefused { code } => Some((refused_line(code), EXIT_REFUSED)),
         _ => None,
     })
@@ -106,7 +145,7 @@ pub async fn tunnel_list(client: &DaemonClient, out: &mut impl Write) -> Result<
 
 /// `{"ok":true,"tunnels":[…]}`.
 pub fn list_line(tunnels: &[EnvTunnelListEntry]) -> String {
-    json!({"ok": true, "tunnels": tunnels}).to_string()
+    line(&ListLine { ok: true, tunnels })
 }
 
 /// `nostromo policy hash <path>`: the file's SHA-256, lowercase hex.
@@ -119,10 +158,10 @@ pub fn policy_hash(path: &Path, out: &mut impl Write) -> Result<i32> {
 /// The line `policy check` prints for `state`: `{"state":"loaded"}`,
 /// `{"state":"absent"}` or `{"state":"rejected","reason":"<code>"}`.
 pub fn state_line(state: &PolicyState) -> String {
-    match state.reason_code() {
-        Some(reason) => json!({"state": state.code(), "reason": reason}).to_string(),
-        None => json!({"state": state.code()}).to_string(),
-    }
+    line(&StateLine {
+        state: state.code(),
+        reason: state.reason_code(),
+    })
 }
 
 /// `nostromo policy check`: judge the file the daemon would read (changing

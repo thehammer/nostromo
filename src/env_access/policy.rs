@@ -153,7 +153,7 @@ pub struct PolicyLocation {
 impl PolicyLocation {
     /// The platform's fixed path, owned by root.
     pub fn platform_default() -> Self {
-        let path = if cfg!(target_os = "macos") {
+        let path = if std::env::consts::OS == "macos" {
             MACOS_POLICY_PATH
         } else {
             LINUX_POLICY_PATH

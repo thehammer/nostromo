@@ -82,6 +82,19 @@ pub fn write_files(dir: &Path, entry: &TunnelEntry) -> std::io::Result<AwsProfil
     Ok(files)
 }
 
+/// Do the files still hold exactly what [`write_files`] wrote for `entry`
+/// (and are they still private regular files)? Checked once the CLI has
+/// started, so a swap by another same-user process is caught rather than
+/// trusted.
+pub fn files_unchanged(files: &AwsProfileFiles, entry: &TunnelEntry) -> bool {
+    let holds = |path: &Path, want: &[u8]| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o077 == 0)
+            && std::fs::read(path).is_ok_and(|got| got == want)
+    };
+    holds(&files.config, render_config(entry).as_bytes()) && holds(&files.credentials, b"")
+}
+
 /// Write `bytes` to `path` with mode 0600: a temp file beside it, then a rename,
 /// so a symlink planted at `path` is replaced rather than followed.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

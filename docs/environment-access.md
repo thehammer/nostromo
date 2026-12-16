@@ -147,7 +147,9 @@ aws ssm start-session --target <target> --document-name AWS-StartPortForwardingS
 
 with an allowlisted environment (`HOME`, `USER`, `LANG`, `TMPDIR`, a fixed `PATH`) plus
 `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` pointing at those two files. No `AWS_PROFILE`,
-no `NOSTROMO_*`. The tunnel is ready when the port accepts within 15 s. The daemon never runs
+no `NOSTROMO_*`. One tunnel starts at a time. The tunnel is ready within 15 s when the plugin
+has said it opened the port, the port accepts and the CLI is still running; the two files must
+then still hold exactly what the daemon wrote, or the tunnel is refused (`tunnel_failed`). The daemon never runs
 `aws sso login`: an expired session is reported (`aws_session_expired`) and you log in yourself.
 
 ## Reloading
@@ -222,6 +224,12 @@ These are yours; nothing in Nostromo does them:
 - **"Read-only" relies on the database user** and on write credentials being unreachable to
   sessions: your IAM and network steps above.
 - **Any local process can use an open port** during its TTL, not only the launcher that asked.
+- **The daemon's AWS config is in a same-user directory** (`~/.nostromo/env-access`, 0700). The
+  daemon refuses a tunnel whose files changed by the time the CLI is up, but a process that swaps
+  them and puts them back in between is not caught. Such a process can run the AWS CLI itself anyway.
+- **A same-user process could take a tunnel's local port** between the daemon's free-port check and
+  the plugin's bind. The plugin then fails and the daemon refuses the tunnel, because it waits for
+  the plugin's own "port opened" line, not only for the port to accept.
 - **Metabase and VPN-direct helpers are outside this gate.**
 - **A same-user process can start its own port-forward** with the user's own AWS config. The guard
   blocks typed `aws ssm start-session` in agent sessions; the process watcher (G2w) kills

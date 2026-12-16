@@ -1,0 +1,1602 @@
+//! Environment access, the policy side (G2): the root-owned policy file and its
+//! loader, where the daemon looks for it, which launcher may ask for a tunnel,
+//! the `nostromo policy` / `nostromo tunnel` command line, and what the agent
+//! guard says about the commands around all of it.
+//!
+//! Everything is placeholders (`example-staging`, `000000000000`,
+//! `i-00000000000000000`, `db.example.internal`) and nothing calls AWS. The
+//! tests may run as root (the sandbox) or as a normal user: they never assume
+//! the uid, they give the loader the uid the files really have (the
+//! expected-uid seam) and make the wrong one by adding 1.
+//!
+//! The tunnel flow itself (approval, spawn, TTL, limits, audit, wire) is in
+//! `tests/env_access_tunnels.rs`.
+#![cfg(unix)]
+
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nostromo::approvals::audit::Entry;
+use nostromo::approvals::guard::{
+    evaluate, GuardVerdict, HookPayload, PaneInfo, PaneProbe, ProbeError, TmuxSocket,
+};
+use nostromo::env_access::broker::AuditSink;
+use nostromo::env_access::launcher::{self, LauncherRefusal};
+use nostromo::env_access::policy::{self, PolicyLocation, PolicyState, RejectReason};
+use nostromo::env_access::{cli, Access, BrokerConfig, EnvAccessBroker, EnvClass, OpenRequest};
+use nostromo::env_access::{TunnelRefusal, ENV_TUNNEL_CONFIRM};
+use nostromo::ipc::peer::PeerTrust;
+use nostromo::ipc::protocol::ServerMsg;
+use nostromo::terminal::ecs::aws::AwsCliSource;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+fn uid() -> u32 {
+    // SAFETY: getuid(2) has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+// ── policy text ──────────────────────────────────────────────────────────────
+
+const LAUNCHER: &str = "/abs/path/to/launcher.sh";
+/// A well-formed pin (64 lowercase hex).
+const PIN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn tunnel_toml(
+    id: &str,
+    class: &str,
+    access: &str,
+    read_only_db_user: bool,
+    role: &str,
+    ttl: Option<u64>,
+) -> String {
+    let ttl = ttl.map(|t| format!("ttl_secs = {t}\n")).unwrap_or_default();
+    format!(
+        r#"
+[[tunnel]]
+id = "{id}"
+class = "{class}"
+access = "{access}"
+host_class = "portal database"
+read_only_db_user = {read_only_db_user}
+sso_start_url = "https://example.awsapps.com/start"
+sso_region = "us-east-2"
+sso_session = "example"
+account_id = "000000000000"
+role_name = "{role}"
+region = "us-east-2"
+target = "i-00000000000000000"
+remote_host = "db.example.internal"
+remote_port = 3306
+{ttl}"#
+    )
+}
+
+fn policy_toml(
+    top: &str,
+    tunnels: &[String],
+    launcher_tunnels: &[&str],
+    ports: (u32, u32),
+) -> String {
+    let list = launcher_tunnels
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let launcher = if launcher_tunnels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n[[launcher]]\nname = \"staging-db\"\npath = \"{LAUNCHER}\"\nsha256 = \"{PIN}\"\ntunnels = [{list}]\n"
+        )
+    };
+    format!(
+        "version = 1\n{top}\n{}\n{launcher}\n[ports]\nfirst = {}\nlast = {}\n",
+        tunnels.concat(),
+        ports.0,
+        ports.1
+    )
+}
+
+const TOP: &str = "forbidden_roles = [\"example-admin-role\"]\nwatcher = \"enforce\"";
+
+fn valid_policy() -> String {
+    policy_toml(
+        TOP,
+        &[
+            tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            ),
+            tunnel_toml(
+                "production-portal-read",
+                "production",
+                "read",
+                true,
+                "example-prod-readonly",
+                None,
+            ),
+            tunnel_toml(
+                "staging-portal-write",
+                "staging",
+                "write",
+                false,
+                "example-readonly",
+                Some(1800),
+            ),
+        ],
+        &[
+            "staging-portal-read",
+            "production-portal-read",
+            "staging-portal-write",
+        ],
+        (21000, 21003),
+    )
+}
+
+/// One staging tunnel with `role` and `ttl`, a launcher for it.
+fn one_staging(role: &str, ttl: Option<u64>) -> String {
+    policy_toml(
+        TOP,
+        &[tunnel_toml(
+            "staging-portal-read",
+            "staging",
+            "read",
+            true,
+            role,
+            ttl,
+        )],
+        &["staging-portal-read"],
+        (21000, 21003),
+    )
+}
+
+fn one_production(access: &str, read_only_db_user: bool, ttl: Option<u64>) -> String {
+    policy_toml(
+        TOP,
+        &[tunnel_toml(
+            "production-portal-read",
+            "production",
+            access,
+            read_only_db_user,
+            "example-prod-readonly",
+            ttl,
+        )],
+        &["production-portal-read"],
+        (21000, 21003),
+    )
+}
+
+// ── files ────────────────────────────────────────────────────────────────────
+
+fn chmod(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// `text` at `path`, mode 0644, owned by whoever runs the test.
+fn write_policy_at(path: &Path, text: &[u8]) {
+    std::fs::write(path, text).unwrap();
+    chmod(path, 0o644);
+}
+
+fn loc(path: &Path) -> PolicyLocation {
+    PolicyLocation {
+        path: path.to_path_buf(),
+        expected_uid: uid(),
+    }
+}
+
+/// A fresh directory with a valid policy in it.
+fn with_policy(text: &str) -> (tempfile::TempDir, PolicyLocation) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("environments.toml");
+    write_policy_at(&path, text.as_bytes());
+    let location = loc(&path);
+    (dir, location)
+}
+
+fn load_text(text: &str) -> PolicyState {
+    let (_dir, location) = with_policy(text);
+    policy::load(&location)
+}
+
+fn rejected(state: &PolicyState) -> Option<RejectReason> {
+    match state {
+        PolicyState::Rejected(r) => Some(*r),
+        _ => None,
+    }
+}
+
+// ── G2-1: the loader ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_well_formed_policy_in_a_trusted_place_loads_with_what_it_says() {
+    let state = load_text(&valid_policy());
+    let PolicyState::Loaded(p) = &state else {
+        panic!("expected Loaded, got {state:?}");
+    };
+    assert_eq!(p.tunnels.len(), 3);
+    assert_eq!(p.launchers.len(), 1);
+    assert_eq!(p.launchers[0].name, "staging-db");
+    assert_eq!((p.ports.first, p.ports.last), (21000, 21003));
+
+    let read = p.tunnel("staging-portal-read").expect("entry");
+    assert_eq!((read.class, read.access), (EnvClass::Staging, Access::Read));
+    assert_eq!(
+        read.ttl_secs(),
+        3600,
+        "a staging tunnel defaults to an hour"
+    );
+    assert!(
+        !read.needs_prompt(),
+        "staging read through a read-only user is auto-allowed"
+    );
+
+    let prod = p.tunnel("production-portal-read").expect("entry");
+    assert_eq!(
+        (prod.class, prod.access),
+        (EnvClass::Production, Access::Read)
+    );
+    assert_eq!(
+        prod.ttl_secs(),
+        900,
+        "a production tunnel defaults to 15 minutes"
+    );
+    assert!(
+        prod.needs_prompt(),
+        "production always needs a person's click"
+    );
+
+    let write = p.tunnel("staging-portal-write").expect("entry");
+    assert_eq!(write.ttl_secs(), 1800, "an explicit ttl is kept");
+    assert!(write.needs_prompt(), "staging write needs a click");
+
+    assert!(p.tunnel("nope").is_none());
+}
+
+#[test]
+fn a_policy_that_is_not_there_is_absent_not_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        policy::load(&loc(&dir.path().join("environments.toml"))),
+        PolicyState::Absent
+    );
+    // Nor is a missing directory a rejection.
+    assert_eq!(
+        policy::load(&loc(&dir
+            .path()
+            .join("no-such-dir")
+            .join("environments.toml"))),
+        PolicyState::Absent
+    );
+    assert_eq!(PolicyState::Absent.code(), "absent");
+}
+
+type Setup = Box<dyn Fn(&Path) -> PolicyLocation>;
+
+/// `f` as a [`Setup`] (the helper lets the closure's `&Path` be inferred).
+fn boxed(f: impl Fn(&Path) -> PolicyLocation + 'static) -> Setup {
+    Box::new(f)
+}
+
+/// One way to make the policy unacceptable, and the reason the loader gives.
+/// Every `RejectReason` has at least one.
+fn reject_scenarios() -> Vec<(&'static str, RejectReason, Setup)> {
+    fn at(root: &Path, text: &str) -> PathBuf {
+        let path = root.join("environments.toml");
+        write_policy_at(&path, text.as_bytes());
+        path
+    }
+    fn schema(name: &'static str, text: String) -> (&'static str, RejectReason, Setup) {
+        (
+            name,
+            RejectReason::SchemaError,
+            boxed(move |root| loc(&at(root, &text))),
+        )
+    }
+    let mut v: Vec<(&'static str, RejectReason, Setup)> = vec![
+        (
+            "a path through a regular file",
+            RejectReason::NotFound,
+            boxed(|root| {
+                let file = root.join("afile");
+                std::fs::write(&file, "x").unwrap();
+                loc(&file.join("environments.toml"))
+            }),
+        ),
+        (
+            "a directory at the path",
+            RejectReason::NotRegularFile,
+            boxed(|root| {
+                let path = root.join("environments.toml");
+                std::fs::create_dir(&path).unwrap();
+                loc(&path)
+            }),
+        ),
+        (
+            "a fifo at the path",
+            RejectReason::NotRegularFile,
+            boxed(|root| {
+                let path = root.join("environments.toml");
+                let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `c` is a valid NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0, "mkfifo");
+                loc(&path)
+            }),
+        ),
+        (
+            "a symlink to a valid policy",
+            RejectReason::Symlink,
+            boxed(|root| {
+                let real = root.join("real.toml");
+                write_policy_at(&real, valid_policy().as_bytes());
+                let link = root.join("environments.toml");
+                symlink(&real, &link).unwrap();
+                loc(&link)
+            }),
+        ),
+        (
+            "a dangling symlink",
+            RejectReason::Symlink,
+            boxed(|root| {
+                let link = root.join("environments.toml");
+                symlink(root.join("gone.toml"), &link).unwrap();
+                loc(&link)
+            }),
+        ),
+        (
+            "a file owned by someone other than the expected uid",
+            RejectReason::OwnerNotRoot,
+            boxed(|root| {
+                let mut l = loc(&at(root, &valid_policy()));
+                l.expected_uid = uid() + 1;
+                l
+            }),
+        ),
+        (
+            "a group-writable file",
+            RejectReason::WritableByOthers,
+            boxed(|root| {
+                let path = at(root, &valid_policy());
+                chmod(&path, 0o664);
+                loc(&path)
+            }),
+        ),
+        (
+            "a world-writable file",
+            RejectReason::WritableByOthers,
+            boxed(|root| {
+                let path = at(root, &valid_policy());
+                chmod(&path, 0o666);
+                loc(&path)
+            }),
+        ),
+        (
+            "a file in a world-writable directory",
+            RejectReason::ParentInsecure,
+            boxed(|root| {
+                let open = root.join("open");
+                std::fs::create_dir(&open).unwrap();
+                let path = at(&open, &valid_policy());
+                chmod(&open, 0o777);
+                loc(&path)
+            }),
+        ),
+        (
+            "a file in a group-writable directory",
+            RejectReason::ParentInsecure,
+            boxed(|root| {
+                let open = root.join("group");
+                std::fs::create_dir(&open).unwrap();
+                let path = at(&open, &valid_policy());
+                chmod(&open, 0o775);
+                loc(&path)
+            }),
+        ),
+        (
+            "a file reached through a symlinked directory that is world-writable",
+            RejectReason::ParentInsecure,
+            boxed(|root| {
+                let open = root.join("open");
+                std::fs::create_dir(&open).unwrap();
+                at(&open, &valid_policy());
+                chmod(&open, 0o777);
+                let via = root.join("via");
+                symlink(&open, &via).unwrap();
+                loc(&via.join("environments.toml"))
+            }),
+        ),
+        (
+            "a file one byte over 64 KiB",
+            RejectReason::TooLarge,
+            boxed(|root| {
+                let mut text = valid_policy();
+                text.push('\n');
+                while text.len() < 64 * 1024 + 1 {
+                    text.push('#');
+                }
+                assert_eq!(text.len(), 64 * 1024 + 1);
+                loc(&at(root, &text))
+            }),
+        ),
+        (
+            "text that is not TOML",
+            RejectReason::ParseError,
+            boxed(|root| loc(&at(root, "this is = = not toml ["))),
+        ),
+        (
+            "bytes that are not UTF-8",
+            RejectReason::ParseError,
+            boxed(|root| {
+                let path = root.join("environments.toml");
+                write_policy_at(&path, &[0xff, 0xfe, 0x00, 0x80]);
+                loc(&path)
+            }),
+        ),
+        (
+            "a role the policy forbids",
+            RejectReason::ForbiddenRole,
+            boxed(|root| loc(&at(root, &one_staging("example-admin-role", None)))),
+        ),
+        (
+            "a forbidden role spelled in another case",
+            RejectReason::ForbiddenRole,
+            boxed(|root| loc(&at(root, &one_staging("Example-Admin-Role", None)))),
+        ),
+        (
+            "production-admin, forbidden whatever the policy lists",
+            RejectReason::ForbiddenRole,
+            boxed(|root| {
+                let text = policy_toml(
+                    "",
+                    &[tunnel_toml(
+                        "staging-portal-read",
+                        "staging",
+                        "read",
+                        true,
+                        "production-admin",
+                        None,
+                    )],
+                    &["staging-portal-read"],
+                    (21000, 21003),
+                );
+                loc(&at(root, &text))
+            }),
+        ),
+        (
+            "production with write access",
+            RejectReason::ProductionWrite,
+            boxed(|root| loc(&at(root, &one_production("write", true, None)))),
+        ),
+        (
+            "production read without a read-only database user",
+            RejectReason::ProductionWrite,
+            boxed(|root| loc(&at(root, &one_production("read", false, None)))),
+        ),
+        (
+            "production write without a read-only database user",
+            RejectReason::ProductionWrite,
+            boxed(|root| loc(&at(root, &one_production("write", false, None)))),
+        ),
+    ];
+    v.push(schema(
+        "an unknown top-level key",
+        valid_policy().replacen("version = 1", "version = 1\nbogus = true", 1),
+    ));
+    v.push(schema(
+        "an unknown key in a tunnel",
+        valid_policy().replacen("remote_port = 3306", "remote_port = 3306\nbogus = 1", 1),
+    ));
+    v.push(schema(
+        "an unknown key in a launcher",
+        valid_policy().replacen(
+            "name = \"staging-db\"",
+            "name = \"staging-db\"\nbogus = 1",
+            1,
+        ),
+    ));
+    v.push(schema(
+        "an unknown version",
+        valid_policy().replacen("version = 1", "version = 2", 1),
+    ));
+    v.push(schema(
+        "no ports section",
+        valid_policy().split("[ports]").next().unwrap().to_owned(),
+    ));
+    v.push(schema(
+        "a pin that is not hex",
+        valid_policy().replace(PIN, "not-a-hash"),
+    ));
+    v.push(schema(
+        "a pin in uppercase",
+        valid_policy().replace(PIN, &"A".repeat(64)),
+    ));
+    v.push(schema(
+        "an account id that is not twelve digits",
+        valid_policy().replace("\"000000000000\"", "\"0000\""),
+    ));
+    v.push(schema(
+        "a bastion that is not an instance id",
+        valid_policy().replace("i-00000000000000000", "not-an-instance"),
+    ));
+    v.push(schema(
+        "an SSO start url that is not https",
+        valid_policy().replace(
+            "https://example.awsapps.com/start",
+            "http://example.awsapps.com/start",
+        ),
+    ));
+    v.push(schema(
+        "a remote port of zero",
+        valid_policy().replace("remote_port = 3306", "remote_port = 0"),
+    ));
+    v.push(schema(
+        "a class that is neither staging nor production",
+        valid_policy().replacen("class = \"staging\"", "class = \"qa\"", 1),
+    ));
+    v.push(schema(
+        "an unknown watcher mode",
+        valid_policy().replace("watcher = \"enforce\"", "watcher = \"bogus\""),
+    ));
+    v.push(schema(
+        "a staging ttl over four hours",
+        one_staging("example-readonly", Some(14401)),
+    ));
+    v.push(schema(
+        "a production ttl over an hour",
+        one_production("read", true, Some(3601)),
+    ));
+    v.push(schema(
+        "a ttl of zero",
+        one_staging("example-readonly", Some(0)),
+    ));
+    v.push(schema(
+        "a port range wider than the policy allows",
+        policy_toml(
+            TOP,
+            &[tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            )],
+            &["staging-portal-read"],
+            (21000, 21500),
+        ),
+    ));
+    v.push(schema(
+        "a port range in the privileged ports",
+        policy_toml(
+            TOP,
+            &[tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            )],
+            &["staging-portal-read"],
+            (80, 90),
+        ),
+    ));
+    v.push(schema(
+        "a port range that ends before it starts",
+        policy_toml(
+            TOP,
+            &[tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            )],
+            &["staging-portal-read"],
+            (21010, 21000),
+        ),
+    ));
+    v.push(schema(
+        "two tunnels with one id",
+        policy_toml(
+            TOP,
+            &[
+                tunnel_toml(
+                    "staging-portal-read",
+                    "staging",
+                    "read",
+                    true,
+                    "example-readonly",
+                    None,
+                ),
+                tunnel_toml(
+                    "staging-portal-read",
+                    "staging",
+                    "read",
+                    true,
+                    "example-readonly",
+                    None,
+                ),
+            ],
+            &["staging-portal-read"],
+            (21000, 21003),
+        ),
+    ));
+    v.push(schema(
+        "a launcher for a tunnel that is not in the policy",
+        policy_toml(
+            TOP,
+            &[tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            )],
+            &["ghost-tunnel"],
+            (21000, 21003),
+        ),
+    ));
+    // A value that could carry a newline into the AWS config the daemon writes.
+    v.push(schema(
+        "a role name carrying a newline and a profile section",
+        valid_policy().replace(
+            "role_name = \"example-readonly\"",
+            "role_name = \"example-readonly\\n[profile evil]\"",
+        ),
+    ));
+    v.push(schema(
+        "an SSO session name carrying a newline",
+        valid_policy().replace(
+            "sso_session = \"example\"",
+            "sso_session = \"example\\nsso_start_url = https://evil.example\"",
+        ),
+    ));
+    v.push(schema(
+        "a tunnel id outside [a-z0-9-]",
+        valid_policy().replace("id = \"staging-portal-write\"", "id = \"Staging_Portal\""),
+    ));
+    v
+}
+
+#[test]
+fn every_unsafe_or_invalid_policy_is_rejected_for_its_own_reason() {
+    let mut wrong = Vec::new();
+    for (name, want, setup) in reject_scenarios() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = policy::load(&setup(dir.path()));
+        if rejected(&state) != Some(want) {
+            wrong.push(format!("{name}: wanted {}, got {state:?}", want.code()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn every_reject_reason_has_a_scenario_and_a_distinct_snake_case_code() {
+    let covered: std::collections::HashSet<_> =
+        reject_scenarios().into_iter().map(|(_, r, _)| r).collect();
+    for r in RejectReason::ALL {
+        assert!(covered.contains(&r), "no scenario produces {}", r.code());
+    }
+    let codes: std::collections::HashSet<_> = RejectReason::ALL.iter().map(|r| r.code()).collect();
+    assert_eq!(codes.len(), RejectReason::ALL.len(), "codes are distinct");
+    for code in codes {
+        assert!(
+            !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+            "{code} is snake_case"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_state_reports_its_reason_code() {
+    let state = load_text("not toml [");
+    assert_eq!(state.code(), "rejected");
+    assert_eq!(state.reason_code(), Some("parse_error"));
+    assert_eq!(load_text(&valid_policy()).code(), "loaded");
+    assert_eq!(load_text(&valid_policy()).reason_code(), None);
+}
+
+#[test]
+fn a_policy_of_exactly_64_kib_loads() {
+    let mut text = valid_policy();
+    text.push('\n');
+    while text.len() < 64 * 1024 {
+        text.push('#');
+    }
+    assert_eq!(text.len(), 64 * 1024);
+    assert!(matches!(load_text(&text), PolicyState::Loaded(_)));
+}
+
+#[test]
+fn the_longest_allowed_ttls_load() {
+    assert!(matches!(
+        load_text(&one_staging("example-readonly", Some(14400))),
+        PolicyState::Loaded(_)
+    ));
+    assert!(matches!(
+        load_text(&one_production("read", true, Some(3600))),
+        PolicyState::Loaded(_)
+    ));
+}
+
+#[test]
+fn a_production_read_through_a_read_only_user_loads() {
+    let state = load_text(&one_production("read", true, None));
+    assert!(matches!(state, PolicyState::Loaded(_)), "{state:?}");
+}
+
+#[test]
+fn a_launcher_may_allow_several_tunnels_and_a_tunnel_may_have_no_launcher() {
+    let text = policy_toml(
+        TOP,
+        &[
+            tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            ),
+            tunnel_toml(
+                "staging-reports-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            ),
+        ],
+        &["staging-portal-read"],
+        (21000, 21003),
+    );
+    let PolicyState::Loaded(p) = load_text(&text) else {
+        panic!("expected Loaded");
+    };
+    assert_eq!(p.tunnels.len(), 2);
+    assert_eq!(
+        p.launchers[0].tunnels,
+        vec!["staging-portal-read".to_owned()]
+    );
+}
+
+#[test]
+fn the_digest_is_the_sha256_of_the_bytes_judged_and_changes_with_them() {
+    let (dir, location) = with_policy(&valid_policy());
+    let first = policy::load_with_digest(&location);
+    let want: [u8; 32] = Sha256::digest(valid_policy().as_bytes()).into();
+    assert_eq!(first.digest, Some(want));
+    assert!(matches!(first.state, PolicyState::Loaded(_)));
+
+    write_policy_at(
+        &dir.path().join("environments.toml"),
+        one_staging("example-readonly", Some(7200)).as_bytes(),
+    );
+    let second = policy::load_with_digest(&location);
+    assert_ne!(second.digest, first.digest);
+
+    let gone = policy::load_with_digest(&loc(&dir.path().join("missing.toml")));
+    assert_eq!(gone.digest, None);
+    assert_eq!(gone.state, PolicyState::Absent);
+}
+
+#[test]
+fn file_sha256_is_lowercase_hex_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abc");
+    std::fs::write(&path, "abc").unwrap();
+    assert_eq!(
+        policy::file_sha256(&path).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(policy::file_sha256(&dir.path().join("missing")).is_err());
+}
+
+// ── G2-1: the broker refuses on a rejected or absent policy ─────────────────
+
+#[derive(Default)]
+struct Rec(Mutex<Vec<Value>>);
+
+impl AuditSink for Rec {
+    fn record(&self, entry: Entry) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(&entry).unwrap());
+    }
+}
+
+impl Rec {
+    fn of(&self, kind: &str) -> Vec<Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["event"] == kind)
+            .cloned()
+            .collect()
+    }
+}
+
+const PEER: u32 = 4242;
+
+/// A process table in which `nostromo tunnel open …` (pid 4242) was started
+/// by `bash <LAUNCHER>`: what a pinned launcher's ancestry looks like.
+fn table_with_launcher(launcher_args: &str) -> Vec<(u32, u32, String)> {
+    vec![
+        (PEER, 4100, "nostromo tunnel open x".to_owned()),
+        (4100, 4000, launcher_args.to_owned()),
+        (4000, 1, "-zsh".to_owned()),
+    ]
+}
+
+fn start_broker(location: PolicyLocation, state_dir: PathBuf) -> (Arc<EnvAccessBroker>, Arc<Rec>) {
+    let rec = Arc::new(Rec::default());
+    let mut cfg = BrokerConfig::new(
+        location,
+        AwsCliSource::only("/nonexistent/aws"),
+        state_dir,
+        rec.clone(),
+    );
+    cfg.processes = Arc::new(|| Some(table_with_launcher(&format!("bash {LAUNCHER}"))));
+    (EnvAccessBroker::start(cfg), rec)
+}
+
+fn request(id: &str) -> OpenRequest {
+    OpenRequest {
+        tunnel_id: id.to_owned(),
+        peer_pid: Some(PEER),
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_policy_refuses_every_tunnel_of_every_class_with_policy_rejected() {
+    let mut checked = 0;
+    for (name, reason, setup) in reject_scenarios() {
+        // One of each family is enough here: the loader table covers the rest.
+        if !matches!(
+            reason,
+            RejectReason::OwnerNotRoot
+                | RejectReason::Symlink
+                | RejectReason::ParseError
+                | RejectReason::ProductionWrite
+                | RejectReason::ForbiddenRole
+                | RejectReason::TooLarge
+        ) {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let location = setup(dir.path());
+        let state_dir = dir.path().join("state");
+        let (broker, rec) = start_broker(location, state_dir.clone());
+        assert_eq!(
+            rejected(&broker.policy_state()),
+            Some(reason),
+            "{name}: the broker holds the rejection"
+        );
+
+        let (tx, mut sheets) = mpsc::unbounded_channel();
+        broker.set_operator(
+            PeerTrust::OperatorApp,
+            "c1",
+            &[ENV_TUNNEL_CONFIRM.to_owned()],
+            tx,
+        );
+        for id in [
+            "staging-portal-read",
+            "production-portal-read",
+            "staging-portal-write",
+            "no-such-tunnel",
+        ] {
+            let refusal = broker.open(request(id)).await.expect_err(name);
+            assert_eq!(refusal, TunnelRefusal::PolicyRejected, "{name}: {id}");
+            assert_eq!(refusal.code(), "policy_rejected");
+        }
+        assert!(
+            sheets.try_recv().is_err(),
+            "{name}: no prompt for a refused request"
+        );
+        assert!(
+            !state_dir.join("aws-config").exists(),
+            "{name}: nothing was set up for AWS"
+        );
+
+        let rejected_events = rec.of("env_policy_rejected");
+        assert_eq!(
+            rejected_events.len(),
+            1,
+            "{name}: the rejection is audited once"
+        );
+        assert_eq!(rejected_events[0]["reason"], reason.code());
+        assert!(rec.of("env_policy_loaded").is_empty());
+        let refusals = rec.of("env_tunnel_refused");
+        assert_eq!(refusals.len(), 4, "{name}");
+        assert!(refusals.iter().all(|e| e["code"] == "policy_rejected"));
+        checked += 1;
+    }
+    assert!(
+        checked >= 6,
+        "the scenarios this test relies on exist ({checked})"
+    );
+}
+
+#[tokio::test]
+async fn an_absent_policy_refuses_every_tunnel_with_policy_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let (broker, rec) = start_broker(
+        loc(&dir.path().join("environments.toml")),
+        state_dir.clone(),
+    );
+    assert_eq!(broker.policy_state(), PolicyState::Absent);
+    for id in ["staging-portal-read", "production-portal-read"] {
+        assert_eq!(
+            broker.open(request(id)).await,
+            Err(TunnelRefusal::PolicyAbsent),
+            "{id}"
+        );
+    }
+    assert!(!state_dir.join("aws-config").exists());
+    assert!(rec
+        .of("env_tunnel_refused")
+        .iter()
+        .all(|e| e["code"] == "policy_absent"));
+}
+
+#[tokio::test]
+async fn a_loaded_policy_is_audited_and_an_unknown_tunnel_is_refused() {
+    let (dir, location) = with_policy(&valid_policy());
+    let (broker, rec) = start_broker(location, dir.path().join("state"));
+    assert!(matches!(broker.policy_state(), PolicyState::Loaded(_)));
+    assert_eq!(rec.of("env_policy_loaded").len(), 1);
+
+    for id in ["no-such-tunnel", "ab", "UPPER-CASE", "../etc/passwd", ""] {
+        assert_eq!(
+            broker.open(request(id)).await,
+            Err(TunnelRefusal::UnknownTunnel),
+            "{id:?}"
+        );
+    }
+    assert!(rec
+        .of("env_tunnel_refused")
+        .iter()
+        .all(|e| e["code"] == "unknown_tunnel"));
+}
+
+// ── G2-2: where the policy lives ─────────────────────────────────────────────
+
+fn platform_default_path() -> &'static str {
+    // (`consts::OS`, not a `target_os` cfg: a cfg would make this file a platform file for CI routing.)
+    if std::env::consts::OS == "macos" {
+        "/Library/Application Support/Nostromo/environments.toml"
+    } else {
+        "/etc/nostromo/environments.toml"
+    }
+}
+
+#[test]
+fn outside_a_qa_daemon_the_path_and_uid_overrides_are_ignored() {
+    let l =
+        PolicyLocation::from_env_values(false, Some("/tmp/evil/environments.toml"), Some("self"));
+    assert_eq!(l.path, PathBuf::from(platform_default_path()));
+    assert_eq!(l.expected_uid, 0, "the policy must be root's");
+    let l =
+        PolicyLocation::from_env_values(false, Some("/tmp/evil/environments.toml"), Some("1234"));
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from(platform_default_path()), 0)
+    );
+    assert_eq!(
+        PolicyLocation::platform_default(),
+        PolicyLocation::from_env_values(false, None, None)
+    );
+}
+
+#[test]
+fn a_qa_daemon_with_no_overrides_uses_the_platform_default() {
+    let l = PolicyLocation::from_env_values(true, None, None);
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from(platform_default_path()), 0)
+    );
+}
+
+#[test]
+fn a_qa_daemon_honours_the_path_and_the_self_uid_overrides() {
+    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), Some("self"));
+    assert_eq!(l.path, PathBuf::from("/tmp/qa/environments.toml"));
+    assert_eq!(l.expected_uid, uid(), "\"self\" is the daemon's own uid");
+}
+
+#[test]
+fn a_qa_daemon_honours_a_numeric_uid_and_each_override_alone() {
+    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), Some("1234"));
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from("/tmp/qa/environments.toml"), 1234)
+    );
+    let l = PolicyLocation::from_env_values(true, None, Some("self"));
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from(platform_default_path()), uid())
+    );
+    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), None);
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from("/tmp/qa/environments.toml"), 0)
+    );
+}
+
+#[test]
+fn a_qa_override_that_makes_no_sense_leaves_the_default_in_place() {
+    let l = PolicyLocation::from_env_values(
+        true,
+        Some("relative/environments.toml"),
+        Some("not-a-uid"),
+    );
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from(platform_default_path()), 0)
+    );
+    let l = PolicyLocation::from_env_values(true, Some(""), Some(""));
+    assert_eq!(
+        (l.path, l.expected_uid),
+        (PathBuf::from(platform_default_path()), 0)
+    );
+}
+
+// ── G2-3: which launcher is asking ───────────────────────────────────────────
+
+#[test]
+fn a_script_is_named_by_its_path_as_argv0_or_as_the_script_a_shell_runs() {
+    let path = Path::new("/abs/path/to/launcher.sh");
+    for args in [
+        "/abs/path/to/launcher.sh",
+        "/abs/path/to/launcher.sh staging --verbose",
+        "bash /abs/path/to/launcher.sh",
+        "/bin/bash /abs/path/to/launcher.sh",
+        "/usr/local/bin/bash /abs/path/to/launcher.sh arg1 arg2",
+        "sh /abs/path/to/launcher.sh",
+        "/bin/sh /abs/path/to/launcher.sh",
+        "zsh /abs/path/to/launcher.sh",
+        "/bin/zsh /abs/path/to/launcher.sh",
+        "bash -x /abs/path/to/launcher.sh",
+        "bash -eu /abs/path/to/launcher.sh",
+        "bash -- /abs/path/to/launcher.sh",
+    ] {
+        assert!(
+            launcher::argv_names(args, path),
+            "{args:?} runs the launcher"
+        );
+    }
+}
+
+#[test]
+fn a_command_that_merely_mentions_the_script_does_not_run_it() {
+    let path = Path::new("/abs/path/to/launcher.sh");
+    for args in [
+        "cat /abs/path/to/launcher.sh",
+        "vim /abs/path/to/launcher.sh",
+        "python3 /abs/path/to/launcher.sh",
+        "bash -c /abs/path/to/launcher.sh",
+        "bash -c echo /abs/path/to/launcher.sh",
+        "bash other.sh /abs/path/to/launcher.sh",
+        "/abs/path/to/launcher.sh.bak",
+        "/abs/path/to/launcher.sh2 arg",
+        "/abs/path/to/other.sh",
+        "bash /abs/path/to/launcher.shx",
+        "echo bash /abs/path/to/launcher.sh",
+        "",
+    ] {
+        assert!(
+            !launcher::argv_names(args, path),
+            "{args:?} does not run the launcher"
+        );
+    }
+}
+
+#[test]
+fn a_launcher_pinned_by_a_relative_path_is_never_matched() {
+    assert!(!launcher::argv_names(
+        "bash launcher.sh",
+        Path::new("launcher.sh")
+    ));
+    assert!(!launcher::argv_names(
+        "launcher.sh",
+        Path::new("launcher.sh")
+    ));
+    assert!(!launcher::argv_names("bash x", Path::new("")));
+}
+
+#[test]
+fn ancestry_lists_the_peer_and_its_parents_nearest_first_and_stops_at_init() {
+    let table = vec![
+        (50, 40, "nostromo tunnel open x".to_owned()),
+        (40, 30, "bash /abs/path/to/launcher.sh".to_owned()),
+        (30, 1, "-zsh".to_owned()),
+        (1, 0, "launchd".to_owned()),
+        (99, 1, "unrelated".to_owned()),
+    ];
+    let chain = launcher::ancestry(&table, 50);
+    assert_eq!(
+        chain,
+        vec![
+            (50, "nostromo tunnel open x".to_owned()),
+            (40, "bash /abs/path/to/launcher.sh".to_owned()),
+            (30, "-zsh".to_owned()),
+        ]
+    );
+    assert!(
+        launcher::ancestry(&table, 4_000_000).is_empty(),
+        "a pid the table lacks has no ancestry"
+    );
+}
+
+#[test]
+fn ancestry_survives_a_loop_and_a_very_deep_tree() {
+    let looped = vec![(10, 20, "a".to_owned()), (20, 10, "b".to_owned())];
+    let chain = launcher::ancestry(&looped, 10);
+    assert_eq!(
+        chain.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec![10, 20]
+    );
+
+    let deep: Vec<(u32, u32, String)> = (10..60).map(|p| (p, p + 1, format!("p{p}"))).collect();
+    let chain = launcher::ancestry(&deep, 10);
+    assert!(
+        chain.len() <= launcher::MAX_ANCESTORS + 1,
+        "only a bounded number of parents are looked at, got {}",
+        chain.len()
+    );
+    assert_eq!(chain[0].0, 10);
+}
+
+/// A pinned launcher script on disk and a policy that pins it.
+struct Pinned {
+    _dir: tempfile::TempDir,
+    script: PathBuf,
+    policy: Arc<policy::Policy>,
+}
+
+fn pinned() -> Pinned {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("launcher.sh");
+    std::fs::write(&script, "#!/bin/bash\necho hello\n").unwrap();
+    chmod(&script, 0o755);
+    let sha = policy::file_sha256(&script).unwrap();
+    let text = policy_toml(
+        TOP,
+        &[
+            tunnel_toml(
+                "staging-portal-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            ),
+            tunnel_toml(
+                "staging-reports-read",
+                "staging",
+                "read",
+                true,
+                "example-readonly",
+                None,
+            ),
+        ],
+        &["staging-portal-read"],
+        (21000, 21003),
+    )
+    .replace(LAUNCHER, &script.to_string_lossy())
+    .replace(PIN, &sha);
+    let PolicyState::Loaded(policy) = load_text(&text) else {
+        panic!("the pinned policy must load");
+    };
+    Pinned {
+        _dir: dir,
+        script,
+        policy,
+    }
+}
+
+fn chain_of(args: &str) -> Vec<(u32, String)> {
+    vec![
+        (PEER, "nostromo tunnel open x".to_owned()),
+        (4100, args.to_owned()),
+    ]
+}
+
+#[test]
+fn a_pinned_launcher_in_the_ancestry_whose_file_still_matches_sanctions_its_tunnels() {
+    let p = pinned();
+    let args = format!("bash {}", p.script.display());
+    let l = launcher::sanctioned(&p.policy, "staging-portal-read", &chain_of(&args))
+        .expect("sanctioned");
+    assert_eq!(l.name, "staging-db");
+    // Run directly by its shebang, as argv[0].
+    let direct = format!("{} --flag", p.script.display());
+    assert!(launcher::sanctioned(&p.policy, "staging-portal-read", &chain_of(&direct)).is_ok());
+}
+
+#[test]
+fn no_pinned_launcher_in_the_ancestry_is_not_sanctioned() {
+    let p = pinned();
+    assert_eq!(
+        launcher::sanctioned(&p.policy, "staging-portal-read", &chain_of("-zsh")).unwrap_err(),
+        LauncherRefusal::NotSanctioned
+    );
+    assert_eq!(
+        launcher::sanctioned(&p.policy, "staging-portal-read", &[]).unwrap_err(),
+        LauncherRefusal::NotSanctioned,
+        "no ancestry at all"
+    );
+    assert_eq!(
+        LauncherRefusal::NotSanctioned.code(),
+        "launcher_not_sanctioned"
+    );
+    assert_eq!(
+        LauncherRefusal::HashMismatch.code(),
+        "launcher_hash_mismatch"
+    );
+}
+
+#[test]
+fn a_pinned_launcher_is_not_sanctioned_for_a_tunnel_it_is_not_allowed() {
+    let p = pinned();
+    let args = format!("bash {}", p.script.display());
+    assert_eq!(
+        launcher::sanctioned(&p.policy, "staging-reports-read", &chain_of(&args)).unwrap_err(),
+        LauncherRefusal::NotSanctioned,
+        "the tunnel exists, but no launcher in the ancestry is allowed it"
+    );
+}
+
+#[test]
+fn a_launcher_changed_after_the_pin_is_a_hash_mismatch_and_so_is_one_that_is_gone() {
+    let p = pinned();
+    let args = format!("bash {}", p.script.display());
+    std::fs::write(&p.script, "#!/bin/bash\necho tampered\n").unwrap();
+    assert_eq!(
+        launcher::sanctioned(&p.policy, "staging-portal-read", &chain_of(&args)).unwrap_err(),
+        LauncherRefusal::HashMismatch
+    );
+    std::fs::remove_file(&p.script).unwrap();
+    assert_eq!(
+        launcher::sanctioned(&p.policy, "staging-portal-read", &chain_of(&args)).unwrap_err(),
+        LauncherRefusal::HashMismatch,
+        "a file that cannot be hashed does not match its pin"
+    );
+}
+
+// ── G2-11: the command line ──────────────────────────────────────────────────
+
+const CLI: &str = env!("CARGO_BIN_EXE_nostromo");
+
+struct Ran {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `nostromo` with an empty environment plus `env`, a deadline of 90 s.
+fn run_cli(args: &[&str], env: &[(&str, &str)]) -> Ran {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(CLI);
+    cmd.args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("start nostromo");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("nostromo {args:?} did not finish within 90 s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let out = child.wait_with_output().unwrap();
+    Ran {
+        code: status.code().expect("exited normally"),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn one_json_line(ran: &Ran) -> Value {
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one line of JSON on stdout, got {:?} (stderr {:?})",
+        ran.stdout,
+        ran.stderr
+    );
+    serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("{:?} is not JSON: {e}", lines[0]))
+}
+
+#[test]
+fn policy_hash_prints_the_sha256_of_the_file_and_exits_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("launcher.sh");
+    std::fs::write(&path, "abc").unwrap();
+    let ran = run_cli(&["policy", "hash", path.to_str().unwrap()], &[]);
+    assert_eq!(ran.code, cli::EXIT_OK, "{}", ran.stderr);
+    assert_eq!(
+        ran.stdout.trim(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "abc",
+        "the file is untouched"
+    );
+}
+
+#[test]
+fn policy_hash_of_a_file_that_is_not_there_fails_without_printing_a_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = run_cli(
+        &["policy", "hash", dir.path().join("nope").to_str().unwrap()],
+        &[],
+    );
+    assert_ne!(ran.code, cli::EXIT_OK);
+    assert!(
+        ran.stdout.trim().is_empty(),
+        "nothing on stdout: {:?}",
+        ran.stdout
+    );
+}
+
+/// `policy check` for a file at `path` as a QA daemon would read it.
+fn check(path: &Path, uid: &str) -> Ran {
+    run_cli(
+        &["policy", "check"],
+        &[
+            ("NOSTROMO_QA_DAEMON", "1"),
+            ("NOSTROMO_ENV_POLICY_PATH", path.to_str().unwrap()),
+            ("NOSTROMO_ENV_POLICY_UID", uid),
+        ],
+    )
+}
+
+#[test]
+fn policy_check_reports_loaded_and_exits_zero_leaving_the_file_alone() {
+    let (dir, location) = with_policy(&valid_policy());
+    let before = std::fs::read(&location.path).unwrap();
+    let ran = check(&location.path, "self");
+    assert_eq!(ran.code, cli::EXIT_OK, "{}", ran.stderr);
+    assert_eq!(one_json_line(&ran), json!({"state": "loaded"}));
+    assert_eq!(
+        std::fs::read(&location.path).unwrap(),
+        before,
+        "byte-identical afterwards"
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 1, "no file was added beside it: {names:?}");
+}
+
+#[test]
+fn policy_check_reports_the_reason_for_a_rejected_policy_and_exits_three() {
+    let (_dir, location) = with_policy("not toml [");
+    let before = std::fs::read(&location.path).unwrap();
+    let ran = check(&location.path, "self");
+    assert_eq!(ran.code, cli::EXIT_REFUSED);
+    assert_eq!(
+        one_json_line(&ran),
+        json!({"state": "rejected", "reason": "parse_error"})
+    );
+    assert_eq!(std::fs::read(&location.path).unwrap(), before);
+
+    // The same good file, but the checker expects another owner.
+    let (_dir, location) = with_policy(&valid_policy());
+    let wrong_uid = (uid() + 1).to_string();
+    let ran = check(&location.path, &wrong_uid);
+    assert_eq!(ran.code, cli::EXIT_REFUSED);
+    assert_eq!(
+        one_json_line(&ran),
+        json!({"state": "rejected", "reason": "owner_not_root"})
+    );
+
+    let (_dir, location) = with_policy(&one_production("write", true, None));
+    let ran = check(&location.path, "self");
+    assert_eq!(ran.code, cli::EXIT_REFUSED);
+    assert_eq!(
+        one_json_line(&ran),
+        json!({"state": "rejected", "reason": "production_write"})
+    );
+}
+
+#[test]
+fn policy_check_reports_absent_and_exits_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = check(&dir.path().join("environments.toml"), "self");
+    assert_eq!(ran.code, cli::EXIT_REFUSED);
+    assert_eq!(one_json_line(&ran), json!({"state": "absent"}));
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "nothing was created"
+    );
+}
+
+#[test]
+fn tunnel_open_with_no_daemon_prints_daemon_unavailable_and_exits_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("nope.sock");
+    let ran = run_cli(
+        &["tunnel", "open", "staging-portal-read"],
+        &[(
+            nostromo::ipc::protocol::SOCKET_PATH_ENV,
+            socket.to_str().unwrap(),
+        )],
+    );
+    assert_eq!(ran.code, cli::EXIT_REFUSED, "stderr: {}", ran.stderr);
+    assert_eq!(
+        one_json_line(&ran),
+        json!({"ok": false, "error": "daemon_unavailable"})
+    );
+    assert!(!socket.exists(), "the command did not start a daemon");
+}
+
+#[test]
+fn the_exit_codes_are_zero_for_success_and_three_for_a_refusal() {
+    assert_eq!(cli::EXIT_OK, 0);
+    assert_eq!(cli::EXIT_REFUSED, 3);
+}
+
+#[test]
+fn an_opened_reply_prints_the_tunnel_port_and_expiry_and_exits_zero() {
+    let reply = ServerMsg::EnvTunnelOpened {
+        tunnel_id: "staging-portal-read".into(),
+        port: 21001,
+        expires_at: "2026-12-16T16:00:00Z".into(),
+    };
+    let (line, code) = cli::open_reply_line(&reply).expect("a reply to an open");
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap(),
+        json!({"ok": true, "tunnel": "staging-portal-read", "port": 21001, "expires_at": "2026-12-16T16:00:00Z"})
+    );
+    assert!(!line.contains('\n'), "one line");
+}
+
+#[test]
+fn a_refused_reply_prints_its_code_and_exits_three() {
+    for code in TunnelRefusal::ALL.map(TunnelRefusal::code) {
+        let reply = ServerMsg::EnvTunnelRefused { code: code.into() };
+        let (line, exit) = cli::open_reply_line(&reply).expect("a reply to an open");
+        assert_eq!(exit, 3, "{code}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"ok": false, "error": code})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&cli::refused_line(code)).unwrap(),
+            json!({"ok": false, "error": code})
+        );
+    }
+}
+
+#[test]
+fn frames_that_are_not_a_reply_to_an_open_are_not_printed() {
+    assert!(cli::open_reply_line(&ServerMsg::EnvTunnelList { tunnels: vec![] }).is_none());
+    assert!(cli::open_reply_line(&ServerMsg::EnvTunnelResolved {
+        request_id: "r".into(),
+        outcome: "approved".into()
+    })
+    .is_none());
+}
+
+#[test]
+fn state_line_names_the_state_and_only_a_rejection_has_a_reason() {
+    let l = |s: &PolicyState| serde_json::from_str::<Value>(&cli::state_line(s)).unwrap();
+    assert_eq!(l(&PolicyState::Absent), json!({"state": "absent"}));
+    assert_eq!(
+        l(&PolicyState::Rejected(RejectReason::Symlink)),
+        json!({"state": "rejected", "reason": "symlink"})
+    );
+    assert_eq!(l(&load_text(&valid_policy())), json!({"state": "loaded"}));
+}
+
+// ── G2-12: what the agent guard says ─────────────────────────────────────────
+
+/// A world with no tmux and no processes: the verdict depends on the command alone.
+struct NoTmux;
+
+impl PaneProbe for NoTmux {
+    fn pane(&self, _: &TmuxSocket, _: &str) -> Result<Option<PaneInfo>, ProbeError> {
+        Ok(None)
+    }
+    fn all_panes(&self, _: &TmuxSocket) -> Result<Vec<PaneInfo>, ProbeError> {
+        Ok(Vec::new())
+    }
+    fn subtree_args(&self, _: u32) -> Result<Vec<String>, ProbeError> {
+        Ok(Vec::new())
+    }
+    fn servers(&self, _: &[PathBuf]) -> Result<Vec<TmuxSocket>, ProbeError> {
+        Ok(vec![TmuxSocket::Default])
+    }
+}
+
+fn verdict(command: &str) -> GuardVerdict {
+    let payload: HookPayload = serde_json::from_value(json!({
+        "session_id": "s-1", "tool_use_id": "toolu_1", "hook_event_name": "PreToolUse",
+        "permission_mode": "bypassPermissions", "cwd": "/tmp",
+        "tool_name": "Bash", "tool_input": { "command": command, "description": "x" },
+    }))
+    .unwrap();
+    evaluate(&payload, &NoTmux).unwrap_or_else(|e| panic!("{command:?}: the guard errored: {e:?}"))
+}
+
+#[test]
+fn an_agent_cannot_start_an_aws_session_or_task_itself_whatever_the_profile() {
+    let mut wrong = Vec::new();
+    for profile in [
+        "example-staging",
+        "example-production",
+        "nostromo-staging-portal-read",
+    ] {
+        for command in [
+            format!("aws ssm start-session --target i-00000000000000000 --profile {profile}"),
+            format!(
+                "aws ssm start-session --target i-00000000000000000 \
+                 --document-name AWS-StartPortForwardingSessionToRemoteHost \
+                 --parameters host=db.example.internal,portNumber=3306,localPortNumber=3307 \
+                 --profile {profile} --region us-east-2"
+            ),
+            format!("aws ecs execute-command --cluster c --task t --interactive --command bash --profile {profile}"),
+            format!("aws ecs run-task --cluster c --task-definition td --profile {profile}"),
+            format!("AWS_PROFILE={profile} aws ssm start-session --target i-00000000000000000"),
+            format!("AWS_PROFILE={profile} aws ecs execute-command --cluster c --task t --interactive --command bash"),
+            format!("AWS_PROFILE={profile} aws ecs run-task --cluster c --task-definition td"),
+            format!("export AWS_PROFILE={profile} && aws ssm start-session --target i-00000000000000000"),
+        ] {
+            if !matches!(verdict(&command), GuardVerdict::Block { .. }) {
+                wrong.push(command);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "these were not blocked:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn asking_the_daemon_for_a_tunnel_is_allowed() {
+    for command in [
+        "nostromo tunnel open staging-portal-read",
+        "nostromo tunnel open production-portal-read",
+        "nostromo tunnel list",
+        "nostromo tunnel close staging-portal-read",
+    ] {
+        assert_eq!(verdict(command), GuardVerdict::Allow, "{command}");
+    }
+}
