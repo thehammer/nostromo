@@ -71,6 +71,12 @@ public enum ServerMsg {
 
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
+    /// Fred's Slack state and conversation list. Only the verified Mac app receives these frames.
+    case slackState(SlackState)
+    /// A page of one conversation or thread, answering `slack_conversation_request`.
+    case slackConversation(SlackConversationFrame)
+    /// The answer to a Slack verb.
+    case slackResult(SlackResult)
 
     /// Structural layout update for a focus (create_pane / reset_panes / set_pane_layout).
     case focusLayout(tag: String, tree: PaneTree, focusedPane: String?)
@@ -1371,6 +1377,15 @@ extension ServerMsg {
             if let m = try? dec.decode(FredStateWrapper.self, from: data) {
                 return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
+
+        case "slack_state":
+            if let m = try? dec.decode(SlackState.self, from: data) { return .slackState(m) }
+
+        case "slack_conversation":
+            if let m = try? dec.decode(SlackConversationFrame.self, from: data) { return .slackConversation(m) }
+
+        case "slack_result":
+            if let m = try? dec.decode(SlackResult.self, from: data) { return .slackResult(m) }
 
         case "withheld":
             if let m = try? dec.decode(WithheldWrapper.self, from: data) {
