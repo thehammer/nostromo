@@ -1188,3 +1188,182 @@ fn a_recorded_version_does_not_matter_once_the_bump_is_no_longer_held() {
         Some((QueueGroup::NeedsYou, QueueReason::NewPr))
     );
 }
+
+// ── Unknown checks must not un-hold a held bump ──────────────────────────────
+
+#[test]
+fn unknown_checks_do_not_un_hold_a_bump_held_on_known_facts() {
+    let commented = reviewed(MyLastVerdict::Commented, "sha-old");
+    let holds: [(&str, CandidateFacts<'_>, QueueReason); 3] = [
+        ("major", held_major(), QueueReason::HeldRuleMajor),
+        (
+            "actions",
+            bot(
+                "Bump a/b from 3.1.0 to 3.2.0",
+                "dependabot/github_actions/a/b-3.2.0",
+                Some(false),
+            ),
+            QueueReason::HeldRuleActions,
+        ),
+        (
+            "our commits",
+            bot(
+                "Bump x from 1.2.3 to 1.2.4",
+                "dependabot/npm_and_yarn/x-1.2.4",
+                Some(true),
+            ),
+            QueueReason::HeldRuleOurCommits,
+        ),
+    ];
+    for (label, hold, reason) in holds {
+        // Never reviewed.
+        let f = CandidateFacts {
+            ci_state: CiState::Unknown,
+            ..hold.clone()
+        };
+        assert_eq!(
+            verdict(&f),
+            Some((QueueGroup::Held, reason)),
+            "{label}, never reviewed"
+        );
+        // Reviewed at an older head: rebased before GitHub created any checks.
+        let f = CandidateFacts {
+            ci_state: CiState::Unknown,
+            activity: Some(&commented),
+            ..hold
+        };
+        assert_eq!(
+            verdict(&f),
+            Some((QueueGroup::Held, reason)),
+            "{label}, reviewed at an older head"
+        );
+    }
+}
+
+#[test]
+fn a_re_request_still_lifts_a_hold_whose_checks_are_unknown() {
+    let commented = reviewed(MyLastVerdict::Commented, "sha-old");
+    let f = CandidateFacts {
+        ci_state: CiState::Unknown,
+        requested: true,
+        activity: Some(&commented),
+        ..held_major()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain))
+    );
+}
+
+#[test]
+fn unknown_checks_on_a_bump_that_would_be_ready_or_has_missing_facts_are_facts_missing() {
+    // Would be ready.
+    let f = CandidateFacts {
+        ci_state: CiState::Unknown,
+        ..clean_patch()
+    };
+    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "clean patch");
+    // Facts already missing.
+    for (label, f) in [
+        (
+            "unreadable versions",
+            bot("Fix the thing", "dependabot/npm_and_yarn/x", Some(false)),
+        ),
+        (
+            "commit authors unknown",
+            bot(
+                "Bump x from 1.2.3 to 1.2.4",
+                "dependabot/npm_and_yarn/x-1.2.4",
+                None,
+            ),
+        ),
+        (
+            "branch unread",
+            bot("Bump x from 1.2.3 to 3.0.0", "", Some(false)),
+        ),
+    ] {
+        let f = CandidateFacts {
+            ci_state: CiState::Unknown,
+            ..f
+        };
+        assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "{label}");
+    }
+}
+
+#[test]
+fn known_pending_or_failing_checks_still_come_before_a_hold() {
+    for (ci_state, reason) in [
+        (CiState::Pending, QueueReason::ChecksRunning),
+        (CiState::Failure, QueueReason::ChecksFailing),
+    ] {
+        let f = CandidateFacts {
+            ci_state,
+            ..held_major()
+        };
+        assert_eq!(verdict(&f), Some((QueueGroup::CiNotReady, reason)));
+    }
+}
+
+// ── Reviewed by me, verdict unknown, no facts ────────────────────────────────
+
+#[test]
+fn a_pr_i_reviewed_whose_verdict_and_facts_are_unknown_is_shown() {
+    let f = CandidateFacts {
+        reviewed_by_me: true,
+        listed: false,
+        requested: false,
+        my_review: None,
+        activity: None,
+        ..base()
+    };
+    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING);
+}
+
+// ── A digits-only token is not a version ─────────────────────────────────────
+
+#[test]
+fn a_digits_only_commit_hash_is_not_a_target_version() {
+    use nostromo::data::perri_curation::dependabot::target_version;
+    assert_eq!(target_version("Bump a/b from 3.1.0 to 1234567", ""), None);
+    assert_eq!(
+        target_version(
+            "Bump a/b from 3.1.0 to 1234567",
+            "dependabot/github_actions/a/b-1234567"
+        ),
+        None
+    );
+    assert_eq!(
+        target_version("Update a/b", "dependabot/github_actions/a/b-1234567"),
+        None
+    );
+    assert_eq!(
+        target_version("Bump x from 1.0.0 to 2.0.0", ""),
+        Some("2.0.0".to_owned())
+    );
+}
+
+#[test]
+fn a_digits_only_commit_hash_never_shows_as_a_version_change() {
+    let f = held_at(
+        "Bump a/b from 3.1.0 to 1234567",
+        "dependabot/github_actions/a/b-1234567",
+        Some(false),
+        Some("4.0.0"),
+    );
+    // The update type still reads the digits as a major (a hold either way);
+    // what matters is that no version change is claimed.
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::HeldRuleMajor))
+    );
+    let f = held_at(
+        "Update a/b",
+        "dependabot/github_actions/a/b-1234567",
+        Some(false),
+        Some("4.0.0"),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::HeldRuleActions))
+    );
+}

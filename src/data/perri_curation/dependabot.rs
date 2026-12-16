@@ -93,12 +93,15 @@ pub fn update_type(from: &str, to: &str) -> Option<UpdateType> {
 
 /// The version a dependabot PR moves to, for noticing that it moved again.
 /// From the title (`… to <version>`), else the last segment of the branch
-/// (`dependabot/<ecosystem>/<package>-<version>`).  Only a numeric version
-/// counts: a group's hash, a pinned SHA or anything unreadable is `None`,
-/// which never counts as a change.  A leading `v` is dropped.
+/// (`dependabot/<ecosystem>/<package>-<version>`).  Only a dotted numeric
+/// version counts: a group's hash, a pinned SHA (even one made only of
+/// digits), a bare major tag (`v5`) or anything unreadable is `None`, which
+/// never counts as a change.  A leading `v` is dropped.
 pub fn target_version(title: &str, head_ref: &str) -> Option<String> {
-    let numeric =
-        |v: &str| components(v).map(|_| v.trim().trim_start_matches(['v', 'V']).to_owned());
+    let numeric = |v: &str| {
+        let v = v.trim().trim_start_matches(['v', 'V']);
+        (v.contains('.') && components(v).is_some()).then(|| v.to_owned())
+    };
     if let Some((_, _, to)) = parse_title(title) {
         return numeric(&to);
     }

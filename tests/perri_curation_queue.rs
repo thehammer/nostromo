@@ -40,6 +40,8 @@ struct World {
     no_facts: bool,
     /// The GraphQL read of these PR numbers fails.
     failing_reads: Vec<u64>,
+    /// The reviews read (`/pulls/{n}/reviews`) of these PR numbers fails.
+    failing_reviews: Vec<u64>,
 }
 
 impl World {
@@ -49,6 +51,7 @@ impl World {
             prs: v["prs"].as_array().unwrap().clone(),
             no_facts: false,
             failing_reads: Vec::new(),
+            failing_reviews: Vec::new(),
         }
     }
 
@@ -139,9 +142,14 @@ impl World {
                            "user": {"login": r["author"]}})
                 })
                 .collect();
+            let reviews_answer = if self.failing_reviews.contains(&n) {
+                ResponseTemplate::new(502)
+            } else {
+                ResponseTemplate::new(200).set_body_json(reviews)
+            };
             Mock::given(method("GET"))
                 .and(path(format!("/repos/{REPO}/pulls/{n}/reviews")))
-                .respond_with(ResponseTemplate::new(200).set_body_json(reviews))
+                .respond_with(reviews_answer)
                 .mount(server)
                 .await;
             let conclusion = match p["ci"].as_str().unwrap() {
@@ -155,8 +163,19 @@ impl World {
                 "completed"
             };
             // "unknown": GitHub reports no check on the head at all.
+            // "skipped": every check run finished as skipped, neutral or
+            // cancelled, which GitHub's roll-up cannot call a pass.
             let runs = if p["ci"] == "unknown" {
                 json!([])
+            } else if p["ci"] == "skipped" {
+                json!(["skipped", "neutral", "cancelled"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| json!({
+                        "name": format!("job-{i}"), "status": "completed", "conclusion": c,
+                        "id": i + 1, "app": {"slug": "github-actions"}, "output": {}
+                    }))
+                    .collect::<Vec<_>>())
             } else {
                 json!([{
                     "name": "build", "status": status, "conclusion": conclusion,
@@ -1101,4 +1120,188 @@ fn no_query_asks_for_a_comment_or_review_body() {
     // The probe's one `body` is the PR description the ticket scan reads (not a
     // comment or a review), as it was before this change.
     assert_eq!(PR_PROBE_QUERY.matches("body").count(), 1);
+}
+
+// ── The saved target version outlives a stay outside `held` ─────────────────
+
+/// Dependabot retargets H1 to `version`: a new head and a moved `updated_at`.
+fn retarget_h1(h: &mut Harness, version: &str, ci: &str, updated_at: &str) {
+    let p = h.world.pr("H1");
+    p["title"] = json!(format!("Bump left-pad from 1.4.2 to {version}"));
+    p["head_ref"] = json!(format!("dependabot/npm_and_yarn/left-pad-{version}"));
+    p["head"] = json!(format!("sha-h1-{version}-{ci}-{updated_at}"));
+    p["ci"] = json!(ci);
+    p["updated_at"] = json!(updated_at);
+}
+
+fn to_version(r: &Rendered, id: &str) -> Option<String> {
+    r.row(id)?.dependabot.as_ref()?.to_version.clone()
+}
+
+#[tokio::test]
+async fn a_retarget_while_checks_run_is_still_flagged_once_they_pass() {
+    let mut h = Harness::new().await;
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    retarget_h1(&mut h, "3.0.0", "pending", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((CiNotReady, ChecksRunning)));
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+}
+
+#[tokio::test]
+async fn a_retarget_whose_checks_are_briefly_unknown_is_still_flagged() {
+    let mut h = Harness::new().await;
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    // GitHub has not created any check run on the new head yet.
+    retarget_h1(&mut h, "3.0.0", "unknown", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(
+        r.placed("H1"),
+        Some((Held, NewTargetVersion)),
+        "unknown checks do not un-hold a major"
+    );
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+}
+
+#[tokio::test]
+async fn a_re_request_lifts_a_hold_for_one_poll_and_the_flag_is_still_there_after() {
+    let mut h = Harness::new().await;
+    // I reviewed H1, so a request of me is a re-request.
+    let p = h.world.pr("H1");
+    p["reviews"] = json!([{"author": ME, "state": "COMMENTED",
+                           "at": "2026-12-14T10:00:00Z", "commit": "sha-h1"}]);
+    p["search"] = json!(["needs", "reviewed"]);
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    h.world.pr("H1")["search"] = json!(["needs", "reviewed", "requested"]);
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((NeedsYou, ReviewRequestedAgain)));
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
+    h.world.pr("H1")["search"] = json!(["needs", "reviewed"]);
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+}
+
+#[tokio::test]
+async fn a_pr_that_leaves_the_list_or_closes_starts_a_new_hold_when_it_returns() {
+    // It drops out of every search.
+    let mut h = Harness::new().await;
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    h.world.pr("H1")["search"] = json!([]);
+    let r = h.poll().await;
+    assert!(r.row("H1").is_none());
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    h.world.pr("H1")["search"] = json!(["needs"]);
+    let r = h.poll().await;
+    assert_eq!(
+        r.placed("H1"),
+        Some((Held, HeldRuleMajor)),
+        "a new hold: no chip"
+    );
+
+    // It closes while the search still lists it.
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.world.pr("H1")["state"] = json!("closed");
+    let r = h.poll().await;
+    assert!(r.row("H1").is_none());
+
+    h.world.pr("H1")["state"] = json!("open");
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)), "reopened");
+}
+
+#[tokio::test]
+async fn a_second_retarget_keeps_the_flag_and_changes_the_row_for_clients() {
+    let mut h = Harness::new().await;
+    h.poll().await; // held at 2.0.0
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+    let revision = r.snap.curation.unwrap().revision;
+
+    // The chip is kept against the version the hold began at (2.0.0); what
+    // changes on the row is its new version and head.
+    retarget_h1(&mut h, "4.0.0", "success", "2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+    assert_eq!(to_version(&r, "H1").as_deref(), Some("4.0.0"));
+    assert!(
+        r.snap.curation.unwrap().revision > revision,
+        "the change is visible to clients"
+    );
+}
+
+// ── Unknown checks must not un-hold a held major ─────────────────────────────
+
+#[tokio::test]
+async fn h1_rebased_before_github_made_any_checks_stays_held() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    let p = h.world.pr("H1");
+    p["head"] = json!("sha-h1-rebased");
+    p["ci"] = json!("unknown");
+    h.world.touch("H1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+}
+
+#[tokio::test]
+async fn skipped_neutral_or_cancelled_checks_leave_h1_held_and_r1_shown() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    let p = h.world.pr("H1");
+    p["head"] = json!("sha-h1-skipped");
+    p["ci"] = json!("skipped");
+    h.world.touch("H1");
+    // R1 is a clean patch whose checks all ended skipped or neutral.
+    let p = h.world.pr("R1");
+    p["head"] = json!("sha-r1-skipped");
+    p["ci"] = json!("skipped");
+    h.world.touch("R1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+    assert_eq!(r.placed("R1"), Some((NeedsYou, FactsMissing)));
+}
+
+// ── A PR I reviewed, with no verdict and no facts, is shown ──────────────────
+
+#[tokio::test]
+async fn a_reviewed_pr_whose_reads_all_failed_is_shown_until_a_read_succeeds() {
+    // After a restart: a fresh harness, nothing cached.
+    let mut h = Harness::new().await;
+    let p = h.world.pr("W2");
+    p["search"] = json!(["reviewed"]);
+    h.world.failing_reviews = vec![112];
+    h.world.failing_reads = vec![112];
+    let r = h.poll().await;
+    assert_eq!(r.placed("W2"), Some((NeedsYou, FactsMissing)));
+    assert!(r.visible_ids().contains(&"W2".to_owned()));
+
+    // The reads work again (the PR moved, so the back-off does not apply):
+    // my comment is at its current head and nothing came after it.
+    h.world.failing_reviews.clear();
+    h.world.failing_reads.clear();
+    h.world.pr("W2")["updated_at"] = json!("2026-12-14T11:00:10Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("W2"), Some((AwaitingAuthor, WaitingCommented)));
+    assert!(r.hidden_ids().contains(&"W2".to_owned()));
 }

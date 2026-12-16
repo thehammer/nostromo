@@ -14,7 +14,7 @@
 //! 3. A review request of me on a human's PR: `needs_you`, over failing checks.
 //! 4. Failing checks (any PR), or unfinished checks on a dependabot PR:
 //!    `ci_not_ready`.  A dependabot PR whose checks are unknown is `needs_you`
-//!    (`facts_missing`).
+//!    (`facts_missing`) unless a hold on known facts applies (step 5).
 //! 5. Dependabot: a **hold** (major, GitHub Actions, our commits, a group
 //!    update) applies only on known facts and survives rebases and the bot's
 //!    own comments; only a re-request or a mention lifts it.  A new target
@@ -25,7 +25,8 @@
 //!    mentioned, dismissed, ready again, re-requested): `needs_you`.
 //! 7. My newest review is a comment or a change request at this head:
 //!    `awaiting_author`.
-//! 8. GitHub lists the PR for me, or I asked changes and no facts were read:
+//! 8. GitHub lists the PR for me, or I asked changes and no facts were read,
+//!    or GitHub says I reviewed it and no read told us the verdict:
 //!    `needs_you`.
 //!
 //! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
@@ -164,9 +165,16 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         return Some(needs_you(reason, also_reviewed));
     }
 
+    let bump = is_dependabot.then(|| {
+        let d = dependabot::facts(f.title, f.head_ref, f.foreign_commits);
+        bump_verdict(&d, dependabot::is_group_title(f.title))
+    });
+
     // 4. Checks.  A failed or missing CI read is not evidence of red checks:
-    // only a KNOWN failure or pending state hides a row.
-    if is_dependabot && f.ci_state == CiState::Unknown {
+    // only a KNOWN failure or pending state hides a row.  Unknown checks show
+    // a bump that would otherwise be ready (or whose facts are missing); a
+    // hold rests on known facts and stays held.
+    if f.ci_state == CiState::Unknown && matches!(bump, Some(Bump::Ready | Bump::Missing)) {
         return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
     }
     let ci_not_ready = match f.ci_state {
@@ -184,9 +192,8 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
 
     // 5. Dependabot.
     let mut dependabot_ready = false;
-    if is_dependabot {
-        let d = dependabot::facts(f.title, f.head_ref, f.foreign_commits);
-        match bump_verdict(&d, dependabot::is_group_title(f.title)) {
+    if let Some(bump) = bump {
+        match bump {
             Bump::Held(reason) => {
                 // A hold survives a rebase and the bot's own comments, even on
                 // a PR I reviewed; only these lift it.
@@ -280,6 +287,11 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
             QueueReason::NewPr
         };
         return Some(needs_you(reason, also_reviewed));
+    }
+    // GitHub says I reviewed it, but no read has told us the verdict or what
+    // happened since (both reads failed): shown until one succeeds.
+    if f.reviewed_by_me && !reviewed && act.is_none() {
+        return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
     }
     None
 }

@@ -112,7 +112,7 @@ use crate::{
         perri_curation::{
             dependabot,
             revision::RevisionTracker,
-            rules::{curate, CandidateFacts},
+            rules::{bump_verdict, curate, Bump, CandidateFacts},
             Curated, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
         },
         perri_pr_native::prefetch_into_cache,
@@ -396,8 +396,11 @@ pub struct QueueCaches {
     /// Candidates whose activity read keeps failing, and when to try again.
     pub activity_backoff: HashMap<(String, u64), ReadBackoff>,
     /// The target version a dependabot PR had when it was first placed in
-    /// `held`; a later, different one shows as `new_target_version`.  Dropped
-    /// when the PR leaves `held` or the ledger.
+    /// `held`; a later, different one shows as `new_target_version`.  Kept
+    /// while the dependabot rule still holds the PR (see
+    /// `record_hold_targets`); dropped when the bump turns ready, the PR
+    /// closes or leaves the ledger.  Memory only: a retarget while the daemon
+    /// is down is not noticed.
     pub hold_targets: HashMap<(String, u64), String>,
 }
 
@@ -852,24 +855,37 @@ pub fn render_with_suppression(
 }
 
 /// Remember the target version of each PR now in `held` (the first one seen
-/// stays), and forget the PRs that are not held or are gone.
+/// stays).  The record is kept while the PR is still in the ledger and the
+/// dependabot rule alone (title, branch, commits) still holds it, so a poll
+/// spent in `ci_not_ready`, with unknown checks, or lifted by a request does
+/// not lose it.  It is dropped when the bump turns ready, the PR closes, or it
+/// leaves the ledger.
 fn record_hold_targets(caches: &mut QueueCaches, me: &str, teams: &[String]) {
-    let mut held: HashMap<(String, u64), Option<String>> = HashMap::new();
-    for (key, c) in &caches.candidates {
+    let candidates = &caches.candidates;
+    caches.hold_targets.retain(|key, _| {
+        candidates
+            .get(key)
+            .is_some_and(|c| !c.closed_or_merged && rule_still_holds(c))
+    });
+    for (key, c) in candidates {
         let is_held = curate_candidate(c, me, teams).is_some_and(|k| k.group == QueueGroup::Held);
-        if is_held {
-            held.insert(
-                key.clone(),
-                dependabot::target_version(&c.title, &c.head_ref),
-            );
+        if !is_held {
+            continue;
+        }
+        if let Some(version) = dependabot::target_version(&c.title, &c.head_ref) {
+            caches.hold_targets.entry(key.clone()).or_insert(version);
         }
     }
-    caches.hold_targets.retain(|key, _| held.contains_key(key));
-    for (key, version) in held {
-        if let Some(version) = version {
-            caches.hold_targets.entry(key).or_insert(version);
-        }
+}
+
+/// The dependabot rule on its own, without CI or lifts: anything but a known
+/// ready bump keeps a saved target version (missing facts are not a release).
+fn rule_still_holds(c: &Candidate) -> bool {
+    if !dependabot::is_dependabot(&c.author) {
+        return false;
     }
+    let d = dependabot::facts(&c.title, &c.head_ref, c.foreign_commits());
+    bump_verdict(&d, dependabot::is_group_title(&c.title)) != Bump::Ready
 }
 
 /// Render the whole ledger, in insertion order, into the visible and hidden
