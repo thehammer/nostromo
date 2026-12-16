@@ -1,0 +1,774 @@
+//! The curated queue end to end: a fake GitHub, one full poll, the groups.
+//!
+//! The world is `tests/fixtures/perri_curation/queue_2026_12_15.json`, a
+//! synthetic 13-PR queue under a placeholder repository: two PRs that need the
+//! operator (A, B), five waiting on their authors (W1-W5), five dependabot PRs
+//! held by rule (H1-H5) and one dependabot PR with failing checks (R1).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use wiremock::matchers::{body_string_contains, method, path, path_regex, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use nostromo::config::Config;
+use nostromo::data::github_client::GithubClient;
+use nostromo::data::perri_curation::revision::RevisionTracker;
+use nostromo::data::perri_curation::{
+    AlsoReviewed, Ecosystem, QueueCounts, QueueGroup, QueueReason, UpdateType,
+};
+use nostromo::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
+use nostromo::data::perri_queue_native::{
+    PerriQueueNativeSource, QueueCaches, API_BASE_OVERRIDE, MAX_ACTIVITY_READS_PER_POLL,
+};
+use nostromo::data::perri_suppress::SuppressStore;
+
+const ME: &str = "operator";
+const FIXTURE: &str = include_str!("fixtures/perri_curation/queue_2026_12_15.json");
+const REPO: &str = "example-org/app";
+const LATER: &str = "2026-12-15T12:00:00Z";
+const AFTER_REVIEW: &str = "2026-12-14T20:00:00Z";
+
+// ── The world ────────────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct World {
+    prs: Vec<Value>,
+    /// Every GraphQL read fails.
+    no_facts: bool,
+}
+
+impl World {
+    fn load() -> Self {
+        let v: Value = serde_json::from_str(FIXTURE).unwrap();
+        World {
+            prs: v["prs"].as_array().unwrap().clone(),
+            no_facts: false,
+        }
+    }
+
+    fn pr(&mut self, id: &str) -> &mut Value {
+        self.prs
+            .iter_mut()
+            .find(|p| p["id"] == id)
+            .unwrap_or_else(|| panic!("no PR {id}"))
+    }
+
+    fn number(&self, id: &str) -> u64 {
+        self.prs.iter().find(|p| p["id"] == id).unwrap()["number"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn id_of(&self, number: u64) -> String {
+        self.prs.iter().find(|p| p["number"] == number).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The PR changed at `LATER`: new facts must be read.
+    fn touch(&mut self, id: &str) {
+        self.pr(id)["updated_at"] = json!(LATER);
+    }
+
+    fn push_timeline(&mut self, id: &str, node: Value) {
+        self.pr(id)["timeline"].as_array_mut().unwrap().push(node);
+        self.touch(id);
+    }
+
+    async fn mount(&self, server: &MockServer) {
+        let search = |kind: &str| -> Vec<Value> {
+            self.prs
+                .iter()
+                .filter(|p| p["search"].as_array().unwrap().iter().any(|s| s == kind))
+                .map(|p| {
+                    json!({
+                        "number": p["number"],
+                        "title": p["title"],
+                        "html_url": format!("https://github.com/{REPO}/pull/{}", p["number"]),
+                        "repository_url": format!("https://api.github.com/repos/{REPO}"),
+                        "user": { "login": p["author"] },
+                        "draft": p.get("draft").and_then(|d| d.as_bool()).unwrap_or(false),
+                        "updated_at": p["updated_at"],
+                    })
+                })
+                .collect()
+        };
+        for (q, kind) in [
+            (
+                "is:open is:pr review-requested:@me org:Carefeed archived:false",
+                "requested",
+            ),
+            (
+                "is:open is:pr review:required org:Carefeed archived:false",
+                "needs",
+            ),
+            (
+                "is:open is:pr reviewed-by:@me org:Carefeed archived:false",
+                "reviewed",
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/search/issues"))
+                .and(query_param("q", q))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"items": search(kind)})),
+                )
+                .mount(server)
+                .await;
+        }
+
+        for p in &self.prs {
+            let n = p["number"].as_u64().unwrap();
+            let head = p["head"].as_str().unwrap();
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{REPO}/pulls/{n}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "head": {"sha": head, "ref": p["head_ref"]},
+                    "state": p.get("state").and_then(|s| s.as_str()).unwrap_or("open"),
+                    "merged_at": null,
+                })))
+                .mount(server)
+                .await;
+            let reviews: Vec<Value> = p["reviews"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    json!({"state": r["state"], "submitted_at": r["at"],
+                           "user": {"login": r["author"]}})
+                })
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{REPO}/pulls/{n}/reviews")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(reviews))
+                .mount(server)
+                .await;
+            let conclusion = match p["ci"].as_str().unwrap() {
+                "failure" => json!("failure"),
+                "pending" => Value::Null,
+                _ => json!("success"),
+            };
+            let status = if p["ci"] == "pending" {
+                "in_progress"
+            } else {
+                "completed"
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{REPO}/commits/{head}/check-runs")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "check_runs": [{
+                        "name": "build", "status": status, "conclusion": conclusion,
+                        "id": 1, "app": {"slug": "github-actions"}, "output": {}
+                    }]
+                })))
+                .mount(server)
+                .await;
+            let answer = if self.no_facts {
+                ResponseTemplate::new(502)
+            } else {
+                ResponseTemplate::new(200).set_body_json(self.activity(p))
+            };
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .and(body_string_contains("PrActivity"))
+                .and(body_string_contains(format!("\"number\":{n}")))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
+    }
+
+    fn activity(&self, p: &Value) -> Value {
+        let bot = p["author_type"] == "Bot";
+        let login = if bot {
+            "dependabot"
+        } else {
+            p["author"].as_str().unwrap()
+        };
+        let reviews: Vec<Value> = p["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                json!({
+                    "state": r["state"], "submittedAt": r["at"],
+                    "author": {"login": r["author"], "__typename": "User"},
+                    "commit": {"oid": r["commit"]},
+                })
+            })
+            .collect();
+        let mut pr = json!({
+            "headRefOid": p["head"],
+            "headRefName": p["head_ref"],
+            "title": p["title"],
+            "isDraft": false,
+            "state": "OPEN",
+            "merged": false,
+            "author": {"login": login, "__typename": p["author_type"]},
+            "reviewRequests": {"nodes": []},
+            "reviews": {"nodes": reviews},
+            "timelineItems": {"nodes": p["timeline"]},
+        });
+        if let Some(commits) = p["commits"].as_array() {
+            let total = p
+                .get("commit_total")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(commits.len() as u64);
+            let nodes: Vec<Value> = commits
+                .iter()
+                .map(|c| {
+                    json!({"commit": {
+                        "oid": "c",
+                        "signature": {"isValid": true, "wasSignedByGitHub": c["signed_by_github"]},
+                        "authors": {"totalCount": 1, "nodes": [{"user": {"login": c["login"]}}]},
+                    }})
+                })
+                .collect();
+            pr["commits"] = json!({"totalCount": total, "nodes": nodes});
+        }
+        json!({"data": {"repository": {"pullRequest": pr}}})
+    }
+}
+
+// ── The harness ──────────────────────────────────────────────────────────────
+
+struct Harness {
+    server: MockServer,
+    source: PerriQueueNativeSource,
+    client: GithubClient,
+    suppress: Arc<Mutex<SuppressStore>>,
+    caches: QueueCaches,
+    dir: tempfile::TempDir,
+    world: World,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let server = MockServer::start().await;
+        API_BASE_OVERRIDE.with(|c| *c.borrow_mut() = Some(server.uri()));
+        let dir = tempfile::tempdir().unwrap();
+        let hosts_path = dir.path().join("hosts.yml");
+        std::fs::write(
+            &hosts_path,
+            "github.com:\n  oauth_token: test-token\n  user: operator\n  git_protocol: https\n",
+        )
+        .unwrap();
+        std::env::remove_var("GITHUB_TOKEN");
+        let config = Config {
+            github_token_path: Some(hosts_path.clone()),
+            perri_state: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let client = GithubClient::new(Some(&hosts_path)).unwrap();
+        let suppress = Arc::new(Mutex::new(SuppressStore::new(
+            dir.path().join("approvals-state.json"),
+            Duration::from_secs(900),
+        )));
+        let state = dir.path().join("state");
+        Harness {
+            server,
+            source: PerriQueueNativeSource::new(config),
+            client,
+            suppress,
+            caches: QueueCaches {
+                revision: RevisionTracker::load(&state),
+                ..Default::default()
+            },
+            dir,
+            world: World::load(),
+        }
+    }
+
+    /// Mount the world and poll once.
+    async fn poll(&mut self) -> Rendered {
+        self.server.reset().await;
+        self.world.mount(&self.server).await;
+        let snap = self
+            .source
+            .fetch(&self.client, ME, &mut self.caches, &self.suppress)
+            .await
+            .expect("fetch");
+        Rendered::new(snap, &self.world)
+    }
+
+    async fn activity_reads(&self) -> usize {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/graphql")
+            .filter(|r| String::from_utf8_lossy(&r.body).contains("PrActivity"))
+            .count()
+    }
+}
+
+struct Rendered {
+    snap: PrQueueSnapshot,
+    ids: HashMap<u64, String>,
+}
+
+impl Rendered {
+    fn new(snap: PrQueueSnapshot, world: &World) -> Self {
+        let ids = snap
+            .items
+            .iter()
+            .chain(&snap.hidden)
+            .map(|i| (i.number, world.id_of(i.number)))
+            .collect();
+        Rendered { snap, ids }
+    }
+
+    fn visible_ids(&self) -> Vec<String> {
+        self.snap
+            .items
+            .iter()
+            .map(|i| self.ids[&i.number].clone())
+            .collect()
+    }
+
+    fn hidden_ids(&self) -> Vec<String> {
+        self.snap
+            .hidden
+            .iter()
+            .map(|i| self.ids[&i.number].clone())
+            .collect()
+    }
+
+    fn row(&self, id: &str) -> Option<&PrQueueItem> {
+        self.snap
+            .items
+            .iter()
+            .chain(&self.snap.hidden)
+            .find(|i| self.ids[&i.number] == id)
+    }
+
+    fn placed(&self, id: &str) -> Option<(QueueGroup, QueueReason)> {
+        self.row(id).map(|i| (i.group.unwrap(), i.reason.unwrap()))
+    }
+
+    fn counts(&self) -> QueueCounts {
+        self.snap.curation.unwrap().counts
+    }
+}
+
+use QueueGroup::*;
+use QueueReason::*;
+
+// ── Q2a-1: the 2026-12-15 queue ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_13_pr_queue_shows_exactly_a_and_b() {
+    let mut h = Harness::new().await;
+    let r = h.poll().await;
+
+    assert_eq!(r.visible_ids(), ["A", "B"]);
+    assert_eq!(
+        r.counts(),
+        QueueCounts {
+            needs_you: 2,
+            bumps_ready: 0,
+            awaiting_author: 5,
+            held: 5,
+            deferred: 0,
+            ignored: 0,
+            ci_not_ready: 1,
+        }
+    );
+    assert_eq!(r.snap.hidden.len(), 11);
+    let mut hidden = r.hidden_ids();
+    hidden.sort();
+    hidden.dedup();
+    assert_eq!(hidden.len(), 11, "each hidden PR appears exactly once");
+
+    assert_eq!(r.placed("A"), Some((NeedsYou, ReviewRequested)));
+    assert_eq!(r.placed("B"), Some((NeedsYou, NewPr)));
+    assert_eq!(
+        r.placed("W1"),
+        Some((AwaitingAuthor, WaitingChangesRequested))
+    );
+    assert_eq!(r.placed("W2"), Some((AwaitingAuthor, WaitingCommented)));
+    assert_eq!(
+        r.placed("W3"),
+        Some((AwaitingAuthor, WaitingChangesRequested))
+    );
+    assert_eq!(
+        r.placed("W4"),
+        Some((AwaitingAuthor, WaitingChangesRequested))
+    );
+    assert_eq!(r.placed("W5"), Some((AwaitingAuthor, WaitingCommented)));
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+    assert_eq!(r.placed("H2"), Some((Held, HeldRuleActions)));
+    assert_eq!(r.placed("H3"), Some((Held, HeldRuleUnknownUpdate)));
+    assert_eq!(r.placed("H4"), Some((Held, HeldRuleMajor)));
+    assert_eq!(r.placed("H5"), Some((Held, HeldRuleOurCommits)));
+    assert_eq!(r.placed("R1"), Some((CiNotReady, ChecksFailing)));
+
+    // Other reviewers are reported on the waiting rows.
+    let also = |id: &str| r.row(id).unwrap().also_reviewed;
+    assert_eq!(also("W1"), Some(AlsoReviewed::None));
+    assert_eq!(also("W3"), Some(AlsoReviewed::Reviewed));
+    assert_eq!(also("W4"), Some(AlsoReviewed::ChangesRequested));
+
+    // `bucket` is still filled for an older client.
+    assert!(r
+        .snap
+        .items
+        .iter()
+        .chain(&r.snap.hidden)
+        .all(|i| !i.bucket.is_empty()));
+}
+
+#[tokio::test]
+async fn a_second_identical_poll_reads_no_activity_and_changes_nothing() {
+    let mut h = Harness::new().await;
+    let first = h.poll().await;
+    let second = h.poll().await;
+    assert_eq!(second.visible_ids(), first.visible_ids());
+    assert_eq!(second.counts(), first.counts());
+    assert_eq!(
+        h.activity_reads().await,
+        0,
+        "cached on (repo, number, updated_at)"
+    );
+}
+
+// ── Q2a-2: approved at this head ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn approved_at_the_current_head_is_absent_until_a_new_head() {
+    let mut h = Harness::new().await;
+    for id in ["A", "B"] {
+        let head = h.world.pr(id)["head"].as_str().unwrap().to_owned();
+        let p = h.world.pr(id);
+        p["reviews"] = json!([{"author": ME, "state": "APPROVED",
+                               "at": "2026-12-15T09:30:00Z", "commit": head}]);
+        p["search"] = json!(["reviewed"]);
+        p["updated_at"] = json!("2026-12-15T09:30:05Z");
+    }
+    for _ in 0..3 {
+        let r = h.poll().await;
+        assert!(r.visible_ids().is_empty(), "{:?}", r.visible_ids());
+        assert!(r.row("A").is_none() && r.row("B").is_none());
+        assert_eq!(r.counts().needs_you, 0);
+    }
+
+    h.world.pr("A")["head"] = json!("sha-a-next");
+    h.world.touch("A");
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((NeedsYou, NewCommits)));
+    assert!(r.row("B").is_none());
+}
+
+// ── Q2a-3: what brings a waiting PR back ─────────────────────────────────────
+
+#[tokio::test]
+async fn each_resurface_event_brings_w1_back_with_its_reason() {
+    let user = |l: &str| json!({"login": l, "__typename": "User"});
+    let cases: Vec<(&str, Value, QueueReason)> = vec![
+        (
+            "the author commented",
+            json!({"__typename": "IssueComment", "author": user("carol"), "createdAt": AFTER_REVIEW}),
+            AuthorReplied,
+        ),
+        (
+            "the author pushed over it",
+            json!({"__typename": "HeadRefForcePushedEvent", "actor": user("carol"), "createdAt": AFTER_REVIEW}),
+            AuthorReplied,
+        ),
+        (
+            "I was mentioned",
+            json!({"__typename": "MentionedEvent", "actor": user(ME), "createdAt": AFTER_REVIEW}),
+            MentionedYou,
+        ),
+        (
+            "my review was dismissed",
+            json!({"__typename": "ReviewDismissedEvent", "createdAt": AFTER_REVIEW,
+                   "review": {"author": user(ME)}}),
+            ReviewDismissed,
+        ),
+        (
+            "it went from draft to ready",
+            json!({"__typename": "ReadyForReviewEvent", "actor": user("carol"), "createdAt": AFTER_REVIEW}),
+            ReadyAgain,
+        ),
+        (
+            "a review was requested of me again",
+            json!({"__typename": "ReviewRequestedEvent", "createdAt": AFTER_REVIEW,
+                   "requestedReviewer": {"__typename": "User", "login": ME}}),
+            ReviewRequestedAgain,
+        ),
+    ];
+    for (label, node, reason) in cases {
+        let mut h = Harness::new().await;
+        h.world.push_timeline("W1", node);
+        let r = h.poll().await;
+        assert_eq!(r.placed("W1"), Some((NeedsYou, reason)), "{label}");
+        assert!(r.visible_ids().contains(&"W1".to_owned()), "{label}");
+        assert_eq!(r.counts().awaiting_author, 4, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn things_that_are_not_the_authors_turn_leave_w1_waiting() {
+    let user = |l: &str| json!({"login": l, "__typename": "User"});
+    let mut h = Harness::new().await;
+    // My own comment, a bystander's mention of someone else, a team review
+    // request of a team I am not known to be in, and a draft conversion.
+    h.world.push_timeline(
+        "W1",
+        json!({"__typename": "IssueComment", "author": user(ME), "createdAt": AFTER_REVIEW}),
+    );
+    h.world.push_timeline(
+        "W1",
+        json!({"__typename": "MentionedEvent", "actor": user("someone"), "createdAt": AFTER_REVIEW}),
+    );
+    h.world.push_timeline(
+        "W1",
+        json!({"__typename": "ReviewRequestedEvent", "createdAt": AFTER_REVIEW,
+               "requestedReviewer": {"__typename": "Team", "databaseId": 999}}),
+    );
+    h.world.push_timeline(
+        "W1",
+        json!({"__typename": "ConvertToDraftEvent", "actor": user("carol"), "createdAt": AFTER_REVIEW}),
+    );
+    let r = h.poll().await;
+    assert_eq!(
+        r.placed("W1"),
+        Some((AwaitingAuthor, WaitingChangesRequested))
+    );
+}
+
+#[tokio::test]
+async fn a_new_head_brings_w1_back_as_new_commits() {
+    let mut h = Harness::new().await;
+    h.world.pr("W1")["head"] = json!("sha-w1-next");
+    h.world.touch("W1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("W1"), Some((NeedsYou, NewCommits)));
+}
+
+#[tokio::test]
+async fn a_rebase_keeps_h1_held_and_a_new_to_version_is_judged_again() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+
+    // A rebase: a new head, the same update.
+    h.world.pr("H1")["head"] = json!("sha-h1-rebased");
+    h.world.touch("H1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    // A newer major: still held, by the same rule.
+    h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 3.0.0");
+    h.world.pr("H1")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+    assert_eq!(
+        r.row("H1")
+            .unwrap()
+            .dependabot
+            .as_ref()
+            .unwrap()
+            .to_version
+            .as_deref(),
+        Some("3.0.0")
+    );
+
+    // The bump is lowered to a patch: the rule is evaluated again.
+    h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 1.4.4");
+    h.world.pr("H1")["updated_at"] = json!("2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((BumpsReady, BumpReady)));
+}
+
+#[tokio::test]
+async fn r1_turning_green_is_ready_to_batch_with_patch_npm_facts() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.touch("R1");
+    let r = h.poll().await;
+
+    assert_eq!(r.placed("R1"), Some((BumpsReady, BumpReady)));
+    assert_eq!(r.visible_ids(), ["A", "B", "R1"]);
+    let d = r.row("R1").unwrap().dependabot.clone().unwrap();
+    assert_eq!(d.update_type, Some(UpdateType::Patch));
+    assert_eq!(d.ecosystem, Ecosystem::Npm);
+    assert_eq!(d.from_version.as_deref(), Some("1.4.2"));
+    assert_eq!(d.to_version.as_deref(), Some("1.4.3"));
+    assert_eq!(d.package.as_deref(), Some("left-pad"));
+    assert_eq!(d.has_foreign_commits, Some(false));
+    assert!(d.batch_ready);
+    assert_eq!(r.counts().bumps_ready, 1);
+}
+
+#[tokio::test]
+async fn h5_is_never_batch_ready() {
+    let mut h = Harness::new().await;
+    let r = h.poll().await;
+    let d = r.row("H5").unwrap().dependabot.clone().unwrap();
+    assert!(!d.batch_ready);
+    assert_eq!(d.has_foreign_commits, Some(true));
+    for id in ["H1", "H2", "H3", "H4", "R1"] {
+        assert!(
+            !r.row(id).unwrap().dependabot.as_ref().unwrap().batch_ready,
+            "{id}"
+        );
+    }
+}
+
+// ── Q2a-4: failing checks, closed PRs ────────────────────────────────────────
+
+#[tokio::test]
+async fn a_human_pr_with_failing_checks_is_ci_not_ready_and_returns_when_green() {
+    let mut h = Harness::new().await;
+    h.world.pr("B")["ci"] = json!("failure");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((CiNotReady, ChecksFailing)));
+    assert_eq!(r.visible_ids(), ["A"]);
+    assert_eq!(r.counts().ci_not_ready, 2);
+
+    h.world.pr("B")["head"] = json!("sha-b-green");
+    h.world.pr("B")["ci"] = json!("success");
+    h.world.touch("B");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((NeedsYou, NewPr)));
+}
+
+#[tokio::test]
+async fn a_closed_pr_is_absent() {
+    let mut h = Harness::new().await;
+    h.world.pr("B")["state"] = json!("closed");
+    let r = h.poll().await;
+    assert!(r.row("B").is_none());
+    assert_eq!(r.counts().needs_you, 1);
+}
+
+// ── Q2a-5: unknown is shown ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_candidate_with_no_facts_is_shown_and_a_clean_bump_is_held() {
+    let mut h = Harness::new().await;
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.no_facts = true;
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((NeedsYou, ReviewRequested)));
+    assert_eq!(r.placed("B"), Some((NeedsYou, NewPr)));
+    assert_eq!(
+        r.placed("R1"),
+        Some((Held, HeldRuleOurCommits)),
+        "not known to be dependabot's alone, so not offered for approval"
+    );
+    // W1 is waiting on its author, but with no facts nothing says so: shown.
+    assert_eq!(r.placed("W1").map(|p| p.0), Some(NeedsYou));
+}
+
+#[tokio::test]
+async fn more_than_100_commits_counts_as_foreign() {
+    let mut h = Harness::new().await;
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.pr("R1")["commit_total"] = json!(150);
+    let r = h.poll().await;
+    assert_eq!(r.placed("R1"), Some((Held, HeldRuleOurCommits)));
+    assert_eq!(
+        r.row("R1")
+            .unwrap()
+            .dependabot
+            .as_ref()
+            .unwrap()
+            .has_foreign_commits,
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_unsigned_commit_by_the_bots_name_is_foreign() {
+    let mut h = Harness::new().await;
+    h.world.pr("R1")["head"] = json!("sha-r1-fixed");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.pr("R1")["commits"] = json!([{"login": "dependabot", "signed_by_github": false}]);
+    let r = h.poll().await;
+    assert_eq!(r.placed("R1"), Some((Held, HeldRuleOurCommits)));
+}
+
+#[tokio::test]
+async fn one_poll_spends_at_most_the_read_budget_and_the_rest_are_shown() {
+    let mut h = Harness::new().await;
+    let template = h.world.pr("B").clone();
+    for n in 0..(MAX_ACTIVITY_READS_PER_POLL as u64 + 6) {
+        let mut p = template.clone();
+        p["id"] = json!(format!("X{n}"));
+        p["number"] = json!(500 + n);
+        p["head"] = json!(format!("sha-x{n}"));
+        h.world.prs.push(p);
+    }
+    let r = h.poll().await;
+    assert!(h.activity_reads().await <= MAX_ACTIVITY_READS_PER_POLL);
+    for n in 0..(MAX_ACTIVITY_READS_PER_POLL as u64 + 6) {
+        assert_eq!(r.placed(&format!("X{n}")), Some((NeedsYou, NewPr)), "X{n}");
+    }
+}
+
+// ── Q2a-6: the revision ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_revision_moves_only_when_the_queue_does_and_survives_a_restart() {
+    let mut h = Harness::new().await;
+    let a = h.poll().await.snap.curation.unwrap().revision;
+    let b = h.poll().await.snap.curation.unwrap().revision;
+    assert_eq!(a, b, "two identical renders keep the revision");
+    assert!(a >= 1);
+
+    h.world.pr("W1")["head"] = json!("sha-w1-next");
+    h.world.touch("W1");
+    let c = h.poll().await.snap.curation.unwrap().revision;
+    assert_eq!(c, b + 1);
+
+    // A restart: a fresh tracker over the same directory.
+    h.caches = QueueCaches {
+        revision: RevisionTracker::load(&h.dir.path().join("state")),
+        ..Default::default()
+    };
+    let d = h.poll().await.snap.curation.unwrap().revision;
+    assert_eq!(d, c, "the same queue after a restart keeps its number");
+
+    h.world.pr("A")["head"] = json!("sha-a-next");
+    h.world.touch("A");
+    let e = h.poll().await.snap.curation.unwrap().revision;
+    assert!(e > d, "and a change after a restart goes up, never back");
+
+    let file = std::fs::read(h.dir.path().join("state/perri-queue-revision.json")).unwrap();
+    assert!(!file.is_empty());
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(h.dir.path().join("state/perri-queue-revision.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+// ── Q2a-11: no text is read ──────────────────────────────────────────────────
+
+#[test]
+fn no_query_asks_for_a_comment_or_review_body() {
+    use nostromo::data::perri_activity::PR_ACTIVITY_QUERY;
+    use nostromo::data::perri_queue_targeted::PR_PROBE_QUERY;
+    for q in [PR_ACTIVITY_QUERY, PR_PROBE_QUERY] {
+        for word in ["bodyText", "bodyHTML", "comments(", "message", "email"] {
+            assert!(!q.contains(word), "{word} in {q}");
+        }
+    }
+    assert!(!PR_ACTIVITY_QUERY.contains("body"));
+    // The probe's one `body` is the PR description the ticket scan reads (not a
+    // comment or a review), as it was before this change.
+    assert_eq!(PR_PROBE_QUERY.matches("body").count(), 1);
+}

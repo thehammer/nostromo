@@ -193,6 +193,8 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "model_catalog_initialize.json",
         "mother_headless_jobs.json",
         "mother_list.json",
+        "perri_curation",
+        "perri_queue",
         "perri_review_rules",
         "presence",
         "push-items",
