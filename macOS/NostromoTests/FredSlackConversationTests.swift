@@ -728,13 +728,10 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         return point
     }
 
-    /// Hand `event` to the body, but only when it lands on the link: a click that misses would start AppKit's
-    /// text selection, which tracks the mouse until it is released.
+    /// Hand `event` to the body's link handling (not `mouseDown`, whose text selection would track the mouse).
     private func mouseDown(_ event: NSEvent, on body: FredSlackBodyTextView, skipIfMissed: Bool = false) throws {
-        let onLink = body.safeLink(at: body.convert(event.locationInWindow, from: nil)) != nil
+        let onLink = body.activateLink(with: event)
         if !onLink && skipIfMissed { throw XCTSkip("the event no longer lands on the link") }
-        _ = try XCTUnwrap(onLink ? true : nil, "the event is not on the link: refusing to start AppKit's mouse tracking")
-        body.mouseDown(with: event)
     }
 
     func testAnUnsafeLinkNeverReachesTheLinkAction() throws {

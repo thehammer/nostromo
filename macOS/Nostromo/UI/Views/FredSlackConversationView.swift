@@ -821,11 +821,16 @@ final class FredSlackBodyTextView: NSTextView {
         return FredSlackLinks.safeMessageURL(text)
     }
 
+    /// A click on a safe link: handed on only when the person gate says a person made it. True when the event
+    /// landed on a safe link (acted on or refused), false when it did not and is ordinary text selection.
+    @discardableResult
+    func activateLink(with event: NSEvent) -> Bool {
+        guard let url = safeLink(at: convert(event.locationInWindow, from: nil)) else { return false }
+        if let gate, gate.permit(event: event, control: self) != nil { onLink?(url) }
+        return true
+    }
+
     override func mouseDown(with event: NSEvent) {
-        if let url = safeLink(at: convert(event.locationInWindow, from: nil)) {
-            if let gate, gate.permit(event: event, control: self) != nil { onLink?(url) }
-            return
-        }
-        super.mouseDown(with: event)
+        if !activateLink(with: event) { super.mouseDown(with: event) }
     }
 }
