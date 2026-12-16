@@ -978,7 +978,7 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
       }
       commits(last: 100) @include(if: $bot) {
         totalCount
-        nodes { commit { oid signature { isValid } authors(first: 5) { nodes { user { login } } } } }
+        nodes { commit { oid signature { isValid wasSignedByGitHub } authors(first: 5) { totalCount nodes { user { login } } } } }
       }
     }
   }

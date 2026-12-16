@@ -56,7 +56,7 @@ pub const PR_ACTIVITY_QUERY: &str = r#"query PrActivity($owner: String!, $name: 
       }
       commits(last: 100) @include(if: $bot) {
         totalCount
-        nodes { commit { oid signature { isValid } authors(first: 5) { nodes { user { login } } } } }
+        nodes { commit { oid signature { isValid wasSignedByGitHub } authors(first: 5) { totalCount nodes { user { login } } } } }
       }
     }
   }
@@ -373,11 +373,13 @@ pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
 /// Is someone other than dependabot on the branch?  `None` past 100 commits
 /// (the window cannot show them all) or when the answer carries none.
 ///
-/// A commit counts as dependabot's only when GitHub resolved its author to the
-/// dependabot account **and** its signature is valid.  A commit's author name
-/// and email are whatever its pusher typed (GitHub resolves the dependabot
-/// no-reply address to the bot's account), so they prove nothing on their own;
-/// an unsigned or unverified commit is foreign, which holds the row.
+/// A commit counts as dependabot's only when GitHub resolved every author to
+/// the dependabot account **and** GitHub itself signed it.  A commit's author
+/// name and email are whatever its pusher typed (GitHub resolves the dependabot
+/// no-reply address to the bot's account), and a contributor's own valid
+/// signature proves nothing about the author, so neither is enough on its own;
+/// an unsigned commit, or one with more authors than were read, is foreign,
+/// which holds the row.
 fn foreign_commits(c: GqlCommits) -> Option<bool> {
     let nodes = c.nodes?;
     if c.total_count > 100 || nodes.len() < c.total_count as usize {
@@ -385,9 +387,13 @@ fn foreign_commits(c: GqlCommits) -> Option<bool> {
     }
     let foreign = nodes.into_iter().flatten().any(|n| {
         let Some(commit) = n.commit else { return true };
-        let signed = commit.signature.is_some_and(|s| s.is_valid);
+        let signed = commit
+            .signature
+            .is_some_and(|s| s.is_valid && s.was_signed_by_github);
+        let authors_total = commit.authors.as_ref().map_or(0, |a| a.total_count);
         let authors = commit.authors.and_then(|a| a.nodes).unwrap_or_default();
         let all_dependabot = !authors.is_empty()
+            && authors.len() as u64 >= authors_total
             && authors.into_iter().flatten().all(|a| {
                 a.user.as_ref().is_some_and(|u| {
                     crate::data::perri_curation::dependabot::is_dependabot(&u.login)
@@ -600,10 +606,14 @@ struct GqlCommit {
 struct GqlSignature {
     #[serde(default, rename = "isValid")]
     is_valid: bool,
+    #[serde(default, rename = "wasSignedByGitHub")]
+    was_signed_by_github: bool,
 }
 
 #[derive(Deserialize)]
 struct GqlGitActors {
+    #[serde(default, rename = "totalCount")]
+    total_count: u64,
     #[serde(default)]
     nodes: Option<Vec<Option<GqlGitActor>>>,
 }
