@@ -3384,25 +3384,27 @@ fn bypass_an_unresolvable_target_is_blocked_while_a_pane_is_remote_and_the_block
     );
 }
 
-// ── G1: the guard decides by what a command runs, not by the words it mentions ───────────
+// ── G1: a marker word is exempt only in one pipeline of read-only programs, or one note ───
 //
-// A marker that sits only in the argument words of a data program (echo, grep, cat, command -v,
-// cut, …) is blanked out and the rest of the string is judged as before. Nothing that runs is
-// loosened; two shapes are tightened (decoded text run by an interpreter, a marker in an
-// assigned value).
+// A text that mentions a marker word is allowed only if it is, in its entirety, one pipeline
+// (stages joined by `|`) or one simple command of read-only programs with literal words, or one
+// note written with a quoted here-doc. Anything with a second command keeps the verdict it
+// had before: the marker anywhere blocks. To mention a trigger word, run one command at a time.
 
-/// The four commands that were blocked on 2026-12-15 (placeholders for the real names).
+/// The four commands that were blocked on 2026-12-15 (placeholders for the real names), each
+/// as the one command it must now be run as.
 fn g1_pins() -> Vec<String> {
     vec![
-        // (a) a tunnel debug line: marker words in `command -v`, beside ordinary commands
-        r#"export AWS_PROFILE=example-staging AWS_REGION=us-east-2; C=example-cluster; aws ecs list-tasks --cluster $C --query 'taskArns' --output text | cut -c1-120; echo "--- tunnel debug"; command -v session-manager-plugin mysql 2>&1 | head -3; lsof -iTCP:33060 -sTCP:LISTEN 2>/dev/null | head -3; date"#.to_owned(),
-        // (b) searching the guard's own source for the marker words
-        r#"cd ~/Code/nostromo; ls src/approvals/ 2>/dev/null | head; grep -n "ssm\|session-manager\|bastion\|start-session\|execute-command" src/approvals/guard.rs 2>/dev/null | head -12 | cut -c1-200"#.to_owned(),
-        // (c) the terminal-staging entry
+        // (a) `command -v` with marker words
         "command -v session-manager-plugin mysql".to_owned(),
-        // (d) a note written with a quoted here-doc, after a command substitution
+        // (b) searching the guard's own source for the marker words
+        r#"grep -rn 'ssm\|session-manager\|bastion\|start-session\|execute-command' ~/Code/nostromo"#
+            .to_owned(),
+        // (c) the terminal-staging entry (the same text; see `terminal::staging`)
+        "command -v session-manager-plugin mysql".to_owned(),
+        // (d) a markdown note written with a quoted here-doc
         [
-            r#"cd ~/Code/nostromo && p=$(~/.claude/bin/doc-mgr path feature "guard note" 2>&1 | tail -1); echo "$p"; cat > "$p" <<'EOF'"#,
+            "cat > ~/Code/nostromo/.claude/features/backlog/guard-note.md <<'EOF'",
             "# Guard note",
             "The guard blocks `session-manager-plugin`, `aws ssm start-session` and `ecs_connect`.",
             "EOF",
@@ -3428,7 +3430,7 @@ fn g1_the_four_logged_commands_are_allowed() {
     }
 }
 
-/// Shapes that became allowed: a marker only in the data words of data programs.
+/// One pipeline (or one command) of read-only programs with literal words: allowed.
 const G1_NOW_ALLOWED: &[&str] = &[
     "command -v session-manager-plugin",
     "command -V ecs_connect",
@@ -3437,33 +3439,53 @@ const G1_NOW_ALLOWED: &[&str] = &[
     "echo ecs_connect | cat",
     "echo ecs_connect | tr a-z A-Z",
     "grep -n ecs_connect f | cut -d: -f1 | sort | uniq -c",
-    "echo ecs_connect; date",
-    "git commit -m 'docs: ecs_connect is blocked' && make test",
-    "grep -rn execute-command docs; ls -la; pwd",
-    "echo ecs_connect > notes.txt; echo done",
-    "echo ecs_connect > notes.txt; ls",
-    "echo ecs_connect 2>/dev/null; ./build.sh",
-    "grep -rn ecs_connect src | head -5; cargo check",
-    "cat <<'EOF' > notes.md\nssm start-session is blocked\nEOF\nls",
-    "grep ecs_connect <<< 'ecs_connect is blocked'",
-    "echo \"$HOME\" ecs_connect",
-    // Moved here from the "not inert" lists: the marker is data, and what else runs is ordinary.
-    r#"git commit -m "ecs_connect" && git push"#,
-    "echo `date` ecs_connect",
-    // `cd` is a data program with no marker of its own: it does not make the echo's word a command
-    "echo ecs_connect; cd /tmp",
-    "echo ecs_connect > notes.txt; cd /tmp",
-    "echo ecs_connect; cd /tmp; date",
-    // literal command words beside a data word
-    "echo ecs_connect; ls",
-    "grep -rn ecs_connect docs",
+    "grep -rn ssm src | head -20",
+    "grep -rn execute-command docs",
+    "rg -n start-session docs | head",
+    "sed -n '1,20p' ecs_connect.md",
+    "find . -name 'ecs_connect*' -type f",
+    "ls docs | grep ecs_connect",
+    "cat ecs_connect.md | wc -l",
+    "echo 'aws ecs execute-command is blocked' 2>/dev/null",
+    "printf '%s\n' ecs_connect",
+    "cat > notes/guard.md <<'EOF'\nssm start-session is blocked\nEOF",
+    "cat <<'EOF' > notes.md\nssm start-session is blocked\nEOF",
+    "cat >> ~/Code/nostromo/docs/guard.md <<'EOF'\nThe guard blocks ecs_connect and `ssm`; $HOME is not expanded.\nEOF\n",
+    "grep -rn ecs_connect ~/Code/nostromo",
     r#"git commit -m "fix ecs_connect""#,
-    "echo ecs_connect; pwd && git status",
+    "grep -rn ecs_connect docs",
 ];
 
 #[test]
-fn g1_shapes_that_only_mention_a_marker_beside_other_commands_are_allowed() {
-    assert_in_every_world(G1_NOW_ALLOWED, "a marker only in data words", None);
+fn g1_shapes_that_only_mention_a_marker_in_one_read_only_command_are_allowed() {
+    assert_in_every_world(G1_NOW_ALLOWED, "a marker in one read-only command", None);
+}
+
+/// A marker beside a second command (`;`, `&&`, `||`, `&`, newline, a subshell, a group, a
+/// substitution) is blocked as before: to mention a trigger word, run one command at a time.
+const G1_SECOND_COMMAND_BLOCKED: &[&str] = &[
+    "echo ecs_connect; date",
+    "git commit -m 'docs: ecs_connect is blocked' && make test",
+    "echo ecs_connect 2>/dev/null; ./build.sh",
+    "grep -rn ecs_connect src | head -5; cargo check",
+    r#"echo "$HOME" ecs_connect"#,
+    r#"git commit -m "ecs_connect" && git push"#,
+    "echo `date` ecs_connect",
+    "echo ecs_connect\ndate",
+    "echo $(date) ecs_connect",
+    "echo ecs_connect; echo $LINENO",
+    // the four logged commands as they were typed, with several commands each
+    r#"export AWS_PROFILE=example-staging AWS_REGION=us-east-2; C=example-cluster; aws ecs list-tasks --cluster $C --query 'taskArns' --output text | cut -c1-120; echo "--- tunnel debug"; command -v session-manager-plugin mysql 2>&1 | head -3; lsof -iTCP:33060 -sTCP:LISTEN 2>/dev/null | head -3; date"#,
+    r#"cd ~/Code/nostromo; ls src/approvals/ 2>/dev/null | head; grep -n "ssm\|session-manager\|bastion\|start-session\|execute-command" src/approvals/guard.rs 2>/dev/null | head -12 | cut -c1-200"#,
+];
+
+#[test]
+fn g1_a_marker_beside_a_second_command_is_blocked_as_before() {
+    assert_in_every_world(
+        G1_SECOND_COMMAND_BLOCKED,
+        "a marker in text with a second command",
+        Some(RULE_COMMAND),
+    );
 }
 
 /// The evasion table: each stays blocked, in every world.
@@ -3742,56 +3764,49 @@ fn g1_a_harmless_command_before_or_after_an_evasion_does_not_unblock_it() {
 }
 
 #[test]
-fn g1_an_aws_call_whose_flag_values_come_from_variables_stays_allowed() {
-    // A variable as the value of a flag is no operation: only a word where the service's
-    // operation goes (or a flag's name) built from an expansion is blocked.
+fn g1_an_aws_call_whose_flag_values_are_quoted_stays_allowed() {
+    // A quoted expansion is one word: as the value of a flag it is no operation. Only a word
+    // where the service's operation goes (or a flag's name) built from an expansion is blocked.
+    assert_in_every_world(
+        &[
+            r#"aws ecs list-tasks --cluster "$C" --query x"#,
+            r#"aws ssm describe-instance-information --region "$R""#,
+            r#"aws ecs describe-services --cluster "$(cat c)""#,
+            r#"aws ecs describe-services --cluster="$(cat c)""#,
+            r#"aws ssm describe-sessions --region "$(cat r)" --state Active"#,
+        ],
+        "an aws call with a quoted expansion as a flag's value",
+        None,
+    );
+}
+
+#[test]
+fn g1_an_unquoted_variable_beside_ssm_or_ecs_splits_and_is_blocked() {
+    // An unquoted `$R` splits in bash and zsh (so do `$=R` and `${R}`): it can supply
+    // `--region x start-session`.
     assert_in_every_world(
         &[
             "aws ecs list-tasks --cluster $C --query x",
             "aws ssm describe-instance-information --region $R",
-            // a quoted value is one word, and a plain variable cannot supply an operation
-            r#"aws ecs describe-services --cluster "$(cat c)""#,
             "aws ecs describe-services --cluster $C",
-            r#"aws ecs describe-services --cluster="$(cat c)""#,
-            r#"aws ssm describe-sessions --region "$(cat r)" --state Active"#,
+            "aws ecs describe-services --cluster ${C}",
+            "aws ssm describe-sessions --region=$R",
+            "aws ssm describe-sessions --region $=R",
+            r#"aws ssm "$OP" --target i-0"#,
+            r#"aws ecs "${OP}" --cluster c"#,
         ],
-        "an aws call with a variable as a flag's value",
-        None,
+        "an aws call with an unquoted variable beside ssm or ecs",
+        Some(RULE_COMMAND),
     );
 }
 
 #[test]
-fn g1_lineno_carries_only_a_number_so_it_is_not_a_carrier() {
-    // `$LINENO` expands to a line number, never to a blanked marker: it is not in the carrier set.
-    // (It is a command word that is not literal, so the text is judged whole; with no marker
-    // running anywhere the call is allowed.)
-    assert_in_every_world(
-        &["echo ecs_connect; echo $LINENO"],
-        "$LINENO as an argument",
-        None,
-    );
-}
-
-#[test]
-fn g1_decoders_used_for_everyday_work_stay_allowed() {
-    // A decoder is only a block when its output runs: piped into a shell, held in a variable,
-    // or saved to a file that a later command (not a data program) can run.
-    assert_in_every_world(
-        &[
-            "base64 -d <<< eA== | cat",
-            "echo x | tr a-z A-Z > out.txt; ls",
-            "base64 -d f > x; ls",
-            "gzip -dc a.gz | wc -l",
-        ],
-        "a decoder whose output is only read or saved",
-        None,
-    );
-}
-
-#[test]
-fn g1_a_marker_in_a_data_word_next_to_a_tmux_call_is_judged_by_the_tmux_rule() {
-    // The data word is blanked; the tmux call still goes through the pane rule.
+fn g1_a_marker_beside_a_tmux_call_is_blocked_and_the_tmux_rule_still_judges_the_rest() {
+    // The marker makes the text blocked in every world (a second command exists).
     let command = "echo ecs_connect; tmux send-keys -t %1 ls Enter";
+    assert_in_every_world(&[command], "a marker beside a tmux call", Some(RULE_COMMAND));
+    // Without the marker the tmux rule decides, as before.
+    let command = "echo ls; tmux send-keys -t %1 ls Enter";
     assert_blocked(
         evaluate(&bash(command), &remote_pane_world()),
         RULE_TMUX_INPUT,
@@ -4354,11 +4369,12 @@ fn bypass_flags_that_run_a_program_are_blocked_however_they_are_spelled() {
 
 #[test]
 fn bypass_awk_and_sed_are_no_longer_inert_programs() {
+    // (`sed -n '1,20p'` is a read-only command of the narrow rule: see `G1_NOW_ALLOWED`.)
     assert_in_every_world(
         &[
             "awk '/ecs_connect/ { print $1 }' notes.md",
-            "sed -n '1,20p' ecs_connect.md",
-            "sed -n 'p' ecs_connect.md",
+            "sed 's/x/y/e' ecs_connect.md",
+            "sed -n '1,20p' ecs_connect.md; date",
         ],
         "awk and sed beside a marker",
         Some(RULE_COMMAND),

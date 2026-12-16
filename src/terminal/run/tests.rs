@@ -1041,15 +1041,27 @@ fn an_ordinary_command_that_merely_mentions_aws_is_not_a_remote_shell() {
 
 #[test]
 fn a_script_that_only_searches_for_the_marker_words_is_started() {
-    // G1 pin (b): the marker words are data words of `grep`, and every stage is a data program.
+    // G1 pin (b): one pipeline of read-only programs with literal words.
     let mut rig = Rig::new();
+    let script = r#"grep -n 'ssm\|session-manager\|bastion\|start-session\|execute-command' /tmp/none 2>/dev/null | head -12 | cut -c1-200"#;
+    let fin = rig.run(script);
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+}
+
+#[test]
+fn a_script_that_mentions_the_marker_words_beside_a_second_command_is_refused() {
+    // To mention a trigger word, run one command at a time.
+    let rig = Rig::new();
     let script = [
         "cd /tmp; ls /tmp 2>/dev/null | head",
-        r#"grep -n "ssm\|session-manager\|bastion\|start-session\|execute-command" /tmp/none 2>/dev/null | head -12 | cut -c1-200"#,
+        r#"grep -n 'ssm\|start-session' /tmp/none 2>/dev/null | head -12; date"#,
     ]
     .join("\n");
-    let fin = rig.run(&script);
-    assert_eq!(fin.outcome, RunOutcome::Exit);
+    let refusal = rig
+        .start(TAG, &script)
+        .expect_err("a second command beside a marker is refused");
+    assert_eq!(refusal.code(), "remote_shell_command");
+    assert_eq!(rig.invocation_count(), 0, "nothing started");
 }
 
 #[test]

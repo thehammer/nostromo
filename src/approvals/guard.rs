@@ -1348,15 +1348,18 @@ const AWS_VALUE_FLAGS: &[&str] = &[
 /// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`, `aws $SVC $OP`: the service
 /// or the operation of `aws` comes from an expansion the guard can't evaluate,
 /// and it may be `ssm start-session` / `ecs execute-command`. A flag's value
-/// (`--cluster "$C"`, `--cluster $C`, `--cluster=$C`) is no operation, unless it
-/// is an unquoted `$( )`, backtick or `$@`: that splits into several words in
-/// bash and zsh and can supply the operation.
+/// (`--cluster "$C"`, `--cluster="$C"`) is no operation, unless it is unquoted
+/// (`$C`, `$( )`, a backtick, `$@`): that splits into several words in bash and zsh
+/// and can supply the operation. In the service and operation position even a quoted
+/// expansion is refused.
 fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
     let aws = words
         .iter()
         .position(|w| shell::basename(&w.text) == "aws")?;
-    let splits =
-        |text: &str, split: bool| (split || text.contains(['@', '*'])) && !plain_variable(text);
+    // An unquoted expansion splits into words in bash and zsh, a plain `$R` too (`$=R`
+    // and `${R}` as well); a quoted `"$R"` is one word.
+    // zsh's `$=R` is a splitting expansion the tokenizer reads as literal text.
+    let splits = |text: &str, split: bool| split || text.contains(['@', '*']) || text.contains("$=");
     // A split value is only a risk beside `ssm` / `ecs`: it could supply `start-session`.
     let has_service = words
         .iter()
@@ -1374,7 +1377,7 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
         }
         if text.starts_with('-') {
             if let Some((_, value)) = text.split_once('=') {
-                if has_service && w.dynamic && splits(value, w.split) {
+                if has_service && (w.dynamic || value.contains("$=")) && splits(value, w.split) {
                     return Some(
                         "`aws` takes a flag value that splits from an expansion".to_owned(),
                     );
@@ -1382,7 +1385,7 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
             } else if AWS_VALUE_FLAGS.contains(&text) {
                 i += 1;
                 if let Some(v) = words.get(i) {
-                    if has_service && v.dynamic && splits(&v.text, v.split) {
+                    if has_service && (v.dynamic || v.text.contains("$=")) && splits(&v.text, v.split) {
                         return Some(
                             "`aws` takes a flag value that splits from an expansion".to_owned(),
                         );
@@ -1401,19 +1404,6 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
         i += 1;
     }
     None
-}
-
-/// `$NAME` or `${NAME}` and nothing else.
-fn plain_variable(text: &str) -> bool {
-    let name = text
-        .strip_prefix("${")
-        .and_then(|t| t.strip_suffix('}'))
-        .or_else(|| text.strip_prefix('$'));
-    name.is_some_and(|n| {
-        !n.is_empty()
-            && !n.starts_with(|c: char| c.is_ascii_digit())
-            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
 }
 
 /// Commands that only show their input; piping the built command into one is fine.

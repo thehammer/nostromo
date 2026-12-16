@@ -485,12 +485,11 @@ fn delimiter_char(c: char) -> bool {
 const NOTE_EXTENSIONS: &[&str] = &["md", "markdown", "txt", "rst", "adoc"];
 
 /// Directories a note is never written under: where something runs what it finds
-/// (git hooks, CI, the agent's own settings and hooks, credentials, config).
+/// (git hooks, CI, credentials, config). `.claude` is handled by [`note_path_ok`].
 const NOT_NOTE_DIRS: &[&str] = &[
     ".git",
     "hooks",
     ".github",
-    ".claude",
     ".aws",
     ".ssh",
     ".gnupg",
@@ -538,6 +537,19 @@ pub(crate) fn note_path_ok(path: &str) -> bool {
     }
     if dirs.iter().any(|d| NOT_NOTE_DIRS.contains(d)) {
         return false;
+    }
+    // `.claude`: the home directory's holds the agent's own settings, hooks and
+    // commands. A repository's holds notes (`.claude/features/…`) beside the agent's
+    // settings: only the note directories are open.
+    if let Some(at) = dirs.iter().position(|d| *d == ".claude") {
+        let home = (path.starts_with("~/") && at == 0)
+            || (path.starts_with('/')
+                && matches!(dirs.first(), Some(&("users" | "home")))
+                && at == 2);
+        let notes = ["bugs", "features", "ideas", "notes", "todos", "wip", "plans"];
+        if home || !dirs.get(at + 1).is_some_and(|d| notes.contains(d)) {
+            return false;
+        }
     }
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
