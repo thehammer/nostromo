@@ -615,6 +615,7 @@ mod tests {
                 text: (*a).to_owned(),
                 span: 0..0,
                 dynamic: false,
+                split: false,
                 pattern: (*a).to_owned(),
             })
             .collect()

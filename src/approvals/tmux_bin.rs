@@ -166,6 +166,7 @@ mod tests {
             text: text.to_owned(),
             span: 0..0,
             dynamic: false,
+            split: false,
             pattern: text.to_owned(),
         }
     }
