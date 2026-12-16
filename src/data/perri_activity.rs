@@ -354,11 +354,12 @@ pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
 /// bot **and** GitHub itself signed it.  The author is read from whichever the
 /// answer carries (`GitActor.user` is probably null for a bot, so the login is
 /// not the only way): the resolved login, else the commit's email (the
-/// dependabot no-reply address), else its name.  A login or an email that is
-/// somebody else's makes the commit foreign whatever the name says.  Names and
-/// emails are whatever the pusher typed, so the signature is what stops a
-/// contributor passing as the bot; an unsigned commit is foreign, which holds
-/// the row.  A commit with nothing to identify its author makes the answer
+/// dependabot no-reply address).  A login or an email that is somebody else's
+/// makes the commit foreign whatever the name says, and a name alone never
+/// makes one the bot's (it is unknown).  Emails are whatever the pusher typed,
+/// so the signature is what stops a contributor passing as the bot; an
+/// unsigned commit is foreign, which holds the row, and a co-author who is not
+/// the bot makes the commit foreign.  A commit with nothing to identify its author makes the answer
 /// unknown, which shows the row.
 fn foreign_commits(c: GqlCommits) -> Option<bool> {
     let nodes = c.nodes?;
@@ -433,8 +434,14 @@ fn author_kind(a: &GqlGitActor) -> CommitKind {
     if let Some(email) = said(&a.email) {
         return verdict(is_dependabot_email(email));
     }
+    // A name alone is whatever the pusher typed: it can rule a commit out (it is
+    // somebody else's) but never in.
     if let Some(name) = said(&a.name) {
-        return verdict(crate::data::perri_curation::dependabot::is_dependabot(name));
+        return if crate::data::perri_curation::dependabot::is_dependabot(name) {
+            CommitKind::Unknown
+        } else {
+            CommitKind::Foreign
+        };
     }
     CommitKind::Unknown
 }

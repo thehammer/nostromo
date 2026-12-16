@@ -775,9 +775,14 @@ async fn a_bot_commit_is_recognised_whether_github_gives_a_user_an_email_or_noth
             (BumpsReady, BumpReady),
         ),
         (
-            "no user, the bot's name only",
+            "no user, the bot's name only: a name proves nothing",
             json!({"login": null, "name": "dependabot[bot]", "signed_by_github": true}),
-            (BumpsReady, BumpReady),
+            (NeedsYou, FactsMissing),
+        ),
+        (
+            "no user, a person's name only",
+            json!({"login": null, "name": "Carol", "signed_by_github": true}),
+            (Held, HeldRuleOurCommits),
         ),
         (
             "no user, a person's email, the bot's name",

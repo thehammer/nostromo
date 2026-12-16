@@ -84,9 +84,9 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   only when the PR's own head is known to be the approved one.
 - A dependabot PR is offered for approval only on known-clean facts. Commit
   authors are identified by the resolved login, else the commit's dependabot
-  no-reply email, else its name, and only a commit GitHub itself signed counts
-  as the bot's; a person's login or email makes it foreign (held), a commit
-  with nothing to identify its author makes the answer unknown (shown). The
+  no-reply email, and only a commit GitHub itself signed counts as the bot's;
+  a person's login, email or name makes it foreign (held); the bot's name on
+  its own, or nothing at all, makes the answer unknown (shown). The
   shape GitHub returns for a bot author (`user` is probably null) has not been
   pinned against a recorded response; the rule works with either.
 - Every enum decodes an unknown word to `unknown`, which a client shows.
