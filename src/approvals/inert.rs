@@ -60,7 +60,7 @@ pub fn is_inert_mention(raw: &str, parsed: &ShellParse) -> bool {
     }
     // A file written must be a note, whatever the text mentions: a hook, a startup
     // file or a script is something that runs later.
-    if parsed.commands.iter().any(|c| writes_non_notes(c)) {
+    if parsed.commands.iter().any(writes_non_notes) {
         return false;
     }
     parsed.commands.iter().all(|c| inert_command(raw, c))
