@@ -1305,3 +1305,56 @@ async fn a_reviewed_pr_whose_reads_all_failed_is_shown_until_a_read_succeeds() {
     assert_eq!(r.placed("W2"), Some((AwaitingAuthor, WaitingCommented)));
     assert!(r.hidden_ids().contains(&"W2".to_owned()));
 }
+
+// ── The chip clears once I have reviewed the new version ─────────────────────
+
+fn h1_review_at_current_head(h: &mut Harness, state: &str, at: &str) {
+    let p = h.world.pr("H1");
+    let head = p["head"].clone();
+    p["reviews"] = json!([{"author": ME, "state": state, "at": at, "commit": head}]);
+    p["search"] = json!(["needs", "reviewed"]);
+    p["updated_at"] = json!(at);
+}
+
+#[tokio::test]
+async fn commenting_on_the_new_version_clears_the_chip_until_it_moves_again() {
+    let mut h = Harness::new().await;
+    h.poll().await; // held at 2.0.0
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+
+    // I comment at the 3.0.0 head.
+    h1_review_at_current_head(&mut h, "COMMENTED", "2026-12-15T13:30:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    // A rebase at 3.0.0 keeps it cleared.
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+
+    // A newer target is flagged again.
+    retarget_h1(&mut h, "4.0.0", "success", "2026-12-15T15:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+}
+
+#[tokio::test]
+async fn approving_the_new_version_hides_it_and_a_rebase_comes_back_without_a_chip() {
+    let mut h = Harness::new().await;
+    h.poll().await; // held at 2.0.0
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
+
+    h1_review_at_current_head(&mut h, "APPROVED", "2026-12-15T13:30:00Z");
+    let r = h.poll().await;
+    assert!(r.row("H1").is_none(), "approved at the current head");
+
+    retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)), "no chip");
+}

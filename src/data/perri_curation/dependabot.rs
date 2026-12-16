@@ -100,7 +100,8 @@ pub fn update_type(from: &str, to: &str) -> Option<UpdateType> {
 pub fn target_version(title: &str, head_ref: &str) -> Option<String> {
     let numeric = |v: &str| {
         let v = v.trim().trim_start_matches(['v', 'V']);
-        (v.contains('.') && components(v).is_some()).then(|| v.to_owned())
+        let core = v.split(['-', '+']).next().unwrap_or_default();
+        (core.contains('.') && components(v).is_some()).then(|| v.to_owned())
     };
     if let Some((_, _, to)) = parse_title(title) {
         return numeric(&to);

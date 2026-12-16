@@ -1340,6 +1340,14 @@ fn a_digits_only_commit_hash_is_not_a_target_version() {
         target_version("Bump x from 1.0.0 to 2.0.0", ""),
         Some("2.0.0".to_owned())
     );
+    // The dot must be in the core version, not in a pre-release suffix.
+    assert_eq!(target_version("Bump x from 1.0.0 to 5-beta.1", ""), None);
+    // What the code returns today: a dotted core with a pre-release suffix
+    // is a version, kept whole.
+    assert_eq!(
+        target_version("Bump x from 1.0.0 to 2.0.0-beta.1", ""),
+        Some("2.0.0-beta.1".to_owned())
+    );
 }
 
 #[test]
@@ -1366,4 +1374,26 @@ fn a_digits_only_commit_hash_never_shows_as_a_version_change() {
         verdict(&f),
         Some((QueueGroup::Held, QueueReason::HeldRuleActions))
     );
+}
+
+#[test]
+fn a_pr_i_reviewed_whose_activity_facts_carry_no_verdict_of_mine_is_shown() {
+    // Facts read while I was only requested: no review of mine in them.  I
+    // have commented since, `updated_at` moved, and both re-reads failed.
+    let no_verdict = ActivityFacts {
+        my_last_verdict: MyLastVerdict::None,
+        ..Default::default()
+    };
+    for (label, facts_stale) in [("stale facts", true), ("fresh facts", false)] {
+        let f = CandidateFacts {
+            reviewed_by_me: true,
+            listed: false,
+            requested: false,
+            my_review: None,
+            activity: Some(&no_verdict),
+            facts_stale,
+            ..base()
+        };
+        assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "{label}");
+    }
 }

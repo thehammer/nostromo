@@ -288,9 +288,10 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         };
         return Some(needs_you(reason, also_reviewed));
     }
-    // GitHub says I reviewed it, but no read has told us the verdict or what
-    // happened since (both reads failed): shown until one succeeds.
-    if f.reviewed_by_me && !reviewed && act.is_none() {
+    // GitHub says I reviewed it, but no read has told us the verdict (the
+    // reviews read failed and the facts, if any, are older or do not reach my
+    // review): shown until a read succeeds.
+    if f.reviewed_by_me && !reviewed {
         return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
     }
     None

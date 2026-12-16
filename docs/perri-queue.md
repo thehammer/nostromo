@@ -51,7 +51,8 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `facts_missing` when the bump would otherwise be ready or its own facts are
    missing, also when a review is requested or it was never reviewed. A bump
    the rule holds on known facts (step 5) stays `held`: unknown checks say
-   nothing against a hold, and a request or a mention still lifts it. A
+   nothing against a hold, and on a PR the operator reviewed a re-request or a
+   mention still lifts it. A
    human's PR with unknown checks is placed as if it had none.
 5. Dependabot (`dependabot` / `dependabot[bot]` only; other bots follow the
    human rules). A **hold** applies only when the rule matched on known facts:
@@ -76,7 +77,9 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    or leaves the list; a later hold then starts afresh. The chip is kept
    against the version the hold began at, so a second retarget (3.0.0, then
    4.0.0) keeps the same chip: what changes is the row's version and head,
-   which moves the revision. Saved versions live in memory only: a retarget
+   which moves the revision. Once the operator's newest review is at the
+   PR's current head, the saved version becomes the one reviewed, so the chip
+   clears (it shows again only on a later retarget). Saved versions live in memory only: a retarget
    while the daemon is down is not noticed. Known-clean patch and minor bumps
    are `bumps_ready`. Facts that could not be read (an empty or unrecognised
    branch name, a title or versions that do not parse, commit authors that
@@ -96,9 +99,10 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `new_pr`, `new_commits`). A change request with no facts read is
    `needs_you` as well (`author_replied`, or `facts_missing`): nothing says
    it is the author's turn. So is a PR that GitHub's `reviewed-by:@me` search
-   returns when neither the reviews read nor the activity read succeeded (for
-   instance both failed on the first poll after a restart): no verdict and no
-   facts is `facts_missing` until a read succeeds.
+   returns while no read has told the daemon the operator's verdict (the
+   reviews read failed, and the activity facts are missing, older than the PR
+   or do not include the review; for instance both reads failed on the first
+   poll after a restart): it is `facts_missing` until a read succeeds.
 
 Precedence between the hiding groups: `ci_not_ready`, then `held`, then
 `awaiting_author`.

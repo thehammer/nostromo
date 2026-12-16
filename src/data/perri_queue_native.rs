@@ -817,6 +817,7 @@ pub fn render_with_suppression(
 ) -> Rendered {
     let now = unix_now_secs();
     let teams = caches.review_rules.my_team_ids(me);
+    accept_reviewed_targets(caches);
     for (key, c) in caches.candidates.iter_mut() {
         c.held_target = caches.hold_targets.get(key).cloned();
     }
@@ -874,6 +875,28 @@ fn record_hold_targets(caches: &mut QueueCaches, me: &str, teams: &[String]) {
         }
         if let Some(version) = dependabot::target_version(&c.title, &c.head_ref) {
             caches.hold_targets.entry(key.clone()).or_insert(version);
+        }
+    }
+}
+
+/// A saved target version the operator has since reviewed is seen: when my
+/// newest review (fresh facts) is at the PR's current head, the saved version
+/// becomes the current one, so `new_target_version` stops showing.
+fn accept_reviewed_targets(caches: &mut QueueCaches) {
+    for (key, saved) in caches.hold_targets.iter_mut() {
+        let Some(c) = caches.candidates.get(key) else {
+            continue;
+        };
+        let reviewed_here = c.fresh_activity().is_some_and(|a| {
+            a.my_last_verdict != MyLastVerdict::None
+                && !c.head_sha.is_empty()
+                && a.my_last_reviewed_head == c.head_sha
+        });
+        if !reviewed_here {
+            continue;
+        }
+        if let Some(now) = dependabot::target_version(&c.title, &c.head_ref) {
+            *saved = now;
         }
     }
 }
