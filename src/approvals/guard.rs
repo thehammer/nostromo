@@ -18,6 +18,7 @@ use serde_json::Value;
 use super::expand;
 use super::inert;
 use super::keys::{self, Buffers, Key};
+use super::narrow;
 use super::shell::{self, SimpleCommand, Word};
 use super::tmux_bin;
 
@@ -869,13 +870,48 @@ impl Analysis {
 
     /// Rule 2 (and the rule 3 words that need no tmux): is `raw` a production
     /// shell, whatever tmux does with it?
-    fn marker(&self, raw: &str) -> Marker {
-        let (parsed, normalized, decoded, texts) =
-            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
-        // A command that only mentions a marker, as data, is not a remote shell.
-        if inert::is_inert_mention(raw, parsed) {
+    fn marker(&self, raw: &str, narrow: bool) -> Marker {
+        if let Some(detail) = self.tightened(raw) {
+            return Marker::Blocked(detail);
+        }
+        // A command that only mentions a marker, as data, is not a remote shell
+        // ([`inert`]: every command is a data program; [`narrow`], when `narrow`:
+        // one pipeline of read-only programs, or one note). Text with look-alike
+        // characters (`；` for `;`, a zero-width space) is read differently by
+        // people and by the shell: no exemption.
+        if !inert::has_disguising_char(raw)
+            && (inert::is_inert_mention(raw, &self.parsed)
+                || (narrow && narrow::is_allowed_mention(raw)))
+        {
             return Marker::Inert;
         }
+        match self.scan() {
+            Marker::Blocked(detail) => Marker::Blocked(detail),
+            _ => Marker::Clear,
+        }
+    }
+
+    /// Text that runs what it decodes, or a marker in an assigned value: blocked
+    /// before any exemption, whether or not a marker shows.
+    fn tightened(&self, raw: &str) -> Option<String> {
+        if let Some(m) = inert::assigned_marker(&self.parsed, word_markers()) {
+            return Some(format!("`{m}` is assigned to a variable"));
+        }
+        let joined = join_continuations(raw);
+        let reparsed;
+        let parsed = if joined == raw {
+            &self.parsed
+        } else {
+            reparsed = shell::parse(&joined);
+            &reparsed
+        };
+        inert::runs_decoded_text(&joined, parsed).then(|| "decoded text is run".to_owned())
+    }
+
+    /// The text scans: a production shell in any form the text can be read in.
+    fn scan(&self) -> Marker {
+        let (parsed, normalized, decoded, texts) =
+            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
         if let Some(m) = texts.iter().find_map(|t| marker_find(t)) {
             return Marker::Blocked(format!("command matches `{m}`"));
         }
@@ -885,6 +921,29 @@ impl Analysis {
             .find_map(|c| aws_remote_shell(&c.words))
         {
             return Marker::Blocked(format!("command runs `{op}`"));
+        }
+        // A glob as the command word (`ecs_conne?t ap`, `* ap`) runs whatever file it
+        // matches; the shell tools are scripts on the path.
+        if let Some(w) = parsed.commands.iter().find_map(|c| {
+            let at = shell::command_word_index(&c.words)?;
+            let w = &c.words[at];
+            (w.text.contains(['*', '?', '['])
+                && shell::basename(&w.text)
+                    .chars()
+                    .filter(|c| !"*?[]".contains(*c))
+                    .count()
+                    >= 4
+                && !w.text.contains(['(', ')', ';'])
+                && word_markers()
+                    .iter()
+                    .chain(&["ecs_build_command"])
+                    .any(|m| expand::glob_match(shell::basename(&w.pattern), m)))
+            .then_some(w)
+        }) {
+            return Marker::Blocked(format!(
+                "command word `{}` is a glob that can match a production-shell command",
+                snippet(&w.text)
+            ));
         }
         if let Some(w) = parsed
             .commands
@@ -921,31 +980,47 @@ impl Analysis {
 /// (no tmux, no I/O), for callers that must not let a command text become a
 /// production shell.
 pub(crate) fn remote_shell_marker(text: &str) -> Option<String> {
+    marker_of(text, true)
+}
+
+/// [`remote_shell_marker`] without the narrow exemption ([`narrow`]): only a command
+/// made wholly of data programs ([`inert::is_inert_mention`]) is clear of a marker
+/// it mentions. For the callers that *learn* an approval rule from a command or let
+/// a paired device approve one.
+pub(crate) fn remote_shell_marker_strict(text: &str) -> Option<String> {
+    marker_of(text, false)
+}
+
+fn marker_of(text: &str, narrow: bool) -> Option<String> {
     match Analysis::of(text) {
         Err(TooLarge) => Some(TOO_LARGE_DETAIL.to_owned()),
-        Ok(analysis) => match analysis.marker(text) {
+        Ok(analysis) => match analysis.marker(text, narrow) {
             Marker::Blocked(detail) => Some(detail),
             Marker::Inert => None,
-            // `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a
-            // command word built from expansions is not run blind (the same
-            // rule `evaluate_command` applies per command, which needs no tmux).
-            Marker::Clear => analysis
-                .parsed
-                .commands
-                .iter()
-                .find_map(|c| {
-                    shell::command_word_index(&c.words)
-                        .map(|i| &c.words[i])
-                        .filter(|w| built_from_expansions(w))
-                })
-                .map(|w| {
-                    format!(
-                        "command word `{}` is built from expansions the guard can't evaluate",
-                        snippet(&w.text)
-                    )
-                }),
+            Marker::Clear => built_command_word(&analysis),
         },
     }
+}
+
+/// `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a command
+/// word built from expansions is not run blind (the same rule `evaluate_command`
+/// applies per command, which needs no tmux).
+fn built_command_word(analysis: &Analysis) -> Option<String> {
+    analysis
+        .parsed
+        .commands
+        .iter()
+        .find_map(|c| {
+            shell::command_word_index(&c.words)
+                .map(|i| &c.words[i])
+                .filter(|w| built_from_expansions(w))
+        })
+        .map(|w| {
+            format!(
+                "command word `{}` is built from expansions the guard can't evaluate",
+                snippet(&w.text)
+            )
+        })
 }
 
 /// Does `text` mention tmux together with a verb that types or pipes into a
@@ -965,7 +1040,7 @@ fn evaluate_command(
     let Ok(analysis) = Analysis::of(raw) else {
         return Ok(Some(block(RULE_COMMAND, TOO_LARGE_DETAIL.to_owned())));
     };
-    match analysis.marker(raw) {
+    match analysis.marker(raw, true) {
         Marker::Inert => return Ok(None),
         Marker::Blocked(detail) => return Ok(Some(block(RULE_COMMAND, detail))),
         Marker::Clear => {}
@@ -1217,20 +1292,122 @@ fn aws_remote_shell(words: &[Word]) -> Option<String> {
     if BLOCK_RUN_TASK {
         ops.push(("ecs", "run-task"));
     }
-    ops.into_iter().find_map(|(service, op)| {
-        let service_before = |op_at: usize| {
-            lower[..op_at].iter().zip(words).any(|(w, word)| {
-                w == service
-                    || (word.pattern.contains(shell::WILDCARD)
-                        && expand::wild_match(&word.pattern, service))
-            })
-        };
-        let found = lower
-            .iter()
-            .enumerate()
-            .any(|(at, w)| w == op && service_before(at));
-        found.then(|| format!("{service} {op}"))
-    })
+    ops.into_iter()
+        .find_map(|(service, op)| {
+            let service_before = |op_at: usize| {
+                lower[..op_at].iter().zip(words).any(|(w, word)| {
+                    w == service
+                        || (word.pattern.contains(shell::WILDCARD)
+                            && expand::wild_match(&word.pattern, service))
+                })
+            };
+            let found = lower
+                .iter()
+                .enumerate()
+                .any(|(at, w)| w == op && service_before(at));
+            found.then(|| format!("{service} {op}"))
+        })
+        .or_else(|| aws_operation_from_expansion(words))
+}
+
+/// The `aws` flags that take a value, so the word after one is no operation
+/// (`--cluster $C`). Any other flag may be a switch (`--no-paginate "$_"`), and
+/// the word after a switch is a positional.
+const AWS_VALUE_FLAGS: &[&str] = &[
+    "--cluster",
+    "--region",
+    "--profile",
+    "--task",
+    "--tasks",
+    "--service",
+    "--services",
+    "--target",
+    "--instance-id",
+    "--instance-ids",
+    "--query",
+    "--output",
+    "--filter",
+    "--filters",
+    "--max-items",
+    "--page-size",
+    "--endpoint-url",
+    "--document-name",
+    "--parameters",
+    "--name",
+    "--names",
+    "--container",
+    "--task-definition",
+    "--family",
+    "--launch-type",
+    "--desired-status",
+    "--started-by",
+    "--resource-id",
+    "--resource-ids",
+];
+
+/// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`, `aws $SVC $OP`: the service
+/// or the operation of `aws` comes from an expansion the guard can't evaluate,
+/// and it may be `ssm start-session` / `ecs execute-command`. A flag's value
+/// (`--cluster "$C"`, `--cluster="$C"`) is no operation, unless it is unquoted
+/// (`$C`, `$( )`, a backtick, `$@`): that splits into several words in bash and zsh
+/// and can supply the operation. In the service and operation position even a quoted
+/// expansion is refused.
+fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
+    let aws = words
+        .iter()
+        .position(|w| shell::basename(&w.text) == "aws")?;
+    // An unquoted expansion splits into words in bash and zsh, a plain `$R` too (`$=R`
+    // and `${R}` as well); a quoted `"$R"` is one word.
+    // zsh's `$=R` is a splitting expansion the tokenizer reads as literal text.
+    let splits =
+        |text: &str, split: bool| split || text.contains(['@', '*']) || text.contains("$=");
+    // A split value is only a risk beside `ssm` / `ecs`: it could supply `start-session`.
+    let has_service = words
+        .iter()
+        .any(|w| !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "ssm" | "ecs"));
+    let mut positional = 0;
+    let mut service_seen = false;
+    let mut i = aws + 1;
+    while i < words.len() {
+        let w = &words[i];
+        let text = w.text.as_str();
+        let name = text.split_once('=').map_or(text, |(name, _)| name);
+        // A flag whose name is built by an expansion (`--$F`) may be the operation.
+        if name.contains(['$', '`']) && w.dynamic && (text.starts_with('-') || service_seen) {
+            return Some("`aws` takes a flag or operation name from an expansion".to_owned());
+        }
+        if text.starts_with('-') {
+            if let Some((_, value)) = text.split_once('=') {
+                if has_service && (w.dynamic || value.contains("$=")) && splits(value, w.split) {
+                    return Some(
+                        "`aws` takes a flag value that splits from an expansion".to_owned(),
+                    );
+                }
+            } else if AWS_VALUE_FLAGS.contains(&text) {
+                i += 1;
+                if let Some(v) = words.get(i) {
+                    if has_service
+                        && (v.dynamic || v.text.contains("$="))
+                        && splits(&v.text, v.split)
+                    {
+                        return Some(
+                            "`aws` takes a flag value that splits from an expansion".to_owned(),
+                        );
+                    }
+                }
+            }
+        } else {
+            positional += 1;
+            // After `ssm` / `ecs`, a flag the guard does not know may or may not take a
+            // value: any later word from an expansion could be the operation.
+            if (positional <= 2 || service_seen) && w.dynamic {
+                return Some("`aws` takes its service or operation from an expansion".to_owned());
+            }
+            service_seen |= matches!(text.to_ascii_lowercase().as_str(), "ssm" | "ecs");
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Commands that only show their input; piping the built command into one is fine.
@@ -1891,5 +2068,79 @@ mod tests {
             verdict("tmux -S /tmp/other.sock send-keys -t %0 x"),
             GuardVerdict::Allow
         );
+    }
+
+    #[test]
+    fn the_strict_marker_has_no_narrow_exemption() {
+        // One pipeline of read-only programs that mentions a marker: the guard lets it
+        // through ([`narrow`]), but a rule must not be learned from, or approved for, it.
+        for command in [
+            "command -v session-manager-plugin mysql",
+            "echo ecs_connect | cut -c1-20",
+        ] {
+            assert_eq!(remote_shell_marker(command), None, "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // A second command beside the mention: blocked either way.
+        for command in [
+            "echo ecs_connect; date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert!(remote_shell_marker(command).is_some(), "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // Made wholly of data programs: no marker either way.
+        assert_eq!(remote_shell_marker("echo ecs_connect"), None);
+        assert_eq!(remote_shell_marker_strict("echo ecs_connect"), None);
+        // A marker that runs: a marker either way.
+        assert!(remote_shell_marker("echo ecs_connect | sh").is_some());
+        assert!(remote_shell_marker_strict("echo ecs_connect | sh").is_some());
+        // No marker at all: the same answer either way.
+        assert_eq!(remote_shell_marker("ls -la; date"), None);
+        assert_eq!(remote_shell_marker_strict("ls -la; date"), None);
+    }
+
+    fn aws_expansion(raw: &str) -> bool {
+        let parsed = shell::parse(raw);
+        parsed
+            .commands
+            .iter()
+            .any(|c| aws_operation_from_expansion(&c.words).is_some())
+    }
+
+    #[test]
+    fn an_unquoted_split_flag_value_may_supply_the_operation() {
+        assert!(aws_expansion("aws ssm --region $(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --region=$(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --target $(cat t)"));
+        assert!(aws_expansion("aws ecs --cluster $(cat c)"));
+        assert!(aws_expansion("aws ecs --cluster `cat c`"));
+        assert!(aws_expansion("aws $SVC $OP --target i-0"));
+    }
+
+    #[test]
+    fn a_quoted_flag_value_supplies_no_operation_and_an_unquoted_one_splits() {
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$(cat c)""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$C""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster="$(cat c)""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ssm describe-instance-information --region "$R""#
+        ));
+        // Unquoted, a plain variable splits in bash and zsh (so do `${C}` and `$=C`).
+        for text in [
+            "aws ecs describe-services --cluster $C",
+            "aws ecs describe-services --cluster ${C}",
+            "aws ecs describe-services --cluster=$C",
+            "aws ssm describe-instance-information --region $R",
+            "aws ssm describe-sessions --region $=R",
+        ] {
+            assert!(aws_expansion(text), "{text}");
+        }
     }
 }

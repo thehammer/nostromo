@@ -506,7 +506,7 @@ pub(super) fn is_remote_command(req: &ApprovalRequestWire) -> bool {
     // A continuation is no break to the shell: `aws ecs \` + newline +
     // `execute-command` is one command.
     let joined = command.replace("\\\n", "");
-    let marker = |t: &str| crate::approvals::guard::remote_shell_marker(t).is_some();
+    let marker = |t: &str| crate::approvals::guard::remote_shell_marker_strict(t).is_some();
     if marker(&joined)
         || marker(command)
         || command.lines().any(marker)
