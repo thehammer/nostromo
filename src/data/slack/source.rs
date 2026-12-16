@@ -677,8 +677,8 @@ impl SlackSource {
     /// marker only; Slack's thread state is never touched.
     ///
     /// Never backwards: Slack moves its read mark to whatever ts it is given, so
-    /// an `up_to` older than the conversation's current mark (the greater of
-    /// Slack's `last_read` and the local mark) is refused with `Older`, with no
+    /// an `up_to` older than the conversation's current mark (Slack's `last_read`
+    /// when Fred knows it, else the local mark) is refused with `Older`, with no
     /// Slack call and the local mark unchanged. An `up_to` equal to the current
     /// mark has nothing to do: success, no Slack call.
     pub async fn mark_read(
@@ -744,10 +744,13 @@ impl SlackSource {
         Ok(())
     }
 
-    /// The greater of Slack's `last_read` (as last read) and the local mark.
+    /// Slack's `last_read` (as last read) when Fred has one to go on, else the local mark.
     fn current_read_mark(&self, conversation: &str) -> Option<Ts> {
         let c = self.model.conversations.get(conversation)?;
-        c.last_read.into_iter().chain(c.local_mark).max()
+        match (c.cursor, c.last_read) {
+            (ReadCursor::Slack, Some(last_read)) => Some(last_read),
+            _ => c.local_mark,
+        }
     }
 
     // ── engine ─────────────────────────────────────────────────────────────

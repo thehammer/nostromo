@@ -2399,10 +2399,13 @@ async fn a_read_only_app_still_answers_unavailable_not_older() {
 #[tokio::test]
 async fn beyond_the_newest_still_wins_over_the_older_check() {
     let mut rig = four_in_a_channel(false, true).await;
-    rig.src.mark_read("C1", None, t(4)).await.expect("marked");
-    let r = rig.src.mark_read("C1", None, t(9_999)).await;
+    // Slack's mark is past everything Fred holds (newest held is 4), so 9 is
+    // both beyond the newest and older than the current mark.
+    rig.fake.mark_read_elsewhere("C1", &ts(10));
+    rig.minute().await;
+    let r = rig.src.mark_read("C1", None, t(9)).await;
     assert_eq!(r, Err(MarkError::BeyondNewest));
-    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+    assert_eq!(rig.fake.requests("conversations.mark"), 0);
 }
 
 #[tokio::test]
@@ -2415,4 +2418,113 @@ async fn a_conversation_with_only_a_first_sight_mark_accepts_a_newer_mark() {
         .await
         .expect("newer than the first-sight mark");
     assert_eq!(rig.fake.marks(), vec![("C1".to_string(), ts(5))]);
+}
+
+/// A read-only app whose Mark read up to 4 kept a local mark at 4 while Slack's
+/// own mark stayed at 1; then the credentials change and the app can write.
+async fn local_mark_ahead_of_slack_after_write_scopes_arrive() -> Rig {
+    let fake = FakeSlack::start().await;
+    fake.with(|w| w.scopes.retain(|s| !s.ends_with(":write")));
+    seed(
+        &fake,
+        "C1",
+        ConvKind::Public,
+        "general",
+        vec![
+            msg(1, "U0PEER", "read"),
+            msg(2, "U0PEER", "two"),
+            msg(3, "U0PEER", "<@U0ME> three"),
+            msg(4, "U0PEER", "four"),
+        ],
+        &ts(1),
+    );
+    let mut rig = Rig::with(
+        fake,
+        Opts {
+            state_file: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    rig.settle().await;
+    assert_eq!(
+        rig.src.mark_read("C1", None, t(4)).await,
+        Err(MarkError::Unavailable)
+    );
+    assert_eq!(rig.fake.last_read("C1"), ts(1), "Slack's own mark stayed");
+
+    rig.fake.with(|w| {
+        w.scopes.push("channels:write".into());
+        w.scopes.push("groups:write".into());
+        w.scopes.push("im:write".into());
+        w.scopes.push("mpim:write".into());
+    });
+    rig.src.handle(SlackCommand::CredentialsChanged).await;
+    rig.settle().await;
+    assert!(rig.view().mark_read_available, "the app can write now");
+    rig
+}
+
+#[tokio::test]
+async fn a_local_mark_ahead_of_slacks_is_not_the_mark_when_slack_has_one_so_the_same_mark_reaches_slack(
+) {
+    let mut rig = local_mark_ahead_of_slack_after_write_scopes_arrive().await;
+    rig.src
+        .mark_read("C1", None, t(4))
+        .await
+        .expect("marked in Slack");
+    assert_eq!(rig.fake.marks(), vec![("C1".to_string(), ts(4))]);
+    assert_eq!(rig.fake.last_read("C1"), ts(4), "Slack really moved");
+}
+
+#[tokio::test]
+async fn a_local_mark_ahead_of_slacks_does_not_refuse_a_mark_that_moves_slack_forward() {
+    let mut rig = local_mark_ahead_of_slack_after_write_scopes_arrive().await;
+    rig.src
+        .mark_read("C1", None, t(3))
+        .await
+        .expect("3 is newer than Slack's 1");
+    assert_eq!(rig.fake.marks(), vec![("C1".to_string(), ts(3))]);
+    assert_eq!(rig.fake.last_read("C1"), ts(3));
+}
+
+#[tokio::test]
+async fn after_the_person_marks_it_unread_in_slack_the_same_mark_in_fred_reaches_slack_again() {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(4)).await.expect("marked");
+    rig.fake.mark_read_elsewhere("C1", &ts(2));
+    // Fred reads Slack's mark again for a conversation with something unread.
+    rig.fake.deliver("C1", msg(5, "U0PEER", "five"));
+    rig.minute().await;
+    assert_eq!(rig.fake.last_read("C1"), ts(2));
+
+    rig.src
+        .mark_read("C1", None, t(4))
+        .await
+        .expect("marked again");
+    assert_eq!(rig.fake.requests("conversations.mark"), 2, "Slack was told");
+    assert_eq!(rig.fake.last_read("C1"), ts(4), "Slack is back at 4");
+}
+
+#[tokio::test]
+async fn after_the_person_marks_it_unread_in_slack_a_mark_between_moves_slack_and_an_older_one_is_refused(
+) {
+    let mut rig = four_in_a_channel(false, true).await;
+    rig.src.mark_read("C1", None, t(4)).await.expect("marked");
+    rig.fake.mark_read_elsewhere("C1", &ts(2));
+    // Fred reads Slack's mark again for a conversation with something unread.
+    rig.fake.deliver("C1", msg(5, "U0PEER", "five"));
+    rig.minute().await;
+
+    assert_eq!(
+        rig.src.mark_read("C1", None, t(1)).await,
+        Err(MarkError::Older),
+        "older than Slack's 2"
+    );
+    assert_eq!(rig.fake.requests("conversations.mark"), 1);
+    rig.src
+        .mark_read("C1", None, t(3))
+        .await
+        .expect("3 is newer than Slack's 2, though older than Fred's old mark");
+    assert_eq!(rig.fake.last_read("C1"), ts(3));
 }

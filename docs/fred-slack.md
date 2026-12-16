@@ -243,8 +243,8 @@ control with a plain reason. A thread: a local marker only, never a Slack call. 
 (`Messages`) never marks. Only code inside the daemon can call it (S1d gates the IPC verb).
 
 **Fred never moves Slack's read mark backwards.** Slack moves its mark to whatever ts it is given, so an older one would
-make newer messages unread again. A conversation mark older than the current one (the greater of Slack's `last_read`
-and the local mark) is refused with `MarkError::Older` (`mark_read_older` on the wire): Slack is not called and the
+make newer messages unread again. A conversation mark older than the current one (Slack's `last_read` when Fred
+knows it, else the local mark) is refused with `MarkError::Older` (`mark_read_older` on the wire): Slack is not called and the
 local mark is unchanged. A mark equal to the current one is a success with no Slack call. A read-only app still
 answers `Unavailable`, and `BeyondNewest` is checked first.
 
