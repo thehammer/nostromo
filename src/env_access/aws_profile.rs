@@ -116,3 +116,78 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const POLICY: &str = r#"
+version = 1
+[[tunnel]]
+id = "staging-portal-read"
+class = "staging"
+access = "read"
+host_class = "portal database"
+read_only_db_user = true
+sso_start_url = "https://example.awsapps.com/start"
+sso_region = "us-east-2"
+sso_session = "example"
+account_id = "000000000000"
+role_name = "example-readonly"
+region = "us-east-2"
+target = "i-00000000000000000"
+remote_host = "db.example.internal"
+remote_port = 3306
+[ports]
+first = 33100
+last = 33101
+"#;
+
+    fn entry() -> TunnelEntry {
+        crate::env_access::policy::parse(POLICY).unwrap().tunnels[0].clone()
+    }
+
+    #[test]
+    fn files_swapped_after_they_were_written_are_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = entry();
+        let files = write_files(dir.path(), &entry).unwrap();
+        assert!(files_unchanged(&files, &entry));
+
+        std::fs::write(
+            &files.config,
+            render_config(&entry).replace("example-readonly", "x"),
+        )
+        .unwrap();
+        assert!(!files_unchanged(&files, &entry), "edited config");
+
+        let files = write_files(dir.path(), &entry).unwrap();
+        std::fs::write(&files.credentials, "[default]\n").unwrap();
+        assert!(!files_unchanged(&files, &entry), "credentials added");
+
+        let files = write_files(dir.path(), &entry).unwrap();
+        std::fs::set_permissions(&files.config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!files_unchanged(&files, &entry), "readable by others");
+
+        let files = write_files(dir.path(), &entry).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, render_config(&entry)).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&files.config).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &files.config).unwrap();
+        assert!(
+            !files_unchanged(&files, &entry),
+            "a symlink, even to the same text"
+        );
+    }
+
+    #[test]
+    fn the_config_holds_one_profile_and_its_session_and_nothing_of_the_target() {
+        let text = render_config(&entry());
+        assert!(text.starts_with("[profile nostromo-staging-portal-read]\n"));
+        assert!(text.contains("[sso-session example]\n"));
+        assert!(!text.contains("db.example.internal"));
+        assert!(!text.contains("i-00000000000000000"));
+    }
+}

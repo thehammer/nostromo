@@ -71,11 +71,16 @@ const SECRETS: [&str; 9] = [
     "example-prod-readonly",
 ];
 
-static NEXT_PORT: AtomicU16 = AtomicU16::new(22000);
+/// Ranges handed out in this process so far.
+static NEXT_RANGE: AtomicU16 = AtomicU16::new(0);
 
-/// A range of six ports no other test in this binary uses.
+/// A range of six ports no other test uses: in this process, the next one;
+/// across processes (nextest runs each test in its own), a base spread by the
+/// pid, so parallel fakes do not race for the same ports.
 fn port_range() -> (u32, u32) {
-    let first = u32::from(NEXT_PORT.fetch_add(6, Ordering::SeqCst));
+    let slot = u32::from(NEXT_RANGE.fetch_add(1, Ordering::SeqCst));
+    let base = 20_000 + (std::process::id() % 1_500) * 6;
+    let first = base + slot * 6;
     (first, first + 5)
 }
 
@@ -2545,4 +2550,73 @@ fn a_tunnel_id_outside_the_allowed_alphabet_does_not_parse_as_a_wire_value() {
     ] {
         assert!(TunnelId::parse(bad).is_none(), "{bad:?}");
     }
+}
+
+// ── a tunnel still starting (review round 1) ─────────────────────────────────
+
+#[tokio::test]
+async fn a_port_that_accepts_without_the_plugin_saying_it_opened_it_is_not_this_tunnel() {
+    // `silent` listens but never prints "Port N opened": as if another process
+    // had taken the port between the daemon's check and the plugin's bind.
+    let fx = Fx::new("silent");
+    assert_eq!(
+        fx.open("staging-portal-read").await,
+        Err(TunnelRefusal::TunnelFailed)
+    );
+    assert!(fx.broker.list().is_empty());
+    assert!(fx.audit.of("env_tunnel_opened").is_empty());
+    assert_eq!(fx.signals.names().first(), Some(&libc::SIGTERM));
+}
+
+#[tokio::test]
+async fn a_reload_that_removes_a_tunnel_while_it_starts_stops_it_instead_of_opening_it() {
+    let fx = Fx::new("slow");
+    let h = fx.begin("staging-portal-read");
+    wait_until("the CLI to start", || !fx.invocations().is_empty()).await;
+
+    fx.write_spec(&Spec {
+        omit: vec!["staging-portal-read"],
+        ..Spec::default()
+    });
+    let preview = fx.broker.preview(PeerTrust::OperatorApp, "c1").unwrap();
+    let pid = j(&preview)["preview_id"].as_str().unwrap().to_owned();
+    fx.broker
+        .confirm_reload(PeerTrust::OperatorApp, "c1", &pid)
+        .await
+        .unwrap();
+
+    assert_eq!(h.await.unwrap(), Err(TunnelRefusal::UnknownTunnel));
+    assert!(
+        fx.broker.list().is_empty(),
+        "nothing runs under the old entry"
+    );
+    assert!(fx.audit.of("env_tunnel_opened").is_empty());
+    assert_eq!(fx.signals.names().first(), Some(&libc::SIGTERM));
+    // The slot is free again (only the removed entry is gone).
+    let other = fx.open_ok("staging-reports-read").await;
+    assert!(listening(other.port));
+    fx.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_while_a_tunnel_starts_stops_it_and_refuses_anything_new() {
+    let fx = Fx::new("slow");
+    let h = fx.begin("staging-portal-read");
+    wait_until("the CLI to start", || !fx.invocations().is_empty()).await;
+
+    fx.broker.shutdown().await;
+
+    assert_eq!(h.await.unwrap(), Err(TunnelRefusal::TunnelFailed));
+    assert!(fx.broker.list().is_empty());
+    assert!(fx.audit.of("env_tunnel_opened").is_empty());
+    assert_eq!(fx.signals.names().first(), Some(&libc::SIGTERM));
+    assert!(
+        !fx.state_dir.join(LEDGER_FILE).exists(),
+        "nothing is left running, so the ledger is gone"
+    );
+    assert_eq!(
+        fx.open("staging-reports-read").await,
+        Err(TunnelRefusal::TunnelFailed),
+        "a stopping daemon opens nothing"
+    );
 }

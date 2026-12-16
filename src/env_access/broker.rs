@@ -71,6 +71,11 @@ pub const MAX_STAGING_OPEN: usize = 2;
 pub const LEDGER_FILE: &str = "tunnel-processes.json";
 /// How often the close and readiness loops look.
 const POLL: Duration = Duration::from_millis(100);
+/// How often an open tunnel also checks its expiry against the wall clock (the
+/// monotonic clock stops while the Mac sleeps).
+const WALL_CHECK: Duration = Duration::from_secs(30);
+/// How long shutdown waits for tunnels still starting to give up their slot.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(25);
 /// The most of the CLI's output held to classify a failed start.
 const MAX_TAIL_BYTES: usize = 4096;
 /// The most previews remembered at once.
@@ -318,6 +323,8 @@ struct State {
     opening: HashMap<String, (EnvClass, Option<u16>)>,
     open: HashMap<String, OpenTunnel>,
     previews: HashMap<String, Preview>,
+    /// The daemon is stopping: nothing new is reserved or committed.
+    closing: bool,
 }
 
 /// The daemon's tunnel broker. One per daemon.
@@ -355,6 +362,7 @@ impl EnvAccessBroker {
                 opening: HashMap::new(),
                 open: HashMap::new(),
                 previews: HashMap::new(),
+                closing: false,
             }),
             cfg,
         });
@@ -467,6 +475,8 @@ impl EnvAccessBroker {
         fill_facts(&mut facts, &entry);
 
         // 3. Who is asking: the ancestry, the agent session in it, the launcher.
+        // (`ps` is bounded by its 2 s timeout; the hash refuses anything but a
+        // regular file, so neither can stall a worker for long.)
         let chain = match (req.peer_pid, (self.cfg.processes)()) {
             (Some(pid), Some(table)) => launcher::ancestry(&table, pid),
             _ => Vec::new(),
@@ -482,14 +492,14 @@ impl EnvAccessBroker {
 
         // 4. Limits, then the slot (and for a prompt, the sheet).
         let prompt = entry.needs_prompt();
-        let (reservation, asked) = self
+        let (mut reservation, asked) = self
             .reserve(&entry, &facts, prompt)
             .map_err(|r| self.refuse(&facts, r))?;
 
         // 5. Approval.
         match asked {
-            Some((request_id, rx)) => {
-                self.await_approval(&entry, &facts, &request_id, rx, gone)
+            Some((request_id, rx, asked)) => {
+                self.await_approval(&entry, &facts, &request_id, rx, &asked, gone)
                     .await?;
             }
             None => self.audit(Event::EnvTunnelAutoAllowed {
@@ -498,36 +508,55 @@ impl EnvAccessBroker {
         }
 
         // The policy may have been reloaded while the person decided.
-        if !self.entry_unchanged(&entry) {
-            return Err(self.refuse(&facts, TunnelRefusal::UnknownTunnel));
+        if let Some(refusal) = self.still_allowed(&entry) {
+            return Err(self.refuse(&facts, refusal));
         }
 
         // 6. Spawn.
         let port = self
             .pick_port(&policy, entry.id.as_str())
             .ok_or_else(|| self.refuse(&facts, TunnelRefusal::TunnelFailed))?;
-        let child = self
+        let (mut child, mut group) = self
             .spawn(&entry, port)
             .await
             .map_err(|r| self.refuse(&facts, r))?;
+        let pgid = group.pgid;
         let ttl = Duration::from_secs(entry.ttl_secs());
         let expires_at = (self.cfg.now)() + chrono::Duration::seconds(entry.ttl_secs() as i64);
         let (close_tx, close_rx) = oneshot::channel();
-        let pgid = child.id().unwrap_or(0);
-        self.lock().open.insert(
-            entry.id.to_string(),
-            OpenTunnel {
-                entry: entry.clone(),
-                facts: facts.clone(),
-                port,
-                expires_at,
-                close_tx: Some(close_tx),
-                task: None,
-            },
-        );
-        // Now held by `open`, the slot is no longer needed (not under the lock:
-        // dropping it takes the lock).
+        // Commit, under one lock: a reload or a shutdown while the CLI started
+        // must not leave a tunnel running that nothing supervises.
+        let refused = {
+            let mut st = self.lock();
+            match refusal_now(&st, &entry) {
+                Some(refusal) => Some(refusal),
+                None => {
+                    st.opening.remove(entry.id.as_str());
+                    reservation.committed = true;
+                    st.open.insert(
+                        entry.id.to_string(),
+                        OpenTunnel {
+                            entry: entry.clone(),
+                            facts: facts.clone(),
+                            port,
+                            expires_at,
+                            close_tx: Some(close_tx),
+                            task: None,
+                        },
+                    );
+                    None
+                }
+            }
+        };
+        if let Some(refusal) = refused {
+            self.stop_group(&mut child, pgid).await;
+            self.ledger.forget(pgid);
+            group.armed = false;
+            return Err(self.refuse(&facts, refusal));
+        }
         drop(reservation);
+        // From here the supervisor owns the group.
+        group.armed = false;
         self.audit(Event::EnvTunnelOpened {
             facts: facts.clone(),
         });
@@ -542,7 +571,7 @@ impl EnvAccessBroker {
             entry.id.to_string(),
             child,
             pgid,
-            Instant::now() + ttl,
+            (Instant::now() + ttl, expires_at),
             close_rx,
         ));
         if let Some(t) = self.lock().open.get_mut(entry.id.as_str()) {
@@ -563,16 +592,23 @@ impl EnvAccessBroker {
         entry: &TunnelEntry,
         facts: &EnvTunnelFacts,
         request_id: &str,
-        rx: oneshot::Receiver<Answer>,
+        mut rx: oneshot::Receiver<Answer>,
+        asked: &[String],
         gone: impl Future<Output = ()>,
     ) -> Result<(), TunnelRefusal> {
         let mut pending = PendingGuard {
             broker: self,
             request_id,
+            asked,
             armed: true,
         };
         let answer = tokio::select! {
-            answer = tokio::time::timeout(self.cfg.prompt_timeout, rx) => answer,
+            answer = tokio::time::timeout(self.cfg.prompt_timeout, &mut rx) => match answer {
+                Ok(answer) => Ok(answer),
+                Err(timed_out) if pending.end("timed_out") => Err(timed_out),
+                // An answer that raced the timeout already took the prompt: it counts.
+                Err(_) => Ok((&mut rx).await),
+            },
             () = gone => {
                 pending.end("requester_gone");
                 return Err(self.refuse(facts, TunnelRefusal::RequesterGone));
@@ -581,7 +617,7 @@ impl EnvAccessBroker {
         pending.armed = false;
         match answer {
             Ok(Ok(Answer::Approved(conn))) => {
-                self.resolve(request_id, "approved");
+                self.resolve(request_id, "approved", asked);
                 self.audit(Event::EnvTunnelApproved {
                     facts: facts.clone(),
                     approver: approver(&conn),
@@ -589,7 +625,7 @@ impl EnvAccessBroker {
                 Ok(())
             }
             Ok(Ok(Answer::Denied(conn))) => {
-                self.resolve(request_id, "denied");
+                self.resolve(request_id, "denied", asked);
                 self.lock()
                     .cooldowns
                     .insert(entry.id.to_string(), Instant::now() + DENIAL_COOLDOWN);
@@ -600,12 +636,10 @@ impl EnvAccessBroker {
                 Err(TunnelRefusal::Denied)
             }
             Ok(Ok(Answer::OperatorGone)) | Ok(Err(_)) => {
-                self.resolve(request_id, "operator_gone");
+                self.resolve(request_id, "operator_gone", asked);
                 Err(self.refuse(facts, TunnelRefusal::NoOperator))
             }
             Err(_) => {
-                pending.armed = true;
-                pending.end("timed_out");
                 self.audit(Event::EnvTunnelTimedOut {
                     facts: facts.clone(),
                 });
@@ -614,24 +648,24 @@ impl EnvAccessBroker {
         }
     }
 
-    /// Whether the loaded policy still holds exactly this entry.
-    fn entry_unchanged(&self, entry: &TunnelEntry) -> bool {
-        match &self.lock().policy {
-            PolicyState::Loaded(p) => p.tunnel(entry.id.as_str()) == Some(entry),
-            _ => false,
-        }
+    /// `None` while the daemon is not stopping and the loaded policy still
+    /// holds exactly this entry; else the refusal that fits.
+    fn still_allowed(&self, entry: &TunnelEntry) -> Option<TunnelRefusal> {
+        refusal_now(&self.lock(), entry)
     }
 
     /// Step 4: the limits, the slot and (for a prompt) the sheet, under one lock.
-    #[allow(clippy::type_complexity)]
     fn reserve<'b>(
         &'b self,
         entry: &TunnelEntry,
         facts: &EnvTunnelFacts,
         prompt: bool,
-    ) -> Result<(Reservation<'b>, Option<(String, oneshot::Receiver<Answer>)>), TunnelRefusal> {
+    ) -> Result<(Reservation<'b>, Option<Asked>), TunnelRefusal> {
         let id = entry.id.to_string();
         let mut st = self.lock();
+        if st.closing {
+            return Err(TunnelRefusal::TunnelFailed);
+        }
         let busy = st.open.contains_key(&id) || st.opening.contains_key(&id);
         let same_class = st
             .open
@@ -685,12 +719,13 @@ impl EnvAccessBroker {
                 let _ = tx.send(sheet.clone());
             }
             let (tx, rx) = oneshot::channel();
+            let asked: Vec<String> = conns.into_iter().map(|(k, _)| k).collect();
             st.pending = Some(Pending {
                 request_id: request_id.clone(),
-                asked: conns.into_iter().map(|(k, _)| k).collect(),
+                asked: asked.clone(),
                 tx,
             });
-            Some((request_id, rx))
+            Some((request_id, rx, asked))
         } else {
             None
         };
@@ -699,6 +734,7 @@ impl EnvAccessBroker {
             Reservation {
                 broker: self,
                 tunnel_id: id,
+                committed: false,
             },
             asked,
         ))
@@ -728,7 +764,7 @@ impl EnvAccessBroker {
         &self,
         entry: &TunnelEntry,
         port: u16,
-    ) -> Result<tokio::process::Child, TunnelRefusal> {
+    ) -> Result<(tokio::process::Child, GroupGuard), TunnelRefusal> {
         let _one_at_a_time = self.spawn_lock.lock().await;
         let cli = self
             .cfg
@@ -768,6 +804,13 @@ impl EnvAccessBroker {
             return Err(TunnelRefusal::TunnelFailed);
         };
         self.ledger.record(pgid, true, &cli.exe);
+        // Should this future be dropped from here on (the runtime stopping),
+        // the group dies with it rather than outlive every record of it.
+        let mut group = GroupGuard {
+            pgid,
+            signaller: Arc::clone(&self.cfg.signaller),
+            armed: true,
+        };
         let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let mut drains = Vec::new();
         if let Some(out) = child.stdout.take() {
@@ -784,10 +827,11 @@ impl EnvAccessBroker {
             outcome = Ready::TimedOut;
         }
         match outcome {
-            Ready::Yes => Ok(child),
+            Ready::Yes => Ok((child, group)),
             outcome => {
                 self.stop_group(&mut child, pgid).await;
                 self.ledger.forget(pgid);
+                group.armed = false;
                 // The group is gone, so its pipes close: read what it said to
                 // the end (bounded in real time, off the async clock).
                 let read_all = async {
@@ -821,13 +865,21 @@ impl EnvAccessBroker {
         tunnel_id: String,
         mut child: tokio::process::Child,
         pgid: u32,
-        deadline: Instant,
-        close_rx: oneshot::Receiver<CloseReason>,
+        (deadline, expires_at): (Instant, DateTime<Utc>),
+        mut close_rx: oneshot::Receiver<CloseReason>,
     ) {
-        let reason = tokio::select! {
-            () = tokio::time::sleep_until(deadline) => CloseReason::Ttl,
-            r = close_rx => r.unwrap_or(CloseReason::Closed),
-            _ = child.wait() => CloseReason::Exited,
+        let reason = loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => break CloseReason::Ttl,
+                // The monotonic deadline does not count time the Mac slept.
+                () = tokio::time::sleep(WALL_CHECK) => {
+                    if (self.cfg.now)() >= expires_at {
+                        break CloseReason::Ttl;
+                    }
+                }
+                r = &mut close_rx => break r.unwrap_or(CloseReason::Closed),
+                _ = child.wait() => break CloseReason::Exited,
+            }
         };
         if reason != CloseReason::Exited {
             self.stop_group(&mut child, pgid).await;
@@ -916,11 +968,18 @@ impl EnvAccessBroker {
         list
     }
 
-    /// The daemon is stopping: close every tunnel and remove the ledger.
-    /// Every tunnel is told at once, so the grace periods overlap.
+    /// The daemon is stopping: refuse anything new, end a waiting prompt,
+    /// close every tunnel (all at once, so the grace periods overlap), wait for
+    /// those still starting to give up, then remove the ledger. Anything still
+    /// running after [`SHUTDOWN_DRAIN`] keeps its record for the next start's
+    /// sweep.
     pub async fn shutdown(&self) {
         let tasks: Vec<JoinHandle<()>> = {
             let mut st = self.lock();
+            st.closing = true;
+            if let Some(p) = st.pending.take() {
+                let _ = p.tx.send(Answer::OperatorGone);
+            }
             st.open
                 .values_mut()
                 .filter_map(|t| {
@@ -934,7 +993,22 @@ impl EnvAccessBroker {
         for task in tasks {
             let _ = task.await;
         }
-        self.ledger.clear();
+        let drained = async {
+            loop {
+                {
+                    let st = self.lock();
+                    if st.open.is_empty() && st.opening.is_empty() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        if tokio::time::timeout(SHUTDOWN_DRAIN, drained).await.is_ok() {
+            self.ledger.clear();
+        } else {
+            warn!("env access: tunnels still starting at shutdown; left for the next sweep");
+        }
     }
 
     // ── policy reload ────────────────────────────────────────────────────────
@@ -1110,14 +1184,14 @@ impl EnvAccessBroker {
         refusal
     }
 
-    /// Close the sheet on every connection that was sent it.
-    fn resolve(&self, request_id: &str, outcome: &str) {
+    /// Close the sheet on the connections that were sent it (those still here).
+    fn resolve(&self, request_id: &str, outcome: &str, asked: &[String]) {
         let st = self.lock();
         let msg = ServerMsg::EnvTunnelResolved {
             request_id: request_id.to_owned(),
             outcome: outcome.to_owned(),
         };
-        for op in st.operators.values().filter(|o| o.can_confirm()) {
+        for op in asked.iter().filter_map(|k| st.operators.get(k)) {
             let _ = op.tx.send(msg.clone());
         }
     }
@@ -1138,15 +1212,53 @@ fn end_pending_if_unanswerable(st: &mut State) {
     }
 }
 
-/// Holds a tunnel id's slot between acceptance and open; frees it when dropped.
+/// A raised prompt: its id, the receiver for the answer and the connections
+/// that were sent the sheet.
+type Asked = (String, oneshot::Receiver<Answer>, Vec<String>);
+
+/// `None` while the daemon is not stopping and the loaded policy still holds
+/// exactly `entry`; else the refusal that fits the policy now.
+fn refusal_now(st: &State, entry: &TunnelEntry) -> Option<TunnelRefusal> {
+    if st.closing {
+        return Some(TunnelRefusal::TunnelFailed);
+    }
+    match &st.policy {
+        PolicyState::Loaded(p) if p.tunnel(entry.id.as_str()) == Some(entry) => None,
+        PolicyState::Loaded(_) => Some(TunnelRefusal::UnknownTunnel),
+        PolicyState::Absent => Some(TunnelRefusal::PolicyAbsent),
+        PolicyState::Rejected(_) => Some(TunnelRefusal::PolicyRejected),
+    }
+}
+
+/// Holds a tunnel id's slot between acceptance and open; frees it when dropped
+/// (unless the open committed it). Never dropped under the broker lock.
 struct Reservation<'b> {
     broker: &'b EnvAccessBroker,
     tunnel_id: String,
+    committed: bool,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.broker.lock().opening.remove(&self.tunnel_id);
+        if !self.committed {
+            self.broker.lock().opening.remove(&self.tunnel_id);
+        }
+    }
+}
+
+/// A started CLI's process group, killed outright if the open is abandoned
+/// before a supervisor (or a refusal) takes charge of it.
+struct GroupGuard {
+    pgid: u32,
+    signaller: Arc<dyn GroupSignaller>,
+    armed: bool,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.armed && self.signaller.alive(self.pgid) {
+            self.signaller.signal(self.pgid, libc::SIGKILL);
+        }
     }
 }
 
@@ -1154,12 +1266,15 @@ impl Drop for Reservation<'_> {
 struct PendingGuard<'b> {
     broker: &'b EnvAccessBroker,
     request_id: &'b str,
+    asked: &'b [String],
     armed: bool,
 }
 
 impl PendingGuard<'_> {
     /// Drop the pending prompt (if it is still this one) and close its sheet.
-    fn end(&mut self, outcome: &str) {
+    /// `true` when it ended it; `false` when an answer (or anything else) had
+    /// already taken it.
+    fn end(&mut self, outcome: &str) -> bool {
         self.armed = false;
         let was_pending = {
             let mut st = self.broker.lock();
@@ -1169,9 +1284,11 @@ impl PendingGuard<'_> {
                 .is_some_and(|p| p.request_id == self.request_id);
             ours.then(|| st.pending.take())
         };
-        if was_pending.is_some() {
-            self.broker.resolve(self.request_id, outcome);
+        let ended = was_pending.is_some();
+        if ended {
+            self.broker.resolve(self.request_id, outcome, self.asked);
         }
+        ended
     }
 }
 

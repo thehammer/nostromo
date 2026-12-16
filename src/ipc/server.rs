@@ -5660,16 +5660,18 @@ fn handle_env_access_msg(
     targeted_tx: &mpsc::UnboundedSender<ServerMsg>,
 ) {
     use crate::env_access::{OpenRequest, TunnelRefusal};
-    let broker = lock_terminals(terminals).env_access();
-    let Some(broker) = broker else {
-        if matches!(
-            msg,
-            ClientMsg::EnvTunnelOpen { .. } | ClientMsg::EnvTunnelClose { .. }
-        ) {
-            let _ = targeted_tx.send(ServerMsg::EnvTunnelRefused {
-                code: TunnelRefusal::PolicyAbsent.code().into(),
-            });
-        }
+    let tunnels = lock_terminals(terminals).env_access();
+    let Some(tunnels) = tunnels else {
+        let reply = match msg {
+            ClientMsg::EnvTunnelOpen { .. } | ClientMsg::EnvTunnelClose { .. } => {
+                ServerMsg::EnvTunnelRefused {
+                    code: TunnelRefusal::PolicyAbsent.code().into(),
+                }
+            }
+            ClientMsg::EnvTunnelList => ServerMsg::EnvTunnelList { tunnels: vec![] },
+            _ => return,
+        };
+        let _ = targeted_tx.send(reply);
         return;
     };
     // The verified app's answers, previews and reloads need its cap too.
@@ -5688,7 +5690,7 @@ fn handle_env_access_msg(
                     let tx = tx.clone();
                     async move { tx.closed().await }
                 };
-                let reply = match broker.open_until(req, gone).await {
+                let reply = match tunnels.open_until(req, gone).await {
                     Ok(opened) => ServerMsg::EnvTunnelOpened {
                         tunnel_id: opened.tunnel_id.clone(),
                         port: opened.port,
@@ -5704,16 +5706,16 @@ fn handle_env_access_msg(
                 if let (Err(_), ServerMsg::EnvTunnelOpened { tunnel_id, .. }) =
                     (tx.send(reply.clone()), &reply)
                 {
-                    let _ = broker.close(tunnel_id).await;
+                    let _ = tunnels.close(tunnel_id).await;
                 }
             });
         }
         ClientMsg::EnvTunnelClose { tunnel_id } => {
             let tx = targeted_tx.clone();
             tokio::spawn(async move {
-                let reply = match broker.close(&tunnel_id).await {
+                let reply = match tunnels.close(&tunnel_id).await {
                     Ok(()) => ServerMsg::EnvTunnelList {
-                        tunnels: broker.list(),
+                        tunnels: tunnels.list(),
                     },
                     Err(refusal) => ServerMsg::EnvTunnelRefused {
                         code: refusal.code().into(),
@@ -5724,14 +5726,14 @@ fn handle_env_access_msg(
         }
         ClientMsg::EnvTunnelList => {
             let _ = targeted_tx.send(ServerMsg::EnvTunnelList {
-                tunnels: broker.list(),
+                tunnels: tunnels.list(),
             });
         }
         ClientMsg::EnvTunnelConfirmAnswer {
             request_id,
             approve,
         } => {
-            if operator && !broker.answer(trust, conn_key, &request_id, approve) {
+            if operator && !tunnels.answer(trust, conn_key, &request_id, approve) {
                 debug!(
                     conn_key,
                     "env tunnel answer for no pending request: ignored"
@@ -5739,7 +5741,7 @@ fn handle_env_access_msg(
             }
         }
         ClientMsg::EnvPolicyReloadPreview if operator => {
-            if let Some(reply) = broker.preview(trust, conn_key) {
+            if let Some(reply) = tunnels.preview(trust, conn_key) {
                 let _ = targeted_tx.send(reply);
             }
         }
@@ -5747,7 +5749,7 @@ fn handle_env_access_msg(
             let tx = targeted_tx.clone();
             let conn_key = conn_key.to_owned();
             tokio::spawn(async move {
-                if let Some(reply) = broker.confirm_reload(trust, &conn_key, &preview_id).await {
+                if let Some(reply) = tunnels.confirm_reload(trust, &conn_key, &preview_id).await {
                     let _ = tx.send(reply);
                 }
             });

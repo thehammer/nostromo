@@ -34,7 +34,10 @@ tunnel of any class can open:
 A missing file is **absent**: no tunnel opens. Any other failure to open it is `not_found`.
 
 The file is read at daemon start, and after that only when the operator confirms a reload in the
-Nostromo app (see "Reloading"). Editing it needs `sudo`; having the edit take effect needs a click.
+Nostromo app (see "Reloading"). Editing it needs `sudo`: that is the person in the loop. A running
+daemon picks up an edit only after a click; a daemon that restarts (which any same-user process can
+cause) loads whatever root-owned file is there, so an edit made with `sudo` is in force from the next
+restart whether or not it was confirmed.
 
 `NOSTROMO_ENV_POLICY_PATH` and `NOSTROMO_ENV_POLICY_UID` (a uid, or `self`) move the file and its
 expected owner for a QA daemon (`NOSTROMO_QA_DAEMON=1`) only. Anywhere else they are ignored, with
@@ -231,6 +234,13 @@ These are yours; nothing in Nostromo does them:
   the plugin's bind. The plugin then fails and the daemon refuses the tunnel, because it waits for
   the plugin's own "port opened" line, not only for the port to accept.
 - **Metabase and VPN-direct helpers are outside this gate.**
+- **The CLI's own surroundings are the user's.** The daemon runs the CLI with the user's `HOME`
+  (it needs the SSO token cache in `~/.aws/sso`), so the CLI's per-user files (for example its
+  alias file) apply; the CLI itself can be named in `~/.config/nostromo/config.toml`, and the
+  session-manager plugin is found on a `PATH` that includes `/opt/homebrew/bin`. The QA overrides
+  above are switched by the daemon's environment, which comes from a launchd plist the user owns.
+  None of this gives an agent more than running the AWS CLI itself would, but the audit's
+  "opened" line records what the daemon asked for, not what such a file made the CLI do.
 - **A same-user process can start its own port-forward** with the user's own AWS config. The guard
   blocks typed `aws ssm start-session` in agent sessions; the process watcher (G2w) kills
   unsanctioned tunnels it can attribute to agents.

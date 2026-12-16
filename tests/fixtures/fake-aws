@@ -24,11 +24,14 @@ cleaned up leaves nothing behind. Modes for it:
     expired      the SSO error text on stderr, exit 255, never listens
     hang         never listens, never exits (until a signal)
     ignore_term  listens, ignores SIGTERM (only SIGKILL ends it)
+    silent       listens but never says it opened the port (as if another
+                 process held it)
+    slow         waits FAKE_AWS_START_DELAY seconds (default 2), then as `ok`
 
 Environment:
     FAKE_AWS_MODE  ok (default) | expired | no_tasks | exec_disabled |
                    plugin_missing | drop_after_connect | hang | spam |
-                   ignore_term
+                   ignore_term | silent | slow
     FAKE_AWS_LOG   a file; each invocation appends its argv as one JSON line
                    (the whole sys.argv, a JSON list).
     FAKE_AWS_ENV_LOG  optional file; each invocation appends one JSON line with
@@ -118,9 +121,12 @@ def start_session(argv):
     if MODE == "hang":
         signal.pause()
         sys.exit(1)
+    if MODE == "slow":
+        time.sleep(float(os.environ.get("FAKE_AWS_START_DELAY", "2")))
     out("\nStarting session with SessionId: fake-0123\n")
-    out("Port %d opened for sessionId fake-0123.\n" % port)
-    out("Waiting for connections...\n")
+    if MODE != "silent":
+        out("Port %d opened for sessionId fake-0123.\n" % port)
+        out("Waiting for connections...\n")
     if MODE == "ignore_term":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     else:

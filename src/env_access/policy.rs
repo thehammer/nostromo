@@ -565,8 +565,16 @@ fn parents_secure(path: &Path, expected_uid: u32) -> bool {
 }
 
 /// The SHA-256 of the file at `path`, lowercase hex.
+/// Opened non-blocking and refused unless it is a regular file, so a FIFO
+/// planted at a launcher path cannot stall the caller.
 pub fn file_sha256(path: &Path) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
     Ok(hex_lower(&hasher.finalize()))
@@ -575,4 +583,32 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
 /// Lowercase hex of `bytes`.
 pub fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory owned by neither root nor the expected uid is insecure,
+    /// however tight its mode.
+    #[test]
+    fn a_parent_owned_by_someone_else_is_insecure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("environments.toml");
+        // SAFETY: getuid(2) has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        assert!(parents_secure(&file, me));
+        // Owned by `me`: only secure for another expected uid when `me` is root.
+        assert_eq!(parents_secure(&file, me.wrapping_add(1)), me == 0);
+    }
+
+    #[test]
+    fn a_fifo_is_not_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("launcher.sh");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(file_sha256(&fifo).is_err());
+    }
 }
