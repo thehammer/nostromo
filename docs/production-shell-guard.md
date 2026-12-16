@@ -101,9 +101,32 @@ these holds:
 - the text has a function definition, `alias`, `trap`, `source`, `.`, `eval`, `exec`, `xargs`,
   `env`, `sudo`, `nohup`, `timeout`, `nice`, `time`, `watch`, `builtin`, a shell or an interpreter
   (`sh bash zsh dash ksh fish python* perl ruby node osascript awk sed` and kin) as a command word;
+- **a command word that is not literal** (the structural rule, and the one that closes the whole
+  class of "read it back" holes: a commit message, a tag, `.git/COMMIT_EDITMSG`, `.git/logs/HEAD`,
+  a `gh pr view` title, a variable, `$_`, a nameref, a decoded file). A command word is the first
+  word that is not an assignment, after the prefix words (`env`, `sudo`, `command`, `then`, `{`, …),
+  in every command of the text, including those inside `$( )`, backticks and `<( )`. It is
+  **literal** only if it has no `$` (parameter, command or arithmetic expansion, `$'…'`; counted
+  even in single quotes), no backtick, no glob character (`* ? [`), no brace expansion, no `!`, no
+  `~` other than `~` or `~/…` (`~user`, `~+`, `~-` are not), no leading `=` (zsh `=cmd`), and nothing
+  the tokenizer could not classify. For a program that runs a command from its arguments (`find`
+  `-exec`, `ssh`, `tmux`, `xargs`, `env`, `sudo`, `nice`, `timeout`, `flock`, `parallel`, `script`, …),
+  every word must be literal. Also not literal: `declare` / `local` / `typeset` with an `n` flag (a
+  nameref), and any assignment whose value is `_` or ends in `=_`. One such word anywhere gives
+  every marker in the text its meaning back: `git commit -m ecs_connect; "$(head -1
+  .git/COMMIT_EDITMSG)" ap` and `echo ecs_connect; * ap` are blocked whatever produced the text.
+  The `$_` / history / `read` list below stays as defence in depth. **Still allowed:** a literal
+  data program naming a marker beside other literal commands (`echo ecs_connect; ls`, `grep -rn
+  ecs_connect docs`, `git commit -m "fix ecs_connect"`); an expansion in a data program's
+  *argument* is fine. **Workarounds** for a blocked text: split it so the marker-naming command and
+  the command with the expansion are separate calls, or write the text with an editor tool;
+- a glob command word that can match a marker (`ecs_conne?t ap`, `ecs_conn*ct ap`) is blocked even
+  when the text has no marker; and an `aws … ssm` / `ecs` call whose service or operation comes
+  from an expansion, or whose flag value is an unquoted `$( )` / backtick (it splits into words),
+  is blocked (`aws ssm --region $(cat r) --target i-0`). A quoted value, or a plain `$VAR` after a
+  value flag, is fine;
 - a command that holds a marker is `git` and another `git` command in the text prints back what git
-  stores (`log`, `show`, `tag`, `notes`, `status`, `diff`, `branch`, `config`, `ls-files`, …): the
-  marker in a commit message comes back through `$(git log -1 --format=%s)`;
+  stores (`log`, `show`, `tag`, `notes`, `show-branch`, `cherry`, `format-patch`, `status`, …);
 - the text reads state that an earlier command left behind, so a word blanked as data could come
   back as a command word: `$_` or `${_…}` (the last argument of the previous command: `echo
   ecs_connect; "$_" ap` runs `ecs_connect ap`), `$OLDPWD`, `$BASH_…` (`BASH_COMMAND`, `BASH_ARGV`),
@@ -122,7 +145,20 @@ device approve one (`device_rules.rs`) use the **strict** path (`remote_shell_ma
 command made wholly of data programs is clear of a marker it mentions, as before this change.
 
 The old all-or-nothing rule (every command a data program, no `$` anywhere) still applies first, as
-the cheap path, with one addition: text with one of those look-alike characters is never exempt.
+the cheap path, with two additions: text with one of those look-alike characters is never exempt,
+and neither is text that writes a file and runs `git` / `gh` (hooks, config and aliases load from
+disk: `echo ecs_connect > .git/hooks/pre-commit; git commit -m x`).
+
+**Decoded or decompressed files.** A decoder (`base64 -d`, `xxd -r`, `gunzip f.gz`, `perl
+-MMIME::Base64 …`, …) that writes a file, followed in the same text by a command that is not a
+data program, is blocked whether or not a marker shows; so is a `tr` or `rev` that writes a file
+followed by a shell, interpreter, `source`, `git` or `gh`.
+
+**Residual.** Helper scripts written by an earlier call or an editor tool are the G2w gap, not this
+guard's. An `aws` / `gh` command whose arguments are all literal and clean is outside this guard's
+concern. `$LINENO` and `$PIPESTATUS` carry only numbers and stay allowed. `gh`, `kubectl exec`,
+`docker exec` and `ssh` have no marker here, so an expansion in their service position is not
+checked beyond the command-word rule.
 
 **Newly allowed.** A marker that is only a data word of a data program, beside other ordinary
 commands, even ones that are not data programs, as long as nothing above sends it to a command:

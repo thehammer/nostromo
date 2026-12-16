@@ -2046,6 +2046,9 @@ mod tests {
         assert_eq!(spans("echo ecs_connect; ls!x ap"), None);
         assert_eq!(spans("echo ecs_connect; !x ap"), None);
         assert!(spans("echo ecs_connect; ls ap").is_some());
+        // The predicate on its own (history expansion is also a previous-state carrier).
+        assert!(!literal("echo x; ls!x ap"));
+        assert!(literal("echo x; ls ap"));
     }
 
     #[test]

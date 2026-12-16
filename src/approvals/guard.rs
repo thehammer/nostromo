@@ -939,12 +939,16 @@ impl Analysis {
             let at = shell::command_word_index(&c.words)?;
             let w = &c.words[at];
             (w.text.contains(['*', '?', '['])
-                && w.text.chars().filter(|c| !"*?[]".contains(*c)).count() >= 4
+                && shell::basename(&w.text)
+                    .chars()
+                    .filter(|c| !"*?[]".contains(*c))
+                    .count()
+                    >= 4
                 && !w.text.contains(['(', ')', ';'])
                 && word_markers()
                     .iter()
                     .chain(&["ecs_build_command"])
-                    .any(|m| expand::glob_match(&w.pattern, m)))
+                    .any(|m| expand::glob_match(shell::basename(&w.pattern), m)))
             .then_some(w)
         }) {
             return Marker::Blocked(format!(
