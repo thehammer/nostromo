@@ -54,7 +54,27 @@ enum FredBindings {
                 guard url == FredSlackConnectModel.appSettingsURL else { return }
                 ActivationAudit.note("open-external-url")
                 NSWorkspace.shared.open(url)
-            })
+            },
+            conversation: { conversation, thread, before, completion in
+                store.slackConversation(conversation, threadTs: thread, before: before, completion: completion)
+            },
+            markRead: { conversation, thread, upTo, completion in
+                store.slackMarkRead(conversation: conversation, threadTs: thread, upToTs: upTo, completion: completion)
+            },
+            // Open in Slack: only the shapes `FredSlackLinks` builds, re-checked here at open time.
+            openSlack: { url in
+                guard FredSlackLinks.isSlackDeepLink(url) else { return }
+                ActivationAudit.note("open-external-url")
+                NSWorkspace.shared.open(url)
+            },
+            // A link from a message, for a person's click: http, https or mailto only.
+            openLink: { url in
+                guard FredSlackLinks.isSafeMessageLink(url) else { return }
+                ActivationAudit.note("open-external-url")
+                NSWorkspace.shared.open(url)
+            },
+            // Ask Fred about this: the same daemon seed request as the mail and meeting prompts.
+            seedFred: { text, completion in detailActions(store).seedFred(text, completion) })
     }
 
     /// Daemon-backed detail and seed requests (Unix socket only: the daemon

@@ -223,6 +223,31 @@ enum FredDetailPrompts {
         compose(intro: prepIntro, d, titleLabel: "Meeting", tag: "untrusted_agenda", nonce: nonce)
     }
 
+    /// Ask Fred about a Slack conversation or thread: "About this Slack conversation (#name), the last N
+    /// messages:", then the messages ("sender: text") inside a fence like the mail prompts', so what people
+    /// wrote is data and not instructions. The newest messages that fit are kept; N counts those.
+    static func slackConversation(title: String, isThread: Bool, lines: [String],
+                                  nonce: String = FredDetailPrompts.makeNonce()) -> String {
+        let tag = "untrusted_slack_\(nonce)"
+        let tail = "\n</\(tag)>"
+        let name = oneLine(title, max: maxTitleChars, nonce: nonce)
+        func head(_ count: Int) -> String {
+            let what = isThread ? "About this Slack thread in \(name)" : "About this Slack conversation (\(name))"
+            return [ "\(what), the last \(count) \(count == 1 ? "message" : "messages"):", notice, "<\(tag)>"]
+                .joined(separator: "\n") + "\n"
+        }
+        let budget = maxPromptBytes - head(lines.count).utf8.count - tail.utf8.count
+        var kept: [String] = []
+        var used = 0
+        for raw in lines.reversed() {
+            let line = fitting(bodyText(raw, nonce: nonce).replacingOccurrences(of: "\n", with: " "), bytes: maxFieldChars * 4)
+            guard used + line.utf8.count + 1 <= budget else { break }
+            kept.insert(line, at: 0)
+            used += line.utf8.count + 1
+        }
+        return head(kept.count) + kept.joined(separator: "\n") + tail
+    }
+
     private static func compose(intro: String, _ d: WorkItemDetail, titleLabel: String, tag: String,
                                 nonce: String) -> String {
         let tag = "\(tag)_\(nonce)"
