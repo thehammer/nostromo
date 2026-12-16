@@ -930,7 +930,7 @@ pub enum ProbeResult {
 /// * **`reviewRequests` team entries are ignored.** The full fetch uses
 ///   `review-requested:@me`, which does not match team requests either
 ///   (`team-review-requested:` is a separate qualifier). The poll heals them.
-const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $number: Int!, $bot: Boolean!) {
+pub const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $number: Int!, $bot: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       number
