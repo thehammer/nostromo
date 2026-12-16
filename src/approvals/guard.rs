@@ -2119,18 +2119,28 @@ mod tests {
     }
 
     #[test]
-    fn a_quoted_or_plain_variable_flag_value_supplies_no_operation() {
+    fn a_quoted_flag_value_supplies_no_operation_and_an_unquoted_one_splits() {
         assert!(!aws_expansion(
             r#"aws ecs describe-services --cluster "$(cat c)""#
         ));
-        assert!(!aws_expansion("aws ecs describe-services --cluster $C"));
-        assert!(!aws_expansion("aws ecs describe-services --cluster ${C}"));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$C""#
+        ));
         assert!(!aws_expansion(
             r#"aws ecs describe-services --cluster="$(cat c)""#
         ));
-        assert!(!aws_expansion("aws ecs describe-services --cluster=$C"));
         assert!(!aws_expansion(
-            "aws ssm describe-instance-information --region $R"
+            r#"aws ssm describe-instance-information --region "$R""#
         ));
+        // Unquoted, a plain variable splits in bash and zsh (so do `${C}` and `$=C`).
+        for text in [
+            "aws ecs describe-services --cluster $C",
+            "aws ecs describe-services --cluster ${C}",
+            "aws ecs describe-services --cluster=$C",
+            "aws ssm describe-instance-information --region $R",
+            "aws ssm describe-sessions --region $=R",
+        ] {
+            assert!(aws_expansion(text), "{text}");
+        }
     }
 }
