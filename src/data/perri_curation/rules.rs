@@ -262,9 +262,14 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         }
     }
 
-    // I asked changes and no facts were read: nothing says it is the author's
-    // turn, so it is shown.
-    if act.is_none() && verdict == MyLastVerdict::ChangesRequested {
+    // I asked changes or commented and no facts were read (the read failed or
+    // was skipped): nothing says it is the author's turn, so it is shown.
+    if act.is_none()
+        && matches!(
+            verdict,
+            MyLastVerdict::ChangesRequested | MyLastVerdict::Commented
+        )
+    {
         let reason = if f.coarse_author_responded {
             QueueReason::AuthorReplied
         } else {

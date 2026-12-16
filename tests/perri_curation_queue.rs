@@ -1306,6 +1306,57 @@ async fn a_reviewed_pr_whose_reads_all_failed_is_shown_until_a_read_succeeds() {
     assert!(r.hidden_ids().contains(&"W2".to_owned()));
 }
 
+// ── A PR I only commented on, whose facts cannot be read, is shown ───────────
+
+/// W2 (my COMMENTED review, no change request), after the author pushed and an
+/// hour passed.  `read_fails`: its activity read fails; otherwise 41 older
+/// PRs take the whole read budget and it is never read.
+async fn commented_pr_without_facts(read_fails: bool, listed: bool) -> (Rendered, Vec<u64>) {
+    let mut h = Harness::new().await;
+    let p = h.world.pr("W2");
+    p["search"] = json!(if listed {
+        vec!["needs", "reviewed"]
+    } else {
+        vec!["reviewed"]
+    });
+    p["head"] = json!("sha-w2-next");
+    p["updated_at"] = json!("2026-12-14T12:30:00Z");
+    if read_fails {
+        h.world.failing_reads = vec![112];
+    } else {
+        let template = h.world.pr("B").clone();
+        for n in 0..(MAX_ACTIVITY_READS_PER_POLL as u64 + 1) {
+            let mut x = template.clone();
+            x["id"] = json!(format!("X{n}"));
+            x["number"] = json!(500 + n);
+            x["head"] = json!(format!("sha-x{n}"));
+            x["updated_at"] = json!("2026-12-01T00:00:00Z");
+            h.world.prs.push(x);
+        }
+    }
+    let r = h.poll().await;
+    let reads = h.activity_read_numbers().await;
+    (r, reads)
+}
+
+#[tokio::test]
+async fn a_pr_i_only_commented_on_is_shown_when_its_activity_read_fails_or_is_skipped() {
+    for (read_fails, listed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let label = format!("read_fails={read_fails} listed={listed}");
+        let (r, reads) = commented_pr_without_facts(read_fails, listed).await;
+        assert_eq!(
+            reads.contains(&112),
+            read_fails,
+            "{label}: failed read is attempted, skipped read is not"
+        );
+        // A PR GitHub lists is not asked about my review, so it reads as new;
+        // one only the reviewed-by search returns has the review and moved.
+        let reason = if listed { NewPr } else { AuthorReplied };
+        assert_eq!(r.placed("W2"), Some((NeedsYou, reason)), "{label}");
+        assert!(r.visible_ids().contains(&"W2".to_owned()), "{label}");
+    }
+}
+
 // ── The chip clears once I have reviewed the new version ─────────────────────
 
 fn h1_review_at_current_head(h: &mut Harness, state: &str, at: &str) {

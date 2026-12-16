@@ -91,17 +91,27 @@ pub fn update_type(from: &str, to: &str) -> Option<UpdateType> {
     })
 }
 
+/// The longest digit run read as a bare major version; longer is a hash.
+const MAX_BARE_DIGITS: usize = 6;
+
 /// The version a dependabot PR moves to, for noticing that it moved again.
 /// From the title (`… to <version>`), else the last segment of the branch
-/// (`dependabot/<ecosystem>/<package>-<version>`).  Only a dotted numeric
-/// version counts: a group's hash, a pinned SHA (even one made only of
-/// digits), a bare major tag (`v5`) or anything unreadable is `None`, which
-/// never counts as a change.  A leading `v` is dropped.
+/// (`dependabot/<ecosystem>/<package>-<version>`).  A dotted numeric version
+/// counts, and so does a bare major tag of up to `MAX_BARE_DIGITS` digits
+/// (`4`, `v5`: how an Action is retargeted).  A group's hash, a pinned SHA
+/// (even one made only of digits, which is longer) or anything unreadable is
+/// `None`, which never counts as a change.  A leading `v` is dropped.
 pub fn target_version(title: &str, head_ref: &str) -> Option<String> {
     let numeric = |v: &str| {
         let v = v.trim().trim_start_matches(['v', 'V']);
         let core = v.split(['-', '+']).next().unwrap_or_default();
-        (core.contains('.') && components(v).is_some()).then(|| v.to_owned())
+        let readable = if core.contains('.') {
+            components(v).is_some()
+        } else {
+            // No dot: only a short run of digits and nothing after it.
+            v.len() <= MAX_BARE_DIGITS && !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+        };
+        readable.then(|| v.to_owned())
     };
     if let Some((_, _, to)) = parse_title(title) {
         return numeric(&to);

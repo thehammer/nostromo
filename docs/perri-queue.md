@@ -62,9 +62,10 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    A hold survives rebases, pushes and the bot's own comments, also on a PR the
    operator reviewed; only a re-request of the operator (or of a team the rule
    path's membership cache puts them in) or a mention lifts it. The daemon
-   records the target version (from the title, else the branch name; only a
-   dotted numeric version counts, so a pinned SHA, even one made only of
-   digits, and a bare major tag such as `v5` are unreadable) when a PR is
+   records the target version (from the title, else the branch name; a
+   dotted numeric version counts, and so does a bare major tag of up to 6
+   digits, `4` or `v5`, which is how an Action is retargeted; a pinned SHA,
+   even one made only of digits, is longer and unreadable) when a PR is
    first held. If a later poll sees a different one, the rules judge the PR
    again and the row carries the reason `new_target_version`, so the change is
    visible in the Held group (a major to another major stays held, with the
@@ -96,9 +97,10 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `also_reviewed` says whether another human reviewed, or asked for changes,
    after the operator.
 8. GitHub lists the PR for the operator: `needs_you` (`review_requested`,
-   `new_pr`, `new_commits`). A change request with no facts read is
-   `needs_you` as well (`author_replied`, or `facts_missing`): nothing says
-   it is the author's turn. So is a PR that GitHub's `reviewed-by:@me` search
+   `new_pr`, `new_commits`). A change request or a comment with no facts read
+   (the read failed, or the 40-read budget skipped it) is `needs_you` as well
+   (`author_replied`, or `facts_missing`): nothing says it is the author's
+   turn. So is a PR that GitHub's `reviewed-by:@me` search
    returns while no read has told the daemon the operator's verdict (the
    reviews read failed, and the activity facts are missing, older than the PR
    or do not include the review; for instance both reads failed on the first

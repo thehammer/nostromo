@@ -483,6 +483,32 @@ fn a_change_request_with_no_facts_is_shown() {
     );
 }
 
+#[test]
+fn a_comment_with_no_facts_is_shown_listed_or_not() {
+    for listed in [true, false] {
+        let f = CandidateFacts {
+            my_review: Some(("COMMENTED", Some("2026-12-14T10:00:00Z"))),
+            listed,
+            coarse_author_responded: true,
+            ..base()
+        };
+        assert_eq!(
+            verdict(&f),
+            Some((QueueGroup::NeedsYou, QueueReason::AuthorReplied)),
+            "listed={listed}"
+        );
+        let f = CandidateFacts {
+            coarse_author_responded: false,
+            ..f
+        };
+        assert_eq!(
+            verdict(&f),
+            Some((QueueGroup::NeedsYou, QueueReason::FactsMissing)),
+            "listed={listed}: an unmoved updated_at says nothing"
+        );
+    }
+}
+
 // ── Perri round 1 ────────────────────────────────────────────────────────────
 
 fn stale<'a>(a: &'a ActivityFacts) -> CandidateFacts<'a> {
@@ -1340,7 +1366,8 @@ fn a_digits_only_commit_hash_is_not_a_target_version() {
         target_version("Bump x from 1.0.0 to 2.0.0", ""),
         Some("2.0.0".to_owned())
     );
-    // The dot must be in the core version, not in a pre-release suffix.
+    // The dot must be in the core version, not in a pre-release suffix; a
+    // bare major with a suffix is not read either.
     assert_eq!(target_version("Bump x from 1.0.0 to 5-beta.1", ""), None);
     // What the code returns today: a dotted core with a pre-release suffix
     // is a version, kept whole.
@@ -1348,6 +1375,57 @@ fn a_digits_only_commit_hash_is_not_a_target_version() {
         target_version("Bump x from 1.0.0 to 2.0.0-beta.1", ""),
         Some("2.0.0-beta.1".to_owned())
     );
+}
+
+#[test]
+fn a_github_actions_major_tag_without_a_dot_is_a_target_version() {
+    use nostromo::data::perri_curation::dependabot::target_version;
+    assert_eq!(
+        target_version("Bump actions/checkout from 4 to 5", ""),
+        Some("5".to_owned())
+    );
+    assert_eq!(
+        target_version("Bump actions/checkout from v4 to v5", ""),
+        Some("5".to_owned())
+    );
+    assert_eq!(
+        target_version(
+            "Update actions/checkout",
+            "dependabot/github_actions/actions/checkout-5"
+        ),
+        Some("5".to_owned())
+    );
+    // The chip shows once a hold's recorded target differs.
+    let f = held_at(
+        "Bump actions/checkout from 4 to 5",
+        "dependabot/github_actions/actions/checkout-5",
+        Some(false),
+        Some("4"),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion))
+    );
+}
+
+#[test]
+fn a_long_digit_run_is_a_hash_not_a_version() {
+    use nostromo::data::perri_curation::dependabot::target_version;
+    assert_eq!(
+        target_version("Bump a/b from 3 to 123456", ""),
+        Some("123456".to_owned())
+    );
+    for run in [
+        "1234567",
+        "12345678901234567890",
+        "1234567890123456789012345678901234567890",
+    ] {
+        assert_eq!(
+            target_version(&format!("Bump a/b from 3 to {run}"), ""),
+            None,
+            "{run}"
+        );
+    }
 }
 
 #[test]

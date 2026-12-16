@@ -1966,6 +1966,40 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
     assert_eq!(activity_reads(&server).await, 0);
 }
 
+/// A probe cannot see the reviewed-by search, so a targeted update carries the
+/// last full poll's answer over: a PR GitHub lists as reviewed by me stays so.
+#[tokio::test]
+async fn a_targeted_update_keeps_the_reviewed_by_flag_of_the_last_poll() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    let mut earlier = candidate(42, "sha-1");
+    earlier.in_needs_review = false;
+    earlier.in_reviewed_by = true;
+    earlier.my_review = Some((
+        "COMMENTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-2");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T13:00:00Z".to_owned();
+    probe.reviews = vec![(
+        "COMMENTED".to_owned(),
+        "2026-06-07T12:00:00Z".to_owned(),
+        ME.to_owned(),
+    )];
+    probe.review_commit = Some("sha-1".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-2", "success").await;
+
+    h.apply(&ev("pr.synchronize").num(42)).await;
+
+    let c = h.candidate(42).expect("still in the ledger");
+    assert_eq!(c.head_sha, "sha-2", "the probe was applied");
+    assert!(c.in_reviewed_by, "the reviewed-by answer is carried over");
+}
+
 /// Facts read at an older `updated_at` are not trusted: the probe moved
 /// `updated_at`, so the cached "author responded: false" no longer describes
 /// the PR, and the coarse rule (updated after the review) shows the row.
