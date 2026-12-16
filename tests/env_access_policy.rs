@@ -27,7 +27,9 @@ use nostromo::approvals::guard::{
 };
 use nostromo::env_access::broker::AuditSink;
 use nostromo::env_access::launcher::{self, LauncherRefusal};
-use nostromo::env_access::policy::{self, PolicyLocation, PolicyState, RejectReason};
+use nostromo::env_access::policy::{
+    self, InstanceFacts, PolicyLocation, PolicyState, RejectReason,
+};
 use nostromo::env_access::{cli, Access, BrokerConfig, EnvAccessBroker, EnvClass, OpenRequest};
 use nostromo::env_access::{TunnelRefusal, ENV_TUNNEL_CONFIRM};
 use nostromo::ipc::peer::PeerTrust;
@@ -989,27 +991,80 @@ fn platform_default_path() -> &'static str {
     }
 }
 
+/// A QA-shaped instance: the flag, its own `HOME` and socket, both away from
+/// the account's. (The tempdirs are kept alive by the caller.)
+struct Qa {
+    _dirs: Vec<tempfile::TempDir>,
+    facts: InstanceFacts,
+}
+
+fn qa_instance() -> Qa {
+    let own = tempfile::tempdir().unwrap();
+    let account = tempfile::tempdir().unwrap();
+    let home = own.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let facts = InstanceFacts {
+        qa_flag: true,
+        home: Some(home),
+        socket: own.path().join("nostromd.sock"),
+        account_home: Some(account.path().to_path_buf()),
+    };
+    Qa {
+        _dirs: vec![own, account],
+        facts,
+    }
+}
+
+/// What a plist that only adds the QA flag and the overrides gives: the
+/// account's own `HOME` and the default socket under it.
+fn plist_style(account_home: &Path) -> InstanceFacts {
+    InstanceFacts {
+        qa_flag: true,
+        home: Some(account_home.to_path_buf()),
+        socket: account_home.join(".nostromo").join("nostromd.sock"),
+        account_home: Some(account_home.to_path_buf()),
+    }
+}
+
+const EVIL: &str = "/tmp/evil/environments.toml";
+
+fn assert_platform_default(facts: &InstanceFacts, what: &str) {
+    for uid_override in ["self", "1234"] {
+        let l = PolicyLocation::from_env_values(facts, Some(EVIL), Some(uid_override));
+        assert_eq!(
+            (l.path, l.expected_uid),
+            (PathBuf::from(platform_default_path()), 0),
+            "{what}: the overrides must be refused (uid override {uid_override})"
+        );
+    }
+}
+
 #[test]
 fn outside_a_qa_daemon_the_path_and_uid_overrides_are_ignored() {
-    let l =
-        PolicyLocation::from_env_values(false, Some("/tmp/evil/environments.toml"), Some("self"));
+    let mut facts = qa_instance().facts;
+    facts.qa_flag = false;
+    let l = PolicyLocation::from_env_values(&facts, Some(EVIL), Some("self"));
     assert_eq!(l.path, PathBuf::from(platform_default_path()));
     assert_eq!(l.expected_uid, 0, "the policy must be root's");
-    let l =
-        PolicyLocation::from_env_values(false, Some("/tmp/evil/environments.toml"), Some("1234"));
+    let l = PolicyLocation::from_env_values(&facts, Some(EVIL), Some("1234"));
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from(platform_default_path()), 0)
     );
     assert_eq!(
         PolicyLocation::platform_default(),
-        PolicyLocation::from_env_values(false, None, None)
+        PolicyLocation::from_env_values(&facts, None, None)
+    );
+    assert_eq!(
+        PolicyLocation::platform_default(),
+        PolicyLocation::from_env_values(&InstanceFacts::default(), Some(EVIL), Some("self"))
     );
 }
 
 #[test]
 fn a_qa_daemon_with_no_overrides_uses_the_platform_default() {
-    let l = PolicyLocation::from_env_values(true, None, None);
+    let qa = qa_instance();
+    let l = PolicyLocation::from_env_values(&qa.facts, None, None);
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from(platform_default_path()), 0)
@@ -1017,25 +1072,30 @@ fn a_qa_daemon_with_no_overrides_uses_the_platform_default() {
 }
 
 #[test]
-fn a_qa_daemon_honours_the_path_and_the_self_uid_overrides() {
-    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), Some("self"));
+fn overrides_are_honoured_in_a_qa_shaped_environment() {
+    let qa = qa_instance();
+    assert!(qa.facts.is_qa_instance());
+    let l =
+        PolicyLocation::from_env_values(&qa.facts, Some("/tmp/qa/environments.toml"), Some("self"));
     assert_eq!(l.path, PathBuf::from("/tmp/qa/environments.toml"));
     assert_eq!(l.expected_uid, uid(), "\"self\" is the daemon's own uid");
 }
 
 #[test]
-fn a_qa_daemon_honours_a_numeric_uid_and_each_override_alone() {
-    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), Some("1234"));
+fn a_qa_instance_honours_a_numeric_uid_and_each_override_alone() {
+    let qa = qa_instance();
+    let l =
+        PolicyLocation::from_env_values(&qa.facts, Some("/tmp/qa/environments.toml"), Some("1234"));
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from("/tmp/qa/environments.toml"), 1234)
     );
-    let l = PolicyLocation::from_env_values(true, None, Some("self"));
+    let l = PolicyLocation::from_env_values(&qa.facts, None, Some("self"));
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from(platform_default_path()), uid())
     );
-    let l = PolicyLocation::from_env_values(true, Some("/tmp/qa/environments.toml"), None);
+    let l = PolicyLocation::from_env_values(&qa.facts, Some("/tmp/qa/environments.toml"), None);
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from("/tmp/qa/environments.toml"), 0)
@@ -1044,8 +1104,9 @@ fn a_qa_daemon_honours_a_numeric_uid_and_each_override_alone() {
 
 #[test]
 fn a_qa_override_that_makes_no_sense_leaves_the_default_in_place() {
+    let qa = qa_instance();
     let l = PolicyLocation::from_env_values(
-        true,
+        &qa.facts,
         Some("relative/environments.toml"),
         Some("not-a-uid"),
     );
@@ -1053,11 +1114,110 @@ fn a_qa_override_that_makes_no_sense_leaves_the_default_in_place() {
         (l.path, l.expected_uid),
         (PathBuf::from(platform_default_path()), 0)
     );
-    let l = PolicyLocation::from_env_values(true, Some(""), Some(""));
+    let l = PolicyLocation::from_env_values(&qa.facts, Some(""), Some(""));
     assert_eq!(
         (l.path, l.expected_uid),
         (PathBuf::from(platform_default_path()), 0)
     );
+}
+
+#[test]
+fn overrides_are_refused_on_the_default_socket_and_home() {
+    let account = tempfile::tempdir().unwrap();
+    assert_platform_default(&plist_style(account.path()), "default socket and HOME");
+}
+
+#[test]
+fn overrides_are_refused_when_an_agent_adds_the_qa_flag_to_the_launchd_plist() {
+    // The attack: the user-writable plist gains NOSTROMO_QA_DAEMON=1 and the
+    // two overrides; HOME stays the account's and the socket stays the default.
+    let account = tempfile::tempdir().unwrap();
+    let facts = plist_style(account.path());
+    assert!(facts.qa_flag);
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "plist-style environment");
+}
+
+#[test]
+fn overrides_are_refused_with_its_own_home_but_the_default_socket() {
+    let account = tempfile::tempdir().unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let mut facts = plist_style(account.path());
+    facts.home = Some(own.path().to_path_buf());
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "own HOME, default socket");
+}
+
+#[test]
+fn overrides_are_refused_with_its_own_socket_but_the_default_home() {
+    let account = tempfile::tempdir().unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let mut facts = plist_style(account.path());
+    facts.socket = own.path().join("nostromd.sock");
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "own socket, default HOME");
+}
+
+#[test]
+fn overrides_are_refused_when_home_is_a_symlink_to_the_account_home() {
+    let account = tempfile::tempdir().unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let link = own.path().join("home");
+    symlink(account.path(), &link).unwrap();
+    let mut facts = qa_instance().facts;
+    facts.home = Some(link);
+    facts.account_home = Some(account.path().to_path_buf());
+    facts.socket = own.path().join("nostromd.sock");
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "HOME symlinked to the account home");
+}
+
+#[test]
+fn overrides_are_refused_when_the_socket_is_a_symlink_to_the_default_one() {
+    let account = tempfile::tempdir().unwrap();
+    std::fs::create_dir(account.path().join(".nostromo")).unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let link = own.path().join("sock-dir");
+    symlink(account.path().join(".nostromo"), &link).unwrap();
+    let mut facts = qa_instance().facts;
+    facts.account_home = Some(account.path().to_path_buf());
+    facts.socket = link.join("nostromd.sock");
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "socket reached through a symlink");
+}
+
+#[test]
+fn overrides_are_refused_when_home_is_the_account_home_with_a_trailing_slash() {
+    let account = tempfile::tempdir().unwrap();
+    let mut facts = plist_style(account.path());
+    facts.home = Some(PathBuf::from(format!("{}/", account.path().display())));
+    let own = tempfile::tempdir().unwrap();
+    facts.socket = own.path().join("nostromd.sock");
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "HOME with a trailing slash");
+}
+
+#[test]
+fn overrides_are_refused_when_the_account_home_or_home_is_unknown() {
+    let qa = qa_instance();
+    let mut facts = qa.facts.clone();
+    facts.account_home = None;
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "unknown account home");
+
+    let mut facts = qa.facts.clone();
+    facts.home = None;
+    assert!(!facts.is_qa_instance());
+    assert_platform_default(&facts, "unknown HOME");
+}
+
+#[test]
+fn an_instance_is_not_a_qa_instance_without_the_flag_even_when_its_paths_are_qa_shaped() {
+    let mut qa = qa_instance();
+    assert!(qa.facts.is_qa_instance());
+    qa.facts.qa_flag = false;
+    assert!(!qa.facts.is_qa_instance());
+    assert!(!InstanceFacts::default().is_qa_instance());
 }
 
 // ── G2-3: which launcher is asking ───────────────────────────────────────────
@@ -1380,6 +1540,48 @@ fn check(path: &Path, uid: &str) -> Ran {
             ("NOSTROMO_ENV_POLICY_UID", uid),
         ],
     )
+}
+
+/// The account's home directory from the user database, as the daemon reads it.
+fn account_home() -> Option<String> {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: an all-zero `passwd` is a valid out-parameter for getpwuid_r.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call and `buf` outlives the use of `pwd`.
+    let rc = unsafe { libc::getpwuid_r(uid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r succeeded, so `pw_dir` is a NUL-terminated string in `buf`.
+    let dir = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
+    dir.to_str().ok().map(str::to_owned)
+}
+
+#[test]
+fn policy_check_ignores_the_qa_overrides_outside_a_qa_shaped_instance() {
+    let Some(home) = account_home() else {
+        eprintln!("skipped: no user-database entry for this uid");
+        return;
+    };
+    let (_dir, location) = with_policy(&valid_policy());
+    // The flag and both overrides, but HOME is the account's and the socket
+    // the default: the plist-edit attack. The valid file must not be read.
+    let ran = run_cli(
+        &["policy", "check"],
+        &[
+            ("NOSTROMO_QA_DAEMON", "1"),
+            ("NOSTROMO_ENV_POLICY_PATH", location.path.to_str().unwrap()),
+            ("NOSTROMO_ENV_POLICY_UID", "self"),
+            ("HOME", &home),
+        ],
+    );
+    assert_ne!(
+        one_json_line(&ran),
+        json!({"state": "loaded"}),
+        "the overridden file was read: {}",
+        ran.stderr
+    );
 }
 
 #[test]

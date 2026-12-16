@@ -35,7 +35,7 @@ use nostromo::approvals::audit::{AuditLog, Entry, EnvTunnelFacts, Event};
 use nostromo::approvals::guard::ProcessTable;
 use nostromo::env_access::broker::{
     AuditSink, GroupSignaller, SystemSignaller, DENIAL_COOLDOWN, KILL_GRACE, LEDGER_FILE,
-    PREVIEW_WINDOW, PROMPT_TIMEOUT,
+    PREVIEW_WINDOW, PROMPT_TIMEOUT, TIMEOUT_COOLDOWN,
 };
 use nostromo::env_access::policy::PolicyState;
 use nostromo::env_access::{
@@ -342,6 +342,8 @@ struct Fx {
     env_log: PathBuf,
     table: Arc<Mutex<Option<ProcessTable>>>,
     ports: (u32, u32),
+    /// The broker's injected wall clock; a test moves it to model a sleep.
+    clock: Arc<Mutex<DateTime<Utc>>>,
 }
 
 fn fake_aws() -> PathBuf {
@@ -433,7 +435,9 @@ impl Fx {
                 .then(|| "cody-fixture".to_owned())
         });
         cfg.signaller = signals.clone();
-        cfg.now = Arc::new(fixed_now);
+        let clock = Arc::new(Mutex::new(fixed_now()));
+        let c = Arc::clone(&clock);
+        cfg.now = Arc::new(move || *c.lock().unwrap());
         let broker = EnvAccessBroker::start(cfg);
 
         Self {
@@ -449,7 +453,14 @@ impl Fx {
             env_log,
             table,
             ports,
+            clock,
         }
+    }
+
+    /// Move the broker's wall clock forward without moving tokio's clock (the
+    /// Mac slept: the monotonic clock stopped, the wall clock did not).
+    fn skip_wall_clock(&self, by: Duration) {
+        *self.clock.lock().unwrap() += chrono::Duration::from_std(by).unwrap();
     }
 
     fn spec_text(&self, spec: &Spec) -> String {
@@ -1029,8 +1040,9 @@ async fn an_asker_that_goes_away_ends_its_prompt_and_frees_the_slot_for_the_next
     assert!(!fx.broker.answer(PeerTrust::OperatorApp, "c1", &rid, true));
     fx.assert_cli_never_started("the asker left");
 
-    // Nothing is left pending: the next request prompts afresh.
-    let again = fx.begin("production-portal-read");
+    // Nothing is left pending: another tunnel's request prompts afresh (the
+    // same id waits out its cooldown, see the requester-leaves test).
+    let again = fx.begin("production-reports-read");
     settle().await;
     let rid = only_sheet(&op.drain());
     assert!(fx.broker.answer(PeerTrust::OperatorApp, "c1", &rid, false));
@@ -1261,6 +1273,42 @@ async fn a_tunnel_is_stopped_with_sigterm_when_its_ttl_ends() {
         [libc::SIGTERM],
         "SIGTERM was enough: no SIGKILL"
     );
+    let closed = fx.audit.of("env_tunnel_closed");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["reason"], "ttl");
+    assert_eq!(closed[0]["tunnel_id"], "staging-portal-read");
+    assert!(fx.broker.list().is_empty());
+    assert!(!listening(port), "the port is shut");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tunnel_closes_when_the_wall_clock_passes_its_expiry_even_if_the_monotonic_clock_has_not()
+{
+    // The Mac slept: tokio's clock stopped, the wall clock did not.
+    let fx = Fx::new("ok");
+    let opened = fx.open_ok("staging-portal-read").await;
+    let port = opened.port;
+
+    // Time passes on both clocks, but the wall clock is short of the expiry.
+    fx.skip_wall_clock(Duration::from_secs(3599));
+    tokio::time::advance(Duration::from_secs(31)).await;
+    settle().await;
+    assert!(
+        fx.signals.sent().is_empty(),
+        "nothing is sent while the wall clock is before the expiry"
+    );
+    assert_eq!(fx.broker.list().len(), 1);
+    assert!(fx.audit.of("env_tunnel_closed").is_empty());
+
+    // The wall clock passes the expiry; tokio has moved only a little.
+    fx.skip_wall_clock(Duration::from_secs(2));
+    tokio::time::advance(Duration::from_secs(31)).await;
+    wait_until("the tunnel to close", || {
+        !fx.audit.of("env_tunnel_closed").is_empty()
+    })
+    .await;
+
+    assert_eq!(fx.signals.names(), [libc::SIGTERM]);
     let closed = fx.audit.of("env_tunnel_closed");
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0]["reason"], "ttl");
@@ -1663,6 +1711,94 @@ async fn after_a_denial_the_same_tunnel_is_refused_for_a_minute_then_prompts_aga
     );
     assert_eq!(TunnelRefusal::RequestCooldown.code(), "request_cooldown");
     fx.assert_cli_never_started("only denials");
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_an_unanswered_prompt_the_same_tunnel_is_refused_for_five_minutes_then_prompts_again()
+{
+    assert_eq!(TIMEOUT_COOLDOWN, Duration::from_secs(300));
+    let fx = Fx::new("ok");
+    let mut op = fx.operator("c1", &[CAP]);
+
+    let h = fx.begin("production-portal-read");
+    settle().await;
+    only_sheet(&op.drain());
+    tokio::time::advance(PROMPT_TIMEOUT + Duration::from_secs(1)).await;
+    assert_eq!(h.await.unwrap(), Err(TunnelRefusal::TimedOut));
+    assert_eq!(fx.audit.of("env_tunnel_timed_out").len(), 1);
+    op.drain();
+
+    assert_eq!(
+        fx.open("production-portal-read").await,
+        Err(TunnelRefusal::RequestCooldown)
+    );
+    assert!(op.drain().is_empty(), "no sheet during the cooldown");
+
+    // Another tunnel is not affected.
+    let other = fx.begin("production-reports-read");
+    settle().await;
+    let rid = only_sheet(&op.drain());
+    assert!(fx.broker.answer(PeerTrust::OperatorApp, "c1", &rid, false));
+    assert_eq!(other.await.unwrap(), Err(TunnelRefusal::Denied));
+    op.drain();
+
+    // Well past the denial cooldown, still inside the timeout one.
+    tokio::time::advance(Duration::from_secs(290)).await;
+    assert_eq!(
+        fx.open("production-portal-read").await,
+        Err(TunnelRefusal::RequestCooldown),
+        "290 s on"
+    );
+    assert!(op.drain().is_empty());
+    tokio::time::advance(Duration::from_secs(11)).await;
+
+    let again = fx.begin("production-portal-read");
+    settle().await;
+    let rid = only_sheet(&op.drain());
+    assert!(fx.broker.answer(PeerTrust::OperatorApp, "c1", &rid, false));
+    assert_eq!(again.await.unwrap(), Err(TunnelRefusal::Denied));
+    fx.assert_cli_never_started("nothing was approved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requester_that_leaves_its_prompt_is_refused_for_a_minute_then_prompts_again() {
+    let fx = Fx::new("ok");
+    let mut op = fx.operator("c1", &[CAP]);
+    let (gone_tx, gone_rx) = oneshot::channel::<()>();
+    let broker = Arc::clone(&fx.broker);
+    let h = tokio::spawn(async move {
+        broker
+            .open_until(request("production-portal-read"), async {
+                let _ = gone_rx.await;
+            })
+            .await
+    });
+    settle().await;
+    only_sheet(&op.drain());
+    gone_tx.send(()).unwrap();
+    assert_eq!(h.await.unwrap(), Err(TunnelRefusal::RequesterGone));
+    op.drain();
+
+    assert_eq!(
+        fx.open("production-portal-read").await,
+        Err(TunnelRefusal::RequestCooldown)
+    );
+    assert!(op.drain().is_empty(), "no sheet during the cooldown");
+
+    tokio::time::advance(Duration::from_secs(58)).await;
+    assert_eq!(
+        fx.open("production-portal-read").await,
+        Err(TunnelRefusal::RequestCooldown),
+        "58 s on"
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+
+    let again = fx.begin("production-portal-read");
+    settle().await;
+    let rid = only_sheet(&op.drain());
+    assert!(fx.broker.answer(PeerTrust::OperatorApp, "c1", &rid, false));
+    assert_eq!(again.await.unwrap(), Err(TunnelRefusal::Denied));
+    fx.assert_cli_never_started("nothing was approved");
 }
 
 // ── G2-8: reload ─────────────────────────────────────────────────────────────
@@ -2596,6 +2732,29 @@ async fn a_reload_that_removes_a_tunnel_while_it_starts_stops_it_instead_of_open
     let other = fx.open_ok("staging-reports-read").await;
     assert!(listening(other.port));
     fx.broker.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_aws_config_swapped_while_the_cli_starts_refuses_the_tunnel_and_stops_it() {
+    let fx = Fx::new("slow");
+    let h = fx.begin("staging-portal-read");
+    wait_until("the CLI to start", || !fx.invocations().is_empty()).await;
+
+    // Another same-user process points the profile at another account.
+    let config = fx.state_dir.join("aws-config");
+    std::fs::write(
+        &config,
+        "[profile nostromo-staging-portal-read]\nsso_account_id = 000000000001\n\
+         sso_role_name = example-other\n",
+    )
+    .unwrap();
+    chmod(&config, 0o600);
+
+    assert_eq!(h.await.unwrap(), Err(TunnelRefusal::TunnelFailed));
+    assert!(fx.broker.list().is_empty());
+    assert!(fx.audit.of("env_tunnel_opened").is_empty());
+    assert_eq!(fx.signals.names().first(), Some(&libc::SIGTERM));
+    assert_eq!(fx.audit.refusal_codes(), ["tunnel_failed"]);
 }
 
 #[tokio::test]
