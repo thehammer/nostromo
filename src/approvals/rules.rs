@@ -2123,6 +2123,22 @@ mod tests {
     }
 
     #[test]
+    fn no_rule_is_learned_from_a_command_that_mentions_a_marker_beside_one_that_runs() {
+        // The guard lets these through (the marker is a data word), but approving one must
+        // not teach a rule: learning uses the strict marker, with no per-word exemption.
+        for command in [
+            "echo ecs_connect; python3 x.py",
+            "echo ecs_connect; ls",
+            "echo ecs_connect && date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert!(texts_of(command).is_empty(), "{command}");
+        }
+        // The control: no marker, a rule is offered.
+        assert!(!texts_of("ls /work/build").is_empty());
+    }
+
+    #[test]
     fn an_exact_rule_matches_only_the_same_command() {
         let r = rule_for("ls /work/build", 0);
         assert!(hit(&r, "ls /work/build"));

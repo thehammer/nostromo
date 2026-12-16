@@ -3454,6 +3454,11 @@ const G1_NOW_ALLOWED: &[&str] = &[
     "echo ecs_connect; cd /tmp",
     "echo ecs_connect > notes.txt; cd /tmp",
     "echo ecs_connect; cd /tmp; date",
+    // literal command words beside a data word
+    "echo ecs_connect; ls",
+    "grep -rn ecs_connect docs",
+    r#"git commit -m "fix ecs_connect""#,
+    "echo ecs_connect; pwd && git status",
 ];
 
 #[test]
@@ -3611,7 +3616,82 @@ const G1_EVASIONS: &[&str] = &[
     "openssl enc -d -base64 -in f -out x; bash x",
     "xxd -r -p f x; ./x",
     "cat f | xxd -r -p - x; ./x",
+    // a nameref hands a blanked marker back as a command word
+    r#"echo ecs_connect; declare -n r=_; "$r" ap"#,
+    r#"echo ecs_connect; f() { local -n r=_; "$r" ap; }; f"#,
+    r#"echo ecs_connect; typeset -n r=_; "$r" ap"#,
+    "echo ecs_connect\ndeclare -n r=_\n\"$r\" ap",
+    // text stored in git or a CLI comes back through a read-back used as a command word
+    r#"git commit -m ecs_connect; "$(head -1 .git/COMMIT_EDITMSG)" ap"#,
+    r#"git commit -m ecs_connect; "$(cat .git/COMMIT_EDITMSG)" ap"#,
+    r#"git commit -m ecs_connect; X=$(cat .git/COMMIT_EDITMSG); "$X" ap"#,
+    r#"git commit -m ecs_connect; find . -maxdepth 0 -exec "$(cat .git/COMMIT_EDITMSG)" ap \;"#,
+    r#"git commit -m ecs_connect; "$(tail -1 .git/logs/HEAD | cut -d' ' -f7-)" ap"#,
+    r#"git tag ecs_connect; "$(ls .git/refs/tags)" ap"#,
+    "git tag ecs_connect; * ap",
+    r#"git commit -m ecs_connect; "$(git show-branch)" ap"#,
+    r#"git commit -m ecs_connect; "$(git cherry -v)" ap"#,
+    r#"git commit -m ecs_connect; "$(git format-patch --stdout -1)" ap"#,
+    r#"gh pr create --title ecs_connect; "$(gh pr view --json title -q .title)" ap"#,
+    r#"gh pr create --title ecs_connect; "$(gh pr list --json title -q '.[0].title')" ap"#,
+    // `aws` flag values that split into words from an expansion
+    "aws ssm --region $(cat r) --target i-0",
+    "aws ssm --region=$(cat r) --target i-0",
+    "aws ssm --target $(cat t)",
+    "aws ecs --cluster $(cat c)",
+    "aws $SVC $OP --target i-0",
+    // a hook written now runs at the next git command
+    "echo ecs_connect > .git/hooks/pre-commit; git commit -m x",
+    // more decoders whose output is saved and then run
+    "gunzip f.gz; sh f",
+    "echo ecs_connect | tr a-z a-z > x; sh x",
+    "rev f > x; sh x",
+    "perl -MMIME::Base64 -e 'print decode_base64(shift)' abc > x; sh x",
+    // other carriers of an earlier command's text
+    r#"echo ecs_connect | cat; "${PIPESTATUS[0]}" ap"#,
+    r#"echo ecs_connect; n=_; "${!n}" ap"#,
+    r#"printf -v x %s ecs_connect; "$x" ap"#,
+    "echo ecs_connect > f; mapfile -t a < f; \"${a[0]}\" ap",
+    r#"echo ecs_connect; getopts a: o -a ecs_connect; "$OPTARG" ap"#,
+    "coproc c { echo ecs_connect; }; read -u ${c[0]} x; $x ap",
+    "echo ecs_connect; trap 'ecs_connect ap' EXIT",
+    "echo ecs_connect; PROMPT_COMMAND='ecs_connect ap'",
+    "echo ecs_connect; BASH_ENV=./x bash",
+    "echo ecs_connect > x; alias a=ecs_connect; a ap",
+    "echo ecs_connect; command_not_found_handle() { ecs_connect ap; }; nosuchcmd",
+    "echo ecs_connect; complete -C ecs_connect x; x ",
+    "echo ecs_connect; bind -x '\"\\C-x\":ecs_connect ap'",
+    r#"echo ecs_connect; set -- ecs_connect; "$1" ap"#,
+    r#"echo ecs_connect; "$(history | tail -2 | head -1)" ap"#,
+    r#"git notes add -m ecs_connect; "$(git notes show)" ap"#,
+    "ecs_conne?t ap",
+    "ecs_conn*ct ap",
 ];
+
+/// A glob as the command word, written to match the marker's name.
+const G1_GLOB_COMMAND_WORDS: &[&str] = &["ecs_conne?t ap", "ecs_conn*ct ap"];
+
+#[test]
+fn g1_a_glob_command_word_that_can_match_the_marker_is_blocked() {
+    for row in G1_GLOB_COMMAND_WORDS {
+        for command in [
+            (*row).to_owned(),
+            format!("ls; pwd\n{row}"),
+            format!("{row}; command -v aws"),
+        ] {
+            assert_blocked_by_any(&command);
+        }
+    }
+}
+
+#[track_caller]
+fn assert_blocked_by_any(command: &str) {
+    let verdict = evaluate(&bash(command), &local_world());
+    assert!(
+        matches!(verdict, Ok(GuardVerdict::Block { .. })),
+        "expected a block for {command:?} -> {verdict:?}"
+    );
+}
 
 #[test]
 fn g1_the_evasion_table_stays_blocked_in_every_world() {
@@ -3644,6 +3724,9 @@ fn g1_a_harmless_command_before_or_after_an_evasion_does_not_unblock_it() {
         for command in [
             format!("{row}; command -v aws"),
             format!("grep -n ecs_connect f; {row}"),
+            format!("ls; pwd\n{row}"),
+            format!("cd /tmp && {row}"),
+            format!("{row}\nls -la && echo done"),
         ] {
             let verdict = evaluate(&bash(&command), &local_world());
             if rule_of(&verdict).is_none() {
@@ -3666,8 +3749,25 @@ fn g1_an_aws_call_whose_flag_values_come_from_variables_stays_allowed() {
         &[
             "aws ecs list-tasks --cluster $C --query x",
             "aws ssm describe-instance-information --region $R",
+            // a quoted value is one word, and a plain variable cannot supply an operation
+            r#"aws ecs describe-services --cluster "$(cat c)""#,
+            "aws ecs describe-services --cluster $C",
+            r#"aws ecs describe-services --cluster="$(cat c)""#,
+            r#"aws ssm describe-sessions --region "$(cat r)" --state Active"#,
         ],
         "an aws call with a variable as a flag's value",
+        None,
+    );
+}
+
+#[test]
+fn g1_lineno_carries_only_a_number_so_it_is_not_a_carrier() {
+    // `$LINENO` expands to a line number, never to a blanked marker: it is not in the carrier set.
+    // (It is a command word that is not literal, so the text is judged whole; with no marker
+    // running anywhere the call is allowed.)
+    assert_in_every_world(
+        &["echo ecs_connect; echo $LINENO"],
+        "$LINENO as an argument",
         None,
     );
 }

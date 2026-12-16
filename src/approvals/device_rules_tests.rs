@@ -897,6 +897,22 @@ fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
 }
 
 #[test]
+fn a_marker_in_a_data_word_beside_a_command_that_runs_is_still_a_remote_command() {
+    // The guard allows these (the marker is data); a paired device must not approve them.
+    for command in [
+        "echo ecs_connect; date",
+        r#"git commit -m "ecs_connect" && git push"#,
+        "grep -rn ecs_connect docs; make test",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::RemoteCommand),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn a_cloud_credential_assignment_is_never_allowable() {
     // The chat redactor reads `AWS_ACCESS_KEY_ID=x` as a secret, which wins
     // over `remote_command`; either way Allow is not offered.

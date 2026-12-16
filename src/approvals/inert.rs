@@ -1448,7 +1448,7 @@ fn names_nameref_flag(text: &str) -> bool {
 
 /// A word with nothing the shell would expand: no `$` (parameter, command or
 /// arithmetic expansion, `$'…'`), no backtick, no glob character, no `{` (brace
-/// expansion), no `!` (history), no `~` except a lone `~`, no leading `=`
+/// expansion), no `!` (history), no `~` except `~` and `~/…`, no leading `=`
 /// (zsh's `=cmd`), and nothing the tokenizer marked as an expansion. Quoted or
 /// escaped characters are literal, except `$` and the backtick, which count
 /// even in single quotes (a false positive is only noise).
@@ -1470,7 +1470,8 @@ fn literal_word(raw: &str, w: &Word) -> bool {
     {
         return false;
     }
-    !outside.starts_with('~') || outside == "~"
+    // `~` and `~/…` are the home directory; `~user`, `~+`, `~-` and `~N` are not.
+    !outside.starts_with('~') || outside == "~" || outside.starts_with("~/")
 }
 
 /// Is a command a word of another text (a `-c` / `eval` payload, a here-doc fed to
@@ -1981,5 +1982,128 @@ mod tests {
         assert!(!runs_decoded("base64 -d f > x; echo done"));
         assert!(!runs_decoded("base64 -d f | cat"));
         assert!(!runs_decoded("echo x | tr a-z A-Z > out.txt; ls"));
+    }
+
+    // The literal-word predicate, one clause per test: a text whose command word fails only
+    // that clause has no data words, and the clean control beside it has.
+
+    fn literal(raw: &str) -> bool {
+        let parsed = shell::parse(raw);
+        let programs: Vec<Option<&[Word]>> = parsed
+            .commands
+            .iter()
+            .map(|c| data_program(raw, c))
+            .collect();
+        command_words_literal(raw, &parsed.commands, &programs)
+    }
+
+    #[test]
+    fn literal_word_rejects_parameter_expansion() {
+        assert_eq!(spans(r#"echo ecs_connect; "$X" ap"#), None);
+        assert_eq!(spans("echo ecs_connect; ${X} ap"), None);
+        assert_eq!(spans("echo ecs_connect; $X ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+        // An expansion in an argument of a data program is not a command word.
+        assert!(spans(r#"echo ecs_connect; ls "$X""#).is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_command_substitution() {
+        assert_eq!(spans(r#"echo ecs_connect; "$(echo ls)" ap"#), None);
+        assert_eq!(spans("echo ecs_connect; `echo ls` ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_glob() {
+        assert_eq!(spans("echo ecs_connect; l? ap"), None);
+        assert_eq!(spans("echo ecs_connect; l* ap"), None);
+        assert_eq!(spans("echo ecs_connect; l[s] ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+        // Quoted, the same characters are literal.
+        assert!(spans(r#"echo ecs_connect; ls "a*b""#).is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_tilde_user() {
+        assert_eq!(spans("echo ecs_connect; ~root/x ap"), None);
+        assert_eq!(spans("echo ecs_connect; ~+/x ap"), None);
+        assert_eq!(spans("echo ecs_connect; ~-/x ap"), None);
+        // `~` and `~/x` are the home directory: literal.
+        assert!(spans("echo ecs_connect; ~/x ap").is_some());
+        assert!(spans("echo ecs_connect; ~ ap").is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_brace() {
+        assert_eq!(spans("echo ecs_connect; l{s,} ap"), None);
+        assert_eq!(spans("echo ecs_connect; {l,}s ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_history_bang() {
+        assert_eq!(spans("echo ecs_connect; ls!x ap"), None);
+        assert_eq!(spans("echo ecs_connect; !x ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+    }
+
+    #[test]
+    fn literal_word_rejects_a_leading_equals() {
+        // zsh's `=cmd` expands to a path.
+        assert_eq!(spans("echo ecs_connect; =ls ap"), None);
+        assert!(spans("echo ecs_connect; ls ap").is_some());
+    }
+
+    #[test]
+    fn command_word_after_declare_n_is_not_literal() {
+        assert_eq!(spans("echo ecs_connect; declare -n r=x; ls"), None);
+        assert_eq!(spans("echo ecs_connect; local -n r=x; ls"), None);
+        assert_eq!(spans("echo ecs_connect; typeset -rn r=x; ls"), None);
+        assert!(!literal("declare -n r=x"));
+        // The controls: `declare` without a nameref flag.
+        assert!(literal("declare -x r"));
+        assert!(literal("declare r=x"));
+        assert!(spans("echo ecs_connect; declare -x r; ls").is_some());
+    }
+
+    #[test]
+    fn an_assignment_value_that_is_underscore_is_not_literal() {
+        assert!(!literal("X=_ ls"));
+        assert!(!literal("X==_ ls"));
+        assert!(literal("X=a ls"));
+        assert!(literal("X=_a ls"));
+        assert_eq!(spans("echo ecs_connect; X=_ ls"), None);
+        assert!(spans("echo ecs_connect; X=a ls").is_some());
+    }
+
+    #[test]
+    fn payload_of_a_prefix_runner_must_be_literal() {
+        // `find -exec`, `ssh`, `tmux send-keys`, `xargs` and `env` run a command from their
+        // arguments: every word of theirs counts, not only the first.
+        for bad in [
+            r#"find . -exec "$(cat f)" ap \;"#,
+            r#"ssh host "$X""#,
+            r#"tmux send-keys "$X""#,
+            r#"xargs "$X""#,
+            r#"env "$X" ap"#,
+        ] {
+            assert!(!literal(bad), "{bad}");
+        }
+        for ok in [
+            r"find . -exec ls {} \;",
+            "ssh host ls",
+            "tmux send-keys ls",
+            "xargs ls",
+            "env FOO=1 ls",
+        ] {
+            // `{}` is a brace for the predicate: leave that one out of the literal controls.
+            if ok.contains("{}") {
+                continue;
+            }
+            assert!(literal(ok), "{ok}");
+        }
+        // An argument that is not a payload may expand: `ls "$X"` is a data program's word.
+        assert!(literal(r#"ls "$X""#));
     }
 }

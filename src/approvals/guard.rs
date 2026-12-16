@@ -933,6 +933,25 @@ impl Analysis {
         {
             return Marker::Blocked(format!("command runs `{op}`"));
         }
+        // A glob as the command word (`ecs_conne?t ap`, `* ap`) runs whatever file it
+        // matches; the shell tools are scripts on the path.
+        if let Some(w) = parsed.commands.iter().find_map(|c| {
+            let at = shell::command_word_index(&c.words)?;
+            let w = &c.words[at];
+            (w.text.contains(['*', '?', '['])
+                && w.text.chars().filter(|c| !"*?[]".contains(*c)).count() >= 4
+                && !w.text.contains(['(', ')', ';'])
+                && word_markers()
+                    .iter()
+                    .chain(&["ecs_build_command"])
+                    .any(|m| expand::glob_match(&w.pattern, m)))
+            .then_some(w)
+        }) {
+            return Marker::Blocked(format!(
+                "command word `{}` is a glob that can match a production-shell command",
+                snippet(&w.text)
+            ));
+        }
         if let Some(w) = parsed
             .commands
             .iter()
@@ -1356,14 +1375,24 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
         .position(|w| shell::basename(&w.text) == "aws")?;
     let splits =
         |text: &str, split: bool| (split || text.contains(['@', '*'])) && !plain_variable(text);
+    // A split value is only a risk beside `ssm` / `ecs`: it could supply `start-session`.
+    let has_service = words
+        .iter()
+        .any(|w| !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "ssm" | "ecs"));
     let mut positional = 0;
+    let mut service_seen = false;
     let mut i = aws + 1;
     while i < words.len() {
         let w = &words[i];
         let text = w.text.as_str();
-        if (text.starts_with('-') && !text.contains(['$', '`'])) || text.starts_with("--") {
+        let name = text.split_once('=').map_or(text, |(name, _)| name);
+        // A flag whose name is built by an expansion (`--$F`) may be the operation.
+        if name.contains(['$', '`']) && w.dynamic && (text.starts_with('-') || service_seen) {
+            return Some("`aws` takes a flag or operation name from an expansion".to_owned());
+        }
+        if text.starts_with('-') {
             if let Some((_, value)) = text.split_once('=') {
-                if w.dynamic && splits(value, w.split) {
+                if has_service && w.dynamic && splits(value, w.split) {
                     return Some(
                         "`aws` takes a flag value that splits from an expansion".to_owned(),
                     );
@@ -1371,7 +1400,7 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
             } else if AWS_VALUE_FLAGS.contains(&text) {
                 i += 1;
                 if let Some(v) = words.get(i) {
-                    if v.dynamic && splits(&v.text, v.split) {
+                    if has_service && v.dynamic && splits(&v.text, v.split) {
                         return Some(
                             "`aws` takes a flag value that splits from an expansion".to_owned(),
                         );
@@ -1380,9 +1409,12 @@ fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
             }
         } else {
             positional += 1;
-            if positional <= 2 && w.dynamic {
+            // After `ssm` / `ecs`, a flag the guard does not know may or may not take a
+            // value: any later word from an expansion could be the operation.
+            if (positional <= 2 || service_seen) && w.dynamic {
                 return Some("`aws` takes its service or operation from an expansion".to_owned());
             }
+            service_seen |= matches!(text.to_ascii_lowercase().as_str(), "ssm" | "ecs");
         }
         i += 1;
     }
@@ -2082,5 +2114,39 @@ mod tests {
         // No marker at all: the same answer either way.
         assert_eq!(remote_shell_marker("ls -la; date"), None);
         assert_eq!(remote_shell_marker_strict("ls -la; date"), None);
+    }
+
+    fn aws_expansion(raw: &str) -> bool {
+        let parsed = shell::parse(raw);
+        parsed
+            .commands
+            .iter()
+            .any(|c| aws_operation_from_expansion(&c.words).is_some())
+    }
+
+    #[test]
+    fn an_unquoted_split_flag_value_may_supply_the_operation() {
+        assert!(aws_expansion("aws ssm --region $(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --region=$(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --target $(cat t)"));
+        assert!(aws_expansion("aws ecs --cluster $(cat c)"));
+        assert!(aws_expansion("aws ecs --cluster `cat c`"));
+        assert!(aws_expansion("aws $SVC $OP --target i-0"));
+    }
+
+    #[test]
+    fn a_quoted_or_plain_variable_flag_value_supplies_no_operation() {
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$(cat c)""#
+        ));
+        assert!(!aws_expansion("aws ecs describe-services --cluster $C"));
+        assert!(!aws_expansion("aws ecs describe-services --cluster ${C}"));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster="$(cat c)""#
+        ));
+        assert!(!aws_expansion("aws ecs describe-services --cluster=$C"));
+        assert!(!aws_expansion(
+            "aws ssm describe-instance-information --region $R"
+        ));
     }
 }
