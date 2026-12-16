@@ -446,3 +446,84 @@ enum WorkClientMessage: Encodable, Equatable {
         }
     }
 }
+
+// MARK: - Slack sign-in and sign-out (Fred)
+
+/// `slack_sign_in`: the two pasted tokens. They are secrets: neither this type's `description`,
+/// `debugDescription` nor its mirror (`dump`, string interpolation of a reflected value) shows them, and
+/// nothing here is logged. The operator nonce is the connection's, added by the client at send time.
+struct SlackSignInRequest: Encodable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    let requestId: String
+    let userToken: String
+    let appToken: String?
+    var operatorNonce: String?
+
+    var description: String { "SlackSignInRequest(redacted)" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
+
+    private enum K: String, CodingKey {
+        case type
+        case requestId     = "request_id"
+        case userToken     = "user_token"
+        case appToken      = "app_token"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("slack_sign_in", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encode(userToken, forKey: .userToken)
+        try c.encodeIfPresent(appToken, forKey: .appToken)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// `slack_sign_out`.
+struct SlackSignOutRequest: Encodable, Equatable {
+    let requestId: String
+    var operatorNonce: String?
+
+    private enum K: String, CodingKey {
+        case type
+        case requestId     = "request_id"
+        case operatorNonce = "operator_nonce"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: K.self)
+        try c.encode("slack_sign_out", forKey: .type)
+        try c.encode(requestId, forKey: .requestId)
+        try c.encodeIfPresent(operatorNonce, forKey: .operatorNonce)
+    }
+}
+
+/// Matches `slack_result` frames to the request that asked, by `request_id`. Each handler runs once, on
+/// the main thread (the caller's). Pure: nothing here touches the socket.
+final class SlackRequestRouter {
+    private var pending: [String: (SlackResult) -> Void] = [:]
+
+    var pendingCount: Int { pending.count }
+
+    func register(requestId: String, completion: @escaping (SlackResult) -> Void) {
+        pending[requestId] = completion
+    }
+
+    /// Deliver `result` to the request it answers; a result nobody asked for is dropped.
+    func deliver(_ result: SlackResult) {
+        guard let handler = pending.removeValue(forKey: result.requestId) else { return }
+        handler(result)
+    }
+
+    /// The request never left, or the connection dropped before it was answered: refuse it with `reason`.
+    func fail(requestId: String, op: SlackOp, reason: SlackRefusal) {
+        deliver(SlackResult(requestId: requestId, op: op, ok: false, reason: reason))
+    }
+
+    func failAll(reason: SlackRefusal) {
+        let all = pending
+        pending = [:]
+        for (id, handler) in all { handler(SlackResult(requestId: id, op: .unknown, ok: false, reason: reason)) }
+    }
+}

@@ -13,8 +13,9 @@ enum FredBindings {
             mailbox: store.fredMailbox,
             calendar: store.fredCalendar,
             isConnected: store.client.connected.value,
-            needsYou: store.fredNeedsYou, sources: store.fredSources),
+            needsYou: store.fredNeedsYou, sources: store.fredSources, slackState: store.slackState),
             detail: detailActions(store),
+            slack: slackActions(store),
             // The existing manual-refresh frame with `fred: true`: the daemon wakes
             // the Fred pollers (it does not depend on Teri's store being wired).
             onRetry: { store.client.send(.refresh(source: nil, fred: true)) },
@@ -30,14 +31,30 @@ enum FredBindings {
         // emitted values rather than re-reading the store.
         Publishers.CombineLatest(
             Publishers.CombineLatest3(store.$fredMailbox, store.$fredCalendar, store.client.connected),
-            Publishers.CombineLatest3(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent))
+            Publishers.CombineLatest4(store.$fredNeedsYou, store.$fredSources, store.$fredNeedsYouIsCurrent,
+                                      store.$slackState))
             .receive(on: DispatchQueue.main)
             .sink { [weak surface] base, needs in
                 surface?.model = FredSurfaceModel(mailbox: base.0, calendar: base.1, isConnected: base.2,
-                                                  needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2)
+                                                  needsYou: needs.0, sources: needs.1, needsYouIsCurrent: needs.2,
+                                                  slackState: needs.3)
             }
             .store(in: &surface.subscriptions)
         return surface
+    }
+
+    /// Slack's sign-in and sign-out verbs, and the one link the Connect sheet opens. Completions arrive on
+    /// the main thread (the store handles frames there). The URL opener is the same audited path as Fred's
+    /// web links.
+    private static func slackActions(_ store: AppStore) -> FredSlackActions {
+        FredSlackActions(
+            signIn: { user, app, completion in store.slackSignIn(userToken: user, appToken: app, completion: completion) },
+            signOut: { completion in store.slackSignOut(completion: completion) },
+            openURL: { url in
+                guard url == FredSlackConnectModel.appSettingsURL else { return }
+                ActivationAudit.note("open-external-url")
+                NSWorkspace.shared.open(url)
+            })
     }
 
     /// Daemon-backed detail and seed requests (Unix socket only: the daemon

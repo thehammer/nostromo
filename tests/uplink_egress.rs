@@ -2310,3 +2310,51 @@ fn a_planted_marker_in_the_auto_start_state_frame_reaches_no_uplink_frame() {
     assert_eq!(leaked(&text), Vec::<String>::new());
     assert!(published.is_none());
 }
+
+// ── what happened after the operator's review is not metadata ───────────────
+
+/// A queue row as a work host holds it, with both activity facts set.
+fn perri_frame_with_activity_facts() -> ServerMsg {
+    frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST, "current": null,
+        "queue": [{"repo": "example-org/app", "number": 42, "bucket": "changes_req",
+                   "title": "", "author": "example-author", "url": "", "head_sha": "",
+                   "new_activity": true, "author_responded": true, "others_reviewed": true}]
+    }))
+}
+
+#[test]
+fn work_egress_leaves_author_responded_and_others_reviewed_false() {
+    let out = redact_for_uplink_metadata(perri_frame_with_activity_facts(), &KEY).unwrap();
+
+    let v = serde_json::to_value(&out).unwrap();
+    let row = &v["queue"][0];
+    assert_eq!(row["number"], 42, "the row itself survives: {v}");
+    for field in ["new_activity", "author_responded", "others_reviewed"] {
+        assert_ne!(
+            row[field],
+            json!(true),
+            "{field} left a work host as true: {v}"
+        );
+    }
+    assert!(
+        is_uplink_metadata_shape(&out),
+        "what redaction makes passes the shape check: {v}"
+    );
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_a_perri_frame_with_an_activity_fact_set() {
+    let out = redact_for_uplink_metadata(perri_frame_with_activity_facts(), &KEY).unwrap();
+    assert!(is_uplink_metadata_shape(&out), "control");
+    let base = serde_json::to_value(&out).unwrap();
+
+    for field in ["author_responded", "others_reviewed", "new_activity"] {
+        let mut v = base.clone();
+        v["queue"][0][field] = json!(true);
+        assert!(
+            !is_uplink_metadata_shape(&frame(v)),
+            "{field}: true must fail the work shape check"
+        );
+    }
+}

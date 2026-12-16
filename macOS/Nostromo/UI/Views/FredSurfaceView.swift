@@ -19,10 +19,13 @@ struct FredSurfaceModel {
     /// False from a disconnect until the next `fred_state` frame: `needsYou` is then the last read, not a
     /// current one, and is never worded as "clear".
     var needsYouIsCurrent: Bool
+    /// The daemon's Slack state and conversation list (nil from an older daemon, or before the first frame).
+    var slackState: SlackState?
 
     init(mailbox: MailboxSnapshot? = nil, calendar: CalendarSnapshot? = nil, isConnected: Bool = true,
          needsYou: FredNeedsYouSnapshot? = nil, sources: [FredSourceStatus] = [],
-         needsYouIsCurrent: Bool = true) {
+         needsYouIsCurrent: Bool = true, slackState: SlackState? = nil) {
+        self.slackState = slackState
         self.mailbox = mailbox
         self.calendar = calendar
         self.isConnected = isConnected
@@ -312,7 +315,7 @@ final class FredSurfaceView: NSView {
                                               target: nil, action: nil)
     private let needsYouPane: FredPane
     private let calendarPane: FredPane
-    private let slackPane: FredPane
+    private let slackTab: FredSlackTabView
     private let needsYouRows = FredNeedsYouRows()
     private let calendarRows = FredCalendarRows()
     private weak var selectedTable: NSTableView?
@@ -336,6 +339,7 @@ final class FredSurfaceView: NSView {
          timeZone: TimeZone = .current,
          scheduler: FredScheduler = .live,
          detail: FredDetailActions? = nil,
+         slack: FredSlackActions? = nil,
          onRetry: (() -> Void)? = nil,
          onRetrySource: ((FredSourceKind) -> Void)? = nil,
          onOpened: (() -> Void)? = nil) {
@@ -356,8 +360,7 @@ final class FredSurfaceView: NSView {
                                      emptyText: "", showsCountdown: false)
         self.calendarPane = FredPane(idPrefix: "fred.calendar", title: "Calendar", sourceName: "Calendar",
                                      emptyText: "No meetings today", showsCountdown: false)
-        self.slackPane = FredPane(idPrefix: "fred.slack", title: "Slack", sourceName: "Slack",
-                                  emptyText: "", showsCountdown: false)
+        self.slackTab = FredSlackTabView(actions: slack)
         super.init(frame: NSRect(x: 0, y: 0, width: 900, height: 300))
         if onRetry != nil {
             for pane in [inboxPane, todayPane] {
@@ -367,6 +370,7 @@ final class FredSurfaceView: NSView {
         for (pane, kind) in [(inboxPane, FredSourceKind.mail), (todayPane, .calendar), (calendarPane, .calendar)] {
             pane.onStatusRetry = { [weak self] in self?.pressRetry(kind) }
         }
+        slackTab.onRetry = { [weak self] in self?.pressRetry(.slack) }
         buildHierarchy()
         render()
     }
@@ -461,7 +465,7 @@ final class FredSurfaceView: NSView {
         if model.usesNeedsYouLayout {
             let strip = min(max(240, (bounds.width * 0.34).rounded(.down)), bounds.width)
             let left = max(0, bounds.width - strip - 1)
-            for pane in [needsYouPane, inboxPane, calendarPane, slackPane] {
+            for pane in [needsYouPane, inboxPane, calendarPane, slackTab] as [NSView] {
                 pane.frame = NSRect(x: 0, y: top, width: left, height: height)
             }
             todayPane.frame = NSRect(x: left + 1, y: top, width: strip, height: height)
@@ -524,6 +528,10 @@ final class FredSurfaceView: NSView {
                 selectTab(.mail)   // "and N more"
                 return
             }
+            if case .row(let row) = item, row.source == .slack {
+                openSlackConversation(for: row)
+                return
+            }
             subject = needsYouSubject(item)
         } else {
             subject = todayRows.events.indices.contains(row) ? .event(todayRows.events[row]) : nil
@@ -543,6 +551,15 @@ final class FredSurfaceView: NSView {
         selectedItemId = subject.itemId
         needsLayout = true
     }
+
+    /// Enter (or a click) on a Slack row in Needs you: the Slack tab, with that conversation selected.
+    private func openSlackConversation(for row: NeedsYouRow) {
+        selectTab(.slack)
+        if let id = FredNeedsYouPresentation.slackConversationId(row) { slackTab.select(conversationId: id) }
+    }
+
+    /// The Slack tab, for tests and bindings.
+    var slackTabView: FredSlackTabView { slackTab }
 
     /// The message or event a Needs you row stands for, found in the snapshots the surface holds.
     private func needsYouSubject(_ item: FredNeedsYouItem) -> FredDetailSubject? {
@@ -642,7 +659,7 @@ final class FredSurfaceView: NSView {
         addSubview(needsYouPane)
         addSubview(inboxPane)
         addSubview(calendarPane)
-        addSubview(slackPane)
+        addSubview(slackTab)
         addSubview(todayPane)
 
         needsYouPane.table.dataSource = needsYouRows
@@ -650,7 +667,6 @@ final class FredSurfaceView: NSView {
         needsYouRows.onJoin = { [weak self] url in self?.detailActions?.join(url) }
         calendarPane.table.dataSource = calendarRows
         calendarPane.table.delegate = calendarRows
-        slackPane.table.setAccessibilityLabel("Slack list")
 
         inboxPane.table.dataSource = inboxRows
         inboxPane.table.delegate = inboxRows
@@ -695,7 +711,7 @@ final class FredSurfaceView: NSView {
             disconnectedBanner.showDisconnected()
         }
         let alpha: CGFloat = model.isConnected ? 1 : 0.5
-        for pane in [inboxPane, calendarPane, slackPane, todayPane] { pane.alphaValue = alpha }
+        for pane in [inboxPane, calendarPane, slackTab, todayPane] as [NSView] { pane.alphaValue = alpha }
         needsYouPane.alphaValue = model.isConnected && model.needsYouIsCurrent ? 1 : 0.5
         summaryLabel.isHidden = !newLayout
         selector.isHidden = !newLayout
@@ -703,13 +719,13 @@ final class FredSurfaceView: NSView {
         needsYouPane.isHidden = !(newLayout && selectedTab == .needsYou)
         inboxPane.isHidden = newLayout && selectedTab != .mail
         calendarPane.isHidden = !(newLayout && selectedTab == .calendar)
-        slackPane.isHidden = !(newLayout && selectedTab == .slack)
+        slackTab.isHidden = !(newLayout && selectedTab == .slack)
         needsLayout = true
 
         if newLayout {
             let summary = FredStateWording.summary(needsYou: model.needsYou, sources: model.sources, in: timeZone,
                                                    isConnected: model.isConnected, isCurrent: model.needsYouIsCurrent,
-                                                   now: now)
+                                                   elsewhereHost: model.slackState?.elsewhereHost, now: now)
             summaryLabel.stringValue = summary
             summaryLabel.setAccessibilityLabel(summary)
             renderNeedsYou(now: now)
@@ -774,7 +790,8 @@ final class FredSurfaceView: NSView {
     private func renderNeedsYou(now: Date) {
         let rows = model.needsYou?.rows ?? []
         let more = max(0, (model.needsYou?.count ?? 0) - rows.count)
-        needsYouRows.set(rows, more: more, now: now, zone: timeZone)
+        needsYouRows.set(rows, more: more, now: now, zone: timeZone,
+                         slackConversations: model.slackState?.conversations ?? [])
         let hasRows = !rows.isEmpty || more > 0
         let isClear = model.isConnected && model.needsYouIsCurrent && model.needsYou?.summary == .clear
         needsYouPane.setEmptyText(isClear ? "Nothing needs you" : "Checking…")
@@ -784,14 +801,9 @@ final class FredSurfaceView: NSView {
             status: nil, now: now, zone: timeZone)
     }
 
-    /// Slack is a placeholder in F0: its words come from the one formatter ("Slack isn't set up on this Mac").
+    /// The Slack tab: its words come from the one formatter; its list is the daemon's, replaced whole.
     private func renderSlack() {
-        let status = model.status(of: .slack) ?? FredSourceStatus(source: .slack, state: .notSetUp)
-        slackPane.setEmptyText("Slack arrives in a later update.")
-        slackPane.render(
-            header: "Slack", trailing: nil, state: nil, updatedAt: nil, reason: nil, retryAt: nil,
-            prompt: nil, hasRows: false, showsEmptyMessage: true, usesBanner: false,
-            status: paneStatus(status), now: clock(), zone: timeZone)
+        slackTab.render(state: model.slackState, source: model.status(of: .slack), in: timeZone, now: clock())
     }
 
     /// The header line for a source's state: the one wording, plus a Retry (disabled for a moment after a press)

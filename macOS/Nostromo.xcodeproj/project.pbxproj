@@ -154,8 +154,15 @@
 		NY0000000000000000000003 /* FredStateWording.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000001 /* FredStateWording.swift */; };
 		NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
 		NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
+		SL0000000000000000000005 /* FredSlackConnectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000004 /* FredSlackConnectSheet.swift */; };
+		SL0000000000000000000006 /* FredSlackConnectSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000004 /* FredSlackConnectSheet.swift */; };
+		SL0000000000000000000002 /* FredSlackTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000001 /* FredSlackTabView.swift */; };
+		SL0000000000000000000003 /* FredSlackTabView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000001 /* FredSlackTabView.swift */; };
 		NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000007 /* FredStateWordingTests.swift */; };
 		NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */; };
+		SL0000000000000000000012 /* FredSlackWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000011 /* FredSlackWireTests.swift */; };
+		SL0000000000000000000010 /* FredSlackConnectSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */; };
+		SL0000000000000000000008 /* FredSlackTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000007 /* FredSlackTabTests.swift */; };
 		WK0000000000000000000044 /* FredDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000045 /* FredDetailView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000046 /* SendToAgentSheet.swift */; };
@@ -1234,8 +1241,13 @@
 		WK0000000000000000000077 /* FredSurfaceViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSurfaceViewTests.swift; sourceTree = "<group>"; };
 		NY0000000000000000000001 /* FredStateWording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWording.swift; sourceTree = "<group>"; };
 		NY0000000000000000000004 /* FredNeedsYouView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouView.swift; sourceTree = "<group>"; };
+		SL0000000000000000000004 /* FredSlackConnectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConnectSheet.swift; sourceTree = "<group>"; };
+		SL0000000000000000000001 /* FredSlackTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackTabView.swift; sourceTree = "<group>"; };
 		NY0000000000000000000007 /* FredStateWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWordingTests.swift; sourceTree = "<group>"; };
 		NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouSurfaceTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000011 /* FredSlackWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackWireTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConnectSheetTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000007 /* FredSlackTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackTabTests.swift; sourceTree = "<group>"; };
 		WK00000000000000000000B1 /* FredDetailHardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredDetailHardeningTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000079 /* FocusBadgesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusBadgesTests.swift; sourceTree = "<group>"; };
 		TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsOfflineBadgeTests.swift; sourceTree = "<group>"; };
@@ -2231,6 +2243,8 @@
 				WK0000000000000000000043 /* FredDetailView.swift */,
 				NY0000000000000000000001 /* FredStateWording.swift */,
 				NY0000000000000000000004 /* FredNeedsYouView.swift */,
+				SL0000000000000000000004 /* FredSlackConnectSheet.swift */,
+				SL0000000000000000000001 /* FredSlackTabView.swift */,
 				WK0000000000000000000055 /* TeriBindings.swift */,
 				WK0000000000000000000057 /* FredBindings.swift */,
 				AA0000020000000000000020 /* MotherView.swift */,
@@ -2346,6 +2360,9 @@
 				WK0000000000000000000077 /* FredSurfaceViewTests.swift */,
 				NY0000000000000000000007 /* FredStateWordingTests.swift */,
 				NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */,
+				SL0000000000000000000011 /* FredSlackWireTests.swift */,
+				SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */,
+				SL0000000000000000000007 /* FredSlackTabTests.swift */,
 				WK00000000000000000000B1 /* FredDetailHardeningTests.swift */,
 				WK0000000000000000000079 /* FocusBadgesTests.swift */,
 				TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */,
@@ -3051,6 +3068,8 @@
 				WK0000000000000000000044 /* FredDetailView.swift in Sources */,
 				NY0000000000000000000002 /* FredStateWording.swift in Sources */,
 				NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */,
+				SL0000000000000000000005 /* FredSlackConnectSheet.swift in Sources */,
+				SL0000000000000000000002 /* FredSlackTabView.swift in Sources */,
 				WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */,
 				WK0000000000000000000050 /* FocusBadges.swift in Sources */,
 				TF000000000000000000A001 /* ToolsOfflineBadge.swift in Sources */,
@@ -3493,6 +3512,8 @@
 				WK0000000000000000000045 /* FredDetailView.swift in TestSources */,
 				NY0000000000000000000003 /* FredStateWording.swift in TestSources */,
 				NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */,
+				SL0000000000000000000006 /* FredSlackConnectSheet.swift in TestSources */,
+				SL0000000000000000000003 /* FredSlackTabView.swift in TestSources */,
 				WK0000000000000000000048 /* SendToAgentSheet.swift in TestSources */,
 				WK0000000000000000000051 /* FocusBadges.swift in TestSources */,
 				TF000000000000000000A002 /* ToolsOfflineBadge.swift in TestSources */,
@@ -3520,6 +3541,9 @@
 				WK0000000000000000000078 /* FredSurfaceViewTests.swift in Sources */,
 				NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */,
 				NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */,
+				SL0000000000000000000012 /* FredSlackWireTests.swift in Sources */,
+				SL0000000000000000000010 /* FredSlackConnectSheetTests.swift in Sources */,
+				SL0000000000000000000008 /* FredSlackTabTests.swift in Sources */,
 				WK00000000000000000000B2 /* FredDetailHardeningTests.swift in Sources */,
 				WK0000000000000000000080 /* FocusBadgesTests.swift in Sources */,
 				TF000000000000000000A011 /* ToolsOfflineBadgeTests.swift in Sources */,

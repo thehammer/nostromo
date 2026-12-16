@@ -38,6 +38,23 @@ public enum FredSourceState: String, Codable, Equatable, CaseIterable {
     public var isHealthy: Bool { self == .live || self == .checked }
 }
 
+/// Why a source is in a state, where the state alone does not say (Slack's `signed_out`, `live_off` and
+/// `not_set_up`). An unrecognised word is `.unknown`; no reason is `nil` on the status.
+public enum FredStateReason: String, Codable, Equatable, CaseIterable {
+    case signInEnded     = "sign_in_ended"
+    case keychainDenied  = "keychain_denied"
+    case socketModeOff   = "socket_mode_off"
+    case appTokenInvalid = "app_token_invalid"
+    case elsewhere
+    case unsupported
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let word = try decoder.singleValueContainer().decode(String.self)
+        self = FredStateReason(rawValue: word) ?? .unknown
+    }
+}
+
 public struct FredSourceStatus: Codable, Equatable {
     public let source: FredSourceKind
     public let state: FredSourceState
@@ -45,9 +62,10 @@ public struct FredSourceStatus: Codable, Equatable {
     public let retryAt: Date?
     public let failingAccounts: [String]
     public let hasData: Bool
+    public let reason: FredStateReason?
 
     enum CodingKeys: String, CodingKey {
-        case source, state
+        case source, state, reason
         case checkedAt       = "checked_at"
         case retryAt         = "retry_at"
         case failingAccounts = "failing_accounts"
@@ -55,7 +73,8 @@ public struct FredSourceStatus: Codable, Equatable {
     }
 
     public init(source: FredSourceKind, state: FredSourceState, checkedAt: Date? = nil, retryAt: Date? = nil,
-                failingAccounts: [String] = [], hasData: Bool = false) {
+                failingAccounts: [String] = [], hasData: Bool = false, reason: FredStateReason? = nil) {
+        self.reason = reason
         self.source = source
         self.state = state
         self.checkedAt = checkedAt
@@ -72,6 +91,7 @@ public struct FredSourceStatus: Codable, Equatable {
         retryAt         = try c.decodeIfPresent(Date.self, forKey: .retryAt)
         failingAccounts = try c.decodeIfPresent([String].self, forKey: .failingAccounts) ?? []
         hasData         = try c.decodeIfPresent(Bool.self, forKey: .hasData) ?? false
+        reason          = try c.decodeIfPresent(FredStateReason.self, forKey: .reason)
     }
 }
 

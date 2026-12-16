@@ -110,10 +110,16 @@ pub struct PrQueueItem {
     /// One of: `"requested"`, `"needs_review"`, `"changes_req"`, `"dependabot"`.
     #[serde(default = "default_bucket")]
     pub bucket: String,
-    /// For `changes_req` items: whether the author has pushed new commits or
-    /// comments since we requested changes.  Always `false` for other buckets.
+    /// Deprecated: equals `author_responded`.
     #[serde(default)]
     pub new_activity: bool,
+    /// The PR author pushed, commented or replied after the operator's last
+    /// review.
+    #[serde(default)]
+    pub author_responded: bool,
+    /// Another human reviewed after the operator's last review.
+    #[serde(default)]
+    pub others_reviewed: bool,
     pub url: String,
     /// Rolled-up CI state for this PR (display only; does not affect filtering).
     #[serde(default)]
@@ -242,6 +248,8 @@ mod tests {
             author: "alice".to_owned(),
             bucket: "requested".to_owned(),
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: "https://github.com/acme/web/pull/42".to_owned(),
             ci_state: CiState::Success,
             head_sha: "abc123def456".to_owned(),
@@ -292,6 +300,37 @@ mod tests {
     }
 
     #[test]
+    fn pr_queue_item_without_the_activity_keys_decodes_with_both_false() {
+        // A queue cache written before `author_responded` / `others_reviewed`
+        // existed must still load.
+        let json = r#"{
+            "repo": "example-org/app",
+            "number": 1,
+            "title": "t",
+            "author": "example-author",
+            "bucket": "changes_req",
+            "new_activity": true,
+            "url": "https://github.com/example-org/app/pull/1"
+        }"#;
+        let item: PrQueueItem = serde_json::from_str(json).expect("deserialize");
+        assert!(!item.author_responded);
+        assert!(!item.others_reviewed);
+        assert!(item.new_activity, "the keys that are present still decode");
+    }
+
+    #[test]
+    fn pr_queue_item_activity_facts_roundtrip() {
+        let item = PrQueueItem {
+            author_responded: true,
+            others_reviewed: true,
+            ..Default::default()
+        };
+        let back: PrQueueItem =
+            serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        assert!(back.author_responded && back.others_reviewed);
+    }
+
+    #[test]
     fn pr_queue_item_is_bot_roundtrips() {
         let item = PrQueueItem {
             repo: "acme/web".to_owned(),
@@ -300,6 +339,8 @@ mod tests {
             author: "dependabot[bot]".to_owned(),
             bucket: "dependabot".to_owned(),
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: "https://github.com/acme/web/pull/7".to_owned(),
             ci_state: CiState::Success,
             head_sha: "deadbeef".to_owned(),
