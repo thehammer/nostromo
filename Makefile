@@ -496,6 +496,16 @@ ios-test:
 	  | grep --line-buffered -E "error:|Executed [0-9]+ tests|Test Case .* failed|\*\* TEST|exceeded its execution time"
 	@grep -Eq "Executed [1-9][0-9]* tests?" iOS/build/ios-test-full.log || { echo "ios-test: no tests executed (see iOS/build/ios-test-full.log)"; exit 1; }
 
+## TestFlight (docs/testflight.md): the `testflight-check` target says whether a release can go now (runs
+## no archive or upload); `testflight` archives, verifies, exports and uploads. Pass ARGS=--dry-run,
+## ARGS=--no-upload or ARGS=--allow-branch through to the script. Never run by CI.
+.PHONY: testflight testflight-check
+testflight:
+	scripts/testflight.sh $(ARGS)
+
+testflight-check:
+	scripts/testflight.sh --check $(ARGS)
+
 ## Build and install to the paired iPhone.
 ios-install: ios-build
 	xcrun devicectl device install app \
