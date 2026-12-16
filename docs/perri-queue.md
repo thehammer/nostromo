@@ -104,8 +104,9 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   pinned against a recorded response; the rule works with either.
 - A collaborator can make a GitHub-signed commit through the API with an
   arbitrary no-reply email, including another id with the bot's name. The
-  check can fail toward "held", never toward "ready": `ready` also needs a
-  GitHub-signed commit whose author login is dependabot's.
+  check can fail toward "held", never toward "ready": `ready` also needs every
+  commit to be GitHub-signed and its author to be dependabot by login (or, with
+  no login, by that real noreply address).
 - A PR approved at a known head can flicker into `needs_you` on a rate-limited
   poll (the head read failed, so the approval cannot be trusted to hide it).
   That is the accepted cost of showing anything doubtful; it returns to absent
