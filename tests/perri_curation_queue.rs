@@ -154,13 +154,19 @@ impl World {
             } else {
                 "completed"
             };
+            // "unknown": GitHub reports no check on the head at all.
+            let runs = if p["ci"] == "unknown" {
+                json!([])
+            } else {
+                json!([{
+                    "name": "build", "status": status, "conclusion": conclusion,
+                    "id": 1, "app": {"slug": "github-actions"}, "output": {}
+                }])
+            };
             Mock::given(method("GET"))
                 .and(path(format!("/repos/{REPO}/commits/{head}/check-runs")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "check_runs": [{
-                        "name": "build", "status": status, "conclusion": conclusion,
-                        "id": 1, "app": {"slug": "github-actions"}, "output": {}
-                    }]
+                    "check_runs": runs
                 })))
                 .mount(server)
                 .await;
@@ -599,21 +605,24 @@ async fn a_new_head_brings_w1_back_as_new_commits() {
 }
 
 #[tokio::test]
-async fn a_rebase_keeps_h1_held_and_a_new_to_version_is_judged_again() {
+async fn a_rebase_keeps_h1_held_and_a_new_target_version_is_flagged_then_judged_again() {
     let mut h = Harness::new().await;
-    h.poll().await;
+    // H1 is first held at 2.0.0 (its title and branch).
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
 
-    // A rebase: a new head, the same update.
+    // A rebase: a new head, the same target version.
     h.world.pr("H1")["head"] = json!("sha-h1-rebased");
     h.world.touch("H1");
     let r = h.poll().await;
     assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
 
-    // A newer major: still held, by the same rule.
+    // A newer major: still held, and the row says the target moved.
     h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 3.0.0");
+    h.world.pr("H1")["head_ref"] = json!("dependabot/npm_and_yarn/left-pad-3.0.0");
     h.world.pr("H1")["updated_at"] = json!("2026-12-15T13:00:00Z");
     let r = h.poll().await;
-    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
     assert_eq!(
         r.row("H1")
             .unwrap()
@@ -622,14 +631,82 @@ async fn a_rebase_keeps_h1_held_and_a_new_to_version_is_judged_again() {
             .unwrap()
             .to_version
             .as_deref(),
-        Some("3.0.0")
+        Some("3.0.0"),
+        "the new version is visible on the row"
     );
+
+    // The chip is remembered against the version the hold began at, so a later
+    // poll (and a rebase at 3.0.0) still shows it.
+    h.world.pr("H1")["head"] = json!("sha-h1-rebased-again");
+    h.world.pr("H1")["updated_at"] = json!("2026-12-15T13:30:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, NewTargetVersion)));
 
     // The bump is lowered to a patch: the rule is evaluated again.
     h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 1.4.4");
+    h.world.pr("H1")["head_ref"] = json!("dependabot/npm_and_yarn/left-pad-1.4.4");
     h.world.pr("H1")["updated_at"] = json!("2026-12-15T14:00:00Z");
     let r = h.poll().await;
     assert_eq!(r.placed("H1"), Some((BumpsReady, BumpReady)));
+}
+
+#[tokio::test]
+async fn leaving_held_forgets_the_version_the_hold_began_at() {
+    let mut h = Harness::new().await;
+    h.poll().await; // held at 2.0.0
+
+    // Lowered to a patch: ready, so no longer held.
+    h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 1.4.4");
+    h.world.pr("H1")["head_ref"] = json!("dependabot/npm_and_yarn/left-pad-1.4.4");
+    h.world.touch("H1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((BumpsReady, BumpReady)));
+
+    // A new major later is a new hold: it begins at 4.0.0, not at 2.0.0.
+    h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 4.0.0");
+    h.world.pr("H1")["head_ref"] = json!("dependabot/npm_and_yarn/left-pad-4.0.0");
+    h.world.pr("H1")["updated_at"] = json!("2026-12-15T15:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
+}
+
+#[tokio::test]
+async fn a_hold_whose_version_cannot_be_read_never_shows_a_version_change() {
+    let mut h = Harness::new().await;
+    h.poll().await; // H1 held at 2.0.0
+
+    // A pinned SHA instead of a version: cannot be compared.
+    h.world.pr("H1")["title"] = json!("Bump left-pad from 1.4.2 to 9f8e7d6");
+    h.world.pr("H1")["head_ref"] = json!("dependabot/github_actions/left-pad-9f8e7d6");
+    h.world.touch("H1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("H1"), Some((Held, HeldRuleActions)));
+}
+
+#[tokio::test]
+async fn a_dependabot_pr_whose_checks_cannot_be_read_is_shown_not_hidden_or_ready() {
+    let mut h = Harness::new().await;
+    h.world.pr("R1")["head"] = json!("sha-r1-nochecks");
+    h.world.pr("R1")["ci"] = json!("unknown");
+    h.world.touch("R1");
+    let r = h.poll().await;
+    assert_eq!(r.placed("R1"), Some((NeedsYou, FactsMissing)));
+    assert!(r.visible_ids().contains(&"R1".to_owned()));
+    assert!(
+        !r.row("R1")
+            .unwrap()
+            .dependabot
+            .as_ref()
+            .unwrap()
+            .batch_ready
+    );
+
+    // Once the checks report green it is a clean bump again.
+    h.world.pr("R1")["head"] = json!("sha-r1-green");
+    h.world.pr("R1")["ci"] = json!("success");
+    h.world.pr("R1")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("R1"), Some((BumpsReady, BumpReady)));
 }
 
 #[tokio::test]
@@ -798,6 +875,36 @@ async fn a_bot_commit_is_recognised_whether_github_gives_a_user_an_email_or_noth
         (
             "the bot's email on an unsigned commit",
             json!({"login": null, "email": bot_email, "signed_by_github": false}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "no user, the bot's bare noreply email, signed by GitHub",
+            json!({"login": null, "email": "dependabot[bot]@users.noreply.github.com",
+                   "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, the bot's real email in capitals",
+            json!({"login": null, "email": "49699333+Dependabot[bot]@Users.Noreply.GitHub.com",
+                   "signed_by_github": true}),
+            (BumpsReady, BumpReady),
+        ),
+        (
+            "no user, another account's noreply email that borrows the bot's name",
+            json!({"login": null, "email": "12345+dependabot[bot]@users.noreply.github.com",
+                   "signed_by_github": true}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "the same borrowed email together with the bot's name",
+            json!({"login": null, "email": "12345+dependabot[bot]@users.noreply.github.com",
+                   "name": "dependabot[bot]", "signed_by_github": true}),
+            (Held, HeldRuleOurCommits),
+        ),
+        (
+            "no user, a noreply email without the [bot] suffix",
+            json!({"login": null, "email": "dependabot@users.noreply.github.com",
+                   "signed_by_github": true}),
             (Held, HeldRuleOurCommits),
         ),
         (

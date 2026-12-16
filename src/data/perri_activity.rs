@@ -446,15 +446,15 @@ fn author_kind(a: &GqlGitActor) -> CommitKind {
     CommitKind::Unknown
 }
 
-/// `dependabot[bot]@users.noreply.github.com`, with or without GitHub's
-/// `<id>+` prefix.
+/// Dependabot's GitHub noreply address: its numeric id and name, or the bare
+/// name.  Any other id is somebody else's address (a collaborator can make a
+/// GitHub-signed commit with an arbitrary noreply email), so it is foreign.
 fn is_dependabot_email(email: &str) -> bool {
-    let email = email.to_ascii_lowercase();
-    let Some(local) = email.strip_suffix("@users.noreply.github.com") else {
-        return false;
-    };
-    let name = local.split_once('+').map_or(local, |(_, n)| n);
-    name == "dependabot[bot]" || name == "dependabot"
+    matches!(
+        email.to_ascii_lowercase().as_str(),
+        "49699333+dependabot[bot]@users.noreply.github.com"
+            | "dependabot[bot]@users.noreply.github.com"
+    )
 }
 
 fn actor_login(a: &GqlActor) -> String {

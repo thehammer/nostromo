@@ -236,3 +236,23 @@ fn every_enum_value_round_trips_through_snake_case() {
         "\"held_rule_our_commits\""
     );
 }
+
+#[test]
+fn the_new_target_version_reason_has_its_own_wire_word() {
+    assert_eq!(
+        serde_json::to_string(&QueueReason::NewTargetVersion).unwrap(),
+        "\"new_target_version\""
+    );
+    assert_eq!(
+        serde_json::from_str::<QueueReason>("\"new_target_version\"").unwrap(),
+        QueueReason::NewTargetVersion
+    );
+    // A held row carrying it survives a round trip through the frame.
+    let held = PrQueueItem {
+        bucket: "dependabot".into(),
+        ..row(121, QueueGroup::Held, QueueReason::NewTargetVersion)
+    };
+    let item: PrQueueItem = serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
+    assert_eq!(item.group, Some(QueueGroup::Held));
+    assert_eq!(item.reason, Some(QueueReason::NewTargetVersion));
+}

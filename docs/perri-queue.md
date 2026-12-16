@@ -12,8 +12,8 @@ manual states (defer, ignore, hold) are a later slice.
 | `needs_you` | The operator should look at it. | `queue` |
 | `bumps_ready` | A dependabot PR with green checks that no rule holds: safe to approve in a sweep. | `queue` |
 | `awaiting_author` | The operator reviewed it at its current head and said something; it is the author's turn. | `queue_hidden` |
-| `held` | A dependabot PR held on purpose, by rule. | `queue_hidden` |
-| `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. | `queue_hidden` |
+| `held` | A dependabot PR held on purpose, by rule (a changed target version shows as the reason `new_target_version`). | `queue_hidden` |
+| `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. Checks that could not be read are not red: that is `needs_you` (`facts_missing`). | `queue_hidden` |
 | `deferred`, `ignored` | Produced only by the manual states. | `queue_hidden` |
 
 A PR the operator approved at its current head (known, see rule 2) is in
@@ -33,13 +33,20 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    that was approved, with nothing re-surfaced: absent. "Known" means the facts
    were read at the PR's current `updated_at`, or the PR's own head is known
    and equals the reviewed one. An approval seen only through the reviews API,
-   or facts older than `updated_at` with an unknown head, hide nothing: the PR
-   is judged as if unreviewed-at-head and shown when GitHub lists it.
+   or facts older than `updated_at` with an unknown head, hide nothing. If the
+   PR's `updated_at` moved after the approval, the row is `needs_you` with the
+   reason `facts_missing` whether or not GitHub lists it (the reason is not
+   `new_commits`: nothing says a push happened). If `updated_at` has not moved
+   there was no push; the PR is then placed by the later rules (absent when
+   GitHub does not list it).
 3. A review request of the operator on a **human's** PR is `needs_you`
    (`review_requested` / `review_requested_again`), also over failing checks.
    A dependabot PR keeps step 4 first.
 4. Failing checks (any check run, the rolled-up state), or unfinished checks on
-   a dependabot PR: `ci_not_ready` (`checks_failing` / `checks_running`).
+   a dependabot PR: `ci_not_ready` (`checks_failing` / `checks_running`). Only
+   a KNOWN failing or pending state does this. A dependabot PR whose checks are
+   unknown (the read failed or is missing) is `needs_you` with `facts_missing`,
+   also when a review is requested or it was never reviewed.
 5. Dependabot (`dependabot` / `dependabot[bot]` only; other bots follow the
    human rules). A **hold** applies only when the rule matched on known facts:
    major (`0.x` minors count), GitHub Actions, a group update, or a commit by
@@ -47,8 +54,13 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `held_rule_actions`, `held_rule_unknown_update`, `held_rule_our_commits`).
    A hold survives rebases, pushes and the bot's own comments, also on a PR the
    operator reviewed; only a re-request of the operator (or of a team the rule
-   path's membership cache puts them in) or a mention lifts it. A new target
-   version is judged again by the rule itself. Known-clean patch and minor bumps
+   path's membership cache puts them in) or a mention lifts it. The daemon
+   records the target version (from the title, else the branch name; only a
+   numeric version counts) when a PR is first held. If a later poll sees a
+   different one, the rules judge the PR again and the row carries the reason
+   `new_target_version`, so the change is visible in the Held group (a major
+   to another major stays held, with the chip). The chip lasts until the PR
+   leaves `held`; an unreadable version never counts as a change. Known-clean patch and minor bumps
    are `bumps_ready`. Facts that could not be read (an empty or unrecognised
    branch name, a title or versions that do not parse, commit authors that
    cannot be identified, more than 100 commits) are **never held and never
@@ -84,11 +96,20 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   only when the PR's own head is known to be the approved one.
 - A dependabot PR is offered for approval only on known-clean facts. Commit
   authors are identified by the resolved login, else the commit's dependabot
-  no-reply email, and only a commit GitHub itself signed counts as the bot's;
+  no-reply email (only dependabot's real id, `49699333+dependabot[bot]@users.noreply.github.com`,
+  or the bare `dependabot[bot]@users.noreply.github.com`), and only a commit GitHub itself signed counts as the bot's;
   a person's login, email or name makes it foreign (held); the bot's name on
   its own, or nothing at all, makes the answer unknown (shown). The
   shape GitHub returns for a bot author (`user` is probably null) has not been
   pinned against a recorded response; the rule works with either.
+- A collaborator can make a GitHub-signed commit through the API with an
+  arbitrary no-reply email, including another id with the bot's name. The
+  check can fail toward "held", never toward "ready": `ready` also needs a
+  GitHub-signed commit whose author login is dependabot's.
+- A PR approved at a known head can flicker into `needs_you` on a rate-limited
+  poll (the head read failed, so the approval cannot be trusted to hide it).
+  That is the accepted cost of showing anything doubtful; it returns to absent
+  on the next successful read.
 - Every enum decodes an unknown word to `unknown`, which a client shows.
 
 ## What is read, and what it costs
@@ -126,8 +147,8 @@ and the reviewed head are stripped; lists are capped and counts bounded.
 
 ## Push timing
 
-A hidden row still counts for review pushes, which are keyed by the PR. A
-review request on a PR with failing checks used to be dropped, so it pushed
-nothing until the checks were green; it is now a hidden `ci_not_ready` row in
-the `requested` bucket, so it pushes when it first appears and counts in the
-badge while still red.
+Review pushes are keyed by the PR and read only the `requested` bucket. A
+review request on a human's PR with failing checks is a visible `needs_you`
+row in the `requested` bucket (the request beats red checks), so it pushes when
+it first appears and counts in the badge. A dependabot PR with failing checks
+is a hidden `ci_not_ready` row in the `dependabot` bucket and never pushes.

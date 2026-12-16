@@ -395,6 +395,10 @@ pub struct QueueCaches {
     pub activity_polls: u64,
     /// Candidates whose activity read keeps failing, and when to try again.
     pub activity_backoff: HashMap<(String, u64), ReadBackoff>,
+    /// The target version a dependabot PR had when it was first placed in
+    /// `held`; a later, different one shows as `new_target_version`.  Dropped
+    /// when the PR leaves `held` or the ledger.
+    pub hold_targets: HashMap<(String, u64), String>,
 }
 
 /// A PR whose activity read failed: skipped until the poll counter reaches
@@ -521,6 +525,9 @@ pub struct Candidate {
     /// The `updated_at` `activity` was read at; the cache key.  A new
     /// `updated_at` makes the facts stale.
     pub activity_updated_at: Option<String>,
+    /// The target version recorded when the PR was first held (see
+    /// [`QueueCaches::hold_targets`]); filled in at render time.
+    pub held_target: Option<String>,
 }
 
 impl Candidate {
@@ -586,6 +593,7 @@ impl Candidate {
                 rule_review: false,
                 activity: None,
                 activity_updated_at: None,
+                held_target: None,
             }
         })
     }
@@ -660,6 +668,7 @@ pub fn curate_candidate(c: &Candidate, me: &str, my_teams: &[String]) -> Option<
             coarse_author_responded,
             facts_stale: c.activity.is_some() && c.fresh_activity().is_none(),
             foreign_commits: c.foreign_commits(),
+            held_target: c.held_target.as_deref(),
         },
         me,
         my_teams,
@@ -800,6 +809,9 @@ pub fn render_with_suppression(
 ) -> Rendered {
     let now = unix_now_secs();
     let teams = caches.review_rules.my_team_ids(me);
+    for (key, c) in caches.candidates.iter_mut() {
+        c.held_target = caches.hold_targets.get(key).cloned();
+    }
     let mut store = suppress.lock().unwrap();
     if store.prune(now) {
         store.save();
@@ -823,6 +835,7 @@ pub fn render_with_suppression(
         now,
         &caches.ticket_scope,
     );
+    record_hold_targets(caches, me, &teams);
     let revision = caches
         .revision
         .observe(visible.iter().chain(&hidden), &counts);
@@ -830,6 +843,27 @@ pub fn render_with_suppression(
         visible,
         hidden,
         curation: QueueCuration { revision, counts },
+    }
+}
+
+/// Remember the target version of each PR now in `held` (the first one seen
+/// stays), and forget the PRs that are not held or are gone.
+fn record_hold_targets(caches: &mut QueueCaches, me: &str, teams: &[String]) {
+    let mut held: HashMap<(String, u64), Option<String>> = HashMap::new();
+    for (key, c) in &caches.candidates {
+        let is_held = curate_candidate(c, me, teams).is_some_and(|k| k.group == QueueGroup::Held);
+        if is_held {
+            held.insert(
+                key.clone(),
+                dependabot::target_version(&c.title, &c.head_ref),
+            );
+        }
+    }
+    caches.hold_targets.retain(|key, _| held.contains_key(key));
+    for (key, version) in held {
+        if let Some(version) = version {
+            caches.hold_targets.entry(key).or_insert(version);
+        }
     }
 }
 

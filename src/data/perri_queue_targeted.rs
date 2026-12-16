@@ -829,6 +829,7 @@ pub(crate) fn upsert_from_probe(
             rule_review,
             activity,
             activity_updated_at,
+            held_target: None,
         },
     );
 

@@ -2374,10 +2374,14 @@ fn the_metadata_shape_check_rejects_a_perri_frame_with_an_activity_fact_set() {
 // ── the curated groups: closed words pass, text does not ─────────────────────
 
 fn curated_frame() -> ServerMsg {
+    curated_frame_with_reason("held_rule_major")
+}
+
+fn curated_frame_with_reason(reason: &str) -> ServerMsg {
     let row = |n: u64| {
         json!({"repo": "example-org/app", "number": n, "bucket": "dependabot",
                "title": mk("title"), "author": mk("author"), "url": mk("url"),
-               "head_sha": mk("sha"), "group": "held", "reason": "held_rule_major",
+               "head_sha": mk("sha"), "group": "held", "reason": reason,
                "also_reviewed": "reviewed", "my_last_verdict": "commented",
                "my_last_reviewed_head": mk("reviewed_head"),
                "dependabot": {"update_type": "major", "ecosystem": "npm",
@@ -2414,6 +2418,18 @@ fn work_egress_keeps_the_closed_curation_words_and_strips_the_text() {
             assert!(d.get(gone).is_none(), "{list}: {gone} left the host");
         }
         assert!(row.get("my_last_reviewed_head").is_none(), "{list}");
+    }
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+}
+
+#[test]
+fn work_egress_keeps_the_new_target_version_reason_word() {
+    let out =
+        redact_for_uplink_metadata(curated_frame_with_reason("new_target_version"), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    for list in ["queue", "queue_hidden"] {
+        assert_eq!(v[list][0]["reason"], "new_target_version", "{list}: {v}");
+        assert_eq!(v[list][0]["group"], "held", "{list}");
     }
     assert!(is_uplink_metadata_shape(&out), "{v}");
 }

@@ -52,6 +52,8 @@ pub enum QueueReason {
     HeldRuleActions,
     HeldRuleOurCommits,
     HeldRuleUnknownUpdate,
+    /// A held PR's target version differs from the one it was held at.
+    NewTargetVersion,
     ChecksFailing,
     ChecksRunning,
     /// A fact the rules need could not be read: shown, never held or offered.

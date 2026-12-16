@@ -27,6 +27,7 @@ fn base<'a>() -> CandidateFacts<'a> {
         coarse_author_responded: false,
         facts_stale: false,
         foreign_commits: None,
+        held_target: None,
     }
 }
 
@@ -297,17 +298,22 @@ fn unfinished_checks_hold_only_a_dependabot_pr() {
         head_ref: "dependabot/npm_and_yarn/left-pad-1.0.1",
         ci_state: CiState::Pending,
         foreign_commits: Some(false),
+        held_target: None,
         ..base()
     };
     assert_eq!(
         verdict(&bot),
         Some((QueueGroup::CiNotReady, QueueReason::ChecksRunning))
     );
+    // An unreadable CI state is not evidence of unfinished checks: shown.
     let unknown = CandidateFacts {
         ci_state: CiState::Unknown,
         ..bot.clone()
     };
-    assert_eq!(verdict(&unknown).unwrap().0, QueueGroup::CiNotReady);
+    assert_eq!(
+        verdict(&unknown),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing))
+    );
 }
 
 fn bot<'a>(title: &'a str, head_ref: &'a str, foreign: Option<bool>) -> CandidateFacts<'a> {
@@ -316,6 +322,7 @@ fn bot<'a>(title: &'a str, head_ref: &'a str, foreign: Option<bool>) -> Candidat
         title,
         head_ref,
         foreign_commits: foreign,
+        held_target: None,
         ..base()
     }
 }
@@ -497,14 +504,15 @@ fn an_approval_hides_only_when_the_head_is_known() {
     };
     assert_eq!(verdict(&f), None, "head unknown, facts fresh");
 
-    // Stale facts, head unknown: the PR may have moved since.
+    // Stale facts, head unknown: the PR may have moved since.  It is shown, but
+    // no push is known, so the row does not claim "new commits".
     let f = CandidateFacts {
         head_sha: "",
         ..stale(&approved)
     };
     assert_eq!(
         verdict(&f),
-        Some((QueueGroup::NeedsYou, QueueReason::NewCommits)),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing)),
         "stale facts and an unknown head"
     );
 
@@ -538,8 +546,23 @@ fn an_approval_known_only_from_the_reviews_api_is_not_trusted_to_hide() {
         head_sha: HEAD,
         ..f
     };
-    assert_eq!(verdict(&f).map(|v| v.0), Some(QueueGroup::NeedsYou));
-    // Not listed by GitHub: it was approved, nothing asks for it.
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing)),
+        "shown, and no push is claimed: the reviewed head is unknown"
+    );
+    // Not listed by GitHub, `updated_at` moved since the approval: the head is
+    // unknown, a push may have happened, so it is shown without a claim.
+    let moved = CandidateFacts {
+        listed: false,
+        coarse_author_responded: true,
+        ..f.clone()
+    };
+    assert_eq!(
+        verdict(&moved),
+        Some((QueueGroup::NeedsYou, QueueReason::FactsMissing))
+    );
+    // `updated_at` has not moved: there was no push, nothing asks for it.
     let f = CandidateFacts { listed: false, ..f };
     assert_eq!(verdict(&f), None);
 }
@@ -720,4 +743,447 @@ fn an_unknown_author_is_not_a_bot_and_is_shown() {
 fn curate_returns_a_plain_value() {
     let c: Curated = curate(&base(), ME, &[]).unwrap();
     assert_eq!(c.also_reviewed, AlsoReviewed::None);
+}
+
+// ── A doubtful approval is shown, and says so ────────────────────────────────
+
+const NEEDS_YOU_FACTS_MISSING: Option<(QueueGroup, QueueReason)> =
+    Some((QueueGroup::NeedsYou, QueueReason::FactsMissing));
+
+#[test]
+fn a_stale_approval_with_an_unknown_head_is_shown_as_facts_missing_once_the_pr_moved() {
+    // The facts are older than the PR and the PR's own head was not read: the
+    // approved head cannot be compared with the current one.
+    let equal_but_stale = reviewed(MyLastVerdict::Approved, HEAD);
+    let mut head_unknown = reviewed(MyLastVerdict::Approved, HEAD);
+    head_unknown.head_oid = String::new();
+
+    for listed in [false, true] {
+        for (label, a) in [
+            ("stale facts, same head on record", &equal_but_stale),
+            ("stale facts, no head on record", &head_unknown),
+        ] {
+            let moved = CandidateFacts {
+                listed,
+                head_sha: "",
+                coarse_author_responded: true,
+                ..stale(a)
+            };
+            assert_eq!(
+                verdict(&moved),
+                NEEDS_YOU_FACTS_MISSING,
+                "{label}, listed {listed}: updated_at moved after the approval"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stale_approval_with_an_unknown_head_and_no_movement_is_unchanged() {
+    let a = reviewed(MyLastVerdict::Approved, HEAD);
+    // Not listed and `updated_at` has not moved: there was no push.
+    let f = CandidateFacts {
+        listed: false,
+        head_sha: "",
+        coarse_author_responded: false,
+        ..stale(&a)
+    };
+    assert_eq!(verdict(&f), None);
+    // Listed: shown, but as missing facts, never as new commits.
+    let f = CandidateFacts { listed: true, ..f };
+    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING);
+}
+
+#[test]
+fn a_stale_approval_with_a_known_head_is_judged_by_that_head_not_by_updated_at() {
+    let a = reviewed(MyLastVerdict::Approved, HEAD);
+    for listed in [false, true] {
+        // Known and the approved one: still hidden, whatever moved.
+        let same = CandidateFacts {
+            listed,
+            coarse_author_responded: true,
+            ..stale(&a)
+        };
+        assert_eq!(verdict(&same), None, "listed {listed}");
+        // Known and different: a push, and the row says so.
+        let pushed = CandidateFacts {
+            listed,
+            head_sha: "sha-moved",
+            coarse_author_responded: true,
+            ..stale(&a)
+        };
+        assert_eq!(
+            verdict(&pushed),
+            Some((QueueGroup::NeedsYou, QueueReason::NewCommits)),
+            "listed {listed}"
+        );
+    }
+}
+
+#[test]
+fn a_stale_approval_with_a_resurface_event_names_that_event_not_missing_facts() {
+    let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+    a.mentioned_me = true;
+    let f = CandidateFacts {
+        listed: false,
+        head_sha: "",
+        coarse_author_responded: true,
+        ..stale(&a)
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::MentionedYou))
+    );
+}
+
+#[test]
+fn an_approval_known_only_from_the_reviews_api_is_shown_once_the_pr_moved() {
+    let api_only = |listed: bool, head_sha: &'static str, moved: bool| CandidateFacts {
+        my_review: Some(("APPROVED", Some("2026-12-14T10:00:00Z"))),
+        activity: None,
+        listed,
+        head_sha,
+        coarse_author_responded: moved,
+        ..base()
+    };
+    for head_sha in ["", HEAD] {
+        // `updated_at` moved after the approval: a push may have happened.
+        for listed in [false, true] {
+            assert_eq!(
+                verdict(&api_only(listed, head_sha, true)),
+                NEEDS_YOU_FACTS_MISSING,
+                "listed {listed}, head {head_sha:?}"
+            );
+        }
+        // Not moved and not listed: nothing asks for it.
+        assert_eq!(verdict(&api_only(false, head_sha, false)), None);
+        // Not moved but GitHub lists it: shown, with no push claimed.
+        assert_eq!(
+            verdict(&api_only(true, head_sha, false)),
+            NEEDS_YOU_FACTS_MISSING
+        );
+    }
+}
+
+// ── A dependabot PR whose checks cannot be read ──────────────────────────────
+
+fn clean_patch<'a>() -> CandidateFacts<'a> {
+    bot(
+        "Bump x from 1.2.3 to 1.2.4",
+        "dependabot/npm_and_yarn/x-1.2.4",
+        Some(false),
+    )
+}
+
+#[test]
+fn a_dependabot_pr_with_unreadable_checks_is_shown_never_hidden_or_ready() {
+    let commented = reviewed(MyLastVerdict::Commented, HEAD);
+    let cases = [
+        ("never reviewed", None, false),
+        ("never reviewed, review requested", None, true),
+        ("reviewed", Some(&commented), false),
+        ("reviewed, re-requested", Some(&commented), true),
+    ];
+    for (label, activity, requested) in cases {
+        let f = CandidateFacts {
+            ci_state: CiState::Unknown,
+            activity,
+            requested,
+            ..clean_patch()
+        };
+        assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "{label}");
+    }
+}
+
+#[test]
+fn unreadable_checks_on_a_dependabot_pr_still_yield_to_an_approval_at_this_head() {
+    let approved = reviewed(MyLastVerdict::Approved, HEAD);
+    let f = CandidateFacts {
+        ci_state: CiState::Unknown,
+        activity: Some(&approved),
+        ..clean_patch()
+    };
+    assert_eq!(verdict(&f), None);
+}
+
+#[test]
+fn known_unfinished_or_failing_checks_on_a_dependabot_pr_stay_not_ready() {
+    let commented = reviewed(MyLastVerdict::Commented, HEAD);
+    for (ci_state, reason) in [
+        (CiState::Pending, QueueReason::ChecksRunning),
+        (CiState::Failure, QueueReason::ChecksFailing),
+    ] {
+        for (label, activity, requested) in [
+            ("never reviewed", None, false),
+            ("requested", None, true),
+            ("reviewed", Some(&commented), false),
+        ] {
+            let f = CandidateFacts {
+                ci_state,
+                activity,
+                requested,
+                ..clean_patch()
+            };
+            assert_eq!(
+                verdict(&f),
+                Some((QueueGroup::CiNotReady, reason)),
+                "{ci_state:?}, {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unreadable_checks_do_not_hide_a_human_pr() {
+    let f = CandidateFacts {
+        ci_state: CiState::Unknown,
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewPr))
+    );
+}
+
+// ── A held bump that moves to another version is judged again ────────────────
+
+fn held_at<'a>(
+    title: &'a str,
+    head_ref: &'a str,
+    foreign: Option<bool>,
+    held_target: Option<&'a str>,
+) -> CandidateFacts<'a> {
+    CandidateFacts {
+        held_target,
+        ..bot(title, head_ref, foreign)
+    }
+}
+
+const PKG_5: (&str, &str) = (
+    "Bump pkg from 3.0.0 to 5.0.0",
+    "dependabot/npm_and_yarn/pkg-5.0.0",
+);
+
+#[test]
+fn a_held_major_that_moves_to_another_version_stays_held_and_shows_the_change() {
+    let f = held_at(PKG_5.0, PKG_5.1, Some(false), Some("4.0.0"));
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion))
+    );
+}
+
+#[test]
+fn a_bump_held_for_our_commits_at_a_minor_and_then_a_major_shows_the_change() {
+    // First seen: a minor bump with a person's commit on it.
+    let first = held_at(
+        "Bump pkg from 1.0.0 to 1.1.0",
+        "dependabot/npm_and_yarn/pkg-1.1.0",
+        Some(true),
+        None,
+    );
+    assert_eq!(
+        verdict(&first),
+        Some((QueueGroup::Held, QueueReason::HeldRuleOurCommits))
+    );
+    // Dependabot then moves it to a major.
+    let later = held_at(
+        "Bump pkg from 1.0.0 to 2.0.0",
+        "dependabot/npm_and_yarn/pkg-2.0.0",
+        Some(true),
+        Some("1.1.0"),
+    );
+    assert_eq!(
+        verdict(&later),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion))
+    );
+}
+
+#[test]
+fn an_actions_bump_held_at_one_version_and_moved_to_another_shows_the_change() {
+    let f = held_at(
+        "Bump actions/checkout from v3.1.0 to v3.2.0",
+        "dependabot/github_actions/actions/checkout-3.2.0",
+        Some(false),
+        Some("3.1.5"),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion))
+    );
+}
+
+#[test]
+fn the_version_is_read_from_the_branch_when_the_title_has_none() {
+    let f = held_at(
+        "Update actions/checkout",
+        "dependabot/github_actions/actions/checkout-4.0.0",
+        Some(false),
+        Some("3.9.0"),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion))
+    );
+    let same = CandidateFacts {
+        held_target: Some("4.0.0"),
+        ..f
+    };
+    assert_eq!(
+        verdict(&same),
+        Some((QueueGroup::Held, QueueReason::HeldRuleActions))
+    );
+}
+
+#[test]
+fn a_rebase_at_the_same_version_keeps_the_normal_hold_reason() {
+    let cases = [
+        (
+            "major",
+            held_at(PKG_5.0, PKG_5.1, Some(false), Some("5.0.0")),
+            QueueReason::HeldRuleMajor,
+        ),
+        (
+            "major, tag written with a v",
+            held_at(
+                "Bump a/b from v3 to v5",
+                "dependabot/github_actions/a/b-5",
+                Some(false),
+                Some("5"),
+            ),
+            QueueReason::HeldRuleMajor,
+        ),
+        (
+            "our commits",
+            held_at(
+                "Bump pkg from 1.0.0 to 1.1.0",
+                "dependabot/npm_and_yarn/pkg-1.1.0",
+                Some(true),
+                Some("1.1.0"),
+            ),
+            QueueReason::HeldRuleOurCommits,
+        ),
+        (
+            "actions",
+            held_at(
+                "Bump actions/checkout from v3.1.0 to v3.2.0",
+                "dependabot/github_actions/actions/checkout-3.2.0",
+                Some(false),
+                Some("3.2.0"),
+            ),
+            QueueReason::HeldRuleActions,
+        ),
+    ];
+    for (label, f, reason) in cases {
+        assert_eq!(verdict(&f), Some((QueueGroup::Held, reason)), "{label}");
+    }
+}
+
+#[test]
+fn a_held_bump_with_no_recorded_version_has_its_normal_reason() {
+    let f = held_at(PKG_5.0, PKG_5.1, Some(false), None);
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::HeldRuleMajor))
+    );
+}
+
+#[test]
+fn a_version_that_cannot_be_read_never_counts_as_a_change() {
+    let cases = [
+        (
+            "a pinned SHA in the title",
+            "Bump a/b from 3.1.0 to 9f8e7d6",
+            "dependabot/github_actions/a/b-9f8e7d6",
+            QueueReason::HeldRuleActions,
+        ),
+        (
+            "a SHA only in the branch",
+            "Update a/b",
+            "dependabot/github_actions/a/b-9f8e7d6",
+            QueueReason::HeldRuleActions,
+        ),
+        (
+            "a group update",
+            "Bump the npm_and_yarn group across 1 directory with 3 updates",
+            "dependabot/npm_and_yarn/multi-5.0.0",
+            QueueReason::HeldRuleUnknownUpdate,
+        ),
+        (
+            "a group update with a hash",
+            "Bump the group with 3 updates",
+            "dependabot/npm_and_yarn/multi-abc123",
+            QueueReason::HeldRuleUnknownUpdate,
+        ),
+    ];
+    for (label, title, head_ref, reason) in cases {
+        let f = held_at(title, head_ref, Some(false), Some("4.0.0"));
+        assert_eq!(verdict(&f), Some((QueueGroup::Held, reason)), "{label}");
+    }
+}
+
+#[test]
+fn a_version_change_shows_on_a_held_pr_i_reviewed_and_a_request_still_lifts_it() {
+    let commented = reviewed(MyLastVerdict::Commented, HEAD);
+    let f = CandidateFacts {
+        activity: Some(&commented),
+        ..held_at(PKG_5.0, PKG_5.1, Some(false), Some("4.0.0"))
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::Held, QueueReason::NewTargetVersion)),
+        "reviewed at this head, version moved: still held, with the chip"
+    );
+    let same = CandidateFacts {
+        held_target: Some("5.0.0"),
+        ..f.clone()
+    };
+    assert_eq!(
+        verdict(&same),
+        Some((QueueGroup::Held, QueueReason::HeldRuleMajor)),
+        "reviewed at this head, same version"
+    );
+    let asked = CandidateFacts {
+        requested: true,
+        ..f.clone()
+    };
+    assert_eq!(
+        verdict(&asked),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain)),
+        "a request lifts the hold whatever the version"
+    );
+    let mut mentioned = commented.clone();
+    mentioned.mentioned_me = true;
+    let f = CandidateFacts {
+        activity: Some(&mentioned),
+        ..f
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::MentionedYou))
+    );
+}
+
+#[test]
+fn a_recorded_version_does_not_matter_once_the_bump_is_no_longer_held() {
+    // Lowered to a clean patch: judged again, ready, no chip.
+    let f = held_at(
+        "Bump x from 1.4.2 to 1.4.4",
+        "dependabot/npm_and_yarn/x-1.4.4",
+        Some(false),
+        Some("2.0.0"),
+    );
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::BumpsReady, QueueReason::BumpReady))
+    );
+    // A human's PR has no target version.
+    let f = CandidateFacts {
+        held_target: Some("2.0.0"),
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewPr))
+    );
 }

@@ -91,6 +91,25 @@ pub fn update_type(from: &str, to: &str) -> Option<UpdateType> {
     })
 }
 
+/// The version a dependabot PR moves to, for noticing that it moved again.
+/// From the title (`… to <version>`), else the last segment of the branch
+/// (`dependabot/<ecosystem>/<package>-<version>`).  Only a numeric version
+/// counts: a group's hash, a pinned SHA or anything unreadable is `None`,
+/// which never counts as a change.  A leading `v` is dropped.
+pub fn target_version(title: &str, head_ref: &str) -> Option<String> {
+    let numeric =
+        |v: &str| components(v).map(|_| v.trim().trim_start_matches(['v', 'V']).to_owned());
+    if let Some((_, _, to)) = parse_title(title) {
+        return numeric(&to);
+    }
+    if is_group_title(title) {
+        return None;
+    }
+    let last = head_ref.strip_prefix("dependabot/")?.rsplit('/').next()?;
+    let version = last.rsplit_once('-')?.1;
+    numeric(version)
+}
+
 /// The facts for a dependabot PR.  `foreign` is whether a commit by someone
 /// other than dependabot is on the branch (`None` when unknown).  `batch_ready`
 /// is left `false`: it is set once the rules have placed the row.

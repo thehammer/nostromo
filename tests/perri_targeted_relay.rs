@@ -251,6 +251,7 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         rule_review: false,
         activity: None,
         activity_updated_at: None,
+        held_target: None,
     }
 }
 

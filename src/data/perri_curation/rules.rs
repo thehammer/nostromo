@@ -9,13 +9,16 @@
 //! 1. Closed, merged, draft, or the operator's own PR: absent.
 //! 2. My newest verdict is an approval and the PR is *known* to be at the head
 //!    I approved (fresh facts, or a known head equal to the reviewed one) with
-//!    nothing re-surfaced: absent.  A doubtful head shows the row.
+//!    nothing re-surfaced: absent.  A doubtful head shows the row
+//!    (`facts_missing`) when `updated_at` moved since the approval.
 //! 3. A review request of me on a human's PR: `needs_you`, over failing checks.
 //! 4. Failing checks (any PR), or unfinished checks on a dependabot PR:
-//!    `ci_not_ready`.
+//!    `ci_not_ready`.  A dependabot PR whose checks are unknown is `needs_you`
+//!    (`facts_missing`).
 //! 5. Dependabot: a **hold** (major, GitHub Actions, our commits, a group
 //!    update) applies only on known facts and survives rebases and the bot's
-//!    own comments; only a re-request or a mention lifts it.
+//!    own comments; only a re-request or a mention lifts it.  A new target
+//!    version re-judges the PR and shows the change as the chip.
 //!    Known-clean: `bumps_ready`.  Facts that cannot be read: `needs_you`
 //!    (`facts_missing`), never held and never ready.
 //! 6. A **re-surface event** since my last review (new head, author replied,
@@ -70,6 +73,9 @@ pub struct CandidateFacts<'a> {
     /// current head, and the commit authors were identifiable: anything but a
     /// known answer shows the row as `facts_missing`.
     pub foreign_commits: Option<bool>,
+    /// The target version this PR had when it was first placed in `held`
+    /// (kept by the daemon, per PR).  `None` when nothing was recorded.
+    pub held_target: Option<&'a str>,
 }
 
 /// The outcome plus what the render needs beside it.
@@ -130,6 +136,18 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
     if verdict == MyLastVerdict::Approved && resurface.is_none() && !new_head && head_known_same {
         return None;
     }
+    // Approved, but the head is not known to be the one I approved, and the PR
+    // changed since: a push may be hiding behind a failed read.  Shown, and the
+    // reason is not claimed (the head is unknown).  If `updated_at` has not
+    // moved there was no push, and the PR stays as the later rules place it.
+    let approval_doubtful = verdict == MyLastVerdict::Approved
+        && resurface.is_none()
+        && !new_head
+        && !head_known_same
+        && f.coarse_author_responded;
+    if approval_doubtful {
+        return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
+    }
 
     let is_dependabot = dependabot::is_dependabot(f.author);
 
@@ -143,10 +161,14 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         return Some(needs_you(reason, also_reviewed));
     }
 
-    // 4. Checks.
+    // 4. Checks.  A failed or missing CI read is not evidence of red checks:
+    // only a KNOWN failure or pending state hides a row.
+    if is_dependabot && f.ci_state == CiState::Unknown {
+        return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
+    }
     let ci_not_ready = match f.ci_state {
         CiState::Failure => Some(QueueReason::ChecksFailing),
-        CiState::Pending | CiState::Unknown if is_dependabot => Some(QueueReason::ChecksRunning),
+        CiState::Pending if is_dependabot => Some(QueueReason::ChecksRunning),
         _ => None,
     };
     if let Some(reason) = ci_not_ready {
@@ -170,6 +192,18 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
                         return Some(needs_you(lift, also_reviewed));
                     }
                 }
+                // A different target version than the one the hold began at is
+                // judged again (the verdict above is that judgement) and the
+                // change is shown as the chip.
+                let version_moved = matches!(
+                    (f.held_target, dependabot::target_version(f.title, f.head_ref)),
+                    (Some(was), Some(now)) if was != now
+                );
+                let reason = if version_moved {
+                    QueueReason::NewTargetVersion
+                } else {
+                    reason
+                };
                 return Some(Curated {
                     group: QueueGroup::Held,
                     reason,
@@ -234,7 +268,10 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
         return Some(needs_you(QueueReason::ReviewRequested, also_reviewed));
     }
     if f.listed {
-        let reason = if reviewed {
+        let reason = if verdict == MyLastVerdict::Approved {
+            // Reached only with an unknown head: no push is known.
+            QueueReason::FactsMissing
+        } else if reviewed {
             QueueReason::NewCommits
         } else {
             QueueReason::NewPr
@@ -325,8 +362,9 @@ pub fn bump_verdict(d: &DependabotFacts, group: bool) -> Bump {
 
 /// What lifts a hold on a PR I reviewed: a request of me (or my team) or a
 /// mention.  Not a push, a rebase or the bot's own comment: a dependabot PR has
-/// no human author to reply, and a new target version is judged again by the
-/// rule itself.
+/// no human author to reply.  A new target version does not move the row out
+/// of `held` either: the rules judge it again and the row says so
+/// (`new_target_version`).
 fn hold_lift_reason(
     f: &CandidateFacts<'_>,
     act: Option<&ActivityFacts>,
