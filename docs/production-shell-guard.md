@@ -38,140 +38,134 @@ U-B, default yes).
 `aws ecs describe-*` and `list-*`, tmux input to a local pane, and files that only *mention*
 these commands (a `Write` or `Edit` isn't a command field).
 
-### Commands that merely mention a marker (the per-word exemption)
+### Commands that merely mention a marker (the narrow exemption)
 
-`git commit -m "fix ecs_connect"`, `grep -rn ecs_connect docs`, `command -v session-manager-plugin`,
-`echo "tmux send-keys is how the guard works"` and a here-doc written to `notes.md` are data, not
-remote shells. The guard decides by **what a command runs, not by the words it mentions**: a marker
-that sits only in *data words* is blanked out, and every rule above then runs on what is left. A
-false positive costs a rewritten command, a hole costs a production shell, so the exemption is
-strict and it only ever *removes* text that cannot run. It never loosens a word that runs.
+`command -v session-manager-plugin`, `grep -rn ecs_connect docs | head`, `git commit -m "fix ecs_connect"`
+and a note written with a quoted here-doc are not remote shells, and the text scans would block
+them. A false positive costs a rewritten command, a hole costs a production shell, so the exemption
+is as narrow as it can be made and **it is not a data-flow analysis**. An earlier design blanked a
+marker word "when it is data" in text that also held other commands, and had to list every way a
+later command could read the word back (a file, git's stored messages, `$_`, a variable, a runner's
+argument, an assignment value that a tool runs). That list is open-ended and each review round found
+more; the design is gone. Now a text that holds a marker word is allowed only when **no second
+command that can run exists in it**, so nothing can be read back. To mention a trigger word, **run
+one command at a time**.
 
-The analysis is in `src/approvals/inert.rs` (`data_word_spans`). When the scans find a marker, it
-asks whether every word that holds one is a data word. If so, those words are replaced with `x`
-and the whole guard (every text scan, and the tmux rules) runs again on the result. A marker split
-across a data word and a word that is not data (`echo ecs_; connect`) is judged by the part that
-runs. If a marker is still found in what is left, that is the verdict. If anything below does not
-hold, there is no per-word exemption and the text is judged whole, as it always was.
+The code is `src/approvals/narrow.rs` and `src/approvals/inert.rs`. Two exemptions apply, in this
+order, to a text that is not blocked by the checks in "Newly blocked":
 
-**Data programs.** A word is data when it is a plain argument of one of these, called by bare name
-(no path, no expansion, no assignment before it, not inside a `-c` / `eval` payload), and every
-flag it has is on that program's list (any other flag, and every abbreviation of a long flag, is
-rejected; `--` ends the flags):
+1. **The old all-read-only rule** (`inert.rs`, as before this work, with one addition): every simple
+   command in the text is a data program called by bare name with only the flags on its list (`git
+   commit`/`log`/`add`/`status`/`diff`/`show`/`tag`/`notes`/`grep`, `grep`, `rg`, `ag`, `sort`, `uniq`,
+   `ls`, `echo`, `printf`, `cat`, `tee`, `wc`, `head`, `tail`, `cd`, `pwd`, `true`, `false`, `test`, `[`,
+   `gh pr create|comment`), every argument is a plain literal (no `$`, backtick, `<(`, `>(`, unquoted
+   brace or glob) and a quoted here-doc body is data. Several such commands may be joined with `;`
+   or `&&` because none of them can run what it is given. New: a file written by an exempt command
+   must be a **note** (see the write-path rules below), and a text that writes a file and runs `git`
+   or `gh` is never exempt (hooks, config and aliases load from disk).
+2. **The narrow rule** (`narrow.rs`): the text is, in its entirety, **one pipeline** (stages joined
+   only by `|`; they run in separate subshells, so `$_`, variables and `cd` do not carry between
+   them) or **one simple command**, and **every stage is one of the programs below, called by bare
+   name with only literal words**. Or it is **one note** written with `cat > PATH <<'DELIM'`.
 
-| Program | Allowed flags (everything else makes the command not a data program) |
+The narrow rule refuses, and the text keeps the verdict it had before (a marker blocks):
+
+- any second command: `;`, `&&`, `||`, `&`, a newline between commands, a subshell, a group, a
+  function, `$(…)`, backticks, `<(…)`, `>(…)`, a leading assignment, `|&`;
+- any redirect but `2>&1`, `>/dev/null`, `2>/dev/null`, `1>/dev/null`, `&>/dev/null`, `</dev/null`
+  (a note's redirect is the one exception, below);
+- any word that is not literal: `$`, a backtick or a backslash in double quotes or outside quotes,
+  `!` anywhere (history expansion), an unquoted glob (`* ? [ ]`), brace, `#`, `(`, `)`, `;`, a leading
+  `=` (zsh `=cmd`), a `~` that is not a plain leading `~/`, `/dev/tcp`, `/dev/udp`, `/dev/fd`,
+  `/proc/`; an unterminated quote; a here-string, an unquoted here-doc delimiter, a process
+  substitution;
+- text with a look-alike character (zero-width, bidi, U+2028, a fullwidth `；` `｜` `＆`), any control
+  character but tab and newline, or longer than 256 KiB.
+
+The text is read by a small lexer in `narrow.rs`, not by the guard's shell tokenizer. It accepts only
+characters that mean the same in every shell, so a text the tokenizer reads differently from the
+shell cannot make this rule disagree with the shell.
+
+**The allowlist.** Each program only reads its arguments and prints. For each, the flags that make it
+run another program, write a file, follow a stream or read a config are refused (the text then falls
+back to the old verdict):
+
+| Program | Why it is safe | Refused |
+|---|---|---|
+| `command -v` / `-V`, `type`, `which`, `whereis` | lookups: they say where a name is and run nothing | `command` without `-v`/`-V` (it runs its argument), `command -p`; flags outside `type -a -t -p -P -f`, `which -a -s`, `whereis -b -m -s -u` |
+| `echo`, `printf` | print their arguments | a `printf` whose first argument is an option (`printf -v` assigns a variable and evaluates its subscript) |
+| `grep`, `egrep`, `fgrep` | search | every flag not on the list in `inert.rs` (so `-f`) |
+| `rg` | search | `--pre`, `--pre-glob`, `-z` / `--search-zip`, `--hostname-bin`, `--config-path`, `--type-add`, anything not on the list |
+| `ag`, `ack` | search | every long flag (`--pager`, `--exec`); only `-n -i -l -w -Q` |
+| `head`, `tail`, `wc`, `cut`, `tr`, `nl`, `uniq`, `ls`, `stat`, `readlink`, `realpath`, `basename`, `dirname`, `pwd` | print a part of, or a fact about, their input | `tail -f` / `-F` / `--follow`; long flags; `uniq` with two operands (the second is written) |
+| `sort` | sorts | `-o` / `--output`, `--compress-program`, `-T`, `--files0-from` |
+| `cat` | reads files | any redirect (only the note form writes), unlisted flags |
+| `file` | reads files | `-z`, `-Z` (look inside compressed files), `-C` (writes a magic database), `-m` |
+| `date` | prints the time | `-s`, `-S` and a bare `MMDDhhmm…` operand (they set the clock): only `+FORMAT` operands |
+| `diff` | compares files | `-l` (runs `pr`), `--paginate`, `--to-file`, any long flag |
+| `sed` | `sed -n '<address>p'` only: `-n`, optionally `-E` / `-r`, and a script of one `p` or `P` command with an optional number, `$` or `/pattern/` address or range | `e`, `w`, `W`, `r`, `s///e`, `s///w`, `-i`, `-e`, `-f`, `-s`, any other script |
+| `find` | a listing: starting points, then `-name -iname -path -ipath -type -maxdepth -mindepth -size -mtime -mmin -newer -print -empty` | `-exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint`, `-fls`, `-fprintf` (anywhere in the arguments), any other test or option |
+
+Not allowed, so a text that holds a marker beside one keeps the old verdict: `awk`, `xargs`, `env`,
+`git`, `gh`, `tee`, `python*`, `perl`, `ruby`, `node`, `sh`/`bash`/`zsh`, `ssh`, `tmux`, `sudo` and
+every program not listed. (The old all-read-only rule above still allows `git commit -m "…"` and
+`gh pr create` as before.)
+
+**The note.** `cat > PATH <<'DELIM'` (or `>>`; the redirect may come before or after the here-doc),
+where the delimiter is **quoted** (`'EOF'` or `"EOF"`: the body is data and cannot expand). The body
+runs up to the **first** line that is exactly the delimiter, and only blank lines may follow it.
+`<<-`, an unquoted delimiter and a second command all refuse. The path is a plain literal (letters,
+digits, `_ - . /`, optionally starting `~/`) whose name ends in `.md`, `.markdown`, `.txt`, `.rst` or
+`.adoc`, with:
+
+- no `..`, no `~user`, nothing starting `-`, no quoted or expanded path;
+- no component `.git`, `hooks`, `.github`, `.aws`, `.ssh`, `.gnupg`, `.config`, `.nostromo`, `.kube`,
+  `.docker`, `.husky`, `.githooks`, `.vscode`, `.idea`;
+- `.claude` only for a repository's notes (`.claude/bugs|features|ideas|notes|todos|wip|plans/…`),
+  never `~/.claude` or `/Users/<name>/.claude`;
+- not under `/etc`, `/private`, `/dev`, `/proc`, `/sys`, `/usr`, `/bin`, `/sbin`, `/System`,
+  `/Library`, `/var`, `/boot`, `/root`, `/opt`;
+- not a startup file, build file, manifest or script (`.zshenv`, `.zshrc`, `.bashrc`, `.profile`,
+  `Makefile`, `*.mk`, `package.json`, `.envrc`, `*.sh`): the extension list rejects them all. Whether a
+  file has an executable bit cannot be told from the text; the extension list stands in for it.
+
+The same write-path rule now applies to the old all-read-only rule: `echo ecs_connect > x.sh` and
+`echo ecs_connect > .git/hooks/pre-commit` are blocked there too (an exempt command may write only
+`/dev/null` or a note).
+
+**What this means in practice**
+
+| Text | Verdict |
 |---|---|
-| `git` | Global: `--no-pager`, `-P`, `--no-optional-locks` only (never `-c`, `-C <dir>`, `--exec-path`). Subcommands `commit`, `log`, `add`, `status`, `diff`, `show`, `tag`, `notes` (`add`/`append`/`show`/`list`/`remove` only), `grep`, each with its own list in `src/approvals/inert.rs` (**never `git grep -O`**, never `--ext-diff` / `--textconv` / `--output`) |
-| `grep`, `egrep`, `fgrep` | `-n -i -v -w -x -l -L -c -r -R -h -H -o -q -s -E -F -P -G -a -I -U -T -b -V -e -A -B -C -m -d -D`, `--include --exclude --exclude-dir` and the usual long flags, `-<digits>` |
-| `rg` | `-n -N -i -l -L -w -F -S -s -c -v -H -I -u -U -o -q -a -P -x -e -g -t -T -A -B -C -m -r -d` and the usual long flags. **Never `-z`, `--pre`, `--pre-glob`, `--hostname-bin`, `--type-add`.** |
-| `ag` | Only `-n -i -l -w -Q`. No long flag. |
-| `sort`, `uniq` | `sort`: `-n -r -u -f -b -h -V -d -i -M -c -C -s -z -k -t` (never `-o`, `-T`, `--compress-program`); `uniq`: `-c -d -u -i -D -f -s -w` |
-| `cut` | `-b -c -f -d -s -n --complement` |
-| `tr` | `-d -s -c -C` (it takes no file argument) |
-| `nl` | short flags only |
-| `ls` | short flags only |
-| `command` | **`-v` and `-V` only** (and `-p` beside one of them). Any other form runs its argument (`command ecs_connect ap`, and `command -p ecs_connect ap`), so it is not a data program |
-| `type` | `-a -t -p -P -f` |
-| `which` | `-a -s` |
-| `echo`, `printf` (no leading option: `printf -v` assigns), `cat`, `tee`, `wc`, `head`, `tail`, `pwd`, `true`, `false`, `test`, `[` | with files, `> file` and here-docs |
-| `cd` | a data program in the old all-or-nothing rule only. **Its argument is never a data word**: `PWD`, `OLDPWD`, `~-`, `~+` and `dirs` hand the directory back to later words (`cd /tmp/ecs_connect; find . -exec "${PWD##*/}" ap \;`), so a marker in a `cd` argument stays in the text that is judged |
-| `gh` | `pr create`, `pr comment` |
+| `command -v session-manager-plugin mysql` | allowed (also as a `nostromo_terminal_staging` entry) |
+| `grep -rn 'ssm\|start-session' ~/Code/nostromo` | allowed |
+| `grep -rn ssm src \| head -20` | allowed (a pipeline of allowlisted stages) |
+| `cat > notes/guard.md <<'EOF' … EOF` | allowed |
+| `echo ecs_connect; date`, `grep -n ecs_connect f && cargo check`, `x=$(date); echo ecs_connect` | **blocked**: a second command that can run |
+| `git commit -m ecs_connect; "$(cat .git/COMMIT_EDITMSG)" ap`, `echo ecs_connect; "$_" ap` | blocked |
+| `grep ecs_connect f \| sh`, `echo x \| base64 -d \| sh`, `X=ecs_connect; $X ap` | blocked |
 
-**Data words.** An argument of a data program is a data word when it is plain: no `$` or backtick
-anywhere in it (even inside single quotes), no unquoted brace, comment character or (for the
-programs that take flags) glob character, and nothing the tokenizer marked as an expansion. A
-here-doc body is a data word when it feeds a data program and its delimiter is quoted (`<<'EOF'`),
-or it has no `$`, backtick or backslash. A here-string operand (`<<< word`) of a data program is
-one when it is plain. For `test` and `[` a word with a `[` is not data (`test -v 'a[…]'` evaluates
-its subscript).
+No text that holds a marker beside a second command that can run, and no pipeline with a stage that
+is not on the list, is ever allowed by the narrow rule. The nameref, `$_`, history, git / gh
+read-back, runner-list and assignment-value families are therefore not stopped one by one: they are
+stopped as a class, because the second command they all need is not allowed to exist.
 
-**Where the data goes.** There is no per-word exemption (the text is judged whole) when any of
-these holds:
+**Callers.** The guard hook, terminal staging, offered commands and run-a-command use both
+exemptions. Learning an approval rule from a command (`src/approvals/rules.rs`) and letting a paired
+device approve one (`device_rules.rs`) use the **strict** path (`remote_shell_marker_strict`): only the
+old all-read-only rule applies there, never the narrow one. (`rules.rs` also refuses any text with
+`ecs`, `ssm`, `execute-command`, `start-session`, `run-task` or `session-manager` before it asks; the
+strict marker adds the structural checks.)
 
-- the text could not be parsed, has a brace expansion too large to scan, a line continuation, a
-  command from a `-c` / `eval` / here-doc-to-shell payload, a bare `(` (a subshell or a function
-  definition `f() { … }`), a compound command (`{ }`, `if`, `for`, `while`, `case`, `[[ ]]`), or
-  `/dev/tcp`, `/dev/udp`, `/dev/fd`, `/proc/`;
-- a command that holds a marker sits inside `$( )`, backticks, `<( )` or `>( )`;
-- a command that holds a marker pipes (`|`, `|&`) into a stage that is not a data program, all
-  the way to the end of the pipeline, or has a `<( )` / `>( )` argument;
-- a command that holds a marker (or its pipeline) writes a file (`>`, `>>`, `&>`, `tee`, a second
-  `uniq` operand; `/dev/null` and descriptor copies such as `2>&1` do not count) and a **later**
-  command in the text is not a data program: a file written and run in the same call;
-- the text has a function definition, `alias`, `trap`, `source`, `.`, `eval`, `exec`, `xargs`,
-  `env`, `sudo`, `nohup`, `timeout`, `nice`, `time`, `watch`, `builtin`, a shell or an interpreter
-  (`sh bash zsh dash ksh fish python* perl ruby node osascript awk sed` and kin) as a command word;
-- **a command word that is not literal** (the structural rule, and the one that closes the whole
-  class of "read it back" holes: a commit message, a tag, `.git/COMMIT_EDITMSG`, `.git/logs/HEAD`,
-  a `gh pr view` title, a variable, `$_`, a nameref, a decoded file). A command word is the first
-  word that is not an assignment, after the prefix words (`env`, `sudo`, `command`, `then`, `{`, …),
-  in every command of the text, including those inside `$( )`, backticks and `<( )`. It is
-  **literal** only if it has no `$` (parameter, command or arithmetic expansion, `$'…'`; counted
-  even in single quotes), no backtick, no glob character (`* ? [`), no brace expansion, no `!`, no
-  `~` other than `~` or `~/…` (`~user`, `~+`, `~-` are not), no leading `=` (zsh `=cmd`), and nothing
-  the tokenizer could not classify. For a program that runs a command from its arguments (`find`
-  `-exec`, `ssh`, `tmux`, `xargs`, `env`, `sudo`, `nice`, `timeout`, `flock`, `parallel`, `script`, …),
-  every word must be literal. Also not literal: `declare` / `local` / `typeset` with an `n` flag (a
-  nameref), and any assignment whose value is `_` or ends in `=_`. One such word anywhere gives
-  every marker in the text its meaning back: `git commit -m ecs_connect; "$(head -1
-  .git/COMMIT_EDITMSG)" ap` and `echo ecs_connect; * ap` are blocked whatever produced the text.
-  The `$_` / history / `read` list below stays as defence in depth. **Still allowed:** a literal
-  data program naming a marker beside other literal commands (`echo ecs_connect; ls`, `grep -rn
-  ecs_connect docs`, `git commit -m "fix ecs_connect"`); an expansion in a data program's
-  *argument* is fine. **Workarounds** for a blocked text: split it so the marker-naming command and
-  the command with the expansion are separate calls, or write the text with an editor tool;
-- a glob command word that can match a marker (`ecs_conne?t ap`, `ecs_conn*ct ap`) is blocked even
-  when the text has no marker; and an `aws … ssm` / `ecs` call whose service or operation comes
-  from an expansion, or whose flag value is an unquoted `$( )` / backtick (it splits into words),
-  is blocked (`aws ssm --region $(cat r) --target i-0`). A quoted value, or a plain `$VAR` after a
-  value flag, is fine;
-- a command that holds a marker is `git` and another `git` command in the text prints back what git
-  stores (`log`, `show`, `tag`, `notes`, `show-branch`, `cherry`, `format-patch`, `status`, …);
-- the text reads state that an earlier command left behind, so a word blanked as data could come
-  back as a command word: `$_` or `${_…}` (the last argument of the previous command: `echo
-  ecs_connect; "$_" ap` runs `ecs_connect ap`), `$OLDPWD`, `$BASH_…` (`BASH_COMMAND`, `BASH_ARGV`),
-  `$FUNCNAME`, `$REPLY`, `~-`, `~+`, a zsh `${(…)…}` flag, history expansion (`!$`, `!!`, `!:1`,
-  `!word`, `${!x}`, a leading `^old^new`), or one of `fc`, `history`, `dirs`, `pushd`, `popd`,
-  `read`, `mapfile`, `readarray` as a command word. These are looked for anywhere in the text,
-  single quotes included (stricter than "outside single quotes": a false positive is only noise);
-- the text has a character that reads as something else than the shell takes it for: any Unicode
-  format character (zero-width, bidi), a line or paragraph separator or a space other than U+0020,
-  and the fullwidth look-alikes of `;`, `|`, `&`, `<`, `>`, `(`, `)`, `$`, the backtick, `'`, `"` and
-  the backslash.
+**Residual.** The guard does not read script files: a helper script, or a note written by an earlier
+call or an editor tool and run later, is the G2w gap (the tunnel watcher), not this guard's. A note
+file whose executable bit was set elsewhere is not detected. Typing into an existing remote pane is the
+tmux rules' job (rules 3 and 4 above). An `aws` / `gh` command whose arguments are all literal and
+clean is outside this guard's concern. `gh`, `kubectl exec`, `docker exec` and `ssh` have no marker
+here, so an expansion in their service position is not checked beyond the command-word rule.
 
-**Callers.** The guard hook, terminal staging, offered commands and run-a-command use the per-word
-exemption. Learning an approval rule from a command (`src/approvals/rules.rs`) and letting a paired
-device approve one (`device_rules.rs`) use the **strict** path (`remote_shell_marker_strict`): only a
-command made wholly of data programs is clear of a marker it mentions, as before this change.
-
-The old all-or-nothing rule (every command a data program, no `$` anywhere) still applies first, as
-the cheap path, with two additions: text with one of those look-alike characters is never exempt,
-and neither is text that writes a file and runs `git` / `gh` (hooks, config and aliases load from
-disk: `echo ecs_connect > .git/hooks/pre-commit; git commit -m x`).
-
-**Decoded or decompressed files.** A decoder (`base64 -d`, `xxd -r`, `gunzip f.gz`, `perl
--MMIME::Base64 …`, …) that writes a file, followed in the same text by a command that is not a
-data program, is blocked whether or not a marker shows; so is a `tr` or `rev` that writes a file
-followed by a shell, interpreter, `source`, `git` or `gh`.
-
-**Residual.** Helper scripts written by an earlier call or an editor tool are the G2w gap, not this
-guard's. An `aws` / `gh` command whose arguments are all literal and clean is outside this guard's
-concern. `$LINENO` and `$PIPESTATUS` carry only numbers and stay allowed. `gh`, `kubectl exec`,
-`docker exec` and `ssh` have no marker here, so an expansion in their service position is not
-checked beyond the command-word rule.
-
-**Newly allowed.** A marker that is only a data word of a data program, beside other ordinary
-commands, even ones that are not data programs, as long as nothing above sends it to a command:
-
-- `command -v session-manager-plugin mysql`, `type -a …`, `which -a …`;
-- `export P=x; aws ecs list-tasks --cluster $C | cut -c1-120; command -v session-manager-plugin 2>&1 | head -3; date`
-  and `grep -n "ssm\|start-session" src/x.rs | head | cut -c1-200`;
-- a quoted here-doc, or `echo`, `printf`, `cat`, `tee`, `cut`, `tr`, `nl`, `grep`, `rg` and `git`
-  commit messages naming a marker, in a text that also runs `cd`, `ls`, `git push`, `cargo test`,
-  `$(…)` or any command whose own words hold no marker;
-- `echo ecs_connect | cat`, `echo ecs_connect > notes.txt; ls`, `grep ecs_connect <<< 'ecs_connect'`.
-
-**Newly blocked** (before any exemption, whether or not a marker shows):
+**Newly blocked** (before any exemption, whether or not a marker shows). These only ever block more
+than before this work:
 
 - **Decoded text that is run.** A pipeline stage that is a decoder (`base64 -d` / `-D` / `--decode`,
   `xxd -r`, `openssl enc|base64 -d`, `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `rev`, `tr`,
@@ -181,39 +175,43 @@ commands, even ones that are not data programs, as long as nothing above sends i
   (`eval "$(base64 -d <<< …)"`, `bash -c "$(echo … | base64 -d)_connect"`). The rule id is `command`
   and the detail `decoded text is run`.
 - **Decoded text written to a file and run in the same call.** A decoder (`base64 -d`, `xxd -r`,
-  `openssl enc -d` (also with `-out`), `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `python -c` with a decoder in
-  it; not `tr`, `rev` or `printf`) in a text where a redirect or `tee` writes a file at or after it,
-  followed by any command that is not a data program (`base64 -d <<< … > x; sh x`,
+  `openssl enc -d` (also with `-out`), `uudecode`, `gunzip`, `zcat`, `gzip|bzip2|xz -d`, `python -c`
+  with a decoder in it) in a text where a redirect or `tee` writes a file at or after it, followed by
+  any command that is not a read-only data program (`base64 -d <<< … > x; sh x`,
   `… | base64 -d > x; . ./x`, `gunzip -c f.gz > x; sh x`). A noisy rule: `gunzip -c a.gz > a; make`
-  is blocked too. Same detail, `decoded text is run`.
+  is blocked too. `tr` and `rev` also rewrite text, and a file they write is everyday work: only a
+  later shell, interpreter, `source`, `git`, `gh` or a program run by path (`./x`) counts. The guard
+  does not read script files, so a rewritten file run some other way is outside it unless a marker
+  is also in the text (then the second command blocks it).
 - **Decoded text held in a variable.** A decoder in a `$( )` or backtick that is an assignment value
   (`X=$(base64 -d <<< …); eval "$X"`, `…; $X`), whatever comes next.
 - **An `aws ssm` / `aws ecs` operation from an expansion.** `aws ssm "$_" --target i-0`,
   `aws ssm "$(cat f)" …`, `aws ecs $A`: the operation (or a flag name) is not literal, and may be
-  `start-session` / `execute-command`. The value of a known value-taking flag (`--cluster $C`,
-  `--target $T`, `--region`, `--profile`, `--query`, …) is fine; the word after any other flag may be
-  a positional, so `aws ssm --no-paginate $OP` is blocked.
+  `start-session` / `execute-command`. In the service or operation position even a quoted expansion
+  is refused. The value of a known value-taking flag is fine **only when quoted** (`--cluster "$C"`):
+  an unquoted `$C`, `${C}`, `$=C`, `$( )` or backtick splits into words in bash and zsh and can supply
+  the operation, so it is blocked beside `ssm` / `ecs`. The word after any other flag may be a
+  positional, so `aws ssm --no-paginate $OP` is blocked.
 - **A marker in an assigned value.** A standalone, prefix, `export`, `declare`, `local`, `readonly`,
   `typeset` or `env` assignment whose value holds a marker word (`X=ecs_connect; $X ap`,
   `export S=start-session`, `a=execute-command; aws ecs $a`).
-- Text with a look-alike character (above) that the old exemption would have passed: `grep x f；ecs_connect`
+- A glob command word that can match a marker (`ecs_conne?t ap`, `ecs_conn*ct ap`), even when the
+  text has no marker.
+- Text with a look-alike character that the old exemption would have passed: `grep x f；ecs_connect`
   is one word to the shell and was never a command, but it is now blocked.
 
-Two shapes the old rule blocked are allowed now: `git commit -m "ecs_connect" && git push` and
-``echo `date` ecs_connect``. A marker in any word that is not data stays blocked (`cargo run -- ecs_connect`,
-`vim docs/ecs_connect.md`, `awk '…ecs_connect…'`, `find -name ecs_connect -exec …`).
-
-If a command that only mentions a marker is blocked anyway, write the text into a file with an
-editor tool (`Write`, `Edit`) and not through Bash, or split the mention across calls
-(`git commit -F msg.txt`).
+If a command that only mentions a marker is blocked anyway, run the mention as **one command**, write
+the text into a file with an editor tool (`Write`, `Edit`) and not through Bash, or split the mention
+across calls (`git commit -F msg.txt`).
 
 **Mentions that are still blocked, on purpose:**
 
+- A mention beside a second command that can run (`echo ecs_connect; cargo build`).
 - `git commit -m "$(cat <<'EOF' … ecs_connect … EOF)"` and the same shape for `gh pr create --body "$(cat <<'EOF' …)"`:
   the here-doc is inside a command substitution. Write the message to a file with an editor tool and run
   `git commit -F msg.txt` / `gh pr create --body-file msg.txt`, or split the mention.
 - A marker inside `sh -c`, `bash <<<`, `eval`, `xargs`, a script path, an interpreter string or a function body.
-- A file named `ecs_connect.md` given to a program that is not a data program (`vim docs/ecs_connect.md`).
+- A file named `ecs_connect.md` given to a program that is not on the list (`vim docs/ecs_connect.md`).
 - Anything with a `$`, backtick, backslash-newline or a `#` comment inside the marker word, and anything
   the tokenizer can't parse.
 
