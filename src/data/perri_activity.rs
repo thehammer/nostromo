@@ -56,7 +56,7 @@ pub const PR_ACTIVITY_QUERY: &str = r#"query PrActivity($owner: String!, $name: 
       }
       commits(last: 100) @include(if: $bot) {
         totalCount
-        nodes { commit { oid authors(first: 5) { nodes { name email user { login } } } } }
+        nodes { commit { oid signature { isValid } authors(first: 5) { nodes { user { login } } } } }
       }
     }
   }
@@ -339,9 +339,9 @@ pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
     // The reviews window is the last 100 entries, and every reply in a review
     // thread counts as one.  A full window with no review of ours in it means
     // the window missed it: the facts are unknown, never "no activity".
-    let has_mine = reviews
-        .iter()
-        .any(|r| logins_match(&r.author, me) && r.submitted_at.as_deref().and_then(epoch).is_some());
+    let has_mine = reviews.iter().any(|r| {
+        logins_match(&r.author, me) && r.submitted_at.as_deref().and_then(epoch).is_some()
+    });
     if !has_mine && reviews.len() >= 100 {
         debug!("perri activity: no review by the operator in a full window");
         return None;
@@ -372,36 +372,30 @@ pub fn parse_activity(body: &str, me: &str) -> Option<ActivityFacts> {
 
 /// Is someone other than dependabot on the branch?  `None` past 100 commits
 /// (the window cannot show them all) or when the answer carries none.
+///
+/// A commit counts as dependabot's only when GitHub resolved its author to the
+/// dependabot account **and** its signature is valid.  A commit's author name
+/// and email are whatever its pusher typed (GitHub resolves the dependabot
+/// no-reply address to the bot's account), so they prove nothing on their own;
+/// an unsigned or unverified commit is foreign, which holds the row.
 fn foreign_commits(c: GqlCommits) -> Option<bool> {
     let nodes = c.nodes?;
     if c.total_count > 100 || nodes.len() < c.total_count as usize {
         return None;
     }
     let foreign = nodes.into_iter().flatten().any(|n| {
-        let authors = n
-            .commit
-            .and_then(|c| c.authors)
-            .and_then(|a| a.nodes)
-            .unwrap_or_default();
-        // A commit with no readable author is not known to be dependabot's.
-        authors.is_empty()
-            || authors
-                .into_iter()
-                .flatten()
-                .any(|a| !is_dependabot_author(&a))
+        let Some(commit) = n.commit else { return true };
+        let signed = commit.signature.is_some_and(|s| s.is_valid);
+        let authors = commit.authors.and_then(|a| a.nodes).unwrap_or_default();
+        let all_dependabot = !authors.is_empty()
+            && authors.into_iter().flatten().all(|a| {
+                a.user.as_ref().is_some_and(|u| {
+                    crate::data::perri_curation::dependabot::is_dependabot(&u.login)
+                })
+            });
+        !(signed && all_dependabot)
     });
     Some(foreign)
-}
-
-fn is_dependabot_author(a: &GqlGitActor) -> bool {
-    let login = a.user.as_ref().map(|u| u.login.as_str()).unwrap_or("");
-    if !login.is_empty() {
-        return crate::data::perri_curation::dependabot::is_dependabot(login);
-    }
-    a.name.as_deref() == Some("dependabot[bot]")
-        || a.email
-            .as_deref()
-            .is_some_and(|e| e.ends_with("+dependabot[bot]@users.noreply.github.com"))
 }
 
 fn actor_login(a: &GqlActor) -> String {
@@ -411,27 +405,37 @@ fn actor_login(a: &GqlActor) -> String {
 fn timeline_event(n: GqlTimelineNode) -> Option<TimelineEvent> {
     let actor_of = |a: &Option<GqlActor>| a.as_ref().map(actor_login);
     let (kind, actor, at) = match n.typename.as_str() {
-        "IssueComment" => (TimelineKind::IssueComment, actor_of(&n.author), n.created_at),
+        "IssueComment" => (
+            TimelineKind::IssueComment,
+            actor_of(&n.author),
+            n.created_at,
+        ),
         "PullRequestReview" => (TimelineKind::Review, actor_of(&n.author), n.submitted_at),
-        "HeadRefForcePushedEvent" => {
-            (TimelineKind::ForcePush, actor_of(&n.actor), n.created_at)
-        }
+        "HeadRefForcePushedEvent" => (TimelineKind::ForcePush, actor_of(&n.actor), n.created_at),
         "ReviewDismissedEvent" => (
             TimelineKind::ReviewDismissed,
             n.review.as_ref().and_then(|r| actor_of(&r.author)),
             n.created_at,
         ),
-        "ReadyForReviewEvent" => (TimelineKind::ReadyForReview, actor_of(&n.actor), n.created_at),
-        "ConvertToDraftEvent" => (TimelineKind::ConvertToDraft, actor_of(&n.actor), n.created_at),
+        "ReadyForReviewEvent" => (
+            TimelineKind::ReadyForReview,
+            actor_of(&n.actor),
+            n.created_at,
+        ),
+        "ConvertToDraftEvent" => (
+            TimelineKind::ConvertToDraft,
+            actor_of(&n.actor),
+            n.created_at,
+        ),
         "ReviewRequestedEvent" => (
             TimelineKind::ReviewRequested,
-            n.requested_reviewer.as_ref().and_then(|r| {
-                match (r.login.as_deref(), r.database_id) {
+            n.requested_reviewer
+                .as_ref()
+                .and_then(|r| match (r.login.as_deref(), r.database_id) {
                     (Some(l), _) if !l.is_empty() => Some(l.to_owned()),
                     (_, Some(id)) => Some(format!("team:{id}")),
                     _ => None,
-                }
-            }),
+                }),
             n.created_at,
         ),
         "MentionedEvent" => (TimelineKind::Mentioned, actor_of(&n.actor), n.created_at),
@@ -588,6 +592,14 @@ struct GqlCommitNode {
 struct GqlCommit {
     #[serde(default)]
     authors: Option<GqlGitActors>,
+    #[serde(default)]
+    signature: Option<GqlSignature>,
+}
+
+#[derive(Deserialize)]
+struct GqlSignature {
+    #[serde(default, rename = "isValid")]
+    is_valid: bool,
 }
 
 #[derive(Deserialize)]
@@ -598,10 +610,6 @@ struct GqlGitActors {
 
 #[derive(Deserialize)]
 struct GqlGitActor {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    email: Option<String>,
     #[serde(default)]
     user: Option<GqlGitUser>,
 }

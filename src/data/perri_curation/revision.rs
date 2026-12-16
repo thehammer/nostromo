@@ -71,7 +71,10 @@ impl RevisionTracker {
     }
 }
 
-fn fingerprint<'a>(items: impl IntoIterator<Item = &'a PrQueueItem>, counts: &QueueCounts) -> String {
+fn fingerprint<'a>(
+    items: impl IntoIterator<Item = &'a PrQueueItem>,
+    counts: &QueueCounts,
+) -> String {
     let mut rows: Vec<String> = items
         .into_iter()
         .map(|i| {

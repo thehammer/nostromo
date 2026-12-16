@@ -510,6 +510,15 @@ impl Candidate {
     /// The activity facts, only while they describe the PR's current state
     /// (read at the same `updated_at`).  Older facts may say "no" about a PR
     /// the author has since answered, so they are never trusted.
+    /// Whether a commit by someone other than dependabot is on the branch, only
+    /// while the fact is fresh (read at this `updated_at`) and describes the
+    /// current head.  Anything else is `None`, which the rules treat as "yes".
+    pub fn foreign_commits(&self) -> Option<bool> {
+        let facts = self.fresh_activity()?;
+        let same_head = self.head_sha.is_empty() || facts.head_oid == self.head_sha;
+        same_head.then_some(facts.foreign_commits).flatten()
+    }
+
     pub fn fresh_activity(&self) -> Option<&ActivityFacts> {
         match (&self.activity_updated_at, &self.updated_at) {
             (Some(read_at), Some(now)) if read_at == now => self.activity.as_ref(),
@@ -616,8 +625,8 @@ pub fn curate_candidate(c: &Candidate, me: &str, my_teams: &[String]) -> Option<
         .map(|r| r.submitted_at.as_str())
         .filter(|t| !t.is_empty())
         .or_else(|| c.my_review.as_ref().and_then(|(_, at)| at.as_deref()));
-    let coarse_author_responded = reviewed_at
-        .is_some_and(|at| has_new_activity(Some(at), c.updated_at.as_deref()));
+    let coarse_author_responded =
+        reviewed_at.is_some_and(|at| has_new_activity(Some(at), c.updated_at.as_deref()));
     curate(
         &CandidateFacts {
             author: &c.author,
@@ -633,6 +642,7 @@ pub fn curate_candidate(c: &Candidate, me: &str, my_teams: &[String]) -> Option<
             activity: c.activity.as_ref(),
             coarse_author_responded,
             facts_stale: c.activity.is_some() && c.fresh_activity().is_none(),
+            foreign_commits: c.foreign_commits(),
         },
         me,
         my_teams,
@@ -691,11 +701,7 @@ pub fn classify(
     };
 
     let dependabot = dependabot::is_dependabot(&c.author).then(|| {
-        let mut d = dependabot::facts(
-            &c.title,
-            &c.head_ref,
-            c.activity.as_ref().and_then(|a| a.foreign_commits),
-        );
+        let mut d = dependabot::facts(&c.title, &c.head_ref, c.foreign_commits());
         d.batch_ready = curated.group == QueueGroup::BumpsReady;
         d
     });
@@ -799,7 +805,9 @@ pub fn render_with_suppression(
         now,
         &caches.ticket_scope,
     );
-    let revision = caches.revision.observe(visible.iter().chain(&hidden), &counts);
+    let revision = caches
+        .revision
+        .observe(visible.iter().chain(&hidden), &counts);
     Rendered {
         visible,
         hidden,
@@ -839,7 +847,11 @@ pub fn render_items(
     };
     // A group a client cannot place (`Unknown`) is shown with the rows that
     // need the operator.
-    let visible = pick(&[QueueGroup::NeedsYou, QueueGroup::Unknown, QueueGroup::BumpsReady]);
+    let visible = pick(&[
+        QueueGroup::NeedsYou,
+        QueueGroup::Unknown,
+        QueueGroup::BumpsReady,
+    ]);
     let hidden = pick(&[
         QueueGroup::AwaitingAuthor,
         QueueGroup::Held,
@@ -3952,10 +3964,7 @@ mod tests {
             1,
             "the PR detail is read once: {a:?}"
         );
-        assert!(
-            a.iter().all(|p| !p.ends_with("/files")),
-            "{a:?}"
-        );
+        assert!(a.iter().all(|p| !p.ends_with("/files")), "{a:?}");
     }
 
     /// A PR not in the suppression store always appears normally.

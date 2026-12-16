@@ -59,6 +59,10 @@ pub struct CandidateFacts<'a> {
     /// (not yet re-read: over budget, or the read failed).  They are kept, but
     /// cannot support hiding a PR the author may since have answered.
     pub facts_stale: bool,
+    /// A commit by someone other than dependabot is on a dependabot PR's
+    /// branch.  `None` unless the facts that say so are fresh and describe the
+    /// current head: anything but a known `false` holds the row.
+    pub foreign_commits: Option<bool>,
 }
 
 /// The outcome plus what the render needs beside it.
@@ -69,13 +73,15 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
 
     let act = f.activity;
     // The facts' verdict when they have one, else the reviews API's.
-    let from_api = f.my_review.map_or(MyLastVerdict::None, |(state, _)| match state {
-        "APPROVED" => MyLastVerdict::Approved,
-        "CHANGES_REQUESTED" => MyLastVerdict::ChangesRequested,
-        "COMMENTED" => MyLastVerdict::Commented,
-        "DISMISSED" => MyLastVerdict::Dismissed,
-        _ => MyLastVerdict::None,
-    });
+    let from_api = f
+        .my_review
+        .map_or(MyLastVerdict::None, |(state, _)| match state {
+            "APPROVED" => MyLastVerdict::Approved,
+            "CHANGES_REQUESTED" => MyLastVerdict::ChangesRequested,
+            "COMMENTED" => MyLastVerdict::Commented,
+            "DISMISSED" => MyLastVerdict::Dismissed,
+            _ => MyLastVerdict::None,
+        });
     let verdict = match act {
         Some(a) if a.my_last_verdict != MyLastVerdict::None => a.my_last_verdict,
         _ => from_api,
@@ -137,8 +143,7 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
 
     // 5. Dependabot.
     if is_dependabot {
-        let foreign = act.and_then(|a| a.foreign_commits);
-        let d = dependabot::facts(f.title, f.head_ref, foreign);
+        let d = dependabot::facts(f.title, f.head_ref, f.foreign_commits);
         if let Some(reason) = held_by_rule(&d) {
             return Some(Curated {
                 group: QueueGroup::Held,

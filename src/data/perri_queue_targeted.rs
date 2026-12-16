@@ -784,14 +784,15 @@ pub(crate) fn upsert_from_probe(
     // commits, so the author responded: no timeline read needed.  A new review
     // by the operator resets "author responded since my review", so the cached
     // facts are dropped.
-    let (mut activity, mut activity_updated_at) = match (&probed.activity, caches.candidates.get(&key)) {
-        (Some(facts), _) => (Some(facts.clone()), Some(probed.updated_at.clone())),
-        (None, Some(existing)) if existing.my_review == probed.my_review => (
-            existing.activity.clone(),
-            existing.activity_updated_at.clone(),
-        ),
-        _ => (None, None),
-    };
+    let (mut activity, mut activity_updated_at) =
+        match (&probed.activity, caches.candidates.get(&key)) {
+            (Some(facts), _) => (Some(facts.clone()), Some(probed.updated_at.clone())),
+            (None, Some(existing)) if existing.my_review == probed.my_review => (
+                existing.activity.clone(),
+                existing.activity_updated_at.clone(),
+            ),
+            _ => (None, None),
+        };
     let new_commits = probed.activity.is_none()
         && !probed.my_review_commit.is_empty()
         && !probed.head_sha.is_empty()
@@ -977,7 +978,7 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
       }
       commits(last: 100) @include(if: $bot) {
         totalCount
-        nodes { commit { oid authors(first: 5) { nodes { name email user { login } } } } }
+        nodes { commit { oid signature { isValid } authors(first: 5) { nodes { user { login } } } } }
       }
     }
   }
@@ -1376,7 +1377,11 @@ pub fn diff_snapshots(
                     push("group", format!("{:?}", p.group), format!("{:?}", t.group));
                 }
                 if t.reason != p.reason {
-                    push("reason", format!("{:?}", p.reason), format!("{:?}", t.reason));
+                    push(
+                        "reason",
+                        format!("{:?}", p.reason),
+                        format!("{:?}", t.reason),
+                    );
                 }
                 if t.author_responded != p.author_responded {
                     push(

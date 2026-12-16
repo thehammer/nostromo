@@ -839,20 +839,23 @@ fn metadata_queue_item(
         reason: q.reason,
         also_reviewed: q.also_reviewed,
         my_last_verdict: q.my_last_verdict,
-        dependabot: q.dependabot.as_ref().map(|d| {
-            crate::data::perri_curation::DependabotFacts {
+        dependabot: q
+            .dependabot
+            .as_ref()
+            .map(|d| crate::data::perri_curation::DependabotFacts {
                 update_type: d.update_type,
                 ecosystem: d.ecosystem,
                 batch_ready: d.batch_ready,
                 has_foreign_commits: d.has_foreign_commits,
                 ..Default::default()
-            }
-        }),
+            }),
         ..Default::default()
     }
 }
 
-fn cap_counts(c: crate::data::perri_curation::QueueCounts) -> crate::data::perri_curation::QueueCounts {
+fn cap_counts(
+    c: crate::data::perri_curation::QueueCounts,
+) -> crate::data::perri_curation::QueueCounts {
     let cap = |n: u32| n.min(MAX_COUNT as u32);
     crate::data::perri_curation::QueueCounts {
         needs_you: cap(c.needs_you),

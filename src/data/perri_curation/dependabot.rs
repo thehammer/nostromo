@@ -113,7 +113,10 @@ mod tests {
             parse_title("Bump actions/checkout from v3 to v4"),
             Some(("actions/checkout".into(), "v3".into(), "v4".into()))
         );
-        assert_eq!(parse_title("Bump the npm_and_yarn group with 3 updates"), None);
+        assert_eq!(
+            parse_title("Bump the npm_and_yarn group with 3 updates"),
+            None
+        );
         assert_eq!(parse_title("Fix the thing"), None);
     }
 
