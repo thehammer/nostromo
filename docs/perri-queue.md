@@ -13,7 +13,7 @@ manual states (defer, ignore, hold) are a later slice.
 | `bumps_ready` | A dependabot PR with green checks that no rule holds: safe to approve in a sweep. | `queue` |
 | `awaiting_author` | The operator reviewed it at its current head and said something; it is the author's turn. | `queue_hidden` |
 | `held` | A dependabot PR held on purpose, by rule (a changed target version shows as the reason `new_target_version`). | `queue_hidden` |
-| `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. Checks that could not be read are not red: that is `needs_you` (`facts_missing`). | `queue_hidden` |
+| `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. Checks that could not be read are not red: on a bump that would be ready, that is `needs_you` (`facts_missing`); a held bump stays `held`. | `queue_hidden` |
 | `deferred`, `ignored` | Produced only by the manual states. | `queue_hidden` |
 
 A PR the operator approved at its current head (known, see rule 2) is in
@@ -44,9 +44,15 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    A dependabot PR keeps step 4 first.
 4. Failing checks (any check run, the rolled-up state), or unfinished checks on
    a dependabot PR: `ci_not_ready` (`checks_failing` / `checks_running`). Only
-   a KNOWN failing or pending state does this. A dependabot PR whose checks are
-   unknown (the read failed or is missing) is `needs_you` with `facts_missing`,
-   also when a review is requested or it was never reviewed.
+   a KNOWN failing or pending state does this. Checks are unknown when the
+   read failed, GitHub has created no check yet (a fresh rebase), or every
+   check ended `skipped`, `neutral` or `cancelled` (those roll up to unknown,
+   not to a pass). A dependabot PR with unknown checks is `needs_you` with
+   `facts_missing` when the bump would otherwise be ready or its own facts are
+   missing, also when a review is requested or it was never reviewed. A bump
+   the rule holds on known facts (step 5) stays `held`: unknown checks say
+   nothing against a hold, and a request or a mention still lifts it. A
+   human's PR with unknown checks is placed as if it had none.
 5. Dependabot (`dependabot` / `dependabot[bot]` only; other bots follow the
    human rules). A **hold** applies only when the rule matched on known facts:
    major (`0.x` minors count), GitHub Actions, a group update, or a commit by
@@ -56,11 +62,22 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    operator reviewed; only a re-request of the operator (or of a team the rule
    path's membership cache puts them in) or a mention lifts it. The daemon
    records the target version (from the title, else the branch name; only a
-   numeric version counts) when a PR is first held. If a later poll sees a
-   different one, the rules judge the PR again and the row carries the reason
-   `new_target_version`, so the change is visible in the Held group (a major
-   to another major stays held, with the chip). The chip lasts until the PR
-   leaves `held`; an unreadable version never counts as a change. Known-clean patch and minor bumps
+   dotted numeric version counts, so a pinned SHA, even one made only of
+   digits, and a bare major tag such as `v5` are unreadable) when a PR is
+   first held. If a later poll sees a different one, the rules judge the PR
+   again and the row carries the reason `new_target_version`, so the change is
+   visible in the Held group (a major to another major stays held, with the
+   chip); an unreadable version never counts as a change. The saved version is
+   kept while the PR is still listed and the dependabot rule alone (title,
+   branch, commits; not the checks, not a lift) still holds it, so a retarget
+   that spends a poll in `ci_not_ready` (its new head's checks queued), with
+   unknown checks, or lifted by a request, still shows the chip once it is
+   held again. It is dropped only when the bump turns ready, or the PR closes
+   or leaves the list; a later hold then starts afresh. The chip is kept
+   against the version the hold began at, so a second retarget (3.0.0, then
+   4.0.0) keeps the same chip: what changes is the row's version and head,
+   which moves the revision. Saved versions live in memory only: a retarget
+   while the daemon is down is not noticed. Known-clean patch and minor bumps
    are `bumps_ready`. Facts that could not be read (an empty or unrecognised
    branch name, a title or versions that do not parse, commit authors that
    cannot be identified, more than 100 commits) are **never held and never
@@ -78,7 +95,10 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
 8. GitHub lists the PR for the operator: `needs_you` (`review_requested`,
    `new_pr`, `new_commits`). A change request with no facts read is
    `needs_you` as well (`author_replied`, or `facts_missing`): nothing says
-   it is the author's turn.
+   it is the author's turn. So is a PR that GitHub's `reviewed-by:@me` search
+   returns when neither the reviews read nor the activity read succeeded (for
+   instance both failed on the first poll after a restart): no verdict and no
+   facts is `facts_missing` until a read succeeds.
 
 Precedence between the hiding groups: `ci_not_ready`, then `held`, then
 `awaiting_author`.
@@ -92,7 +112,9 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   cache fills.
 - Facts older than the PR's `updated_at` are kept, but cannot hide a PR the
   author may since have answered: a comment or a change request falls back to
-  the coarse "`updated_at` moved after my review" rule, and an approval hides
+  the coarse "`updated_at` moved after my review" rule (more than 30 s after
+  it: the grace window absorbs GitHub stamping `updated_at` for the review
+  itself, so a change within 30 s of a review is not counted), and an approval hides
   only when the PR's own head is known to be the approved one.
 - A dependabot PR is offered for approval only on known-clean facts. Commit
   authors are identified by the resolved login, else the commit's dependabot
