@@ -875,7 +875,10 @@ fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
             || loads_config(later)
             || shell::command_word_index(&later.words).is_some_and(|at| {
                 let name = shell::basename(&later.words[at].text);
-                is_interpreter(name)
+                // A program run by path (`./x`, `/tmp/x`) is a file that may be the
+                // rewritten text.
+                later.words[at].text.contains('/')
+                    || is_interpreter(name)
                     || matches!(name, "source" | "." | "eval" | "exec")
                     || SHELL_NAMES.contains(&name)
             })
@@ -1171,5 +1174,9 @@ mod tests {
         assert!(!runs_decoded("base64 -d f > x; echo done"));
         assert!(!runs_decoded("base64 -d f | cat"));
         assert!(!runs_decoded("echo x | tr a-z A-Z > out.txt; ls"));
+        // `tr` and `rev` count a later shell, interpreter or program run by path.
+        assert!(runs_decoded("rev f > x; chmod +x x; ./x"));
+        assert!(runs_decoded("rev f > x; /bin/sh x"));
+        assert!(runs_decoded("echo x | tr a-z n-za-m > x; chmod +x x; /tmp/x"));
     }
 }
