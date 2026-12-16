@@ -18,6 +18,7 @@ use serde_json::Value;
 use super::expand;
 use super::inert;
 use super::keys::{self, Buffers, Key};
+use super::narrow;
 use super::shell::{self, SimpleCommand, Word};
 use super::tmux_bin;
 
@@ -824,9 +825,6 @@ enum Marker {
     Inert,
     /// The command is, or may be, a production shell; why.
     Blocked(String),
-    /// The marker sits only in data words (see [`inert::data_word_spans`]); this
-    /// is the analysis of the text with them blanked out, which is what runs.
-    Blanked(Box<Analysis>),
     Clear,
 }
 
@@ -872,33 +870,24 @@ impl Analysis {
 
     /// Rule 2 (and the rule 3 words that need no tmux): is `raw` a production
     /// shell, whatever tmux does with it?
-    fn marker(&self, raw: &str, per_word: bool) -> Marker {
+    fn marker(&self, raw: &str, narrow: bool) -> Marker {
         if let Some(detail) = self.tightened(raw) {
             return Marker::Blocked(detail);
         }
-        // A command that only mentions a marker, as data, is not a remote shell. Text
-        // with look-alike characters (`；` for `;`, a zero-width space) is read
-        // differently by people and by the shell: no exemption.
-        if !inert::has_disguising_char(raw) && inert::is_inert_mention(raw, &self.parsed) {
+        // A command that only mentions a marker, as data, is not a remote shell
+        // ([`inert`]: every command is a data program; [`narrow`], when `narrow`:
+        // one pipeline of read-only programs, or one note). Text with look-alike
+        // characters (`；` for `;`, a zero-width space) is read differently by
+        // people and by the shell: no exemption.
+        if !inert::has_disguising_char(raw)
+            && (inert::is_inert_mention(raw, &self.parsed)
+                || (narrow && narrow::is_allowed_mention(raw)))
+        {
             return Marker::Inert;
         }
-        let Marker::Blocked(detail) = self.scan() else {
-            return Marker::Clear;
-        };
-        if !per_word {
-            return Marker::Blocked(detail);
-        }
-        // A marker found: is it only in the words of data programs? Judge what is left.
-        let Some(spans) = inert::data_word_spans(raw, &self.parsed, &data_markers()) else {
-            return Marker::Blocked(detail);
-        };
-        let blanked = inert::blank_spans(raw, &spans);
-        match Analysis::of(&blanked) {
-            Ok(analysis) => match analysis.scan() {
-                Marker::Blocked(detail) => Marker::Blocked(detail),
-                _ => Marker::Blanked(Box::new(analysis)),
-            },
-            Err(TooLarge) => Marker::Blocked(detail),
+        match self.scan() {
+            Marker::Blocked(detail) => Marker::Blocked(detail),
+            _ => Marker::Clear,
         }
     }
 
@@ -985,13 +974,6 @@ impl Analysis {
     }
 }
 
-/// The words whose presence in a data word the text scans react to.
-fn data_markers() -> Vec<&'static str> {
-    let mut markers = word_markers().to_vec();
-    markers.push("ecs_build_command");
-    markers
-}
-
 /// Does `text` start an ECS exec session, an SSM session or the session-manager
 /// plugin, spell `ecs_connect` and its kin, or run the output of
 /// `ecs_build_command`? Why, if so. The pure part of [`evaluate`]'s rules
@@ -1001,22 +983,20 @@ pub(crate) fn remote_shell_marker(text: &str) -> Option<String> {
     marker_of(text, true)
 }
 
-/// [`remote_shell_marker`] without the per-word exemption: only a command made
-/// wholly of data programs ([`inert::is_inert_mention`]) is clear of a marker it
-/// mentions. For the callers that *learn* an approval rule from a command or let
-/// a paired device approve one: a rule must not be learned from, or approved
-/// for, a command that has a marker beside commands that run.
+/// [`remote_shell_marker`] without the narrow exemption ([`narrow`]): only a command
+/// made wholly of data programs ([`inert::is_inert_mention`]) is clear of a marker
+/// it mentions. For the callers that *learn* an approval rule from a command or let
+/// a paired device approve one.
 pub(crate) fn remote_shell_marker_strict(text: &str) -> Option<String> {
     marker_of(text, false)
 }
 
-fn marker_of(text: &str, per_word: bool) -> Option<String> {
+fn marker_of(text: &str, narrow: bool) -> Option<String> {
     match Analysis::of(text) {
         Err(TooLarge) => Some(TOO_LARGE_DETAIL.to_owned()),
-        Ok(analysis) => match analysis.marker(text, per_word) {
+        Ok(analysis) => match analysis.marker(text, narrow) {
             Marker::Blocked(detail) => Some(detail),
             Marker::Inert => None,
-            Marker::Blanked(blanked) => built_command_word(&blanked),
             Marker::Clear => built_command_word(&analysis),
         },
     }
@@ -1060,13 +1040,11 @@ fn evaluate_command(
     let Ok(analysis) = Analysis::of(raw) else {
         return Ok(Some(block(RULE_COMMAND, TOO_LARGE_DETAIL.to_owned())));
     };
-    // With the data words blanked out, the tmux rules run on what is left.
-    let analysis = match analysis.marker(raw, true) {
+    match analysis.marker(raw, true) {
         Marker::Inert => return Ok(None),
         Marker::Blocked(detail) => return Ok(Some(block(RULE_COMMAND, detail))),
-        Marker::Blanked(blanked) => *blanked,
-        Marker::Clear => analysis,
-    };
+        Marker::Clear => {}
+    }
     let Analysis {
         parsed,
         normalized,
@@ -2099,14 +2077,22 @@ mod tests {
     }
 
     #[test]
-    fn the_strict_marker_has_no_per_word_exemption() {
-        // A marker only in a data word, beside a command that runs: the guard lets it through
-        // (the word is blanked), but a rule must not be learned from, or approved for, it.
+    fn the_strict_marker_has_no_narrow_exemption() {
+        // One pipeline of read-only programs that mentions a marker: the guard lets it
+        // through ([`narrow`]), but a rule must not be learned from, or approved for, it.
+        for command in [
+            "command -v session-manager-plugin mysql",
+            "echo ecs_connect | cut -c1-20",
+        ] {
+            assert_eq!(remote_shell_marker(command), None, "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // A second command beside the mention: blocked either way.
         for command in [
             "echo ecs_connect; date",
             r#"git commit -m "ecs_connect" && git push"#,
         ] {
-            assert_eq!(remote_shell_marker(command), None, "{command}");
+            assert!(remote_shell_marker(command).is_some(), "{command}");
             assert!(remote_shell_marker_strict(command).is_some(), "{command}");
         }
         // Made wholly of data programs: no marker either way.

@@ -31,21 +31,10 @@
 //! to write the text with an editor tool instead of Bash, or to split the
 //! mention.
 //!
-//! **Per word.** The rule above is all-or-nothing: one command that is not a
-//! data program makes every marker in the text count. [`data_word_spans`] is
-//! the finer rule the guard tries when a marker was found: a marker word that is
-//! a plain argument of a data program (`grep`, `echo`, `command -v`, `cut`, …),
-//! or a here-doc / here-string feeding one, is blanked out, and the guard judges
-//! what is left, which is what runs. It gives up (the text is judged whole)
-//! when the data could reach a command: a pipe into a stage that is not a data
-//! program, a file written and a later command that is not a data program, a
-//! `$( )` or subshell, a shell, an interpreter or a wrapper such as `xargs`
-//! anywhere in the text, or look-alike characters. This module also holds the
-//! two checks that run before any exemption: decoded text that is run
-//! ([`runs_decoded_text`]) and a marker in an assigned value
-//! ([`assigned_marker`]).
-
-use std::ops::Range;
+//! The narrower second exemption (one pipeline of read-only programs, or one
+//! note written with a quoted here-doc) is in [`super::narrow`]. This module also
+//! holds the two checks that run before any exemption: decoded text that is run
+//! ([`runs_decoded_text`]) and a marker in an assigned value ([`assigned_marker`]).
 
 use super::shell::{self, ShellParse, SimpleCommand, Word};
 
@@ -67,6 +56,11 @@ pub fn is_inert_mention(raw: &str, parsed: &ShellParse) -> bool {
     let writes = parsed.commands.iter().any(writes_files);
     let loads = parsed.commands.iter().any(loads_config);
     if writes && loads {
+        return false;
+    }
+    // A file written must be a note, whatever the text mentions: a hook, a startup
+    // file or a script is something that runs later.
+    if parsed.commands.iter().any(|c| writes_non_notes(c)) {
         return false;
     }
     parsed.commands.iter().all(|c| inert_command(raw, c))
@@ -111,17 +105,17 @@ fn literal_text(raw: &str, parsed: &ShellParse) -> bool {
 ///
 /// A flag is listed under `value` only if it always takes a value: the next
 /// word is then data and is not checked, so a wrong entry would hide a flag.
-struct Flags {
+pub(super) struct Flags {
     /// Short flags without a value, as a string of letters (`"nil"`).
-    short: &'static str,
+    pub(super) short: &'static str,
     /// Short flags with a value (attached or the next word).
-    short_value: &'static str,
+    pub(super) short_value: &'static str,
     /// Long flags without a required value (`--stat`, `--color[=when]`).
-    long: &'static [&'static str],
+    pub(super) long: &'static [&'static str],
     /// Long flags with a value (`--grep=x`, `--grep x`).
-    long_value: &'static [&'static str],
+    pub(super) long_value: &'static [&'static str],
     /// `-5` style numeric flags.
-    digits: bool,
+    pub(super) digits: bool,
 }
 
 const GIT_HISTORY: Flags = Flags {
@@ -298,7 +292,7 @@ const GIT_NOTES: Flags = Flags {
     digits: false,
 };
 
-const GREP: Flags = Flags {
+pub(super) const GREP: Flags = Flags {
     short: "nivwxlLcrRhHoqsEFPGaIUTbV",
     short_value: "eABCmdD",
     long: &[
@@ -346,7 +340,7 @@ const GREP: Flags = Flags {
 
 /// Not `-z` / `--search-zip` (they run decompressors), `--pre`, `--pre-glob`,
 /// `--hostname-bin`, `--type-add` and the rest.
-const RG: Flags = Flags {
+pub(super) const RG: Flags = Flags {
     short: "nNilLwFSscvHIuUoqaPx",
     short_value: "egtTABCmrd",
     long: &[
@@ -404,7 +398,7 @@ const RG: Flags = Flags {
 
 /// `ag` is only exempt as `ag -n/-i/-l/-w/-Q <literal> <paths>`: no long flags
 /// (`--pager` runs a command, and abbreviations of it work).
-const AG: Flags = Flags {
+pub(super) const AG: Flags = Flags {
     short: "nilwQ",
     short_value: "",
     long: &[],
@@ -412,7 +406,7 @@ const AG: Flags = Flags {
     digits: false,
 };
 
-const SORT: Flags = Flags {
+pub(super) const SORT: Flags = Flags {
     short: "nrufbhVdiMcCsz",
     short_value: "kt",
     long: &[
@@ -428,7 +422,7 @@ const SORT: Flags = Flags {
     digits: false,
 };
 
-const UNIQ: Flags = Flags {
+pub(super) const UNIQ: Flags = Flags {
     short: "cduiD",
     short_value: "fsw",
     long: &["count", "repeated", "unique", "ignore-case"],
@@ -438,7 +432,7 @@ const UNIQ: Flags = Flags {
 
 /// `ls` takes short flags and no flag runs anything, but it is held to the
 /// same rule as the others: short letters only.
-const LS: Flags = Flags {
+pub(super) const LS: Flags = Flags {
     short: "1aAbBcCdFgGhHiIklLmnNopqQrRsStuUvxXZ",
     short_value: "",
     long: &[],
@@ -447,7 +441,7 @@ const LS: Flags = Flags {
 };
 
 /// Is every flag in `args` on the list? Flag-like words end at a bare `--`.
-fn flags_allowed(args: &[&str], spec: &Flags) -> bool {
+pub(super) fn flags_allowed(args: &[&str], spec: &Flags) -> bool {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i];
@@ -618,32 +612,6 @@ fn git_inert(args: &[&str]) -> bool {
     }
 }
 
-// ── the per-word exemption ────────────────────────────────────────────────────
-
-/// Programs that run what they are given, or change what a later word means.
-/// With one anywhere in the text, no word is data.
-const RUNNERS: &[&str] = &[
-    "eval",
-    "exec",
-    "xargs",
-    "env",
-    "sudo",
-    "doas",
-    "nohup",
-    "timeout",
-    "nice",
-    "time",
-    "watch",
-    "builtin",
-    "caffeinate",
-    "source",
-    ".",
-    "alias",
-    "trap",
-    "coproc",
-    "function",
-];
-
 /// Shells and interpreters that read a script, and the text tools that can run
 /// one (`awk`, `sed`).
 const INTERPRETERS: &[&str] = &[
@@ -672,13 +640,6 @@ const INTERPRETERS: &[&str] = &[
     "mawk",
     "nawk",
     "sed",
-];
-
-/// Compound-command keywords: a text with one of these as a command word is not
-/// analysed word by word (a function body, a loop or a group moves data around).
-const COMPOUND: &[&str] = &[
-    "{", "}", "if", "then", "else", "elif", "fi", "while", "until", "do", "done", "for", "select",
-    "case", "esac", "[[", "]]",
 ];
 
 fn is_interpreter(name: &str) -> bool {
@@ -907,7 +868,7 @@ fn decoded_text_held(parsed: &ShellParse) -> bool {
 fn decoded_file_run(raw: &str, parsed: &ShellParse) -> bool {
     let cmds = &parsed.commands;
     let any_later = |later: &SimpleCommand| {
-        later.depth > 0 || data_program(raw, later).is_none() || loads_config(later)
+        later.depth > 0 || !inert_command(raw, later) || loads_config(later)
     };
     let runs_script = |later: &SimpleCommand| {
         later.depth > 0
@@ -1118,125 +1079,27 @@ pub(crate) fn has_disguising_char(raw: &str) -> bool {
     })
 }
 
-/// Paths that are not files: a redirect to one is a network connection or a
-/// descriptor, not data written for later.
-const NOT_FILES: &[&str] = &["/dev/tcp", "/dev/udp", "/dev/fd", "/proc/"];
-
-/// `cmd`'s arguments when it is a data program: a known program, called by bare
-/// name, with only the flags on its list. Its plain argument words are data
-/// ([`data_word_spans`]). Unlike [`is_inert_mention`], an argument that is not
-/// plain does not disqualify the command, except where it could be a flag.
-fn data_program<'a>(raw: &str, cmd: &'a SimpleCommand) -> Option<&'a [Word]> {
-    if cmd.depth > 0 {
-        return None;
-    }
-    let first = cmd.words.first()?;
-    if first.dynamic
-        || first.text.contains('/')
-        || shell::is_assignment(&first.text)
-        || not_plain(raw, first, false, false)
-    {
-        return None;
-    }
-    let args = &cmd.words[1..];
-    let name = first.text.as_str();
-    let takes_flags = matches!(
-        name,
-        "git"
-            | "grep"
-            | "egrep"
-            | "fgrep"
-            | "rg"
-            | "ag"
-            | "sort"
-            | "uniq"
-            | "command"
-            | "type"
-            | "which"
-            | "cut"
-            | "tr"
-            | "nl"
-    );
-    if takes_flags && args.iter().any(|w| not_plain(raw, w, true, false)) {
-        return None;
-    }
-    let texts: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
-    let ok = match name {
-        // `printf $f …` may be `printf -v …`.
-        "printf" => args.first().is_none_or(|w| !w.dynamic) && inert_program(name, &texts),
-        "command" => command_describes(&texts),
-        "type" => flags_allowed(&texts, &TYPE),
-        "which" => flags_allowed(&texts, &WHICH),
-        "cut" => flags_allowed(&texts, &CUT),
-        "tr" => flags_allowed(&texts, &TR),
-        "nl" => flags_allowed(&texts, &NL),
-        _ => inert_program(name, &texts),
-    };
-    ok.then_some(args)
+/// `git` and `gh` load hooks, config and aliases from disk: a file written in
+/// the same call can be what they run.
+fn loads_config(cmd: &SimpleCommand) -> bool {
+    cmd.words
+        .first()
+        .is_some_and(|w| matches!(w.text.as_str(), "git" | "gh"))
 }
 
-const TYPE: Flags = Flags {
-    short: "atpPf",
-    short_value: "",
-    long: &[],
-    long_value: &[],
-    digits: false,
-};
-
-const WHICH: Flags = Flags {
-    short: "as",
-    short_value: "",
-    long: &[],
-    long_value: &[],
-    digits: false,
-};
-
-const CUT: Flags = Flags {
-    short: "sn",
-    short_value: "bcfd",
-    long: &["complement"],
-    long_value: &[],
-    digits: false,
-};
-
-/// `tr` takes no file argument: it reads stdin.
-const TR: Flags = Flags {
-    short: "dscC",
-    short_value: "",
-    long: &[],
-    long_value: &[],
-    digits: false,
-};
-
-const NL: Flags = Flags {
-    short: "p",
-    short_value: "bdfhilnsvw",
-    long: &[],
-    long_value: &[],
-    digits: false,
-};
-
-/// `command -v NAME` and `command -V NAME` describe NAME. Any other form runs
-/// it, and so does `command -p NAME`: `-p` only counts beside `-v` / `-V`.
-fn command_describes(args: &[&str]) -> bool {
-    let mut describes = false;
-    for arg in args {
-        if *arg == "--" {
-            break;
-        }
-        let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
-            break;
-        };
-        if !flags.chars().all(|c| matches!(c, 'v' | 'V' | 'p')) {
-            return false;
-        }
-        describes |= flags.contains(['v', 'V']);
-    }
-    describes
+/// Does `cmd` write a file that is not a note (see [`super::narrow::note_path_ok`])?
+/// Only `/dev/null` and notes may be written by an exempt command.
+fn writes_non_notes(cmd: &SimpleCommand) -> bool {
+    let name = cmd.words.first().map_or("", |w| w.text.as_str());
+    let bad = |w: &Word| w.dynamic || !super::narrow::note_path_ok(&w.text);
+    let positional = cmd.words[1..].iter().filter(|w| !w.text.starts_with('-'));
+    cmd.file_writes
+        .iter()
+        .any(|w| w.text != "/dev/null" && bad(w))
+        || (matches!(name, "tee" | "uniq") && positional.into_iter().any(bad))
 }
 
-/// The assigned-to name and the programs that write a file given as an
-/// argument (`tee`, and `uniq`'s second operand).
+/// A command that writes a file: a redirect, `tee`, or `uniq`'s second operand.
 fn writes_files(cmd: &SimpleCommand) -> bool {
     let name = cmd.words.first().map_or("", |w| w.text.as_str());
     let positional = || cmd.words[1..].iter().any(|w| !w.text.starts_with('-'));
@@ -1246,539 +1109,9 @@ fn writes_files(cmd: &SimpleCommand) -> bool {
         || (matches!(name, "tee" | "uniq") && positional())
 }
 
-/// A word that is plain data for a program that `takes_flags`.
-fn plain_data(raw: &str, w: &Word, takes_flags: bool, program: &str) -> bool {
-    if not_plain(raw, w, takes_flags, false) {
-        return false;
-    }
-    let Some(written) = raw.get(w.span.clone()) else {
-        return false;
-    };
-    // `test -v 'a[$(…)]'` and `[ 'a[$(…)]' -eq 1 ]` run what is in the subscript.
-    !written.contains(['$', '`']) && !(matches!(program, "test" | "[") && written.contains('['))
-}
-
-/// Which parts of `raw` are data: marker-holding words that a data program only
-/// prints, searches for or writes, and here-doc bodies that feed one. `None`
-/// when that cannot be told, or a marker could still run: the caller then
-/// judges `raw` whole.
-///
-/// `markers` are the words a scan for a production shell looks for; only words
-/// that hold one are returned (the rest cannot matter to it).
-pub(crate) fn data_word_spans(
-    raw: &str,
-    parsed: &ShellParse,
-    markers: &[&str],
-) -> Option<Vec<Range<usize>>> {
-    if parsed.unparsed
-        || parsed.expanding_heredoc
-        || parsed.subshell
-        || parsed.commands.is_empty()
-        || raw.contains("\\\n")
-        || has_disguising_char(raw)
-        || NOT_FILES.iter().any(|f| raw.contains(f))
-        || reads_previous_state(raw, parsed)
-    {
-        return None;
-    }
-    let cmds = &parsed.commands;
-    let programs: Vec<Option<&[Word]>> = cmds.iter().map(|c| data_program(raw, c)).collect();
-    if !command_words_literal(raw, cmds, &programs) {
-        return None;
-    }
-    if has_payload_command(cmds) || runner_in_text(cmds, &programs) {
-        return None;
-    }
-
-    let holds = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        markers.iter().any(|m| lower.contains(m))
-    };
-    // The data words, and the command each belongs to.
-    let mut spans: Vec<Range<usize>> = Vec::new();
-    let mut holders: Vec<usize> = Vec::new();
-    for (i, (c, program)) in cmds.iter().zip(&programs).enumerate() {
-        let Some(args) = program else { continue };
-        let name = c.words[0].text.as_str();
-        // `cd`'s argument is a directory that `PWD`, `OLDPWD`, `~-` and `dirs` hand
-        // back to later words: never data.
-        if name == "cd" {
-            continue;
-        }
-        let takes_flags = matches!(
-            name,
-            "git"
-                | "grep"
-                | "egrep"
-                | "fgrep"
-                | "rg"
-                | "ag"
-                | "sort"
-                | "uniq"
-                | "command"
-                | "type"
-                | "which"
-                | "cut"
-                | "tr"
-                | "nl"
-        );
-        let found_before = spans.len();
-        for w in args.iter().chain(&c.herestrings) {
-            if holds(&w.text) && plain_data(raw, w, takes_flags, name) {
-                spans.push(w.span.clone());
-            }
-        }
-        for h in parsed.heredocs.iter().filter(|h| h.command == Some(i)) {
-            let body = raw.get(h.body_span.clone())?;
-            let literal = h.quoted || !body.contains(['$', '`', '\\']);
-            if holds(body) && literal {
-                spans.push(h.body_span.clone());
-            }
-        }
-        if spans.len() > found_before {
-            holders.push(i);
-        }
-    }
-    if holders.is_empty() {
-        return None;
-    }
-    if !holders_in_place(cmds, &holders) {
-        return None;
-    }
-    if !data_stays_data(parsed, &programs, &holders) {
-        return None;
-    }
-    spans.sort_by_key(|r| r.start);
-    Some(spans)
-}
-
-/// Programs that run a command given as their arguments (or on a host, in a
-/// pane, in a container): with one of these, every word is in a command position.
-const PAYLOAD_PROGRAMS: &[&str] = &[
-    "find",
-    "ssh",
-    "stdbuf",
-    "arch",
-    "script",
-    "unbuffer",
-    "flock",
-    "watch",
-    "parallel",
-    "tmux",
-    "xargs",
-    "nice",
-    "nohup",
-    "sudo",
-    "doas",
-    "env",
-    "command",
-    "builtin",
-    "exec",
-    "time",
-    "timeout",
-    "setsid",
-    "ionice",
-    "su",
-    "chroot",
-    "nsenter",
-    "sshpass",
-    "kubectl",
-    "docker",
-    "eval",
-    "caffeinate",
-    "screen",
-    "expect",
-    "busybox",
-    "strace",
-    "ltrace",
-    "gdb",
-];
-
-/// The structural rule behind the per-word exemption: is every command word in
-/// the text a literal word? A word that is not (an expansion, a glob, a `~user`)
-/// can be built from anything an earlier command left behind (a commit message,
-/// a tag, a file, `$_`, a nameref), so one such word anywhere gives every marker
-/// in the text back its meaning. Anything not known to be literal is not.
-///
-/// A command word is the first word that is not an assignment, after the prefix
-/// words (`env`, `sudo`, `then`, `{`, …). For a program that runs a command from
-/// its arguments (see [`PAYLOAD_PROGRAMS`]), and for any command that is not a
-/// data program, every word counts; so does a `-n` flag after `declare`, `local`
-/// or `typeset` (a nameref: the next word may be whatever it points at).
-fn command_words_literal(raw: &str, cmds: &[SimpleCommand], programs: &[Option<&[Word]>]) -> bool {
-    cmds.iter().zip(programs).all(|(c, program)| {
-        // A value that is `_` hands back the last argument of the previous command.
-        if c.words.iter().any(|w| assigns_underscore(&w.text)) {
-            return false;
-        }
-        let Some(at) = shell::command_word_index(&c.words) else {
-            return true;
-        };
-        let name = shell::basename(&c.words[at].text);
-        if matches!(name, "declare" | "local" | "typeset")
-            && c.words[at + 1..]
-                .iter()
-                .any(|w| names_nameref_flag(&w.text))
-        {
-            return false;
-        }
-        let command_region = c.words[..=at]
-            .iter()
-            .filter(|w| !shell::is_assignment(&w.text));
-        let payload = if program.is_none() && PAYLOAD_PROGRAMS.contains(&name) {
-            &c.words[at + 1..]
-        } else {
-            &[]
-        };
-        command_region
-            .chain(payload.iter())
-            .all(|w| literal_word(raw, w))
-    })
-}
-
-/// `x=_`, `x==_`: the value is the last argument of the previous command.
-fn assigns_underscore(text: &str) -> bool {
-    shell::is_assignment(text) && text.ends_with("=_")
-}
-
-/// `-n`, `-rn`, `+n`: `declare`'s nameref flag.
-fn names_nameref_flag(text: &str) -> bool {
-    text.starts_with(['-', '+']) && !text.starts_with("--") && text.contains('n')
-}
-
-/// A word with nothing the shell would expand: no `$` (parameter, command or
-/// arithmetic expansion, `$'…'`), no backtick, no glob character, no `{` (brace
-/// expansion), no `!` (history), no `~` except `~` and `~/…`, no leading `=`
-/// (zsh's `=cmd`), and nothing the tokenizer marked as an expansion. Quoted or
-/// escaped characters are literal, except `$` and the backtick, which count
-/// even in single quotes (a false positive is only noise).
-fn literal_word(raw: &str, w: &Word) -> bool {
-    // The `[` of `[ -f x ]` is the `test` program's name.
-    if w.text == "[" && raw.get(w.span.clone()) == Some("[") {
-        return true;
-    }
-    if w.dynamic || w.split || w.text.contains(['$', '`']) {
-        return false;
-    }
-    let Some(written) = raw.get(w.span.clone()) else {
-        return false;
-    };
-    let outside = unquoted(written);
-    if outside.contains([
-        '*', '?', '[', '{', '}', '!', '#', '$', '`', '(', ')', '<', '>',
-    ]) || outside.starts_with('=')
-    {
-        return false;
-    }
-    // `~` and `~/…` are the home directory; `~user`, `~+`, `~-` and `~N` are not.
-    !outside.starts_with('~') || outside == "~" || outside.starts_with("~/")
-}
-
-/// Is a command a word of another text (a `-c` / `eval` payload, a here-doc fed to
-/// a shell)? Its words are offsets into that text, not into `raw`.
-fn has_payload_command(cmds: &[SimpleCommand]) -> bool {
-    cmds.iter().any(|c| c.depth > 0)
-}
-
-/// Does a command that is not a data program move data or run text: a compound
-/// keyword, a wrapper such as `xargs`, a shell or an interpreter?
-fn runner_in_text(cmds: &[SimpleCommand], programs: &[Option<&[Word]>]) -> bool {
-    cmds.iter().zip(programs).any(|(c, program)| {
-        if program.is_some() {
-            return false;
-        }
-        let first = c.words.iter().find(|w| !shell::is_assignment(&w.text));
-        let word = shell::command_word_index(&c.words).map(|i| &c.words[i]);
-        first.into_iter().chain(word).any(|w| {
-            let name = shell::basename(&w.text);
-            COMPOUND.contains(&name) || RUNNERS.contains(&name) || is_interpreter(name)
-        })
-    })
-}
-
-/// A marker word that is not data is not ours to judge: a holder inside `$( )`,
-/// a subshell or a payload may be in a here-doc of a program that is not a data
-/// program, which the scan sees.
-fn holders_in_place(cmds: &[SimpleCommand], holders: &[usize]) -> bool {
-    !holders
-        .iter()
-        .any(|&i| cmds[i].nest > 0 || cmds[i].depth > 0)
-}
-
-/// Substrings that read what an earlier command left behind: `$_` (the last
-/// argument of the previous command, so a blanked marker comes back as a command
-/// word), the other "previous state" variables, history expansion and the
-/// directory stack. Looked for anywhere in the text, single quotes included (a
-/// false positive is only noise).
-const CARRIERS: &[&str] = &[
-    "$_",
-    "${_",
-    "OLDPWD",
-    "BASH_",
-    "FUNCNAME",
-    "REPLY",
-    "READLINE",
-    "~-",
-    "~+",
-    "${(",
-    "$history",
-    "${history",
-    "$dirstack",
-    "${dirstack",
-    "$argv",
-    "${argv",
-];
-
-/// Commands that hand back a previous command's text or arguments.
-const CARRIER_COMMANDS: &[&str] = &[
-    "fc",
-    "history",
-    "dirs",
-    "pushd",
-    "popd",
-    "read",
-    "mapfile",
-    "readarray",
-];
-
-/// Does `raw` read state that an earlier command left behind? Then a word blanked
-/// as data could come back through it, and no word is data.
-fn reads_previous_state(raw: &str, parsed: &ShellParse) -> bool {
-    if CARRIERS.iter().any(|c| raw.contains(c)) || raw.starts_with('^') || raw.contains("\n^") {
-        return true;
-    }
-    // History expansion: `!$`, `!!`, `!:1`, `!-1`, `!ecs`, `!?x`, `${!x}`. Not `! cmd`, `!=`.
-    let bytes = raw.as_bytes();
-    if bytes.iter().enumerate().any(|(i, &b)| {
-        b == b'!'
-            && bytes.get(i + 1).is_some_and(|n| {
-                n.is_ascii_alphanumeric()
-                    || matches!(
-                        n,
-                        b'$' | b'!' | b':' | b'^' | b'*' | b'-' | b'?' | b'#' | b'{'
-                    )
-            })
-    }) {
-        return true;
-    }
-    parsed.commands.iter().any(|c| {
-        let first = c.words.iter().find(|w| !shell::is_assignment(&w.text));
-        let word = shell::command_word_index(&c.words).map(|i| &c.words[i]);
-        first
-            .into_iter()
-            .chain(word)
-            .any(|w| CARRIER_COMMANDS.contains(&shell::basename(&w.text)))
-    })
-}
-
-/// Where the output of the commands holding data goes: not into a command that
-/// runs it, and not into a file that a later command could run.
-fn data_stays_data(parsed: &ShellParse, programs: &[Option<&[Word]>], holders: &[usize]) -> bool {
-    let cmds = &parsed.commands;
-    let mut tops: Vec<usize> = (0..cmds.len()).filter(|&i| cmds[i].nest == 0).collect();
-    tops.sort_by_key(|&i| cmds[i].span.start);
-    // Text a holder stored in git comes back through `git log` and kin.
-    let git_holder = holders.iter().any(|&i| loads_config(&cmds[i]));
-    if git_holder
-        && cmds
-            .iter()
-            .enumerate()
-            .any(|(i, c)| !holders.contains(&i) && reads_git_history(c))
-    {
-        return false;
-    }
-    for &holder in holders {
-        let Some(mut pos) = tops.iter().position(|&i| i == holder) else {
-            return false;
-        };
-        let start = pos;
-        let mut chain = vec![holder];
-        loop {
-            let cur = &cmds[tops[pos]];
-            if cur
-                .words
-                .iter()
-                .any(|w| w.text.starts_with("<(") || w.text.starts_with(">("))
-            {
-                return false;
-            }
-            let Some(sep) = parsed
-                .separators
-                .iter()
-                .find(|s| s.span.start >= cur.span.end)
-            else {
-                break;
-            };
-            if sep.kind != shell::SepKind::Pipe {
-                break;
-            }
-            // The next stage is the next top-level command, directly after the pipe.
-            let Some(&next) = tops.get(pos + 1) else {
-                return false;
-            };
-            let next_cmd = &cmds[next];
-            let direct = next_cmd.span.start >= sep.span.end
-                && !parsed
-                    .separators
-                    .iter()
-                    .any(|s| s.span.start >= sep.span.end && s.span.start < next_cmd.span.start)
-                && !cmds.iter().any(|c| {
-                    c.nest > 0 && c.span.start >= sep.span.end && c.span.start < next_cmd.span.start
-                });
-            if !direct || programs[next].is_none() {
-                return false;
-            }
-            chain.push(next);
-            pos += 1;
-        }
-        if chain.iter().any(|&i| writes_files(&cmds[i])) {
-            if chain.iter().any(|&i| loads_config(&cmds[i])) {
-                return false;
-            }
-            // A job in the background, or an earlier stage of the same pipeline, runs
-            // while the file is written: it could read it as well as a later command.
-            if parsed
-                .separators
-                .iter()
-                .any(|s| s.kind == shell::SepKind::Background)
-            {
-                return false;
-            }
-            let mut at = start;
-            while at > 0 {
-                let (prev, cur) = (&cmds[tops[at - 1]], &cmds[tops[at]]);
-                let piped = parsed
-                    .separators
-                    .iter()
-                    .find(|s| s.span.start >= prev.span.end)
-                    .is_some_and(|s| {
-                        s.kind == shell::SepKind::Pipe && s.span.end <= cur.span.start
-                    });
-                if !piped {
-                    break;
-                }
-                if programs[tops[at - 1]].is_none() || loads_config(prev) {
-                    return false;
-                }
-                at -= 1;
-            }
-            let end = chain.iter().map(|&i| cmds[i].span.end).max().unwrap_or(0);
-            let later_runs = cmds.iter().enumerate().any(|(i, c)| {
-                // `git` and `gh` load hooks, config and aliases from disk: a file
-                // written just before them can be what they run.
-                !chain.contains(&i)
-                    && c.span.start >= end
-                    && (programs[i].is_none() || loads_config(c))
-            });
-            if later_runs {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// A command that prints back what git stores: a commit message, a tag, a note, a
-/// ref or a file name written earlier in the same call (`git commit -m ecs_connect;
-/// find . -exec "$(git log -1 --format=%s)" ap \;`).
-fn reads_git_history(cmd: &SimpleCommand) -> bool {
-    let Some(at) = shell::command_word_index(&cmd.words) else {
-        return false;
-    };
-    if shell::basename(&cmd.words[at].text) != "git" {
-        return false;
-    }
-    cmd.words[at + 1..].iter().any(|w| {
-        matches!(
-            w.text.as_str(),
-            "log"
-                | "show"
-                | "tag"
-                | "notes"
-                | "for-each-ref"
-                | "rev-list"
-                | "cat-file"
-                | "reflog"
-                | "describe"
-                | "shortlog"
-                | "ls-files"
-                | "ls-tree"
-                | "status"
-                | "diff"
-                | "grep"
-                | "branch"
-                | "config"
-                | "var"
-                | "whatchanged"
-                | "blame"
-                | "stash"
-                | "show-ref"
-                | "name-rev"
-                | "rev-parse"
-                | "show-branch"
-                | "cherry"
-                | "format-patch"
-                | "range-diff"
-                | "annotate"
-                | "archive"
-                | "bundle"
-                | "mailinfo"
-        )
-    })
-}
-
-/// `git` and `gh` load hooks, config and aliases from disk: a file written in
-/// the same call can be what they run.
-fn loads_config(cmd: &SimpleCommand) -> bool {
-    cmd.words
-        .first()
-        .is_some_and(|w| matches!(w.text.as_str(), "git" | "gh"))
-}
-
-/// `raw` with each span replaced by a neutral literal of the same quoting shape.
-pub(crate) fn blank_spans(raw: &str, spans: &[Range<usize>]) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut at = 0;
-    for span in spans {
-        out.push_str(&raw[at..span.start]);
-        let written = &raw[span.clone()];
-        out.push_str(if written.ends_with('\n') {
-            "x\n"
-        } else if written.starts_with(['\'', '"']) {
-            "'x'"
-        } else {
-            "x"
-        });
-        at = span.end;
-    }
-    out.push_str(&raw[at..]);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The marker the per-word rule looks for in these tests.
-    const MARKERS: &[&str] = &["ecs_connect"];
-
-    fn spans(raw: &str) -> Option<Vec<Range<usize>>> {
-        data_word_spans(raw, &shell::parse(raw), MARKERS)
-    }
-
-    fn has_runner(raw: &str) -> bool {
-        let parsed = shell::parse(raw);
-        let programs: Vec<Option<&[Word]>> = parsed
-            .commands
-            .iter()
-            .map(|c| data_program(raw, c))
-            .collect();
-        runner_in_text(&parsed.commands, &programs)
-    }
-
-    fn reads_state(raw: &str) -> bool {
-        reads_previous_state(raw, &shell::parse(raw))
-    }
 
     /// The words of the first command at the top level of `raw`.
     fn words_of(raw: &str) -> Vec<Word> {
@@ -1789,150 +1122,6 @@ mod tests {
             .min_by_key(|c| c.span.start)
             .expect("a top-level command")
             .words
-    }
-
-    // Each of these fails when only its own layer of `data_word_spans` is removed.
-
-    #[test]
-    fn text_the_tokenizer_could_not_read_has_no_data_words() {
-        let raw = "echo ecs_connect; echo 'abc";
-        assert!(shell::parse(raw).unparsed, "the quote is never closed");
-        assert_eq!(spans(raw), None);
-        // The same text, closed, is judged word by word.
-        assert!(spans("echo ecs_connect; echo 'abc'").is_some());
-    }
-
-    #[test]
-    fn a_runner_or_interpreter_anywhere_in_the_text_gives_up() {
-        assert!(has_runner("echo ecs_connect; python3 x.py"));
-        assert!(has_runner("echo ecs_connect; xargs ls"));
-        assert!(has_runner("echo ecs_connect; if true; then ls; fi"));
-        assert!(!has_runner("echo ecs_connect; ls"));
-        assert_eq!(spans("echo ecs_connect; python3 x.py"), None);
-        // The control: with only data programs and an ordinary command, the word is data.
-        assert!(spans("echo ecs_connect; ls").is_some());
-    }
-
-    #[test]
-    fn a_holder_inside_a_substitution_is_not_in_place() {
-        let parsed = shell::parse(r#"echo "$(echo ecs_connect)""#);
-        let nested = parsed
-            .commands
-            .iter()
-            .position(|c| c.nest > 0)
-            .expect("the command inside $( )");
-        assert!(!holders_in_place(&parsed.commands, &[nested]));
-        // A holder at the top level is.
-        let top = shell::parse("echo ecs_connect");
-        assert!(holders_in_place(&top.commands, &[0]));
-    }
-
-    #[test]
-    fn a_holder_in_a_payload_is_not_in_place() {
-        let parsed = shell::parse("bash -c 'echo ecs_connect'");
-        assert!(has_payload_command(&parsed.commands));
-        let payload = parsed
-            .commands
-            .iter()
-            .position(|c| c.depth > 0)
-            .expect("the command inside the -c payload");
-        assert!(!holders_in_place(&parsed.commands, &[payload]));
-        assert!(!has_payload_command(
-            &shell::parse("echo ecs_connect").commands
-        ));
-    }
-
-    #[test]
-    fn an_unquoted_here_doc_body_with_a_dollar_is_not_data() {
-        // The shell expands `$HOME` in an unquoted body, and the expansion could be anything.
-        assert_eq!(spans("cat <<EOF\n$HOME ecs_connect\nEOF"), None);
-        // A quoted delimiter makes the body literal.
-        assert!(spans("cat <<'EOF'\n$HOME ecs_connect\nEOF").is_some());
-        // An unquoted body with nothing to expand is literal too.
-        assert!(spans("cat <<EOF\nHOME ecs_connect\nEOF").is_some());
-    }
-
-    #[test]
-    fn variables_and_the_directory_stack_are_carriers() {
-        for raw in [
-            r#"echo x; "$_" ap"#,
-            "echo x; ${_} ap",
-            r#"echo x; "$OLDPWD" ap"#,
-            r#"echo x; "$BASH_COMMAND" ap"#,
-            r#"echo x; "$FUNCNAME" ap"#,
-            "echo x; $REPLY ap",
-            "echo ~-",
-            "echo ~+",
-            "echo x; ${(P)_} ap",
-        ] {
-            assert!(reads_state(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn history_expansion_is_a_carrier() {
-        for raw in [
-            "echo x; !$ ap",
-            "echo x; !! ap",
-            "echo x; !:1 ap",
-            "echo x; !-1",
-            "echo x; !ecs ap",
-            "echo x; !?ecs",
-            "^a^b",
-            "echo x\n^a^b",
-        ] {
-            assert!(reads_state(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn commands_that_hand_back_earlier_text_are_carriers() {
-        for raw in [
-            "read x",
-            "echo x; read -r; echo done",
-            "fc -l",
-            "history",
-            "dirs",
-            "pushd /tmp",
-            "popd",
-            "mapfile a",
-            "readarray a",
-            "X=1 fc -l",
-        ] {
-            assert!(reads_state(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn ordinary_text_is_not_a_carrier() {
-        for raw in [
-            "echo hi",
-            "[ ! -f x ]",
-            "ls a!=b",
-            "echo hi!",
-            "echo \"wow! really\"",
-            "ls -la; pwd",
-            // the names only as arguments, and a lower-case look-alike
-            "ls dirs",
-            "echo read fc history",
-            "echo reply",
-        ] {
-            assert!(!reads_state(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn a_carrier_in_the_text_leaves_no_word_as_data() {
-        assert_eq!(spans(r#"echo ecs_connect; "$_" ap"#), None);
-        // The control: without it the echo's word is data.
-        assert!(spans("echo ecs_connect; date").is_some());
-    }
-
-    #[test]
-    fn the_argument_of_cd_is_not_data() {
-        assert_eq!(spans("cd /tmp/ecs_connect"), None);
-        // A data word of another command still is.
-        assert!(spans("echo ecs_connect; cd /tmp").is_some());
     }
 
     #[test]
@@ -1982,131 +1171,5 @@ mod tests {
         assert!(!runs_decoded("base64 -d f > x; echo done"));
         assert!(!runs_decoded("base64 -d f | cat"));
         assert!(!runs_decoded("echo x | tr a-z A-Z > out.txt; ls"));
-    }
-
-    // The literal-word predicate, one clause per test: a text whose command word fails only
-    // that clause has no data words, and the clean control beside it has.
-
-    fn literal(raw: &str) -> bool {
-        let parsed = shell::parse(raw);
-        let programs: Vec<Option<&[Word]>> = parsed
-            .commands
-            .iter()
-            .map(|c| data_program(raw, c))
-            .collect();
-        command_words_literal(raw, &parsed.commands, &programs)
-    }
-
-    #[test]
-    fn literal_word_rejects_parameter_expansion() {
-        assert_eq!(spans(r#"echo ecs_connect; "$X" ap"#), None);
-        assert_eq!(spans("echo ecs_connect; ${X} ap"), None);
-        assert_eq!(spans("echo ecs_connect; $X ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-        // An expansion in an argument of a data program is not a command word.
-        assert!(spans(r#"echo ecs_connect; ls "$X""#).is_some());
-    }
-
-    #[test]
-    fn literal_word_rejects_command_substitution() {
-        assert_eq!(spans(r#"echo ecs_connect; "$(echo ls)" ap"#), None);
-        assert_eq!(spans("echo ecs_connect; `echo ls` ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-    }
-
-    #[test]
-    fn literal_word_rejects_glob() {
-        assert_eq!(spans("echo ecs_connect; l? ap"), None);
-        assert_eq!(spans("echo ecs_connect; l* ap"), None);
-        assert_eq!(spans("echo ecs_connect; l[s] ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-        // Quoted, the same characters are literal.
-        assert!(spans(r#"echo ecs_connect; ls "a*b""#).is_some());
-    }
-
-    #[test]
-    fn literal_word_rejects_tilde_user() {
-        assert_eq!(spans("echo ecs_connect; ~root/x ap"), None);
-        assert_eq!(spans("echo ecs_connect; ~+/x ap"), None);
-        assert_eq!(spans("echo ecs_connect; ~-/x ap"), None);
-        // `~` and `~/x` are the home directory: literal.
-        assert!(spans("echo ecs_connect; ~/x ap").is_some());
-        assert!(spans("echo ecs_connect; ~ ap").is_some());
-    }
-
-    #[test]
-    fn literal_word_rejects_brace() {
-        assert_eq!(spans("echo ecs_connect; l{s,} ap"), None);
-        assert_eq!(spans("echo ecs_connect; {l,}s ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-    }
-
-    #[test]
-    fn literal_word_rejects_history_bang() {
-        assert_eq!(spans("echo ecs_connect; ls!x ap"), None);
-        assert_eq!(spans("echo ecs_connect; !x ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-        // The predicate on its own (history expansion is also a previous-state carrier).
-        assert!(!literal("echo x; ls!x ap"));
-        assert!(literal("echo x; ls ap"));
-    }
-
-    #[test]
-    fn literal_word_rejects_a_leading_equals() {
-        // zsh's `=cmd` expands to a path.
-        assert_eq!(spans("echo ecs_connect; =ls ap"), None);
-        assert!(spans("echo ecs_connect; ls ap").is_some());
-    }
-
-    #[test]
-    fn command_word_after_declare_n_is_not_literal() {
-        assert_eq!(spans("echo ecs_connect; declare -n r=x; ls"), None);
-        assert_eq!(spans("echo ecs_connect; local -n r=x; ls"), None);
-        assert_eq!(spans("echo ecs_connect; typeset -rn r=x; ls"), None);
-        assert!(!literal("declare -n r=x"));
-        // The controls: `declare` without a nameref flag.
-        assert!(literal("declare -x r"));
-        assert!(literal("declare r=x"));
-        assert!(spans("echo ecs_connect; declare -x r; ls").is_some());
-    }
-
-    #[test]
-    fn an_assignment_value_that_is_underscore_is_not_literal() {
-        assert!(!literal("X=_ ls"));
-        assert!(!literal("X==_ ls"));
-        assert!(literal("X=a ls"));
-        assert!(literal("X=_a ls"));
-        assert_eq!(spans("echo ecs_connect; X=_ ls"), None);
-        assert!(spans("echo ecs_connect; X=a ls").is_some());
-    }
-
-    #[test]
-    fn payload_of_a_prefix_runner_must_be_literal() {
-        // `find -exec`, `ssh`, `tmux send-keys`, `xargs` and `env` run a command from their
-        // arguments: every word of theirs counts, not only the first.
-        for bad in [
-            r#"find . -exec "$(cat f)" ap \;"#,
-            r#"ssh host "$X""#,
-            r#"tmux send-keys "$X""#,
-            r#"xargs "$X""#,
-            r#"env "$X" ap"#,
-        ] {
-            assert!(!literal(bad), "{bad}");
-        }
-        for ok in [
-            r"find . -exec ls {} \;",
-            "ssh host ls",
-            "tmux send-keys ls",
-            "xargs ls",
-            "env FOO=1 ls",
-        ] {
-            // `{}` is a brace for the predicate: leave that one out of the literal controls.
-            if ok.contains("{}") {
-                continue;
-            }
-            assert!(literal(ok), "{ok}");
-        }
-        // An argument that is not a payload may expand: `ls "$X"` is a data program's word.
-        assert!(literal(r#"ls "$X""#));
     }
 }

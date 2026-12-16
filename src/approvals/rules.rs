@@ -2123,13 +2123,18 @@ mod tests {
     }
 
     #[test]
-    fn no_rule_is_learned_from_a_command_that_mentions_a_marker_beside_one_that_runs() {
-        // The guard lets these through (the marker is a data word), but approving one must
-        // not teach a rule: learning uses the strict marker, with no per-word exemption.
+    fn no_rule_is_learned_from_a_command_that_mentions_a_marker() {
+        // `NEVER_SUBSTRINGS` already rejects every word the guard treats as a marker
+        // (`ecs`, `ssm`, `session-manager`, `execute-command`, `start-session`, `run-task`),
+        // so these are refused before the strict marker is asked: the strict marker
+        // (`remote_shell_marker_strict`, no narrow exemption) is the only one used here and
+        // adds the structural checks (decoders, assigned values) on top. What the guard lets
+        // through (one pipeline of read-only programs that mentions a marker) is never learned.
         for command in [
             "echo ecs_connect; python3 x.py",
-            "echo ecs_connect; ls",
             "echo ecs_connect && date",
+            "command -v session-manager-plugin",
+            "grep -rn ecs_connect src | head -20",
             r#"git commit -m "ecs_connect" && git push"#,
         ] {
             assert!(texts_of(command).is_empty(), "{command}");

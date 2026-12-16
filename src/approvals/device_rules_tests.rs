@@ -897,9 +897,12 @@ fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
 }
 
 #[test]
-fn a_marker_in_a_data_word_beside_a_command_that_runs_is_still_a_remote_command() {
-    // The guard allows these (the marker is data); a paired device must not approve them.
+fn a_command_that_only_mentions_a_marker_is_still_a_remote_command_for_a_paired_device() {
+    // The guard allows the first two (one pipeline of read-only programs, the narrow
+    // exemption) and blocks the rest; a paired device must not approve any of them.
     for command in [
+        "command -v session-manager-plugin mysql",
+        "echo ecs_connect | cut -c1-20",
         "echo ecs_connect; date",
         r#"git commit -m "ecs_connect" && git push"#,
         "grep -rn ecs_connect docs; make test",

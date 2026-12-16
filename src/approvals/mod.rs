@@ -37,6 +37,7 @@ pub mod wire;
 
 mod expand;
 mod inert;
+mod narrow;
 mod keys;
 mod tmux_bin;
 
