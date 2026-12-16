@@ -566,7 +566,8 @@ final class FredSlackTabTests: XCTestCase {
 
         XCTAssertTrue(tab.conversationView === view, "a new state does not close the open conversation")
         XCTAssertFalse(view.context.markReadAvailable)
-        XCTAssertFalse(view.markReadIsVisible)
+        XCTAssertTrue(view.markReadIsVisible, "Mark read in Fred stays on a read-only app")
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred")
     }
 
     func testClickingARowSelectsThatConversationButClickingASectionHeaderDoesNot() throws {

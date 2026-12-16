@@ -625,7 +625,13 @@ final class FredDetailView: NSView {
 /// Return while an input method is composing commits the composition instead.
 final class FredPromptTextView: NSTextView {
     var onConfirm: (() -> Void)?
+    /// When set, Return hands its key event here instead of calling `onConfirm`, so the owner can check that a
+    /// person typed it.
+    var onConfirmKey: ((NSEvent) -> Void)?
     var onCancel: (() -> Void)?
+    /// Offer only Cut, Copy, Paste and Select All: no Search With Google, Share, Services or Look Up (the
+    /// Slack conversation's prompt holds message text that must not leave this Mac from a menu).
+    var limitsMenu = false
 
     static func shouldConfirm(keyCode: UInt16, shift: Bool, hasMarkedText: Bool) -> Bool {
         (keyCode == 36 || keyCode == 76) && !shift && !hasMarkedText
@@ -634,11 +640,22 @@ final class FredPromptTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         if Self.shouldConfirm(keyCode: event.keyCode, shift: event.modifierFlags.contains(.shift),
                               hasMarkedText: hasMarkedText()) {
-            onConfirm?()
+            if let onConfirmKey { onConfirmKey(event) } else { onConfirm?() }
         } else {
             super.keyDown(with: event)
         }
     }
 
     override func cancelOperation(_ sender: Any?) { onCancel?() }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        limitsMenu ? FredSlackTextMenu.make(editable: true) : super.menu(for: event)
+    }
+
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?,
+                                 returnType: NSPasteboard.PasteboardType?) -> Any? {
+        limitsMenu ? nil : super.validRequestor(forSendType: sendType, returnType: returnType)
+    }
+
+    override func quickLook(with event: NSEvent) { if !limitsMenu { super.quickLook(with: event) } }
 }

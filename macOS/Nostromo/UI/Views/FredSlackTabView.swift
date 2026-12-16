@@ -23,8 +23,6 @@ struct FredSlackActions {
     }
     /// Hand an Open in Slack link (`FredSlackLinks.isSlackDeepLink`) to the system.
     var openSlack: (URL) -> Void = { _ in }
-    /// Hand a link from a message (`http`, `https`, `mailto`) to the system; called only for a person's click.
-    var openLink: (URL) -> Void = { _ in }
     /// Send text into Fred's own session. `nil` = accepted.
     var seedFred: (_ text: String, _ completion: @escaping (WorkError?) -> Void) -> Void = { _, completion in
         completion(WorkError(code: "fred_not_running", message: "Fred's session isn't running"))
@@ -218,6 +216,11 @@ final class FredSlackTabView: NSView {
         self.model = FredSlackTabModel(state: nil, source: nil, in: .current)
         super.init(frame: .zero)
         setAccessibilityIdentifier("fred.slack.pane")
+        // An accessibility element of its own, so app-control meets it and reads one fixed entry
+        // (`AppControlAX.isWithheldRoot`) instead of the conversation names and messages inside.
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Slack")
         wantsLayer = true
         layer?.backgroundColor = nil
 
@@ -407,10 +410,13 @@ final class FredSlackTabView: NSView {
 
     /// ⌘⇧M: mark the thread read when the keyboard is in it, else the conversation on screen. True when the
     /// key was used (a person check that refused it still uses it); false when nothing is open to mark.
+    /// A key typed in another window, or while this tab is hidden or its window is not the key one, is not
+    /// this tab's: false, so it falls through and is not swallowed.
     func handleMarkReadKey(_ event: NSEvent) -> Bool {
-        guard model.isSignedIn else { return false }
+        guard model.isSignedIn, !isHiddenOrHasHiddenAncestor, let window, window.isKeyWindow,
+              event.window === window else { return false }
         var target = conversationView
-        if let thread = threadView, let responder = window?.firstResponder as? NSView, responder.isDescendant(of: thread) {
+        if let thread = threadView, let responder = window.firstResponder as? NSView, responder.isDescendant(of: thread) {
             target = thread
         }
         return target?.markReadFromKeystroke(event) ?? false

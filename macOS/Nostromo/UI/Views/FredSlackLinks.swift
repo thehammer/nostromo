@@ -1,12 +1,13 @@
 import Foundation
+import NostromoKit
 
 /// Links the Slack tab builds or opens. Pure: no network, nothing is opened here.
 ///
-/// Two kinds: Open in Slack deep links, built from ids and the workspace domain the daemon reported (every part is
-/// checked before it goes into a URL), and links inside a message, which come from other people and open only
-/// for a person's click, only with a scheme in `messageSchemes`.
+/// Open in Slack deep links, built from ids and the workspace domain the daemon reported (every part is checked
+/// before it goes into a URL). A link inside a message comes from another person and is never opened: it is
+/// shown as inert text (`safeMessageURL` only decides whether its host is worth showing).
 enum FredSlackLinks {
-    /// The only schemes a link inside a message may open.
+    /// The only schemes a link inside a message is read as (to show its host).
     static let messageSchemes: Set<String> = ["http", "https", "mailto"]
     static let maxMessageLinkLength = 2048
 
@@ -45,7 +46,7 @@ enum FredSlackLinks {
         }
     }
 
-    /// `text` as a link a message may open, or nil: only `http`, `https` and `mailto`, no whitespace or control
+    /// `text` as a link a message may show a host for, or nil: only `http`, `https` and `mailto`, no whitespace or control
     /// characters, an authority for the web schemes, not absurdly long.
     static func safeMessageURL(_ text: String) -> URL? {
         guard text.count <= maxMessageLinkLength,
@@ -57,7 +58,19 @@ enum FredSlackLinks {
         return url
     }
 
-    static func isSafeMessageLink(_ url: URL) -> Bool { safeMessageURL(url.absoluteString) != nil }
+    /// Whether `url` is an Open in Slack link for exactly `workspace`: the generic shape (`isSlackDeepLink`) and
+    /// the daemon-supplied team id (a `slack:` link) or domain (an `https` link). The check made at open time.
+    /// Enterprise Grid domains (`x.enterprise.slack.com`) are not accepted: `isDomain` takes one label only, so
+    /// Open in Slack stays disabled there rather than widening the allow-list.
+    static func isSlackDeepLink(_ url: URL, workspace: SlackWorkspace?) -> Bool {
+        guard let workspace, isSlackDeepLink(url) else { return false }
+        if url.scheme?.lowercased() == "slack" {
+            let team = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "team" })?.value
+            return team == workspace.teamId
+        }
+        return url.host?.lowercased() == "\(workspace.domain).slack.com"
+    }
 
     // MARK: Parts
 

@@ -42,9 +42,6 @@ final class FredSlackSegmentsTests: XCTestCase {
         ((a[.strikethroughStyle] as? Int) ?? 0) != 0
     }
 
-    private func hasSafeLink(_ a: [NSAttributedString.Key: Any]) -> Bool {
-        a[FredSlackSegments.linkAttribute] != nil
-    }
 
     /// Nothing AppKit would open: the `.link` key appears nowhere.
     private func assertNoNativeLink(_ s: NSAttributedString, file: StaticString = #filePath, line: UInt = #line) {
@@ -154,27 +151,26 @@ final class FredSlackSegmentsTests: XCTestCase {
 
     // MARK: - Links
 
-    func testASafeLinkShowsItsLabelWithTheHostAndCarriesOnlyTheNostromoAttribute() throws {
+    func testASafeLinkShowsItsLabelWithTheHostAsInertText() throws {
         for url in ["https://example.test/notes", "http://example.test/notes"] {
             let s = attributed([.link(url: url, label: "the notes")])
             XCTAssertEqual(s.string, "the notes (example.test)", url)
             let a = try attrs(s, of: "the notes")
-            XCTAssertEqual(a[FredSlackSegments.linkAttribute] as? String, url)
+            XCTAssertNil(a[.underlineStyle], "styled like something to click")
             assertNoNativeLink(s)
         }
     }
 
-    func testAMailtoLinkIsSafeToo() throws {
+    func testAMailtoLinkIsInertTextToo() throws {
         let s = attributed([.link(url: "mailto:pat@example.test", label: "Pat")])
         XCTAssertTrue(s.string.hasPrefix("Pat"), s.string)
-        XCTAssertEqual(try attrs(s, of: "Pat")[FredSlackSegments.linkAttribute] as? String, "mailto:pat@example.test")
         assertNoNativeLink(s)
     }
 
     func testALinkWhoseLabelIsItsAddressShowsTheAddressOnceWithNoHostNote() throws {
         let s = attributed([.link(url: "https://example.test/x", label: "https://example.test/x")])
         XCTAssertEqual(s.string, "https://example.test/x")
-        XCTAssertTrue(hasSafeLink(try attrs(s, of: "https://example.test/x")))
+        assertNoNativeLink(s)
     }
 
     func testALabelThatSaysOneThingWhilePointingElsewhereShowsTheRealHost() {
@@ -193,9 +189,6 @@ final class FredSlackSegmentsTests: XCTestCase {
         for url in unsafe {
             let s = attributed([.text("see "), .link(url: url, label: "click me"), .text(" now")])
             XCTAssertEqual(s.string, "see click me now", url)
-            s.enumerateAttributes(in: NSRange(location: 0, length: s.length), options: []) { a, _, _ in
-                XCTAssertNil(a[FredSlackSegments.linkAttribute], "\(url) became a link")
-            }
             assertNoNativeLink(s)
         }
     }
@@ -205,9 +198,6 @@ final class FredSlackSegmentsTests: XCTestCase {
         let s = attributed([.link(url: "javascript:alert(1)", label: "javascript:alert(1)")])
         XCTAssertEqual(s.string, "javascript:alert(1)")
         assertNoNativeLink(s)
-        s.enumerateAttributes(in: NSRange(location: 0, length: s.length), options: []) { a, _, _ in
-            XCTAssertNil(a[FredSlackSegments.linkAttribute])
-        }
     }
 
     func testNoSegmentKindEverSetsNativeLinks() {
@@ -279,6 +269,49 @@ final class FredSlackSegmentsTests: XCTestCase {
     func testAnEmojiNameAndUnicodeAreCleanedToo() {
         XCTAssertEqual(text([.emoji(unicode: nil, name: "pa\u{202E}rrot")]), ":parrot:")
         assertClean(text([.emoji(unicode: "\u{202E}🎉\u{7}", name: "tada")]))
+    }
+
+    // MARK: - Nothing is styled as clickable
+
+    func testNoSegmentKindIsLinkedOrUnderlinedNotEvenASafeWebOrMailLink() {
+        let kinds: [(String, [SlackSegment])] = [
+            ("text", [.text("a")]),
+            ("mention", [.mention("Pat Peer")]),
+            ("group", [.group("oncall")]),
+            ("channel", [.channel("general")]),
+            ("safe https link", [.link(url: "https://example.test/notes", label: "the notes")]),
+            ("safe http link", [.link(url: "http://example.test/notes", label: "the notes")]),
+            ("mailto link", [.link(url: "mailto:pat@example.test", label: "Pat")]),
+            ("link inside bold", [.bold([.link(url: "https://example.test", label: "bold link")])]),
+            ("link whose label is its address", [.link(url: "https://example.test/x", label: "https://example.test/x")]),
+            ("unsafe link", [.link(url: "javascript:alert(1)", label: "click me")]),
+            ("emoji", [.emoji(unicode: nil, name: "tada")]),
+            ("code", [.code("c")]),
+            ("pre", [.pre("p")]),
+            ("bold", [.bold([.text("b")])]),
+            ("italic", [.italic([.text("i")])]),
+            ("strike", [.strike([.text("s")])]),
+            ("unknown", [.unknown]),
+        ]
+        for (name, segments) in kinds {
+            let s = attributed(segments, me: "Pat Peer")
+            s.enumerateAttributes(in: NSRange(location: 0, length: s.length), options: []) { a, _, _ in
+                XCTAssertNil(a[.link], "\(name): AppKit could open it")
+                XCTAssertTrue(((a[.underlineStyle] as? Int) ?? 0) == 0, "\(name): styled like something to click")
+            }
+        }
+    }
+
+    func testASegmentKindTheAppDoesNotKnowShowsNothingEvenWhenTheWireCarriedWordsForIt() throws {
+        let frame = try SlackTestFixtures.frame(messages: [SlackTestFixtures.message(
+            ts: "1796914200.000100",
+            segments: [["t": "text", "text": "before "],
+                       ["t": "quantum_widget", "text": "HIDDEN-UNKNOWN-WORDS"],
+                       ["t": "text", "text": "after"]])])
+
+        let shown = FredSlackSegments.plainText(try XCTUnwrap(frame.messages.first).segments)
+
+        XCTAssertEqual(shown, "before after")
     }
 
     func testPlainTextIsTheAttributedStringsText() {

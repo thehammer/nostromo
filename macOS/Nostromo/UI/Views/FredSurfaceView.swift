@@ -569,7 +569,8 @@ final class FredSurfaceView: NSView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         if event.type == .keyDown, flags == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m",
-           selectedTab == .slack, !slackTab.isHidden, slackTab.handleMarkReadKey(event) {
+           selectedTab == .slack, !slackTab.isHiddenOrHasHiddenAncestor, window?.isKeyWindow == true,
+           event.window === window, slackTab.handleMarkReadKey(event) {
             return true
         }
         return super.performKeyEquivalent(with: event)

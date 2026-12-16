@@ -115,7 +115,6 @@ final class SlackFake {
     var markReadCalls: [MarkReadCall] = []
     var seeds: [SeedCall] = []
     var openedSlack: [URL] = []
-    var openedLinks: [URL] = []
 
     var actions: FredSlackActions {
         FredSlackActions(
@@ -130,9 +129,13 @@ final class SlackFake {
                 self.markReadCalls.append(MarkReadCall(conversation: conversation, threadTs: thread, upToTs: upTo, done: done))
             },
             openSlack: { self.openedSlack.append($0) },
-            openLink: { self.openedLinks.append($0) },
             seedFred: { text, done in self.seeds.append(SeedCall(text: text, done: done)) })
     }
+}
+
+/// A window that says it is the key window.
+final class KeyReportingWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
 }
 
 /// A base for the Slack view tests: windows with a number (so a real event can be "in" them), a controllable
@@ -151,6 +154,26 @@ class FredSlackViewTestCase: MouseQueueTestCase {
         super.tearDown()
     }
 
+    /// An off-screen window that reports being the key window (a borderless one never is), so the key
+    /// window checks pass for the window a test types in.
+    func makeKeyWindow(size: NSSize) -> NSWindow {
+        _ = NSApplication.shared
+        let w = KeyReportingWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                   backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.animationBehavior = .none
+        w.setFrameOrigin(NSPoint(x: -30000, y: -30000))
+        w.orderFrontRegardless()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        return w
+    }
+
+    /// Send the Ask Fred prompt the way a person does: wait out the arm delay, then click Send.
+    func confirm(_ view: FredSlackConversationView) {
+        gateNow += PersonGate.armDelay + 0.1
+        click(view.sendButton)
+    }
+
     func makeGate(voiceOver: Bool = false) -> PersonGate {
         PersonGate(voiceOverEnabled: { voiceOver }, allowsSynthetic: { false }, now: { [unowned self] in self.gateNow })
     }
@@ -165,12 +188,14 @@ class FredSlackViewTestCase: MouseQueueTestCase {
     /// A conversation (or thread) view in a window, laid out, not yet loaded.
     func makeView(threadTs: String? = nil, markReadAvailable: Bool = true,
                   workspace: SlackWorkspace? = SlackTestFixtures.workspace, meName: String? = "Sam Sample",
-                  voiceOver: Bool = false, highlight: String? = nil) -> FredSlackConversationView {
+                  voiceOver: Bool = false, highlight: String? = nil, clock: @escaping () -> Date = Date.init,
+                  loadTimeout: TimeInterval = FredSlackConversationView.defaultLoadTimeout) -> FredSlackConversationView {
         let context = makeContext(threadTs: threadTs, markReadAvailable: markReadAvailable, workspace: workspace,
                                   meName: meName)
         let view = FredSlackConversationView(context: context, actions: fake.actions,
-                                             gate: makeGate(voiceOver: voiceOver), highlight: highlight)
-        let w = GestureFixtures.offscreenWindow(size: NSSize(width: 600, height: 500))
+                                             gate: makeGate(voiceOver: voiceOver), highlight: highlight,
+                                             clock: clock, loadTimeout: loadTimeout)
+        let w = makeKeyWindow(size: NSSize(width: 600, height: 500))
         w.contentView = view
         view.frame = NSRect(x: 0, y: 0, width: 600, height: 500)
         view.layoutSubtreeIfNeeded()
@@ -212,9 +237,10 @@ class FredSlackViewTestCase: MouseQueueTestCase {
         makeTab(slack: try SlackTestFixtures.slackState(name), voiceOver: voiceOver)
     }
 
-    func makeTab(slack: SlackState, voiceOver: Bool = false) -> FredSlackTabView {
+    /// `window`: a window of the test's own (for one that is not the key window); by default a key-reporting one.
+    func makeTab(slack: SlackState, voiceOver: Bool = false, in window: NSWindow? = nil) -> FredSlackTabView {
         let tab = FredSlackTabView(actions: fake.actions, gate: makeGate(voiceOver: voiceOver), schedule: { _, _ in })
-        let w = GestureFixtures.offscreenWindow(size: NSSize(width: 900, height: 500))
+        let w = window ?? makeKeyWindow(size: NSSize(width: 900, height: 500))
         w.contentView = tab
         tab.frame = NSRect(x: 0, y: 0, width: 900, height: 500)
         windows.append(w)
@@ -258,7 +284,8 @@ class FredSlackViewTestCase: MouseQueueTestCase {
 
     /// The Fred surface in a window, with Slack's golden state and the golden Needs you rows
     /// (0 meeting, 1 mail, 2 Slack mention in #general, 3 Slack DM with Pat Peer, 4 Slack thread in #general).
-    func makeSurface(slack: SlackState?) throws -> FredSurfaceView {
+    /// `keyWindow: false` puts it in a plain window, which never reports being the key window.
+    func makeSurface(slack: SlackState?, keyWindow: Bool = true) throws -> FredSurfaceView {
         let object = try SlackTestFixtures.fixtureObjects("fred-state-needs-you-slack.json")[0]
         guard case .fredState(let mailbox, let calendar, let needsYou, let sources) = try SlackTestFixtures.decode(object) else {
             throw SlackTestFixtures.Failure(description: "fred-state-needs-you-slack.json is not a fred_state")
@@ -268,7 +295,8 @@ class FredSlackViewTestCase: MouseQueueTestCase {
         let view = FredSurfaceView(model: model, clock: { SlackTestFixtures.t0 },
                                    pasteboard: NSPasteboard(name: NSPasteboard.Name("fred-slack-conv-\(UUID().uuidString)")),
                                    timeZone: zone, scheduler: noopScheduler(), detail: detailActions(), slack: fake.actions)
-        let w = GestureFixtures.offscreenWindow(size: NSSize(width: 900, height: 420))
+        let w = keyWindow ? makeKeyWindow(size: NSSize(width: 900, height: 420))
+                          : GestureFixtures.offscreenWindow(size: NSSize(width: 900, height: 420))
         w.contentView = view
         view.layoutSubtreeIfNeeded()
         windows.append(w)
@@ -715,32 +743,38 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         return message.body
     }
 
-    /// A point (in `body`'s coordinates) on the text `needle`, which must be a safe link.
-    private func pointOnLink(_ body: FredSlackBodyTextView, _ needle: String) throws -> NSPoint {
-        let range = (body.string as NSString).range(of: needle)
-        XCTAssertNotEqual(range.location, NSNotFound, "'\(needle)' is not in the message")
+    func testALinkTextIsInertEvenWhenItsSchemeIsSafe() throws {
+        let view = try makeLoadedView()
+        let body = try firstBody(view)
+        let attributed = body.attributedString()
+
+        XCTAssertTrue(body.string.contains("the notes"), "the link's label is shown as text")
+        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length), options: []) { a, _, _ in
+            XCTAssertNil(a[.link], "AppKit could open it")
+            XCTAssertNil(a[.underlineStyle], "styled like something to click")
+        }
+        XCTAssertTrue(body.isSelectable, "inert text can still be selected and copied")
+        XCTAssertFalse(body.isEditable)
+        XCTAssertFalse(body.isAutomaticLinkDetectionEnabled)
+        XCTAssertFalse(body.isAutomaticDataDetectionEnabled)
+    }
+
+    func testClickingALinkTextOpensNothing() throws {
+        let view = try makeLoadedView()
+        let body = try firstBody(view)
+        let range = (body.string as NSString).range(of: "the notes")
         let layout = try XCTUnwrap(body.layoutManager)
         let container = try XCTUnwrap(body.textContainer)
-        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-        let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
-        let point = NSPoint(x: rect.midX + body.textContainerOrigin.x, y: rect.midY + body.textContainerOrigin.y)
-        _ = try XCTUnwrap(body.safeLink(at: point), "the point is not on the link")
-        return point
-    }
+        let rect = layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil),
+                                       in: container)
+        let window = try XCTUnwrap(view.window)
+        let point = body.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
 
-    /// Hand `event` to the body's link handling (not `mouseDown`, whose text selection would track the mouse).
-    private func mouseDown(_ event: NSEvent, on body: FredSlackBodyTextView, skipIfMissed: Bool = false) throws {
-        let onLink = body.activateLink(with: event)
-        if !onLink && skipIfMissed { throw XCTSkip("the event no longer lands on the link") }
-    }
-
-    func testAnUnsafeLinkNeverReachesTheLinkAction() throws {
-        let view = try makeLoadedView()
-        for text in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "slack://channel?team=T0SAMPLE&id=C0GENERAL",
-                     "ftp://example.test/x", "https://user:pw@example.test/x"] {
-            view.openMessageLink(URL(string: text)!)
-        }
-        XCTAssertTrue(fake.openedLinks.isEmpty)
+        // Neither `mouseDown` (which would start text tracking) nor any link hook exists: the view offers no
+        // link action, and the whole fake records no opener for a message link.
+        XCTAssertFalse(body.responds(to: NSSelectorFromString("activateLinkWithEvent:")))
+        _ = GestureFixtures.mouse(.leftMouseDown, in: window, at: point, timestamp: gateNow)
+        XCTAssertTrue(fake.openedSlack.isEmpty)
     }
 
     func testAnUnsafeLinkInAMessageIsPlainTextThatCannotBeClicked() throws {
@@ -754,60 +788,8 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
 
         XCTAssertEqual(attributed.string, "click medocs")
         attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length), options: []) { a, _, _ in
-            XCTAssertNil(a[FredSlackSegments.linkAttribute])
             XCTAssertNil(a[.link])
         }
-    }
-
-    func testASafeLinkOpensOnAPersonsClick() throws {
-        let view = try makeLoadedView()
-        let body = try firstBody(view)
-        let point = try pointOnLink(body, "the notes")
-        let window = try XCTUnwrap(view.window)
-
-        try mouseDown(GestureFixtures.mouse(.leftMouseDown, in: window, at: body.convert(point, to: nil), timestamp: gateNow),
-                      on: body)
-
-        XCTAssertEqual(fake.openedLinks, [URL(string: "https://example.test/notes")!])
-    }
-
-    func testASafeLinkDoesNotOpenForAStaleClickOrAClickInAnotherWindow() throws {
-        let view = try makeLoadedView()
-        let body = try firstBody(view)
-        let point = try pointOnLink(body, "the notes")
-        let window = try XCTUnwrap(view.window)
-        let windowPoint = body.convert(point, to: nil)
-        let other = GestureFixtures.offscreenWindow()
-        windows.append(other)
-
-        try mouseDown(GestureFixtures.mouse(.leftMouseDown, in: window, at: windowPoint, timestamp: gateNow - 5), on: body)
-        try mouseDown(GestureFixtures.mouse(.leftMouseDown, in: other, at: windowPoint, timestamp: gateNow), on: body)
-
-        XCTAssertTrue(fake.openedLinks.isEmpty, "a link opened without a person's click: \(fake.openedLinks)")
-    }
-
-    func testASafeLinkDoesNotOpenForAnAppControlClick() throws {
-        let view = try makeLoadedView()
-        let body = try firstBody(view)
-        let point = try pointOnLink(body, "the notes")
-        let window = try XCTUnwrap(view.window)
-        let real = GestureFixtures.mouse(.leftMouseDown, in: window, at: body.convert(point, to: nil), timestamp: gateNow)
-
-        try mouseDown(try GestureFixtures.marked(real), on: body, skipIfMissed: true)   // a CGEvent round trip may move the point
-
-        XCTAssertTrue(fake.openedLinks.isEmpty, "an app-control click opened a link")
-    }
-
-    func testTheLinkTextIsNotAnAppKitLinkSoNothingOpensByItself() throws {
-        let view = try makeLoadedView()
-        let attributed = try XCTUnwrap(view.messageViews.first).bodyAttributed
-        attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length), options: []) { a, _, _ in
-            XCTAssertNil(a[.link])
-        }
-        let body = try firstBody(view)
-        XCTAssertFalse(body.isEditable)
-        XCTAssertFalse(body.isAutomaticLinkDetectionEnabled)
-        XCTAssertFalse(body.isAutomaticDataDetectionEnabled)
     }
 
     // MARK: Ask Fred
@@ -904,7 +886,7 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
 
         click(view.sendButton)
         XCTAssertEqual(fake.seeds.map(\.text), [shown])
-        view.confirmSeed()
+        confirm(view)
         XCTAssertEqual(fake.seeds.count, 1, "a second send while one is out")
     }
 
@@ -923,11 +905,11 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         view.beginSeed()
 
         view.promptText = "   \n "
-        view.confirmSeed()
+        confirm(view)
         XCTAssertTrue(fake.seeds.isEmpty)
 
         view.promptText = "Just the second message, please."
-        view.confirmSeed()
+        confirm(view)
         XCTAssertEqual(fake.seeds.map(\.text), ["Just the second message, please."])
     }
 
@@ -936,7 +918,7 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         var results: [WorkError?] = []
         view.onSeedResult = { results.append($0) }
         view.beginSeed()
-        view.confirmSeed()
+        confirm(view)
 
         fake.seeds[0].done(nil)
 
@@ -951,7 +933,7 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         var results: [WorkError?] = []
         view.onSeedResult = { results.append($0) }
         view.beginSeed()
-        view.confirmSeed()
+        confirm(view)
 
         fake.seeds[0].done(WorkError(code: "fred_not_running", message: "Fred's session isn't running"))
 
@@ -963,7 +945,7 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
     func testAnyOtherFailureNamesTheDaemonsWords() throws {
         let view = try makeLoadedView()
         view.beginSeed()
-        view.confirmSeed()
+        confirm(view)
         fake.seeds[0].done(WorkError(code: "boom", message: "it broke"))
         XCTAssertEqual(view.seedErrorText, "Couldn't send to Fred: it broke")
         XCTAssertTrue(view.isConfirmingSeed)
@@ -988,7 +970,7 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         tab.onSeedResult = { results.append($0) }
         let view = try XCTUnwrap(tab.conversationView)
         view.beginSeed()
-        view.confirmSeed()
+        confirm(view)
 
         fake.seeds[0].done(nil)
 
@@ -1199,8 +1181,8 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
         loneView.beginSeed()
 
         let allowed: Set<String> = [
-            "", "Mark read", "Marking read…", "Open in Slack", "Ask Fred about this…", "Close thread", "Send to Fred",
-            "Cancel", "⋯", "Sign out of Slack…",
+            "", "Mark read", "Mark read in Fred", "Marking read…", "Open in Slack", "Ask Fred about this…", "Reload",
+            "Close thread", "Send to Fred", "Cancel", "⋯", "Sign out of Slack…",
         ]
         let repliesWord = try NSRegularExpression(pattern: "^[0-9]+ repl(y|ies)$")
         var seen: Set<String> = []
@@ -1229,13 +1211,17 @@ final class FredSlackConversationTests: FredSlackViewTestCase {
     func testNoLogCallInTheSlackConversationFilesMentionsAMessageField() throws {
         let root = URL(fileURLWithPath: #filePath)   // …/macOS/NostromoTests/FredSlackConversationTests.swift
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let names = ["FredSlackConversationView.swift", "FredSlackSegments.swift", "FredSlackLinks.swift", "FredSlackTabView.swift"]
+        // The Slack views, and the files that carry a conversation's frames and a Slack row around the app.
+        let names = ["UI/Views/FredSlackConversationView.swift", "UI/Views/FredSlackSegments.swift",
+                     "UI/Views/FredSlackLinks.swift", "UI/Views/FredSlackTabView.swift",
+                     "Data/AppStore.swift", "UI/Views/FredBindings.swift", "Data/WorkModels.swift",
+                     "UI/Views/FredSurfaceView.swift", "UI/Views/FredDetailView.swift"]
         let logging = try NSRegularExpression(pattern: #"\b(os_log|NSLog|print|debugPrint|dump|Logger|logger|log)\b\s*[.(]"#)
         let fields = try NSRegularExpression(pattern: #"\b(text|segments|userName|user_name|ts|threadTs|label|url)\b"#)
         var scanned = 0
         var offenders: [String] = []
         for name in names {
-            let url = root.appendingPathComponent("macOS/Nostromo/UI/Views/\(name)")
+            let url = root.appendingPathComponent("macOS/Nostromo/\(name)")
             let text = try String(contentsOf: url, encoding: .utf8)
             scanned += 1
             let lines = text.components(separatedBy: "\n")

@@ -4,14 +4,10 @@ import NostromoKit
 /// A Slack message's segments as text. Pure: nothing is opened, fetched or detected here.
 ///
 /// Everything in a message was written by someone else, so it is drawn as PLAIN text: no markdown, no link
-/// detection, no `.link` attributes. A link a message carries is shown inert (its label, and its host when the
-/// label says something else); when its scheme is one of `FredSlackLinks.messageSchemes` it also carries
-/// `linkAttribute`, which the message view turns into a button-like click that needs a person.
+/// detection, no `.link` attributes. A link a message carries is shown as inert text (its label, and its host when
+/// the label says something else): selectable and copyable, never clickable. "Open in Slack" is the only opener.
 enum FredSlackSegments {
 
-    /// The attribute holding a safe link's URL string. Not `NSAttributedString.Key.link`: nothing here is
-    /// opened by AppKit.
-    static let linkAttribute = NSAttributedString.Key("nostromo.fred.slack.safeLink")
     /// Set on a mention of the operator.
     static let selfMentionAttribute = NSAttributedString.Key("nostromo.fred.slack.selfMention")
 
@@ -104,13 +100,7 @@ enum FredSlackSegments {
                 let clean = cleanName(name)
                 if !clean.isEmpty { add("#\(clean)", color: style.accent) }
             case .link(let url, let label):
-                let shown = linkText(url: url, label: label)
-                if let safe = FredSlackLinks.safeMessageURL(url) {
-                    add(shown, color: style.accent, extra: [linkAttribute: safe.absoluteString,
-                                                           .underlineStyle: NSUnderlineStyle.single.rawValue])
-                } else {
-                    add(shown)
-                }
+                add(linkText(url: url, label: label))
             case .emoji(let unicode, let name):
                 if let unicode, let clean = FredSlackText.clean(unicode, limit: 16) { add(clean) }
                 else { add(":\(cleanName(name)):") }

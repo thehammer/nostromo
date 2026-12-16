@@ -433,27 +433,75 @@ final class FredSlackMarkReadTests: FredSlackViewTestCase {
         XCTAssertEqual(sent(), ["C0GENERAL|-|1796914500.000100"])
     }
 
-    // MARK: When Mark read is not available
+    // MARK: When Slack's own Mark read is not available (a read-only app)
 
-    func testWhenMarkReadIsUnavailableThereIsNoButtonAndNoKeyAndNothingIsSent() throws {
+    private func refusedUnavailable() -> SlackResult {
+        SlackResult(requestId: "r", op: .markRead, ok: false, reason: .markReadUnavailable)
+    }
+
+    func testOnAReadOnlyAppAConversationOffersMarkReadInFredWithThePlainReason() throws {
         let view = try makeLoadedView(markReadAvailable: false)
 
-        XCTAssertFalse(view.markReadIsVisible)
-        XCTAssertFalse(view.headerButtonTitles.contains("Mark read"))
-        XCTAssertFalse(view.markReadFromKeystroke(markReadKey(in: try XCTUnwrap(view.window))),
-                       "⌘⇧M falls through when there is no Mark read")
-        let event = GestureFixtures.mouse(.leftMouseUp, in: try XCTUnwrap(view.window), timestamp: gateNow)
-        view.markReadButton.whileHandling(event) { view.markReadPressed() }
+        XCTAssertTrue(view.markReadIsVisible)
+        XCTAssertTrue(view.markReadIsEnabled)
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred")
+        XCTAssertEqual(view.helpText, "Slack's own read mark needs another permission; this only marks it read in Fred")
+        XCTAssertEqual(sent(), [], "nothing is sent until a person presses")
+    }
 
+    func testMarkReadInFredOnAReadOnlyAppSendsForAPersonAndSaysItMarkedInFredWhenTheDaemonAnswersUnavailable() throws {
+        let view = try makeLoadedView(markReadAvailable: false)
+
+        click(view.markReadButton)
+        XCTAssertEqual(sent(), ["C0GENERAL|-|1796914500.000100"])
+        fake.markReadCalls[0].done(refusedUnavailable())
+
+        XCTAssertEqual(view.noteText, "Marked read in Fred.")
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred")
+        XCTAssertTrue(view.markReadIsEnabled)
+    }
+
+    func testMarkReadInFredOnAReadOnlyAppGoesThroughTheSamePersonGate() throws {
+        let view = try makeLoadedView(markReadAvailable: false)
+        _ = view.markReadButton.accessibilityPerformPress()   // VoiceOver is off
+        view.markReadButton.performClick(nil)
+        let marked = try GestureFixtures.marked(GestureFixtures.mouse(.leftMouseUp, in: try XCTUnwrap(view.window), timestamp: gateNow))
+        view.markReadButton.whileHandling(marked) { view.markReadButton.performClick(nil) }
+        _ = view.markReadFromKeystroke(markReadKey(in: try XCTUnwrap(view.window), timestamp: gateNow - 5))
+        XCTAssertEqual(sent(), [])
+
+        XCTAssertTrue(view.markReadFromKeystroke(markReadKey(in: try XCTUnwrap(view.window))))
+        XCTAssertEqual(sent(), ["C0GENERAL|-|1796914500.000100"])
+    }
+
+    func testAThreadsMarkReadIsAlwaysInFredEvenWhenSlackCouldMark() throws {
+        for available in [true, false] {
+            let view = try makeLoadedView(threadTs: parent, markReadAvailable: available)
+            XCTAssertTrue(view.markReadIsVisible, "available: \(available)")
+            XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred", "available: \(available)")
+            XCTAssertEqual(view.helpText, "Marks read in Fred only (Slack keeps its own thread state).")
+        }
+    }
+
+    func testAConversationWithWriteScopesKeepsTheSlackMarkRead() throws {
+        let view = try makeLoadedView(markReadAvailable: true)
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read")
+        XCTAssertEqual(view.helpText, "")
+        click(view.markReadButton)
+        fake.markReadCalls[0].done(ok())
+        XCTAssertEqual(view.noteText, "Marked read.")
+    }
+
+    func testViewingScrollingAndPagingNeverMarkAnythingOnAReadOnlyApp() throws {
+        let view = makeView(markReadAvailable: false)
+        load(view, try SlackTestFixtures.busyFrame(count: 40, hasMore: true))
+        view.loadOlder()
+        answer(try SlackTestFixtures.frame(messages: [SlackTestFixtures.message(ts: "1796914000.000100")]))
+        view.highlight(ts: "1796914101.000100")
         XCTAssertEqual(sent(), [])
     }
 
-    func testAThreadWithNoMarkReadShowsNoHelpText() throws {
-        let view = try makeLoadedView(threadTs: parent, markReadAvailable: false)
-        XCTAssertEqual(view.helpText, "")
-    }
-
-    func testTheTabHidesMarkReadWhenANewStateSaysItIsUnavailableAndShowsItAgainWhenItIsBack() throws {
+    func testTheTabKeepsMarkReadInFredWhenANewStateSaysSlacksOwnIsUnavailableAndSwitchesBack() throws {
         func state(markRead: Bool) -> SlackState {
             SlackState(status: FredSourceStatus(source: .slack, state: .checked, checkedAt: SlackTestFixtures.t0, hasData: true),
                        workspace: SlackTestFixtures.workspace, me: SlackMe(userId: "U0SAMPLEME", name: "Sam Sample"),
@@ -464,15 +512,15 @@ final class FredSlackMarkReadTests: FredSlackViewTestCase {
         tab.select(conversationId: "C0GENERAL")
         answer(try SlackTestFixtures.goldenFrames()[0])
         let view = try XCTUnwrap(tab.conversationView)
-        XCTAssertTrue(view.markReadIsVisible)
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read")
 
         render(tab, state(markRead: false))
-        XCTAssertFalse(view.markReadIsVisible)
-        XCTAssertFalse(tab.handleMarkReadKey(markReadKey(in: try XCTUnwrap(tab.window))))
+        XCTAssertTrue(view.markReadIsVisible)
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read in Fred")
         XCTAssertEqual(sent(), [])
 
         render(tab, state(markRead: true))
-        XCTAssertTrue(view.markReadIsVisible)
+        XCTAssertEqual(view.markReadButtonTitle, "Mark read")
     }
 
     // MARK: Opening is only reading
@@ -534,7 +582,7 @@ final class FredSlackMarkReadTests: FredSlackViewTestCase {
             (.network, "Couldn't reach Slack."),
             (.other, "Couldn't mark read."),
             (.notSignedIn, "Couldn't mark read."),
-            (.markReadUnavailable, "Couldn't mark read."),
+            (.markReadUnavailable, "Marked read in Fred."),   // Slack was not asked; Fred kept its own mark
             (.notFound, "Couldn't mark read."),
         ]
         for (reason, expected) in words {

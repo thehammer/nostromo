@@ -114,12 +114,79 @@ final class FredSlackLinksTests: XCTestCase {
         }
     }
 
+    // MARK: - Open in Slack, checked against the workspace at open time
+
+    private let sample = SlackWorkspace(name: "Sample Workspace", domain: "sample-workspace", teamId: "T0SAMPLE")
+
+    func testEveryLinkBuiltForAWorkspaceIsOneOfThatWorkspacesOwn() throws {
+        let urls = [
+            FredSlackLinks.conversationURL(teamId: team, conversation: conv),
+            FredSlackLinks.messageURL(domain: domain, conversation: conv, ts: parent),
+            FredSlackLinks.messageURL(domain: domain, conversation: conv, ts: reply, threadTs: parent),
+            FredSlackLinks.threadURL(domain: domain, conversation: conv, threadTs: parent),
+        ]
+        for url in urls {
+            let url = try XCTUnwrap(url)
+            XCTAssertTrue(FredSlackLinks.isSlackDeepLink(url, workspace: sample), url.absoluteString)
+        }
+    }
+
+    func testAnotherWorkspacesLinkIsNotOpenedForThisOne() throws {
+        let other = [
+            "https://other-ws.slack.com/archives/C0GENERAL/p1",
+            "https://other-ws.slack.com/archives/C0GENERAL/p1796914500000100?thread_ts=1796914500.000100&cid=C0GENERAL",
+            "slack://channel?team=T0OTHER&id=C0GENERAL",
+            "slack://channel?id=C0GENERAL",   // names no team at all
+        ]
+        for text in other {
+            XCTAssertFalse(FredSlackLinks.isSlackDeepLink(try XCTUnwrap(URL(string: text)), workspace: sample), text)
+        }
+    }
+
+    func testWithNoWorkspaceNoLinkIsOpened() throws {
+        let urls = [
+            FredSlackLinks.conversationURL(teamId: team, conversation: conv),
+            FredSlackLinks.messageURL(domain: domain, conversation: conv, ts: parent),
+        ]
+        for url in urls {
+            XCTAssertFalse(FredSlackLinks.isSlackDeepLink(try XCTUnwrap(url), workspace: nil))
+        }
+    }
+
+    func testAnEnterpriseGridHostIsNotOpenedEvenForAWorkspaceThatNamesIt() throws {
+        let grid = try XCTUnwrap(URL(string: "https://x.enterprise.slack.com/archives/C0GENERAL/p1796914500000100"))
+        XCTAssertFalse(FredSlackLinks.isSlackDeepLink(grid, workspace: sample))
+        let gridWorkspace = SlackWorkspace(name: "Grid", domain: "x.enterprise", teamId: "T0GRID")
+        XCTAssertFalse(FredSlackLinks.isSlackDeepLink(grid, workspace: gridWorkspace))
+        XCTAssertNil(FredSlackLinks.messageURL(domain: "x.enterprise", conversation: conv, ts: parent),
+                     "no link is built for a domain with a dot in it")
+    }
+
+    func testALookAlikeHostIsNotOpenedForTheWorkspace() throws {
+        let lookAlikes = [
+            "https://sample-workspace.slack.com.evil.test/archives/C0GENERAL/p1",
+            "https://evil.test/sample-workspace.slack.com/archives/C0GENERAL/p1",
+            "https://sample-workspace.slack.com@evil.test/archives/C0GENERAL/p1",
+            "https://user@sample-workspace.slack.com/archives/C0GENERAL/p1",
+            "https://user:pw@sample-workspace.slack.com/archives/C0GENERAL/p1",
+            "https://sample-workspace.slack.com:8443/archives/C0GENERAL/p1",
+            "http://sample-workspace.slack.com/archives/C0GENERAL/p1",
+            "https://sample-workspace.slack.com/not-archives/C0GENERAL/p1",
+            "https://xsample-workspace.slack.com/archives/C0GENERAL/p1",
+            "slack://channel@evil.test?team=T0SAMPLE&id=C0GENERAL",
+            "slack://user@channel?team=T0SAMPLE&id=C0GENERAL",
+        ]
+        for text in lookAlikes {
+            guard let url = URL(string: text) else { continue }
+            XCTAssertFalse(FredSlackLinks.isSlackDeepLink(url, workspace: sample), text)
+        }
+    }
+
     // MARK: - Links inside a message
 
     func testOnlyHttpHttpsAndMailtoMayOpenFromAMessage() {
         for text in ["http://example.test/x", "https://example.test/x?q=1#f", "HTTPS://example.test/x", "mailto:pat@example.test"] {
             XCTAssertNotNil(FredSlackLinks.safeMessageURL(text), text)
-            XCTAssertTrue(FredSlackLinks.isSafeMessageLink(URL(string: text)!), text)
         }
         for text in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "slack://channel?team=T&id=C",
                      "ftp://example.test/x", "ssh://example.test", "x-apple.systempreferences:", "tel:5551234"] {
