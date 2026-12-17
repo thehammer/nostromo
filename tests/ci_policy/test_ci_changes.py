@@ -14,6 +14,9 @@ simulator build). A path is skippable only if it is:
   2. a `.rs` file under `tests/` that is NOT under `tests/fixtures/`
      (Swift tests read tests/fixtures/**)
   3. exactly `build.rs`, `Cargo.toml`, `Cargo.lock` or `rust-toolchain.toml`
+  4. (per Swift group, see `PerGroupClassifierTests` / `SwiftGateCarveOutTests`) the exact root file
+     `.gitignore`, a script on the explicit `_SCRIPTS_NOT_READ_BY_SWIFT` list, and for `mac` only
+     `macOS/icon/**`. `README.md` and any script not on that list stay non-skippable.
 
 `code_jobs_needed` (Rust fmt / clippy / tests and `Python tooling tests`). A
 path is skippable only if it is under `docs/` or `.claude/`, except the exact
@@ -38,6 +41,9 @@ check proves it finds the reads that exist today):
     file that derives the repo root from `#filePath`, every literal that names
     `src`, `src/...`, `build.rs`, `Cargo.toml`, `Cargo.lock` or
     `rust-toolchain.toml`.
+  * `SwiftJobScriptDerivationTests` derives the `scripts/` paths the Swift jobs run or read (ci.yml run text,
+    Makefile recipes, Xcode projects, Package.swift, transitive script references) and fails if one is
+    skippable or differs from `_SWIFT_JOB_SCRIPTS`; `ScriptAllowListTests` fails on a stale list entry.
   * `RustAndPythonTestsDoNotReadSkippableDocsTests` scans Rust (`tests/`,
     `src/`) and Python (`tests/**`, `scripts/**/tests/**`) tests for reads of
     repo docs (`docs/**`, `.claude/**`) and asserts the `code` classifier does
@@ -53,6 +59,7 @@ Run with:
 import ast
 import importlib.util
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -223,8 +230,12 @@ class DefaultRunTests(unittest.TestCase):
         self.assertIs(swift_needed([".github/dependabot.yml"]), True)
 
     def test_bin_and_scripts_run_swift(self):
+        # "Unknown means run": a script is skippable only when it is on the explicit list, so the
+        # scripts a Swift job runs and a script nobody classified keep every Swift job on.
         self.assertIs(swift_needed(["bin/nostromo-dev"]), True)
         self.assertIs(swift_needed(["scripts/ci_changes.py"]), True)
+        self.assertIs(swift_needed(["scripts/mac_shards.py"]), True)
+        self.assertIs(swift_needed(["scripts/brand_new_script.py"]), True)
 
     def test_readme_runs_swift(self):
         self.assertIs(swift_needed(["README.md"]), True)
@@ -788,7 +799,8 @@ class FixtureAndSuiteClassifierTests(unittest.TestCase):
                 self.assertEqual(self.verdicts(path), (True, True, True))
 
     def test_scripts_workflows_makefile_and_bin_still_run_every_group(self):
-        for path in ("scripts/x.py", ".github/workflows/ci.yml", "Makefile", "bin/x", "scripts/ci_changes.py"):
+        for path in ("scripts/x.py", ".github/workflows/ci.yml", "Makefile", "bin/x", "scripts/ci_changes.py",
+                     "scripts/mac_shards.py", "scripts/brand_new_script.py", "scripts/newdir/x.sh"):
             with self.subTest(path=path):
                 self.assertEqual(self.verdicts(path), (True, True, True))
 
@@ -806,7 +818,8 @@ class GroupGateTableTests(unittest.TestCase):
     """The truth table of docs/ci.md: (row, changed paths, mac, kit, ios, code).
 
     Rows 1-18 are the first table (#659); rows 19-36 are rows N1-N18 of the fixture / Python-suite
-    table (row 19 + k - 1 is N<k>)."""
+    table (row 19 + k - 1 is N<k>); rows 37-41 are the script, icon and root-file carve-outs
+    (`SwiftGateCarveOutTests` below pins the pymac and rsmac columns of the same shapes)."""
 
     T, F = True, False
     CASES = [
@@ -856,10 +869,34 @@ class GroupGateTableTests(unittest.TestCase):
         (34, ["tests"], T, T, T, T),
         (35, ["tests/foo.py"], F, F, F, T),
         (36, ["tests/ios_policy/test_x.py", "scripts/x.py"], T, T, T, T),
+        # Rows 37-41: scripts no Swift job reads, the icon sources and `.gitignore`.
+        (37, ["scripts/ci_remote.py"], F, F, F, T),
+        (37, ["scripts/qa/lib/x.sh"], F, F, F, T),
+        (37, ["scripts/tracker/tests/test_x.py"], F, F, F, T),
+        (37, ["scripts/ci_remote.py", "scripts/debug/space-watch.sh", ".gitignore"], F, F, F, T),
+        (38, ["scripts/ci_changes.py"], T, T, T, T),
+        (38, ["scripts/mac_shards.py"], T, T, T, T),
+        (38, ["scripts/brand_new_script.py"], T, T, T, T),
+        (38, ["scripts/newdir/x.sh"], T, T, T, T),
+        (38, ["scripts", "Scripts/ci_remote.py", "scripts/qa"], T, T, T, T),
+        (38, ["scripts/ci_remote.py", "scripts/brand_new_script.py"], T, T, T, T),
+        (39, ["macOS/icon/nostromo-icon.svg"], F, F, F, T),
+        (39, ["macOS/icon/preview/small-sizes-8x.png", "macOS/icon/build-icon.sh"], F, F, F, T),
+        (39, ["macOS/icon"], T, F, F, T),
+        (39, ["macOS/iconx/a"], T, F, F, T),
+        (40, [".gitignore"], F, F, F, T),
+        (40, ["macOS/.gitignore"], T, F, F, T),
+        (40, ["README.md"], T, T, T, T),
+        (40, ["README.md.bak"], T, T, T, T),
+        (40, ["readme.md"], T, T, T, T),
+        (41, ["scripts/ci_remote.py", "macOS/Nostromo/X.swift"], T, F, F, T),
+        (41, ["README.md", "Shared/NostromoKit/Sources/X.swift"], T, T, T, T),
+        (41, ["macOS/icon/x.svg", "iOS/Nostromo/X.swift"], F, F, T, T),
+        (41, [".gitignore", "scripts/ci_remote.py", "iOS/Nostromo/X.swift"], F, F, T, T),
     ]
 
     def test_every_row_gets_the_expected_verdicts(self):
-        self.assertEqual({c[0] for c in self.CASES}, set(range(1, 37)))
+        self.assertEqual({c[0] for c in self.CASES}, set(range(1, 42)))
         for row, paths, mac, kit, ios, code in self.CASES:
             with self.subTest(row=row, paths=paths):
                 self.assertEqual(
@@ -2064,7 +2101,10 @@ class CliTests(unittest.TestCase):
 #      shapes such as `golden("act/x.json")`).
 # Known blind spots (Perri), not widened by the fixture rule: pieces built from
 # non-literals (`"i" + "OS"`), and a literal in a file with no root hint
-# (`base + "/iOS/x.swift"`).
+# (`base + "/iOS/x.swift"`). Also: a walk of the whole `macOS` root (`sources(under: "macOS")`) is not asked
+# about `macOS/icon/x`: a bare `"macOS"` literal is how two Mac tests build a base URL for `Nostromo/...`
+# reads, so treating it as a walk of the icon sources would flag both (`FocusActivityWiringTests`,
+# `TerminalFitnessTests`). No test walks the root today; one that did would need the carve-out removed.
 # ---------------------------------------------------------------------------
 SWIFT_ROOTS = ["macOS", "iOS", "Shared"]
 SKIP_DIR_NAMES = {"build", ".build"}
@@ -2079,11 +2119,11 @@ READ_LITERAL_RE = re.compile(
 # `.claude` is deliberately absent here: Swift legitimately reads `.claude/...`
 # under the user's home directory (not the repo), so only the narrower
 # `for x in [...]` walk heuristic below treats a bare ".claude" as a repo read.
-SKIPPABLE_DIR_NAMES = ("src", "tests", "docs")
+SKIPPABLE_DIR_NAMES = ("src", "tests", "docs", "scripts")
 # Bare directory names that, inside `for x in [...]`, mean a directory walk.
-WALKED_DIR_NAMES = ("docs", "tests", ".claude")
+WALKED_DIR_NAMES = ("docs", "tests", ".claude", "scripts")
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
-SKIPPABLE_FILE_NAMES = ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+SKIPPABLE_FILE_NAMES = ("build.rs", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "README.md", ".gitignore")
 # The repo root derived from the test file's own location.
 FILE_PATH_ROOT_RE = re.compile(
     r'URL\(\s*fileURLWithPath:\s*(?:#filePath\b|"\\\(#filePath\)")'
@@ -2238,6 +2278,12 @@ def _names_a_rust_source(value):
     return value == "src" or value.startswith("src/") or value in SKIPPABLE_FILE_NAMES
 
 
+def _names_a_script(value):
+    """`scripts` or `scripts/...` when the root comes from `#filePath`."""
+    value = _without_dot_segments(value)
+    return value == "scripts" or value.startswith("scripts/")
+
+
 def _text_after_first_interpolation(value):
     """The literal text after the first `\\(...)` closes (nesting-aware), or "" if there is none."""
     start = value.find("\\(")
@@ -2268,11 +2314,19 @@ def _candidates(value):
     if value.rstrip("/") in APP_AREA_NAMES:
         directory = value.rstrip("/")
         return [directory, directory + "/x", directory + "/x.swift"]
+    if value.rstrip("/") == "scripts":
+        # A walk of all of scripts/ reads every script: ask about each skippable entry too.
+        entries = sorted(_mod()._SCRIPTS_NOT_READ_BY_SWIFT)
+        return ["scripts", "scripts/x"] + [e + "x" if e.endswith("/") else e for e in entries]
     if value.endswith("/"):
         directory = value.rstrip("/")
         return [directory, directory + "/x", directory + "/x.rs"]
     if value in SKIPPABLE_DIR_NAMES or value in WALKED_DIR_NAMES:
         return [value, value + "/x", value + "/x.rs"]
+    if value.startswith("scripts/"):
+        # `scripts/qa` may be a directory read: ask about a member too (an unlisted one runs, so a file
+        # named like that is no false alarm)
+        return [value, value + "/x"]
     return [value]
 
 
@@ -2324,7 +2378,12 @@ def find_repo_relative_reads(swift_text):
     if derives_repo_root_from_file_path(code):
         for raw in literals:
             for value in _literal_pieces(raw):
-                if _names_a_rust_source(value) or _names_an_app_area(value) or _names_a_tests_path(value):
+                if (
+                    _names_a_rust_source(value)
+                    or _names_a_script(value)
+                    or _names_an_app_area(value)
+                    or _names_a_tests_path(value)
+                ):
                     reads.append(_without_dot_segments(value))
     return list(dict.fromkeys(reads))
 
@@ -3750,6 +3809,976 @@ class PythonDocReadScannerBitesTests(unittest.TestCase):
     def test_a_syntax_error_is_not_swallowed(self):
         with self.assertRaises(SyntaxError):
             find_python_doc_reads("def broken(:\n")
+
+
+
+# ---------------------------------------------------------------------------
+# The scripts a Swift job runs or reads, DERIVED from what the jobs execute, and checked against the
+# classifier's explicit "not read by Swift" list (`_SCRIPTS_NOT_READ_BY_SWIFT`). The classifier only
+# skips a script that is on that list, so this guard is what keeps the list honest: if a job starts
+# running a listed script (a new `run:` line, a make recipe, an Xcode run-script phase, a manifest, or
+# another script that calls it) the test below fails and names the file and the one-line fix.
+# ---------------------------------------------------------------------------
+# `changes` runs the gate itself (scripts/ci_changes.py) that decides all four Swift jobs: a change to it
+# must run every one of them.
+SWIFT_JOBS = ("changes", "swift-tests-mac-shard", "swift-tests-mac", "swift-tests-kit", "ios-simulator-build")
+SWIFT_MAKE_TARGETS = ("mac-test", "kit-test", "kit-build-watchos", "ios-test")
+WORKFLOW_PATH = ".github/workflows/ci.yml"
+# Scripts whose own text is not followed: the classifier holds every path it classifies as string data
+# (`scripts/ci_rust_macos.py`, the skippable list), and opens nothing under scripts/.
+LEAF_SCRIPTS = frozenset(("scripts/ci_changes.py",))
+SWIFT_BUILD_CONFIG_SUFFIXES = (".pbxproj", ".xcscheme", ".xcconfig")
+
+# A `scripts/...` mention; `_is_repo_scripts_mention` decides whose scripts/ directory it is.
+_SCRIPT_MENTION_RE = re.compile(r"scripts(?:/[A-Za-z0-9_][A-Za-z0-9_.+-]*)+/?")
+# `$SRCROOT/scripts` is the app project's own directory, not the repo's.
+_PROJECT_RELATIVE_RE = re.compile(r"^\$[({]?(?:SRCROOT|PROJECT_DIR)[)}]?$")
+# Any script-looking file name in a script's code. A name that matches a tracked script anywhere under
+# scripts/ counts as a reference (over-approximate on purpose: the failure is a loud "add it to
+# _SWIFT_JOB_SCRIPTS", never a silent skip), whatever way the path is spelled (`$HERE/lib/x.sh`,
+# `${BASH_SOURCE%/*}/x.sh`, `os.path.join(ROOT, "scripts", "qa", "x.sh")`).
+_FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.(?:py|sh|plist)\b")
+_BLOCK_SCALAR = ("|", "|-", "|+", ">", ">-", ">+")
+
+
+def tracked_files(root=REPO_ROOT):
+    """`git ls-files`; a walk of the Swift and scripts directories when there is no git checkout."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", root, "ls-files", "-z"], capture_output=True, timeout=60, check=True
+        ).stdout
+        names = [n for n in out.decode("utf-8", errors="surrogateescape").split("\0") if n]
+        if names:
+            return sorted(names)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    found = []
+    for top in ("scripts", "macOS", "iOS", "Shared"):
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, top)):
+            dirnames[:] = [d for d in dirnames if d not in ("build", ".build", "__pycache__")]
+            found.extend(
+                os.path.relpath(os.path.join(dirpath, n), root).replace(os.sep, "/") for n in filenames
+            )
+    return sorted(found + [n for n in ("Makefile", WORKFLOW_PATH) if os.path.isfile(os.path.join(root, n))])
+
+
+def workflow_job_lines(workflow_text, job):
+    """The lines of one top-level job of a workflow (`  <job>:` up to the next job)."""
+    lines = workflow_text.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.rstrip() == "  %s:" % job), None)
+    if start is None:
+        raise AssertionError("job %r not found in the workflow: rename it in SWIFT_JOBS too" % job)
+    end = next(
+        (i for i in range(start + 1, len(lines)) if re.match(r"^(?:  [A-Za-z0-9_-]+:\s*$|\S)", lines[i])),
+        len(lines),
+    )
+    return lines[start:end]
+
+
+def run_texts(job_lines):
+    """The shell text of every `run:` of a job (inline or block scalar), shell comment lines dropped."""
+    texts = []
+    i = 0
+    while i < len(job_lines):
+        m = re.match(r"^(\s*)(- )?run:\s*(.*?)\s*$", job_lines[i])
+        i += 1
+        if not m:
+            continue
+        key_column = len(m.group(1)) + (2 if m.group(2) else 0)
+        value = m.group(3)
+        if value not in _BLOCK_SCALAR:
+            texts.append(value)
+            continue
+        block = []
+        while i < len(job_lines):
+            line = job_lines[i]
+            if line.strip() and len(line) - len(line.lstrip()) <= key_column:
+                break
+            block.append(line)
+            i += 1
+        texts.append("\n".join(l for l in block if not l.strip().startswith("#")))
+    return texts
+
+
+def local_action_uses(job_lines):
+    """`uses: ./...` steps: a local action's own scripts are invisible to this derivation."""
+    return [l.strip() for l in job_lines if re.match(r"^\s*(?:- )?uses:\s*\./", l)]
+
+
+def parse_makefile(text):
+    """`({target: (dependencies, recipe text)}, {variable: value})`; recipe comment lines dropped."""
+    rules, variables, current = {}, {}, None
+    for line in text.splitlines():
+        if line.startswith("\t"):
+            if current is not None and not line.strip().startswith("#"):
+                rules[current][1].append(line.strip())
+            continue
+        var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|:|\?|\+|!)?=\s*(.*)$", line)
+        if var:
+            variables[var.group(1)] = var.group(2)
+            current = None
+            continue
+        rule = re.match(r"^([A-Za-z0-9_][A-Za-z0-9_. -]*?)\s*:(?!=)\s*([^#;]*)", line)
+        if rule and not rule.group(1).startswith("."):
+            deps = rule.group(2).split()
+            for name in rule.group(1).split():
+                rules.setdefault(name, (deps, []))
+                current = name
+            continue
+        if line.strip() and not line.startswith("#"):
+            current = None
+    return {t: (deps, "\n".join(body)) for t, (deps, body) in rules.items()}, variables
+
+
+def makefile_parse_time_texts(text):
+    """Makefile text that runs on EVERY `make` invocation, before any recipe: `$(shell ...)` and `!=`
+    outside recipes. An `include` is refused: this guard cannot follow it."""
+    texts = []
+    for line in text.splitlines():
+        if re.match(r"^-?s?include\s", line):
+            raise AssertionError(
+                "the Makefile includes another file (%s): this guard cannot follow it" % line.strip()
+            )
+        if not line.startswith("\t") and (
+            "$(shell" in line or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*!=", line)
+        ):
+            texts.append(line)
+    return texts
+
+
+def _expand_variables(text, variables):
+    """`text` plus the value of every make variable it mentions (until nothing new appears)."""
+    seen, pending = set(), [text]
+    out = [text]
+    while pending:
+        for name in re.findall(r"\$[({]([A-Za-z_][A-Za-z0-9_]*)[)}]", pending.pop()):
+            if name in variables and name not in seen:
+                seen.add(name)
+                out.append(variables[name])
+                pending.append(variables[name])
+    return "\n".join(out)
+
+
+def make_targets_called(text, known_targets):
+    """Targets a shell text asks `make` (or `$(MAKE)`) for."""
+    called = set()
+    for match in re.finditer(r"(?:^|[\s;&|(`])(?:make\b|\$\(MAKE\))([^\n;&|]*)", text):
+        called.update(t for t in match.group(1).split() if t in known_targets)
+    return called
+
+
+def make_recipe_texts(makefile_text, roots):
+    """The recipe text (variables expanded) of each root target and of every target it depends on or
+    calls, transitively."""
+    rules, variables = parse_makefile(makefile_text)
+    missing = [t for t in roots if t not in rules]
+    if missing:
+        raise AssertionError("make targets %s not found in the Makefile: rename them in SWIFT_MAKE_TARGETS" % missing)
+    todo, seen, texts = list(roots), set(), []
+    while todo:
+        target = todo.pop()
+        if target in seen or target not in rules:
+            continue
+        seen.add(target)
+        deps, recipe = rules[target]
+        recipe = _expand_variables(recipe, variables)
+        texts.append(recipe)
+        todo.extend(deps)
+        todo.extend(make_targets_called(recipe, rules))
+    return texts
+
+
+def _resolve_script_ref(ref, script_files):
+    """A `scripts/...` mention as a tracked file, a `scripts/<dir>/` prefix, or (if it names neither) as written."""
+    bare = ref.rstrip("/")
+    if bare in script_files:
+        return bare
+    if any(f.startswith(bare + "/") for f in script_files):
+        return bare + "/"
+    return bare
+
+
+def _is_repo_scripts_mention(text, start):
+    """`scripts/...` at `start` names the repo's scripts/ unless it is part of a longer name (`myscripts/`)
+    or sits under another literal directory (`macOS/scripts/`, `$SRCROOT/scripts/`, an absolute `/scripts/`).
+    Behind `./`, `../`, `$VAR/`, `${{ github.workspace }}/` or `$(CURDIR)/` it is the repo's."""
+    if start == 0:
+        return True
+    previous = text[start - 1]
+    if previous != "/":
+        return re.match(r"[\w.-]", previous) is None
+    before = text[max(0, start - 200):start - 1].rstrip("\"'")  # `"$ROOT"/scripts`: the quote closes the variable
+    found = re.search(r"([^\s/\"'`;&|<>=,:]*)$", before)
+    segment = found.group(1) if found else ""
+    if _PROJECT_RELATIVE_RE.match(segment):
+        return False
+    return segment in (".", "..") or "$" in segment or segment.endswith(("}", ")"))
+
+
+def script_refs(text, script_files):
+    return {
+        _resolve_script_ref(m.group(0).rstrip("."), script_files)
+        for m in _SCRIPT_MENTION_RE.finditer(text)
+        if _is_repo_scripts_mention(text, m.start())
+    }
+
+
+def python_code_strings(source):
+    """Every string constant of a Python file except docstrings, and its (non-relative) imports."""
+    tree = ast.parse(source)
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                docstrings.add(id(first.value))
+    strings, imports = [], set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+            strings.append(node.value)
+        elif isinstance(node, ast.Import):
+            imports.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module.split(".")[0])
+    return "\n".join(strings), imports
+
+
+def scripts_referenced_by_script(rel, text, script_files):
+    """Other scripts a script runs or reads: `scripts/<name>` in its code, a sibling Python module it
+    imports, and any script-looking file name in its code or strings that matches a tracked script's name
+    (see `_FILE_TOKEN_RE`). Comments and docstrings are not references."""
+    base = posixpath.dirname(rel)
+    by_name = {}
+    for f in script_files:
+        by_name.setdefault(posixpath.basename(f), set()).add(f)
+    found = set()
+    if rel.endswith(".py"):
+        code, imports = python_code_strings(text)
+        found.update(base + "/" + name + ".py" for name in imports if base + "/" + name + ".py" in script_files)
+    elif rel.endswith(".sh"):
+        code = "\n".join(l for l in text.splitlines() if not l.strip().startswith("#"))
+    else:
+        return set()
+    for token in _FILE_TOKEN_RE.findall(code):
+        found.update(by_name.get(token, ()))
+    found.update(script_refs(code, script_files))
+    found.discard(rel)
+    return found
+
+
+def _swift_build_config_text(rel, text):
+    if rel.endswith(".xcconfig"):
+        return re.sub(r"//.*", "", text)
+    if rel.endswith("Package.swift"):
+        return "\n".join(scan_swift(text)[1])
+    return text
+
+
+def derived_swift_job_script_refs(read, files):
+    """The `scripts/` paths the Swift jobs run or read, derived from:
+      (a) the `run:` text of the four Swift jobs of ci.yml and of the `changes` job that gates them;
+      (b) the recipes of the make targets they call, and of every target those depend on or call;
+      (c) the Xcode projects and schemes (run-script phases), `.xcconfig` files and every `Package.swift`;
+      (e) transitively, whatever those scripts run or read in turn.
+    `read(rel)` returns a file's text; `files` is the list of tracked paths."""
+    script_files = {f for f in files if f.startswith("scripts/")}
+    texts = []
+    workflow = read(WORKFLOW_PATH)
+    for job in SWIFT_JOBS:
+        lines = workflow_job_lines(workflow, job)
+        uses = local_action_uses(lines)
+        if uses:
+            raise AssertionError("%s runs a local action %s: this guard cannot see inside it" % (job, uses))
+        texts.extend(run_texts(lines))
+    makefile = read("Makefile")
+    rules, _variables = parse_makefile(makefile)
+    called = set(SWIFT_MAKE_TARGETS)
+    for text in list(texts):
+        called |= make_targets_called(text, rules)
+    texts.extend(make_recipe_texts(makefile, sorted(called)))
+    texts.extend(makefile_parse_time_texts(makefile))
+    for rel in files:
+        if rel.endswith(SWIFT_BUILD_CONFIG_SUFFIXES) or posixpath.basename(rel) == "Package.swift":
+            if rel.startswith(("macOS/", "iOS/", "Shared/")):
+                texts.append(_swift_build_config_text(rel, read(rel)))
+    derived, todo = set(), []
+    for text in texts:
+        todo.extend(script_refs(text, script_files))
+    while todo:
+        ref = todo.pop()
+        if ref in derived:
+            continue
+        derived.add(ref)
+        if ref in script_files and ref not in LEAF_SCRIPTS:
+            todo.extend(scripts_referenced_by_script(ref, read(ref), script_files))
+    return derived
+
+
+def stale_allow_list_entries(entries, files):
+    """Entries that name no tracked file (or, with a trailing slash, no file under the directory)."""
+    return sorted(
+        e for e in entries
+        if not (any(f.startswith(e) for f in files) if e.endswith("/") else e in files)
+    )
+
+
+def swift_job_script_failures(derived, job_scripts, is_skippable):
+    """Human-readable problems between the derived set, the documented set and the skippable list."""
+    problems = []
+    for path in sorted(derived):
+        if is_skippable(path):
+            problems.append(
+                "%s is run or read by a Swift job but scripts/ci_changes.py lets CI skip every Swift job "
+                "for it: remove it from _SCRIPTS_NOT_READ_BY_SWIFT (and, for a directory entry, "
+                "replace the entry by the files in it that no Swift job reads)" % path
+            )
+    for path in sorted(derived - set(job_scripts)):
+        problems.append("%s is run or read by a Swift job: add it to _SWIFT_JOB_SCRIPTS" % path)
+    for path in sorted(set(job_scripts) - derived):
+        problems.append(
+            "%s is in _SWIFT_JOB_SCRIPTS but no Swift job references it any more: remove it "
+            "(and consider listing it in _SCRIPTS_NOT_READ_BY_SWIFT)" % path
+        )
+    return problems
+
+
+_REAL_GUARD_INPUTS = None
+
+
+def _real_guard_inputs():
+    global _REAL_GUARD_INPUTS
+    if _REAL_GUARD_INPUTS is None:
+        files = tracked_files()
+        _REAL_GUARD_INPUTS = (files, lambda rel: _read(os.path.join(REPO_ROOT, rel)))
+    return _REAL_GUARD_INPUTS
+
+
+KNOWN_SWIFT_JOB_SCRIPTS = frozenset(
+    (
+        "scripts/ci_changes.py",
+        "scripts/mac_shards.py",
+        "scripts/ci_mac_aggregate.py",
+        "scripts/build-identity.sh",
+        "scripts/ci_watchos_sdk.sh",
+        "scripts/ios_archive_check.py",
+    )
+)
+
+
+class SwiftJobScriptDerivationTests(unittest.TestCase):
+    """Every script a Swift job runs or reads is found, and none of them is skippable."""
+
+    def derived(self):
+        files, read = _real_guard_inputs()
+        return derived_swift_job_script_refs(read, files)
+
+    def test_the_derivation_finds_the_known_scripts_and_nothing_the_classifier_skips(self):
+        derived = self.derived()
+        # Vacuity guard: a derivation that silently found nothing would pass the checks below.
+        self.assertGreaterEqual(derived, KNOWN_SWIFT_JOB_SCRIPTS, sorted(KNOWN_SWIFT_JOB_SCRIPTS - derived))
+        module = _mod()
+        problems = swift_job_script_failures(
+            derived, module._SWIFT_JOB_SCRIPTS, module._script_not_read_by_swift
+        )
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_documented_set_is_exactly_the_derived_set(self):
+        self.assertEqual(self.derived(), set(_mod()._SWIFT_JOB_SCRIPTS))
+
+    def test_no_derived_script_is_in_any_group_skippable_by_the_classifier(self):
+        for path in sorted(self.derived()):
+            with self.subTest(path=path):
+                self.assertEqual((mac_needed([path]), kit_needed([path]), ios_needed([path])), (True, True, True))
+
+    def test_every_derivation_input_exists(self):
+        files, _read_file = _real_guard_inputs()
+        for rel in (WORKFLOW_PATH, "Makefile", "macOS/Nostromo.xcodeproj/project.pbxproj",
+                    "iOS/Nostromo.xcodeproj/project.pbxproj", "Shared/NostromoKit/Package.swift",
+                    "Shared/A2UI/Package.swift"):
+            self.assertIn(rel, files)
+
+    def test_the_run_script_phases_and_make_recipes_are_what_names_two_of_the_scripts(self):
+        # The vacuity check per source: each source names what it is known to name today.
+        files, read = _real_guard_inputs()
+        script_files = {f for f in files if f.startswith("scripts/")}
+        for rel in ("macOS/Nostromo.xcodeproj/project.pbxproj", "iOS/Nostromo.xcodeproj/project.pbxproj"):
+            self.assertIn("scripts/build-identity.sh", script_refs(read(rel), script_files), rel)
+        recipes = "\n".join(make_recipe_texts(read("Makefile"), SWIFT_MAKE_TARGETS))
+        self.assertIn("scripts/mac_shards.py", script_refs(recipes, script_files))
+        workflow = read(WORKFLOW_PATH)
+        refs = set()
+        for job in SWIFT_JOBS:
+            for text in run_texts(workflow_job_lines(workflow, job)):
+                refs |= script_refs(text, script_files)
+        self.assertGreaterEqual(
+            refs,
+            {"scripts/ci_watchos_sdk.sh", "scripts/ios_archive_check.py", "scripts/mac_shards.py",
+             "scripts/ci_mac_aggregate.py"},
+        )
+
+
+class SwiftJobScriptDerivationBitesTests(unittest.TestCase):
+    """The derivation and the check on it can fail: each source, alone, is enough to find a script."""
+
+    WORKFLOW = (
+        "jobs:\n"
+        "  changes:\n"
+        "    steps:\n"
+        "      - run: python3 scripts/the_gate.py\n"
+        "  other-job:\n"
+        "    steps:\n"
+        "      - run: scripts/not_a_swift_job.sh\n"
+        "  swift-tests-mac-shard:\n"
+        "    steps:\n"
+        "      # scripts/commented.sh is a comment, not a reference\n"
+        "      - run: python3 scripts/inline.py --x\n"
+        "      - name: block\n"
+        "        run: |\n"
+        "          # scripts/shell_comment.sh\n"
+        "          set -e\n"
+        "          scripts/block_script.sh arg\n"
+        "          make some-target SHARD=1 2>&1 | tee log\n"
+        "        env:\n"
+        "          NOT_RUN: scripts/in_env.sh\n"
+        "      - uses: actions/checkout@abc\n"
+        "  swift-tests-mac:\n"
+        "    steps: []\n"
+        "  swift-tests-kit:\n"
+        "    steps: []\n"
+        "  ios-simulator-build:\n"
+        "    steps: []\n"
+    )
+    MAKEFILE = (
+        "FLAGS := --x scripts/from_variable.sh\n"
+        "mac-test: prepare\n"
+        "\t@echo hi\n"
+        "\tscripts/in_mac_test.sh $(FLAGS)\n"
+        "prepare:\n"
+        "\t# scripts/comment_in_recipe.sh\n"
+        "\tscripts/in_dependency.sh\n"
+        "\t$(MAKE) nested\n"
+        "nested:\n"
+        "\tscripts/in_nested_make.sh\n"
+        "kit-test:\n\tswift test\n"
+        "kit-build-watchos:\n\ttrue\n"
+        "ios-test:\n\ttrue\n"
+        "some-target:\n\tscripts/in_run_target.sh\n"
+        "unrelated:\n\tscripts/not_run.sh\n"
+    )
+
+    def derive(self, extra=None, workflow=None, makefile=None):
+        files = {
+            ".github/workflows/ci.yml": self.WORKFLOW if workflow is None else workflow,
+            "Makefile": self.MAKEFILE if makefile is None else makefile,
+        }
+        for name in ("the_gate.py", "inline.py", "block_script.sh", "in_mac_test.sh", "in_dependency.sh", "in_nested_make.sh",
+                     "in_run_target.sh", "from_variable.sh", "not_run.sh", "commented.sh", "shell_comment.sh",
+                     "in_env.sh", "not_a_swift_job.sh", "comment_in_recipe.sh"):
+            files["scripts/" + name] = ""
+        files.update(extra or {})
+        return derived_swift_job_script_refs(lambda rel: files[rel], sorted(files))
+
+    def test_run_text_make_recipes_variables_and_dependencies_are_followed(self):
+        self.assertEqual(
+            self.derive(),
+            {
+                "scripts/the_gate.py", "scripts/inline.py", "scripts/block_script.sh", "scripts/in_mac_test.sh",
+                "scripts/in_dependency.sh", "scripts/in_nested_make.sh", "scripts/in_run_target.sh",
+                "scripts/from_variable.sh",
+            },
+        )
+
+    def test_comments_other_jobs_env_values_and_uncalled_targets_are_not_references(self):
+        derived = self.derive()
+        for name in ("commented.sh", "shell_comment.sh", "in_env.sh", "not_a_swift_job.sh", "not_run.sh",
+                     "comment_in_recipe.sh"):
+            self.assertNotIn("scripts/" + name, derived)
+
+    def test_a_project_run_script_phase_names_a_script(self):
+        project = 'shellScript = "\\"$SRCROOT/../scripts/phase.sh\\" apply";\n'
+        derived = self.derive({"macOS/X.xcodeproj/project.pbxproj": project, "scripts/phase.sh": ""})
+        self.assertIn("scripts/phase.sh", derived)
+
+    def test_a_script_under_the_apps_own_scripts_directory_is_not_a_repo_script(self):
+        project = 'shellScript = "\\"$SRCROOT/scripts/own.sh\\" macOS/scripts/other.sh";\n'
+        derived = self.derive({"macOS/X.xcodeproj/project.pbxproj": project, "scripts/own.sh": "", "scripts/other.sh": ""})
+        self.assertNotIn("scripts/own.sh", derived)
+        self.assertNotIn("scripts/other.sh", derived)
+
+    def test_a_package_manifest_string_names_a_script_but_its_comments_do_not(self):
+        manifest = (
+            "// scripts/comment_only.sh\n"
+            'let x = Package(name: "P", path: "../../scripts/manifest.sh")\n'
+        )
+        derived = self.derive(
+            {"Shared/P/Package.swift": manifest, "scripts/manifest.sh": "", "scripts/comment_only.sh": ""}
+        )
+        self.assertIn("scripts/manifest.sh", derived)
+        self.assertNotIn("scripts/comment_only.sh", derived)
+
+    def test_an_xcconfig_names_a_script_outside_comments(self):
+        derived = self.derive(
+            {"iOS/V.xcconfig": "// scripts/c.sh\nFOO = scripts/x.sh\n", "scripts/x.sh": "", "scripts/c.sh": ""}
+        )
+        self.assertIn("scripts/x.sh", derived)
+        self.assertNotIn("scripts/c.sh", derived)
+
+    def test_a_script_referenced_by_a_script_is_followed_transitively(self):
+        extra = {
+            "scripts/inline.py": '"""Docstring mentioning scripts/doc_only.py"""\nimport helper_mod\nrun("scripts/via_path.sh")\n',
+            "scripts/helper_mod.py": "import deeper\n",
+            "scripts/deeper.py": "X = 'sibling.sh'\n",
+            "scripts/sibling.sh": "",
+            "scripts/via_path.sh": '# scripts/not_this.sh\nsource "$(dirname "$0")/lib/inc.sh"\n"$HERE"/other.sh\n',
+            "scripts/lib/inc.sh": "",
+            "scripts/other.sh": "",
+            "scripts/doc_only.py": "",
+            "scripts/not_this.sh": "",
+        }
+        derived = self.derive(extra)
+        for name in ("helper_mod.py", "deeper.py", "sibling.sh", "via_path.sh", "lib/inc.sh", "other.sh"):
+            self.assertIn("scripts/" + name, derived)
+        self.assertNotIn("scripts/doc_only.py", derived)
+        self.assertNotIn("scripts/not_this.sh", derived)
+
+    def test_a_directory_mention_is_a_directory_entry(self):
+        derived = self.derive({"scripts/inline.py": 'x = "scripts/qa"\n', "scripts/qa/a.sh": ""})
+        self.assertIn("scripts/qa/", derived)
+
+    def test_a_local_action_in_a_swift_job_fails_loudly(self):
+        workflow = self.WORKFLOW.replace("      - uses: actions/checkout@abc\n", "      - uses: ./.github/actions/x\n")
+        with self.assertRaises(AssertionError):
+            self.derive(workflow=workflow)
+
+    def test_a_renamed_job_or_make_target_fails_loudly(self):
+        with self.assertRaises(AssertionError):
+            self.derive(workflow=self.WORKFLOW.replace("swift-tests-kit:", "swift-tests-kit-renamed:"))
+        with self.assertRaises(AssertionError):
+            self.derive(makefile=self.MAKEFILE.replace("kit-test:", "kit-tests:"))
+
+    def test_every_usual_way_of_calling_a_script_is_a_reference(self):
+        files = {"scripts/qa/helper.sh", "scripts/lib/x.sh"}
+        for text in (
+            "./scripts/qa/helper.sh",
+            "../scripts/qa/helper.sh",
+            '"$GITHUB_WORKSPACE/scripts/qa/helper.sh"',
+            "${{ github.workspace }}/scripts/qa/helper.sh",
+            "$(CURDIR)/scripts/qa/helper.sh",
+            '"$ROOT"/scripts/qa/helper.sh',
+            '"${SRCROOT}/../scripts/qa/helper.sh"',
+            "python3 -I scripts/qa/helper.sh --x",
+            "bash -c 'scripts/qa/helper.sh'",
+            "scripts/qa/helper.sh.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(script_refs(text, files), {"scripts/qa/helper.sh"})
+        self.assertEqual(script_refs("scripts/lib", files), {"scripts/lib/"})
+
+    def test_another_directorys_scripts_and_longer_names_are_not_references(self):
+        files = {"scripts/qa/helper.sh"}
+        for text in (
+            "macOS/scripts/qa/helper.sh",
+            "iOS/scripts/qa/helper.sh",
+            "$SRCROOT/scripts/qa/helper.sh",
+            '"${SRCROOT}/scripts/qa/helper.sh"',
+            "$(PROJECT_DIR)/scripts/qa/helper.sh",
+            "myscripts/qa/helper.sh",
+            "/scripts/qa/helper.sh",
+            "the scripts are here",
+            "scripts/",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(script_refs(text, files), set(), text)
+
+    def test_a_script_named_by_any_spelling_of_its_path_in_a_job_script_is_followed(self):
+        extra = {
+            "scripts/inline.py": (
+                'import os\n'
+                'p = os.path.join(ROOT, "scripts", "qa", "helper.sh")\n'
+                'q = os.path.join(os.path.dirname(__file__), "lib", "x.sh")\n'
+            ),
+            "scripts/block_script.sh": (
+                'source "${BASH_SOURCE%/*}/lib/y.sh"\n'
+                'DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/lib/z.sh"\n'
+                '"$ROOT/scripts/lib/w.sh"\n'
+            ),
+            "scripts/qa/helper.sh": "",
+            "scripts/lib/x.sh": "",
+            "scripts/lib/y.sh": "",
+            "scripts/lib/z.sh": "",
+            "scripts/lib/w.sh": "",
+        }
+        derived = self.derive(extra)
+        for name in ("qa/helper.sh", "lib/x.sh", "lib/y.sh", "lib/z.sh", "lib/w.sh"):
+            self.assertIn("scripts/" + name, derived)
+
+    def test_makefile_code_that_runs_at_parse_time_is_followed(self):
+        for line in ("HELPER := $(shell scripts/in_parse_time.sh)\n", "HELPER != scripts/in_parse_time.sh\n",
+                     "all: $(shell scripts/in_parse_time.sh)\n"):
+            with self.subTest(line=line):
+                derived = self.derive(
+                    {"scripts/in_parse_time.sh": ""}, makefile=line + self.MAKEFILE
+                )
+                self.assertIn("scripts/in_parse_time.sh", derived)
+
+    def test_a_makefile_include_fails_loudly(self):
+        for line in ("include other.mk\n", "-include other.mk\n", "sinclude other.mk\n"):
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError):
+                    self.derive(makefile=line + self.MAKEFILE)
+
+    def test_the_failure_check_reports_a_derived_script_that_is_skippable(self):
+        module = _mod()
+        original = module._SCRIPTS_NOT_READ_BY_SWIFT
+        module._SCRIPTS_NOT_READ_BY_SWIFT = original | {"scripts/mac_shards.py"}
+        try:
+            problems = swift_job_script_failures(
+                set(module._SWIFT_JOB_SCRIPTS), module._SWIFT_JOB_SCRIPTS, module._script_not_read_by_swift
+            )
+        finally:
+            module._SCRIPTS_NOT_READ_BY_SWIFT = original
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("scripts/mac_shards.py", problems[0])
+        self.assertIn("remove it from _SCRIPTS_NOT_READ_BY_SWIFT", problems[0])
+
+    def test_the_failure_check_reports_a_directory_entry_that_covers_a_derived_script(self):
+        module = _mod()
+        original = module._SCRIPTS_NOT_READ_BY_SWIFT
+        module._SCRIPTS_NOT_READ_BY_SWIFT = original | {"scripts/"}
+        try:
+            problems = swift_job_script_failures(
+                {"scripts/ci_watchos_sdk.sh"}, module._SWIFT_JOB_SCRIPTS, module._script_not_read_by_swift
+            )
+        finally:
+            module._SCRIPTS_NOT_READ_BY_SWIFT = original
+        self.assertTrue(any("scripts/ci_watchos_sdk.sh is run or read" in p for p in problems), problems)
+
+    def test_the_failure_check_reports_an_undocumented_and_a_stale_job_script(self):
+        module = _mod()
+        problems = swift_job_script_failures(
+            {"scripts/new_one.sh"}, {"scripts/old_one.sh"}, module._script_not_read_by_swift
+        )
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(any("scripts/new_one.sh" in p and "_SWIFT_JOB_SCRIPTS" in p for p in problems))
+        self.assertTrue(any("scripts/old_one.sh" in p and "no Swift job references" in p for p in problems))
+
+    def test_the_failure_check_is_quiet_when_everything_agrees(self):
+        module = _mod()
+        self.assertEqual(
+            swift_job_script_failures(
+                set(module._SWIFT_JOB_SCRIPTS), module._SWIFT_JOB_SCRIPTS, module._script_not_read_by_swift
+            ),
+            [],
+        )
+
+
+class ScriptAllowListTests(unittest.TestCase):
+    """`_SCRIPTS_NOT_READ_BY_SWIFT` is an explicit list that cannot rot."""
+
+    def setUp(self):
+        self.module = _mod()
+        self.files = tracked_files()
+
+    def test_every_entry_exists_in_the_tree(self):
+        stale = stale_allow_list_entries(self.module._SCRIPTS_NOT_READ_BY_SWIFT, self.files)
+        self.assertEqual(
+            stale, [],
+            "no such file in `git ls-files`: remove the entry from _SCRIPTS_NOT_READ_BY_SWIFT so the list "
+            "cannot start covering a future file of the same name: %s" % stale,
+        )
+
+    def test_the_stale_entry_check_can_fail(self):
+        files = ["scripts/a.sh", "scripts/qa/b.sh"]
+        self.assertEqual(stale_allow_list_entries(["scripts/a.sh", "scripts/qa/"], files), [])
+        self.assertEqual(
+            stale_allow_list_entries(["scripts/gone.sh", "scripts/gone/", "scripts/q/", "scripts/a.sh"], files),
+            ["scripts/gone.sh", "scripts/gone/", "scripts/q/"],
+        )
+        self.assertEqual(stale_allow_list_entries(["scripts/a"], files), ["scripts/a"])
+
+    def test_every_entry_is_under_scripts_and_a_directory_entry_ends_with_a_slash(self):
+        for entry in self.module._SCRIPTS_NOT_READ_BY_SWIFT:
+            with self.subTest(entry=entry):
+                self.assertTrue(entry.startswith("scripts/") and len(entry) > len("scripts/"))
+                self.assertNotIn("//", entry)
+                self.assertNotIn("*", entry)
+
+    def test_no_entry_is_a_prefix_of_a_swift_job_script(self):
+        for entry in self.module._SCRIPTS_NOT_READ_BY_SWIFT:
+            for script in self.module._SWIFT_JOB_SCRIPTS:
+                with self.subTest(entry=entry, script=script):
+                    self.assertFalse(script == entry or (entry.endswith("/") and script.startswith(entry)))
+
+    def test_every_swift_job_script_exists_and_is_under_scripts(self):
+        for script in self.module._SWIFT_JOB_SCRIPTS:
+            with self.subTest(script=script):
+                self.assertIn(script, self.files)
+                self.assertTrue(script.startswith("scripts/"))
+                self.assertNotIn("/", script[len("scripts/"):], "a Swift job script is a top-level script")
+
+    def test_the_classifier_function_matches_exact_files_and_slash_terminated_directories_only(self):
+        fn = self.module._script_not_read_by_swift
+        self.assertTrue(fn("scripts/ci_remote.py"))
+        self.assertTrue(fn("scripts/qa/x.sh"))
+        self.assertTrue(fn("scripts/qa/a/b/c.sh"))
+        for path in ("scripts/qa", "scripts/qax/x.sh", "scripts/qa-old/x.sh", "scripts/ci_remote.py.bak",
+                     "scripts/ci_remote.pyc", "scripts/Ci_remote.py", "scripts/sub/ci_remote.py",
+                     "scripts/ci_remote.py/x", "scripts", "scripts/", "scripts/__pycache__/ci_remote.pyc",
+                     "macOS/scripts/ci_remote.py", "xscripts/ci_remote.py", "scripts/brand_new.py"):
+            with self.subTest(path=path):
+                self.assertFalse(fn(path))
+
+
+
+class SwiftGateCarveOutTests(unittest.TestCase):
+    """The script, icon and `.gitignore` carve-outs for the three Swift groups, and the proof that
+    `code`, `pymac` and `rsmac` did not move. Each row is (changed paths, mac, kit, ios, code, pymac,
+    rsmac); code, pymac and rsmac are the verdicts `origin/main` gave for the same paths before the
+    carve-outs, so a change to those three gates fails here."""
+
+    T, F = True, False
+    ROWS = [
+        (["scripts/ci_remote.py"], F, F, F, T, T, F),
+        (["scripts/qa/lib/x.sh"], F, F, F, T, T, F),
+        (["scripts/tracker/tests/test_x.py"], F, F, F, T, F, F),
+        (["scripts/ci_rust_macos.py"], F, F, F, T, T, T),
+        (["scripts/ci_changes.py"], T, T, T, T, T, T),
+        (["scripts/mac_shards.py"], T, T, T, T, T, F),
+        (["scripts/ci_mac_aggregate.py"], T, T, T, T, T, F),
+        (["scripts/build-identity.sh"], T, T, T, T, T, F),
+        (["scripts/ci_watchos_sdk.sh"], T, T, T, T, T, F),
+        (["scripts/ios_archive_check.py"], T, T, T, T, T, F),
+        (["scripts/brand_new_script.py"], T, T, T, T, T, F),
+        (["scripts/newdir/x.sh"], T, T, T, T, T, F),
+        (["scripts"], T, T, T, T, T, T),
+        (["Scripts/ci_remote.py"], T, T, T, T, T, T),
+        (["scripts/qa"], T, T, T, T, T, F),
+        (["macOS/icon/nostromo-icon.svg"], F, F, F, T, T, F),
+        (["macOS/icon"], T, F, F, T, T, F),
+        (["macOS/iconx/a"], T, F, F, T, T, F),
+        (["README.md"], T, T, T, T, T, T),
+        ([".gitignore"], F, F, F, T, T, T),
+        (["macOS/.gitignore"], T, F, F, T, T, F),
+        (["README.md.bak"], T, T, T, T, T, T),
+        (["readme.md"], T, T, T, T, T, T),
+        (["scripts/ci_remote.py", "macOS/Nostromo/X.swift"], T, F, F, T, T, F),
+        (["README.md", "Shared/NostromoKit/Sources/X.swift"], T, T, T, T, T, T),
+        (["macOS/icon/x.svg", "iOS/Nostromo/X.swift"], F, F, T, T, T, F),
+        ([".gitignore", "scripts/ci_remote.py", "scripts/debug/space-watch.sh"], F, F, F, T, T, T),
+    ]
+    NAMES = ("mac", "kit", "ios", "code", "pymac", "rsmac")
+
+    def verdicts(self, paths):
+        return (mac_needed(paths), kit_needed(paths), ios_needed(paths), code_needed(paths),
+                pymac_needed(paths), rsmac_needed(paths))
+
+    def test_every_row_gets_the_expected_verdicts(self):
+        for paths, *want in self.ROWS:
+            with self.subTest(paths=paths):
+                self.assertEqual(self.verdicts(paths), tuple(want))
+
+    def test_the_cli_agrees_with_the_functions_on_every_row(self):
+        for paths, *want in self.ROWS:
+            with self.subTest(paths=paths):
+                out = run_cli(nul(*paths)).stdout.decode().splitlines()
+                self.assertEqual(out, ["%s=%s" % (n, "true" if v else "false") for n, v in zip(self.NAMES, want)])
+
+    def test_each_script_a_swift_job_runs_runs_every_swift_group_alone_and_in_a_crowd(self):
+        for script in sorted(_mod()._SWIFT_JOB_SCRIPTS):
+            with self.subTest(script=script):
+                self.assertEqual(self.verdicts([script])[:4], (True, True, True, True))
+                crowd = ["scripts/ci_remote.py", "scripts/qa/x.sh", ".gitignore", "macOS/icon/x.svg", script]
+                self.assertEqual(self.verdicts(crowd)[:3], (True, True, True))
+        self.assertEqual(self.verdicts(["scripts/ci_changes.py"]), (True,) * 6)
+
+    def test_every_listed_script_skips_every_swift_group_and_still_runs_the_code_jobs(self):
+        for entry in sorted(_mod()._SCRIPTS_NOT_READ_BY_SWIFT):
+            paths = [entry + "deep/er/x.sh", entry + "x.py"] if entry.endswith("/") else [entry]
+            for path in paths:
+                with self.subTest(path=path):
+                    self.assertEqual(self.verdicts([path])[:4], (False, False, False, True))
+
+    def test_a_lookalike_of_every_listed_script_runs_every_swift_group(self):
+        for entry in sorted(_mod()._SCRIPTS_NOT_READ_BY_SWIFT):
+            bare = entry.rstrip("/")
+            name = bare[len("scripts/"):]
+            if entry.endswith("/"):
+                lookalikes = [bare, bare + "x/y.sh", bare.upper() + "/y.sh", "scripts/sub/" + name + "/y.sh",
+                              "x" + bare + "/y.sh", bare + "-old/y.sh", "scripts/__pycache__/" + name + "/y.sh"]
+            else:
+                lookalikes = [bare + ".bak", bare + ".pyc", bare + "/x", bare.upper(), "scripts/sub/" + name,
+                              "scripts/__pycache__/" + name, "x" + bare, bare + "x"]
+            for path in lookalikes:
+                with self.subTest(entry=entry, path=path):
+                    self.assertEqual(self.verdicts([path])[:3], (True, True, True))
+
+    def test_the_apps_own_scripts_directory_is_not_the_repo_scripts_directory(self):
+        # macOS/scripts/** is read by Mac tests; the carve-out is for the root scripts/ only.
+        for entry in sorted(_mod()._SCRIPTS_NOT_READ_BY_SWIFT):
+            path = "macOS/" + (entry + "x.sh" if entry.endswith("/") else entry)
+            with self.subTest(path=path):
+                self.assertTrue(mac_needed([path]))
+
+    def test_a_skippable_script_among_unskippable_paths_does_not_turn_a_group_off(self):
+        for other, groups in (
+            ("macOS/Nostromo/X.swift", (True, False, False)),
+            ("iOS/Nostromo/X.swift", (False, False, True)),
+            ("Shared/NostromoKit/Sources/X.swift", (True, True, True)),
+            ("Makefile", (True, True, True)),
+            ("bin/x", (True, True, True)),
+            ("scripts/brand_new_script.py", (True, True, True)),
+            ("README.md", (True, True, True)),
+        ):
+            with self.subTest(other=other):
+                paths = ["scripts/ci_remote.py", ".gitignore", "macOS/icon/x.svg", other]
+                self.assertEqual(self.verdicts(paths)[:3], groups)
+
+    def test_the_rule_is_an_allow_list_not_a_scripts_prefix(self):
+        # If the rule were "everything under scripts/", a new script would skip every Swift job.
+        for path in ("scripts/brand_new_script.py", "scripts/another.sh", "scripts/newdir/x.sh"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts([path])[:3], (True, True, True))
+        self.assertFalse(any(not e.startswith("scripts/") for e in _mod()._SCRIPTS_NOT_READ_BY_SWIFT))
+        self.assertNotIn("scripts/", _mod()._SCRIPTS_NOT_READ_BY_SWIFT)
+
+    def test_only_the_gitignore_at_the_root_is_a_skippable_root_file(self):
+        self.assertEqual(_mod()._SWIFT_SKIPPABLE_ROOT_FILES, frozenset((".gitignore",)))
+
+    def test_only_macos_icon_is_newly_skippable_for_mac(self):
+        self.assertEqual(_mod()._MAC_SKIPPABLE_PREFIXES, ("macOS/icon/",))
+        for path in ("macOS/icon/icon_tools.py", "macOS/icon/preview/small-sizes-8x.png",
+                     "macOS/icon/icon-manifest.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.verdicts([path])[:4], (False, False, False, True))
+        # The generated catalogs the app builds from are not under icon/.
+        for path in ("macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/Contents.json",
+                     "iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/Contents.json"):
+            with self.subTest(path=path):
+                self.assertTrue(mac_needed([path]) or ios_needed([path]))
+
+    def test_the_gate_script_reads_no_other_script(self):
+        # The guard does not follow scripts/ci_changes.py (LEAF_SCRIPTS): it holds paths as data.
+        code, imports = python_code_strings(_read(CI_CHANGES_PATH))
+        self.assertEqual(LEAF_SCRIPTS, frozenset(("scripts/ci_changes.py",)))
+        self.assertTrue(imports <= {"re", "sys"}, imports)
+        text = _read(CI_CHANGES_PATH)
+        self.assertNotIn("subprocess", text)
+        self.assertNotIn("os.system", text)
+
+
+class SwiftScriptAndRootFileReadScannerTests(unittest.TestCase):
+    """The Swift read scanner treats `scripts/...`, `.gitignore` and `README.md` literals like `src/...`,
+    and `macOS/icon/...` is caught as a Mac-area read. Every case is a snippet that must be flagged."""
+
+    ROOT = "let root = URL(fileURLWithPath: #filePath)\n"
+    MAC = "macOS/NostromoTests/T.swift"
+    KIT = "Shared/NostromoKit/Tests/NostromoKitTests/T.swift"
+    IOS = "iOS/NostromoTests/T.swift"
+
+    def violations(self, snippet):
+        return find_violations(snippet, _mod().swift_jobs_needed)
+
+    def test_a_swift_read_of_a_skippable_script_is_flagged(self):
+        snippet = 'let u = URL(fileURLWithPath: base).appendingPathComponent("scripts/ci_remote.py")\n'
+        self.assertEqual(len(self.violations(snippet)), 1)
+        self.assertEqual(find_repo_relative_reads(snippet), ["scripts/ci_remote.py"])
+
+    def test_every_literal_shape_that_reads_a_script_is_flagged(self):
+        for line in (
+            'let u = root.appendingPathComponent("scripts/qa/lib/x.sh")\n',
+            'let u = root.appendingPathComponent("scripts/qa")\n',
+            'let u = root.appendingPathComponent("scripts/gates/")\n',
+            'let u = URL(fileURLWithPath: "scripts/debug/space-watch.sh")\n',
+            'for dir in ["macOS/Nostromo", "scripts"] {\n',
+            self.ROOT + 'let p = "scripts/ci_remote.py"\n',
+            self.ROOT + 'let p = "\\(root.path)/scripts/tracker/token_bench.py"\n',
+            self.ROOT + 'let p = root.path + "/scripts/lib/operator-app-checks.sh"\n',
+            self.ROOT + 'let p = "../scripts/testflight.sh"\n',
+            self.ROOT + 'let all = try Self.sources(under: "scripts", extensions: ["sh"])\n',
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(self.violations(line), line)
+
+    def test_a_read_of_a_script_a_swift_job_runs_or_of_an_unlisted_one_is_not_a_violation(self):
+        for line in (
+            'let u = root.appendingPathComponent("scripts/mac_shards.py")\n',
+            'let u = root.appendingPathComponent("scripts/build-identity.sh")\n',
+            'let u = root.appendingPathComponent("scripts/ci_changes.py")\n',
+            'let u = root.appendingPathComponent("scripts/brand_new.sh")\n',
+            'let u = root.appendingPathComponent("scripts/newdir/x.sh")\n',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.violations(line), [], line)
+
+    def test_scripts_text_in_comments_prose_and_unrooted_literals_is_not_a_read(self):
+        snippet = (
+            "// reads scripts/ci_remote.py\n"
+            '/// `scripts/qa/x.sh` documents this\n'
+            'let message = "see scripts/ci_remote.py"\n'
+            'let wire = Item(path: "scripts/ci_remote.py")\n'
+        )
+        self.assertEqual(find_repo_relative_reads(snippet), [])
+
+    def test_a_read_of_gitignore_is_flagged(self):
+        for snippet in ('let u = root.appendingPathComponent(".gitignore")\n',
+                        self.ROOT + 'let p = ".gitignore"\n',
+                        self.ROOT + 'let p = "\\(root.path)/.gitignore"\n'):
+            with self.subTest(snippet=snippet):
+                self.assertEqual(len(self.violations(snippet)), 1)
+
+    def test_a_read_of_readme_is_seen_and_flagged_for_a_classifier_that_would_skip_it(self):
+        snippet = self.ROOT + 'let p = "README.md"\n'
+        self.assertEqual(find_repo_relative_reads(snippet), ["README.md"])
+        # The real classifier keeps README.md on every group, so the read is no violation today ...
+        self.assertEqual(self.violations(snippet), [])
+        # ... and it is one for a classifier that carves README.md out.
+        self.assertEqual(len(find_violations(snippet, lambda paths: paths != ["README.md"])), 1)
+
+    def test_readme_is_not_carved_out_because_a_swift_test_names_it_in_a_file_that_reads_the_repo_root(self):
+        reads = _real_swift_reads_by_file()
+        readers = sorted(rel for rel, found in reads.items() if "README.md" in found)
+        self.assertEqual(readers, ["macOS/NostromoTests/TranscriptLinkPolicyTests.swift"])
+        self.assertEqual((mac_needed(["README.md"]), kit_needed(["README.md"]), ios_needed(["README.md"])),
+                         (True, True, True))
+        # Carving it out anyway makes the real-tree guard fail; there is no per-file exemption.
+        module = _mod()
+        original = module._SWIFT_SKIPPABLE_ROOT_FILES
+        module._SWIFT_SKIPPABLE_ROOT_FILES = original | {"README.md"}
+        try:
+            violations = []
+            for rel, found in reads.items():
+                violations.extend(group_violations(found, rel))
+        finally:
+            module._SWIFT_SKIPPABLE_ROOT_FILES = original
+        self.assertEqual([v.split(": reads ")[0] for v in violations], readers)
+
+    def test_a_mac_test_reading_the_icon_sources_is_a_violation(self):
+        for line in ('let u = root.appendingPathComponent("macOS/icon/icon-manifest.json")\n',
+                     self.ROOT + 'let p = "macOS/icon/icon_tools.py"\n',
+                     self.ROOT + 'let p = "\\(root.path)/macOS/icon/nostromo-icon.svg"\n'):
+            with self.subTest(line=line):
+                self.assertTrue(group_violations(find_repo_relative_reads(line), self.MAC), line)
+
+    def test_a_kit_or_ios_test_reading_the_icon_sources_is_a_violation(self):
+        line = self.ROOT + 'let p = "macOS/icon/nostromo-icon.svg"\n'
+        for label in (self.KIT, self.IOS):
+            with self.subTest(label=label):
+                self.assertTrue(group_violations(find_repo_relative_reads(line), label))
+
+    def test_the_icon_read_becomes_fine_again_when_the_carve_out_is_removed(self):
+        line = 'let u = root.appendingPathComponent("macOS/icon/icon-manifest.json")\n'
+        module = _mod()
+        original = module._MAC_SKIPPABLE_PREFIXES
+        module._MAC_SKIPPABLE_PREFIXES = ()
+        try:
+            self.assertEqual(group_violations(find_repo_relative_reads(line), self.MAC), [])
+        finally:
+            module._MAC_SKIPPABLE_PREFIXES = original
+        self.assertTrue(group_violations(find_repo_relative_reads(line), self.MAC))
+
+    def test_the_real_tree_reads_no_script_gitignore_or_icon_path(self):
+        found = {v for reads in _real_swift_reads_by_file().values() for v in reads}
+        self.assertFalse([v for v in found if v.startswith(("scripts", "macOS/icon")) or v == ".gitignore"], found)
 
 
 if __name__ == "__main__":
