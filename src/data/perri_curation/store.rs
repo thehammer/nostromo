@@ -123,8 +123,7 @@ impl HiddenStore {
             Read::Parsed(file) => (file, false),
             Read::Unreadable => (StoreFile::default(), true),
         };
-        let import_done = match read_json::<ImportDone>(&marker_path, "perri queue import marker")
-        {
+        let import_done = match read_json::<ImportDone>(&marker_path, "perri queue import marker") {
             Read::Missing => file.import_done,
             Read::Parsed(done) => Some(done),
             // A marker that cannot be read still says the import ran.

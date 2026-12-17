@@ -6,7 +6,7 @@
 //! (`tests/fixtures/perri_curation/queue_2026_12_15.json`).  Time is a
 //! `FixedClock` the test holds: no test reads the machine's clock or zone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,12 +26,17 @@ use nostromo::data::perri_curation::handle::{
 };
 use nostromo::data::perri_curation::import::{self, ImportOutcome};
 use nostromo::data::perri_curation::revision::RevisionTracker;
+use nostromo::data::perri_curation::rules::{
+    judge_manual, ManualVerdict, ResurfaceFacts, REREQUEST_SKEW,
+};
+use nostromo::data::perri_curation::store::{HiddenEntry, HOLDS_FILE, IMPORT_MARKER_FILE};
 use nostromo::data::perri_curation::{
     ManualState, QueueCounts, QueueGroup, QueueReason, Resurface, SetBy, SetByKind,
 };
 use nostromo::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
-    apply_queue_op, PerriQueueNativeSource, QueueCaches, API_BASE_OVERRIDE,
+    apply_queue_op, render_with_suppression, republished_snapshot, PerriQueueNativeSource,
+    QueueCaches, API_BASE_OVERRIDE,
 };
 use nostromo::data::perri_suppress::SuppressStore;
 
@@ -65,6 +70,10 @@ struct World {
     prs: Vec<Value>,
     /// What the PrProbe read answers for a PR number: `(state, merged)`.
     probes: HashMap<u64, (&'static str, bool)>,
+    /// PRs whose `/pulls/{n}` read (the head) fails with an HTTP 500.
+    pulls_fail: HashSet<u64>,
+    /// PRs whose PrActivity (timeline) read fails with an HTTP 500.
+    activity_fail: HashSet<u64>,
 }
 
 impl World {
@@ -73,6 +82,8 @@ impl World {
         World {
             prs: v["prs"].as_array().unwrap().clone(),
             probes: HashMap::new(),
+            pulls_fail: HashSet::new(),
+            activity_fail: HashSet::new(),
         }
     }
 
@@ -152,13 +163,18 @@ impl World {
         for p in &self.prs {
             let n = p["number"].as_u64().unwrap();
             let head = p["head"].as_str().unwrap();
-            Mock::given(method("GET"))
-                .and(path(format!("/repos/{REPO}/pulls/{n}")))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            let pulls = if self.pulls_fail.contains(&n) {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
                     "head": {"sha": head, "ref": p["head_ref"]},
                     "state": p.get("state").and_then(|s| s.as_str()).unwrap_or("open"),
                     "merged_at": null,
-                })))
+                }))
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{REPO}/pulls/{n}")))
+                .respond_with(pulls)
                 .mount(server)
                 .await;
             let reviews: Vec<Value> = p["reviews"]
@@ -200,11 +216,16 @@ impl World {
                 })))
                 .mount(server)
                 .await;
+            let activity = if self.activity_fail.contains(&n) {
+                ResponseTemplate::new(500)
+            } else {
+                ResponseTemplate::new(200).set_body_json(self.activity(p))
+            };
             Mock::given(method("POST"))
                 .and(path("/graphql"))
                 .and(body_string_contains("PrActivity"))
                 .and(body_string_contains(format!("\"number\":{n}")))
-                .respond_with(ResponseTemplate::new(200).set_body_json(self.activity(p)))
+                .respond_with(activity)
                 .mount(server)
                 .await;
         }
@@ -1652,4 +1673,1023 @@ async fn a_state_whose_pr_left_the_list_but_is_still_open_is_kept_and_probed_onc
     h.world.pr("B")["search"] = json!(["needs"]);
     let r = h.poll().await;
     assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+}
+
+// ── Perri round 1: shared helpers ────────────────────────────────────────────
+
+/// "Restart the daemon": the stores are rebuilt from what is on disk.
+fn restart(h: &mut Harness) {
+    let state = h.state_dir();
+    h.caches.manual = ManualStates::load(&state, h.clock.clone());
+}
+
+/// The holds file is garbage: torn, or written by something else.
+fn corrupt_holds_file(h: &Harness) {
+    std::fs::create_dir_all(h.state_dir()).unwrap();
+    std::fs::write(
+        h.state_dir().join(HOLDS_FILE),
+        b"\x00\xff{ \"entries\": [ {\"repo\": torn",
+    )
+    .unwrap();
+}
+
+/// Make saving the holds file fail, even for root: a non-empty directory sits
+/// where the file goes, so the atomic rename onto it cannot succeed.
+fn break_saving(h: &Harness) {
+    let p = h.state_dir().join(HOLDS_FILE);
+    let _ = std::fs::remove_file(&p);
+    std::fs::create_dir_all(p.join("in-the-way")).unwrap();
+}
+
+fn mend_saving(h: &Harness) {
+    std::fs::remove_dir_all(h.state_dir().join(HOLDS_FILE)).unwrap();
+}
+
+/// A defer told not to come back on a new head.
+fn defer_staying(n: u64) -> QueueOp {
+    QueueOp::Defer {
+        repo: REPO.into(),
+        number: n,
+        reason: "ask later".into(),
+        deferred_to: None,
+        until: None,
+        resurface_on_new_head: Some(false),
+    }
+}
+
+/// A new head for `id`: pushed, and `updated_at` moved.
+fn push_new_head(h: &mut Harness, id: &str, head: &str) {
+    h.world.pr(id)["head"] = json!(head);
+    h.world.touch(id);
+}
+
+/// A state as an older daemon, or a test, could have written it.
+fn manual_entry(state: ManualState, head: &str, resurface_on_new_head: bool) -> HiddenEntry {
+    HiddenEntry {
+        repo: REPO.into(),
+        number: B,
+        state,
+        reason: "r".into(),
+        deferred_to: None,
+        set_by: SetBy::operator("test-mac"),
+        set_at: ts(START) - Span::hours(1),
+        head_sha: head.into(),
+        until: None,
+        resurface_on_new_head,
+        target_version: None,
+    }
+}
+
+const B_IMPORT_LINE: &str =
+    "{\"repo\":\"example-org/app\",\"number\":102,\"head\":\"sha-b\",\"reason\":\"not mine\"}\n";
+
+// ── Perri round 1: a corrupt store never brings back what was cleared ────────
+
+#[tokio::test]
+async fn an_unhidden_row_stays_shown_when_the_store_is_corrupted_and_the_import_is_offered_again() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    write_import_file(&h, B_IMPORT_LINE);
+    let first = run_import(&mut h).await;
+    assert!(first.ran);
+    assert_eq!(first.imported, 1);
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+
+    // The operator shows it in Needs you.
+    let (applied, r) = h.ok(unhide(B));
+    assert_eq!(applied.row_group, NeedsYou);
+    assert!(r.visible("B"));
+
+    // The store is torn, the daemon restarts, Perri's file is still there.
+    corrupt_holds_file(&h);
+    restart(&mut h);
+    assert_eq!(run_import(&mut h).await, ImportOutcome::default());
+
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+    assert!(h.caches.manual.store.get(REPO, B).is_none());
+}
+
+#[tokio::test]
+async fn the_import_marker_survives_a_corrupt_holds_file() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    write_import_file(&h, B_IMPORT_LINE);
+    assert_eq!(run_import(&mut h).await.imported, 1);
+
+    corrupt_holds_file(&h);
+    restart(&mut h);
+
+    assert!(h.caches.manual.store.unreadable());
+    let done = h
+        .caches
+        .manual
+        .store
+        .import_done()
+        .expect("the marker is still there");
+    assert_eq!(done.imported, 1, "the real marker, not a stand-in");
+    assert!(h.state_dir().join(IMPORT_MARKER_FILE).exists());
+}
+
+#[tokio::test]
+async fn a_corrupt_store_with_no_marker_never_runs_the_import() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    corrupt_holds_file(&h);
+    restart(&mut h);
+    assert!(h.caches.manual.store.unreadable());
+
+    write_import_file(&h, B_IMPORT_LINE);
+    let outcome = run_import(&mut h).await;
+    assert!(!outcome.ran);
+    assert_eq!(outcome, ImportOutcome::default());
+    assert!(h.caches.manual.store.entries().is_empty());
+    assert!(h.history(B).is_empty(), "the line was not even read");
+
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+}
+
+// ── Perri round 1: a row whose head is unknown is never hidden ───────────────
+
+#[tokio::test]
+async fn a_row_whose_head_cannot_be_read_cannot_be_deferred_ignored_or_held_and_is_shown_when_its_head_moves(
+) {
+    let mut h = Harness::new().await;
+    h.world.pulls_fail.insert(B);
+    let r = h.poll().await;
+    assert!(r.visible("B"), "an unreadable head does not hide the row");
+
+    for (what, op) in [
+        ("ignore", ignore(B, "not my area", None)),
+        ("defer", defer(B, "later", None, None)),
+        ("hold", hold(B, "parked")),
+    ] {
+        let e = refused(h.apply(op));
+        assert_eq!(e, QueueOpError::HeadUnknown, "{what}");
+        assert_eq!(e.code(), "head_unknown", "{what}");
+    }
+    assert!(h.caches.manual.store.entries().is_empty(), "nothing stored");
+    assert!(h.history(B).is_empty());
+
+    // The checks run in order: bad arguments, then no such PR, then the head.
+    assert!(is_invalid_args(refused(h.apply(ignore(B, "", None)))));
+    assert_eq!(
+        refused(h.apply(ignore(9999, "x", None))).code(),
+        "not_found"
+    );
+
+    // Showing a row is never refused for want of a head.
+    let (applied, r) = h.ok(unhide(B));
+    assert!(!applied.changed);
+    assert_eq!(applied.row_group, NeedsYou);
+    assert!(r.visible("B"));
+
+    // The head is readable again, and it has moved: the row is shown.
+    h.world.pulls_fail.remove(&B);
+    push_new_head(&mut h, "B", "sha-b-next");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+    assert!(h.caches.manual.store.entries().is_empty());
+
+    // With a head known, the same op is accepted.
+    let (applied, _) = h.ok(ignore(B, "not my area", None));
+    assert!(applied.changed);
+    assert_eq!(applied.row_group, Ignored);
+}
+
+#[tokio::test]
+async fn a_state_an_older_daemon_stored_with_no_head_is_cleared_when_the_head_is_known() {
+    for (what, state) in [
+        ("ignore", ManualState::Ignored),
+        ("defer", ManualState::Deferred),
+    ] {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        let mut e = manual_entry(state, "", true);
+        e.until = Some(ts(START) + Span::days(7));
+        h.caches.manual.put(e).expect("saved");
+
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou), "{what}");
+        assert!(r.visible("B"), "{what}");
+        assert!(h.caches.manual.store.get(REPO, B).is_none(), "{what}");
+        let newest = &h.history(B)[0];
+        assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+        assert_eq!(newest.cause, Some(AuditCause::NewHead), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_hold_stored_with_no_head_stays_a_hold_because_a_hold_ignores_the_head() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.caches
+        .manual
+        .put(manual_entry(ManualState::Held, "", false))
+        .expect("saved");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Held, ManualHold)));
+}
+
+// ── Perri round 1: the head alone decides, a table ───────────────────────────
+
+const NEW_HEAD: ManualVerdict = ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::NewHead);
+const APPLIES: ManualVerdict = ManualVerdict::Applies;
+const IN_DOUBT: ManualVerdict = ManualVerdict::InDoubt;
+
+/// What a quiet PR reports: nothing happened but the head.
+fn quiet_facts(head: &str) -> ResurfaceFacts<'_> {
+    ResurfaceFacts {
+        now: ts(START),
+        head_sha: head,
+        requests: &[],
+        requests_fresh: true,
+        listed_requested: false,
+        target_version: None,
+    }
+}
+
+#[test]
+fn with_nothing_else_going_on_the_stored_and_current_heads_alone_decide_the_verdict() {
+    // (stored head, current head), in the order each row's verdicts are listed.
+    let heads = [
+        ("", ""),
+        ("", "sha-1"),
+        ("", "sha-2"),
+        ("sha-1", ""),
+        ("sha-1", "sha-1"),
+        ("sha-1", "sha-2"),
+    ];
+    // (state, comes back on a new head, the verdict for each pair of heads)
+    let table: [(ManualState, bool, [ManualVerdict; 6]); 8] = [
+        // A defer or ignore that comes back on a new head: an unknown current
+        // head is doubt (shown); a known one that differs from the stored one
+        // (an empty stored head differs from any) clears it.
+        (
+            ManualState::Deferred,
+            true,
+            [IN_DOUBT, NEW_HEAD, NEW_HEAD, IN_DOUBT, APPLIES, NEW_HEAD],
+        ),
+        (
+            ManualState::Ignored,
+            true,
+            [IN_DOUBT, NEW_HEAD, NEW_HEAD, IN_DOUBT, APPLIES, NEW_HEAD],
+        ),
+        // One told not to come back on a new head ignores the head.
+        (ManualState::Deferred, false, [APPLIES; 6]),
+        (ManualState::Ignored, false, [APPLIES; 6]),
+        // A hold survives any head.
+        (ManualState::Held, true, [APPLIES; 6]),
+        (ManualState::Held, false, [APPLIES; 6]),
+        // "Shown by hand" is cleared by a new head, but is never in doubt: it
+        // only ever lifts a row, so an unknown head costs nothing.
+        (
+            ManualState::ShownByHand,
+            true,
+            [APPLIES, NEW_HEAD, NEW_HEAD, APPLIES, APPLIES, NEW_HEAD],
+        ),
+        (ManualState::ShownByHand, false, [APPLIES; 6]),
+    ];
+    for (state, ron, expected) in table {
+        for ((stored, current), want) in heads.iter().zip(expected) {
+            let got = judge_manual(&manual_entry(state, stored, ron), &quiet_facts(current));
+            assert_eq!(
+                got, want,
+                "{state:?}, comes back on a new head: {ron}, stored {stored:?}, current {current:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_re_request_margin_is_two_minutes() {
+    assert_eq!(REREQUEST_SKEW, Span::minutes(2));
+}
+
+// ── Perri round 1: a stale or failed fetch does not freeze the screen ────────
+
+#[tokio::test]
+async fn a_defer_that_expires_during_an_outage_reaches_the_screen_still_marked_stale() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    let until = ts(START) + Span::hours(1);
+    h.ok(defer(B, "after lunch", Some("dave"), Some(&rfc(until))));
+    let last = h.poll().await;
+    assert!(!last.visible("B"), "B is deferred before the outage");
+
+    // The next fetch failed: what is on screen is stale and says why.
+    let stale = PrQueueSnapshot {
+        stale: true,
+        error: Some("search failed".into()),
+        ..last.snap
+    };
+
+    // The defer's `until` passes with no fetch to help.
+    h.clock.set(until + Span::seconds(1));
+    let rendered = render_with_suppression(&mut h.caches, ME, &h.suppress);
+    let published = republished_snapshot(&stale, rendered);
+
+    assert!(published.stale, "still stale");
+    assert_eq!(published.error.as_deref(), Some("search failed"));
+    let r = Rendered::new(published, &h.world);
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"), "B is on the screen again");
+    assert_eq!(h.history(B)[0].event, AuditEvent::Expired);
+}
+
+#[tokio::test]
+async fn an_unhide_during_an_outage_shows_the_row_and_keeps_the_snapshot_stale() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(B, "not mine", None));
+    let last = h.poll().await;
+    assert!(!last.visible("B"));
+    let stale = PrQueueSnapshot {
+        stale: true,
+        error: Some("search failed".into()),
+        ..last.snap
+    };
+
+    let (applied, rendered) = apply_queue_op(
+        &mut h.caches,
+        ME,
+        &h.suppress,
+        &unhide(B),
+        &SetBy::operator("test-mac"),
+    )
+    .expect("accepted");
+    assert!(applied.changed);
+    let published = republished_snapshot(&stale, rendered);
+
+    assert!(published.stale);
+    assert_eq!(published.error.as_deref(), Some("search failed"));
+    let r = Rendered::new(published, &h.world);
+    assert!(r.visible("B"));
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+}
+
+// ── Perri round 1: a clock that ran ahead cannot hide a row for long ─────────
+
+#[tokio::test]
+async fn a_state_set_while_the_clock_ran_40_days_ahead_is_cleared_and_shown_once_the_clock_is_right(
+) {
+    let mut h = Harness::new().await;
+    h.poll().await;
+
+    h.clock.set(ts(START) + Span::days(40));
+    h.ok(ignore(B, "not mine", None));
+    h.clock.set(ts(START));
+
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+    assert!(h.caches.manual.store.get(REPO, B).is_none());
+    let newest = &h.history(B)[0];
+    assert_eq!(newest.event, AuditEvent::Expired);
+    assert_eq!(newest.cause, Some(AuditCause::ClockAhead));
+    assert!(
+        h.audit_lines()
+            .iter()
+            .any(|l| l["number"] == B && l["event"] == "expired" && l["cause"] == "clock_ahead"),
+        "the wire word is clock_ahead"
+    );
+}
+
+#[tokio::test]
+async fn an_until_that_ends_up_more_than_30_days_past_the_clock_is_cleared_and_one_within_30_days_is_kept(
+) {
+    let mut h = Harness::new().await;
+    h.poll().await;
+
+    // The clock ran 20 days ahead when both were set; each `until` was within
+    // 30 days of that clock.  Both states were set less than 30 days ahead.
+    h.clock.set(ts(START) + Span::days(20));
+    h.ok(defer(
+        B,
+        "later",
+        None,
+        Some(&rfc(ts(START) + Span::days(45))),
+    ));
+    h.ok(defer(
+        A,
+        "later",
+        None,
+        Some(&rfc(ts(START) + Span::days(28))),
+    ));
+    h.clock.set(ts(START));
+
+    let r = h.poll().await;
+    // B: until is 45 days past the right clock: beyond the 30-day cap.
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    let newest = &h.history(B)[0];
+    assert_eq!(newest.event, AuditEvent::Expired);
+    assert_eq!(newest.cause, Some(AuditCause::ClockAhead));
+    // A: 28 days is within the cap, and its set_at is under 30 days ahead.
+    assert_eq!(r.placed("A").map(|p| p.0), Some(Deferred));
+    assert!(h.caches.manual.store.get(REPO, A).is_some());
+}
+
+#[tokio::test]
+async fn a_re_request_just_before_the_state_was_set_counts_as_after_it_within_two_minutes() {
+    // The state is set at 10:00 on our clock; GitHub's clock may differ a little.
+    for (what, at, clears) in [
+        ("1 minute before", "2026-12-15T09:59:00Z", true),
+        ("exactly 2 minutes before", "2026-12-15T09:58:00Z", false),
+        ("5 minutes before", "2026-12-15T09:55:00Z", false),
+    ] {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(ignore(B, "not mine", None));
+        h.world.push_timeline("B", rerequest(at));
+
+        let r = h.poll().await;
+        if clears {
+            assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou), "{what}");
+            let newest = &h.history(B)[0];
+            assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+            assert_eq!(newest.cause, Some(AuditCause::Rerequested), "{what}");
+        } else {
+            assert_eq!(r.placed("B").map(|p| p.0), Some(Ignored), "{what}");
+            assert!(h.caches.manual.store.get(REPO, B).is_some(), "{what}");
+        }
+    }
+}
+
+// ── Perri round 1: the search listing is evidence when the timeline is not ───
+
+#[tokio::test]
+async fn a_failed_timeline_read_on_a_pr_the_search_lists_as_requested_shows_it_and_keeps_the_ignore(
+) {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(B, "not mine", None));
+
+    // B moves, GitHub lists it as requested of me, and its timeline cannot be
+    // read: it may have been re-requested, so it is shown.
+    h.world.pr("B")["search"] = json!(["needs", "requested"]);
+    h.world.touch("B");
+    h.world.activity_fail.insert(B);
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+    assert!(
+        h.caches.manual.store.get(REPO, B).is_some(),
+        "shown, but the ignore is kept"
+    );
+
+    // The timeline reads again and shows no new request: the ignore applies.
+    h.world.activity_fail.remove(&B);
+    h.world.pr("B")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+    assert!(h.caches.manual.store.get(REPO, B).is_some());
+}
+
+#[tokio::test]
+async fn a_failed_timeline_read_on_a_pr_the_search_does_not_list_as_requested_keeps_it_hidden() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(B, "not mine", None));
+
+    h.world.touch("B");
+    h.world.activity_fail.insert(B);
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+}
+
+// ── Perri round 1: test gaps, the defaults ───────────────────────────────────
+
+#[tokio::test]
+async fn a_default_ignore_and_a_default_defer_come_back_on_a_new_head_and_a_defer_told_not_to_stays(
+) {
+    for (what, op, comes_back) in [
+        ("default ignore", ignore(B, "not mine", None), true),
+        ("default defer", defer(B, "later", None, None), true),
+        ("defer told not to come back", defer_staying(B), false),
+    ] {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+
+        push_new_head(&mut h, "B", "sha-b-next");
+        let r = h.poll().await;
+        if comes_back {
+            assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou), "{what}");
+            assert!(r.visible("B"), "{what}");
+            assert!(h.caches.manual.store.get(REPO, B).is_none(), "{what}");
+            let newest = &h.history(B)[0];
+            assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+            assert_eq!(newest.cause, Some(AuditCause::NewHead), "{what}");
+        } else {
+            assert_eq!(r.placed("B"), Some((Deferred, ManualDefer)), "{what}");
+            assert!(!r.visible("B"), "{what}");
+        }
+    }
+}
+
+// ── Perri round 1: show in Needs you on a row whose checks are red ───────────
+
+#[tokio::test]
+async fn unhide_on_a_manually_parked_row_with_failing_checks_clears_the_state_and_the_checks_place_it(
+) {
+    for (what, op) in [
+        ("hold", hold(B, "parked")),
+        ("ignore", ignore(B, "not mine", Some(false))),
+        ("defer", defer_staying(B)),
+    ] {
+        let mut h = Harness::new().await;
+        h.world.pr("B")["ci"] = json!("failure");
+        let r = h.poll().await;
+        assert_eq!(r.placed("B"), Some((CiNotReady, ChecksFailing)), "{what}");
+        h.ok(op);
+        assert!(h.caches.manual.store.get(REPO, B).is_some(), "{what}");
+
+        let (applied, r) = h.ok(unhide(B));
+        assert!(applied.changed, "{what}");
+        assert_eq!(applied.row_group, CiNotReady, "{what}");
+        assert_eq!(r.placed("B"), Some((CiNotReady, ChecksFailing)), "{what}");
+        assert!(h.caches.manual.store.get(REPO, B).is_none(), "{what}");
+        assert_eq!(h.history(B)[0].event, AuditEvent::Unhidden, "{what}");
+
+        // The checks go green on a new head.  Not told to come back on a new
+        // head, a state that was not really cleared would still hold the row.
+        h.world.pr("B")["ci"] = json!("success");
+        push_new_head(&mut h, "B", "sha-b-green");
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou), "{what}");
+        assert!(r.visible("B"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn unhide_on_a_row_with_failing_checks_and_no_manual_state_still_has_no_effect() {
+    let mut h = Harness::new().await;
+    h.world.pr("B")["ci"] = json!("failure");
+    h.poll().await;
+    let e = refused(h.apply(unhide(B)));
+    assert_eq!(e, QueueOpError::NoEffectOnChecks);
+}
+
+// ── Perri round 1: a failed save ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn when_the_state_cannot_be_saved_defer_ignore_and_hold_say_not_saved_and_apply_nothing() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    break_saving(&h);
+
+    for op in [
+        ignore(B, "not mine", None),
+        defer(B, "later", None, None),
+        hold(B, "parked"),
+    ] {
+        let verb = op.verb();
+        let e = refused(h.apply(op));
+        assert_eq!(e, QueueOpError::NotSaved, "{verb}");
+        assert_eq!(e.code(), "not_saved", "{verb}");
+    }
+
+    // Not applied: the row is where it was, and nothing is stored.
+    assert!(h.caches.manual.store.entries().is_empty());
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+
+    // After a restart there is nothing either.
+    mend_saving(&h);
+    restart(&mut h);
+    assert!(h.caches.manual.store.entries().is_empty());
+    let r = h.poll().await;
+    assert!(r.visible("B"));
+
+    // Once saving works, the same op is accepted.
+    let (applied, _) = h.ok(ignore(B, "not mine", None));
+    assert!(applied.changed);
+}
+
+#[tokio::test]
+async fn when_an_unhide_cannot_be_saved_it_says_not_saved_but_the_row_is_shown() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(B, "not mine", None));
+    break_saving(&h);
+
+    let e = refused(h.apply(unhide(B)));
+    assert_eq!(e, QueueOpError::NotSaved);
+    assert_eq!(e.code(), "not_saved");
+
+    // The unhide holds in memory: showing a row is never undone by a failure.
+    assert!(h.caches.manual.store.get(REPO, B).is_none());
+    let r = h.poll().await;
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"));
+}
+
+// ── Perri round 1: a bare date whose midnight does not exist ─────────────────
+
+#[tokio::test]
+async fn a_bare_date_whose_midnight_does_not_exist_is_the_first_instant_after_it() {
+    // (zone, now, bare date, the until it means)
+    for (zone, now, date, expect) in [
+        // Havana: clocks go from 00:00 to 01:00 on 2027-03-14.
+        (
+            Tz::America__Havana,
+            "2027-03-01T12:00:00Z",
+            "2027-03-14",
+            "2027-03-14T05:00:00Z",
+        ),
+        // The day after has its midnight (UTC-4 by then).
+        (
+            Tz::America__Havana,
+            "2027-03-01T12:00:00Z",
+            "2027-03-15",
+            "2027-03-15T04:00:00Z",
+        ),
+        // Santiago: clocks go from 00:00 to 01:00 on 2026-09-06.
+        (
+            Tz::America__Santiago,
+            "2026-08-25T12:00:00Z",
+            "2026-09-06",
+            "2026-09-06T04:00:00Z",
+        ),
+        (
+            Tz::America__Santiago,
+            "2026-08-25T12:00:00Z",
+            "2026-09-07",
+            "2026-09-07T03:00:00Z",
+        ),
+    ] {
+        let mut h = Harness::at(now, zone).await;
+        h.poll().await;
+        let (applied, r) = h.ok(defer(B, "later", None, Some(date)));
+        assert!(applied.changed, "{zone} {date}");
+        let until = r.row("B").unwrap().hidden.clone().unwrap().until;
+        assert_eq!(until, Some(ts(expect)), "{zone} {date}");
+    }
+}
+
+// ── Perri round 1: the import says when it skipped a line for a state ────────
+
+#[tokio::test]
+async fn an_import_line_for_a_pr_that_already_has_a_state_is_skipped_and_audited_as_existing() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(H1, "mine already", None));
+
+    write_import_file(
+        &h,
+        "{\"repo\":\"example-org/app\",\"number\":121,\"head\":\"sha-h1\",\"reason\":\"theirs\"}\n\
+         {\"repo\":\"example-org/app\",\"number\":122,\"head\":\"sha-h2\",\"reason\":\"actions pin\"}\n",
+    );
+    let outcome = run_import(&mut h).await;
+    assert!(outcome.ran);
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.skipped, 1);
+
+    // The operator's own state is untouched.
+    let kept = h.caches.manual.store.get(REPO, H1).unwrap();
+    assert_eq!(kept.reason, "mine already");
+    assert_eq!(kept.set_by.kind, SetByKind::Operator);
+
+    // And the skipped line is in the audit, with its cause.
+    let newest = &h.history(H1)[0];
+    assert_eq!(newest.event, AuditEvent::ImportedSkipped);
+    assert_eq!(newest.cause, Some(AuditCause::Existing));
+    assert!(
+        h.audit_lines().iter().any(|l| l["number"] == H1
+            && l["event"] == "imported_skipped"
+            && l["cause"] == "existing"),
+        "the wire word is existing"
+    );
+    assert_eq!(h.history(H2)[0].event, AuditEvent::Imported);
+}
+
+// ── Perri round 1: nothing the operator would want to see stays hidden ───────
+
+/// One point of the cross product: a manual state and everything the daemon
+/// can know about its PR.
+#[derive(Debug, Clone, Copy)]
+struct Case {
+    state: ManualState,
+    /// The state comes back on a new head.
+    ron: bool,
+    /// The head when the state was set; empty when it was not known.
+    stored: &'static str,
+    /// The PR's head now; empty when it cannot be read.
+    current: &'static str,
+    /// `until`, as an offset from now.
+    until: Option<Span>,
+    /// `set_at`, as an offset from now.
+    set_at: Span,
+    /// A review request of me, as an offset from `set_at`.
+    request: Option<Span>,
+    /// The timeline read describes the PR as it is now.
+    fresh: bool,
+    /// The review-requested search lists the PR.
+    listed: bool,
+    /// The target version a hold was set at.
+    held_tv: Option<&'static str>,
+    /// The target version a bump moves to now, when readable.
+    now_tv: Option<&'static str>,
+}
+
+/// How many values each dimension of [`Case`] takes, in the order
+/// [`case_at`] reads them.
+const DIMENSIONS: [usize; 11] = [3, 2, 2, 3, 6, 4, 5, 2, 2, 2, 3];
+
+fn case_at(mut i: usize) -> Case {
+    let mut pick = |n: usize| {
+        let v = i % n;
+        i /= n;
+        v
+    };
+    let state = [
+        ManualState::Deferred,
+        ManualState::Ignored,
+        ManualState::Held,
+    ][pick(3)];
+    let ron = [true, false][pick(2)];
+    let stored = ["", "sha-1"][pick(2)];
+    let current = ["", "sha-1", "sha-2"][pick(3)];
+    let until = [
+        None,
+        Some(Span::minutes(-1)),
+        Some(Span::zero()),
+        Some(Span::days(10)),
+        Some(Span::days(30)),
+        Some(Span::days(40)),
+    ][pick(6)];
+    let set_at = [
+        -Span::hours(1),
+        Span::hours(1),
+        Span::days(30),
+        Span::days(31),
+    ][pick(4)];
+    let request = [
+        None,
+        Some(-Span::minutes(10)),
+        Some(-Span::minutes(2)),
+        Some(-Span::minutes(1)),
+        Some(Span::minutes(1)),
+    ][pick(5)];
+    let fresh = [true, false][pick(2)];
+    let listed = [false, true][pick(2)];
+    let held_tv = [None, Some("2.0")][pick(2)];
+    let now_tv = [None, Some("2.0"), Some("3.0")][pick(3)];
+    Case {
+        state,
+        ron,
+        stored,
+        current,
+        until,
+        set_at,
+        request,
+        fresh,
+        listed,
+        held_tv,
+        now_tv,
+    }
+}
+
+impl Case {
+    fn now() -> DateTime<Utc> {
+        ts(START)
+    }
+
+    fn set_at_time(&self) -> DateTime<Utc> {
+        Case::now() + self.set_at
+    }
+
+    fn until_time(&self) -> Option<DateTime<Utc>> {
+        self.until.map(|d| Case::now() + d)
+    }
+
+    fn request_time(&self) -> Option<DateTime<Utc>> {
+        self.request.map(|d| self.set_at_time() + d)
+    }
+
+    /// A request counts as after the state when it is later than this.
+    fn request_horizon(&self) -> DateTime<Utc> {
+        self.set_at_time().min(Case::now()) - Span::minutes(2)
+    }
+
+    fn head_sensitive(&self) -> bool {
+        self.state != ManualState::Held && self.ron
+    }
+
+    fn head_changed_or_unknown(&self) -> bool {
+        self.current.is_empty() || self.current != self.stored
+    }
+
+    fn verdict(&self) -> ManualVerdict {
+        let mut entry = manual_entry(self.state, self.stored, self.ron);
+        entry.set_at = self.set_at_time();
+        entry.until = self.until_time();
+        entry.target_version = self.held_tv.map(str::to_owned);
+        let requests: Vec<DateTime<Utc>> = self.request_time().into_iter().collect();
+        judge_manual(
+            &entry,
+            &ResurfaceFacts {
+                now: Case::now(),
+                head_sha: self.current,
+                requests: &requests,
+                requests_fresh: self.fresh,
+                listed_requested: self.listed,
+                target_version: self.now_tv,
+            },
+        )
+    }
+}
+
+/// Every reason the operator would want to see the row, written out from the
+/// requirements and not from the implementation.  Empty: the state may apply.
+fn reasons_to_show(c: &Case) -> Vec<&'static str> {
+    let now = Case::now();
+    let cap = now + Span::days(30);
+    let mut why = Vec::new();
+    if c.request_time().is_some_and(|t| t > c.request_horizon()) {
+        why.push("a review was requested of me after the state was set");
+    }
+    if c.until_time().is_some_and(|u| u <= now) {
+        why.push("its until has passed");
+    }
+    if c.until_time().is_some_and(|u| u > cap) || c.set_at_time() > cap {
+        why.push("its dates are more than 30 days past the clock");
+    }
+    if c.head_sensitive() && c.head_changed_or_unknown() {
+        why.push("it comes back on a new head and the head changed or is unknown");
+    }
+    if !c.fresh && c.listed {
+        why.push("the timeline read is not current and the search lists the PR as requested");
+    }
+    if c.state == ManualState::Held && c.held_tv.is_some() && c.held_tv != c.now_tv {
+        why.push("a hold whose target version is unreadable or changed");
+    }
+    why
+}
+
+fn no_event_at_all(c: &Case) -> bool {
+    c.request.is_none()
+        && c.until.is_none()
+        && c.set_at <= Span::zero()
+        && c.fresh
+        && c.current == c.stored
+        && !c.current.is_empty()
+        && (c.held_tv.is_none() || c.held_tv == c.now_tv)
+}
+
+fn a_hold_whose_head_changed_or_is_unknown(c: &Case) -> bool {
+    c.state == ManualState::Held && c.head_changed_or_unknown()
+}
+
+fn a_defer_or_ignore_set_not_to_come_back(c: &Case) -> bool {
+    c.state != ManualState::Held && !c.ron && c.head_changed_or_unknown()
+}
+
+fn a_request_older_than_the_state(c: &Case) -> bool {
+    c.request_time().is_some_and(|t| t <= c.request_horizon())
+}
+
+fn a_stale_read_on_an_unlisted_pr(c: &Case) -> bool {
+    !c.fresh && !c.listed
+}
+
+fn a_set_at_ahead_of_the_clock_within_the_cap(c: &Case) -> bool {
+    c.set_at_time() > Case::now() && c.set_at_time() <= Case::now() + Span::days(30)
+}
+
+fn an_until_still_ahead_within_the_cap(c: &Case) -> bool {
+    c.until_time()
+        .is_some_and(|u| u > Case::now() && u <= Case::now() + Span::days(30))
+}
+
+fn a_target_version_that_means_nothing_to_a_defer_or_ignore(c: &Case) -> bool {
+    c.state != ManualState::Held && c.held_tv.is_some() && c.held_tv != c.now_tv
+}
+
+/// The whole allow-list: the ways a manual state may keep a row hidden, by
+/// name.  A case the daemon keeps hidden that none of these describes is a bug.
+const HIDDEN_ON_PURPOSE: &[(&str, fn(&Case) -> bool)] = &[
+    ("no event at all", no_event_at_all),
+    (
+        "a hold whose head changed or is unknown",
+        a_hold_whose_head_changed_or_is_unknown,
+    ),
+    (
+        "a defer or ignore set not to come back on a new head",
+        a_defer_or_ignore_set_not_to_come_back,
+    ),
+    (
+        "a request older than the state (minus the 2-minute margin)",
+        a_request_older_than_the_state,
+    ),
+    (
+        "a failed or stale timeline read on a PR the review-requested search does not list",
+        a_stale_read_on_an_unlisted_pr,
+    ),
+    (
+        "a set_at ahead of the clock by no more than 30 days",
+        a_set_at_ahead_of_the_clock_within_the_cap,
+    ),
+    (
+        "an until still ahead, within 30 days",
+        an_until_still_ahead_within_the_cap,
+    ),
+    (
+        "a target version means nothing to a defer or an ignore",
+        a_target_version_that_means_nothing_to_a_defer_or_ignore,
+    ),
+];
+
+/// One example per kind of failure, at most ~60 lines.
+fn digest_kinds(failures: &[String]) -> String {
+    let mut kinds: std::collections::BTreeMap<&str, (usize, &str)> = Default::default();
+    for line in failures {
+        let kind = line.split_once(" | ").map_or(line.as_str(), |(k, _)| k);
+        kinds.entry(kind).or_insert((0, line.as_str())).0 += 1;
+    }
+    let mut lines: Vec<String> = kinds
+        .values()
+        .take(60)
+        .map(|(n, first)| format!("{n} x {first}"))
+        .collect();
+    if kinds.len() > 60 {
+        lines.push(format!("... and {} more kinds", kinds.len() - 60));
+    }
+    lines.join("\n")
+}
+
+/// Every manual state, against every way a row can come back or be in doubt,
+/// judged in one place.  A pure enumeration of `judge_manual`: nothing the
+/// operator would want to see may stay hidden, and what stays hidden must be
+/// named in [`HIDDEN_ON_PURPOSE`].
+///
+/// The enumeration cannot reach three cases, which the harness tests cover:
+/// - a corrupt or unreadable store: `an_unhidden_row_stays_shown_when_the_store_is_corrupted_and_the_import_is_offered_again`,
+///   `the_import_marker_survives_a_corrupt_holds_file` and
+///   `a_corrupt_store_with_no_marker_never_runs_the_import`;
+/// - a stale or failed fetch whose screen must still change: the stale-publish
+///   tests (`a_defer_that_expires_during_an_outage_reaches_the_screen_still_marked_stale`
+///   and `an_unhide_during_an_outage_shows_the_row_and_keeps_the_snapshot_stale`);
+/// - a failed head read (the head is not merely changed but unreadable):
+///   `a_row_whose_head_cannot_be_read_cannot_be_deferred_ignored_or_held_and_is_shown_when_its_head_moves`.
+#[test]
+fn every_manual_state_with_a_resurface_event_an_expired_date_an_unknown_or_changed_head_or_a_failed_read_is_shown(
+) {
+    let total: usize = DIMENSIONS.iter().product();
+    let mut failures: Vec<String> = Vec::new();
+    let mut shown = 0usize;
+    let mut applies = 0usize;
+    let mut uses = vec![0usize; HIDDEN_ON_PURPOSE.len()];
+
+    for i in 0..total {
+        let c = case_at(i);
+        let why = reasons_to_show(&c);
+        let verdict = c.verdict();
+        if verdict == ManualVerdict::Applies {
+            applies += 1;
+            if let Some(reason) = why.first() {
+                failures.push(format!("hidden although: {reason} | {c:?} -> {verdict:?}"));
+            }
+            let named: Vec<usize> = HIDDEN_ON_PURPOSE
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, holds))| holds(&c))
+                .map(|(n, _)| n)
+                .collect();
+            if named.is_empty() {
+                failures.push(format!(
+                    "hidden, and on no HIDDEN_ON_PURPOSE entry | {c:?} -> {verdict:?}"
+                ));
+            }
+            for n in named {
+                uses[n] += 1;
+            }
+        } else {
+            shown += 1;
+            if why.is_empty() {
+                failures.push(format!(
+                    "shown although nothing says so | {c:?} -> {verdict:?}"
+                ));
+            }
+        }
+    }
+    for ((name, _), used) in HIDDEN_ON_PURPOSE.iter().zip(&uses) {
+        if *used == 0 {
+            failures.push(format!("a HIDDEN_ON_PURPOSE entry nothing uses: {name}"));
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} of {total} cases are wrong ({shown} shown, {applies} hidden):\n{}",
+        failures.len(),
+        digest_kinds(&failures)
+    );
+    assert!(shown > 0 && applies > 0, "the enumeration covers both");
 }
