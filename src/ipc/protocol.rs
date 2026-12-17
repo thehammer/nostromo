@@ -5846,6 +5846,16 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refused: Option<String>,
     },
+    /// The tunnel watcher (G2w) found an SSM/ECS process the broker did not
+    /// start: it `killed` it (an agent session's, under `watcher = "enforce"`)
+    /// or only `seen` it. `focus_tag` is the agent session it was tied to,
+    /// `null` when none. Targeted to operator-app connections that declared
+    /// `env_tunnel_confirm`. Closed facts only: no pid, argv, path or host.
+    EnvTunnelUnsanctioned {
+        kind: crate::env_access::watcher::TunnelKind,
+        focus_tag: Option<String>,
+        action: crate::env_access::watcher::WatcherAction,
+    },
 }
 
 /// One open tunnel in `EnvTunnelList`.

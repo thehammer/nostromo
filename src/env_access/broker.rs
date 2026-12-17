@@ -407,6 +407,21 @@ impl EnvAccessBroker {
         end_pending_if_unanswerable(&mut st);
     }
 
+    /// Send `msg` to every operator connection that declared
+    /// [`ENV_TUNNEL_CONFIRM`] (the tunnel watcher's notices).
+    pub fn notify_operators(&self, msg: &ServerMsg) {
+        let st = self.lock();
+        for op in st.operators.values().filter(|op| op.can_confirm()) {
+            let _ = op.tx.send(msg.clone());
+        }
+    }
+
+    /// The tunnel processes (each its own group) the broker has ledgered now:
+    /// what the tunnel watcher leaves alone.
+    pub fn ledgered_pids(&self) -> Vec<u32> {
+        self.ledger.pids()
+    }
+
     /// An operator connection went away.
     pub fn remove_operator(&self, conn_key: &str) {
         let mut st = self.lock();

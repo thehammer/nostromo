@@ -7866,7 +7866,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::EnvTunnelRefused { .. }
         | ServerMsg::EnvTunnelList { .. }
         | ServerMsg::EnvPolicyPreview { .. }
-        | ServerMsg::EnvPolicyState { .. } => false,
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. } => false,
         // This variant is TUI-internal; the daemon never produces it and should
         // never forward it even if it somehow appears.
         ServerMsg::DaemonReconnected => false,

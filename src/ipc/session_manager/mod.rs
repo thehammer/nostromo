@@ -1109,6 +1109,12 @@ impl SessionManager {
         std::sync::Arc::new(move |pids: &[u32]| pids.iter().find_map(|p| book.tag_of(*p)))
     }
 
+    /// The live agent sessions (their `claude` pids and tags), for the tunnel
+    /// watcher's attribution.
+    pub fn agent_sessions(&self) -> std::sync::Arc<dyn crate::env_access::watcher::AgentSessions> {
+        std::sync::Arc::new(self.peer_book.clone())
+    }
+
     pub fn sensitive_tags(&self) -> SensitiveTags {
         self.sensitive.clone()
     }
@@ -1746,6 +1752,10 @@ impl SessionManager {
         augment_path(&mut cmd);
 
         cmd.env(MARKER_ENV, self.ledger.marker());
+        // Every agent session carries its focus tag, so the tunnel watcher can
+        // tie an SSM/ECS process it started to it after a re-parent (G2w).
+        // User terminals scrub it (`SCRUBBED_ENV`).
+        cmd.env(crate::env_access::watcher::AGENT_SESSION_ENV, &tag);
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {}: {e}", program.display()))?;

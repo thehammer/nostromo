@@ -3480,9 +3480,11 @@ impl Inner {
         };
         let probe = (self.parts.probe)();
         match guard::evaluate(&payload, &*probe) {
-            Ok(GuardVerdict::Block { rule_id, detail }) => {
-                Some(Ending::guard(guard::GUARD_MESSAGE, rule_id, &detail))
-            }
+            Ok(GuardVerdict::Block { rule_id, detail }) => Some(Ending::guard(
+                guard::block_message(rule_id),
+                rule_id,
+                &detail,
+            )),
             Ok(GuardVerdict::Allow) => None,
             // The guard could not decide: fail closed, like the hook does.
             Err(e) => Some(Ending::guard(

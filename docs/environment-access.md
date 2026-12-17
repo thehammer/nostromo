@@ -12,6 +12,10 @@ file, never by a profile name, `AWS_PROFILE`, `~/.aws/config` or anything else a
 
 Code: `src/env_access/`. Wire: `env_tunnel_*` and `env_policy_*` in `src/ipc/protocol.rs`.
 
+A tunnel an agent starts **outside** the daemon (a sourced shell function or a script running
+`aws ssm start-session`, which the guard never sees) is killed by the daemon's
+[tunnel watcher](#the-tunnel-watcher).
+
 ## The policy file
 
 | Platform | Path |
@@ -61,7 +65,7 @@ Unknown keys are a schema error. Every value below is a **placeholder**.
 ```toml
 version = 1
 forbidden_roles = ["example-admin-role"]   # a tunnel naming one is rejected (production-admin always is)
-watcher = "enforce"                        # for the process watcher (G2w): "observe" | "enforce"
+watcher = "enforce"                        # the tunnel watcher: "observe" | "enforce" (absent: enforce)
 
 [[tunnel]]
 id = "staging-portal-read"                 # [a-z0-9-]{3,40}
@@ -178,6 +182,62 @@ unchanged since the preview (else `preview_unknown`, `preview_expired` or `previ
 tunnels keep running to their own expiry unless their entry changed or vanished; those close with
 reason `policy_changed`.
 
+## The tunnel watcher
+
+The guard reads the text of each tool call, so a sourced shell function or a script whose body runs
+`aws ssm start-session` opens a tunnel it never sees. The daemon closes that by behaviour: once the
+policy has loaded it reads the process table every second (`ps -axo pid=,ppid=,pgid=,args=`, 2 s
+timeout; a failed read is logged and retried) and looks at every process that is
+
+- `session-manager-plugin` (the executable's basename), or
+- the AWS CLI (`aws`, `aws2`, or `python*` running `-m awscli` or a script named `aws`) whose
+  arguments hold `ssm` … `start-session`, `ecs` … `execute-command` or `ecs` … `run-task`.
+
+Then, for each such process:
+
+1. **Sanctioned**, and left alone, when it, one of its ancestors or its process group is a tunnel in
+   the broker's live ledger (a daemon-opened tunnel and the plugin it starts).
+2. **Attributed** to an agent session: `ancestry` when one of its ancestors is a live agent session's
+   `claude`; else `env_marker` when its environment holds `NOSTROMO_AGENT_SESSION` equal to a live
+   session's focus tag (every agent session's `claude` is spawned with it, so everything it starts
+   inherits it; user terminals scrub it). Only that one variable is read (macOS `KERN_PROCARGS2`,
+   Linux `/proc/<pid>/environ`, processes of the daemon's own uid only), and nothing else of the
+   environment is kept. Else `none`.
+3. **Acted on**, once per process:
+
+| Attribution | `watcher = "enforce"` (or no policy) | `watcher = "observe"` |
+|---|---|---|
+| `ancestry`, `env_marker` | SIGKILL to its process group; audited `env_tunnel_unsanctioned_killed` | audited `env_tunnel_unsanctioned_seen` |
+| `none` | audited `env_tunnel_unsanctioned_seen`, never killed (the operator's own terminal) | the same |
+
+The group is killed, not only the process, so the AWS CLI and its plugin go together. The process
+alone is killed instead when its group is the daemon's own, pid 0 or 1, or holds a live agent
+session's `claude` (killing that group would end the session, not the tunnel); the rest of a
+tunnel's processes are then caught by the same poll or the next.
+
+Each action also sends `env_tunnel_unsanctioned` (`kind`, `focus_tag` or `null`, `action`: `killed` or
+`seen`) to the operator-app connections that declared `env_tunnel_confirm`; the Mac app renders it
+(G3).
+
+Limits:
+
+- **The window is about one poll interval** (1 s, plus the `ps` read): a tunnel can carry traffic
+  for that long before it is killed.
+- A process that drops the marker (`env -u NOSTROMO_AGENT_SESSION`) **and** is re-parented away from
+  the session (double fork, `nohup … &` after the shell exits, `launchctl`) is `none`: seen, not
+  killed.
+- A tunnel built on the SSM data channel without the plugin or the AWS CLI (an SDK, a
+  reimplementation) is not seen, nor is the CLI renamed or run under another interpreter name.
+- Mother jobs and TUI agent views are not spawned by the daemon, carry no marker and have no
+  agent-session ancestor: their tunnels are `none` (seen, not killed).
+- The marker is inherited by everything an agent session starts. A tmux server first started from
+  inside an agent session copies it into its global environment, so the operator's own panes in that
+  server carry it too, and their SSM sessions are killed while that agent session is running.
+  Start tmux from your own terminal.
+- A tunnel the operator starts from a Nostromo terminal, a remote shell the operator confirmed in the
+  app, or a tunnel the broker is starting in the instant before it is ledgered is `none`: seen, not
+  killed.
+
 ## Refusal codes
 
 | Code | Meaning |
@@ -213,9 +273,13 @@ the same files and permissions as `guard_blocked`):
 | `env_tunnel_approved`, `env_tunnel_denied` | the tunnel facts, `approver` |
 | `env_tunnel_refused` | the tunnel facts, `code` |
 | `env_tunnel_closed` | the tunnel facts, `reason` (`ttl`, `closed`, `shutdown`, `exited`, `policy_changed`) |
+| `env_tunnel_unsanctioned_killed` | `kind`, `focus_tag`, `attribution` (`ancestry`, `env_marker`) |
+| `env_tunnel_unsanctioned_seen` | `kind`, `attribution` (`none`; under `observe` also `ancestry` or `env_marker`, then with `focus_tag`) |
 
 The tunnel facts are `tunnel_id`, `class`, `access`, `host_class`, `ttl_secs`, `launcher` and
-`focus_tag`, as far as they are known when the line is written. `approver` is
+`focus_tag`, as far as they are known when the line is written. The watcher's `kind` is
+`session_manager_plugin`, `ssm_start_session`, `ecs_execute_command` or `ecs_run_task`; its lines never
+hold a pid, an argv, a path or a host. `approver` is
 `operator_app:<connection id>`. The log never holds a query, a row, a command, a credential, an
 account id, a host, a remote port or a path; the daemon log holds the same closed facts.
 
@@ -272,5 +336,6 @@ These are yours; nothing in Nostromo does them:
   port-forwarding session that is already open is **unverified**. Check with a staging tunnel
   before you rely on it.
 - **A same-user process can start its own port-forward** with the user's own AWS config. The guard
-  blocks typed `aws ssm start-session` in agent sessions; the process watcher (G2w) kills
-  unsanctioned tunnels it can attribute to agents.
+  blocks typed `aws ssm start-session` in agent sessions; the tunnel watcher kills unsanctioned
+  tunnels it can attribute to agents, within about a second, and only reports the rest (see
+  "The tunnel watcher" for what it cannot see).

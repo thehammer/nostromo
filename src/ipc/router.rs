@@ -325,6 +325,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::EnvTunnelList { .. }
         | ServerMsg::EnvPolicyPreview { .. }
         | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. }
         | ServerMsg::DaemonReconnected
         | ServerMsg::AuthoredPrPreview { .. }
         | ServerMsg::AuthoredPrNotifyResult { .. }

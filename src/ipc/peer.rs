@@ -1281,7 +1281,8 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::EnvTunnelRefused { .. }
         | ServerMsg::EnvTunnelList { .. }
         | ServerMsg::EnvPolicyPreview { .. }
-        | ServerMsg::EnvPolicyState { .. } => ServerClass::LocalOnly,
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. } => ServerClass::LocalOnly,
 
         ServerMsg::Activity(event) => ServerClass::Activity(event.focus_tag.as_deref()),
 

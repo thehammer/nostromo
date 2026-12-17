@@ -2553,6 +2553,22 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 refused: None,
             }),
         ),
+        (
+            "server-env-tunnel-unsanctioned",
+            server(ServerMsg::EnvTunnelUnsanctioned {
+                kind: nostromo::env_access::watcher::TunnelKind::SsmStartSession,
+                focus_tag: Some("cody-fixture".into()),
+                action: nostromo::env_access::watcher::WatcherAction::Killed,
+            }),
+        ),
+        (
+            "server-env-tunnel-unsanctioned-none",
+            server(ServerMsg::EnvTunnelUnsanctioned {
+                kind: nostromo::env_access::watcher::TunnelKind::SessionManagerPlugin,
+                focus_tag: None,
+                action: nostromo::env_access::watcher::WatcherAction::Seen,
+            }),
+        ),
     ]
 }
 
@@ -2634,6 +2650,7 @@ fn the_golden_files_cover_every_new_message() {
         "env_tunnel_refused",
         "env_policy_preview",
         "env_policy_state",
+        "env_tunnel_unsanctioned",
     ] {
         assert!(tags.contains(want), "no golden frame for {want}");
     }

@@ -221,6 +221,12 @@ impl ChildLedger {
         self.persist(&entries);
     }
 
+    /// The pids of the children recorded now.
+    pub fn pids(&self) -> Vec<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().map(|r| r.pid).collect()
+    }
+
     /// Forget a child that has been stopped.
     pub fn forget(&self, pid: u32) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());

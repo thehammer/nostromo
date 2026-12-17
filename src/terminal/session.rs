@@ -72,6 +72,9 @@ pub const SCRUBBED_ENV: &[&str] = &[
     "NOSTROMO_PTY",
     "NOSTROMO_GUARD_BIN",
     "NOSTROMO_APPROVALS_DIR",
+    // An agent session's mark for the tunnel watcher: the operator's own
+    // terminal must never carry it, or its tunnels would be killed as an agent's.
+    "NOSTROMO_AGENT_SESSION",
     "CLAUDECODE",
 ];
 

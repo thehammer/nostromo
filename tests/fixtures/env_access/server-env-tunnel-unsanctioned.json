@@ -1,0 +1,6 @@
+{
+  "type": "env_tunnel_unsanctioned",
+  "kind": "ssm_start_session",
+  "focus_tag": "cody-fixture",
+  "action": "killed"
+}

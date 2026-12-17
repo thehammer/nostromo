@@ -1,0 +1,6 @@
+{
+  "type": "env_tunnel_unsanctioned",
+  "kind": "session_manager_plugin",
+  "focus_tag": null,
+  "action": "seen"
+}

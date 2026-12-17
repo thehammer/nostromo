@@ -121,6 +121,6 @@ fn run() -> Result<()> {
     AuditLog::open(paths.dir())
         .and_then(|log| log.append(&entry))
         .with_context(|| format!("writing the audit log in {}", paths.dir().display()))?;
-    println!("{}", guard::deny_output_json());
+    println!("{}", guard::deny_output_json_for(rule_id));
     Ok(())
 }
