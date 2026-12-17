@@ -5,11 +5,15 @@
     scripts/mac_shards.py validate              # config sanity: every listed class exists
     scripts/mac_shards.py report --shard N --log LOG --out shard-N.json
     scripts/mac_shards.py regenerate [--log macOS/build/mac-test-full.log | --from-source]
+    scripts/mac_shards.py rebalance --log RUN.log [--log RUN2.log ...] [--shard1-handicap S] [--write]
 
 The assignment lives in macOS/ci/mac-shards.json. Shards that list `classes` run
 exactly those (`-only-testing`); the `catch_all` shard runs everything the other
 shards do not list (`-skip-testing` of their classes), so a new test class can
 never be dropped: it lands in the catch-all automatically.
+
+`rebalance` moves classes out of the catch-all into shards 1 and 2 and leaves every listed class where
+it is (docs/ci.md, "Mac shard assignment rule"); `regenerate` reshuffles every class.
 
 Standard library only; Python 3.9+.
 """
@@ -118,6 +122,47 @@ def balance(weights, bins=SHARD_COUNT, head_start=None, pinned=frozenset()):
 
 def shard_loads(assignment, weights):
     return [round(sum(weights.get(c, 0.0) for c in classes), 3) for classes in assignment]
+
+
+# Each shard's `ZRealNostromoGuardShard<n>Tests` must stay in that shard (shard 3's is unlisted).
+GUARD_PREFIX = "ZRealNostromoGuard"
+
+
+def move_from_catch_all(config, weights, head_start=None):
+    """A copy of `config` with classes moved out of the catch-all into the listed shards.
+
+    Listed classes never move. Catch-all classes found in `weights` move longest first (ties by
+    name) into the lightest listed shard (ties to the lower shard), and only when the move leaves
+    that shard no heavier than what the catch-all keeps. `ZRealNostromoGuard*` classes never move.
+    `head_start` is per-shard seconds of non-test work (shard 1 also runs the compile gate)."""
+    head_start = list(head_start) if head_start else [0.0] * SHARD_COUNT
+    listed_shards = [list(s["classes"]) for s in config["shards"][:-1]]
+    listed = {c for classes in listed_shards for c in classes}
+    loads = [head_start[i] + sum(weights.get(c, 0.0) for c in classes) for i, classes in enumerate(listed_shards)]
+    catch_all = {c: w for c, w in weights.items() if c not in listed}
+    rest = head_start[-1] + sum(catch_all.values())
+    for name, weight in sorted(catch_all.items(), key=lambda kv: (-kv[1], kv[0])):
+        if weight <= 0 or name.startswith(GUARD_PREFIX):
+            continue
+        target = min(range(len(listed_shards)), key=lambda b: (loads[b], b))
+        if loads[target] + weight <= rest - weight:
+            listed_shards[target].append(name)
+            loads[target] += weight
+            rest -= weight
+    out = json.loads(json.dumps(config))
+    for shard, classes in zip(out["shards"][:-1], listed_shards):
+        shard["classes"] = sorted(classes)
+    return out
+
+
+def catch_all_loads(config, weights, head_start=None):
+    """[shard 1, shard 2, catch-all] seconds for `config` under `weights`."""
+    head_start = list(head_start) if head_start else [0.0] * SHARD_COUNT
+    listed_shards = [s["classes"] for s in config["shards"][:-1]]
+    listed = {c for classes in listed_shards for c in classes}
+    loads = [head_start[i] + sum(weights.get(c, 0.0) for c in classes) for i, classes in enumerate(listed_shards)]
+    loads.append(head_start[-1] + sum(w for c, w in weights.items() if c not in listed))
+    return [round(x, 1) for x in loads]
 
 
 def discover_classes(tests_dir):
@@ -282,6 +327,34 @@ def _cmd_regenerate(args):
     return 0
 
 
+def _cmd_rebalance(args):
+    config = _load_validated(args)
+    known = discover_classes(args.tests_dir)
+    samples = {}
+    for path in args.log:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for cls, secs in parse_class_durations(f.read()).items():
+                if cls in known:
+                    samples.setdefault(cls, []).append(secs)
+    if not samples:
+        raise ConfigError("no per-class durations found in %s" % ", ".join(args.log))
+    weights = {cls: sum(v) / len(v) for cls, v in samples.items()}
+    head_start = [args.shard1_handicap or 0.0] + [0.0] * (SHARD_COUNT - 1)
+    new = move_from_catch_all(config, weights, head_start)
+    if args.balanced_from:
+        new["balanced_from"] = args.balanced_from
+    out = render_config(new)
+    if args.write:
+        with open(args.config, "w", encoding="utf-8") as f:
+            f.write(out)
+        _say("mac-shards: wrote %s" % args.config, sys.stderr)
+    else:
+        sys.stdout.write(out)
+    _say("mac-shards: before (shards 1, 2, catch-all): %s" % catch_all_loads(config, weights, head_start), sys.stderr)
+    _say("mac-shards: after  (shards 1, 2, catch-all): %s" % catch_all_loads(new, weights, head_start), sys.stderr)
+    return 0
+
+
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--config", default=DEFAULT_CONFIG)
@@ -302,6 +375,13 @@ def _parse_args(argv):
     p.add_argument("--shard1-handicap", type=float, default=0.0,
                    help="seconds of test time to take off shard 1 because it also runs the compile gate")
     p.add_argument("--write", action="store_true", help="write the config instead of printing it")
+    p = sub.add_parser("rebalance", help="move catch-all classes into shards 1 and 2; listed classes stay")
+    p.add_argument("--log", action="append", required=True,
+                   help="the concatenated mac-test-full.log of one green run (repeat to average runs)")
+    p.add_argument("--balanced-from", help="label recorded in the config (e.g. the run ids)")
+    p.add_argument("--shard1-handicap", type=float, default=0.0,
+                   help="seconds of test time to take off shard 1 because it also runs the compile gate")
+    p.add_argument("--write", action="store_true", help="write the config instead of printing it")
     return parser.parse_args(argv)
 
 
@@ -314,6 +394,8 @@ def main(argv=None):
             return _cmd_validate(args)
         if args.command == "report":
             return _cmd_report(args)
+        if args.command == "rebalance":
+            return _cmd_rebalance(args)
         if not args.log and not args.from_source:
             raise ConfigError("regenerate needs --log <file> or --from-source")
         return _cmd_regenerate(args)

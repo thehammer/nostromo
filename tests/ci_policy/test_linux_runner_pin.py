@@ -14,7 +14,12 @@ and merge only when it is green. Never replace the pin with `*-latest`.
 
 Accepted: `ubuntu-NN.NN`, `macos-NN`, `windows-YYYY`. A `runs-on` expression is checked on each
 quoted literal it can yield, and an expression with no literal at all (`${{ matrix.os }}`) is
-rejected: what it yields cannot be checked here.
+rejected: what it yields cannot be checked here. Inside an expression the literals `'true'` and
+`'false'` (output comparisons) and the job-result names (`'success'`, `'failure'`, `'cancelled'`,
+`'skipped'`) are conditions, not runners: the macOS-capable jobs pick their runner with
+`... && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04'` so a failed `Rust format`
+takes no macOS runner. Anything else, `'ubuntu-latest'` and `'macos-latest'` included, is still a runner
+and must be explicit. (A plain `runs-on: failure` is not an expression and is rejected.)
 
 Run with (from the repo root):
     python3 -I -m unittest discover -s tests/ci_policy -p 'test_linux_runner_pin.py' -v
@@ -30,6 +35,8 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 RUNS_ON = re.compile(r"^\s*runs-on:\s*(.+?)\s*$", re.M)
 QUOTED = re.compile(r"'([^']*)'")
 EXPLICIT_RUNNER = re.compile(r"^(ubuntu-\d\d\.\d\d|macos-\d+|windows-\d{4})$")
+# Quoted literals in a `runs-on` expression that are conditions, not runner images.
+NOT_RUNNERS = ("true", "false", "success", "failure", "cancelled", "skipped")
 
 
 def workflow_files(directory):
@@ -45,7 +52,7 @@ def violations(name, text):
         if runner.startswith("${{"):
             # An expression (`${{ cond && 'macos-26' || 'ubuntu-24.04' }}`) is checked on each
             # quoted literal it can yield; one that yields no literal cannot be checked.
-            runners = [q for q in QUOTED.findall(runner) if q not in ("true", "false")]
+            runners = [q for q in QUOTED.findall(runner) if q not in NOT_RUNNERS]
             if not runners:
                 out.append(f"{name}: runs-on {runner!r} is an expression with no literal runner to check")
         else:
@@ -85,8 +92,43 @@ class LinuxRunnerPinBitesTests(unittest.TestCase):
         self.assertEqual(violations("x", ok), [])
         self.assertTrue(violations("x", ok.replace("ubuntu-24.04", "ubuntu-latest")))
 
+    def test_job_result_literals_in_an_expression_are_conditions_not_runners(self):
+        guarded = ("    runs-on: ${{ needs.changes.outputs.kit == 'true' && needs.rust-fmt.result != 'failure' "
+                   "&& 'macos-26' || 'ubuntu-24.04' }}\n")
+        self.assertEqual(violations("x", guarded), [])
+        for result in ("success", "failure", "cancelled", "skipped"):
+            with self.subTest(result=result):
+                line = "    runs-on: ${{ needs.a.result == '%s' && 'macos-26' || 'ubuntu-24.04' }}\n" % result
+                self.assertEqual(violations("x", line), [])
+
+    def test_a_guarded_expression_still_rejects_a_floating_runner_on_either_branch(self):
+        guarded = ("    runs-on: ${{ needs.changes.outputs.kit == 'true' && needs.rust-fmt.result != 'failure' "
+                   "&& 'macos-26' || 'ubuntu-24.04' }}\n")
+        for bad in ("macos-latest", "ubuntu-latest", "macos-26-xlarge-latest", "ubuntu-24"):
+            for old in ("'macos-26'", "'ubuntu-24.04'"):
+                with self.subTest(runner=bad, branch=old):
+                    self.assertTrue(violations("x", guarded.replace(old, "'%s'" % bad)))
+
+    def test_only_job_result_names_are_exempt_not_other_words(self):
+        # The exemption is a fixed list, not "anything that is not a runner".
+        for word in ("failed", "ok", "Failure", "neutral", "timed_out"):
+            with self.subTest(word=word):
+                line = "    runs-on: ${{ needs.a.result == '%s' && 'macos-26' || 'ubuntu-24.04' }}\n" % word
+                self.assertTrue(violations("x", line))
+
+    def test_a_job_result_name_is_not_a_runner_outside_an_expression(self):
+        for word in ("failure", "success", "true"):
+            with self.subTest(word=word):
+                self.assertTrue(violations("x", "    runs-on: %s\n" % word))
+                self.assertTrue(violations("x", "    runs-on: '%s'\n" % word))
+
+    def test_a_job_result_literal_alone_in_an_expression_is_not_a_runner_to_check(self):
+        # An expression whose only literal is a job result yields no runner at all: rejected.
+        self.assertTrue(violations("x", "    runs-on: ${{ needs.a.result == 'failure' && matrix.os }}\n"))
+
     def test_the_python_tooling_macos_switch_is_pinned_on_both_branches(self):
-        ok = "    runs-on: ${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}\n"
+        ok = ("    runs-on: ${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' "
+              "&& 'macos-26' || 'ubuntu-24.04' }}\n")
         self.assertEqual(violations("x", ok), [])
         self.assertTrue(violations("x", ok.replace("'macos-26'", "'macos-latest'")))
         self.assertTrue(violations("x", ok.replace("'ubuntu-24.04'", "'ubuntu-latest'")))
@@ -94,7 +136,7 @@ class LinuxRunnerPinBitesTests(unittest.TestCase):
 
     def test_the_real_python_tooling_macos_runs_on_is_checked_literal_by_literal(self):
         text = (WORKFLOWS / "ci.yml").read_text()
-        line = next(l for l in text.splitlines() if "outputs.pymac == 'true' && 'macos-26'" in l)
+        line = next(l for l in text.splitlines() if "outputs.pymac == 'true'" in l and "'macos-26'" in l)
         self.assertEqual(violations("ci.yml", line + "\n"), [])
         self.assertTrue(violations("ci.yml", line.replace("'macos-26'", "'macos-latest'") + "\n"))
         self.assertTrue(violations("ci.yml", line.replace("'ubuntu-24.04'", "'ubuntu-latest'") + "\n"))

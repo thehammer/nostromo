@@ -72,6 +72,7 @@
         "FredDetailHardeningTests",
         "FullScreenTeardownLegalityTests",
         "GitBranchLookupTests",
+        "GitHubSignedOut404HintTests",
         "HumanGestureMenuSelectionTests",
         "ImageDecodePolicyTests",
         "InlineCodeCopyTests",
@@ -147,6 +148,7 @@
         "ReviewPaneAccessibilityTests",
         "ReviewPaneModelTests",
         "ReviewPaneRedactionTests",
+        "RunCommandSheetTests",
         "ScreenshotRedactionTests",
         "ScrollDecisionTests",
         "SessionRulesSlotTests",
@@ -199,6 +201,7 @@
         "TrackerRowHoldReleaseTests",
         "TrackerRowHoldTests",
         "TrackerStructureAppearanceTests",
+        "TrackerStructureEditingTests",
         "TrackerTranscriptSafetyTests",
         "TranscriptAnchorProbeTests",
         "TranscriptSelectionColorTests",
@@ -282,6 +285,7 @@
         "FocusModeSyncTests",
         "FocusPerformanceProxyTests",
         "FocusTagRoundTripTests",
+        "FollowModelTests",
         "FollowTailPolicyTests",
         "FullScreenMaskGuardTests",
         "IdleBannerViewTests",
@@ -314,6 +318,7 @@
         "MotherDependencySectionAppearanceTests",
         "MotherDependencySectionTests",
         "MotherDetailLabelWidthTests",
+        "MotherDetailScrollTests",
         "MotherDetailWidthConstraintTests",
         "MotherFocusFitnessTests",
         "MotherJobReconcilerTests",
@@ -365,6 +370,7 @@
         "SessionRulesStoreAndChipTests",
         "ShedKeepsVisibleViewsTests",
         "SidebarBadgeModelTests",
+        "SidebarKeyboardFlowTests",
         "SidenavAttentionTests",
         "SidenavGroupingTests",
         "StableDisplayCountRecorderTests",
@@ -437,6 +443,6 @@
       "catch_all": true
     }
   ],
-  "balanced_from": "46044726091",
+  "balanced_from": "49780342373 49692563902 (rebalance: catch-all classes moved)",
   "expected_min_executed": 10295
 }

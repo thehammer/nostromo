@@ -277,12 +277,12 @@ jobs:
   # No cargo cache, for the same reason as the Linux jobs (docs/ci.md, "Where the time goes"); the
   # measured macOS times are recorded there.
   rust-macos:
-    needs: changes
-    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)
+    needs: [changes, rust-fmt]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","rust"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Rust macOS (platform code) (dispatch)' || 'Rust macOS (platform code)' }}
     # Pinned to macos-26 like the Swift jobs, not macos-latest. No job-level `if:` on the classifier:
     # a job-level skip posts its check under the raw `name:` expression.
-    runs-on: ${{ needs.changes.outputs.rsmac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.rsmac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     # A newer push to a PR supersedes this job. Per event, and only pull_request runs are cancelled.
     concurrency:
@@ -290,6 +290,15 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
+      # Rust format failed on this commit: fail here, on the Linux fallback runner, instead of taking a
+      # macOS runner for a head that is already red. Failed, never skipped: a skipped required check
+      # counts as passing (docs/ci.md, "macOS jobs wait for `Rust format`").
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
@@ -419,19 +428,28 @@ jobs:
           python3 scripts/ci_python_skips.py --log /tmp/pytests.txt
 
   python-tooling-macos:
-    needs: changes
-    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only)
+    needs: [changes, rust-fmt]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","python"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Python tooling tests (macOS-only set) (dispatch)' || 'Python tooling tests (macOS-only set)' }}
     # Pinned to macos-26 like the Swift jobs, not macos-latest: a runner-image rollover shows up
     # as a diff here, not as an unexplained red. The runner follows `pymac`, like the Swift jobs
     # follow their gates: when every step is skipped the job runs on Linux. No job-level `if:` on
     # the classifier: a job-level skip posts its check under the raw `name:` expression.
-    runs-on: ${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
     concurrency:
       group: python-tooling-macos-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
+      # Rust format failed on this commit: fail here, on the Linux fallback runner, instead of taking a
+      # macOS runner for a head that is already red. Failed, never skipped: a skipped required check
+      # counts as passing (docs/ci.md, "macOS jobs wait for `Rust format`").
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # operator_pin's shellcheck test is the only one that needs it on macOS.
@@ -506,6 +524,14 @@ jobs:
   #     `Python tooling tests (macOS-only set)` (macos-26) uses the same switch on `outputs.pymac`;
   #     the Rust parts and `Python tooling tests (Linux)` keep ubuntu-24.04. `Build & Lint` and
   #     `Python tooling tests` (the aggregates) are never gated.
+  #   * Every macOS-capable job (the shards, Kit, iOS, `python-tooling-macos`, `rust-macos`) also
+  #     `needs` `rust-fmt`: when `Rust format` failed, `runs-on` falls back to ubuntu-24.04 and the
+  #     first step (`Stop when Rust format failed`) fails the job, so a head that is already red takes
+  #     no macOS runner. Failed, never skipped (a skipped required check counts as passing); no
+  #     job-level `if:` reads `needs.rust-fmt`. `!cancelled()` in the `if:` of all but iOS keeps a
+  #     dispatch where `rust-fmt` is skipped (`only=swift`) running, and `needs.changes.result ==
+  #     'success'` keeps them skipped when the classifier job failed, as before. iOS keeps its own
+  #     `if:` unchanged. docs/ci.md, "macOS jobs wait for `Rust format`".
   #   * `macos-26` + an explicitly selected Xcode, same pins as
   #     macos-launch-smoke.yml, so a runner-image rollover shows up as a diff
   #     here rather than as an unexplained red.
@@ -542,11 +568,11 @@ jobs:
   # runner (~200 s) and uploads a tiny report; `swift-tests-mac` below is the aggregate.
   # `fail-fast: false` so one run shows every failing shard.
   swift-tests-mac-shard:
-    needs: changes
-    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)
+    needs: [changes, rust-fmt]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","mac"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && format('Mac tests shard {0}/3 (dispatch)', matrix.shard) || format('Mac tests shard {0}/3', matrix.shard) }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.mac == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.mac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -557,6 +583,15 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
+      # Rust format failed on this commit: fail here, on the Linux fallback runner, instead of taking a
+      # macOS runner for a head that is already red. Failed, never skipped: a skipped required check
+      # counts as passing (docs/ci.md, "macOS jobs wait for `Rust format`").
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode
@@ -712,17 +747,26 @@ jobs:
         run: python3 scripts/ci_mac_aggregate.py --mac "$MAC" --shards-result "$SHARDS" --reports shard-reports
 
   swift-tests-kit:
-    needs: changes
-    if: github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","kit"]'), inputs.only)
+    needs: [changes, rust-fmt]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","kit"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'Swift tests (NostromoKit) (dispatch)' || 'Swift tests (NostromoKit)' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.kit == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.kit == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: swift-tests-kit-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
+      # Rust format failed on this commit: fail here, on the Linux fallback runner, instead of taking a
+      # macOS runner for a head that is already red. Failed, never skipped: a skipped required check
+      # counts as passing (docs/ci.md, "macOS jobs wait for `Rust format`").
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode
@@ -784,17 +828,26 @@ jobs:
   # job does not run on that head and the required check stays "Expected" until the failed
   # jobs are re-run. That blocks the merge (fails closed); it never passes silently.
   ios-simulator-build:
-    needs: [changes, swift-tests-kit]
+    needs: [changes, rust-fmt, swift-tests-kit]
     if: ${{ !cancelled() && needs.swift-tests-kit.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || contains(fromJSON('["all","swift","ios"]'), inputs.only)) }}
     name: ${{ github.event_name == 'workflow_dispatch' && 'iOS simulator build (dispatch)' || 'iOS simulator build' }}
     # Linux when the classifier skipped the Swift steps: see "Runner choice" above.
-    runs-on: ${{ needs.changes.outputs.ios == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ needs.changes.outputs.ios == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     concurrency:
       group: ios-simulator-build-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
     steps:
+      # Rust format failed on this commit: fail here, on the Linux fallback runner, instead of taking a
+      # macOS runner for a head that is already red. Failed, never skipped: a skipped required check
+      # counts as passing (docs/ci.md, "macOS jobs wait for `Rust format`").
+      - name: Stop when Rust format failed
+        if: needs.rust-fmt.result == 'failure'
+        run: |
+          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of taking a macOS runner. Run cargo fmt, push, and every check runs again."
+          exit 1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Select Xcode

@@ -14,6 +14,13 @@ on `pymac`) are the parts; `python-tooling` is the aggregate that keeps the requ
 on ubuntu-24.04. Each Swift job is gated only on its own output (shards and the `Swift tests (Mac app)`
 aggregate on `mac`, NostromoKit on `kit`, iOS on `ios`); nothing reads the old coarse `swift` output.
 
+The five jobs that can take a macOS runner (the Mac shards, NostromoKit, iOS, `python-tooling-macos`,
+`rust-macos`) also wait for `rust-fmt`: their `runs-on` switch is
+`needs.changes.outputs.<out> == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04'`,
+so a PR whose `Rust format` failed takes no macOS runner. Such a job runs on Linux and FAILS in its first
+step (tests/ci_policy/test_ci_dispatch.py owns that step); it is never skipped, because a skipped required
+check counts as passing. Check names are unchanged.
+
 Each rule is a check function over the workflow text; the "bites" tests mutate the real file in
 memory and require the check to fail. Stdlib only.
 
@@ -133,11 +140,16 @@ def check_required_names_are_produced(text):
 
 def check_macos_label_when_swift_true(text):
     expr = d._job_level(d._job_blocks(text).get(d.SHARD_JOB, ""), "runs-on") or ""
-    return [] if re.search(r"== 'true' && 'macos-26' \|\|", expr) else ["swift=true no longer selects macos-26"]
+    return [] if re.search(r"== 'true' && .*'macos-26' \|\|", expr) else ["swift=true no longer selects macos-26"]
 
 
 def _part_steps(block):
-    return [st for st in d._steps_of(block) if "actions/checkout" not in st.splitlines()[0]]
+    """The steps the classifier gates: everything but checkout and the `Stop when Rust format failed`
+    step (which is gated on `rust-fmt`, not the classifier; test_ci_dispatch.py holds it to its exact form)."""
+    return [
+        st for st in d._steps_of(block)
+        if "actions/checkout" not in st.splitlines()[0] and not d._is_stop_step(st)
+    ]
 
 
 def _step_gate(step):
@@ -508,8 +520,8 @@ class BitesTests(unittest.TestCase):
         for key in RUNNER_JOBS:
             mutated = mutate_job(
                 self.text, key,
-                lambda b: b.replace("outputs.%s == 'true' && 'macos-26'" % d.OWN_OUTPUT[key],
-                                    "outputs.code == 'true' && 'macos-26'", 1))
+                lambda b: b.replace("outputs.%s == 'true' &&" % d.OWN_OUTPUT[key],
+                                    "outputs.code == 'true' &&", 1))
             with self.subTest(job=key):
                 self.assertTrue(check_no_job_is_gated_on_the_wrong_output(mutated))
 
@@ -746,7 +758,7 @@ class PythonToolingBitesTests(unittest.TestCase):
                            (PY_MACOS, d.check_pymac_job_waits_for_the_path_classifier)):
             with self.subTest(job=key):
                 self.assertEqual(check(self.text), [])
-                self.assertTrue(check(mutate_job(self.text, key, lambda b: b.replace("    needs: changes\n", "", 1))))
+                self.assertTrue(check(mutate_job(self.text, key, lambda b: re.sub(r"(?m)^    needs:.*\n", "", b, count=1))))
 
     # -- shellcheck on Linux -----------------------------------------------------------------------
     def test_linux_shellcheck_via_apt_or_brew_fails(self):
@@ -785,7 +797,9 @@ class PythonToolingBitesTests(unittest.TestCase):
     # -- the macOS part ----------------------------------------------------------------------------
     def test_the_real_macos_runner_is_the_pinned_pymac_switch(self):
         runs_on = d._job_level(d._job_blocks(self.text)[PY_MACOS], "runs-on")
-        self.assertEqual(runs_on, "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}")
+        self.assertEqual(
+            runs_on,
+            "${{ needs.changes.outputs.pymac == 'true' && needs.rust-fmt.result != 'failure' && 'macos-26' || 'ubuntu-24.04' }}")
 
     def test_macos_always_linux_fails(self):
         self.bite(check_python_macos_part, PY_MACOS, d.PYMAC_RUNS_ON, "ubuntu-24.04")
@@ -802,8 +816,8 @@ class PythonToolingBitesTests(unittest.TestCase):
     def test_the_macos_switch_on_another_output_fails(self):
         for other in ("code", "mac", "kit", "ios", "swift"):
             with self.subTest(output=other):
-                self.bite(check_python_macos_part, PY_MACOS, "outputs.pymac == 'true' && 'macos-26'",
-                          "outputs.%s == 'true' && 'macos-26'" % other)
+                self.bite(check_python_macos_part, PY_MACOS, "outputs.pymac == 'true' &&",
+                          "outputs.%s == 'true' &&" % other)
 
     def test_the_macos_switch_with_the_labels_swapped_or_loose_fails(self):
         self.bite(check_python_macos_part, PY_MACOS, "&& 'macos-26' || 'ubuntu-24.04'", "&& 'ubuntu-24.04' || 'macos-26'")
@@ -859,6 +873,80 @@ class PythonToolingBitesTests(unittest.TestCase):
                 with self.subTest(job=key, selectors=bad):
                     mutated = self.bite(check_python_jobs_are_selected_by_the_python_group, key, '["all","python"]', bad)
                     self.assertTrue(d.check_job_if_selects_by_only_input(mutated))
+
+
+class RustFormatRunnerBitesTests(unittest.TestCase):
+    """A failed `Rust format` must not take a macOS runner: every macOS-capable job's `runs-on` also
+    requires `needs.rust-fmt.result != 'failure'` before it picks `macos-26`. Each job's own runner
+    check (the exact expression) must notice the guard going missing, being weakened or moving."""
+
+    GUARD = "needs.rust-fmt.result != 'failure'"
+    # job key -> the check that pins that job's exact runs-on expression
+    RUNNER_CHECKS = {
+        d.SHARD_JOB: check_runs_on_follows_the_classifier,
+        "swift-tests-kit": check_runs_on_follows_the_classifier,
+        "ios-simulator-build": check_runs_on_follows_the_classifier,
+        PY_MACOS: check_python_macos_part,
+        RUST_MACOS: check_rust_macos_job,
+    }
+
+    def setUp(self):
+        self.text = CI_YML.read_text()
+
+    def test_the_real_workflow_passes_every_runner_check(self):
+        for key, check in self.RUNNER_CHECKS.items():
+            with self.subTest(job=key):
+                self.assertEqual(check(self.text), [])
+
+    def test_every_macos_capable_runner_expression_carries_the_format_guard(self):
+        blocks = d._job_blocks(self.text)
+        for key in self.RUNNER_CHECKS:
+            runs_on = d._job_level(blocks[key], "runs-on")
+            with self.subTest(job=key):
+                self.assertIn(self.GUARD, runs_on)
+                self.assertLess(runs_on.index(self.GUARD), runs_on.index("'macos-26'"))
+                self.assertIn("'ubuntu-24.04'", runs_on)
+
+    def test_dropping_the_format_guard_fails(self):
+        for key, check in self.RUNNER_CHECKS.items():
+            with self.subTest(job=key):
+                self.assertEqual(check(self.text), [])
+                self.assertTrue(check(mutate_job(self.text, key, lambda b: b.replace(" && " + self.GUARD, "", 1))))
+
+    def test_weakening_or_misplacing_the_format_guard_fails(self):
+        for key, check in self.RUNNER_CHECKS.items():
+            for bad in ("needs.rust-fmt.result == 'success'", "needs.rust-fmt.result != 'cancelled'",
+                        "needs.rust-clippy.result != 'failure'"):
+                with self.subTest(job=key, guard=bad):
+                    self.assertEqual(check(self.text), [])
+                    self.assertTrue(check(mutate_job(self.text, key, lambda b: b.replace(self.GUARD, bad, 1))))
+
+    def test_a_runner_switch_that_loses_its_classifier_output_fails(self):
+        # The guard adds a condition; it does not replace the classifier's own output.
+        for key, check in self.RUNNER_CHECKS.items():
+            out = d.OWN_OUTPUT.get(key) or {PY_MACOS: "pymac", RUST_MACOS: "rsmac"}[key]
+            with self.subTest(job=key):
+                self.assertEqual(check(self.text), [])
+                self.assertTrue(check(mutate_job(
+                    self.text, key, lambda b: b.replace("needs.changes.outputs.%s == 'true' && " % out, "", 1))))
+
+    def test_the_linux_jobs_and_the_aggregates_have_no_runner_switch(self):
+        blocks = d._job_blocks(self.text)
+        for key in d.RUST_LINUX_PARTS + (PY_LINUX, PY_AGGREGATE, "build", d.MAC_AGGREGATE):
+            with self.subTest(job=key):
+                self.assertEqual(d._job_level(blocks[key], "runs-on"), "ubuntu-24.04")
+
+    def test_the_stop_step_is_not_mistaken_for_a_classifier_gated_step(self):
+        # `_part_steps` lets exactly the stop step through; any other ungated step still fails.
+        self.assertEqual(check_python_macos_part(self.text), [])
+        self.assertEqual(check_rust_macos_job(self.text), [])
+        for key, check in ((PY_MACOS, check_python_macos_part), (RUST_MACOS, check_rust_macos_job)):
+            extra = "      - name: Something else\n        if: needs.rust-fmt.result == 'failure'\n        run: true\n"
+            with self.subTest(job=key):
+                self.assertTrue(check(mutate_job(self.text, key, lambda b: b + extra)))
+
+    def test_the_required_check_names_do_not_change(self):
+        self.assertEqual(check_required_names_are_produced(self.text), [])
 
 
 class RequiredCheckNamesTests(unittest.TestCase):

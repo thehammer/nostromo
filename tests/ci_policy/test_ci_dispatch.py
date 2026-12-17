@@ -20,6 +20,16 @@ never per job (a job skipped by a job-level `if:` posts its check under the raw
   * `python-tooling-macos`, on `needs.changes.outputs.pymac`
     (`check_pymac_job_waits_for_the_path_classifier`).
 
+The macOS-capable jobs (the Mac shards, NostromoKit, iOS, `python-tooling-macos`, `rust-macos`) also
+wait for `rust-fmt`: when `Rust format` failed they must not take a macOS runner. They run on
+Linux and FAIL with a clear error as their first step instead (`check_macos_jobs_wait_for_rust_fmt_and_stop_first`,
+`check_macos_runs_on_leaves_the_runner_alone_when_rust_fmt_failed`). They are never SKIPPED because
+of it: a skipped required check counts as passing, and a job skipped by a job-level `if:` posts its
+check under the raw `name:` expression. So no job-level `if:` may read `needs.rust-fmt`
+(`check_no_job_level_if_reads_rust_fmt`), and the four jobs that did not already run under `!cancelled()`
+now start `!cancelled() && needs.changes.result == 'success'` so a skipped `rust-fmt` (a dispatch with
+`only=swift`) does not skip them (`check_macos_job_ifs_keep_the_classifier_verdict`).
+
 `build` (`Build & Lint`, the required check) is never gated: it needs the three
 Rust parts and passes only if each concluded `success`
 (`check_build_and_lint_fails_when_a_part_did_not_succeed`). `python-tooling` (`Python tooling
@@ -43,7 +53,8 @@ ONLY_OPTIONS = ["all", "rust", "python", "swift", "mac", "kit", "ios"]
 
 # job key -> (original display name, selector set that must run it, condition wrapper).
 # wrapper None: the `if:` is exactly the dispatch selector. "always": the aggregate
-# required check, which must run even when a part failed or was cancelled.
+# required check, which must run even when a part failed or was cancelled. "classifier-ok" and
+# "not-cancelled": a macOS-capable job that waits for `rust-fmt` (see WRAPPER_PREFIX).
 # The Swift jobs are NOT skipped by a job-level `if:` on the path classifier: a job skipped
 # that way posts its check under the raw, unevaluated `name:` expression, so a required
 # `Swift tests (Mac app)` would stay "Expected" and block the PR. They are gated per step
@@ -54,14 +65,14 @@ JOBS = {
     "rust-clippy": ("Rust clippy", {"all", "rust"}, None),
     "rust-test": ("Rust tests", {"all", "rust"}, None),
     # The only Rust part on a macOS runner when `rsmac` is true; feeds `Build & Lint`.
-    "rust-macos": ("Rust macOS (platform code)", {"all", "rust"}, None),
+    "rust-macos": ("Rust macOS (platform code)", {"all", "rust"}, "classifier-ok"),
     "build": ("Build & Lint", {"all", "rust"}, "always"),
     # The two Python parts are selected like any job; the aggregate keeps the required check name
     # and, like `build`, must run (and fail) even when a part failed or was cancelled.
     "python-tooling-linux": ("Python tooling tests (Linux)", {"all", "python"}, None),
-    "python-tooling-macos": ("Python tooling tests (macOS-only set)", {"all", "python"}, None),
+    "python-tooling-macos": ("Python tooling tests (macOS-only set)", {"all", "python"}, "classifier-ok"),
     "python-tooling": ("Python tooling tests", {"all", "python"}, "always"),
-    "swift-tests-kit": ("Swift tests (NostromoKit)", {"all", "swift", "kit"}, None),
+    "swift-tests-kit": ("Swift tests (NostromoKit)", {"all", "swift", "kit"}, "classifier-ok"),
     # `needs` Kit so the two share one macOS slot; `!cancelled()` so a Kit result never skips it.
     "ios-simulator-build": ("iOS simulator build", {"all", "swift", "ios"}, "not-cancelled"),
     # Last on purpose: the "bites" tests below patch the first matching line, which must belong
@@ -73,6 +84,7 @@ JOBS = {
 # matrix.shard, so it is checked by check_mac_shard_job instead of the plain-name regex.
 SHARD_JOB = "swift-tests-mac-shard"
 SHARD_SELECTORS = {"all", "swift", "mac"}
+SHARD_ENTRY = (SHARD_JOB, (None, SHARD_SELECTORS, "classifier-ok"))
 SHARD_NAME_RE = re.compile(
     r"^\$\{\{ github\.event_name == 'workflow_dispatch' && format\('Mac tests shard \{0\}/3 \(dispatch\)', matrix\.shard\) "
     r"\|\| format\('Mac tests shard \{0\}/3', matrix\.shard\) \}\}$"
@@ -82,21 +94,56 @@ PY_MACOS = "python-tooling-macos"
 PY_AGGREGATE = "python-tooling"
 PY_PARTS = (PY_LINUX, PY_MACOS)
 RUST_MACOS = "rust-macos"
+FMT_JOB = "rust-fmt"
+# The five jobs that can take a macOS runner. Each waits for `rust-fmt` and, when it failed, stops on
+# Linux as its first step instead of starting a macOS runner.
+MACOS_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS, "ios-simulator-build")
+# The four whose job-level `if:` gained `!cancelled() && needs.changes.result == 'success'`
+# (iOS already ran under `!cancelled()`).
+CLASSIFIER_OK_JOBS = (SHARD_JOB, "swift-tests-kit", PY_MACOS, RUST_MACOS)
 NEEDS = {
-    PY_MACOS: ["changes"],
-    RUST_MACOS: ["changes"],
+    PY_MACOS: ["changes", FMT_JOB],
+    RUST_MACOS: ["changes", FMT_JOB],
     PY_AGGREGATE: [PY_LINUX, PY_MACOS],
     "swift-tests-mac": ["changes", SHARD_JOB],
-    SHARD_JOB: ["changes"],
-    "swift-tests-kit": ["changes"],
-    "ios-simulator-build": ["changes", "swift-tests-kit"],
+    SHARD_JOB: ["changes", FMT_JOB],
+    "swift-tests-kit": ["changes", FMT_JOB],
+    "ios-simulator-build": ["changes", FMT_JOB, "swift-tests-kit"],
 }
 WRAPPER_PREFIX = {
     "always": "always()",
     # `needs.swift-tests-kit.result != 'cancelled'`: a Kit job cancelled by a newer push must not
     # start a stale iOS job (see the comment above the job in ci.yml).
     "not-cancelled": "!cancelled() && needs.swift-tests-kit.result != 'cancelled'",
+    # `!cancelled()` keeps a dispatch with `only=swift` (where `rust-fmt` is skipped) running these
+    # jobs; `needs.changes.result == 'success'` keeps the old behaviour of skipping them when the
+    # classifier job itself failed.
+    "classifier-ok": "!cancelled() && needs.changes.result == 'success'",
 }
+# Job-level `if:` of every wrapper but "always" is written `${{ ... }}`: a bare scalar starting with
+# `!` is a YAML tag, not a string.
+BARE_WRAPPERS = ("always",)
+# The runner switch of a macOS-capable job: macOS only when its own classifier output says its steps
+# will run AND `Rust format` did not fail; Linux otherwise (a failed format then stops the job on Linux).
+FMT_NOT_FAILED = "needs.rust-fmt.result != 'failure'"
+
+
+def macos_runs_on(output):
+    return "${{ needs.changes.outputs.%s == 'true' && %s && 'macos-26' || 'ubuntu-24.04' }}" % (
+        output, FMT_NOT_FAILED)
+
+
+# The first step of each macOS-capable job (before checkout).
+STOP_STEP_NAME = "Stop when Rust format failed"
+STOP_STEP_IF = "needs.rust-fmt.result == 'failure'"
+STOP_STEP_LINES = [
+    "      - name: %s" % STOP_STEP_NAME,
+    "        if: %s" % STOP_STEP_IF,
+    "        run: |",
+    '          echo "::error::Rust format failed on this commit, so this job stopped on Linux instead of '
+    'taking a macOS runner. Run cargo fmt, push, and every check runs again."',
+    "          exit 1",
+]
 # macOS only when Swift steps will run; Linux when the classifier skipped them
 # (tests/ci_policy/test_swift_runner_choice.py owns the rule).
 # Each Swift job is gated only on its own output (`mac`, `kit` or `ios`).
@@ -106,10 +153,8 @@ OWN_OUTPUT = {
     "swift-tests-kit": "kit",
     "ios-simulator-build": "ios",
 }
-RUNS_ON = {
-    key: "${{ needs.changes.outputs.%s == 'true' && 'macos-26' || 'ubuntu-24.04' }}" % out
-    for key, out in OWN_OUTPUT.items()
-}
+# `swift-tests-mac` (the aggregate) has no runner switch: it is always ubuntu-24.04.
+RUNS_ON = {key: macos_runs_on(out) for key, out in OWN_OUTPUT.items() if key != "swift-tests-mac"}
 GATE = {key: "needs.changes.outputs.%s == 'true'" % out for key, out in OWN_OUTPUT.items()}
 # Generic bites tests that do not care which Swift job they mutate use Kit's.
 KIT_GATE = GATE["swift-tests-kit"]
@@ -123,8 +168,8 @@ RSMAC_GATE_ALWAYS = (
     "${{ needs.changes.outputs.rsmac == 'true' && always() && steps.test.outcome != 'success' "
     "&& steps.test.outcome != 'skipped' }}"
 )
-RSMAC_RUNS_ON = "${{ needs.changes.outputs.rsmac == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
-PYMAC_RUNS_ON = "${{ needs.changes.outputs.pymac == 'true' && 'macos-26' || 'ubuntu-24.04' }}"
+RSMAC_RUNS_ON = macos_runs_on("rsmac")
+PYMAC_RUNS_ON = macos_runs_on("pymac")
 # After a failed `Test` step the step that names the hung tests must still run (when code
 # is true), so it carries `always()`: this exact expression is the only other allowed gate.
 CODE_ALWAYS_GATE = (
@@ -318,9 +363,7 @@ def check_job_names_carry_dispatch_suffix(text):
 def check_job_if_selects_by_only_input(text):
     blocks = _job_blocks(text)
     violations = []
-    for key, (_, selectors, wrapper) in list(JOBS.items()) + [
-        (SHARD_JOB, (None, SHARD_SELECTORS, None))
-    ]:
+    for key, (_, selectors, wrapper) in list(JOBS.items()) + [SHARD_ENTRY]:
         if key not in blocks:
             violations.append("job `%s` is missing" % key)
             continue
@@ -464,9 +507,11 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
             violations.append("job `%s` is missing" % key)
             continue
         block = blocks[key]
-        if _needs_of(block) != NEEDS[key]:
+        if sorted(_needs_of(block) or []) != sorted(NEEDS[key]):
             violations.append("job `%s` needs %r, expected %r" % (key, _needs_of(block), NEEDS[key]))
-        if "needs.changes" in (_job_level(block, "if") or ""):
+        # `needs.changes.result` (the classifier job's own verdict) is allowed at job level, see
+        # check_macos_job_ifs_keep_the_classifier_verdict; its path OUTPUTS are not.
+        if "needs.changes.outputs" in (_job_level(block, "if") or ""):
             violations.append(
                 "job `%s` is skipped by a job-level `if:` on the classifier; that posts the check "
                 "under the raw name expression. Gate the steps instead." % key
@@ -476,7 +521,7 @@ def check_swift_jobs_wait_for_the_path_classifier(text):
             violations.append("job `%s` has no steps" % key)
         for step in steps:
             first = step.splitlines()[0]
-            if "actions/checkout" in first:
+            if "actions/checkout" in first or _is_stop_step(step):
                 continue
             m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
             cond = m.group(1) if m else ""
@@ -508,6 +553,13 @@ def _step_name(step):
     first = step.splitlines()[0]
     m = re.match(r"^      - (?:name:[ \t]*(.*?)|uses:[ \t]*(.*?)|run:[ \t]*(.*?))[ \t]*$", first)
     return first.strip() if m is None else (m.group(1) or m.group(2) or m.group(3) or "")
+
+
+def _is_stop_step(step):
+    """The `Stop when Rust format failed` step. The step-gate checks let it through: it is the ONE
+    non-checkout step that is not gated on a classifier output (check_macos_jobs_wait_for_rust_fmt_and_stop_first
+    holds it to one copy, first in its job, with exactly its `if:` and a failing `run:`)."""
+    return _step_name(step) == STOP_STEP_NAME
 
 
 def check_code_jobs_wait_for_the_path_classifier(text):
@@ -568,9 +620,9 @@ def check_pymac_job_waits_for_the_path_classifier(text):
     if block is None:
         return ["job `%s` is missing" % PY_MACOS]
     violations = []
-    if _needs_of(block) != NEEDS[PY_MACOS]:
+    if sorted(_needs_of(block) or []) != sorted(NEEDS[PY_MACOS]):
         violations.append("job `%s` needs %r, expected %r" % (PY_MACOS, _needs_of(block), NEEDS[PY_MACOS]))
-    if "needs.changes" in (_job_level(block, "if") or ""):
+    if "needs.changes.outputs" in (_job_level(block, "if") or ""):
         violations.append(
             "job `%s` is skipped by a job-level `if:` on the classifier; that posts the check "
             "under the raw name expression. Gate the steps instead." % PY_MACOS
@@ -580,7 +632,7 @@ def check_pymac_job_waits_for_the_path_classifier(text):
     gated = 0
     for step in _steps_of(block):
         first = step.splitlines()[0]
-        if "actions/checkout" in first:
+        if "actions/checkout" in first or _is_stop_step(step):
             continue
         m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", step)
         if (m.group(1) if m else "") != PYMAC_GATE:
@@ -666,7 +718,7 @@ def check_mac_aggregate_judges_every_shard(text):
     if block is None:
         return ["job `%s` (the `Swift tests (Mac app)` check) is missing" % MAC_AGGREGATE]
     violations = []
-    if _needs_of(block) != NEEDS[MAC_AGGREGATE]:
+    if sorted(_needs_of(block) or []) != sorted(NEEDS[MAC_AGGREGATE]):
         violations.append("job `%s` needs %r, expected %r" % (MAC_AGGREGATE, _needs_of(block), NEEDS[MAC_AGGREGATE]))
     if _job_level(block, "runs-on") != "ubuntu-24.04":
         violations.append("job `%s` must run on ubuntu-24.04 (no macOS slot)" % MAC_AGGREGATE)
@@ -695,6 +747,124 @@ def check_ios_runs_after_kit_without_being_skipped_by_it(text):
     if "swift-tests-kit" not in (_needs_of(block) or []):
         return ["job `ios-simulator-build` does not need `swift-tests-kit`; the Swift jobs would exceed the macOS slot budget"]
     return []
+
+
+def _job_if_text(block):
+    """The job-level `if:` (its line and any continuation lines), "" when the job has none."""
+    header = block.split("\n    steps:")[0].splitlines()
+    for i, l in enumerate(header):
+        if re.match(r"^    if:", l):
+            out = [l.split(":", 1)[1].strip()]
+            out += [n.strip() for n in header[i + 1:] if n.strip() and _indent(n) > 4]
+            return " ".join(out)
+    return ""
+
+
+def _unwrap_expression(raw):
+    m = re.match(r"^\$\{\{\s*(.*?)\s*\}\}$", raw.strip(), re.S)
+    return m.group(1) if m else raw.strip()
+
+
+def check_macos_jobs_wait_for_rust_fmt_and_stop_first(text):
+    """The five macOS-capable jobs `need` `rust-fmt`, and the FIRST step of each (before checkout) is
+    `Stop when Rust format failed`: `if: needs.rust-fmt.result == 'failure'`, and a `run:` that prints
+    an `::error::Rust format failed ...` annotation and `exit 1`. The job therefore FAILS (on Linux,
+    see check_macos_runs_on_stays_on_linux_when_rust_fmt_failed) instead of starting a macOS runner;
+    it is never skipped, because a skipped required check counts as passing."""
+    blocks = _job_blocks(text)
+    if FMT_JOB not in blocks:
+        return ["job `%s` is missing" % FMT_JOB]
+    violations = []
+    for key in MACOS_JOBS:
+        if key not in blocks:
+            violations.append("job `%s` is missing" % key)
+            continue
+        block = blocks[key]
+        needs = _needs_of(block) or []
+        if FMT_JOB not in needs:
+            violations.append("job `%s` does not need `%s` (needs %r)" % (key, FMT_JOB, needs))
+        elif sorted(needs) != sorted(NEEDS[key]):
+            violations.append("job `%s` needs %r, expected %r" % (key, needs, NEEDS[key]))
+        steps = _steps_of(block)
+        stops = [i for i, st in enumerate(steps) if _is_stop_step(st)]
+        if len(stops) != 1:
+            violations.append(
+                "job `%s` has %d steps named %r, expected exactly one" % (key, len(stops), STOP_STEP_NAME)
+            )
+            continue
+        if stops[0] != 0:
+            violations.append(
+                "job `%s` stop step is step %d; it must be the FIRST step, before `actions/checkout`, so a "
+                "failed format never waits for a checkout on a macOS runner" % (key, stops[0] + 1)
+            )
+        stop = steps[stops[0]]
+        m = re.search(r"(?m)^        if:[ \t]*(.*?)[ \t]*$", stop)
+        if (m.group(1) if m else None) != STOP_STEP_IF:
+            violations.append(
+                "job `%s` stop step `if:` is %r, expected exactly `%s`" % (key, m.group(1) if m else None, STOP_STEP_IF)
+            )
+        run = re.search(r"(?ms)^        run:(.*)\Z", stop)
+        body = run.group(1) if run else ""
+        if "::error::Rust format failed" not in body:
+            violations.append("job `%s` stop step never prints `::error::Rust format failed ...`" % key)
+        if not re.search(r"\bexit 1(?!\d)", body):
+            violations.append("job `%s` stop step never runs `exit 1`; the job would pass" % key)
+        if "continue-on-error" in stop:
+            violations.append("job `%s` stop step has continue-on-error; the job would pass" % key)
+    return violations
+
+
+def check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text):
+    """Each macOS-capable job's `runs-on` only picks macOS when `needs.rust-fmt.result != 'failure'`
+    (and `macos-26` is the branch that condition guards), so a failed format takes a Linux runner."""
+    blocks = _job_blocks(text)
+    violations = []
+    for key in MACOS_JOBS:
+        if key not in blocks:
+            violations.append("job `%s` is missing" % key)
+            continue
+        runs_on = _job_level(blocks[key], "runs-on") or ""
+        at, macos = runs_on.find(FMT_NOT_FAILED), runs_on.find("'macos-26'")
+        if at < 0 or macos < 0 or at > macos:
+            violations.append(
+                "job `%s` runs-on is %r; `%s` must guard `'macos-26'` so a failed format takes a Linux runner"
+                % (key, runs_on, FMT_NOT_FAILED)
+            )
+    return violations
+
+
+def check_no_job_level_if_reads_rust_fmt(text):
+    """No job-level `if:` may read `needs.rust-fmt`: that would turn a format failure into a SKIPPED
+    job, a skipped required check counts as passing, and a job skipped by a job-level `if:` posts its
+    check under the raw `name:` expression."""
+    return [
+        "job `%s` has a job-level `if:` that reads `needs.rust-fmt`: %r" % (key, _job_if_text(block))
+        for key, block in _job_blocks(text).items()
+        if "needs.rust-fmt" in _job_if_text(block)
+    ]
+
+
+def check_macos_job_ifs_keep_the_classifier_verdict(text):
+    """The job-level `if:` of the Mac shards, NostromoKit, `python-tooling-macos` and `rust-macos`
+    begins `!cancelled() && needs.changes.result == 'success' && (<dispatch selector>)`: `!cancelled()`
+    keeps them running when `rust-fmt` was skipped (a dispatch with `only=swift`) or failed, and
+    `needs.changes.result == 'success'` keeps skipping them when the classifier job itself failed.
+    Every macOS-capable job's `if:` (iOS too) is written `${{ ... }}`: a bare scalar starting with `!`
+    is a YAML tag."""
+    blocks = _job_blocks(text)
+    violations = []
+    for key in MACOS_JOBS:
+        if key not in blocks:
+            violations.append("job `%s` is missing" % key)
+            continue
+        raw = _job_if_text(blocks[key])
+        if not raw.startswith("${{"):
+            violations.append("job `%s` `if:` is %r; it must be written `${{ ... }}`" % (key, raw))
+        if key in CLASSIFIER_OK_JOBS:
+            prefix = WRAPPER_PREFIX["classifier-ok"] + " && ("
+            if not _unwrap_expression(raw).startswith(prefix):
+                violations.append("job `%s` `if:` is %r; it must begin `%s`" % (key, raw, prefix))
+    return violations
 
 
 def check_concurrency_is_per_event_and_cancels_only_prs(text):
@@ -833,7 +1003,7 @@ def good_workflow(
         % (CHANGES_JOB[1], CHANGES_JOB[1])
     )
     out += ["    runs-on: ubuntu-24.04", "    steps:", "      - uses: actions/checkout@v4", ""]
-    for key, (original, selectors, wrapper) in list(JOBS.items()) + [(SHARD_JOB, (None, SHARD_SELECTORS, None))]:
+    for key, (original, selectors, wrapper) in list(JOBS.items()) + [SHARD_ENTRY]:
         if key == SHARD_JOB:
             default_name = (
                 "${{ github.event_name == 'workflow_dispatch' && format('Mac tests shard {0}/3 (dispatch)', "
@@ -849,6 +1019,8 @@ def good_workflow(
         )
         if wrapper is not None:
             cond = "%s && (%s)" % (WRAPPER_PREFIX[wrapper], cond)
+            if wrapper not in BARE_WRAPPERS:
+                cond = "${{ %s }}" % cond
         cond = ifs.get(key, cond)
         out.append("  %s:" % key)
         if name is not None:
@@ -877,7 +1049,10 @@ def good_workflow(
             out.append("      cancel-in-progress: %s" % cancel)
         if extra_job_lines:
             out.append(extra_job_lines)
-        out += ["    steps:", "      - uses: actions/checkout@v4"]
+        out.append("    steps:")
+        if key in MACOS_JOBS:
+            out += STOP_STEP_LINES
+        out.append("      - uses: actions/checkout@v4")
         if key == MAC_AGGREGATE:
             out += [
                 "      - name: Download shard reports",
@@ -1012,6 +1187,10 @@ class SyntheticBaselineTests(unittest.TestCase):
             check_mac_shard_job,
             check_mac_aggregate_judges_every_shard,
             check_ios_runs_after_kit_without_being_skipped_by_it,
+            check_macos_jobs_wait_for_rust_fmt_and_stop_first,
+            check_macos_runs_on_stays_on_linux_when_rust_fmt_failed,
+            check_no_job_level_if_reads_rust_fmt,
+            check_macos_job_ifs_keep_the_classifier_verdict,
         ):
             self.assertEqual(check(text), [], check.__name__)
 
@@ -1359,8 +1538,35 @@ class RequiredCheckAggregateTests(unittest.TestCase):
 
 class SwiftJobsPathGateTests(unittest.TestCase):
     def test_bites_when_a_swift_job_does_not_need_changes(self):
-        text = _in_job(good_workflow(), "swift-tests-kit", "    needs: [changes]\n", "")
+        text = _in_job(good_workflow(), "swift-tests-kit", "    needs: [changes, rust-fmt]\n", "    needs: [rust-fmt]\n")
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+        text = _in_job(good_workflow(), "swift-tests-kit", "    needs: [changes, rust-fmt]\n", "")
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_bites_when_a_swift_job_does_not_need_rust_fmt(self):
+        for key in SWIFT_JOBS:
+            with self.subTest(job=key):
+                needs = [n for n in NEEDS[key] if n != FMT_JOB]
+                text = _in_job(good_workflow(), key, "needs: [%s]" % ", ".join(NEEDS[key]), "needs: [%s]" % ", ".join(needs))
+                self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_the_job_level_if_may_read_the_classifier_verdict_but_not_its_outputs(self):
+        # `needs.changes.result == 'success'` (the four jobs' wrapper) is fine; a path output is not.
+        self.assertIn("needs.changes.result", _job_if_text(_job_blocks(good_workflow())["swift-tests-kit"]))
+        self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(good_workflow()), [])
+        text = _in_job(good_workflow(), "swift-tests-kit", "needs.changes.result == 'success'",
+                       "needs.changes.outputs.kit == 'true'")
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+
+    def test_the_stop_step_is_the_only_extra_step_the_gate_check_lets_through(self):
+        # An ungated step of another name fails, even when its condition is the stop step's.
+        text = _in_job(good_workflow(), "swift-tests-kit", "      - name: Select Xcode\n        if: %s\n" % KIT_GATE,
+                       "      - name: Select Xcode\n        if: %s\n" % STOP_STEP_IF)
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+        text = _in_job(good_workflow(), "swift-tests-kit", "      - name: Select Xcode\n        if: %s\n" % KIT_GATE,
+                       "      - name: Select Xcode\n")
+        self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text))
+        self.assertEqual(check_swift_jobs_wait_for_the_path_classifier(good_workflow()), [])
 
     def test_bites_when_a_step_is_not_gated(self):
         text = good_workflow().replace("        if: %s\n" % KIT_GATE, "", 1)
@@ -1389,7 +1595,7 @@ class SwiftJobsPathGateTests(unittest.TestCase):
     def test_bites_when_rust_is_gated_on_the_classifier(self):
         text = good_workflow().replace("    needs: [rust-fmt, rust-clippy, rust-test]\n",
                                        "    needs: [rust-fmt, rust-clippy, rust-test, changes]\n", 1)
-        text = text.replace("needs.rust-fmt.result", "needs.changes.outputs.swift", 1)
+        text = _in_job(text, "build", "needs.rust-fmt.result", "needs.changes.outputs.swift")
         self.assertTrue(check_swift_jobs_wait_for_the_path_classifier(text)
                         or check_required_check_is_the_aggregate_of_the_rust_parts(text))
 
@@ -1685,9 +1891,12 @@ class PymacJobPathGateTests(unittest.TestCase):
                 self.assertTrue(self._check(text))
 
     def test_bites_when_needs_changes_is_dropped_or_extended(self):
-        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "    needs: [changes]\n", "")))
-        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "needs: [changes]", "needs: [changes, %s]" % PY_LINUX)))
-        real = _mutate_raw_job(_real_ci_yml(), PY_MACOS, lambda b: b.replace("    needs: changes\n", "", 1))
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "    needs: [changes, rust-fmt]\n", "    needs: [rust-fmt]\n")))
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "    needs: [changes, rust-fmt]\n", "")))
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "needs: [changes, rust-fmt]",
+                                            "needs: [changes, rust-fmt, %s]" % PY_LINUX)))
+        self.assertTrue(self._check(_in_job(good_workflow(), PY_MACOS, "needs: [changes, rust-fmt]", "needs: [changes]")))
+        real = _mutate_raw_job(_real_ci_yml(), PY_MACOS, lambda b: re.sub(r"(?m)^    needs:.*\n", "", b, count=1))
         self.assertTrue(self._check(real))
 
     def test_the_stray_reader_check_allows_the_macos_part_and_nothing_new(self):
@@ -1849,7 +2058,7 @@ class MacAggregateTests(unittest.TestCase):
 
 class IosAfterKitTests(unittest.TestCase):
     def test_bites_when_ios_does_not_wait_for_kit(self):
-        text = good_workflow().replace("needs: [changes, swift-tests-kit]", "needs: [changes]", 1)
+        text = good_workflow().replace("needs: [changes, rust-fmt, swift-tests-kit]", "needs: [changes, rust-fmt]", 1)
         self.assertTrue(check_ios_runs_after_kit_without_being_skipped_by_it(text))
 
     def test_bites_when_ios_loses_its_cancelled_guard(self):
@@ -1872,6 +2081,245 @@ class IosAfterKitTests(unittest.TestCase):
 
     def test_real_ci_yml_ios_after_kit(self):
         self.assertEqual(check_ios_runs_after_kit_without_being_skipped_by_it(_real_ci_yml()), [])
+
+
+# ---------------------------------------------------------------------------
+# 10. A PR whose `Rust format` failed must not take any macOS runner
+# ---------------------------------------------------------------------------
+
+STOP_STEP_TEXT = "\n".join(STOP_STEP_LINES) + "\n"
+CHECKOUT_STEP_TEXT = "      - uses: actions/checkout@v4\n"
+# A job-level `if:` that reads `rust-fmt` would turn its failure into a SKIPPED job.
+READS_FMT = "needs.rust-fmt.result == 'success' && "
+
+
+def _real_bite(test, check, key, fn):
+    """The real workflow must pass `check` first; after `fn` is applied to job `key` it must not."""
+    real = _real_ci_yml()
+    test.assertEqual(check(real), [], "the real workflow must pass %s before it is mutated" % check.__name__)
+    test.assertTrue(check(_mutate_raw_job(real, key, fn)), "%s did not notice the mutation in %s" % (check.__name__, key))
+
+
+class RustFormatFailureNeverTakesAMacRunnerTests(unittest.TestCase):
+    """The macOS-capable jobs wait for `rust-fmt`. When it failed they run on Linux and FAIL in their
+    first step, so a format failure costs no macOS runner. They are never skipped: a skipped required
+    check counts as passing, and a job skipped by a job-level `if:` posts its check under the raw
+    `name:` expression. Check names are unchanged (tests/ci_policy/test_swift_runner_choice.py)."""
+
+    def test_the_five_macos_capable_jobs(self):
+        self.assertEqual(
+            sorted(MACOS_JOBS),
+            ["ios-simulator-build", "python-tooling-macos", "rust-macos", "swift-tests-kit", "swift-tests-mac-shard"],
+        )
+
+    def test_the_good_synthetic_workflow_passes_every_new_check(self):
+        text = good_workflow()
+        for check in (
+            check_macos_jobs_wait_for_rust_fmt_and_stop_first,
+            check_macos_runs_on_stays_on_linux_when_rust_fmt_failed,
+            check_no_job_level_if_reads_rust_fmt,
+            check_macos_job_ifs_keep_the_classifier_verdict,
+        ):
+            with self.subTest(check=check.__name__):
+                self.assertEqual(check(text), [])
+
+    # -- 1. needs `rust-fmt`, and the stop step comes first -----------------------------------------
+    def test_bites_when_a_macos_job_stops_needing_rust_fmt(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                needs = [n for n in NEEDS[key] if n != FMT_JOB]
+                text = _in_job(good_workflow(), key, "needs: [%s]" % ", ".join(NEEDS[key]), "needs: [%s]" % ", ".join(needs))
+                self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_a_macos_job_needs_something_extra(self):
+        text = _in_job(good_workflow(), RUST_MACOS, "needs: [changes, rust-fmt]", "needs: [changes, rust-fmt, rust-test]")
+        self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_is_missing(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, STOP_STEP_TEXT, "")
+                self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_is_not_the_first_step(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, STOP_STEP_TEXT + CHECKOUT_STEP_TEXT, CHECKOUT_STEP_TEXT + STOP_STEP_TEXT)
+                self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_is_renamed(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, STOP_STEP_NAME, "Stop")
+                self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_is_duplicated(self):
+        # A second step with the stop step's name must not slip past the step-gate checks.
+        text = _in_job(good_workflow(), "swift-tests-kit", STOP_STEP_TEXT, STOP_STEP_TEXT + STOP_STEP_TEXT)
+        self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_condition_is_not_exactly_a_failed_format(self):
+        for key in MACOS_JOBS:
+            for bad in (
+                "always()",
+                "needs.rust-fmt.result != 'success'",
+                "needs.rust-fmt.result == 'failed'",
+                "needs.rust-fmt.result == 'cancelled'",
+                "needs.rust-fmt.result == 'failure' || true",
+                "needs.rust-fmt.result == 'failure' && failure()",
+                "needs.changes.outputs.code == 'true'",
+            ):
+                with self.subTest(job=key, cond=bad):
+                    text = _in_job(good_workflow(), key, "        if: %s\n" % STOP_STEP_IF, "        if: %s\n" % bad)
+                    self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_has_no_condition(self):
+        # Unconditional, it would fail every run.
+        text = _in_job(good_workflow(), "rust-macos", "        if: %s\n" % STOP_STEP_IF, "")
+        self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    def test_bites_when_the_stop_step_does_not_fail_the_job(self):
+        for key in MACOS_JOBS:
+            for old, new in (
+                ("exit 1", "exit 0"),
+                ("          exit 1\n", ""),
+                ("::error::Rust format failed", "::warning::Rust format failed"),
+                ("::error::Rust format failed", "Rust format failed"),
+                ("        run: |\n", "        continue-on-error: true\n        run: |\n"),
+            ):
+                with self.subTest(job=key, change=new):
+                    text = _in_job(good_workflow(), key, old, new)
+                    self.assertTrue(check_macos_jobs_wait_for_rust_fmt_and_stop_first(text))
+
+    # -- 2. runs-on leaves the macOS runner alone after a format failure ----------------------------
+    def test_bites_when_runs_on_ignores_the_format_result(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, " && %s" % FMT_NOT_FAILED, "")
+                self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
+
+    def test_bites_when_the_runs_on_format_condition_is_weakened_or_misplaced(self):
+        for key in MACOS_JOBS:
+            for bad in (
+                "needs.rust-fmt.result == 'success'",
+                "needs.rust-fmt.result != 'cancelled'",
+                "needs.rust-fmt.result != 'skipped'",
+                "needs.changes.result != 'failure'",
+            ):
+                with self.subTest(job=key, cond=bad):
+                    text = _in_job(good_workflow(), key, FMT_NOT_FAILED, bad)
+                    self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
+        # After the macOS label it guards nothing.
+        text = _in_job(good_workflow(), "swift-tests-kit",
+                       "&& %s && 'macos-26'" % FMT_NOT_FAILED, "&& 'macos-26' && %s" % FMT_NOT_FAILED)
+        self.assertTrue(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(text))
+
+    # -- 3. no job-level `if:` reads `needs.rust-fmt` ------------------------------------------------
+    def test_bites_when_any_job_level_if_reads_rust_fmt(self):
+        # Reading it at job level turns a format failure into a skip, which counts as passing.
+        for key in sorted(set(_job_blocks(good_workflow())) - {CHANGES_JOB[0]}):
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "\n    if: ", "\n    if: " + READS_FMT)
+                self.assertTrue(check_no_job_level_if_reads_rust_fmt(text))
+
+    def test_bites_when_a_wrapped_job_level_if_reads_rust_fmt(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                text = _in_job(good_workflow(), key, "\n    if: ${{ ", "\n    if: ${{ " + READS_FMT)
+                self.assertTrue(check_no_job_level_if_reads_rust_fmt(text))
+
+    def test_bites_when_a_multi_line_job_level_if_reads_rust_fmt(self):
+        text = _in_job(good_workflow(), "rust-macos", "\n    if: ", "\n    if: >-\n      %s\n      " % READS_FMT.rstrip(" &"))
+        self.assertTrue(check_no_job_level_if_reads_rust_fmt(text))
+
+    def test_a_step_level_or_runs_on_read_of_rust_fmt_is_fine(self):
+        # The stop step's `if:` and the `runs-on:` switch read it; only the job-level `if:` may not.
+        text = good_workflow()
+        self.assertIn("needs.rust-fmt.result", _job_blocks(text)["rust-macos"])
+        self.assertEqual(check_no_job_level_if_reads_rust_fmt(text), [])
+
+    # -- 4. the four jobs keep `!cancelled() && needs.changes.result == 'success'` ------------------
+    def test_bites_when_a_job_if_loses_its_cancelled_or_classifier_guard(self):
+        prefix = WRAPPER_PREFIX["classifier-ok"] + " && ("
+        for key in CLASSIFIER_OK_JOBS:
+            for bad in (
+                "(",
+                "!cancelled() && (",
+                "needs.changes.result == 'success' && (",
+                "always() && needs.changes.result == 'success' && (",
+                "!cancelled() && needs.changes.result != 'failure' && (",
+                "!cancelled() && needs.changes.result != 'cancelled' && (",
+                "success() && needs.changes.result == 'success' && (",
+            ):
+                with self.subTest(job=key, prefix=bad):
+                    text = _in_job(good_workflow(), key, prefix, bad)
+                    self.assertTrue(check_macos_job_ifs_keep_the_classifier_verdict(text))
+                    self.assertTrue(check_job_if_selects_by_only_input(text))
+
+    def test_bites_when_a_macos_job_if_is_a_bare_expression(self):
+        # `if: !cancelled() && ...` is a YAML tag, not an expression: the workflow would not load.
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                block = _job_blocks(good_workflow())[key]
+                bare = re.sub(r"(?m)^(    if: )\$\{\{ (.*) \}\}$", r"\1\2", block, count=1)
+                self.assertNotEqual(block, bare)
+                self.assertTrue(check_macos_job_ifs_keep_the_classifier_verdict(good_workflow().replace(block, bare, 1)))
+
+    def test_the_ios_job_keeps_its_own_cancelled_guard_not_the_classifier_one(self):
+        # iOS already runs under `!cancelled()` and a Kit-result guard; it is not one of the four.
+        self.assertNotIn("ios-simulator-build", CLASSIFIER_OK_JOBS)
+        self.assertIn(WRAPPER_PREFIX["not-cancelled"], _job_blocks(good_workflow())["ios-simulator-build"])
+
+    # -- the real workflow ---------------------------------------------------------------------------
+    def test_real_ci_yml_macos_jobs_wait_for_rust_fmt_and_stop_first(self):
+        self.assertEqual(check_macos_jobs_wait_for_rust_fmt_and_stop_first(_real_ci_yml()), [])
+
+    def test_real_ci_yml_macos_runs_on_stays_on_linux_when_rust_fmt_failed(self):
+        self.assertEqual(check_macos_runs_on_stays_on_linux_when_rust_fmt_failed(_real_ci_yml()), [])
+
+    def test_real_ci_yml_no_job_level_if_reads_rust_fmt(self):
+        self.assertEqual(check_no_job_level_if_reads_rust_fmt(_real_ci_yml()), [])
+
+    def test_real_ci_yml_macos_job_ifs_keep_the_classifier_verdict(self):
+        self.assertEqual(check_macos_job_ifs_keep_the_classifier_verdict(_real_ci_yml()), [])
+
+    def test_real_ci_yml_only_the_five_macos_jobs_wait_for_rust_fmt(self):
+        blocks = _job_blocks(_real_ci_yml())
+        for key, block in blocks.items():
+            needs = _needs_of(block) or []
+            with self.subTest(job=key):
+                if key in MACOS_JOBS:
+                    self.assertIn(FMT_JOB, needs)
+                else:
+                    if key != "build":  # `Build & Lint` aggregates `rust-fmt` like every Rust part
+                        self.assertNotIn(FMT_JOB, needs)
+                    self.assertNotIn(STOP_STEP_NAME, block)
+        for key in CODE_JOBS:
+            self.assertEqual(_needs_of(blocks[key]), CODE_NEEDS)
+
+    def test_real_ci_yml_bites_when_the_stop_step_is_dropped_from_a_job(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                _real_bite(self, check_macos_jobs_wait_for_rust_fmt_and_stop_first, key,
+                           lambda b: re.sub(r"(?ms)^      - name: %s\n.*?(?=^      - )" % re.escape(STOP_STEP_NAME), "", b, count=1))
+
+    def test_real_ci_yml_bites_when_the_format_guard_leaves_runs_on(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                _real_bite(self, check_macos_runs_on_stays_on_linux_when_rust_fmt_failed, key,
+                           lambda b: b.replace(" && %s" % FMT_NOT_FAILED, "", 1))
+
+    def test_real_ci_yml_bites_when_a_job_level_if_starts_reading_rust_fmt(self):
+        for key in MACOS_JOBS:
+            with self.subTest(job=key):
+                _real_bite(self, check_no_job_level_if_reads_rust_fmt, key,
+                           lambda b: b.replace("\n    if: ", "\n    if: needs.rust-fmt.result == 'success' && ", 1))
+
+    def test_real_ci_yml_bites_when_a_job_if_loses_the_classifier_verdict(self):
+        for key in CLASSIFIER_OK_JOBS:
+            with self.subTest(job=key):
+                _real_bite(self, check_macos_job_ifs_keep_the_classifier_verdict, key,
+                           lambda b: b.replace("!cancelled() && needs.changes.result == 'success' && ", "", 1))
 
 
 # ---------------------------------------------------------------------------

@@ -8,9 +8,11 @@ Run with:
     python3 -m unittest discover -s tests/mac_shards -v
 """
 
+import copy
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -411,6 +413,341 @@ class RegenerateTests(TempProject):
         path = os.path.join(self.tmp, "empty.log")
         open(path, "w").write("nothing\n")
         self.assertEqual(self.cli("regenerate", "--log", path)[0], 1)
+
+GUARD3 = "ZRealNostromoGuardShard3Tests"
+
+
+def cfg3(s1, s2, floor=100, balanced_from="run 1"):
+    return {
+        "shards": [{"classes": list(s1)}, {"classes": list(s2)}, {"catch_all": True}],
+        "balanced_from": balanced_from,
+        "expected_min_executed": floor,
+    }
+
+
+def class_loads(config, weights, head_start=(0.0, 0.0, 0.0)):
+    """(shard 1, shard 2, catch-all) seconds, by the definition of the rebalance: head start plus the
+    weights of the classes a shard runs; the catch-all runs every weighed class nobody lists."""
+    listed = [set(config["shards"][0]["classes"]), set(config["shards"][1]["classes"])]
+    return (
+        head_start[0] + sum(weights.get(c, 0.0) for c in listed[0]),
+        head_start[1] + sum(weights.get(c, 0.0) for c in listed[1]),
+        head_start[2] + sum(w for c, w in weights.items() if c not in listed[0] | listed[1]),
+    )
+
+
+class MoveFromCatchAllTests(unittest.TestCase):
+    """`move_from_catch_all`: an incremental rebalance that only ever moves catch-all classes into the
+    listed shards, so most of a green run's cache and timing history stays valid."""
+
+    def move(self, config, weights, head_start=None):
+        return ms.move_from_catch_all(config, weights, head_start)
+
+    def listed(self, config):
+        return config["shards"][0]["classes"], config["shards"][1]["classes"]
+
+    def test_a_class_moves_into_the_lightest_listed_shard_when_it_fits(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 100.0, "B": 50.0, "C": 80.0, "D": 30.0, "E": 20.0}
+        # C (80) would make shard 2 130 against a 50-second catch-all: skipped. D (30) fits: 80 <= 100.
+        # E (20) then fits nowhere: 100 <= 80 is false.
+        new = self.move(config, weights)
+        self.assertEqual(self.listed(new), (["A"], ["B", "D"]))
+
+    def test_the_longest_class_goes_first_and_later_classes_see_the_new_loads(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 40.0, "D": 30.0, GUARD3: 100.0}
+        new = self.move(config, weights)
+        self.assertEqual(self.listed(new), (["A", "C"], ["B", "D"]))
+
+    def test_a_move_that_exactly_balances_target_and_catch_all_is_allowed(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 20.0, GUARD3: 30.0}  # 10 + 20 <= 50 - 20
+        self.assertEqual(self.listed(self.move(config, weights)), (["A", "C"], ["B"]))
+
+    def test_a_move_that_would_make_the_target_heavier_than_the_catch_all_is_refused(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 20.0, GUARD3: 29.0}  # 30 <= 29 is false
+        self.assertEqual(self.listed(self.move(config, weights)), (["A"], ["B"]))
+
+    def test_classes_listed_in_shards_1_and_2_never_move_or_disappear(self):
+        config = cfg3(["Heavy1", "Light1"], ["Heavy2"])
+        weights = {"Heavy1": 900.0, "Light1": 1.0, "Heavy2": 5.0, "C": 3.0, GUARD3: 400.0}
+        s1, s2 = self.listed(self.move(config, weights))
+        self.assertTrue({"Heavy1", "Light1"} <= set(s1))
+        self.assertIn("Heavy2", s2)
+        self.assertNotIn("Heavy1", s2)
+        self.assertNotIn("Heavy2", s1)
+
+    def test_listed_classes_without_a_weight_stay_listed(self):
+        config = cfg3(["A", "NoTimingYet"], ["B"])
+        new = self.move(config, {"A": 10.0, "B": 10.0, "C": 5.0, GUARD3: 100.0})
+        self.assertIn("NoTimingYet", self.listed(new)[0])
+
+    def test_a_catch_all_class_with_no_weight_stays_in_the_catch_all(self):
+        config = cfg3(["A"], ["B"])
+        new = self.move(config, {"A": 10.0, "B": 10.0, "C": 5.0, GUARD3: 100.0})
+        everything = set(self.listed(new)[0]) | set(self.listed(new)[1])
+        self.assertNotIn("NeverTimed", everything)
+
+    def test_a_class_with_zero_weight_never_moves(self):
+        config = cfg3(["A"], ["B"])
+        new = self.move(config, {"A": 10.0, "B": 10.0, "Free": 0.0, "C": 5.0, GUARD3: 100.0})
+        self.assertNotIn("Free", self.listed(new)[0] + self.listed(new)[1])
+
+    def test_each_shards_real_nostromo_guard_stays_where_it_is(self):
+        config = cfg3(["A", "ZRealNostromoGuardShard1Tests"], ["B", "ZRealNostromoGuardShard2Tests"])
+        weights = {
+            "A": 1.0, "B": 1.0, "ZRealNostromoGuardShard1Tests": 1.0, "ZRealNostromoGuardShard2Tests": 1.0,
+            GUARD3: 500.0, "ZRealNostromoGuardExtraTests": 400.0, "Other": 5.0,
+        }
+        new = self.move(config, weights)
+        s1, s2 = self.listed(new)
+        self.assertNotIn(GUARD3, s1 + s2)
+        self.assertNotIn("ZRealNostromoGuardExtraTests", s1 + s2)
+        self.assertIn("ZRealNostromoGuardShard1Tests", s1)
+        self.assertIn("ZRealNostromoGuardShard2Tests", s2)
+        self.assertIn("Other", s1 + s2, "the guard exclusion must not stop other classes moving")
+
+    def test_ties_between_classes_go_by_name_and_ties_between_shards_to_the_lower_shard(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "Y": 5.0, "X": 5.0, GUARD3: 1000.0}
+        s1, s2 = self.listed(self.move(config, weights))
+        self.assertEqual((s1, s2), (["A", "X"], ["B", "Y"]))
+
+    def test_a_head_start_on_shard_1_steers_moves_to_the_other_shard(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 20.0, "D": 20.0, GUARD3: 100.0}
+        self.assertEqual(self.listed(self.move(config, weights)), (["A", "C"], ["B", "D"]))
+        steered = self.move(config, weights, head_start=[50.0, 0.0, 0.0])
+        self.assertEqual(self.listed(steered), (["A"], ["B", "C", "D"]))
+
+    def test_a_head_start_on_the_catch_all_makes_room_for_moves(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 20.0, GUARD3: 5.0}
+        self.assertEqual(self.listed(self.move(config, weights)), (["A"], ["B"]))
+        roomy = self.move(config, weights, head_start=[0.0, 0.0, 100.0])
+        self.assertEqual(self.listed(roomy), (["A", "C"], ["B"]))
+
+    def test_the_result_keeps_the_shape_and_every_other_key(self):
+        config = cfg3(["B", "A"], ["D", "C"], floor=1234, balanced_from="run 9")
+        config["note"] = "kept"
+        new = self.move(config, {"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0, "E": 1.0, "F": 1.0, GUARD3: 100.0})
+        self.assertEqual(new["expected_min_executed"], 1234)
+        self.assertEqual(new["balanced_from"], "run 9")
+        self.assertEqual(new["note"], "kept")
+        self.assertEqual(new["shards"][2], {"catch_all": True})
+        self.assertEqual(len(new["shards"]), 3)
+
+    def test_the_lists_in_the_result_are_sorted(self):
+        config = cfg3(["B", "A"], ["D", "C"])
+        new = self.move(config, {"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0, "Z": 2.0, "Y": 2.0, GUARD3: 100.0})
+        for shard in new["shards"][:2]:
+            self.assertEqual(shard["classes"], sorted(shard["classes"]))
+
+    def test_the_input_config_is_not_mutated(self):
+        config = cfg3(["B", "A"], ["D", "C"])
+        before = copy.deepcopy(config)
+        weights = {"A": 1.0, "B": 1.0, "C": 1.0, "D": 1.0, "Z": 2.0, GUARD3: 100.0}
+        weights_before = dict(weights)
+        head = [1.0, 2.0, 3.0]
+        self.move(config, weights, head)
+        self.assertEqual(config, before)
+        self.assertEqual(weights, weights_before)
+        self.assertEqual(head, [1.0, 2.0, 3.0])
+
+    def test_the_result_does_not_depend_on_dict_order(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 10.0, "C": 7.0, "D": 7.0, "E": 7.0, "F": 3.0, GUARD3: 200.0}
+        first = self.move(config, weights)
+        reordered = dict(reversed(list(weights.items())))
+        self.assertEqual(first, self.move(config, reordered))
+
+    def test_running_it_again_on_its_own_result_changes_nothing(self):
+        config = cfg3(["A"], ["B"])
+        weights = {"A": 10.0, "B": 12.0, "C": 40.0, "D": 25.0, "E": 8.0, "F": 3.0, GUARD3: 60.0}
+        once = self.move(config, weights)
+        self.assertEqual(self.move(once, weights), once)
+
+    def test_nothing_unlisted_means_nothing_moves(self):
+        config = cfg3(["A"], ["B"])
+        self.assertEqual(self.move(config, {"A": 5.0, "B": 5.0}), config)
+
+    def test_random_inputs_keep_the_invariants(self):
+        rnd = random.Random(20261216)
+        for case in range(60):
+            names = ["C%02d" % i for i in range(rnd.randint(4, 24))] + [GUARD3, "ZRealNostromoGuardShard1Tests"]
+            rnd.shuffle(names)
+            weights = {n: float(rnd.choice([0, 1, 2, 5, 9, 14, 30, 61, 120])) for n in names if rnd.random() < 0.85}
+            s1 = sorted(rnd.sample(names, rnd.randint(1, 4)))
+            s2 = sorted(n for n in rnd.sample(names, rnd.randint(1, 4)) if n not in s1) or ["Solo"]
+            config = cfg3(s1, s2)
+            head = [float(rnd.choice([0, 0, 40, 90])), 0.0, float(rnd.choice([0, 0, 25]))]
+            with self.subTest(case=case):
+                new = self.move(config, weights, head)
+                n1, n2 = self.listed(new)
+                self.assertLessEqual(set(s1), set(n1))
+                self.assertLessEqual(set(s2), set(n2))
+                self.assertEqual(len(n1 + n2), len(set(n1 + n2)), "a class is listed twice")
+                moved = (set(n1) | set(n2)) - set(s1) - set(s2)
+                for c in moved:
+                    self.assertIn(c, weights)
+                    self.assertGreater(weights[c], 0)
+                    self.assertFalse(c.startswith("ZRealNostromoGuard"), c)
+                self.assertEqual(n1, sorted(n1))
+                self.assertEqual(n2, sorted(n2))
+                self.assertLessEqual(max(class_loads(new, weights, head)), max(class_loads(config, weights, head)))
+
+
+class RebalanceCliTests(TempProject):
+    """`mac_shards.py rebalance --log LOG [--log LOG ...]`: the incremental rebalance from real run logs."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_swift("Z.swift", "final class %s: XCTestCase {\n func testGuard() {}\n}\n" % GUARD3)
+        self.n_logs = 0
+
+    def log_for(self, durations, executed=1000):
+        self.n_logs += 1
+        lines = []
+        for name, secs in durations.items():
+            lines.append("Test Suite '%s' passed at 2026-11-07 10:00:00.000.\n" % name)
+            lines.append("\t Executed 2 tests, with 0 failures (0 unexpected) in %s (%s) seconds\n" % (secs, secs))
+        lines.append("\t Executed %d tests, with 0 failures (0 unexpected) in 9.0 (9.0) seconds\n" % executed)
+        path = os.path.join(self.tmp, "run%d.log" % self.n_logs)
+        with open(path, "w") as f:
+            f.writelines(lines)
+        return path
+
+    def config_with(self, s1, s2, floor=10):
+        self.write_config([{"classes": s1}, {"classes": s2}, {"catch_all": True}], floor=floor, balanced_from="old run")
+
+    def listed(self, out):
+        cfg = json.loads(out)
+        return cfg["shards"][0]["classes"], cfg["shards"][1]["classes"]
+
+    def weights(self, **kw):
+        base = {"ATests": 10.0, "BTests": 10.0, "CTests": 40.0, "DTests": 30.0, GUARD3: 100.0}
+        base.update(kw)
+        return base
+
+    def test_it_prints_a_config_with_catch_all_classes_moved_into_the_listed_shards(self):
+        self.config_with(["ATests"], ["BTests"])
+        code, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights()))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.listed(out), (["ATests", "CTests"], ["BTests", "DTests"]))
+        cfg = json.loads(out)
+        self.assertEqual(cfg["shards"][2], {"catch_all": True})
+
+    def test_the_guard_class_stays_in_the_catch_all(self):
+        self.config_with(["ATests"], ["BTests"])
+        _, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights()))
+        self.assertNotIn(GUARD3, sum(self.listed(out), []))
+
+    def test_the_floor_is_unchanged_whatever_the_log_executed(self):
+        self.config_with(["ATests"], ["BTests"], floor=4321)
+        _, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights(), executed=9999))
+        self.assertEqual(json.loads(out)["expected_min_executed"], 4321)
+
+    def test_the_printed_config_validates_against_the_tests_dir(self):
+        self.config_with(["ATests"], ["BTests"])
+        _, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights()))
+        with open(self.config_path, "w") as f:
+            f.write(out)
+        self.assertEqual(self.cli("validate")[0], 0)
+
+    def test_classes_in_the_log_but_not_in_the_sources_are_never_listed(self):
+        self.config_with(["ATests"], ["BTests"])
+        log = self.log_for(self.weights(GhostTests=500.0))
+        code, out, _ = self.cli("rebalance", "--log", log)
+        self.assertEqual(code, 0)
+        self.assertNotIn("GhostTests", sum(self.listed(out), []))
+        with open(self.config_path, "w") as f:
+            f.write(out)
+        self.assertEqual(self.cli("validate")[0], 0)
+
+    def test_per_class_weights_are_the_mean_across_the_logs_the_class_appears_in(self):
+        self.config_with(["ATests"], ["BTests"])
+        base = {"ATests": 10.0, "BTests": 10.0, GUARD3: 50.0}
+        # CTests: 10 and 70 -> mean 40, which fits exactly (10 + 40 <= 50); 70 alone or 80 summed would not.
+        logs = [self.log_for(dict(base, CTests=10.0)), self.log_for(dict(base, CTests=70.0))]
+        _, out, _ = self.cli("rebalance", "--log", logs[0], "--log", logs[1])
+        self.assertIn("CTests", sum(self.listed(out), []))
+
+    def test_a_class_in_only_one_log_is_weighed_by_that_log_alone(self):
+        self.config_with(["ATests"], ["BTests"])
+        base = {"ATests": 10.0, "BTests": 10.0, GUARD3: 50.0}
+        # CTests is 60 where it appears: 10 + 60 > 50, so it stays. Averaged over both logs (30) it would move.
+        logs = [self.log_for(dict(base, CTests=60.0)), self.log_for(base)]
+        _, out, _ = self.cli("rebalance", "--log", logs[0], "--log", logs[1])
+        self.assertNotIn("CTests", sum(self.listed(out), []))
+
+    def test_the_shard_1_handicap_steers_moves_away_from_shard_1(self):
+        self.config_with(["ATests"], ["BTests"])
+        weights = {"ATests": 10.0, "BTests": 10.0, "CTests": 20.0, "DTests": 20.0, GUARD3: 100.0}
+        log = self.log_for(weights)
+        _, plain, _ = self.cli("rebalance", "--log", log)
+        self.assertEqual(self.listed(plain), (["ATests", "CTests"], ["BTests", "DTests"]))
+        _, steered, _ = self.cli("rebalance", "--log", log, "--shard1-handicap", "50")
+        self.assertEqual(self.listed(steered), (["ATests"], ["BTests", "CTests", "DTests"]))
+
+    def test_balanced_from_records_the_label(self):
+        self.config_with(["ATests"], ["BTests"])
+        _, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights()), "--balanced-from", "run 77")
+        self.assertEqual(json.loads(out)["balanced_from"], "run 77")
+
+    def test_without_write_the_config_file_is_untouched_and_with_write_it_is_replaced(self):
+        self.config_with(["ATests"], ["BTests"])
+        before = open(self.config_path).read()
+        log = self.log_for(self.weights())
+        code, out, _ = self.cli("rebalance", "--log", log)
+        self.assertEqual(code, 0)
+        self.assertEqual(open(self.config_path).read(), before)
+        code, out, _ = self.cli("rebalance", "--log", log, "--write")
+        self.assertEqual(code, 0)
+        written = json.load(open(self.config_path))
+        self.assertEqual(written["shards"][0]["classes"], ["ATests", "CTests"])
+        self.assertEqual(written["expected_min_executed"], 10)
+        self.assertEqual(self.cli("validate")[0], 0)
+
+    def test_the_before_and_after_loads_go_to_stderr_not_stdout(self):
+        self.config_with(["ATests"], ["BTests"])
+        code, out, err = self.cli("rebalance", "--log", self.log_for(self.weights()))
+        self.assertEqual(code, 0)
+        json.loads(out)  # stdout is only the config
+        self.assertTrue(err.strip(), "the before/after loads are reported on stderr")
+
+    def test_a_log_without_class_durations_is_an_error_and_prints_no_config(self):
+        self.config_with(["ATests"], ["BTests"])
+        path = os.path.join(self.tmp, "empty.log")
+        open(path, "w").write("nothing\n")
+        code, out, _ = self.cli("rebalance", "--log", path)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "")
+
+    def test_a_missing_log_file_is_an_error(self):
+        self.config_with(["ATests"], ["BTests"])
+        self.assertEqual(self.cli("rebalance", "--log", os.path.join(self.tmp, "none.log"))[0], 1)
+
+    def test_a_log_without_durations_among_good_ones_is_skipped(self):
+        self.config_with(["ATests"], ["BTests"])
+        path = os.path.join(self.tmp, "empty.log")
+        open(path, "w").write("nothing\n")
+        code, _, _ = self.cli("rebalance", "--log", self.log_for(self.weights()), "--log", path)
+        self.assertEqual(code, 0, "a log that adds no class does not stop the others being used")
+
+    def test_rebalance_needs_at_least_one_log(self):
+        self.config_with(["ATests"], ["BTests"])
+        code, _, err = self.cli("rebalance")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--log", err)
+        self.assertNotIn("invalid choice", err)
+
+    def test_a_config_that_does_not_validate_is_an_error(self):
+        self.write_config([{"classes": ["ATests", "NoSuchTests"]}, {"classes": ["BTests"]}, {"catch_all": True}])
+        code, out, _ = self.cli("rebalance", "--log", self.log_for(self.weights()))
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "")
 
 
 class RealConfigTests(unittest.TestCase):
