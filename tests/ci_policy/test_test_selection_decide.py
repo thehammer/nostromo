@@ -32,8 +32,10 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -783,6 +785,38 @@ class AdviseTests(unittest.TestCase):
         self.assertEqual(advice["total_classes"], 0)
         self.assertEqual(set(advice), ADVICE_KEYS)
 
+    def test_a_failed_map_lookup_runs_everything_as_a_selector_error_even_without_a_map_file(self):
+        self.assertFalse(self.map_path.exists())
+        code, out, _err, advice, summary = self.advise(name_status(("M", A)), extra=["--map-lookup", "error"])
+        self.assertEqual(code, 0)
+        self.assertIn("Test selection (advisory): would run 0 of 0 classes (100.0% of tests); skipped 0.", out.splitlines())
+        lines = self.new_lines(summary)
+        self.assertEqual(lines[1], "run all: selector error")
+        self.assertEqual(lines[2], "map: none")
+        self.assertEqual(advice["mode"], "run_all")
+        self.assertEqual(advice["reasons"], ["selector error"])
+        self.assertEqual(set(advice), ADVICE_KEYS)
+
+    def test_any_other_map_lookup_value_changes_nothing_a_missing_map_is_still_no_map(self):
+        for value in ("found", "none", "", "ERROR", "errors", "whatever"):
+            with self.subTest(repr(value)):
+                code, _out, _err, advice, summary = self.advise(name_status(("M", A)), extra=["--map-lookup", value])
+                self.assertEqual(code, 0)
+                self.assertEqual(self.new_lines(summary)[1], "run all: no map")
+                self.assertEqual(advice["reasons"], ["no map"])
+
+    def test_without_a_map_lookup_option_a_missing_map_is_no_map(self):
+        _code, _out, _err, advice, summary = self.advise(name_status(("M", A)))
+        self.assertEqual(self.new_lines(summary)[1], "run all: no map")
+        self.assertEqual(advice["reasons"], ["no map"])
+
+    def test_a_map_that_was_downloaded_is_used_when_the_lookup_did_not_fail(self):
+        self.write_map()
+        for value in ("found", "none", ""):
+            with self.subTest(repr(value)):
+                _code, _out, _err, advice, _summary = self.advise(name_status(("M", A)), extra=["--map-lookup", value])
+                self.assertEqual(advice["mode"], "select")
+
     def test_a_corrupt_map_runs_everything(self):
         for name, raw in [("not json", b"{not json"), ("binary", b"\xff\xfe\x00\x01"), ("empty", b""), ("a json list", b"[1, 2]")]:
             with self.subTest(name):
@@ -892,6 +926,21 @@ class AdviseTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 REPO = "o/r"
+
+
+def found(run_id):
+    """What `find-map` writes for a map run it found."""
+    return "run_id=%s\nlookup=found\n" % run_id
+
+
+NONE = "run_id=\nlookup=none\n"  # no qualifying run or artifact, or the workflow is not on main yet (HTTP 404)
+ERROR = "run_id=\nlookup=error\n"  # the lookup itself failed
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "status %d" % code, {}, None)
+
+
 WORKFLOW_RUNS_PATH = "/repos/o/r/actions/workflows/test-class-map-nightly.yml/runs"
 
 
@@ -906,16 +955,17 @@ def artifact(name="mac-test-class-map", expired=False, aid=1):
 class FakeMapApi:
     """Answers the two paths `find-map` is specified to call; records every path."""
 
-    def __init__(self, runs, artifacts=None, boom_on=None):
+    def __init__(self, runs, artifacts=None, boom_on=None, boom=None):
         self.runs = list(runs)
         self.artifacts = dict(artifacts or {})
         self.boom_on = boom_on
+        self.boom = boom  # the exception the `boom_on` paths raise (default: a RuntimeError)
         self.paths = []
 
     def json(self, path):
         self.paths.append(path)
         if self.boom_on is not None and self.boom_on(path):
-            raise RuntimeError("API error")
+            raise self.boom if self.boom is not None else RuntimeError("API error")
         parts = urlsplit(path)
         if parts.path == WORKFLOW_RUNS_PATH:
             return {"workflow_runs": copy.deepcopy(self.runs)}
@@ -948,7 +998,11 @@ class FindMapTests(unittest.TestCase):
         )
         code, text = self.find(api)
         self.assertEqual(code, 0)
-        self.assertEqual(text, "run_id=30\n")
+        self.assertEqual(text, found(30))
+
+    def test_the_output_has_exactly_the_run_id_line_then_the_lookup_line(self):
+        api = FakeMapApi([wf_run(10)], {10: [artifact()]})
+        self.assertEqual(self.find(api)[1].splitlines(), ["run_id=10", "lookup=found"])
 
     def test_the_run_listing_asks_for_completed_main_runs(self):
         api = FakeMapApi([wf_run(10)], {10: [artifact()]})
@@ -963,14 +1017,14 @@ class FindMapTests(unittest.TestCase):
 
     def test_a_manual_dispatch_run_counts(self):
         api = FakeMapApi([wf_run(10, event="workflow_dispatch")], {10: [artifact()]})
-        self.assertEqual(self.find(api)[1], "run_id=10\n")
+        self.assertEqual(self.find(api)[1], found(10))
 
     def test_runs_of_other_events_are_ignored_and_never_asked_about(self):
         api = FakeMapApi(
             [wf_run(50, event="pull_request"), wf_run(40, event="push"), wf_run(10)],
             {50: [artifact()], 40: [artifact()], 10: [artifact()]},
         )
-        self.assertEqual(self.find(api)[1], "run_id=10\n")
+        self.assertEqual(self.find(api)[1], found(10))
         self.assertNotIn(50, api.artifact_run_ids())
         self.assertNotIn(40, api.artifact_run_ids())
 
@@ -979,7 +1033,7 @@ class FindMapTests(unittest.TestCase):
             [wf_run(50, event="workflow_dispatch", branch="feature/x"), wf_run(10)],
             {50: [artifact()], 10: [artifact()]},
         )
-        self.assertEqual(self.find(api)[1], "run_id=10\n")
+        self.assertEqual(self.find(api)[1], found(10))
         self.assertNotIn(50, api.artifact_run_ids())
 
     def test_runs_from_a_fork_are_ignored(self):
@@ -987,42 +1041,85 @@ class FindMapTests(unittest.TestCase):
             [wf_run(50, repo="someone/r"), wf_run(10)],
             {50: [artifact()], 10: [artifact()]},
         )
-        self.assertEqual(self.find(api)[1], "run_id=10\n")
+        self.assertEqual(self.find(api)[1], found(10))
         self.assertNotIn(50, api.artifact_run_ids())
 
     def test_an_expired_artifact_falls_back_to_the_next_run(self):
         api = FakeMapApi([wf_run(30), wf_run(20)], {30: [artifact(expired=True)], 20: [artifact()]})
-        self.assertEqual(self.find(api)[1], "run_id=20\n")
+        self.assertEqual(self.find(api)[1], found(20))
 
     def test_an_artifact_with_another_name_does_not_count(self):
         api = FakeMapApi([wf_run(30), wf_run(20)], {30: [artifact(name="test-class-map-log-shard-1")], 20: [artifact()]})
-        self.assertEqual(self.find(api)[1], "run_id=20\n")
+        self.assertEqual(self.find(api)[1], found(20))
 
-    def test_no_usable_run_reports_an_empty_run_id(self):
+    def test_no_usable_run_reports_an_empty_run_id_and_a_none_lookup(self):
         api = FakeMapApi([wf_run(30, event="push"), wf_run(20, branch="x")], {})
         code, text = self.find(api)
         self.assertEqual(code, 0)
-        self.assertEqual(text, "run_id=\n")
+        self.assertEqual(text, NONE)
 
-    def test_no_runs_at_all_reports_an_empty_run_id(self):
+    def test_runs_whose_artifacts_are_all_expired_report_none(self):
+        api = FakeMapApi([wf_run(30), wf_run(20)], {30: [artifact(expired=True)], 20: [artifact(expired=True)]})
+        self.assertEqual(self.find(api), (0, NONE))
+
+    def test_no_runs_at_all_reports_none(self):
         code, text = self.find(FakeMapApi([]))
-        self.assertEqual((code, text), (0, "run_id=\n"))
+        self.assertEqual((code, text), (0, NONE))
 
-    def test_an_api_error_reports_an_empty_run_id_and_exits_zero(self):
+    def test_a_workflow_that_does_not_exist_on_main_yet_is_none_not_an_error(self):
+        api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p: "/workflows/" in p, boom=http_error(404))
+        self.assertEqual(self.find(api), (0, NONE))
+
+    def test_an_http_404_on_the_artifact_listing_is_none_too(self):
+        api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p: "/artifacts" in p, boom=http_error(404))
+        self.assertEqual(self.find(api), (0, NONE))
+
+    def test_an_api_error_reports_an_empty_run_id_an_error_lookup_and_exits_zero(self):
         api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p: "/workflows/" in p)
         code, text = self.find(api)
-        self.assertEqual((code, text), (0, "run_id=\n"))
+        self.assertEqual((code, text), (0, ERROR))
 
-    def test_an_api_error_on_the_artifact_listing_reports_an_empty_run_id_and_exits_zero(self):
+    def test_an_api_error_on_the_artifact_listing_is_an_error_lookup_and_exits_zero(self):
         api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p: "/artifacts" in p)
         code, text = self.find(api)
-        self.assertEqual((code, text), (0, "run_id=\n"))
+        self.assertEqual((code, text), (0, ERROR))
+
+    def test_every_failure_other_than_a_404_is_an_error_lookup(self):
+        failures = [
+            ("HTTP 500", http_error(500)),
+            ("HTTP 502", http_error(502)),
+            ("HTTP 403 (rate limited)", http_error(403)),
+            ("HTTP 401", http_error(401)),
+            ("HTTP 422", http_error(422)),
+            ("a network error", urllib.error.URLError("unreachable")),
+            ("a timeout", TimeoutError("timed out")),
+            ("an unparseable body", ValueError("not JSON")),
+            ("an oversized body", ValueError("response over 1 bytes")),
+        ]
+        for name, boom in failures:
+            for where in ("/workflows/", "/artifacts"):
+                with self.subTest("%s on %s" % (name, where)):
+                    api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p, w=where: w in p, boom=boom)
+                    self.assertEqual(self.find(api), (0, ERROR))
+
+    def test_a_missing_token_is_an_error_lookup_and_exits_zero(self):
+        self.output.write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("GITHUB_TOKEN", None)
+            code, _out, _err = run_cli(["find-map", "--repo", REPO, "--output", str(self.output)])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.output.read_text(encoding="utf-8"), ERROR)
 
     def test_the_output_file_is_appended_to_not_replaced(self):
         api = FakeMapApi([wf_run(10)], {10: [artifact()]})
         code, text = self.find(api, preexisting="other=1\n")
         self.assertEqual(code, 0)
-        self.assertEqual(text, "other=1\nrun_id=10\n")
+        self.assertEqual(text, "other=1\n" + found(10))
+
+    def test_the_output_file_is_appended_to_for_a_failed_lookup_too(self):
+        api = FakeMapApi([wf_run(10)], {10: [artifact()]}, boom_on=lambda p: True)
+        code, text = self.find(api, preexisting="other=1\n")
+        self.assertEqual((code, text), (0, "other=1\n" + ERROR))
 
 
 if __name__ == "__main__":

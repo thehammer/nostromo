@@ -16,7 +16,15 @@ None of them may gate, comment, write or run attacker-controlled text:
   * all three: no `pull_request_target`, no `workflow_run`, no `secrets.`, no `${{ }}` inside any
     `run:` block (expressions reach shell only through `env:`), no `write` permission;
   * `Makefile`: `MAC_TEST_EXTRA_FLAGS ?=` is empty and used in the `mac-test` recipe, so the PR
-    command is unchanged; `ci.yml` never mentions the recorder, the selector or the coverage variable.
+    command is unchanged; `ci.yml` never mentions the recorder, the selector or the coverage variable;
+  * the recorder is a nightly-only build: the nightly passes the coverage flag AND the recorder
+    condition, only the `NostromoTests` target maps that condition into its Swift compilation
+    conditions (no other target, no `ci.yml`), and the three LLVM profile-runtime symbols are named
+    only in `CoverageRecorderProfileRuntime.swift`, wholly inside `#if NOSTROMO_COVERAGE_RECORDER`
+    (they are undefined in a build without instrumentation, so an unconditional reference would break
+    every PR build's link);
+  * the nightly's recorder check counts real per-class profiles only (not `_tail.profraw`), and the
+    advisory diffs with `--no-renames` and tells `advise` when the map lookup itself failed.
 
 The workflows are scanned as text (no YAML parser in this repo). Every check is a function returning
 a list of violation labels: the real files must produce none, and each check has "bites" tests that
@@ -41,6 +49,9 @@ ADVISORY_PATH = WORKFLOWS / "test-selection-advisory.yml"
 OUTCOMES_PATH = WORKFLOWS / "test-selection-outcomes.yml"
 CI_PATH = WORKFLOWS / "ci.yml"
 MAKEFILE_PATH = ROOT / "Makefile"
+PBXPROJ_PATH = ROOT / "macOS" / "Nostromo.xcodeproj" / "project.pbxproj"
+RUNTIME_SWIFT = "macOS/NostromoTests/CoverageRecorderProfileRuntime.swift"
+RECORDER_SWIFT = "macOS/NostromoTests/CoverageRecorder.swift"
 HERE = Path(__file__).resolve().parent
 
 MAIN_GUARD = "github.ref == 'refs/heads/main'"
@@ -188,6 +199,13 @@ def insert_after_line(text, pattern, addition):
     return regex.sub(lambda m: m.group(1) + "\n" + addition, text, count=1)
 
 
+def mutate_re(text, pattern, replacement, flags=0):
+    """`text` with the first match of `pattern` replaced; fails loudly when nothing matches."""
+    regex = re.compile(pattern, flags)
+    assert regex.search(text), "mutation anchor missing: %r" % pattern
+    return regex.sub(lambda _m: replacement, text, count=1)
+
+
 def with_trigger(text, trigger):
     return mutate(text, "\non:\n", "\non:\n  %s:\n" % trigger)
 
@@ -260,6 +278,33 @@ def ci_mac_shard_value(ci_text, pattern):
     return found[0]
 
 
+def recorder_flag_violations(test_steps):
+    """The sharded `make mac-test` must pass the coverage flag and the recorder condition through the hook."""
+    out = []
+    for block in test_steps:
+        match = re.search(r'MAC_TEST_EXTRA_FLAGS="([^"]*)"', code_text(block))
+        tokens = match.group(1).split() if match else []
+        if not any(a == "-enableCodeCoverage" and b == "YES" for a, b in zip(tokens, tokens[1:])):
+            out.append("coverage flag")
+        if "NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER" not in tokens:
+            out.append("recorder condition flag")
+    return out
+
+
+EXCLUDES_TAIL = re.compile(r"(?:!|-not)\s+-name\s+['\"]?_tail\.profraw['\"]?")
+
+
+def profile_count_violations(steps):
+    """The check step's profile count must not count `_tail.profraw` (written at exit even when no class ran)."""
+    checks = [b for b in steps if "RECORDER-ERROR" in b]
+    if len(checks) != 1:
+        return ["recorder check step"]
+    finds = [line for line in code_lines(checks[0]) if re.search(r"\bfind\b", line) and "profraw" in line]
+    if len(finds) != 1:
+        return ["profile count"]
+    return [] if EXCLUDES_TAIL.search(finds[0]) else ["profile count includes _tail.profraw"]
+
+
 def nightly_violations(text, ci_text):
     out = common_violations(text) + main_guard_violations(text)
     if on_triggers(text) != {"schedule", "workflow_dispatch"}:
@@ -280,6 +325,9 @@ def nightly_violations(text, ci_text):
         if not step_timeout or not job_timeout or int(step_timeout.group(1)) >= int(job_timeout.group(0)):
             out.append("step timeout")
 
+    out += recorder_flag_violations(test_steps)
+    out += profile_count_violations(step_blocks(text))
+
     xcode = re.findall(r"xcode-select -s (/Applications/Xcode_[^\s]+\.app)", code)
     if len(set(xcode)) != 1 or set(xcode) != {ci_mac_shard_value(ci_text, r"xcode-select -s (/Applications/Xcode_[^\s]+\.app)")}:
         out.append("xcode")
@@ -291,6 +339,28 @@ def nightly_violations(text, ci_text):
 
 
 ADVISORY_FORBIDDEN = ["gh pr comment", "gh pr review", "/issues", "/comments", "pull-requests:", "issues:"]
+
+
+def diff_violations(text):
+    """Every `git diff` of the advisory lists changes without rename detection (a rename is a delete and an add)."""
+    diffs = [line for block in run_blocks(text) for line in block.splitlines() if re.search(r"\bgit diff\b", strip_comment(line))]
+    if not diffs:
+        return ["diff: no git diff command"]
+    return ["diff without --no-renames"] if any("--no-renames" not in line for line in diffs) else []
+
+
+def map_lookup_violations(text):
+    """`advise` is told, from `find-map`'s `lookup` output, whether the map lookup itself failed."""
+    steps = [b for b in step_blocks(text) if "test_selection.py advise" in b]
+    if len(steps) != 1:
+        return ["map lookup: no advise step"]
+    code = code_text(steps[0])
+    out = []
+    if not re.search(r"^\s+MAP_LOOKUP:\s*\$\{\{\s*steps\.find\.outputs\.lookup\s*\}\}\s*$", code, re.M):
+        out.append("map lookup env")
+    if '--map-lookup "$MAP_LOOKUP"' not in code:
+        out.append("map lookup arg")
+    return out
 
 
 def advisory_violations(text, ci_text):
@@ -316,6 +386,7 @@ def advisory_violations(text, ci_text):
     for token in ADVISORY_FORBIDDEN:
         if token in code:
             out.append("forbidden: " + token)
+    out += diff_violations(text) + map_lookup_violations(text)
     return out
 
 
@@ -350,11 +421,105 @@ def makefile_violations(text):
     return out
 
 
-CI_FORBIDDEN = ["MAC_TEST_EXTRA_FLAGS", "test_selection", "NOSTROMO_TEST_COVERAGE_DIR"]
+CI_FORBIDDEN = ["MAC_TEST_EXTRA_FLAGS", "test_selection", "NOSTROMO_TEST_COVERAGE_DIR", "NOSTROMO_COVERAGE_RECORDER"]
 
 
 def ci_violations(text):
     return ["forbidden: " + token for token in CI_FORBIDDEN if token in text]
+
+
+TEST_TARGET_MARKER = "INFOPLIST_KEY_NSPrincipalClass = NostromoTestBundleSetup;"
+RECORDER_CONDITION_LINE = 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";'
+BLOCK_START = re.compile(r"^\t\t[0-9A-Fa-f]+ /\* .* \*/ = \{$")
+
+
+def build_configuration_blocks(text):
+    """[(first line, text)] of every `XCBuildConfiguration` block of a project file."""
+    blocks, current, in_section = [], None, False
+    for line in text.splitlines():
+        if "Begin XCBuildConfiguration section" in line:
+            in_section = True
+        elif "End XCBuildConfiguration section" in line:
+            in_section = False
+        elif in_section and current is None and BLOCK_START.match(line):
+            current = [line]
+        elif current is not None:
+            current.append(line)
+            if line == "\t\t};":
+                blocks.append((current[0], "\n".join(current)))
+                current = None
+    return blocks
+
+
+def pbxproj_violations(text):
+    """Only the NostromoTests target (both configurations) may map the recorder condition into the build."""
+    blocks = build_configuration_blocks(text)
+    test_blocks = [(first, body) for first, body in blocks if TEST_TARGET_MARKER in body]
+    out = []
+    if len(test_blocks) != 2:
+        out.append("test target configurations: %d" % len(test_blocks))
+    for first, body in test_blocks:
+        mentions = [line.strip() for line in body.splitlines() if "NOSTROMO_COVERAGE_RECORDER" in line]
+        if mentions != [RECORDER_CONDITION_LINE]:
+            out.append("test target condition: " + first.strip())
+    rest = text
+    for _first, body in test_blocks:
+        rest = rest.replace(body, "")
+    if "NOSTROMO_COVERAGE_RECORDER" in rest:
+        out.append("recorder condition outside the test target")
+    return out
+
+
+PROFILE_SYMBOLS = ("__llvm_profile_reset_counters", "__llvm_profile_set_filename", "__llvm_profile_write_file")
+DLSYM_OF_PROFILE_SYMBOL = re.compile(r"\bdlsym\s*\((?:[^()]|\([^()]*\))*?__llvm_profile_(?:reset_counters|set_filename|write_file)", re.S)
+SKIPPED_DIRS = {"build", ".build", "DerivedData", "Pods", "checkouts"}
+
+
+def swift_sources():
+    """{repo-relative path: text} of every Swift file under macOS/ and Shared/ (build output excluded)."""
+    out = {}
+    for top in ("macOS", "Shared"):
+        for path in sorted((ROOT / top).rglob("*.swift")):
+            if SKIPPED_DIRS.isdisjoint(path.relative_to(ROOT).parts):
+                out[path.relative_to(ROOT).as_posix()] = read(path)
+    return out
+
+
+def wrapper_violations(text):
+    """Every code line of the runtime file lies between a first line `#if NOSTROMO_COVERAGE_RECORDER` and a last `#endif`."""
+    code = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("//")]
+    if len(code) < 3 or code[0] != "#if NOSTROMO_COVERAGE_RECORDER":
+        return ["runtime file: first code line is not #if NOSTROMO_COVERAGE_RECORDER"]
+    if code[-1] != "#endif":
+        return ["runtime file: last code line is not #endif"]
+    depth, out = 0, []
+    for index, line in enumerate(code):
+        if re.match(r"#if\b", line):
+            depth += 1
+        elif re.match(r"#(else|elseif)\b", line) and depth == 1:
+            out.append("runtime file: #else or #elseif at the top level of the wrapper")
+        elif line == "#endif" or re.match(r"#endif\b", line):
+            depth -= 1
+        if depth < 1 and index != len(code) - 1:
+            out.append("runtime file: code outside the wrapper: " + code[index + 1])
+            break
+    return out
+
+
+def runtime_symbol_violations(sources):
+    """`sources`: {repo-relative path: text}. The profile-runtime symbols live only in the wrapped runtime file."""
+    out = []
+    for path, text in sources.items():
+        if path != RUNTIME_SWIFT and any(name in text for name in PROFILE_SYMBOLS):
+            out.append("profile symbol outside the runtime file: " + path)
+        if DLSYM_OF_PROFILE_SYMBOL.search(text):
+            out.append("dlsym of a profile symbol: " + path)
+    runtime = sources.get(RUNTIME_SWIFT)
+    if runtime is None:
+        out.append("runtime file missing")
+    else:
+        out += wrapper_violations(runtime)
+    return out
 
 
 NIGHTLY = read(NIGHTLY_PATH) if NIGHTLY_PATH.exists() else ""
@@ -362,6 +527,8 @@ ADVISORY = read(ADVISORY_PATH) if ADVISORY_PATH.exists() else ""
 OUTCOMES = read(OUTCOMES_PATH) if OUTCOMES_PATH.exists() else ""
 CI = read(CI_PATH)
 MAKEFILE = read(MAKEFILE_PATH)
+PBXPROJ = read(PBXPROJ_PATH)
+SWIFT = swift_sources()
 ALL_THREE = [("nightly", NIGHTLY), ("advisory", ADVISORY), ("outcomes", OUTCOMES)]
 
 
@@ -481,6 +648,12 @@ class RealFilesTests(unittest.TestCase):
     def test_ci_yml_knows_nothing_about_selection_or_coverage(self):
         self.assertEqual(ci_violations(CI), [])
 
+    def test_the_project_file_confines_the_recorder_condition_to_the_test_target(self):
+        self.assertEqual(pbxproj_violations(PBXPROJ), [])
+
+    def test_the_profile_runtime_symbols_are_confined_to_the_wrapped_runtime_file(self):
+        self.assertEqual(runtime_symbol_violations(SWIFT), [])
+
     def test_the_real_files_have_the_shape_the_checks_need(self):
         # Vacuity guard: the scanners must actually find what they check.
         self.assertEqual(on_triggers(NIGHTLY), {"schedule", "workflow_dispatch"})
@@ -493,6 +666,14 @@ class RealFilesTests(unittest.TestCase):
             self.assertGreater(len(run_blocks(text)), 0)
             self.assertIsNotNone(top_permissions(text))
         self.assertGreaterEqual(len(step_blocks(NIGHTLY)), 6)
+        self.assertEqual(len(build_configuration_blocks(PBXPROJ)), len(re.findall(r"isa = XCBuildConfiguration;", PBXPROJ)))
+        self.assertEqual(len([b for _f, b in build_configuration_blocks(PBXPROJ) if TEST_TARGET_MARKER in b]), 2)
+        self.assertIn(RUNTIME_SWIFT, SWIFT)
+        self.assertIn(RECORDER_SWIFT, SWIFT)
+        self.assertGreater(len(SWIFT), 100)
+        for name in PROFILE_SYMBOLS:
+            self.assertIn(name, SWIFT[RUNTIME_SWIFT])
+        self.assertEqual(len(profile_count_violations(step_blocks(NIGHTLY))), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +796,46 @@ class NightlyBiteTests(unittest.TestCase):
         self.assertTrue(has(self.v(NIGHTLY, mutate(CI, "FIRA_VERSION: v3.4.0", "FIRA_VERSION: v3.6.0", count=-1)), "font pin: FIRA_VERSION"))
 
 
+class NightlyRecorderBiteTests(unittest.TestCase):
+    def v(self, text, ci=CI):
+        return nightly_violations(text, ci)
+
+    def test_the_tail_profile_must_not_be_counted_as_a_class_profile(self):
+        without = mutate_re(NIGHTLY, r"\s+(?:!|-not)\s+-name\s+'_tail\.profraw'", "")
+        self.assertTrue(has(self.v(without), "profile count includes _tail.profraw"))
+
+    def test_the_tail_exclusion_must_be_on_the_find_that_counts(self):
+        elsewhere = mutate_re(NIGHTLY, r"\s+(?:!|-not)\s+-name\s+'_tail\.profraw'", "")
+        elsewhere = mutate(elsewhere, "echo \"profiles: $count\"", "echo \"profiles: $count\"  # ! -name '_tail.profraw'")
+        self.assertTrue(has(self.v(elsewhere), "profile count"))
+
+    def test_both_ways_to_negate_a_name_test_are_accepted(self):
+        negated = mutate_re(NIGHTLY, r"(?:!)\s+-name\s+'_tail\.profraw'", "-not -name '_tail.profraw'")
+        self.assertEqual([v for v in self.v(negated) if v.startswith("profile count")], [])
+
+    def test_a_missing_check_step_is_caught(self):
+        self.assertTrue(has(self.v(mutate(NIGHTLY, "RECORDER-ERROR", "SOMETHING-ELSE", count=-1)), "recorder check step"))
+
+    def test_the_test_step_must_pass_the_coverage_flag(self):
+        for name, mutated in [
+            ("flag removed", mutate_re(NIGHTLY, r"-enableCodeCoverage YES\s*", "")),
+            ("flag turned off", mutate(NIGHTLY, "-enableCodeCoverage YES", "-enableCodeCoverage NO")),
+            ("hook dropped", mutate_re(NIGHTLY, r"\s+MAC_TEST_EXTRA_FLAGS=\"[^\"]*\"", "")),
+        ]:
+            with self.subTest(name):
+                self.assertTrue(has(self.v(mutated), "coverage flag"))
+
+    def test_the_test_step_must_pass_the_recorder_condition_too(self):
+        for name, mutated in [
+            ("condition removed", mutate_re(NIGHTLY, r"\s*NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER", "")),
+            ("condition set to nothing", mutate(NIGHTLY, "NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER", "NOSTROMO_COVERAGE_RECORDER_CONDITION=")),
+            ("wrong variable", mutate(NIGHTLY, "NOSTROMO_COVERAGE_RECORDER_CONDITION=", "NOSTROMO_RECORDER=")),
+            ("hook dropped", mutate_re(NIGHTLY, r"\s+MAC_TEST_EXTRA_FLAGS=\"[^\"]*\"", "")),
+        ]:
+            with self.subTest(name):
+                self.assertTrue(has(self.v(mutated), "recorder condition flag"))
+
+
 # ---------------------------------------------------------------------------
 # Advisory
 # ---------------------------------------------------------------------------
@@ -678,6 +899,34 @@ class AdvisoryBiteTests(unittest.TestCase):
     def test_the_pull_requests_and_issues_permission_keys_are_caught_even_read_only(self):
         self.assertTrue(has(self.v(mutate(ADVISORY, "  actions: read\n", "  actions: read\n  pull-requests: read\n")), "forbidden: pull-requests:"))
         self.assertTrue(has(self.v(mutate(ADVISORY, "  actions: read\n", "  actions: read\n  issues: read\n")), "forbidden: issues:"))
+
+    def test_the_changed_files_are_listed_without_rename_detection(self):
+        self.assertTrue(has(self.v(mutate(ADVISORY, " --no-renames", "")), "diff without --no-renames"))
+
+    def test_a_second_diff_without_the_flag_is_caught(self):
+        extra = with_step(ADVISORY, "      - run: git diff --name-only 'HEAD^1' HEAD\n")
+        self.assertTrue(has(self.v(extra), "diff without --no-renames"))
+
+    def test_a_workflow_with_no_diff_at_all_is_caught(self):
+        gone = mutate_re(ADVISORY, r"      - name: List the changed files\n(?:        .*\n)+", "")
+        self.assertTrue(has(self.v(gone), "diff: no git diff command"))
+
+    def test_advise_is_told_when_the_map_lookup_failed(self):
+        for name, mutated in [
+            ("env line removed", mutate_line(ADVISORY, r"          MAP_LOOKUP: .*", None)),
+            ("env reads the run id", mutate(ADVISORY, "MAP_LOOKUP: ${{ steps.find.outputs.lookup }}", "MAP_LOOKUP: ${{ steps.find.outputs.run_id }}")),
+            ("env is a constant", mutate(ADVISORY, "MAP_LOOKUP: ${{ steps.find.outputs.lookup }}", "MAP_LOOKUP: found")),
+        ]:
+            with self.subTest(name):
+                self.assertTrue(has(self.v(mutated), "map lookup env"))
+        for name, mutated in [
+            ("argument removed", mutate(ADVISORY, ' --map-lookup "$MAP_LOOKUP"', "")),
+            ("argument reads another variable", mutate(ADVISORY, '--map-lookup "$MAP_LOOKUP"', '--map-lookup "$MAP_RUN_ID"')),
+            ("expression inline", mutate(ADVISORY, '--map-lookup "$MAP_LOOKUP"', '--map-lookup "${{ steps.find.outputs.lookup }}"')),
+        ]:
+            with self.subTest(name):
+                violations = self.v(mutated)
+                self.assertTrue(has(violations, "map lookup arg"), violations)
 
     def test_the_forbidden_words_in_a_comment_are_not_violations(self):
         commented = with_step(ADVISORY, "      # never `gh pr comment`, never pull-requests: write, never /issues or /comments\n")
@@ -746,6 +995,122 @@ class CiYmlBiteTests(unittest.TestCase):
             with self.subTest(token):
                 self.assertTrue(has(ci_violations(CI + "\n# " + token + "\n"), "forbidden: " + token))
                 self.assertTrue(has(ci_violations(with_step(CI, "      - run: make mac-test " + token + "=1\n")), "forbidden: " + token))
+
+
+class ProjectFileBiteTests(unittest.TestCase):
+    def test_a_test_target_configuration_without_the_condition_is_caught(self):
+        lacking = mutate(PBXPROJ, "\t\t\t\t" + RECORDER_CONDITION_LINE + "\n", "")
+        violations = pbxproj_violations(lacking)
+        self.assertTrue(has(violations, "test target condition"), violations)
+
+    def test_a_test_target_configuration_with_another_condition_is_caught(self):
+        for name, replacement in [
+            ("unconditional", 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) NOSTROMO_COVERAGE_RECORDER";'),
+            ("no inherited", 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(NOSTROMO_COVERAGE_RECORDER_CONDITION)";'),
+            ("only a debug condition", "SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;"),
+        ]:
+            with self.subTest(name):
+                mutated = mutate(PBXPROJ, RECORDER_CONDITION_LINE, replacement)
+                self.assertTrue(has(pbxproj_violations(mutated), "test target condition"))
+
+    def test_the_condition_in_the_app_target_is_caught(self):
+        anchor = "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo;\n"
+        for count_name, mutated in [
+            ("the line", mutate(PBXPROJ, anchor, "\t\t\t\t" + RECORDER_CONDITION_LINE + "\n" + anchor)),
+            ("a user-defined setting", mutate(PBXPROJ, anchor, "\t\t\t\tNOSTROMO_COVERAGE_RECORDER_CONDITION = NOSTROMO_COVERAGE_RECORDER;\n" + anchor)),
+        ]:
+            with self.subTest(count_name):
+                self.assertTrue(has(pbxproj_violations(mutated), "recorder condition outside the test target"))
+
+    def test_the_condition_at_the_project_level_is_caught(self):
+        mutated = mutate(PBXPROJ, "SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;", 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG NOSTROMO_COVERAGE_RECORDER";')
+        self.assertTrue(has(pbxproj_violations(mutated), "recorder condition outside the test target"))
+
+    def test_a_third_test_target_configuration_or_a_missing_one_is_caught(self):
+        self.assertTrue(has(pbxproj_violations(mutate(PBXPROJ, TEST_TARGET_MARKER, "INFOPLIST_KEY_NSPrincipalClass = Other;")), "test target configurations: 1"))
+
+    def test_an_extra_recorder_mention_inside_a_test_configuration_is_caught(self):
+        extra = mutate(PBXPROJ, RECORDER_CONDITION_LINE, RECORDER_CONDITION_LINE + "\n\t\t\t\tOTHER_SWIFT_FLAGS = \"-DNOSTROMO_COVERAGE_RECORDER\";")
+        self.assertTrue(has(pbxproj_violations(extra), "test target condition"))
+
+
+class ProfileRuntimeBiteTests(unittest.TestCase):
+    RUNTIME = SWIFT.get(RUNTIME_SWIFT, "")
+
+    def v(self, runtime=None, **others):
+        sources = dict(SWIFT)
+        sources[RUNTIME_SWIFT] = self.RUNTIME if runtime is None else runtime
+        sources.update(others)
+        return runtime_symbol_violations(sources)
+
+    def test_unwrapping_the_runtime_file_is_caught(self):
+        for name, mutated in [
+            ("opening condition removed", mutate_line(self.RUNTIME, r"#if NOSTROMO_COVERAGE_RECORDER", None)),
+            ("closing endif removed", mutate_re(self.RUNTIME, r"\n#endif\s*$", "\n")),
+            ("the negated condition", mutate(self.RUNTIME, "#if NOSTROMO_COVERAGE_RECORDER", "#if !NOSTROMO_COVERAGE_RECORDER")),
+            ("a wider condition", mutate(self.RUNTIME, "#if NOSTROMO_COVERAGE_RECORDER", "#if NOSTROMO_COVERAGE_RECORDER || DEBUG")),
+            ("a different condition", mutate(self.RUNTIME, "#if NOSTROMO_COVERAGE_RECORDER", "#if DEBUG")),
+        ]:
+            with self.subTest(name):
+                self.assertTrue(has(self.v(mutated), "runtime file"), name)
+
+    def test_code_before_the_wrapper_is_caught(self):
+        before = mutate(self.RUNTIME, "#if NOSTROMO_COVERAGE_RECORDER", "import Foundation\n#if NOSTROMO_COVERAGE_RECORDER")
+        self.assertTrue(has(self.v(before), "runtime file"))
+
+    def test_code_after_the_wrapper_is_caught(self):
+        after = self.RUNTIME.rstrip("\n") + "\n\n@_silgen_name(\"__llvm_profile_write_file\")\nprivate func unguarded() -> Int32\n"
+        self.assertTrue(has(self.v(after), "runtime file"))
+
+    def test_an_early_endif_that_leaves_a_declaration_outside_is_caught(self):
+        early = mutate(self.RUNTIME, "import Foundation\n", "import Foundation\n#endif\n#if NOSTROMO_COVERAGE_RECORDER\n")
+        self.assertTrue(has(self.v(early), "runtime file"))
+        split = mutate(self.RUNTIME, "\nfinal class LLVMProfileRuntime", "\n#endif\nfinal class LLVMProfileRuntime")
+        self.assertTrue(has(self.v(split), "runtime file"))
+
+    def test_an_else_branch_at_the_top_of_the_wrapper_is_caught(self):
+        for keyword in ("#else", "#elseif DEBUG"):
+            with self.subTest(keyword):
+                body = self.RUNTIME.rstrip("\n")
+                assert body.endswith("#endif")
+                mutated = body[: -len("#endif")] + keyword + "\nfinal class LLVMProfileRuntime2 {}\n#endif\n"
+                self.assertTrue(has(self.v(mutated), "runtime file: #else or #elseif"))
+
+    def test_a_nested_conditional_inside_the_wrapper_is_not_a_violation(self):
+        nested = mutate(self.RUNTIME, "import Foundation\n", "import Foundation\n#if DEBUG\n#else\n#endif\n")
+        self.assertEqual(self.v(nested), [])
+
+    def test_comments_before_inside_and_after_the_wrapper_are_not_code(self):
+        commented = "// __llvm_profile_write_file is named here only in a comment\n" + self.RUNTIME.rstrip("\n") + "\n// trailing note\n"
+        self.assertEqual(self.v(commented), [])
+
+    def test_a_declaration_moved_into_the_recorder_is_caught(self):
+        moved = SWIFT[RECORDER_SWIFT] + '\n@_silgen_name("__llvm_profile_write_file")\nprivate func llvmProfileWriteFile() -> Int32\n'
+        violations = self.v(**{RECORDER_SWIFT: moved})
+        self.assertTrue(has(violations, "profile symbol outside the runtime file: " + RECORDER_SWIFT), violations)
+
+    def test_each_of_the_three_symbols_is_caught_in_any_other_file(self):
+        for name in PROFILE_SYMBOLS:
+            with self.subTest(name):
+                violations = self.v(**{"macOS/Nostromo/Anything.swift": 'let n = "%s"\n' % name})
+                self.assertTrue(has(violations, "profile symbol outside the runtime file"), violations)
+
+    def test_a_dlsym_lookup_of_a_profile_symbol_is_caught_anywhere_including_the_runtime_file(self):
+        for name in PROFILE_SYMBOLS:
+            with self.subTest(name):
+                call = 'let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "%s")\n' % name
+                elsewhere = self.v(**{"macOS/Nostromo/Anything.swift": call})
+                self.assertTrue(has(elsewhere, "dlsym of a profile symbol: macOS/Nostromo/Anything.swift"), elsewhere)
+                inside = self.v(mutate(self.RUNTIME, "import Foundation\n", "import Foundation\n" + call))
+                self.assertTrue(has(inside, "dlsym of a profile symbol: " + RUNTIME_SWIFT), inside)
+
+    def test_dlsym_of_an_unrelated_symbol_is_not_a_violation(self):
+        call = 'let f = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage")\n'
+        self.assertEqual(self.v(**{"macOS/Nostromo/Anything.swift": call}), [])
+
+    def test_a_missing_runtime_file_is_caught(self):
+        sources = {k: v for k, v in SWIFT.items() if k != RUNTIME_SWIFT}
+        self.assertTrue(has(runtime_symbol_violations(sources), "runtime file missing"))
 
 
 # ---------------------------------------------------------------------------

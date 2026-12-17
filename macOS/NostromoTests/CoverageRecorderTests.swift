@@ -28,6 +28,10 @@ import XCTest
 //   R8 no error marker without a runtime                 -> testStartingWithoutAProfileRuntimeLeavesAnErrorMarkerAndNoRecorder
 //   R9 error marker with a runtime                       -> testStartingWithAProfileRuntimeCreatesTheDirectoryAndNoMarker
 //   R10 empty value accepted as a directory              -> testTheDirectoryIsNilWhenTheVariableIsEmpty
+//   R11 a runtime is linked without the recorder condition -> testWithoutTheRecorderConditionNoProfileRuntimeIsLinked
+//   R12 install is silent when the runtime is missing      -> testInstallingWithoutTheRecorderConditionLeavesAnErrorMarker
+// The last two only exist in a build without NOSTROMO_COVERAGE_RECORDER, which is every PR build and every local
+// run; the nightly compiles them out (it is the one build that links the real runtime).
 final class CoverageRecorderTests: XCTestCase {
 
     private enum Call: Equatable {
@@ -231,6 +235,24 @@ final class CoverageRecorderTests: XCTestCase {
         XCTAssertTrue(isDirectory.boolValue)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fresh.appendingPathComponent("RECORDER-ERROR").path))
     }
+
+    // MARK: - Builds without the recorder condition (every PR build)
+
+    #if !NOSTROMO_COVERAGE_RECORDER
+    func testWithoutTheRecorderConditionNoProfileRuntimeIsLinked() {
+        XCTAssertNil(CoverageRecorder.linkedRuntime())
+    }
+
+    /// The nightly fails loudly if its build flags ever stop reaching the test target: asking for a recording
+    /// in a build that cannot make one leaves the marker its check step looks for.
+    func testInstallingWithoutTheRecorderConditionLeavesAnErrorMarker() {
+        let fresh = directory.appendingPathComponent("install-without-runtime", isDirectory: true)
+        CoverageRecorder.install(environment: [CoverageRecorder.environmentKey: fresh.path])
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: fresh.appendingPathComponent("RECORDER-ERROR").path),
+            "the workflow fails the shard on this marker")
+    }
+    #endif
 }
 
 /// One trivially passing test, so `defaultTestSuite` yields a real test case to build class-level suites from.

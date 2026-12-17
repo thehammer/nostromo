@@ -4,19 +4,26 @@ Selection is advisory today. Before it is allowed to skip anything, its advice i
 what the full suite then did: for every pull request head that got advice, the ledger records which
 classes selection would have skipped and which Mac test classes then failed, at PR time (every CI
 attempt) and on the merge commit on main. A false negative is a failing class that selection would
-have skipped, that is not just flaky (it passed on a later attempt of the same shard job).
+have skipped, that is not just flaky (it passed on a later attempt of the same shard job). A failing
+class the advice did not select counts whether or not the map knew it: a class that is new (or that the
+map did not cover) is in neither the `selected` nor the `skipped` list and is recorded as `unmapped`.
 
 Tested with a fake GitHub API (`json(path)` and `download(path, max_bytes)`) and artifacts built in
 memory with `zipfile`. The properties that matter:
 
-  * a false negative is recorded exactly for a skipped, non-flaky failing class, per `pr` and
-    `post-merge`; a run-all row never has one; a flaky class never is one;
+  * a false negative is recorded exactly for a failing, non-flaky class the advice did not select
+    (skipped, or `unmapped`: in neither list), per `pr` and `post-merge`; a run-all row never has one;
+    a flaky class never is one;
   * a row from a fork's advisory run is recorded as untrusted and never counted or warned about;
   * a row is `pending` until its CI (and, for a merged pull request, the post-merge CI) is complete;
     final rows are never recomputed; the ledger is idempotent and keyed by (pr, head_sha);
   * every artifact is data: a hostile, oversized or schema-invalid advice is skipped without
     stopping the others, and a hostile name never reaches the summary;
-  * the API token is never forwarded to the host a download redirects to.
+  * the API token is never forwarded to the host a download redirects to;
+  * the job spends the API budget carefully: an advisory run already in the previous ledger is not read
+    again, at most `--max-evaluations` rows are evaluated per run (oldest first, the rest wait and are
+    reported as a backlog), and the job stops early, keeping the ledger, when the rate limit the API
+    reports (`rate_remaining`) falls under `--rate-floor`.
 
 The suite never skips (`python-tooling-linux` fails on any reported skip). Stdlib only.
 
@@ -64,6 +71,12 @@ SHA_3 = "3" * 40
 MERGE = "9" * 40
 ALPHA, BETA, GAMMA = "SelAlphaTests", "SelBetaTests", "SelGammaTests"
 HOSTILE = "x</td><script>"
+NEW_CLASS = "NewlyAddedTests"  # a test class the class map has never heard of
+
+
+def fn(cls, when="pr", unmapped=False):
+    """A false-negative entry as the ledger records it."""
+    return {"class": cls, "when": when, "unmapped": unmapped}
 
 
 def zip_bytes(name, payload, compression=zipfile.ZIP_DEFLATED):
@@ -117,9 +130,10 @@ def failing_log(*classes):
 class FakeApi:
     """Answers the endpoints `main` is specified to use. Anything else is recorded in `unexpected` and raises."""
 
-    def __init__(self, repo=REPO, boom_on=None):
+    def __init__(self, repo=REPO, boom_on=None, rate_remaining=None):
         self.repo = repo
         self.boom_on = boom_on
+        self.rate_remaining = rate_remaining  # None: unknown, else one less per json/download call
         self.advisory_runs = []
         self.blobs = {}  # artifact id -> bytes or an Exception to raise on download
         self.advice_artifacts = {}  # run id -> artifact id
@@ -187,7 +201,12 @@ class FakeApi:
 
     # -- the API ---------------------------------------------------------------------------------
 
+    def _spend(self):
+        if self.rate_remaining is not None:
+            self.rate_remaining -= 1
+
     def json(self, path):
+        self._spend()
         self.paths.append(path)
         if self.boom_on is not None and self.boom_on(path):
             raise RuntimeError("API error")
@@ -226,6 +245,7 @@ class FakeApi:
         raise AssertionError("unexpected API call: " + path)
 
     def download(self, path, max_bytes):
+        self._spend()
         self.paths.append(path)
         self.downloaded.append(path)
         base = "/repos/" + self.repo
@@ -329,14 +349,29 @@ class FalseNegativeTests(OutcomesCase):
         self.assertEqual(row["total_classes"], 3)
         self.assertAlmostEqual(row["percent"], 25.0)
         self.assertEqual(row["skipped"], [BETA])
+        self.assertEqual(row["selected"], [ALPHA, GAMMA])
         self.assertEqual(row["pr_failures"], [])
         self.assertEqual(row["false_negatives"], [])
+
+    def test_a_run_all_row_does_not_store_the_classes_the_advice_listed_as_selected(self):
+        # A run-all advice lists every class as selected; the row never needs them (it cannot have a false negative).
+        api = self.scenario(mode="run_all", selected=(ALPHA, BETA, GAMMA), skipped=(), selected_tests=100)
+        api.add_ci(SHA, [{}])
+        row = self.run_outcomes(api).row(7)
+        self.assertEqual(row["mode"], "run_all")
+        self.assertEqual(row["selected"], [])
+        self.assertEqual(row["skipped"], [])
+
+    def test_a_mac_gate_off_row_records_its_selected_list_as_the_advice_gave_it(self):
+        api = self.scenario(mode="mac_gate_off", selected=(), skipped=(ALPHA, BETA), selected_tests=0)
+        api.add_ci(SHA, [{}])
+        self.assertEqual(self.run_outcomes(api).row(7)["selected"], [])
 
     def test_a_pr_time_false_negative_is_recorded_while_the_pull_request_is_still_open(self):
         api = self.scenario()
         api.add_ci(SHA, [{2: ("failure", [BETA])}])
         row = self.run_outcomes(api).row(7)
-        self.assertEqual(row["false_negatives"], [{"class": BETA, "when": "pr"}])
+        self.assertEqual(row["false_negatives"], [fn(BETA)])
         self.assertEqual(row["status"], "pending")
 
     def test_a_failing_class_that_selection_would_have_run_is_not_a_false_negative(self):
@@ -362,7 +397,7 @@ class FalseNegativeTests(OutcomesCase):
         api = self.scenario(mode="mac_gate_off", selected=(), skipped=(ALPHA, BETA), selected_tests=0)
         api.add_ci(SHA, [{1: ("failure", [ALPHA])}])
         row = self.run_outcomes(api).row(7)
-        self.assertEqual(row["false_negatives"], [{"class": ALPHA, "when": "pr"}])
+        self.assertEqual(row["false_negatives"], [fn(ALPHA)])
 
     def test_a_class_that_only_fails_post_merge_is_a_post_merge_false_negative(self):
         api = self.scenario()
@@ -370,7 +405,7 @@ class FalseNegativeTests(OutcomesCase):
         api.add_ci(SHA, [{}])
         api.add_ci(MERGE, [{2: ("failure", [BETA])}], kind="push")
         row = self.run_outcomes(api).row(7)
-        self.assertEqual(row["false_negatives"], [{"class": BETA, "when": "post-merge"}])
+        self.assertEqual(row["false_negatives"], [fn(BETA, "post-merge")])
         self.assertEqual(row["pr_failures"], [])
         self.assertIn(BETA, row["post_merge_failures"])
 
@@ -397,6 +432,100 @@ class FalseNegativeTests(OutcomesCase):
         self.assertNotIn(ALPHA, [fn["class"] for fn in row["false_negatives"]])
 
 
+# Every class the advice did not select is a risk, including one the class map never knew: a test class
+# added in the same pull request is in neither list, and counting only `failing & skipped` would never see
+# it fail. `unmapped` says which kind it was.
+FALSE_NEGATIVE_TABLE = [
+    # (name, mode, selected, skipped, failing at PR time, failing post-merge (None: not merged), expected entries)
+    ("a failing skipped class is mapped", "select", (ALPHA,), (BETA,), [BETA], None, [fn(BETA)]),
+    ("a failing class in neither list is unmapped", "select", (ALPHA,), (BETA,), [NEW_CLASS], None, [fn(NEW_CLASS, "pr", True)]),
+    ("a failing selected class is no false negative", "select", (ALPHA, BETA), (GAMMA,), [BETA], None, []),
+    ("a skipped and an unmapped class fail together", "select", (ALPHA,), (BETA,), [BETA, NEW_CLASS], None,
+     [fn(BETA), fn(NEW_CLASS, "pr", True)]),
+    ("a selected, a skipped and an unmapped class fail together", "select", (ALPHA,), (BETA,), [ALPHA, BETA, NEW_CLASS], None,
+     [fn(BETA), fn(NEW_CLASS, "pr", True)]),
+    ("mac_gate_off with a skipped class", "mac_gate_off", (), (ALPHA, BETA), [ALPHA], None, [fn(ALPHA)]),
+    ("mac_gate_off with an unmapped class", "mac_gate_off", (), (ALPHA, BETA), [NEW_CLASS], None, [fn(NEW_CLASS, "pr", True)]),
+    ("run_all never has one, mapped", "run_all", (ALPHA, BETA, GAMMA), (), [BETA], None, []),
+    ("run_all never has one, unmapped", "run_all", (ALPHA, BETA, GAMMA), (), [NEW_CLASS], None, []),
+    ("post-merge: an unmapped class", "select", (ALPHA,), (BETA,), [], [NEW_CLASS], [fn(NEW_CLASS, "post-merge", True)]),
+    ("post-merge: a skipped class", "select", (ALPHA,), (BETA,), [], [BETA], [fn(BETA, "post-merge")]),
+    ("post-merge: a selected class", "select", (ALPHA,), (BETA,), [], [ALPHA], []),
+    ("post-merge: run_all with an unmapped class", "run_all", (ALPHA, BETA, GAMMA), (), [], [NEW_CLASS], []),
+    ("post-merge: mac_gate_off with an unmapped class", "mac_gate_off", (), (ALPHA, BETA), [], [NEW_CLASS],
+     [fn(NEW_CLASS, "post-merge", True)]),
+    ("the same unmapped class fails at both times", "select", (ALPHA,), (BETA,), [NEW_CLASS], [NEW_CLASS],
+     [fn(NEW_CLASS, "pr", True), fn(NEW_CLASS, "post-merge", True)]),
+]
+
+
+class UnmappedFalseNegativeTests(OutcomesCase):
+    def run_case(self, mode, selected, skipped, pr_failing, post_failing):
+        api = self.scenario(mode=mode, selected=selected, skipped=skipped, selected_tests=0 if mode == "mac_gate_off" else 25)
+        shard = {2: ("failure", list(pr_failing))} if pr_failing else {}
+        api.add_ci(SHA, [shard])
+        if post_failing is not None:
+            api.pulls[7] = pull(merged=True, state="closed", merge_sha=MERGE)
+            api.add_ci(MERGE, [{2: ("failure", list(post_failing))} if post_failing else {}], kind="push")
+        return self.run_outcomes(api)
+
+    def test_every_failing_class_the_advice_did_not_select_is_a_false_negative_and_unmapped_says_whether_the_map_knew_it(self):
+        for name, mode, selected, skipped, pr_failing, post_failing, expected in FALSE_NEGATIVE_TABLE:
+            with self.subTest(name):
+                result = self.run_case(mode, selected, skipped, pr_failing, post_failing)
+                self.assertEqual(result.code, 0, result.err)
+                got = sorted(result.row(7)["false_negatives"], key=lambda e: (e["when"], e["class"]))
+                self.assertEqual(got, sorted(expected, key=lambda e: (e["when"], e["class"])))
+
+    def test_every_entry_has_exactly_a_class_a_when_and_a_boolean_unmapped(self):
+        result = self.run_case("select", (ALPHA,), (BETA,), [BETA, NEW_CLASS], [NEW_CLASS])
+        entries = result.row(7)["false_negatives"]
+        self.assertEqual(len(entries), 3)
+        for entry in entries:
+            self.assertEqual(set(entry), {"class", "when", "unmapped"})
+            self.assertIn(entry["when"], ("pr", "post-merge"))
+            self.assertIsInstance(entry["unmapped"], bool)
+
+    def test_unmapped_is_true_only_for_a_class_in_neither_the_selected_nor_the_skipped_list(self):
+        result = self.run_case("select", (ALPHA, GAMMA), (BETA,), [BETA, GAMMA, NEW_CLASS], None)
+        by_class = {e["class"]: e["unmapped"] for e in result.row(7)["false_negatives"]}
+        self.assertEqual(by_class, {BETA: False, NEW_CLASS: True})
+
+    def test_a_flaky_class_the_map_did_not_know_is_not_a_false_negative(self):
+        api = self.scenario()
+        api.add_ci(SHA, [{2: ("failure", [NEW_CLASS])}, {}])
+        row = self.run_outcomes(api).row(7)
+        self.assertEqual(row["flaky"], [NEW_CLASS])
+        self.assertEqual(row["false_negatives"], [])
+
+    def test_an_unmapped_false_negative_is_a_warning_that_says_the_map_did_not_know_the_class(self):
+        result = self.run_case("select", (ALPHA,), (BETA,), [BETA, NEW_CLASS], None)
+        warnings = result.warnings()
+        self.assertEqual(len(warnings), 2, warnings)
+        unmapped = [w for w in warnings if NEW_CLASS in w]
+        mapped = [w for w in warnings if BETA in w]
+        self.assertEqual(len(unmapped), 1)
+        self.assertEqual(len(mapped), 1)
+        self.assertTrue(unmapped[0].endswith(" (not in the map)"), unmapped[0])
+        self.assertIn("PR #7", unmapped[0])
+        self.assertNotIn("not in the map", mapped[0])
+        self.assertIn("PR #7", mapped[0])
+
+    def test_a_post_merge_unmapped_warning_names_the_moment_and_the_missing_map_entry(self):
+        result = self.run_case("select", (ALPHA,), (BETA,), [], [NEW_CLASS])
+        warnings = result.warnings()
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("(post-merge)", warnings[0])
+        self.assertTrue(warnings[0].endswith(" (not in the map)"), warnings[0])
+
+    def test_a_row_from_a_fork_with_an_unmapped_failure_is_still_never_warned_about(self):
+        api = self.scenario(head_repo="someone/r")
+        api.add_ci(SHA, [{2: ("failure", [NEW_CLASS])}])
+        result = self.run_outcomes(api)
+        self.assertEqual(result.warnings(), [])
+        self.assertFalse(any(NEW_CLASS in cells for cells in result.table_cells()), result.summary)
+
+
 class FlakyTests(OutcomesCase):
     def test_a_class_that_failed_then_passed_on_a_later_attempt_of_the_same_shard_is_flaky_not_a_false_negative(self):
         api = self.scenario()
@@ -420,14 +549,14 @@ class FlakyTests(OutcomesCase):
         api.add_ci(SHA, [{2: ("failure", [BETA])}, {2: ("failure", [GAMMA]), 1: ("success", []), 3: ("success", [])}])
         row = self.run_outcomes(api).row(7)
         self.assertNotIn(BETA, row["flaky"])
-        self.assertIn({"class": BETA, "when": "pr"}, row["false_negatives"])
+        self.assertIn(fn(BETA), row["false_negatives"])
 
     def test_a_pass_on_an_earlier_attempt_does_not_make_a_later_failure_flaky(self):
         api = self.scenario()
         api.add_ci(SHA, [{}, {2: ("failure", [BETA])}])
         row = self.run_outcomes(api).row(7)
         self.assertEqual(row["flaky"], [])
-        self.assertEqual(row["false_negatives"], [{"class": BETA, "when": "pr"}])
+        self.assertEqual(row["false_negatives"], [fn(BETA)])
 
     def test_every_attempt_of_a_run_is_read(self):
         api = self.scenario()
@@ -524,6 +653,7 @@ def ledger_row(pr, sha, created="2026-12-10T10:00:00Z", status="final", **over):
         "selected_count": 1,
         "total_classes": 2,
         "percent": 25.0,
+        "selected": [ALPHA],
         "skipped": [BETA],
         "status": status,
         "pr_failures": [],
@@ -615,7 +745,7 @@ class LedgerTests(OutcomesCase):
         second = self.run_outcomes(second_api)
         self.assertEqual(len(second.rows), 1, second.rows)
         self.assertEqual(second.row(7)["status"], "final")
-        self.assertEqual(second.row(7)["false_negatives"], [{"class": BETA, "when": "pr"}])
+        self.assertEqual(second.row(7)["false_negatives"], [fn(BETA)])
 
         third_api = self.scenario()
         third_api.pulls[7] = pull(merged=False, state="closed")
@@ -633,7 +763,7 @@ class LedgerTests(OutcomesCase):
         self.assertEqual(len(second.rows), 1)
 
     def test_a_final_row_is_not_recomputed(self):
-        kept = ledger_row(7, SHA, status="final", pr_failures=["Zed"], false_negatives=[{"class": "Zed", "when": "pr"}], skipped=["Zed"])
+        kept = ledger_row(7, SHA, status="final", pr_failures=["Zed"], false_negatives=[fn("Zed")], skipped=["Zed"])
         api = self.scenario()  # the API now has no CI run at all, which would recompute to pending
         api.set_previous_ledger([kept])
         result = self.run_outcomes(api)
@@ -710,6 +840,374 @@ class LedgerTests(OutcomesCase):
 
 
 # ---------------------------------------------------------------------------
+# The API budget: runs already in the ledger, the evaluation cap, the rate-limit floor
+# ---------------------------------------------------------------------------
+
+def advisory_reads(api, run_ids):
+    """The calls that read the advice of the given advisory runs: the artifact listing and the zip download."""
+    reads = []
+    for path in api.paths:
+        bare = urlsplit(path).path
+        for run_id in run_ids:
+            if bare == "/repos/%s/actions/runs/%d/artifacts" % (api.repo, run_id):
+                reads.append(path)
+            if bare == "/repos/%s/actions/artifacts/%d/zip" % (api.repo, 100000 + run_id):
+                reads.append(path)
+    return reads
+
+
+def ci_listings(api):
+    return [p for p in api.paths if urlsplit(p).path.endswith("/actions/workflows/ci.yml/runs")]
+
+
+def pull_reads(api):
+    return [p for p in api.paths if re.fullmatch(r"/repos/[^/]+/[^/]+/pulls/\d+", urlsplit(p).path)]
+
+
+def head_of(n):
+    return "%040x" % n
+
+
+def pending_ledger(count, **over):
+    """`count` pending previous-ledger rows, PR 1 the oldest (created one minute apart)."""
+    start = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+    return [
+        ledger_row(n, head_of(n), created=(start + timedelta(minutes=n)).strftime("%Y-%m-%dT%H:%M:%SZ"), status="pending", **over)
+        for n in range(1, count + 1)
+    ]
+
+
+class AlreadyReadAdvisoryRunTests(OutcomesCase):
+    def two_advisories(self, api):
+        api.add_advisory(501, advice(pr=7, head_sha=SHA), head_sha=SHA)
+        api.add_advisory(502, advice(pr=8, head_sha=SHA_2), head_sha=SHA_2)
+
+    def first_pass(self, closed_pr_7=True):
+        """PR 7 is closed with clean CI (a final row); PR 8 has no CI yet (a pending row)."""
+        api = FakeApi()
+        self.two_advisories(api)
+        if closed_pr_7:
+            api.pulls[7] = pull(merged=False, state="closed")
+        api.add_ci(SHA, [{}])
+        first = self.run_outcomes(api)
+        self.assertEqual(first.row(7)["status"], "final")
+        self.assertEqual(first.row(8, SHA_2)["status"], "pending")
+        return first
+
+    def test_an_advisory_run_whose_id_is_in_the_previous_ledger_is_not_read_again_final_or_pending(self):
+        first = self.first_pass()
+        again = FakeApi()
+        self.two_advisories(again)
+        again.pulls[7] = pull(merged=False, state="closed")
+        again.add_ci(SHA, [{}])
+        again.set_previous_ledger(first.rows)
+        second = self.run_outcomes(again)
+        self.assertEqual(second.code, 0)
+        self.assertEqual(advisory_reads(again, [501]), [], "the final row's run was read again")
+        self.assertEqual(advisory_reads(again, [502]), [], "the pending row's run was read again")
+        self.assertEqual(second.ledger_text, first.ledger_text)
+
+    def test_a_final_row_from_the_previous_ledger_stays_unchanged_and_its_advisory_run_is_not_read(self):
+        kept = ledger_row(7, SHA, status="final", advisory_run_id=501, pr_failures=["Zed"], skipped=["Zed"], selected=[ALPHA],
+                          false_negatives=[fn("Zed")])
+        api = self.scenario(run_id=501)  # the same advisory run, whose advice says something else
+        api.set_previous_ledger([kept])
+        result = self.run_outcomes(api)
+        self.assertEqual(result.rows, [kept])
+        self.assertEqual(advisory_reads(api, [501]), [])
+
+    def test_a_pending_row_whose_run_is_in_the_ledger_is_still_evaluated_without_reading_its_advice_again(self):
+        row = ledger_row(7, SHA, status="pending", advisory_run_id=501, skipped=[BETA], selected=[ALPHA])
+        api = self.scenario(run_id=501)
+        api.pulls[7] = pull(merged=False, state="closed")
+        api.add_ci(SHA, [{2: ("failure", [BETA])}])
+        api.set_previous_ledger([row])
+        result = self.run_outcomes(api)
+        self.assertEqual(advisory_reads(api, [501]), [])
+        self.assertEqual(result.row(7)["status"], "final")
+        self.assertEqual(result.row(7)["false_negatives"], [fn(BETA)])
+
+    def test_a_new_advisory_run_is_still_read_beside_runs_the_ledger_already_has(self):
+        known = ledger_row(7, SHA, status="final", advisory_run_id=501)
+        api = FakeApi()
+        api.add_advisory(501, advice(pr=7, head_sha=SHA), head_sha=SHA)
+        api.add_advisory(502, advice(pr=8, head_sha=SHA_2, selected=(ALPHA,), skipped=(GAMMA,)), head_sha=SHA_2)
+        api.set_previous_ledger([known])
+        result = self.run_outcomes(api)
+        self.assertEqual(advisory_reads(api, [501]), [])
+        self.assertGreater(len(advisory_reads(api, [502])), 0, "a run the ledger has never seen must be read")
+        self.assertEqual(result.row(7), known)
+        self.assertEqual(result.row(8, SHA_2)["advisory_run_id"], 502)
+        self.assertEqual(result.row(8, SHA_2)["skipped"], [GAMMA])
+        self.assertEqual(result.row(8, SHA_2)["selected"], [ALPHA])
+
+    def test_a_newer_advisory_run_of_a_pending_head_replaces_its_row(self):
+        old = ledger_row(7, SHA, status="pending", advisory_run_id=501, skipped=[BETA], selected=[ALPHA])
+        api = FakeApi()
+        api.add_advisory(502, advice(pr=7, head_sha=SHA, selected=(ALPHA,), skipped=(GAMMA,)), head_sha=SHA)
+        api.set_previous_ledger([old])
+        row = self.run_outcomes(api).row(7)
+        self.assertEqual(row["advisory_run_id"], 502)
+        self.assertEqual(row["skipped"], [GAMMA])
+
+
+class EvaluationCapTests(OutcomesCase):
+    def five_pending_with_ci(self):
+        """Five advisory runs (PR 1 the oldest), each with complete clean CI on a closed PR, except PR 5 whose CI fails."""
+        api = FakeApi()
+        for n in range(1, 6):
+            sha = head_of(n)
+            api.add_advisory(500 + n, advice(pr=n, head_sha=sha), head_sha=sha, created="2026-12-1%dT10:00:00Z" % n)
+            api.pulls[n] = pull(merged=False, state="closed", head=sha)
+            api.add_ci(sha, [{2: ("failure", [BETA])}] if n == 5 else [{}])
+        return api
+
+    def test_at_most_max_evaluations_rows_are_evaluated_oldest_first_and_the_backlog_is_reported(self):
+        api = self.five_pending_with_ci()
+        result = self.run_outcomes(api, extra=["--max-evaluations", "2"])
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(len(result.rows), 5)
+        self.assertEqual(len(ci_listings(api)), 2, ci_listings(api))
+        self.assertEqual(len(pull_reads(api)), 2, pull_reads(api))
+        self.assertEqual(
+            {r["pr"]: r["status"] for r in result.rows},
+            {1: "final", 2: "final", 3: "pending", 4: "pending", 5: "pending"},
+        )
+        self.assertIn("backlog: 3 rows not evaluated", result.summary)
+
+    def test_a_row_beyond_the_cap_is_written_pending_with_empty_outcomes_even_if_its_ci_would_fail(self):
+        api = self.five_pending_with_ci()
+        row = self.run_outcomes(api, extra=["--max-evaluations", "2"]).row(5, head_of(5))
+        self.assertEqual(row["status"], "pending")
+        for key in ("pr_failures", "post_merge_failures", "flaky", "false_negatives"):
+            self.assertEqual(row[key], [], key)
+
+    def test_the_cap_never_loses_a_row_of_the_previous_ledger_and_keeps_the_state_of_the_ones_it_skips(self):
+        rows = pending_ledger(2, pr_failures=[BETA], false_negatives=[fn(BETA)])
+        api = FakeApi()
+        for n in (1, 2):
+            api.pulls[n] = pull(merged=False, state="closed", head=head_of(n))
+            api.add_ci(head_of(n), [{}])
+        api.set_previous_ledger(rows)
+        result = self.run_outcomes(api, extra=["--max-evaluations", "1"])
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(result.row(1, head_of(1))["status"], "final")
+        self.assertEqual(result.row(1, head_of(1))["pr_failures"], [], "the oldest row was evaluated")
+        self.assertEqual(result.row(2, head_of(2)), rows[1], "the row beyond the cap keeps its previous state")
+        self.assertIn("backlog: 1 rows not evaluated", result.summary)
+
+    def test_rows_created_at_the_same_moment_are_evaluated_by_pr_number(self):
+        rows = [ledger_row(n, head_of(n), created="2026-12-10T10:00:00Z", status="pending") for n in (9, 3, 6, 4)]
+        api = FakeApi()
+        api.set_previous_ledger(rows)
+        self.run_outcomes(api, extra=["--max-evaluations", "2"])
+        asked = " ".join(ci_listings(api))
+        self.assertIn(head_of(3), asked)
+        self.assertIn(head_of(4), asked)
+        for n in (6, 9):
+            self.assertNotIn(head_of(n), asked)
+
+    def test_the_default_cap_is_one_hundred_and_fifty_rows(self):
+        api = FakeApi()
+        api.set_previous_ledger(pending_ledger(151))
+        result = self.run_outcomes(api)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(len(result.rows), 151)
+        self.assertEqual(len(ci_listings(api)), 150)
+        self.assertNotIn(head_of(151), " ".join(ci_listings(api)), "the newest row waits")
+        self.assertIn("backlog: 1 rows not evaluated", result.summary)
+
+    def test_no_backlog_is_reported_when_every_row_was_evaluated(self):
+        api = self.five_pending_with_ci()
+        result = self.run_outcomes(api)
+        self.assertEqual(len(ci_listings(api)), 5)
+        self.assertNotIn("backlog", result.summary)
+        self.assertNotIn("stopped early", result.summary)
+
+
+class RateLimitFloorTests(OutcomesCase):
+    def many_advisories(self, api, count=6):
+        for n in range(1, count + 1):
+            sha = head_of(n)
+            api.add_advisory(500 + n, advice(pr=n, head_sha=sha), head_sha=sha, created="2026-12-1%dT10:00:00Z" % n)
+            api.pulls[n] = pull(merged=False, state="closed", head=sha)
+            api.add_ci(sha, [{}])
+        return api
+
+    def test_the_job_stops_reading_advice_under_the_floor_keeps_what_it_has_and_exits_zero(self):
+        baseline = self.many_advisories(FakeApi())
+        full = self.run_outcomes(baseline)
+        self.assertEqual(len(full.rows), 6)
+
+        floor = 50
+        api = self.many_advisories(FakeApi(rate_remaining=floor + 4))
+        result = self.run_outcomes(api, extra=["--rate-floor", str(floor)])
+        self.assertEqual(result.code, 0, result.err)
+        self.assertLess(len(api.paths), len(baseline.paths), "the floor must stop the job part-way")
+        self.assertGreater(len(result.rows), 0, "the rows read before the floor are written")
+        self.assertLess(len(result.rows), 6, "unread runs produce no row this time")
+        self.assertIn("stopped early: API rate limit", result.summary)
+        self.assertTrue(all(r["status"] == "pending" for r in result.rows), "nothing is evaluated under the floor")
+
+    def test_the_job_stops_evaluating_rows_under_the_floor_and_keeps_the_others_as_they_were(self):
+        rows = pending_ledger(8)
+        floor = 50
+
+        def build(remaining):
+            api = FakeApi(rate_remaining=remaining)
+            for n in range(1, 9):
+                api.pulls[n] = pull(merged=False, state="closed", head=head_of(n))
+                api.add_ci(head_of(n), [{}])
+            api.set_previous_ledger(rows)
+            return api
+
+        full_api = build(None)
+        self.run_outcomes(full_api)
+        self.assertEqual(len(ci_listings(full_api)), 8)
+
+        api = build(floor + 7)
+        result = self.run_outcomes(api, extra=["--rate-floor", str(floor)])
+        self.assertEqual(result.code, 0, result.err)
+        evaluated = [r for r in result.rows if r["status"] == "final"]
+        self.assertTrue(0 < len(evaluated) < 8, [r["pr"] for r in evaluated])
+        self.assertEqual(len(ci_listings(api)), len(evaluated))
+        self.assertEqual(len(result.rows), 8, "every row is kept")
+        for row in result.rows:
+            if row["status"] != "final":
+                self.assertEqual(row, rows[row["pr"] - 1], "an unevaluated row is kept as it was")
+        self.assertIn("stopped early: API rate limit", result.summary)
+
+    def test_with_an_unknown_rate_limit_nothing_stops_the_job(self):
+        api = self.many_advisories(FakeApi())
+        self.assertIsNone(api.rate_remaining)
+        result = self.run_outcomes(api, extra=["--rate-floor", "1000000"])
+        self.assertEqual(len(result.rows), 6)
+        self.assertTrue(all(r["status"] == "final" for r in result.rows))
+        self.assertNotIn("stopped early", result.summary)
+
+    def test_a_rate_limit_above_the_floor_does_not_stop_the_job(self):
+        api = self.many_advisories(FakeApi(rate_remaining=10000))
+        result = self.run_outcomes(api, extra=["--rate-floor", "50"])
+        self.assertEqual(len(result.rows), 6)
+        self.assertTrue(all(r["status"] == "final" for r in result.rows))
+        self.assertNotIn("stopped early", result.summary)
+
+    def test_the_default_floor_is_three_hundred(self):
+        rows = pending_ledger(3)
+        stopped = FakeApi()
+        stopped.set_previous_ledger(rows)
+        stopped.rate_remaining = 299  # one under the default floor, whatever the earlier calls cost
+        result = self.run_outcomes(stopped)
+        self.assertEqual(result.code, 0, result.err)
+        self.assertEqual(ci_listings(stopped), [])
+        self.assertEqual(result.rows, rows)
+        self.assertIn("stopped early: API rate limit", result.summary)
+
+        fine = FakeApi(rate_remaining=5000)
+        fine.set_previous_ledger(rows)
+        self.run_outcomes(fine)
+        self.assertEqual(len(ci_listings(fine)), 3)
+
+    def test_the_options_are_documented_in_the_help_text(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            tso().main(["--help"])
+        text = out.getvalue()
+        self.assertIn("--max-evaluations", text)
+        self.assertIn("--rate-floor", text)
+
+
+# ---------------------------------------------------------------------------
+# The API client reports the rate limit it was last told
+# ---------------------------------------------------------------------------
+
+class FakeHeaders:
+    """What `.headers` of an HTTP response offers: a case-insensitive `get`."""
+
+    def __init__(self, values):
+        self._values = {k.lower(): v for k, v in values.items()}
+
+    def get(self, name, default=None):
+        return self._values.get(name.lower(), default)
+
+
+class FakeResponse:
+    def __init__(self, body, headers):
+        self._body = body
+        self.headers = FakeHeaders(headers)
+
+    def read(self, amount=-1):
+        return self._body if amount is None or amount < 0 else self._body[:amount]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FakeOpener:
+    def __init__(self, *responses):
+        self._responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        return self._responses.pop(0)
+
+
+class GitHubApiRateLimitTests(unittest.TestCase):
+    def api(self, *responses):
+        api = tso().ts.GitHubApi("token")
+        api._opener = FakeOpener(*responses)
+        return api
+
+    @staticmethod
+    def reply(remaining=None, body=b"{}"):
+        headers = {} if remaining is None else {"X-RateLimit-Remaining": remaining}
+        return FakeResponse(body, headers)
+
+    def test_the_remaining_budget_is_unknown_before_the_first_call(self):
+        self.assertIsNone(self.api().rate_remaining)
+
+    def test_a_json_call_records_the_remaining_budget_as_an_integer(self):
+        api = self.api(self.reply("4321", b'{"a": 1}'))
+        self.assertEqual(api.json("/x"), {"a": 1})
+        self.assertEqual(api.rate_remaining, 4321)
+        self.assertIs(type(api.rate_remaining), int)
+
+    def test_a_download_records_the_remaining_budget_too(self):
+        api = self.api(self.reply("17", b"zip bytes"))
+        self.assertEqual(api.download("/y", 1024), b"zip bytes")
+        self.assertEqual(api.rate_remaining, 17)
+
+    def test_the_latest_response_wins(self):
+        api = self.api(self.reply("100"), self.reply("99"))
+        api.json("/x")
+        api.json("/x")
+        self.assertEqual(api.rate_remaining, 99)
+
+    def test_zero_is_a_real_value(self):
+        api = self.api(self.reply("5"), self.reply("0"))
+        api.json("/x")
+        api.json("/x")
+        self.assertEqual(api.rate_remaining, 0)
+
+    def test_a_missing_or_malformed_header_keeps_the_previous_value(self):
+        for name, headers in [("missing", None), ("not a number", "soon"), ("empty", ""), ("a float", "12.5")]:
+            with self.subTest(name):
+                api = self.api(self.reply("250"), self.reply(headers))
+                api.json("/x")
+                api.json("/x")
+                self.assertEqual(api.rate_remaining, 250)
+
+    def test_a_missing_header_leaves_an_unknown_budget_unknown(self):
+        api = self.api(self.reply(None))
+        api.json("/x")
+        self.assertIsNone(api.rate_remaining)
+
+
+# ---------------------------------------------------------------------------
 # The summary and the warnings
 # ---------------------------------------------------------------------------
 
@@ -729,6 +1227,14 @@ class SummaryTests(OutcomesCase):
         self.assertTrue(all(any(c.lstrip("#") == "7" for c in row) for row in mine), mine)
         self.assertTrue(any("post-merge" in row for row in mine), mine)
         self.assertTrue(any("pr" in row for row in mine), mine)
+
+    def test_the_table_says_whether_the_map_knew_each_class(self):
+        api = self.scenario()
+        api.add_ci(SHA, [{2: ("failure", [BETA, NEW_CLASS])}])
+        cells = self.run_outcomes(api).table_cells()
+        self.assertIn(["PR", "class", "when", "in map"], cells)
+        self.assertIn(["#7", BETA, "pr", "yes"], cells)
+        self.assertIn(["#7", NEW_CLASS, "pr", "no"], cells)
 
     def test_the_summary_is_appended_to_not_replaced(self):
         api = self.scenario()
@@ -851,6 +1357,49 @@ class HostileArtifactTests(OutcomesCase):
         self.assertNotIn(HOSTILE, result.ledger_text)
         self.assertNotIn(HOSTILE, result.out)
         self.assertEqual([fn["class"] for fn in result.row(7)["false_negatives"]], [BETA])
+
+
+# ---------------------------------------------------------------------------
+# The ledger row is data too
+# ---------------------------------------------------------------------------
+
+class LedgerRowSchemaTests(unittest.TestCase):
+    def good(self, **over):
+        return ledger_row(7, SHA, **over)
+
+    def test_a_row_records_which_classes_the_advice_selected(self):
+        self.assertIn("selected", tso().ROW_KEYS)
+        self.assertEqual(tso().validate_row(self.good(selected=[ALPHA, GAMMA]))["selected"], [ALPHA, GAMMA])
+
+    def test_a_row_with_an_unmapped_false_negative_is_valid(self):
+        row = self.good(false_negatives=[fn(NEW_CLASS, "post-merge", True), fn(BETA)])
+        self.assertEqual(tso().validate_row(row)["false_negatives"], [fn(NEW_CLASS, "post-merge", True), fn(BETA)])
+
+    def test_a_malformed_row_is_rejected(self):
+        def without(key):
+            row = self.good()
+            del row[key]
+            return row
+
+        cases = [
+            ("no selected", without("selected")),
+            ("selected that is not a list", self.good(selected=ALPHA)),
+            ("selected with a null", self.good(selected=None)),
+            ("selected with a hostile name", self.good(selected=[HOSTILE])),
+            ("selected with a non-string name", self.good(selected=[7])),
+            ("an old-shape false negative without unmapped", self.good(false_negatives=[{"class": BETA, "when": "pr"}])),
+            ("unmapped as a string", self.good(false_negatives=[fn(BETA, "pr", "no")])),
+            ("unmapped as an integer", self.good(false_negatives=[fn(BETA, "pr", 1)])),
+            ("unmapped as null", self.good(false_negatives=[fn(BETA, "pr", None)])),
+            ("an extra key in a false negative", self.good(false_negatives=[dict(fn(BETA), extra=True)])),
+            ("an unknown moment", self.good(false_negatives=[fn(BETA, "later")])),
+            ("a hostile class in a false negative", self.good(false_negatives=[fn(HOSTILE)])),
+            ("an extra row key", self.good(extra=1)),
+        ]
+        for name, row in cases:
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    tso().validate_row(row)
 
 
 # ---------------------------------------------------------------------------
