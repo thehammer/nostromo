@@ -36,7 +36,7 @@ use nostromo::data::perri_curation::{
 use nostromo::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
     apply_queue_op, render_with_suppression, republished_snapshot, PerriQueueNativeSource,
-    QueueCaches, API_BASE_OVERRIDE,
+    QueueCaches, API_BASE_OVERRIDE, MAX_READ_BACKOFF_POLLS,
 };
 use nostromo::data::perri_suppress::SuppressStore;
 
@@ -1902,7 +1902,9 @@ const NEW_HEAD: ManualVerdict = ManualVerdict::Cleared(AuditEvent::Resurfaced, A
 const APPLIES: ManualVerdict = ManualVerdict::Applies;
 const IN_DOUBT: ManualVerdict = ManualVerdict::InDoubt;
 
-/// What a quiet PR reports: nothing happened but the head.
+/// What a quiet PR reports: nothing happened but the head.  The timeline read
+/// is current, so `updated_at` (set well before any state in these tests) does
+/// not matter until a test makes the read stale.
 fn quiet_facts(head: &str) -> ResurfaceFacts<'_> {
     ResurfaceFacts {
         now: ts(START),
@@ -1911,6 +1913,7 @@ fn quiet_facts(head: &str) -> ResurfaceFacts<'_> {
         mentions: &[],
         requests_fresh: true,
         listed_requested: false,
+        updated_at: Some(ts(START) - Span::hours(3)),
         target_version: None,
     }
 }
@@ -1947,12 +1950,16 @@ fn with_nothing_else_going_on_the_stored_and_current_heads_alone_decide_the_verd
         // A hold survives any head.
         (ManualState::Held, true, [APPLIES; 6]),
         (ManualState::Held, false, [APPLIES; 6]),
-        // "Shown by hand" is cleared by a new head, but is never in doubt: it
-        // only ever lifts a row, so an unknown head costs nothing.
+        // "Shown by hand" is cleared by a known head that differs from a known
+        // stored one, and is never in doubt: it only ever lifts a row, so an
+        // unknown head costs nothing.  An empty stored head is not a change for
+        // it (clearing on a guess would hide the row again): the daemon stores
+        // the head into the state once it can read it, so a later, different
+        // head clears it.
         (
             ManualState::ShownByHand,
             true,
-            [APPLIES, NEW_HEAD, NEW_HEAD, APPLIES, APPLIES, NEW_HEAD],
+            [APPLIES, APPLIES, APPLIES, APPLIES, APPLIES, NEW_HEAD],
         ),
         (ManualState::ShownByHand, false, [APPLIES; 6]),
     ];
@@ -2023,12 +2030,45 @@ fn a_mention_after_the_state_clears_a_defer_an_ignore_and_a_hold_and_nothing_els
         Mention::TimeUnreadable,
     ];
     // (what the daemon knows, the PR's head now, the timeline read is fresh,
-    // the review-requested search lists the PR)
+    // the review-requested search lists the PR, the PR's `updated_at` as an
+    // offset from `set_at`: `None` is unknown)
     let worlds = [
-        ("head known and unchanged, fresh read", "sha-1", true, false),
-        ("stale read, PR not listed", "sha-1", false, false),
-        ("stale read, PR listed as requested", "sha-1", false, true),
-        ("head unreadable", "", true, false),
+        (
+            "head known and unchanged, fresh read",
+            "sha-1",
+            true,
+            false,
+            None,
+        ),
+        (
+            "stale read, PR not listed, changed after the state was set",
+            "sha-1",
+            false,
+            false,
+            Some(Span::hours(1)),
+        ),
+        (
+            "stale read, PR not listed, when it changed unknown",
+            "sha-1",
+            false,
+            false,
+            None,
+        ),
+        (
+            "stale read, PR not listed, nothing touched it since the state was set",
+            "sha-1",
+            false,
+            false,
+            Some(-Span::minutes(10)),
+        ),
+        (
+            "stale read, PR listed as requested",
+            "sha-1",
+            false,
+            true,
+            Some(-Span::minutes(10)),
+        ),
+        ("head unreadable", "", true, false, None),
     ];
     for state in [
         ManualState::Deferred,
@@ -2036,10 +2076,11 @@ fn a_mention_after_the_state_clears_a_defer_an_ignore_and_a_hold_and_nothing_els
         ManualState::Held,
         ManualState::ShownByHand,
     ] {
-        for (world, head, fresh, listed) in worlds {
+        for (world, head, fresh, listed, updated) in worlds {
             for mention in mentions {
                 let entry = manual_entry(state, "sha-1", true);
                 let mentions = mention.at(entry.set_at);
+                let updated_at = updated.map(|d| entry.set_at + d);
                 let got = judge_manual(
                     &entry,
                     &ResurfaceFacts {
@@ -2049,15 +2090,18 @@ fn a_mention_after_the_state_clears_a_defer_an_ignore_and_a_hold_and_nothing_els
                         mentions: &mentions,
                         requests_fresh: fresh,
                         listed_requested: listed,
+                        updated_at,
                         target_version: None,
                     },
                 );
                 // What is in doubt when no mention clears the state: an
                 // unreadable mention time, a stale read of a PR the search
-                // lists, and, for a state that comes back on a new head, a head
-                // that cannot be read.
+                // lists or that changed after the state was set (or whose
+                // change time is unknown), and, for a state that comes back on
+                // a new head, a head that cannot be read.
+                let changed_since = updated.is_none_or(|d| d > -Span::minutes(2));
                 let in_doubt = matches!(mention, Mention::TimeUnreadable)
-                    || (!fresh && listed)
+                    || (!fresh && (listed || changed_since))
                     || (head.is_empty() && state != ManualState::Held);
                 let want = if state == ManualState::ShownByHand {
                     // It only ever lifts a row: a mention neither clears it
@@ -2096,6 +2140,123 @@ fn a_mention_is_measured_from_the_earlier_of_set_at_and_now() {
             },
         );
         assert_eq!(got, want, "mention at {mention}");
+    }
+}
+
+// ── Perri round 2: a read that is not current, a table ───────────────────────
+
+const REREQUESTED: ManualVerdict =
+    ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::Rerequested);
+
+const EVERY_STATE: [ManualState; 4] = [
+    ManualState::Deferred,
+    ManualState::Ignored,
+    ManualState::Held,
+    ManualState::ShownByHand,
+];
+
+#[test]
+fn a_timeline_read_that_is_not_current_shows_a_defer_an_ignore_and_a_hold_unless_nothing_touched_the_pr_since_the_state_was_set(
+) {
+    // The PR's `updated_at` against `set_at` (START - 1h; now is START).
+    let updated = [
+        ("unknown", None),
+        ("10 minutes before set_at", Some(-Span::minutes(10))),
+        ("exactly 2 minutes before set_at", Some(-Span::minutes(2))),
+        ("1 minute before set_at", Some(-Span::minutes(1))),
+        ("at set_at", Some(Span::zero())),
+        ("an hour after set_at", Some(Span::hours(1))),
+    ];
+    for state in EVERY_STATE {
+        let entry = manual_entry(state, "sha-1", true);
+        for fresh in [true, false] {
+            for listed in [false, true] {
+                for (when, offset) in updated {
+                    let got = judge_manual(
+                        &entry,
+                        &ResurfaceFacts {
+                            requests_fresh: fresh,
+                            listed_requested: listed,
+                            updated_at: offset.map(|d| entry.set_at + d),
+                            ..quiet_facts("sha-1")
+                        },
+                    );
+                    // Something may have happened since the state was set that
+                    // a stale read has not seen: the search says so, or the PR
+                    // changed after it (the 2-minute margin included), or when
+                    // it changed is unknown.
+                    let touched = offset.is_none_or(|d| d > -Span::minutes(2));
+                    let want = if state != ManualState::ShownByHand && !fresh && (listed || touched)
+                    {
+                        IN_DOUBT
+                    } else {
+                        APPLIES
+                    };
+                    assert_eq!(
+                        got, want,
+                        "{state:?}, fresh read: {fresh}, search lists it: {listed}, updated_at {when}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stale_read_is_measured_from_the_earlier_of_set_at_and_now() {
+    // The state says it was set an hour from now (a clock that ran ahead): a
+    // change is judged against now, so one a minute ago counts and one ten
+    // minutes ago does not.
+    let mut entry = manual_entry(ManualState::Ignored, "sha-1", true);
+    entry.set_at = ts(START) + Span::hours(1);
+    for (updated_at, want) in [
+        (ts(START) - Span::minutes(1), IN_DOUBT),
+        (ts(START) - Span::minutes(10), APPLIES),
+    ] {
+        let got = judge_manual(
+            &entry,
+            &ResurfaceFacts {
+                requests_fresh: false,
+                updated_at: Some(updated_at),
+                ..quiet_facts("sha-1")
+            },
+        );
+        assert_eq!(got, want, "updated_at {updated_at}");
+    }
+}
+
+#[test]
+fn a_review_request_whose_time_cannot_be_read_shows_a_defer_an_ignore_and_a_hold_and_a_known_later_one_clears_any_state(
+) {
+    for state in EVERY_STATE {
+        let entry = manual_entry(state, "sha-1", true);
+        let hides = state != ManualState::ShownByHand;
+        let judged = |requests: &[Option<DateTime<Utc>>]| {
+            judge_manual(
+                &entry,
+                &ResurfaceFacts {
+                    requests,
+                    ..quiet_facts("sha-1")
+                },
+            )
+        };
+        let old = Some(entry.set_at - Span::minutes(10));
+        let after = Some(entry.set_at + Span::minutes(1));
+
+        // "Shown by hand" only ever lifts a row: nothing to be in doubt about.
+        let doubt = if hides { IN_DOUBT } else { APPLIES };
+        assert_eq!(judged(&[None]), doubt, "{state:?}: only an unreadable time");
+        assert_eq!(
+            judged(&[old, None]),
+            doubt,
+            "{state:?}: an old request does not settle an unreadable one"
+        );
+        // A request with a known time after the state clears whichever state,
+        // an unreadable one beside it or not.
+        assert_eq!(judged(&[after]), REREQUESTED, "{state:?}");
+        assert_eq!(judged(&[None, after]), REREQUESTED, "{state:?}");
+        // A known old request alone is nothing.
+        assert_eq!(judged(&[old]), APPLIES, "{state:?}");
     }
 }
 
@@ -2279,15 +2440,143 @@ async fn a_failed_timeline_read_on_a_pr_the_search_lists_as_requested_shows_it_a
 }
 
 #[tokio::test]
-async fn a_failed_timeline_read_on_a_pr_the_search_does_not_list_as_requested_keeps_it_hidden() {
+async fn a_failed_timeline_read_on_a_pr_that_changed_after_the_state_was_set_shows_it_even_when_the_search_does_not_list_it_and_keeps_the_ignore(
+) {
     let mut h = Harness::new().await;
     h.poll().await;
     h.ok(ignore(B, "not mine", None));
 
+    // B moves and its timeline cannot be read: a request or a mention may be
+    // hiding behind the failure, listed or not.
     h.world.touch("B");
     h.world.activity_fail.insert(B);
     let r = h.poll().await;
-    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+    assert!(r.visible("B"), "in doubt, so on the screen");
+    assert!(
+        h.caches.manual.store.get(REPO, B).is_some(),
+        "shown, but the ignore is kept"
+    );
+    assert!(
+        h.history(B)
+            .iter()
+            .all(|e| e.event != AuditEvent::Resurfaced),
+        "nothing resurfaced on a guess"
+    );
+}
+
+#[tokio::test]
+async fn a_timeline_that_was_never_read_on_a_pr_nothing_touched_since_the_state_was_set_keeps_it_hidden(
+) {
+    // The read fails from the first poll, so the facts are missing (not
+    // current), but B's `updated_at` (09:00) is long before the state (10:00):
+    // nothing can have happened since, so hiding it is on purpose.
+    for (what, op, group) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.world.activity_fail.insert(B);
+        h.poll().await;
+        h.ok(op);
+
+        for n in 1..=3 {
+            let r = h.poll().await;
+            assert_eq!(r.placed("B").map(|p| p.0), Some(group), "{what}, poll {n}");
+            assert!(!r.visible("B"), "{what}, poll {n}");
+            assert!(h.caches.manual.store.get(REPO, B).is_some(), "{what}");
+        }
+    }
+}
+
+// ── Perri round 2: a state never hides what a failed read may have missed ────
+
+/// Perri's sequence: the state is set, the operator is mentioned (the PR's
+/// `updated_at` moves) and the PR's timeline cannot be read.  The row must be
+/// on the screen on every poll from then on, through the read's back-off, until
+/// the mention is seen and clears the state.
+#[tokio::test]
+async fn a_mention_behind_a_failed_timeline_read_never_leaves_the_row_hidden_and_clears_the_state_once_the_read_lands(
+) {
+    for (what, op, group) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(group), "{what}");
+        assert!(!r.visible("B"), "{what}: hidden before the mention");
+
+        h.world.push_timeline("B", mention_of(ME, AFTER_SET));
+        h.world.activity_fail.insert(B);
+        for n in 1..=6 {
+            let r = h.poll().await;
+            assert!(r.visible("B"), "{what}: failing read, poll {n}");
+            assert_eq!(
+                r.placed("B").map(|p| p.0),
+                Some(NeedsYou),
+                "{what}: failing read, poll {n}"
+            );
+            assert!(
+                h.caches.manual.store.get(REPO, B).is_some(),
+                "{what}: the state is kept, poll {n}"
+            );
+            assert!(
+                h.history(B)
+                    .iter()
+                    .all(|e| e.event != AuditEvent::Resurfaced),
+                "{what}: nothing is cleared on a guess, poll {n}"
+            );
+        }
+
+        // The read heals.  It may be several polls before it is tried again
+        // (the back-off); the row stays on the screen on every one of them.
+        h.world.activity_fail.remove(&B);
+        let mut cleared_on = None;
+        for n in 1..=(MAX_READ_BACKOFF_POLLS + 2) {
+            let r = h.poll().await;
+            assert!(r.visible("B"), "{what}: healed, poll {n}");
+            assert_eq!(
+                r.placed("B").map(|p| p.0),
+                Some(NeedsYou),
+                "{what}: healed, poll {n}"
+            );
+            if h.caches.manual.store.get(REPO, B).is_none() {
+                cleared_on = Some(n);
+                break;
+            }
+        }
+        assert!(
+            cleared_on.is_some(),
+            "{what}: the mention is seen once the read lands, and clears the state"
+        );
+        let newest = &h.history(B)[0];
+        assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+        assert_eq!(newest.cause, Some(AuditCause::MentionedYou), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_timeline_read_that_keeps_failing_on_a_pr_that_changed_never_hides_the_row() {
+    for (what, op, _) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        h.poll().await;
+
+        h.world.push_timeline("B", mention_of(ME, AFTER_SET));
+        h.world.activity_fail.insert(B);
+        for n in 1..=20 {
+            let r = h.poll().await;
+            assert!(r.visible("B"), "{what}: poll {n}");
+            assert!(
+                h.caches.manual.store.get(REPO, B).is_some(),
+                "{what}: kept, poll {n}"
+            );
+        }
+        assert!(
+            h.history(B)
+                .iter()
+                .all(|e| e.event != AuditEvent::Resurfaced),
+            "{what}"
+        );
+    }
 }
 
 // ── Perri round 1: test gaps, the defaults ───────────────────────────────────
@@ -2527,11 +2816,19 @@ struct Case {
     held_tv: Option<&'static str>,
     /// The target version a bump moves to now, when readable.
     now_tv: Option<&'static str>,
+    /// The PR's `updated_at`, as an offset from `set_at`; `None` when it is
+    /// unknown.  When known, [`Case::updated_at`] never puts it before a
+    /// request or a mention that happened: GitHub moves it on every event.
+    updated: Option<Span>,
+    /// When the timeline read is stale (`!fresh`), it did not see the request
+    /// or the mention: both are withheld from `judge_manual`.  When it is
+    /// fresh, both are always passed.
+    stale_misses_events: bool,
 }
 
 /// How many values each dimension of [`Case`] takes, in the order
 /// [`case_at`] reads them.
-const DIMENSIONS: [usize; 12] = [3, 2, 2, 3, 6, 4, 5, 2, 2, 2, 3, 6];
+const DIMENSIONS: [usize; 14] = [3, 2, 2, 3, 6, 4, 5, 2, 2, 2, 3, 6, 4, 2];
 
 fn case_at(mut i: usize) -> Case {
     let mut pick = |n: usize| {
@@ -2580,6 +2877,13 @@ fn case_at(mut i: usize) -> Case {
         Some(Some(Span::minutes(1))),
         Some(None),
     ][pick(6)];
+    let updated = [
+        None,
+        Some(-Span::minutes(10)),
+        Some(-Span::minutes(1)),
+        Some(Span::hours(1)),
+    ][pick(4)];
+    let stale_misses_events = [false, true][pick(2)];
     Case {
         state,
         ron,
@@ -2593,6 +2897,8 @@ fn case_at(mut i: usize) -> Case {
         listed,
         held_tv,
         now_tv,
+        updated,
+        stale_misses_events,
     }
 }
 
@@ -2628,6 +2934,42 @@ impl Case {
         self.set_at_time().min(Case::now()) - Span::minutes(2)
     }
 
+    /// The PR's `updated_at` as the daemon sees it: unknown, or the later of
+    /// the offset and any request or mention that happened (GitHub moves
+    /// `updated_at` on each of them), so the facts are never impossible.  A
+    /// mention whose time cannot be read adds nothing: it happened no later
+    /// than `updated_at`.
+    fn updated_at(&self) -> Option<DateTime<Utc>> {
+        let base = self.set_at_time() + self.updated?;
+        let latest_event = self
+            .request_time()
+            .into_iter()
+            .chain(self.mentions().into_iter().flatten())
+            .max();
+        Some(latest_event.map_or(base, |t| t.max(base)))
+    }
+
+    /// The read is stale and did not see the request nor the mention.
+    fn read_misses_events(&self) -> bool {
+        !self.fresh && self.stale_misses_events
+    }
+
+    /// The requests `judge_manual` is told about.
+    fn visible_requests(&self) -> Vec<Option<DateTime<Utc>>> {
+        if self.read_misses_events() {
+            return Vec::new();
+        }
+        self.request_time().into_iter().map(Some).collect()
+    }
+
+    /// The mentions `judge_manual` is told about.
+    fn visible_mentions(&self) -> Vec<Option<DateTime<Utc>>> {
+        if self.read_misses_events() {
+            return Vec::new();
+        }
+        self.mentions()
+    }
+
     fn mention_counts(&self) -> bool {
         self.mentions()
             .iter()
@@ -2648,8 +2990,8 @@ impl Case {
         entry.set_at = self.set_at_time();
         entry.until = self.until_time();
         entry.target_version = self.held_tv.map(str::to_owned);
-        let requests: Vec<DateTime<Utc>> = self.request_time().into_iter().collect();
-        let mentions = self.mentions();
+        let requests = self.visible_requests();
+        let mentions = self.visible_mentions();
         judge_manual(
             &entry,
             &ResurfaceFacts {
@@ -2659,6 +3001,7 @@ impl Case {
                 mentions: &mentions,
                 requests_fresh: self.fresh,
                 listed_requested: self.listed,
+                updated_at: self.updated_at(),
                 target_version: self.now_tv,
             },
         )
@@ -2677,7 +3020,10 @@ fn reasons_to_show(c: &Case) -> Vec<&'static str> {
     if c.mention_counts() {
         why.push("a mention of me after the state was set");
     }
-    if c.mention == Some(None) {
+    // Only when `judge_manual` can see the mention: one that a stale read
+    // withheld happened no later than `updated_at`, so it is show-worthy only
+    // through the staleness reason below, not through its unreadable time.
+    if c.mention == Some(None) && !c.read_misses_events() {
         why.push("a mention whose time cannot be read");
     }
     if c.until_time().is_some_and(|u| u <= now) {
@@ -2691,6 +3037,11 @@ fn reasons_to_show(c: &Case) -> Vec<&'static str> {
     }
     if !c.fresh && c.listed {
         why.push("the timeline read is not current and the search lists the PR as requested");
+    }
+    if !c.fresh && c.updated_at().is_none_or(|at| at > c.request_horizon()) {
+        why.push(
+            "the timeline read is not current and the PR changed after the state was set (or when it changed is unknown)",
+        );
     }
     if c.state == ManualState::Held && c.held_tv.is_some() && c.held_tv != c.now_tv {
         why.push("a hold whose target version is unreadable or changed");
@@ -2728,8 +3079,11 @@ fn a_mention_older_than_the_state(c: &Case) -> bool {
         .any(|t| *t <= c.request_horizon())
 }
 
-fn a_stale_read_on_an_unlisted_pr(c: &Case) -> bool {
-    !c.fresh && !c.listed
+/// Nothing touched the PR since the state was set (its `updated_at` is not
+/// later than the horizon: `set_at` minus the 2-minute margin), so a stale read
+/// cannot have missed anything, and the search does not list it as requested.
+fn a_stale_read_on_an_untouched_unlisted_pr(c: &Case) -> bool {
+    !c.fresh && !c.listed && c.updated_at().is_some_and(|at| at <= c.request_horizon())
 }
 
 fn a_set_at_ahead_of_the_clock_within_the_cap(c: &Case) -> bool {
@@ -2769,8 +3123,8 @@ const HIDDEN_ON_PURPOSE: &[OnPurpose] = &[
         a_mention_older_than_the_state,
     ),
     (
-        "a failed or stale timeline read on a PR the review-requested search does not list",
-        a_stale_read_on_an_unlisted_pr,
+        "a stale timeline read on a PR nothing touched since the state was set (updated_at not later than set_at minus the 2-minute margin) and the review-requested search does not list",
+        a_stale_read_on_an_untouched_unlisted_pr,
     ),
     (
         "a set_at ahead of the clock by no more than 30 days",
@@ -2821,13 +3175,22 @@ fn digest_kinds(failures: &[String]) -> String {
 /// operator would want to see may stay hidden, and what stays hidden must be
 /// named in [`HIDDEN_ON_PURPOSE`].
 ///
+/// A read that is not current is enumerated with the PR's `updated_at` (never
+/// earlier than a request or a mention that happened) and with whether that
+/// read missed the request and the mention.  A PR that changed since the state
+/// was set, or whose change time is unknown, is shown on a stale read whether
+/// or not the search lists it; only a stale read on a PR nothing touched since
+/// the state was set, and the search does not list, may keep it hidden.
+///
 /// The enumeration cannot reach three cases, which the harness tests cover:
 /// - a corrupt or unreadable store: `an_unhidden_row_stays_shown_when_the_store_is_corrupted_and_the_import_is_offered_again`,
 ///   `the_import_marker_survives_a_corrupt_holds_file` and
 ///   `a_corrupt_store_with_no_marker_never_runs_the_import`;
 /// - a stale or failed fetch whose screen must still change: the stale-publish
 ///   tests (`a_defer_that_expires_during_an_outage_reaches_the_screen_still_marked_stale`
-///   and `an_unhide_during_an_outage_shows_the_row_and_keeps_the_snapshot_stale`);
+///   and `an_unhide_during_an_outage_shows_the_row_and_keeps_the_snapshot_stale`),
+///   and the read back-off across polls
+///   (`a_mention_behind_a_failed_timeline_read_never_leaves_the_row_hidden_and_clears_the_state_once_the_read_lands`);
 /// - a failed head read (the head is not merely changed but unreadable):
 ///   `a_row_whose_head_cannot_be_read_cannot_be_deferred_ignored_or_held_and_is_shown_when_its_head_moves`.
 #[test]
@@ -3079,4 +3442,265 @@ async fn an_author_reply_a_dismissal_or_ready_again_never_clears_a_manual_state(
             );
         }
     }
+}
+
+// ── Perri round 2: a time that cannot be read, in the timeline itself ────────
+
+#[tokio::test]
+async fn a_mention_or_a_review_request_with_no_time_in_the_timeline_shows_the_row_and_keeps_the_state(
+) {
+    let timeless = [
+        (
+            "mention",
+            json!({"__typename": "MentionedEvent", "actor": user(ME), "createdAt": null}),
+        ),
+        (
+            "review request",
+            json!({"__typename": "ReviewRequestedEvent", "createdAt": null,
+                   "requestedReviewer": {"__typename": "User", "login": ME}}),
+        ),
+    ];
+    for (event, node) in timeless {
+        for (what, op, group) in hiding_ops(B) {
+            let mut h = Harness::new().await;
+            h.poll().await;
+            h.ok(op);
+            let r = h.poll().await;
+            assert_eq!(r.placed("B").map(|p| p.0), Some(group), "{event}, {what}");
+            assert!(!r.visible("B"), "{event}, {what}: hidden before the event");
+
+            h.world.push_timeline("B", node.clone());
+            // Twice: the second poll has a current read and the same doubt.
+            for n in 1..=2 {
+                let r = h.poll().await;
+                assert!(
+                    r.visible("B"),
+                    "{event}, {what}: an event with no time is doubt, so shown (poll {n})"
+                );
+                assert!(
+                    h.caches.manual.store.get(REPO, B).is_some(),
+                    "{event}, {what}: the state is not cleared on a guess (poll {n})"
+                );
+                assert!(
+                    h.history(B)
+                        .iter()
+                        .all(|e| e.event != AuditEvent::Resurfaced),
+                    "{event}, {what} (poll {n})"
+                );
+            }
+        }
+    }
+}
+
+// ── Perri round 2: "show in Needs you" set while the head was unreadable ─────
+
+#[tokio::test]
+async fn a_row_shown_by_hand_while_its_head_was_unreadable_learns_the_head_silently_and_only_a_later_different_head_clears_it(
+) {
+    let mut h = Harness::new().await;
+    // The head read fails from the very first poll: a failure after a good
+    // read would be served from the last good body, and the head stay known.
+    h.world.pulls_fail.insert(W1);
+    let r = h.poll().await;
+    // The reviewed head comes from the timeline facts, so the rules still say
+    // it waits on its author.
+    assert_eq!(
+        r.placed("W1").map(|p| p.0),
+        Some(AwaitingAuthor),
+        "W1 waits on its author"
+    );
+
+    let (applied, r) = h.ok(unhide(W1));
+    assert!(applied.changed);
+    assert_eq!(applied.row_group, NeedsYou);
+    assert_eq!(r.placed("W1"), Some((NeedsYou, ShownByHand)));
+    assert!(r.visible("W1"));
+    let stored = h.caches.manual.store.get(REPO, W1).expect("stored");
+    assert_eq!(stored.state, ManualState::ShownByHand);
+    assert!(stored.head_sha.is_empty(), "set while the head was unknown");
+
+    // While the head cannot be read it stays shown: an empty stored head is
+    // not a change.
+    for n in 1..=3 {
+        let r = h.poll().await;
+        assert_eq!(
+            r.placed("W1"),
+            Some((NeedsYou, ShownByHand)),
+            "unreadable head, poll {n}"
+        );
+        assert!(r.visible("W1"), "unreadable head, poll {n}");
+        assert_eq!(
+            h.caches.manual.store.get(REPO, W1).map(|e| e.state),
+            Some(ManualState::ShownByHand),
+            "unreadable head, poll {n}"
+        );
+    }
+    let history_before = h.history(W1).len();
+    let audit_before = h.audit_lines().len();
+
+    // The head reads again, the same one as before: still shown, and the state
+    // now knows the head, with nothing audited for learning it.
+    h.world.pulls_fail.remove(&W1);
+    for n in 1..=3 {
+        let r = h.poll().await;
+        assert_eq!(
+            r.placed("W1"),
+            Some((NeedsYou, ShownByHand)),
+            "head readable again, poll {n}"
+        );
+        assert!(r.visible("W1"), "head readable again, poll {n}");
+    }
+    let stored = h.caches.manual.store.get(REPO, W1).expect("still stored");
+    assert_eq!(stored.state, ManualState::ShownByHand);
+    assert_eq!(stored.head_sha, "sha-w1", "the head is now in the state");
+    assert_eq!(h.history(W1).len(), history_before, "learning it is silent");
+    assert_eq!(h.audit_lines().len(), audit_before, "nothing written");
+    assert!(
+        h.history(W1)
+            .iter()
+            .all(|e| e.event != AuditEvent::Resurfaced),
+        "the first known head was not taken for a new one"
+    );
+
+    // A genuinely new head clears it, and says so.
+    push_new_head(&mut h, "W1", "sha-w1-next");
+    let r = h.poll().await;
+    assert_eq!(r.placed("W1"), Some((NeedsYou, NewCommits)));
+    assert!(h.caches.manual.store.get(REPO, W1).is_none());
+    let newest = &h.history(W1)[0];
+    assert_eq!(newest.event, AuditEvent::Resurfaced);
+    assert_eq!(newest.cause, Some(AuditCause::NewHead));
+}
+
+// ── Perri round 2: the import marker ─────────────────────────────────────────
+
+/// The import marker file, parsed, when it is on disk.
+fn marker_on_disk(h: &Harness) -> Option<Value> {
+    let text = std::fs::read_to_string(h.state_dir().join(IMPORT_MARKER_FILE)).ok()?;
+    Some(serde_json::from_str(&text).expect("the marker is JSON"))
+}
+
+/// The holds file as the first build wrote it: the import marker rides inside
+/// the file, next to the entries, and there is no marker file.
+fn write_holds_file_with_in_file_marker(h: &Harness, entries: &[HiddenEntry], imported: u32) {
+    std::fs::create_dir_all(h.state_dir()).unwrap();
+    let file = json!({
+        "entries": entries,
+        "import_done": {"at": rfc(ts(START) - Span::hours(2)), "imported": imported},
+    });
+    std::fs::write(
+        h.state_dir().join(HOLDS_FILE),
+        serde_json::to_vec(&file).unwrap(),
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(h.state_dir().join(IMPORT_MARKER_FILE));
+}
+
+#[tokio::test]
+async fn a_marker_an_earlier_build_kept_in_the_holds_file_gets_its_own_file_at_once_and_survives_later_saves(
+) {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    write_holds_file_with_in_file_marker(
+        &h,
+        &[manual_entry(ManualState::Ignored, "sha-b", true)],
+        1,
+    );
+    assert!(marker_on_disk(&h).is_none(), "no marker file yet");
+
+    restart(&mut h);
+    let done = h
+        .caches
+        .manual
+        .store
+        .import_done()
+        .expect("the old marker is read");
+    assert_eq!(done.imported, 1);
+    assert!(
+        h.caches.manual.store.get(REPO, B).is_some(),
+        "the entry loaded too"
+    );
+    let marker = marker_on_disk(&h).expect("the marker file is written at load");
+    assert_eq!(marker["imported"], 1);
+
+    // Saving the holds file must not take the marker with it.
+    let (applied, r) = h.ok(unhide(B));
+    assert!(applied.changed);
+    assert!(r.visible("B"));
+    restart(&mut h);
+    assert_eq!(
+        h.caches.manual.store.import_done().map(|d| d.imported),
+        Some(1),
+        "the marker survives a save of the holds file"
+    );
+    assert!(marker_on_disk(&h).is_some());
+    assert!(h.caches.manual.store.get(REPO, B).is_none());
+
+    // So Perri's file is never imported over what the operator cleared.
+    write_import_file(&h, B_IMPORT_LINE);
+    let outcome = run_import(&mut h).await;
+    assert!(!outcome.ran);
+    assert_eq!(outcome, ImportOutcome::default());
+    assert!(h.caches.manual.store.get(REPO, B).is_none());
+    assert!(h
+        .history(B)
+        .iter()
+        .all(|e| e.event != AuditEvent::Imported && e.event != AuditEvent::ImportedSkipped));
+    let r = h.poll().await;
+    assert!(r.visible("B"), "B was not hidden again");
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+}
+
+#[tokio::test]
+async fn an_import_whose_marker_cannot_be_saved_imports_nothing_and_runs_once_the_marker_can_be_saved(
+) {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    restart(&mut h);
+    assert!(h.caches.manual.store.import_done().is_none());
+
+    // Only the marker cannot be written: a non-empty directory sits where the
+    // file goes, while the holds file would still save.
+    let marker = h.state_dir().join(IMPORT_MARKER_FILE);
+    std::fs::create_dir_all(marker.join("in-the-way")).unwrap();
+    write_import_file(&h, B_IMPORT_LINE);
+
+    let outcome = run_import(&mut h).await;
+    assert!(!outcome.ran);
+    assert_eq!(outcome.imported, 0);
+    assert_eq!(outcome, ImportOutcome::default());
+    assert!(
+        h.caches.manual.store.get(REPO, B).is_none(),
+        "no state without a marker"
+    );
+    assert!(h.history(B).is_empty());
+    assert!(
+        h.audit_lines()
+            .iter()
+            .all(|l| l["event"] != "imported" && l["event"] != "imported_skipped"),
+        "nothing audited as imported or skipped"
+    );
+    let r = h.poll().await;
+    assert!(r.visible("B"));
+    assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou));
+
+    // The marker can be written again: the import runs, once.
+    std::fs::remove_dir_all(&marker).unwrap();
+    restart(&mut h);
+    let outcome = run_import(&mut h).await;
+    assert!(outcome.ran);
+    assert_eq!(outcome.imported, 1);
+    assert!(marker.is_file(), "the marker is on disk");
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+
+    restart(&mut h);
+    assert_eq!(run_import(&mut h).await, ImportOutcome::default());
+    assert_eq!(h.caches.manual.store.entries().len(), 1);
+    let imported_lines = h
+        .audit_lines()
+        .into_iter()
+        .filter(|l| l["number"] == B && l["event"] == "imported")
+        .count();
+    assert_eq!(imported_lines, 1, "imported exactly once");
 }
