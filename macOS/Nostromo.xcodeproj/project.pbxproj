@@ -733,6 +733,9 @@
 		ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */ = {isa = PBXBuildFile; fileRef = ZP0000000000000000000003 /* WindowPlacementLog.swift */; };
 		AU0000000000000000000011 /* ActivationAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
 		AU0000000000000000000012 /* ActivationAudit.swift in TestSources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
+		RM0000000000000000000002 /* RunMarker.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000003 /* RunMarker.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000012 /* RunMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000011 /* RunMarkerTests.swift */; };
 		AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000002 /* ActivationAuditTests.swift */; };
 		BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */; };
 		BP0000000000000000000024 /* PairQRTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000023 /* PairQRTests.swift */; };
@@ -1646,6 +1649,8 @@
 		SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenuShortcutTests.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000002 /* PlacementMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacementMachine.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000003 /* WindowPlacementLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowPlacementLog.swift; sourceTree = "<group>"; };
+		RM0000000000000000000001 /* RunMarker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarker.swift; sourceTree = "<group>"; };
+		RM0000000000000000000011 /* RunMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarkerTests.swift; sourceTree = "<group>"; };
 		AU0000000000000000000001 /* ActivationAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAudit.swift; sourceTree = "<group>"; };
 		AU0000000000000000000002 /* ActivationAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAuditTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperatorPresenceReporterTests.swift; sourceTree = "<group>"; };
@@ -2026,6 +2031,7 @@
 				ZP0000000000000000000002 /* PlacementMachine.swift */,
 				ZP0000000000000000000003 /* WindowPlacementLog.swift */,
 				AU0000000000000000000001 /* ActivationAudit.swift */,
+				RM0000000000000000000001 /* RunMarker.swift */,
 				QH0000000000000000000001 /* NostromoHome.swift */,
 				HH000000000000000000020 /* TurnPayloadStore.swift */,
 				HH000000000000000000030 /* ThumbnailLoader.swift */,
@@ -2674,6 +2680,7 @@
 				ZP0000000000000000000033 /* WindowPlacementControllerTests.swift */,
 				ZP0000000000000000000034 /* WindowPlacementLogTests.swift */,
 				AU0000000000000000000002 /* ActivationAuditTests.swift */,
+				RM0000000000000000000011 /* RunMarkerTests.swift */,
 				BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */,
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
@@ -3210,6 +3217,7 @@
 				ZP0000000000000000000012 /* PlacementMachine.swift in Sources */,
 				ZP0000000000000000000013 /* WindowPlacementLog.swift in Sources */,
 				AU0000000000000000000011 /* ActivationAudit.swift in Sources */,
+				RM0000000000000000000002 /* RunMarker.swift in Sources */,
 				QH0000000000000000000002 /* NostromoHome.swift in Sources */,
 				ZP0000000000000000000014 /* WindowPlacementController.swift in Sources */,
 				AA0000020000000000000101 /* Models.swift in Sources */,
@@ -3535,6 +3543,7 @@
 				ZP0000000000000000000022 /* PlacementMachine.swift in TestSources */,
 				ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */,
 				AU0000000000000000000012 /* ActivationAudit.swift in TestSources */,
+				RM0000000000000000000003 /* RunMarker.swift in TestSources */,
 				QH0000000000000000000003 /* NostromoHome.swift in TestSources */,
 				ZP0000000000000000000024 /* WindowPlacementController.swift in TestSources */,
 				ZP0000000000000000000025 /* NostromoWindow.swift in TestSources */,
@@ -3549,6 +3558,7 @@
 				ZP0000000000000000000043 /* WindowPlacementControllerTests.swift in Sources */,
 				ZP0000000000000000000044 /* WindowPlacementLogTests.swift in Sources */,
 				AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */,
+				RM0000000000000000000012 /* RunMarkerTests.swift in Sources */,
 				BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */,
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
