@@ -141,4 +141,20 @@ final class ProcessRunnerTests: XCTestCase {
         XCTAssertNotNil(result)
         XCTAssertEqual(result?.status, 7)
     }
+
+    // The SIGPIPE-restoring variant must behave like the plain runner for the caller: stdout and exit status.
+    func testRunCapturingStdoutRestoringSIGPIPE_returnsStdoutAndExitStatus() {
+        let result = ProcessRunner.runCapturingStdoutRestoringSIGPIPE(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf hello; exit 3"]
+        )
+
+        XCTAssertEqual(result.map { String(decoding: $0.data, as: UTF8.self) }, "hello")
+        XCTAssertEqual(result?.status, 3)
+    }
+
+    func testRunCapturingStdoutRestoringSIGPIPE_returnsNilForABadExecutable() {
+        XCTAssertNil(ProcessRunner.runCapturingStdoutRestoringSIGPIPE(
+            URL(fileURLWithPath: "/nonexistent/binary-that-does-not-exist"), arguments: []))
+    }
 }

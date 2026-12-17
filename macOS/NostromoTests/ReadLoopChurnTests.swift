@@ -34,6 +34,7 @@ final class ReadLoopChurnTests: XCTestCase {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        SocketSafety.disableSigPipe(fd)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let cap = MemoryLayout.size(ofValue: addr.sun_path)
@@ -104,6 +105,7 @@ final class ReadLoopChurnTests: XCTestCase {
         var connFd: Int32 = -1
         let server = Thread {
             let conn = accept(listenFd, nil, nil)
+            SocketSafety.disableSigPipe(conn)
             connFd = conn
             Self.writeAll(conn, welcome)
             for _ in 0 ..< 200 { Self.writeAll(conn, state) }
@@ -158,6 +160,7 @@ final class ReadLoopChurnTests: XCTestCase {
         var connFd: Int32 = -1
         let server = Thread {
             let conn = accept(listenFd, nil, nil)
+            SocketSafety.disableSigPipe(conn)
             connFd = conn
             Self.writeAll(conn, hello)
             for _ in 0 ..< 200 { Self.writeAll(conn, ping) }

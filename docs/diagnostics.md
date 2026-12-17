@@ -673,3 +673,14 @@ before they rebuild (`MotherJobDetail.update`, `StatusBarView`, `ActivityTickerV
 docs/pane-blank-capture.md): rebuild counts for the sidebar, turn views and the Perri queue list, by fixed
 name. With `app.uptime` that is a rate per site; after this change `sidebarSkipped` should grow every minute
 and `sidebarRebuilt` should not.
+
+## The app exits with status 141 and no crash report (SIGPIPE)
+
+A `write()` to a socket whose peer has closed raises SIGPIPE, and SIGPIPE's default action ends the app at once: exit
+141, no crash report. Every raw socket the Mac app creates or accepts (`NostromodClient`, `MotherBrokerClient`,
+`DaemonDiagnostics`, and the listener and every accepted connection in `AppControlServer`) sets `SO_NOSIGPIPE`
+through `SocketSafety.disableSigPipe`, so that write returns `EPIPE`, which the write loops already treat as an
+error. `main.swift` also ignores SIGPIPE process-wide as a backstop. `SigPipePolicyTests` fails on any
+`socket(`/`accept(` in the app without the helper and on a `main.swift` that does not start with the ignore. A child
+that starts a long-lived process tree (`mother daemon start`) is spawned with SIGPIPE back at its default
+(`ProcessRunner.runCapturingStdoutRestoringSIGPIPE`), because an ignored disposition survives `exec`.

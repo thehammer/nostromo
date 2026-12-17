@@ -500,6 +500,7 @@ class MotherBrokerClient {
             log.warning("socket() errno=\(errno, privacy: .public)")
             scheduleReconnect(); return
         }
+        SocketSafety.disableSigPipe(sock)
 
         // Build sockaddr_un
         var addr = sockaddr_un()

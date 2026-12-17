@@ -732,11 +732,11 @@ class AppStore: ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                         guard let self, !self.brokerConnected else { return }
                         log.warning("broker offline — attempting 'mother daemon start'")
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                        proc.arguments = ["mother", "daemon", "start"]
-                        proc.environment = ProcessInfo.processInfo.environment
-                        try? proc.run()
+                        // The runner this starts outlives the app's SIGPIPE ignore: give it the default back.
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = ProcessRunner.runCapturingStdoutRestoringSIGPIPE(
+                                URL(fileURLWithPath: "/usr/bin/env"), arguments: ["mother", "daemon", "start"])
+                        }
                     }
                 }
             }
@@ -1394,7 +1394,8 @@ class AppStore: ObservableObject {
         guard ProcessInfo.processInfo.environment["MOTHER_BROKER_SOCK"] == nil,
               let bin = AppStore.findBinary("mother") else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let r = ProcessRunner.runCapturingStdout(bin, arguments: ["daemon", "start"])
+            // The runner outlives the app's SIGPIPE ignore (`main.swift`): start it with the default restored.
+            let r = ProcessRunner.runCapturingStdoutRestoringSIGPIPE(bin, arguments: ["daemon", "start"])
             if let r, r.status != 0 {
                 DispatchQueue.main.async { self?.motherActionError = "mother daemon start failed (exit \(r.status))" }
             }

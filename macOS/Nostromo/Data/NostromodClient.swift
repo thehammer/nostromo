@@ -1011,10 +1011,8 @@ class NostromodClient {
             log.warning("socket() failed errno=\(errno, privacy: .public)")
             scheduleReconnect(); return
         }
-        // A write to a socket the daemon has closed must fail with EPIPE, not raise
-        // SIGPIPE: its default action ends the app at once, with no crash report.
-        var noSigPipe: Int32 = 1
-        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        // A write to a socket the daemon has closed must fail with EPIPE, not raise SIGPIPE.
+        SocketSafety.disableSigPipe(sock)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
