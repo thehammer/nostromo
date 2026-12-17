@@ -66,5 +66,80 @@ class MacShardCoverageTests(unittest.TestCase):
         self.assertEqual(runs["A"], [1, 2])  # double-run is detected too
 
 
+GUARD_PREFIX = "ZRealNostromoGuardShard"
+
+
+def guard_placements(config):
+    """{guard class: shard number it is listed in, or None when only the catch-all runs it}."""
+    placed = {}
+    for n in (1, 2, 3):
+        cls = "%s%dTests" % (GUARD_PREFIX, n)
+        placed[cls] = next(
+            (i + 1 for i, s in enumerate(config["shards"][:-1]) if cls in s["classes"]), None
+        )
+    return placed
+
+
+def guard_violations(config):
+    """Each shard's real-Nostromo guard must run in its own shard: 1 and 2 listed there, 3 in the catch-all."""
+    want = {
+        "ZRealNostromoGuardShard1Tests": 1,
+        "ZRealNostromoGuardShard2Tests": 2,
+        "ZRealNostromoGuardShard3Tests": None,
+    }
+    return [
+        "%s should be %s, is %s"
+        % (cls, "listed in shard %d" % w if w else "in neither listed shard", got)
+        for cls, got in guard_placements(config).items()
+        for w in [want[cls]]
+        if got != w
+    ]
+
+
+class GuardPerShardTests(unittest.TestCase):
+    """The post-run guard (`RealNostromoGuard.swift`) has one class per shard, so a shard that runs
+    any tests also runs a guard. Shard 3 is the catch-all, so its guard must stay unlisted."""
+
+    def setUp(self):
+        self.config = ms.load_config(ms.DEFAULT_CONFIG)
+
+    def test_the_shard_1_guard_is_listed_in_shard_1(self):
+        self.assertIn("ZRealNostromoGuardShard1Tests", self.config["shards"][0]["classes"])
+
+    def test_the_shard_2_guard_is_listed_in_shard_2(self):
+        self.assertIn("ZRealNostromoGuardShard2Tests", self.config["shards"][1]["classes"])
+
+    def test_the_shard_3_guard_is_listed_in_neither_so_it_runs_in_the_catch_all(self):
+        listed = {c for s in self.config["shards"][:-1] for c in s["classes"]}
+        self.assertNotIn("ZRealNostromoGuardShard3Tests", listed)
+
+    def test_each_guard_runs_in_exactly_its_own_shard(self):
+        known = ms.discover_classes(ms.DEFAULT_TESTS_DIR)
+        runs = runners_by_class(self.config, known)
+        for n in (1, 2, 3):
+            cls = "%s%dTests" % (GUARD_PREFIX, n)
+            self.assertIn(cls, known)
+            self.assertEqual(runs[cls], [n], cls)
+
+    def test_the_real_config_has_no_guard_violations(self):
+        self.assertEqual(guard_violations(self.config), [])
+
+    def test_check_bites_when_a_guard_is_in_the_wrong_shard_or_listed_in_the_catch_all_shard(self):
+        def config(s1, s2):
+            return {"shards": [{"classes": s1}, {"classes": s2}, {"catch_all": True}]}
+
+        good = config(["ZRealNostromoGuardShard1Tests"], ["ZRealNostromoGuardShard2Tests"])
+        self.assertEqual(guard_violations(good), [])
+        swapped = config(["ZRealNostromoGuardShard2Tests"], ["ZRealNostromoGuardShard1Tests"])
+        self.assertEqual(len(guard_violations(swapped)), 2)
+        missing = config(["ZRealNostromoGuardShard1Tests"], ["B"])
+        self.assertTrue(any("Shard2" in v for v in guard_violations(missing)))
+        moved3 = config(
+            ["ZRealNostromoGuardShard1Tests", "ZRealNostromoGuardShard3Tests"],
+            ["ZRealNostromoGuardShard2Tests"],
+        )
+        self.assertTrue(any("Shard3" in v for v in guard_violations(moved3)))
+
+
 if __name__ == "__main__":
     unittest.main()

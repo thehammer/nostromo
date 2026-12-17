@@ -30,6 +30,11 @@ instead; see "Skipping jobs by path" below.
 Every runner is pinned to an explicit image (`ubuntu-24.04`, `macos-26`), never `*-latest`; see
 "Runner and action pins" below.
 
+The macOS jobs wait for `Rust format` and, when it failed, fail on Linux without taking a macOS runner
+(see "macOS jobs wait for `Rust format`"). A run whose only failures are lost or timed-out macOS runners is
+re-run once automatically by `.github/workflows/ci-rerun-lost-runners.yml`, which is not a PR check (see
+"Automatic re-run of a lost macOS runner"; "When a Mac check is red" tells infrastructure from a test).
+
 The Linux Rust jobs are also the primary-host smoke: `tests/linux_startup.rs` starts the
 real `nostromd` with a tempdir `HOME`, an empty `PATH` and the documented primary
 `config.toml`, and asserts a clean startup (see README "Install (Linux)"). The unit check
@@ -85,18 +90,23 @@ the aggregate reads no artifact in that case (its download step is gated on
 `swift == 'true'` too).
 
 **Rebalancing.** Each shard uploads `shard-<n>.json` (report) for 14 days, and on
-`main` pushes also `mac-test-log-shard-<n>` (the full log). To rebalance after
-many new tests (shards more than ~15% apart in the job times): download the three
-logs, concatenate them and run
+`main` pushes also `mac-test-log-shard-<n>` (the full log). Rebalance when shard 3's `make mac-test (shard)`
+step passes about 28 minutes or the shards drift more than 20% apart (the rule and the last rebalance are in
+"Mac shard assignment rule" below). Download the three logs of one or more green `main` runs, concatenate
+each run's three into one file and run
 
 ```
-cat shard-*-logs/mac-test-full.log > /tmp/all.log
-python3 scripts/mac_shards.py regenerate --log /tmp/all.log --balanced-from <run id> --shard1-handicap 90 --floor <n> --write
+gh run download <run id> -p 'mac-test-log-shard-*' -D /tmp/<run id>
+cat /tmp/<run id>/mac-test-log-shard-*/mac-test-full.log > /tmp/<run id>.log
+python3 scripts/mac_shards.py rebalance --log /tmp/<run id>.log [--log /tmp/<other run id>.log] \
+  --balanced-from "<run ids>" --shard1-handicap 100 --write
 ```
 
-`regenerate` balances by per-class duration (greedy, deterministic). A concatenated
-log has three grand totals, so pass `--floor <97% of the sum of the three shards' executed counts>`
-(from the `shard-<n>.json` reports); without `--floor` it uses 97% of the last total only. `--from-source` estimates from
+`rebalance` keeps every listed class where it is and moves catch-all classes into shards 1 and 2 (per-class
+durations averaged across the logs given); the floor (`expected_min_executed`) is unchanged.
+`regenerate` (same flags plus `--floor`) is the full greedy reshuffle, for a new shard layout only: it
+moves every class, and a concatenated log has three grand totals, so it needs
+`--floor <97% of the sum of the three shards' executed counts>`. `--from-source` estimates from
 test-method counts (how the first assignment was made, before any timing log
 existed). The floor only guards against an accidental large drop; raise it when
 you add many tests.
@@ -124,6 +134,161 @@ contended, as in the second run.
 If it needs trimming later, the first lever is dropping the generic compile step, since
 `make ios-test` already compiles the app for a simulator; it is kept for now because it also
 covers every simulator architecture.
+
+### macOS runner starvation: measured 2026-12-16
+
+Hosted `macos-26` runners are the scarce resource (5 concurrent macOS jobs on this account). The last 60
+completed `CI` runs on pull requests and `main` (50 PR, 10 push; 2026-12-15 00:46 to 2026-12-16 18:02 UTC;
+every attempt counted, from `gh api .../actions/runs/<id>/jobs?filter=all` and each non-green job's
+annotations) measured, per job that took a macOS runner:
+
+| Job | macOS jobs | Queue wait p50 / p90 (min) | Run time p50 / p90, green (min) | Runner minutes | Green | Test or build failure | Step timeout | Lost, no test failed | Cancelled by a newer push |
+|---|---|---|---|---|---|---|---|---|---|
+| `Mac tests shard 3/3` | 73 | 0.6 / 26.6 | 32.5 / 34.4 | 1,927 | 45 | 6 | 5 | 9 | 8 |
+| `Mac tests shard 2/3` | 73 | 0.9 / 17.7 | 24.1 / 26.0 | 1,512 | 62 | 0 | 0 | 5 | 6 |
+| `Mac tests shard 1/3` | 73 | 0.2 / 19.8 | 23.6 / 25.0 | 1,432 | 60 | 0 | 0 | 5 | 8 |
+| `iOS simulator build` | 56 | 4.7 / 17.0 | 17.1 / 20.1 | 861 | 48 | 0 | 0 | 7 | 1 |
+| `Rust macOS (platform code)` | 52 | 3.9 / 13.5 | 18.9 / 22.7 | 676 | 35 | 3 | 0 | 10 | 4 |
+| `Swift tests (NostromoKit)` | 76 | 0.1 / 13.1 | 9.3 / 10.6 | 561 | 60 | 2 | 0 | 10 | 4 |
+| `Python tooling tests (macOS-only set)` | 37 | 0.1 / 24.9 | 0.6 / 0.8 | 22 | 34 | 0 | 0 | 1 | 2 |
+| `Launch smoke (advisory)` (its own workflow, its last 60 runs) | 60 | 4.4 / 15.9 | 4.7 / 5.8 | 232 | 49 | 0 | 0 | 11 (cancelled) | n/a |
+
+"Lost, no test failed": all 47 in `CI` carried `The job was not acquired by Runner of type hosted even
+after multiple attempts`. The job never got a runner, waited 15-62 minutes, ended `cancelled` with no step,
+and the aggregate then failed ("shard N uploaded no report"). Such jobs use no runner minutes, and their
+wait is not in the queue column. "Step timeout": `make mac-test (shard)` hit its 35-minute step limit,
+always on shard 3 (the catch-all), whose green p90 was 34.4 minutes.
+
+How often each gate was `true` on the 50 pull-request runs (all are `true` on a push to `main`): `mac` 36,
+`kit` 36, `ios` 23 of the 46 runs that reached it, `rsmac` 23, `pymac` 14. In the other 4 runs Kit had been
+cancelled, so `iOS simulator build` was skipped at job level and posted its check under the raw `name:`
+expression, as "Skipping jobs by path" describes.
+
+What dominates:
+
+- **Minutes:** the three Mac shards are 70% of the 6,991 macOS runner minutes (4,871), shard 3 alone 28%.
+  iOS, Rust macOS and Kit are the other 30%.
+- **Failures:** 20 of the 60 runs were re-run by hand at least once (10 of them two or more times, one
+  four times). Of the 96 non-green macOS jobs, 47 never got a runner, 33 were superseded by a newer push
+  (correct, not a failure), 5 were shard-3 step timeouts and 11 were test or build failures. Linux jobs
+  failed on their own less often: `Rust tests` 29 times, `Rust clippy` 4, `Python tooling tests (Linux)` 2,
+  `Rust format` once in 95 attempts.
+- **Replaying the re-run rule** below over attempt 1 of the 60 runs: 12 would have been re-run
+  automatically (a lost runner in 9, a shard-3 timeout in 3). Eight of those 12 were re-run by hand, and
+  in 7 of the 8 the second attempt lost a runner again.
+
+### Mac shard assignment rule
+
+The catch-all (shard 3) runs every class that shards 1 and 2 do not list, so every new test class makes it
+longer until someone rebalances; it is the shard that hit the 35-minute step limit. The rule:
+
+- Rebalance by **moving whole classes out of the catch-all** into the listed shards, longest first, each
+  into the lighter listed shard, only while the move leaves that shard no heavier than the catch-all
+  (`scripts/mac_shards.py rebalance`). Listed classes stay where they are, so the set of classes each
+  shard runs together changes as little as possible. `regenerate` (a full reshuffle) is for a new layout.
+- Weigh classes by their per-class durations from the `mac-test-log-shard-<n>` artifacts of green `main`
+  runs (averaged across the runs given). Shard 1 carries the compile gate (`--shard1-handicap 100`: the
+  step took 1.7 minutes p50).
+- `ZRealNostromoGuardShard<n>Tests` never move (`tests/ci_policy/test_mac_shard_coverage.py` holds each
+  in its shard), the `Review*` pins stay, and classes are never split.
+- Target: the three `make mac-test (shard)` steps within about 20% of each other, each at least 5 minutes
+  under the 35-minute step limit. Do not add a fourth shard: more runners per run is more starvation.
+- `expected_min_executed` does not change: a rebalance runs the same tests.
+
+The rebalance of 2026-12-16 (weights: the mean of green `main` runs 49780342373 and 49692563902). Test
+seconds per shard; shard 1 also runs the 100 s compile gate:
+
+| | Shard 1 | Shard 2 | Shard 3 (catch-all) |
+|---|---|---|---|
+| Before, test seconds | 916 | 1,014 | 1,604 (75% over shard 1) |
+| After, test seconds | 1,122 | 1,206 | 1,206 (within 8%) |
+| Job time p50, measured before / predicted after (min) | 23.6 / about 26.4 | 24.1 / about 27.3 | 32.5 / about 26.3 |
+
+Moved out of the catch-all: `TrackerStructureEditingTests` (79 s), `GitHubSignedOut404HintTests` (66 s)
+and `RunCommandSheetTests` (61 s) to shard 1; `MotherDetailScrollTests` (158 s), `SidebarKeyboardFlowTests`
+(34 s) and `FollowModelTests` (under 1 s) to shard 2. The longest shard of a run drops from about 32.5 to
+about 27.3 minutes and shard 3's step from 32 to about 26, 9 minutes under its limit. macOS minutes per
+run are unchanged.
+
+### Automatic re-run of a lost macOS runner
+
+`.github/workflows/ci-rerun-lost-runners.yml` (`CI rerun lost macOS runners`) runs when a `CI` run
+completes (`workflow_run`) and calls `scripts/ci_rerun_lost_runners.py`, which calls
+`POST /actions/runs/{id}/rerun-failed-jobs` **at most once**. Its log prints the decision and the reasons.
+
+It re-runs only when all of these hold:
+
+- the run is attempt 1 of a `pull_request` or `push` run, concluded `failure` or `cancelled`, and is not
+  from a fork; for a pull request, no newer run of `CI` exists for a different head commit;
+- every job that did not pass ran on a macOS runner and shows infrastructure, not a test: it timed
+  out; or it was cancelled and carries a lost-runner or timeout annotation (`not acquired by Runner`,
+  `has timed out`, `exceeded the maximum execution time`, `received a shutdown signal`, `lost
+  communication with the server`); or it failed with no failed step (a lost runner); or a step failed and
+  the job carries one of those annotations. The Linux aggregates `Build & Lint`, `Swift tests (Mac app)`
+  and `Python tooling tests` are ignored: their verdict follows their parts, and the re-run re-runs them.
+
+It never re-runs:
+
+- when any Linux job failed (`Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)`,
+  `Detect changed paths`, or a macOS job that ran on Linux), so a real failure stays red and visible;
+- a macOS job that failed a test or build step without such an annotation (the "Due to capacity
+  constraints" warning appears on healthy jobs too and is not evidence);
+- a job cancelled by a newer push (`Canceling since a higher priority waiting request`), by a person
+  (`The run was canceled by @...`, which GitHub also puts on jobs that were still queued), or with no
+  lost-runner or timeout annotation at all;
+- the advisory `Launch smoke (advisory)` (it is a separate workflow anyway);
+- attempt 2 or later, including a run someone has already re-run by hand.
+
+Why only once: each attempt takes macOS runners from every other PR, and in the measured window 7 of the 8
+hand re-runs after a lost runner lost a runner again. A second infrastructure failure is left for a person.
+A shard-3 timeout is re-run once too; a hang that repeats is red on the second attempt. Accepted: a
+shard that failed a test and then also hit the step timeout counts as a timeout and is re-run once; the
+failing test is red again on attempt 2.
+
+Security: the workflow runs from `main` with `actions: write`, `checks: read` (for the annotations) and
+`contents: read`. It checks out only `scripts/ci_rerun_lost_runners.py` of `main`, by explicit ref,
+without persisting credentials, passes only the numeric run id from the event, and never runs pull request
+code; the script reads the rest from the API. `tests/ci_policy/test_ci_rerun_lost_runners.py` fails if the
+workflow gains `pull_request_target` or another trigger, a checkout of any other ref, an expression inside
+`run:` or another permission. GitHub runs a `workflow_run` workflow only from the default branch, so it
+starts working once merged.
+
+### macOS jobs wait for `Rust format`
+
+`Mac tests shard N/3`, `Swift tests (NostromoKit)`, `iOS simulator build`, `Python tooling tests
+(macOS-only set)` and `Rust macOS (platform code)` `need` `rust-fmt` as well as `changes`. When `Rust
+format` failed they take no macOS runner: `runs-on` falls back to `ubuntu-24.04` and their first step,
+`Stop when Rust format failed`, fails the job ("Rust format failed on this commit"). They fail; they are
+never skipped, because a skipped required check counts as passing and a job skipped at job level posts
+its check under the raw `name:` expression. Every check keeps its name and the aggregates see `failure`.
+The four jobs' job-level `if:` is `!cancelled() && needs.changes.result == 'success' && <dispatch
+selector>`: a dispatch with `only=swift` (where `Rust format` is skipped) still runs them on macOS, and a
+failed `Detect changed paths` still skips them as before. `iOS simulator build` keeps its `if:` (it already
+uses `!cancelled()`). No job-level `if:` may read `needs.rust-fmt` (`tests/ci_policy/test_ci_dispatch.py`).
+On the Linux fallback the `failure()` upload steps still run and warn that they found no files.
+
+Measured cost and benefit: `Rust format` ends 27 s (p50; 32 s p90) after it is queued, which is now the
+delay before the macOS jobs ask for a runner. In the window it failed once in 95 attempts, and that attempt
+spent 109 macOS minutes on a head that was already red. `Rust clippy` (about 2.5 minutes) and `Rust tests`
+(about 17) are not waited for: they would delay every run far more than they would save.
+
+### When a Mac check is red
+
+1. **No steps at all**, annotation `The job was not acquired by Runner of type hosted even after multiple
+   attempts`: a lost runner. Infrastructure.
+2. **`Canceling since a higher priority waiting request`**: superseded by a newer push. Read the newer run.
+3. `make mac-test (shard)` failed with **`The action ... has timed out after 35 minutes`**: a step timeout.
+   Infrastructure when the shard was just slow (compare with the table above); a hang when `Last tests
+   started (diagnosis)` names the same test on a second attempt.
+4. A test or build step failed with **`Process completed with exit code N`** and no timeout: a test or
+   build failure. Read the step log and the xcresult artifact. Never re-run it to green.
+5. **`Stop when Rust format failed`**: run `cargo fmt` (in the RWX sandbox) and push.
+6. `Swift tests (Mac app)` says **"shard N uploaded no report"**: look at shard N; it is one of the above.
+
+Cases 1 and 3 on attempt 1 are re-run once automatically (see the `CI rerun lost macOS runners` run for the
+reasons). If attempt 2 fails the same way with no test failure it is still capacity: re-run by hand once
+more at most (`gh run rerun <id> --failed`), and if that fails too, report it instead of spending more
+macOS runners.
 
 ### The Swift jobs
 
@@ -798,6 +963,8 @@ nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only
 minutes on those jobs ("The job was not acquired by Runner of type hosted even after multiple attempts") and
 failed. Pushes to `main`, dispatches and any PR touching a path that is not on the lists still get `macos-26`.
 The Rust parts were already on `ubuntu-24.04`. There is no job-level `if:` (the PR #370 problem below).
+Since 2026-12-16 each of these expressions also requires `needs.rust-fmt.result != 'failure'` (see
+"macOS jobs wait for `Rust format`"), so a format failure keeps them on Linux too.
 
 It is default-run, not default-skip. A gate skips its jobs **only if every changed path** is on its allow-list.
 Everything else runs them: any unknown or new path, an empty or unreadable diff, a path with `..`, an empty
