@@ -338,6 +338,7 @@ _RUST_PLATFORM_FILES = frozenset(
         "src/data/keep_awake/mod.rs",
         "src/data/slack/keychain.rs",
         "src/data/slack/mod.rs",
+        "src/env_access/watcher.rs",
         "src/ipc/memory_pressure.rs",
         "src/ipc/orphans.rs",
         "src/ipc/peer_verify.rs",
