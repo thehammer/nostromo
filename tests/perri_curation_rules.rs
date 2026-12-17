@@ -7,6 +7,9 @@ use nostromo::data::perri_activity::{ActivityFacts, MyLastVerdict, MyReview};
 use nostromo::data::perri_curation::rules::{curate, CandidateFacts};
 use nostromo::data::perri_curation::{AlsoReviewed, Curated, QueueGroup, QueueReason};
 use nostromo::data::perri_queue::CiState;
+use nostromo::data::perri_queue_native::{classify, curate_candidate, Candidate};
+use nostromo::data::perri_suppress::SuppressStore;
+use nostromo::data::ticket_keys::TicketScope;
 
 const ME: &str = "operator";
 const HEAD: &str = "sha-head";
@@ -1624,6 +1627,61 @@ enum FactsCase {
     Verdict(MyLastVerdict),
 }
 
+/// The operator's team, as the rules are told of it in the enumeration.
+const MY_TEAM: &str = "42";
+
+/// Something that happened since my review (one at a time; `Nothing` is the
+/// quiet case).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Moved {
+    Nothing,
+    /// A review is requested of me right now.
+    Requested,
+    /// The facts say a review was re-requested of me.
+    RerequestedMe,
+    /// The facts say a review was re-requested of my team.
+    RerequestedMyTeam,
+    Mentioned,
+    DismissalFlag,
+    ReadyAgain,
+    /// The facts say the author replied (or pushed) after my review.
+    AuthorReplied,
+}
+
+impl Moved {
+    const ALL: [Moved; 8] = [
+        Moved::Nothing,
+        Moved::Requested,
+        Moved::RerequestedMe,
+        Moved::RerequestedMyTeam,
+        Moved::Mentioned,
+        Moved::DismissalFlag,
+        Moved::ReadyAgain,
+        Moved::AuthorReplied,
+    ];
+
+    /// The operator is asked again (of them, or of their team).
+    fn asks_me_again(self) -> bool {
+        matches!(
+            self,
+            Moved::Requested | Moved::RerequestedMe | Moved::RerequestedMyTeam
+        )
+    }
+
+    /// Set the flag on the facts a read produced.
+    fn apply(self, a: &mut ActivityFacts) {
+        match self {
+            Moved::Nothing | Moved::Requested => {}
+            Moved::RerequestedMe => a.rerequested = true,
+            Moved::RerequestedMyTeam => a.rerequested_teams = vec![MY_TEAM.into()],
+            Moved::Mentioned => a.mentioned_me = true,
+            Moved::DismissalFlag => a.review_dismissed = true,
+            Moved::ReadyAgain => a.ready_again = true,
+            Moved::AuthorReplied => a.author_responded = true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AuthorCase {
     Human,
@@ -1644,6 +1702,7 @@ struct Combo {
     coarse_author_responded: bool,
     ci_state: CiState,
     author: AuthorCase,
+    moved: Moved,
 }
 
 impl Combo {
@@ -1653,17 +1712,19 @@ impl Combo {
 
     fn activity(&self) -> Option<ActivityFacts> {
         let head_oid = self.head.shas().1.to_owned();
-        match self.facts {
-            FactsCase::Absent => None,
-            FactsCase::NoVerdictOfMine => Some(ActivityFacts {
+        let mut a = match self.facts {
+            FactsCase::Absent => return None,
+            FactsCase::NoVerdictOfMine => ActivityFacts {
                 head_oid,
                 ..Default::default()
-            }),
-            FactsCase::Verdict(v) => Some(ActivityFacts {
+            },
+            FactsCase::Verdict(v) => ActivityFacts {
                 head_oid,
                 ..reviewed(v, HEAD)
-            }),
-        }
+            },
+        };
+        self.moved.apply(&mut a);
+        Some(a)
     }
 
     /// The head the rules can know: the PR's own, else the facts'.
@@ -1686,6 +1747,7 @@ impl Combo {
     fn a_dismissal_is_given(&self) -> bool {
         self.api_review == Some("DISMISSED")
             || self.facts == FactsCase::Verdict(MyLastVerdict::Dismissed)
+            || (self.facts != FactsCase::Absent && self.moved == Moved::DismissalFlag)
     }
 
     fn candidate_facts<'a>(&self, activity: Option<&'a ActivityFacts>) -> CandidateFacts<'a> {
@@ -1697,7 +1759,7 @@ impl Combo {
         CandidateFacts {
             listed: self.listed,
             reviewed_by_me: self.reviewed_by_me,
-            requested: false,
+            requested: self.moved == Moved::Requested,
             my_review: self.api_review.map(|s| (s, Some("2026-12-14T10:00:00Z"))),
             activity,
             facts_stale: self.facts_stale,
@@ -1715,16 +1777,22 @@ fn absent_on_purpose(c: &Combo) -> Option<&'static str> {
     let approved_in_fresh_facts =
         c.facts == FactsCase::Verdict(MyLastVerdict::Approved) && !c.facts_stale;
     let at_the_known_head = matches!(c.head, HeadCase::Same | HeadCase::PrUnknownFactsKnow);
-    (approved_in_fresh_facts && at_the_known_head).then_some(ABSENT_ON_PURPOSE)
+    let nothing_moved = c.moved == Moved::Nothing;
+    (approved_in_fresh_facts && at_the_known_head && nothing_moved).then_some(ABSENT_ON_PURPOSE)
 }
 
 /// What is wrong with how `curate` treats this combination, if anything.
 fn never_absent_problems(c: &Combo) -> Vec<String> {
     let activity = c.activity();
-    let got = verdict(&c.candidate_facts(activity.as_ref()));
+    let got = curate(
+        &c.candidate_facts(activity.as_ref()),
+        ME,
+        &[MY_TEAM.to_owned()],
+    )
+    .map(|c| (c.group, c.reason));
     let tag = format!(
-        "[facts {:?}, head {:?}, stale {}]",
-        c.facts, c.head, c.facts_stale
+        "[facts {:?}, head {:?}, stale {}, moved {:?}]",
+        c.facts, c.head, c.facts_stale, c.moved
     );
     let mut problems = Vec::new();
     match (absent_on_purpose(c), got) {
@@ -1739,14 +1807,25 @@ fn never_absent_problems(c: &Combo) -> Vec<String> {
             QueueReason::NewCommits if !c.new_head_is_known() => {
                 problems.push(claim("new commits: no new head is known"))
             }
-            QueueReason::AuthorReplied if !c.coarse_author_responded => {
-                problems.push(claim("an author reply: updated_at did not move"))
+            QueueReason::AuthorReplied
+                if !c.coarse_author_responded && c.moved != Moved::AuthorReplied =>
+            {
+                problems.push(claim("an author reply: nothing says the author replied"))
+            }
+            QueueReason::MentionedYou if c.moved != Moved::Mentioned => {
+                problems.push(claim("a mention: none is given"))
+            }
+            QueueReason::ReadyAgain if c.moved != Moved::ReadyAgain => {
+                problems.push(claim("ready again: the PR did not go back to ready"))
             }
             QueueReason::ReviewDismissed if !c.a_dismissal_is_given() => {
                 problems.push(claim("a dismissed review: none is given"))
             }
-            QueueReason::ReviewRequested | QueueReason::ReviewRequestedAgain => {
+            QueueReason::ReviewRequested if c.moved != Moved::Requested => {
                 problems.push(claim("a review request: none exists"))
+            }
+            QueueReason::ReviewRequestedAgain if !c.moved.asks_me_again() => {
+                problems.push(claim("a re-request: none exists"))
             }
             _ => {}
         }
@@ -1833,23 +1912,31 @@ fn no_candidate_is_ever_absent_except_an_approval_at_the_known_head_on_fresh_fac
                                 AuthorCase::DependabotCleanPatch,
                                 AuthorCase::DependabotHeldMajor,
                             ] {
-                                let c = Combo {
-                                    listed,
-                                    reviewed_by_me,
-                                    api_review,
-                                    facts: *facts,
-                                    facts_stale: *facts_stale,
-                                    head: *head,
-                                    coarse_author_responded,
-                                    ci_state,
-                                    author,
-                                };
-                                if !c.is_candidate() {
-                                    continue;
+                                for moved in Moved::ALL {
+                                    let c = Combo {
+                                        listed,
+                                        reviewed_by_me,
+                                        api_review,
+                                        facts: *facts,
+                                        facts_stale: *facts_stale,
+                                        head: *head,
+                                        coarse_author_responded,
+                                        ci_state,
+                                        author,
+                                        moved,
+                                    };
+                                    // Events read from facts mean nothing without facts.
+                                    let needs_facts =
+                                        !matches!(moved, Moved::Nothing | Moved::Requested);
+                                    if !c.is_candidate()
+                                        || (needs_facts && c.facts == FactsCase::Absent)
+                                    {
+                                        continue;
+                                    }
+                                    candidates += 1;
+                                    allow_listed += usize::from(absent_on_purpose(&c).is_some());
+                                    failures.extend(never_absent_problems(&c));
                                 }
-                                candidates += 1;
-                                allow_listed += usize::from(absent_on_purpose(&c).is_some());
-                                failures.extend(never_absent_problems(&c));
                             }
                         }
                     }
@@ -1869,6 +1956,109 @@ fn no_candidate_is_ever_absent_except_an_approval_at_the_known_head_on_fresh_fac
         "{} combinations failed (of {candidates}); one example per kind:\n{}",
         failures.len(),
         digest(&failures)
+    );
+}
+
+#[test]
+fn an_approval_at_the_head_on_fresh_facts_comes_back_when_anything_happens() {
+    // Quiet: the one absence.  Then each thing that can happen since the
+    // approval, at the same head on fresh facts, puts it back with its reason.
+    let expected = [
+        (Moved::Nothing, None),
+        (Moved::Requested, Some(QueueReason::ReviewRequestedAgain)),
+        (
+            Moved::RerequestedMe,
+            Some(QueueReason::ReviewRequestedAgain),
+        ),
+        (
+            Moved::RerequestedMyTeam,
+            Some(QueueReason::ReviewRequestedAgain),
+        ),
+        (Moved::Mentioned, Some(QueueReason::MentionedYou)),
+        (Moved::DismissalFlag, Some(QueueReason::ReviewDismissed)),
+        (Moved::ReadyAgain, Some(QueueReason::ReadyAgain)),
+        (Moved::AuthorReplied, Some(QueueReason::AuthorReplied)),
+    ];
+    assert_eq!(expected.len(), Moved::ALL.len());
+    for (moved, reason) in expected {
+        for listed in [true, false] {
+            let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+            moved.apply(&mut a);
+            let f = CandidateFacts {
+                activity: Some(&a),
+                requested: moved == Moved::Requested,
+                listed,
+                reviewed_by_me: true,
+                ..base()
+            };
+            let got = curate(&f, ME, &[MY_TEAM.to_owned()]).map(|c| (c.group, c.reason));
+            assert_eq!(
+                got,
+                reason.map(|r| (QueueGroup::NeedsYou, r)),
+                "{moved:?}, listed={listed}"
+            );
+        }
+    }
+}
+
+/// The second, time-limited absence.  `classify` hides a just-approved head for
+/// `ttl` after the approval was recorded (a bridge over search-index lag), even
+/// when the rules say the operator was asked again.  `curate` cannot see it, so
+/// the enumeration above does not either: it is pinned here, at both sides of
+/// the boundary, on an injected clock.
+#[test]
+fn the_fifteen_minute_approval_suppression_hides_a_reask_until_it_expires() {
+    const TTL_SECS: u64 = 900;
+    const APPROVED_AT: u64 = 1_000_000;
+    let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+    a.mentioned_me = true;
+    let candidate = Candidate {
+        repo: "acme/widgets".into(),
+        number: 7,
+        seq: 0,
+        title: "feat: a thing".into(),
+        url: "https://example.invalid/acme/widgets/pull/7".into(),
+        author: "alice".into(),
+        is_bot: false,
+        draft: false,
+        updated_at: Some("2026-12-14T11:00:00Z".into()),
+        head_sha: HEAD.into(),
+        ci_state: CiState::Success,
+        closed_or_merged: false,
+        in_requested: false,
+        in_needs_review: false,
+        in_reviewed_by: true,
+        my_review: Some(("APPROVED".into(), Some("2026-12-14T10:00:00Z".into()))),
+        targeted_seen_at: None,
+        head_ref: "feature/a-thing".into(),
+        changed_lines: None,
+        body_keys: Vec::new(),
+        rule_review: false,
+        activity: Some(a),
+        activity_updated_at: Some("2026-12-14T11:00:00Z".into()),
+        held_target: None,
+    };
+    let mut store = SuppressStore::new(
+        std::env::temp_dir().join("perri-suppress-never-written.json"),
+        std::time::Duration::from_secs(TTL_SECS),
+    );
+    store.record("acme/widgets", 7, HEAD, APPROVED_AT);
+    let shown = |now: u64| {
+        classify(&candidate, ME, &[], &store, now, &TicketScope::default())
+            .map(|i| (i.group, i.reason))
+    };
+
+    // The rules alone put the mention back ...
+    assert_eq!(
+        curate_candidate(&candidate, ME, &[]).map(|c| (c.group, c.reason)),
+        Some((QueueGroup::NeedsYou, QueueReason::MentionedYou))
+    );
+    // ... but not within the window: the last second inside it is hidden,
+    assert_eq!(shown(APPROVED_AT + TTL_SECS - 1), None);
+    // and from the moment it expires the row is shown, with its reason.
+    assert_eq!(
+        shown(APPROVED_AT + TTL_SECS),
+        Some((Some(QueueGroup::NeedsYou), Some(QueueReason::MentionedYou)))
     );
 }
 

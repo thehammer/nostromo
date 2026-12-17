@@ -119,17 +119,29 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    a restart) is `facts_missing` until a read succeeds.
 
    The allow-list of candidates that are absent **on purpose** has exactly
-   one entry, step 2's *approved at the current known head, fresh facts,
-   nothing moved*. Every other candidate gets a row (visible, or in a hidden
-   group by a rule with a named reason). The test
+   one entry in the rules, step 2's *approved at the current known head, fresh
+   facts, nothing moved*, plus one documented, time-limited second absence
+   that the rules cannot see: after an approval is recorded, `classify` hides
+   that head for `pr_approval_suppress_secs` (900 s, 15 minutes), a bridge over
+   search-index lag. It runs after `curate`, so a re-request or a mention
+   within those 15 minutes of approving the same head stays hidden until the
+   window ends, and then shows with its own reason. A push changes the head
+   and ends it at once. The test
+   `the_fifteen_minute_approval_suppression_hides_a_reask_until_it_expires`
+   pins both sides of the boundary. Every other candidate gets a row (visible,
+   or in a hidden group by a rule with a named reason). The test
    `no_candidate_is_ever_absent_except_an_approval_at_the_known_head_on_fresh_facts`
    in `tests/perri_curation_rules.rs` names that entry (`ABSENT_ON_PURPOSE`,
    checked by `absent_on_purpose`) and enumerates every combination of listed,
    reviewed-by, the reviews API's state (each state, an unknown one, none),
    the facts (none, without the operator's verdict, with each verdict; fresh
    or stale; head same, different or unknown), `updated_at` inside the grace
-   window or an hour later, the checks and the author, and fails on any
-   absence outside that entry.
+   window or an hour later, the checks, the author, and *something happened
+   since the review* (nothing, a pending request, a re-request of the operator
+   or their team, a mention, a dismissal flag, ready again, an author reply),
+   and fails on any absence outside that entry (which requires that nothing
+   happened). `an_approval_at_the_head_on_fresh_facts_comes_back_when_anything_happens`
+   names each event and its reason.
 
 Precedence between the hiding groups: `ci_not_ready`, then `held`, then
 `awaiting_author`.
