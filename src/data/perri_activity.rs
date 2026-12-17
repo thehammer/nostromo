@@ -96,6 +96,11 @@ pub struct ActivityFacts {
     /// A commit by someone other than the bot author is on a bot PR's branch.
     /// `None` when not asked, or when the branch has more than 100 commits.
     pub foreign_commits: Option<bool>,
+    /// Every review request in the timeline the read saw, as `(who, when)`:
+    /// `who` is a login or `team:<database id>`, `when` RFC 3339.  Whether or
+    /// not I reviewed: a manual state is cleared by a request made after it
+    /// was set.
+    pub review_requests: Vec<(String, String)>,
     /// What the same read said about the PR's own state.
     pub is_draft: bool,
     pub closed_or_merged: bool,
@@ -186,9 +191,15 @@ impl ActivityFacts {
             .filter(|r| logins_match(&r.author, me))
             .filter_map(|r| Some((epoch(r.submitted_at.as_deref()?)?, r)))
             .max_by_key(|(t, _)| *t);
+        let review_requests: Vec<(String, String)> = timeline
+            .iter()
+            .filter(|e| e.kind == TimelineKind::ReviewRequested && !e.actor.is_empty())
+            .map(|e| (e.actor.clone(), e.at.clone()))
+            .collect();
         let Some((t, review)) = mine else {
             return ActivityFacts {
                 head_oid: head_oid.to_owned(),
+                review_requests,
                 ..ActivityFacts::default()
             };
         };
@@ -249,6 +260,7 @@ impl ActivityFacts {
             my_last_verdict: MyLastVerdict::from_state(&review.state),
             my_last_reviewed_head: review.commit_oid.clone(),
             head_oid: head_oid.to_owned(),
+            review_requests,
             ..ActivityFacts::default()
         }
     }

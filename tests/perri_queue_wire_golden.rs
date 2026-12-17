@@ -89,6 +89,7 @@ fn snapshot() -> PrQueueSnapshot {
                 held: 1,
                 ..Default::default()
             },
+            import_notice: None,
         }),
     }
 }

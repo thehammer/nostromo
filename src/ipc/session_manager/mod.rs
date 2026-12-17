@@ -872,6 +872,9 @@ pub struct SessionManager {
     authored_prs: Option<Arc<crate::data::authored_prs::DemandBoard>>,
     /// The hand-off verbs of that list (tell, start, link); `None` until wired.
     authored_pr_actions: Option<Arc<crate::data::authored_prs::AuthoredPrActions>>,
+    /// The Perri queue's manual states (defer, ignore, hold); `None` unless
+    /// Perri's queue runs here.
+    perri_queue_handle: Option<crate::data::perri_curation::handle::HiddenStoreHandle>,
     /// Every focus's activity counters, for the daemon's lifetime: a restart of
     /// the focus's process reuses its entry (see `focus_activity`).
     activity: ActivityBook,
@@ -993,6 +996,7 @@ impl SessionManager {
             keep_awake: None,
             authored_prs: None,
             authored_pr_actions: None,
+            perri_queue_handle: None,
             activity: ActivityBook::default(),
             commands: slash_commands::CommandBook::default(),
             queues: queue::QueueBook::default(),
@@ -3313,6 +3317,21 @@ impl SessionManager {
     /// The hand-off verbs, when wired.
     pub fn authored_pr_actions(&self) -> Option<Arc<crate::data::authored_prs::AuthoredPrActions>> {
         self.authored_pr_actions.clone()
+    }
+
+    /// Route the Perri queue's manual-state verbs to the queue source.
+    pub fn configure_perri_queue_handle(
+        &mut self,
+        handle: crate::data::perri_curation::handle::HiddenStoreHandle,
+    ) {
+        self.perri_queue_handle = Some(handle);
+    }
+
+    /// The Perri queue's manual states, when Perri's queue runs here.
+    pub fn perri_queue_handle(
+        &self,
+    ) -> Option<crate::data::perri_curation::handle::HiddenStoreHandle> {
+        self.perri_queue_handle.clone()
     }
 
     /// The authored-PR demand board, when the feature is enabled.

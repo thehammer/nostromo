@@ -1,0 +1,247 @@
+//! The one-time import of the ignore file Perri kept by hand
+//! (`<perri_state_dir>/ignore.jsonl`, one JSON object per line: `repo`,
+//! `number`, `head` or `head_sha`, `reason`, `note`).
+//!
+//! It runs once a queue fetch has landed, and only while the store has no
+//! import marker.  The file is opened read-only, a symlink is refused, and at
+//! most 256 KiB and 50 lines are read.  A line becomes `ignored` (back on a new
+//! head, set by `import`) only when its PR is open and its head is still the
+//! line's; otherwise it goes to the audit alone.  Lines that do not parse, and
+//! lines past the limit, are counted in one audit entry each.  The file is
+//! never written, renamed or deleted, and never read again once the marker is
+//! set.  A missing file sets no marker.
+
+use std::io::Read;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use super::audit::{AuditCause, AuditEntry, AuditEvent};
+use super::store::HiddenEntry;
+use super::{validate, ManualState, SetBy};
+use crate::approvals::device::is_hidden_char;
+use crate::data::github_client::GithubClient;
+use crate::data::perri_queue_native::QueueCaches;
+use crate::data::perri_queue_targeted::{probe_pr, ProbeResult};
+
+/// The file's name in Perri's state directory.
+pub const IGNORE_FILE: &str = "ignore.jsonl";
+/// At most this many bytes are read.
+pub const MAX_BYTES: u64 = 256 * 1024;
+/// At most this many lines are read; the rest are counted skipped.
+pub const MAX_LINES: usize = 50;
+/// The pane's "Imported n holds" notice lasts this long.
+pub const NOTICE_HOURS: i64 = 24;
+/// The reason an imported line gets when its own reason and note are empty.
+const EMPTY_REASON: &str = "Imported from Perri's notes";
+
+/// What one run did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportOutcome {
+    /// The file was read and the marker set.
+    pub ran: bool,
+    pub imported: u32,
+    /// Closed, out of date, unreadable, or already set by someone.
+    pub skipped: u32,
+    pub malformed: u32,
+    pub over_limit: u32,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    repo: String,
+    number: u64,
+    #[serde(default)]
+    head: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Run the import if it has not run.  `perri_state_dir` is
+/// `Config::perri_state_dir()`.
+pub async fn run(
+    client: &GithubClient,
+    me: &str,
+    caches: &mut QueueCaches,
+    perri_state_dir: &Path,
+) -> ImportOutcome {
+    if caches.manual.store.import_done().is_some() {
+        return ImportOutcome::default();
+    }
+    let Some(text) = read_capped(&perri_state_dir.join(IGNORE_FILE)) else {
+        return ImportOutcome::default();
+    };
+
+    let mut out = ImportOutcome {
+        ran: true,
+        ..Default::default()
+    };
+    let mut lines = Vec::new();
+    for (i, raw) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if i >= MAX_LINES {
+            out.over_limit += 1;
+            continue;
+        }
+        match parse(raw) {
+            Some(line) => lines.push(line),
+            None => out.malformed += 1,
+        }
+    }
+
+    for (repo, number, head, reason) in lines {
+        let now = caches.manual.clock.now();
+        if caches.manual.store.get(&repo, number).is_some() {
+            out.skipped += 1;
+            continue;
+        }
+        let open_head = match ledger_head(caches, &repo, number) {
+            Some(h) => Ok(h),
+            None => match probe_pr(client, &repo, number, me).await {
+                ProbeResult::Open(p) => Ok(p.head_sha),
+                ProbeResult::Terminal { .. } => Err(AuditCause::Closed),
+                ProbeResult::Failed(_) => Err(AuditCause::Unreadable),
+            },
+        };
+        // A short head in the file matches the full one it starts.
+        let same = |full: &str| full == head || (head.len() >= 7 && full.starts_with(&head));
+        let (skip, current) = match &open_head {
+            Ok(h) if same(h) => (None, h.clone()),
+            Ok(_) => (Some(AuditCause::OutOfDate), head.clone()),
+            Err(cause) => (Some(*cause), head.clone()),
+        };
+        let entry = HiddenEntry {
+            repo: repo.clone(),
+            number,
+            state: ManualState::Ignored,
+            reason,
+            deferred_to: None,
+            set_by: SetBy::import(),
+            set_at: now,
+            head_sha: current,
+            until: None,
+            resurface_on_new_head: true,
+            target_version: None,
+        };
+        match skip {
+            None => {
+                let line = AuditEntry::about(now, AuditEvent::Imported, &entry);
+                caches.manual.store.put(entry);
+                caches.manual.audit.append(&line);
+                out.imported += 1;
+            }
+            Some(cause) => {
+                let mut line = AuditEntry::about(now, AuditEvent::ImportedSkipped, &entry);
+                line.state = None;
+                line.reason_code = None;
+                line.cause = Some(cause);
+                caches.manual.audit.append(&line);
+                out.skipped += 1;
+            }
+        }
+    }
+
+    let now = caches.manual.clock.now();
+    for (cause, count) in [
+        (AuditCause::Malformed, out.malformed),
+        (AuditCause::OverLimit, out.over_limit),
+    ] {
+        if count > 0 {
+            let mut line =
+                AuditEntry::bare(now, "", 0, AuditEvent::ImportedSkipped).with_cause(cause);
+            line.set_by = Some(SetBy::import());
+            line.count = Some(count);
+            caches.manual.audit.append(&line);
+        }
+    }
+    caches.manual.store.mark_import_done(now, out.imported);
+    tracing::info!(
+        imported = out.imported,
+        skipped = out.skipped,
+        malformed = out.malformed,
+        over_limit = out.over_limit,
+        "perri ignore file imported"
+    );
+    out
+}
+
+/// The file's first [`MAX_BYTES`], read-only; `None` when it is missing, a
+/// symlink or unreadable.
+fn read_capped(path: &Path) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            tracing::warn!("perri ignore file is a symlink; not imported");
+            return None;
+        }
+        Ok(m) if !m.is_file() => return None,
+        Ok(_) => {}
+        Err(_) => return None,
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `(repo, number, head, reason)` from one line, or `None` when it does not
+/// parse or names no PR or head.  Unknown keys are ignored.
+fn parse(raw: &str) -> Option<(String, u64, String, String)> {
+    let line: Line = serde_json::from_str(raw).ok()?;
+    validate::pr(&line.repo, line.number).ok()?;
+    let head = line
+        .head
+        .or(line.head_sha)
+        .map(|h| h.trim().to_owned())
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 64
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })?;
+    let reason = [line.reason, line.note]
+        .into_iter()
+        .flatten()
+        .map(|t| clean(&t))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let reason: String = reason
+        .chars()
+        .take(validate::MAX_REASON_SCALARS)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let reason = if reason.is_empty() {
+        EMPTY_REASON.to_owned()
+    } else {
+        reason
+    };
+    Some((line.repo, line.number, head, reason))
+}
+
+/// One line with every character a person cannot see dropped.
+fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !is_hidden_char(*c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The head of an open PR the ledger knows, when it knows one.
+fn ledger_head(caches: &QueueCaches, repo: &str, number: u64) -> Option<String> {
+    caches
+        .candidates
+        .values()
+        .find(|c| c.number == number && c.repo.eq_ignore_ascii_case(repo))
+        .filter(|c| !c.closed_or_merged && !c.head_sha.is_empty())
+        .map(|c| c.head_sha.clone())
+}

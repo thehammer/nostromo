@@ -5188,6 +5188,85 @@ fn handle_client_msg(
             let _ = targeted_tx.send(authored_pr_refusal_reply(&msg, code));
         }
 
+        // ── The Perri queue's manual states: the verified app only. Anyone
+        // else is told `not_permitted`; it is logged by code alone.
+        msg @ (ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. })
+            if !crate::ipc::peer::perri_queue_verb_allowed(trust) =>
+        {
+            warn!(code = "not_permitted", "perri queue verb refused");
+            let _ = targeted_tx.send(perri_queue_refusal(&msg, "not_permitted"));
+        }
+
+        ClientMsg::PerriQueueAct {
+            request_id,
+            op,
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+            until_head_changes,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            let op = perri_queue_op(
+                op,
+                repo,
+                number,
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                until_head_changes,
+            );
+            tokio::spawn(async move {
+                use crate::data::perri_curation::{handle::QueueOpError, SetBy};
+                let result = match (handle, op) {
+                    (_, Err(e)) => Err(e),
+                    (None, Ok(_)) => Err(QueueOpError::PerriOff),
+                    (Some(h), Ok(op)) => {
+                        let actor = SetBy::operator(h.operator_label());
+                        h.apply(op, actor).await
+                    }
+                };
+                let reply = perri_queue_act_result(request_id, result);
+                if let ServerMsg::PerriQueueActResult { outcome, .. } = &reply {
+                    debug!(outcome = outcome.as_str(), "perri queue act answered");
+                }
+                let _ = tx.send(reply);
+            });
+        }
+
+        ClientMsg::PerriQueueHistory {
+            request_id,
+            repo,
+            number,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                use crate::data::perri_curation::handle::QueueOpError;
+                let result = match handle {
+                    None => Err(QueueOpError::PerriOff),
+                    Some(h) => h.history(&repo, number).await,
+                };
+                let reply = match result {
+                    Ok(entries) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries,
+                        outcome: "ok".to_owned(),
+                    },
+                    Err(e) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries: Vec::new(),
+                        outcome: e.code().to_owned(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+
         ClientMsg::AuthoredPrPreviewRequest {
             request_id,
             repo,
@@ -7443,8 +7522,121 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
             source: None,
             message: Some(format!("{}: {}", refusal.code, refusal.message)),
         },
+        ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. } => {
+            perri_queue_refusal(msg, &refusal.code)
+        }
         _ => ServerMsg::Error {
             message: format!("{}: {}", refusal.code, refusal.message),
+        },
+    }
+}
+
+/// The refusal frame for a Perri queue verb: a code, nothing else.
+fn perri_queue_refusal(msg: &ClientMsg, code: &str) -> ServerMsg {
+    match msg {
+        ClientMsg::PerriQueueHistory { request_id, .. } => ServerMsg::PerriQueueHistoryResp {
+            request_id: request_id.clone(),
+            entries: Vec::new(),
+            outcome: code.to_owned(),
+        },
+        ClientMsg::PerriQueueAct { request_id, .. } => ServerMsg::PerriQueueActResult {
+            request_id: request_id.clone(),
+            outcome: code.to_owned(),
+            revision: None,
+            group: None,
+        },
+        _ => ServerMsg::Error {
+            message: code.to_owned(),
+        },
+    }
+}
+
+/// The op a `PerriQueueAct` names.  An argument the verb does not take, or a
+/// verb this daemon does not know, is `invalid_args`; the values are checked
+/// when the op is applied.
+#[allow(clippy::too_many_arguments)]
+fn perri_queue_op(
+    verb: crate::ipc::protocol::PerriQueueVerb,
+    repo: String,
+    number: u64,
+    reason: Option<String>,
+    deferred_to: Option<String>,
+    until: Option<String>,
+    resurface_on_new_head: Option<bool>,
+    until_head_changes: Option<bool>,
+) -> Result<crate::data::perri_curation::handle::QueueOp, crate::data::perri_curation::handle::QueueOpError>
+{
+    use crate::data::perri_curation::{handle::QueueOp, validate};
+    use crate::ipc::protocol::PerriQueueVerb;
+    let given: Vec<&str> = [
+        ("reason", reason.is_some()),
+        ("deferred_to", deferred_to.is_some()),
+        ("until", until.is_some()),
+        ("resurface_on_new_head", resurface_on_new_head.is_some()),
+        ("until_head_changes", until_head_changes.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(name, _)| name)
+    .collect();
+    let allowed: &[&str] = match verb {
+        PerriQueueVerb::Defer => &["reason", "deferred_to", "until", "resurface_on_new_head"],
+        PerriQueueVerb::Ignore => &["reason", "until", "until_head_changes"],
+        PerriQueueVerb::Hold => &["reason", "until"],
+        PerriQueueVerb::Unhide => &[],
+        PerriQueueVerb::Unknown => {
+            return Err(crate::data::perri_curation::handle::QueueOpError::InvalidArgs("op"))
+        }
+    };
+    validate::known_arguments(&given, allowed)?;
+    let reason = reason.unwrap_or_default();
+    Ok(match verb {
+        PerriQueueVerb::Defer => QueueOp::Defer {
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+        },
+        PerriQueueVerb::Ignore => QueueOp::Ignore {
+            repo,
+            number,
+            reason,
+            until,
+            until_head_changes,
+        },
+        PerriQueueVerb::Hold => QueueOp::Hold {
+            repo,
+            number,
+            reason,
+            until,
+        },
+        PerriQueueVerb::Unhide | PerriQueueVerb::Unknown => QueueOp::Unhide { repo, number },
+    })
+}
+
+/// The answer to a `PerriQueueAct`: `ok` with the revision and group, or the
+/// refusal's code.
+fn perri_queue_act_result(
+    request_id: String,
+    result: Result<
+        crate::data::perri_curation::handle::Applied,
+        crate::data::perri_curation::handle::QueueOpError,
+    >,
+) -> ServerMsg {
+    match result {
+        Ok(applied) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: "ok".to_owned(),
+            revision: Some(applied.revision),
+            group: Some(applied.row_group),
+        },
+        Err(e) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: e.code().to_owned(),
+            revision: None,
+            group: None,
         },
     }
 }

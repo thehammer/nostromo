@@ -36,10 +36,15 @@
 //! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
 //! update type, ecosystem or commit author is `facts_missing`, not a hold.
 
+use chrono::{DateTime, Utc};
+
 use crate::data::{
     perri_activity::{ActivityFacts, MyLastVerdict},
     perri_curation::{
-        dependabot, AlsoReviewed, Curated, DependabotFacts, Ecosystem, QueueGroup, QueueReason,
+        audit::{AuditCause, AuditEvent},
+        dependabot,
+        store::HiddenEntry,
+        AlsoReviewed, Curated, DependabotFacts, Ecosystem, ManualState, QueueGroup, QueueReason,
         UpdateType,
     },
     perri_queue::CiState,
@@ -414,4 +419,94 @@ fn hold_lift_reason(
     } else {
         None
     }
+}
+
+// ── the manual states ─────────────────────────────────────────────────────────
+
+/// How far "not yet" a group is: the higher wins when a manual state meets an
+/// automatic one (`ci_not_ready` > `held` > `deferred` > `ignored` >
+/// `awaiting_author`).
+fn not_yet_rank(group: QueueGroup) -> u8 {
+    match group {
+        QueueGroup::CiNotReady => 5,
+        QueueGroup::Held => 4,
+        QueueGroup::Deferred => 3,
+        QueueGroup::Ignored => 2,
+        QueueGroup::AwaitingAuthor => 1,
+        QueueGroup::NeedsYou | QueueGroup::BumpsReady | QueueGroup::Unknown => 0,
+    }
+}
+
+/// Fold a PR's manual state into what the automatic rules decided.  A held PR
+/// with failing checks shows as checks failing, the hold kept under it; a
+/// manual ignore on a PR the dependabot rule holds shows as held by rule.
+/// `shown_by_hand` lifts only `awaiting_author`.  A state this build does not
+/// know changes nothing.
+pub fn fold_manual(auto: Curated, entry: Option<&HiddenEntry>) -> Curated {
+    let Some(entry) = entry else {
+        return auto;
+    };
+    let (group, reason) = match entry.state {
+        ManualState::Held => (QueueGroup::Held, QueueReason::ManualHold),
+        ManualState::Deferred => (QueueGroup::Deferred, QueueReason::ManualDefer),
+        ManualState::Ignored => (QueueGroup::Ignored, QueueReason::ManualIgnore),
+        ManualState::ShownByHand if auto.group == QueueGroup::AwaitingAuthor => {
+            return Curated {
+                group: QueueGroup::NeedsYou,
+                reason: QueueReason::ShownByHand,
+                ..auto
+            };
+        }
+        ManualState::ShownByHand | ManualState::Unknown => return auto,
+    };
+    if not_yet_rank(auto.group) >= not_yet_rank(group) {
+        auto
+    } else {
+        Curated {
+            group,
+            reason,
+            ..auto
+        }
+    }
+}
+
+/// What the daemon knows now about a PR that has a manual state.
+#[derive(Debug, Clone)]
+pub struct ResurfaceFacts<'a> {
+    pub now: DateTime<Utc>,
+    /// The PR's current head; empty when unknown (never a change).
+    pub head_sha: &'a str,
+    /// A review was requested of me (or a team of mine) after the state was set.
+    pub rerequested: bool,
+    /// The version a dependabot bump now moves to, when one can be read.
+    pub target_version: Option<&'a str>,
+}
+
+/// Does an event clear the entry, and how is it audited?  Re-request clears
+/// everything; `until` passing clears the state; a new head clears an ignore
+/// and a defer that come back on one (and "shown by hand"), never a hold; a
+/// different target version clears a hold.
+pub fn resurface_cause(
+    entry: &HiddenEntry,
+    f: &ResurfaceFacts<'_>,
+) -> Option<(AuditEvent, AuditCause)> {
+    if f.rerequested {
+        return Some((AuditEvent::Resurfaced, AuditCause::Rerequested));
+    }
+    if entry.until.is_some_and(|u| f.now >= u) {
+        return Some((AuditEvent::Expired, AuditCause::Until));
+    }
+    let new_head =
+        !f.head_sha.is_empty() && !entry.head_sha.is_empty() && f.head_sha != entry.head_sha;
+    if new_head && entry.resurface_on_new_head && entry.state != ManualState::Held {
+        return Some((AuditEvent::Resurfaced, AuditCause::NewHead));
+    }
+    if entry.state == ManualState::Held {
+        if let (Some(was), Some(now)) = (entry.target_version.as_deref(), f.target_version) {
+            if was != now {
+                return Some((AuditEvent::Resurfaced, AuditCause::TargetVersion));
+            }
+        }
+    }
+    None
 }
