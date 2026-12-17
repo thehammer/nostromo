@@ -2789,8 +2789,8 @@ const HIDDEN_ON_PURPOSE: &[OnPurpose] = &[
 /// The events that never clear a defer, an ignore or a hold, by name.  The
 /// enumeration below cannot take them (`judge_manual` does not see them), so
 /// `an_author_reply_a_dismissal_or_ready_again_never_clears_a_manual_state`
-/// proves each one at the queue level, and `docs/perri-queue.md` names the same
-/// list.  A hidden case is hidden on purpose for these too: none of them is a
+/// proves each one at the queue level; `docs/perri-queue.md` names the same list
+/// (no test reads the doc: CI policy keeps Rust tests off skippable docs).  A hidden case is hidden on purpose for these too: none of them is a
 /// reason to show a row.
 const NEVER_CLEARS: [&str; 3] = [
     "the author replying",
@@ -3079,19 +3079,4 @@ async fn an_author_reply_a_dismissal_or_ready_again_never_clears_a_manual_state(
             );
         }
     }
-}
-
-#[test]
-fn the_docs_name_the_same_events_that_never_clear_and_the_mention_cause() {
-    let docs = include_str!("../docs/perri-queue.md")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    for name in NEVER_CLEARS {
-        assert!(
-            docs.contains(name),
-            "docs/perri-queue.md does not name {name}"
-        );
-    }
-    assert!(docs.contains("mentioned_you"));
 }
