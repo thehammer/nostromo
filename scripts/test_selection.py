@@ -94,7 +94,7 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "MotherQuotaGateRealGestureTests", "MotherQuotaStoreTests", "MotherQuotaStripTests",
     "MotherQuotaStripWiringTests", "PaneContentViewForEachIdentityTests", "PersonGateTests", "Probe",
     "QGHarness", "QGKeyProbe", "QGSchedule", "QGWindow", "QSRig", "Recorder", "RecordingPreviewer",
-    "RunCommandMenuTests", "RunCommandWireTests", "SRBody", "SRDrawerPane", "SRForeignAreaPane",
+    "RunCommandMenuTests", "RunCommandWireTests", "RunMarkerTests", "SRBody", "SRDrawerPane", "SRForeignAreaPane",
     "SRPaneHost", "SRRig", "SRSolidView", "SRTerminalSurface", "ScreenshotRedactionTests", "SentLog",
     "SessionQueueWireTests", "SlackFake", "SlackTestClock", "StagingCallLog", "StagingInsertControllerTests",
     "StagingRig", "StagingRigState", "StagingSide", "StandupCopyTextTests", "StandupFrameWiringTests",
@@ -102,7 +102,8 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "Timer", "TrackerGateClock", "TrackerGateEditLog", "TrackerGateHarness", "TrackerHostileTextTests",
     "TrackerLargeBoardTests", "TrackerManualClock", "TrackerManualScheduler", "TrackerPaneClockTests",
     "TrackerPaneViewTests", "TrackerRowLayoutTests", "TrackerScrollSafetyTests", "TrackerStoreTests",
-    "TrackerTickingClock", "TranscriptModeChipTests", "TranscriptViewMenuTests", "UplinkSecurityCopyTests",
+    "TrackerTickingClock", "TranscriptLinkAdversarialTests", "TranscriptLinkDisplayAndSweepTests", "TranscriptLinkHostGuardTests",
+    "TranscriptLinkPolicyTests", "TranscriptLinkStreamingTests", "TranscriptModeChipTests", "TranscriptViewMenuTests", "UplinkSecurityCopyTests",
     "W", "WiringRequester", "WiringScheduler", "WorkQueryTests", "WorkWireDecodingTests",
 ))
 
