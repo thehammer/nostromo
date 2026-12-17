@@ -1,0 +1,83 @@
+name: Test selection (advisory)
+
+# Reports, for every pull request to main, which Mac test classes a coverage-based selection WOULD
+# run, from the newest map published by `Test class map (nightly)` (docs/ci.md, "Test selection
+# (advisory)"). Advisory only: it changes no other job, is never a required check, never comments
+# on the pull request (its token has no pull-requests or issues permission) and never fails
+# (`continue-on-error: true`, and scripts/test_selection.py exits 0 on every error path).
+#
+# Security: read-only token, no secrets. It runs the pull request's merge commit exactly as `CI`
+# does. The map comes only from a schedule or dispatch run of the nightly on main of this
+# repository, and is parsed as data. Workflow expressions reach `run:` only through `env:`.
+# tests/ci_policy/test_test_selection_workflows.py pins these properties.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: test-selection-advisory-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advise:
+    name: Test selection (advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+
+    steps:
+      # The pull request's merge commit, as `changes` in ci.yml checks it out.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find the newest class map
+        id: find
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/test_selection.py find-map --repo "$GITHUB_REPOSITORY" --output "$GITHUB_OUTPUT"
+
+      - name: Download the class map
+        if: steps.find.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-test-class-map
+          run-id: ${{ steps.find.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/map
+
+      - name: List the changed files
+        run: |
+          if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+            git diff -z --no-renames --name-status 'HEAD^1' HEAD > "$RUNNER_TEMP/changes.bin"
+          fi
+
+      - name: Report what selection would run
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MAP_RUN_ID: ${{ steps.find.outputs.run_id }}
+        run: >-
+          python3 -I scripts/test_selection.py advise
+          --map "$RUNNER_TEMP/map/class-map.json" --changes "$RUNNER_TEMP/changes.bin"
+          --out "$RUNNER_TEMP/advice/advice.json" --summary "$GITHUB_STEP_SUMMARY"
+          --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --merge-sha "$GITHUB_SHA"
+          --base-sha "$BASE_SHA" --map-run-id "$MAP_RUN_ID"
+
+      # Read by `Test selection outcomes` to count false negatives.
+      - name: Upload the advice
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-selection-advice
+          path: ${{ runner.temp }}/advice/advice.json
+          if-no-files-found: warn
+          retention-days: 30

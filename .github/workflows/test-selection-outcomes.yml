@@ -1,0 +1,53 @@
+name: Test selection outcomes
+
+# Joins each `Test selection (advisory)` report with the Mac shard results of the same pull request
+# head (every attempt) and of its merge commit on main, and keeps a ledger of what selection would
+# have missed: a false negative is a failing, non-flaky class that the advice skipped (docs/ci.md,
+# "Test selection (advisory)"). A false negative is a `::warning::`; nothing gates on this workflow.
+#
+# Security: read-only token, no secrets, `main` only, and it checks out nothing but main. Every
+# downloaded artifact and log is data: size-capped, schema-checked, never executed. The API token
+# is never sent to the blob-storage host the downloads redirect to.
+# tests/ci_policy/test_test_selection_workflows.py pins these properties.
+
+on:
+  schedule:
+    # 12:41 UTC: a few hours after `Test class map (nightly)` (08:17 UTC).
+    - cron: '41 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: test-selection-outcomes
+  cancel-in-progress: false
+
+jobs:
+  ledger:
+    name: Test selection outcomes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Update the ledger
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I scripts/test_selection_outcomes.py --repo "$GITHUB_REPOSITORY" --days 14
+          --out "$RUNNER_TEMP/ledger/ledger.jsonl" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the ledger
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-selection-ledger
+          path: ${{ runner.temp }}/ledger/ledger.jsonl
+          if-no-files-found: error
+          retention-days: 90

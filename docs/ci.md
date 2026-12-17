@@ -43,6 +43,10 @@ lives in `Rust clippy`, so the required `Build & Lint` check needs no change.
 Every job except the advisory launch smoke can also be dispatched by hand on a
 branch, alone or in groups; see "Running CI on a branch (dispatch)" below.
 
+`Test selection (advisory)` (its own workflow, Linux, never required, never fails) reports on every
+pull request which Mac test classes a coverage map says the change touches; see "Test selection
+(advisory)" below.
+
 `make mac-test` and `make kit-test` remain the local commands; the Swift jobs
 run exactly those Makefile targets (the shards add `SHARD=<n>`), so a local
 failure and a PR-checks failure are the same failure.
@@ -1277,6 +1281,164 @@ actually caught. Do not flip it on just because the streak is met.
   multi-pane split for the observation window," not "the GUI is correct."**
 - No retry logic exists anywhere in the workflow. A flaky INCONCLUSIVE is
   re-run by a human, on purpose, one job at a time — never automatically.
+
+## Test selection (advisory)
+
+The Mac shards are the CI bottleneck (three ~25-minute jobs on hosted `macos-26` runners for most
+pull requests). A static type-reference map cannot select Mac tests safely (the app is
+hub-connected), but a dynamic per-class coverage map can: record nightly on `main` which source files
+each test class executes, and on a pull request select the classes whose files changed. This section
+describes the **advisory** phase only: three workflows that record the map, report what selection
+*would* have run on every pull request, and measure what it would have missed. They change no gate,
+no required check and no job of `ci.yml`; every pull request still runs every shard.
+
+| Workflow | When | Runner | What it does |
+|---|---|---|---|
+| `Test class map (nightly)` (`test-class-map-nightly.yml`) | 08:17 UTC daily, or dispatch; `main` only | macos-26 x3, then ubuntu-24.04 | records the map, publishes the `mac-test-class-map` artifact (30 days) |
+| `Test selection (advisory)` (`test-selection-advisory.yml`) | every pull request to `main` | ubuntu-24.04 | writes the one-line report and uploads the advice (`test-selection-advice`, 30 days) |
+| `Test selection outcomes` (`test-selection-outcomes.yml`) | 12:41 UTC daily, or dispatch; `main` only | ubuntu-24.04 | joins advice with Mac shard results, keeps the ledger (`test-selection-ledger`, 90 days) |
+
+### The map
+
+Each nightly shard runs the normal `make mac-test SHARD=<n>` (the same split as the PR shards) with
+`MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES"` and `NOSTROMO_TEST_COVERAGE_DIR` set (also as
+`TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR`, which xcodebuild forwards to the test process without the
+prefix). `MAC_TEST_EXTRA_FLAGS` is empty everywhere else, so `make mac-test` and every PR job run
+exactly the command they ran before; a policy test asserts that `ci.yml` never sets it.
+
+`CoverageRecorder` (`macOS/NostromoTests/CoverageRecorder.swift`), installed by the bundle's principal
+class only when the variable is set, resets the LLVM profile counters when a test class's suite starts
+and writes `<dir>/<Class>.profraw` when it finishes. It resolves the profile runtime with `dlsym` in the
+test bundle's own image, so an uninstrumented build (every PR build) still links and the recorder is
+simply never installed. It prints `coverage-recorder: active dir=<dir>` once; with the variable set but
+the runtime symbols missing it prints `coverage-recorder: ERROR runtime symbols missing` and writes
+`<dir>/RECORDER-ERROR`. The shard fails unless the log has the active line, at least one profile
+exists and there is no error marker. Granularity is the class, never finer; bundle setup is attributed
+to no class.
+
+`scripts/test_selection_map.py shard` turns each profile into the repo files that class covered
+(`llvm-profdata merge -sparse`, `llvm-cov export -summary-only` against the test bundle's binary,
+which links NostromoKit statically; files outside the repo or under `macOS/build` are dropped) plus its
+test count and seconds from the log. `merge` joins the three shards into the published map:
+
+```
+{"schema": 1, "commit", "run_id", "generated_at", "full_suite_passed",
+ "files": [sorted repo paths],
+ "classes": {"<Class>": {"files": [indices into files], "tests", "seconds", "shard"}},
+ "empty_classes": [...], "uncovered_files": [tracked app and package sources no class covers]}
+```
+
+`merge` publishes nothing when a shard map is missing or malformed, a class is in two shards, no
+covered file is under `macOS/Nostromo/` or none under `Shared/NostromoKit/Sources/` (instrumentation or
+package coverage missing), under 90% of the classes the logs ran have an entry, or the map is over
+20 MB. Test failures do not stop it: the map is published with `"full_suite_passed": false` and the
+workflow is red (it doubles as a full-suite run on `main`). The test step's limit is 55 minutes
+(coverage costs an estimated 10-30% on top of the ~22-minute PR step), inside a 100-minute job.
+
+### The report
+
+On every pull request, `scripts/test_selection.py find-map` picks the newest map, `advise` compares
+it with `git diff --no-renames --name-status HEAD^1 HEAD` of the merge commit, and the job summary
+says, in this order:
+
+```
+Test selection (advisory): would run N of M classes (X% of tests); skipped K.
+run all: <reasons>            or   selected by: <up to 10 changed paths>
+map: <age>h old, commit <sha>, run <id>      or   map: none
+```
+
+`X%` is the share of the map's tests (not classes) that would run. The rules, in order:
+
+1. no map, an unreadable map, an unknown schema, or a map older than 48 hours: run all;
+2. no changed files: run all;
+3. paths `ci_changes.py` already skips for the Mac shards are dropped; if nothing is left, `mac gate
+   off` (the shards would not run at all; nothing is selected);
+4. an added or deleted file (a rename is a delete plus an add): run all;
+5. any path that is not a `.swift` file under `macOS/Nostromo/` or `macOS/NostromoTests/` (all of
+   `Shared/**`, the Xcode project, package manifests, `macOS/ci/**`, `Makefile`, `scripts/**`,
+   `.github/**`, assets, plists, entitlements, fixtures): run all;
+6. a changed file no class covers: run all;
+7. otherwise select the classes whose covered files changed, plus the always-run set: the three
+   `ZRealNostromoGuardShard<n>Tests`, `mac_shards.PINNED_TO_LISTED_SHARDS`, and every class declared
+   in a test file that reads repo files by path (coverage cannot see a file read as text; a policy
+   test derives this list with the read scanner of `test_ci_changes.py` and fails when a name is
+   missing from `_SOURCE_SCANNING_CLASSES`).
+
+Any error answers `run all: selector error`. The check never fails: every script path exits 0 and the
+job has `continue-on-error: true`. Until the first nightly after merge, every report says
+`run all: no map`.
+
+### The ledger
+
+`Test selection outcomes` keeps one row per pull request head in `test-selection-ledger`
+(`ledger.jsonl`). For each advisory run of the last 14 days it reads the advice, then every attempt of
+the `CI` pull_request runs of that head: the failed `Mac tests shard n/3` jobs' logs give the failing
+classes (`Test Case '-[NostromoTests.<Class> <test>]' failed`). A class that failed in one attempt and
+whose shard passed in a later one is **flaky**. If the pull request merged with that head, the `CI`
+push run of the merge commit is read the same way. A **false negative** is a failing, non-flaky class
+that the advice skipped (`select` or `mac gate off`; `run all` cannot have one). It is a `::warning::`
+and a row of the summary table; the workflow still succeeds.
+
+Rows whose CI is still running or missing are `pending` and recomputed on the next run; final rows
+are kept as they are; rows are replaced by `(pr, head_sha)`, so re-runs are idempotent; rows older than
+60 days are dropped. Advice produced by a fork's pull request is kept with `"trusted": false` and never
+counted. Read the summary as: rows (final, pending, untrusted), how many would have selected and the
+median share of tests, failing Mac classes seen, false negatives (with PR, class and whether PR-time
+or post-merge), flaky classes.
+
+### Security model
+
+- No secrets: only `GITHUB_TOKEN`, read-only everywhere (`contents: read`; plus `actions: read` for the
+  advisory and outcomes; plus `pull-requests: read` for outcomes). No `pull_request_target`, no
+  `workflow_run`, no write permission of any kind. The advisory's token cannot comment on a pull
+  request.
+- The advisory runs the pull request's merge commit with a read-only token, exactly as `CI` does: the
+  existing trust model for `pull_request`, nothing new for a fork.
+- Maps are accepted only from `test-class-map-nightly.yml` runs on `main` of this repository triggered
+  by `schedule` or `workflow_dispatch`, and the nightly's jobs refuse to run on any other ref. The
+  nightly and outcomes workflows run only `main`'s code and check out nothing from a pull request.
+- Everything downloaded (the map, advice artifacts, job logs, the previous ledger) is data: size-capped,
+  schema-checked, never executed, never interpolated into a shell. Class names are validated as
+  identifiers and paths escaped before they reach a job summary. Workflow expressions reach `run:`
+  only through `env:`.
+- Artifact and log downloads redirect to blob storage; the client drops the `Authorization` header on
+  every redirect, so the token never leaves `api.github.com`.
+
+`tests/ci_policy/test_test_selection_workflows.py` pins these properties of the three workflow files.
+
+### Failure modes
+
+- No map yet, map expired, download failed, map unreadable or older than 48 hours: the report says
+  `run all: no map` (or `map unreadable`, `map stale (<h>h)`), the advice is uploaded, the job succeeds.
+- Selector or API error in `find-map` or `advise`: `run all: selector error`, exit 0. A runner or
+  checkout failure is covered by the job's `continue-on-error`.
+- Nightly: a shard that loses its runner or times out leaves no map that night (the report shows the
+  older map's age, then `stale`); an inactive or broken recorder fails its shard and publishes no map,
+  never a partial one; test failures publish the map with `full_suite_passed: false` and a red run.
+- Outcomes: a missing advice artifact, CI run or log leaves the row `pending`; an error on one row does
+  not stop the others; failing to list the advisory runs or read the previous ledger fails only this
+  scheduled workflow (and uploads no ledger, so the previous one stays the newest).
+
+### Gating later (design notes, not implemented)
+
+Gating is a separate decision, taken only on the ledger's evidence:
+
+- **Shape: a dynamic shard count.** In `changes`, if the selected classes' test-seconds fit one shard's
+  budget, shard 1 runs `-only-testing` the selected classes and shards 2 and 3 run on Linux and report
+  success explicitly (the pattern of `mac == 'false'`); otherwise all three run as today. Check names
+  do not change; `ci_mac_aggregate.py` still requires every scheduled shard and lowers its
+  executed-tests floor to the selected count. Classes are never split, the always-run set always runs,
+  and pushes to `main` and the nightly always run everything.
+- **New classes:** the map only knows classes that existed at its commit. The gate must also run every
+  class the pull request's test files declare that the map does not list (a new class added to an
+  existing file is otherwise in neither `selected` nor `skipped`).
+- **Kill switch:** the repository variable `TEST_SELECTION_GATE`; unset or anything but `on` means full
+  runs. The advisory keeps running either way.
+- **Auto-disable:** flipping a repository variable needs a write credential, which this design does not
+  allow. Instead the gate reads the newest `test-selection-ledger` and falls back to full runs while
+  any unreviewed false negative from the last N days is in it.
+- **Entry criteria:** 4-6 weeks or ~100 pull requests of ledger with zero trusted false negatives, and
+  a measured saving worth the complexity.
 
 ## Local build scratch volume (`/Volumes/Scratch`, optional)
 
