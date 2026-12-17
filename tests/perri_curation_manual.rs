@@ -1549,3 +1549,45 @@ async fn an_op_changes_the_revision_and_a_poll_that_changes_nothing_does_not() {
     let after = h.poll().await.revision();
     assert_eq!(after, applied.revision);
 }
+
+// ── a state whose PR left the ledger but is still open ───────────────────────
+
+/// GraphQL probes the last poll sent for `number`.
+async fn probes_of(h: &Harness, number: u64) -> usize {
+    h.server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/graphql")
+        .filter(|r| {
+            let body = String::from_utf8_lossy(&r.body);
+            body.contains("PrProbe") && body.contains(&format!("\"number\":{number}"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn a_state_whose_pr_left_the_list_but_is_still_open_is_kept_and_probed_once() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(ignore(B, "not mine", None));
+
+    // B is no longer listed for me (someone else approved it), but it is open.
+    let n = h.world.pr("B")["number"].as_u64().unwrap();
+    h.world.pr("B")["search"] = json!([]);
+    h.world.probes.insert(n, ("OPEN", false));
+    let r = h.poll().await;
+    assert!(r.row("B").is_none(), "B is not listed");
+    assert_eq!(probes_of(&h, B).await, 1, "one probe finds out it is open");
+    assert!(h.caches.manual.store.get(REPO, B).is_some(), "its state stays");
+
+    h.poll().await;
+    assert_eq!(probes_of(&h, B).await, 0, "not probed again while it stays away");
+    assert!(h.caches.manual.store.get(REPO, B).is_some());
+
+    // Listed again: the ignore still applies.
+    h.world.pr("B")["search"] = json!(["needs"]);
+    let r = h.poll().await;
+    assert_eq!(r.placed("B"), Some((Ignored, ManualIgnore)));
+}

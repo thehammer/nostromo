@@ -174,3 +174,58 @@ impl HiddenStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn entry(number: u64, minute: u32) -> HiddenEntry {
+        HiddenEntry {
+            repo: "example-org/app".into(),
+            number,
+            state: ManualState::Ignored,
+            reason: "r".into(),
+            deferred_to: None,
+            set_by: SetBy::operator("mac"),
+            set_at: Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap()
+                + chrono::Duration::minutes(i64::from(minute)),
+            head_sha: "h".into(),
+            until: None,
+            resurface_on_new_head: true,
+            target_version: None,
+        }
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_entry_is_retired_first() {
+        let mut store = HiddenStore::in_memory();
+        // Set out of order, so "oldest" is by `set_at`, not by insertion.
+        store.put(entry(1, 50));
+        store.put(entry(2, 10));
+        for n in 3..=(MAX_ENTRIES as u64) {
+            assert!(store.put(entry(n, 100 + n as u32)).retired.is_empty());
+        }
+        let outcome = store.put(entry(9_999, 9_999));
+        assert_eq!(outcome.retired.len(), 1);
+        assert_eq!(outcome.retired[0].number, 2, "the oldest set_at goes");
+        assert_eq!(store.entries().len(), MAX_ENTRIES);
+        assert!(store.get("example-org/app", 2).is_none());
+    }
+
+    #[test]
+    fn one_entry_per_pr_whatever_the_repository_case() {
+        let mut store = HiddenStore::in_memory();
+        store.put(entry(7, 1));
+        let mut again = entry(7, 2);
+        again.repo = "Example-Org/App".into();
+        again.state = ManualState::Held;
+        let outcome = store.put(again);
+        assert_eq!(outcome.replaced.map(|e| e.state), Some(ManualState::Ignored));
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(
+            store.get("example-org/app", 7).map(|e| e.state),
+            Some(ManualState::Held)
+        );
+    }
+}

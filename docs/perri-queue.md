@@ -2,8 +2,8 @@
 
 The daemon sorts every PR GitHub lists for the operator into **groups**, by
 rule, in one place (`src/data/perri_curation/`). Every surface reads that
-result; none of them re-derives it. This page covers the automatic part;
-manual states (defer, ignore, hold) are a later slice.
+result; none of them re-derives it. This page covers the automatic rules and
+the manual states (defer, ignore, hold; see [Manual states](#manual-states)).
 
 ## Groups
 
@@ -12,9 +12,11 @@ manual states (defer, ignore, hold) are a later slice.
 | `needs_you` | The operator should look at it. | `queue` |
 | `bumps_ready` | A dependabot PR with green checks that no rule holds: safe to approve in a sweep. | `queue` |
 | `awaiting_author` | The operator reviewed it at its current head and said something; it is the author's turn. | `queue_hidden` |
-| `held` | A dependabot PR held on purpose, by rule (a changed target version shows as the reason `new_target_version`). | `queue_hidden` |
+| `held` | A dependabot PR held on purpose, by rule (a changed target version shows as the reason `new_target_version`), or a PR held by hand. | `queue_hidden` |
 | `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. Checks that could not be read are not red: on a bump that would be ready, that is `needs_you` (`facts_missing`); a held bump stays `held`. | `queue_hidden` |
 | `deferred`, `ignored` | Produced only by the manual states. | `queue_hidden` |
+
+A row shown in Needs you by hand (`shown_by_hand`) is in `queue`.
 
 A PR the operator approved at its current head (known, see rule 2) is in
 **neither** list and in no count. A closed, merged or draft PR, and the operator's own PRs, are absent
@@ -198,20 +200,148 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   so both paths run the same `curate`.
 - The 15-minute approval suppression stays as a bridge for search-index lag.
 
+## Manual states
+
+A person or Perri can park a PR by hand. One PR has at most one manual state,
+keyed by `(repo, number)` (the repository compared case-insensitively). A later
+write replaces an earlier one.
+
+| State | Group | Comes back when |
+|---|---|---|
+| `deferred` | `deferred` | `until` passes (default 7 days), a new head (unless `resurface_on_new_head: false`), a re-request, or unhide. |
+| `ignored` | `ignored` | A new head (unless `until_head_changes: false`), `until`, a re-request, or unhide. |
+| `held` | `held` | `until`, a re-request, unhide, or (dependabot) a different target version. **Not** a new head. |
+| `shown_by_hand` | `needs_you` (`shown_by_hand`) | Unhide on a row waiting on its author: the automatic `awaiting_author` is lifted until the head changes. |
+
+They are set by the operator (the Mac app's `PerriQueueAct`, recorded as
+`set_by: operator` with this Mac's name; phone and iPad come later), or by
+Perri's session (MCP, a later slice). The dependabot rule's holds carry
+`set_by: rule`. Nothing here writes to GitHub.
+
+### Precedence
+
+`ci_not_ready` > `held` > `deferred` > `ignored` > `awaiting_author`. A held
+PR with red checks shows as checks failing, its hold kept under it. A manual
+ignore on a PR the dependabot rule holds shows as held by rule, the ignore
+kept. A manual state on an approved PR (absent from the queue) or a draft
+stays, and applies again when the PR is back.
+
+Each row with a manual state, or held by rule, carries `hidden`: `state`,
+`reason`, `deferred_to`, `set_by` (`kind`, `label`), `set_at`, `until` and
+`resurface_on` (`new_head`, `until`, `rerequested`, `target_version`). A rule
+hold has `set_by.kind: rule` and `resurface_on: [target_version]`.
+
+### Re-surface rules
+
+Applied before every render, from what the ledger already holds (no extra
+read):
+
+| Event | Clears | Audit |
+|---|---|---|
+| A review requested of the operator (or a team of his) after the state was set | every manual state | `resurfaced`, cause `rerequested` |
+| `until` passes | the state (the queue wakes at the soonest `until` to re-render) | `expired`, cause `until` |
+| New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand` | `resurfaced`, cause `new_head` |
+| New head | **not** `held` | |
+| A dependabot PR's target version differs from the one held at | `held`, after which the dependabot rule judges it again (a major is held again by rule, audited `set` by `rule`) | `resurfaced`, cause `target_version` |
+| The PR closed or merged | the state | `retired`, cause `closed` or `merged` |
+
+A PR with a state that is not open in the ledger is probed once (the existing
+one-PR GraphQL read, at most 10 a poll) to learn whether it closed or merged.
+Still open (no longer listed for the operator), it keeps its state and is not
+probed again until it is back. Reopened, a PR is judged fresh: its state was
+retired.
+
+### Unhide
+
+"Show in Needs you" clears a manual state. On a row the rules put in
+`awaiting_author`, it also keeps it in `needs_you` for this head. It has no
+effect on `ci_not_ready` (`no_effect_on_checks`), and a rule hold re-applies:
+the answer's `group` says `held`.
+
+### Bounds
+
+- `reason`: required for defer, ignore and hold; 1 to 140 Unicode scalars
+  after trimming; one line. Every control character (line breaks and tabs
+  included), every format character (bidi overrides, zero-width) and the line
+  and paragraph separators are refused, by the rule the approvals use for
+  `hidden_characters`. A short note about the PR (no patient or customer
+  details).
+- `deferred_to`: optional; 1 to 39 characters of `[A-Za-z0-9-]`, a leading `@`
+  dropped; shown as typed.
+- `until`: an RFC 3339 instant, or `YYYY-MM-DD` (00:00 that day in the
+  daemon's zone); strictly in the future, at most 30 days ahead.
+- An argument the verb does not take is refused.
+
+Every refusal is `invalid_args`. The other answers are `not_found` (no such
+open PR in the queue), `no_effect_on_checks`, `perri_off` (the queue does not
+run here) and, from the server, `not_permitted` (not the verified Mac app) and
+`requires_secure_connection` (a network peer). `primary_unreachable` and
+`not_on_this_mac` are reserved for sharing across Macs. The same op twice
+changes nothing and does not move the revision.
+
+### Store
+
+`perri-queue-holds.json` under the daemon's state directory (mode `0600`,
+written atomically): the entries, at most 500 (the oldest is retired first,
+audited `retired`, cause `capacity`), and the import marker.
+
+### Audit
+
+`perri-queue-audit.jsonl` beside it (mode `0600`), appended. Every line has the
+same keys, `null` when they do not apply: `ts`, `repo`, `number`, `event`
+(`set`, `changed`, `unhidden`, `resurfaced`, `expired`, `retired`, `imported`,
+`imported_skipped`), `state`, `reason_code`, `reason`, `deferred_to`,
+`set_by`, `head_sha`, `resurface_on`, `cause` and `count`. Entries older than
+90 days are pruned at start and daily. `PerriQueueHistory` returns a PR's
+entries, newest first, at most 50.
+
+Logs carry closed words and counts only: never a reason, a title or a login.
+
+### The one-time import
+
+Once the first queue fetch lands, and only while the store has no import
+marker, the daemon reads Perri's ignore file (`ignore.jsonl` in Perri's state
+directory): read-only, a symlink refused, at most 256 KiB and 50 lines. Each
+line (`repo`, `number`, `head` or `head_sha`, `reason`, `note`; other keys are
+ignored) becomes `ignored`, back on a new head, `set_by: import`, with the
+reason `reason · note` (control characters dropped, cut to 140), **only** when
+its PR is open and its head is still the line's. Otherwise it is in the audit
+alone (`imported_skipped`, cause `closed`, `out_of_date` or `unreadable`).
+Lines that do not parse, and lines past the 50th, are counted in one entry
+each. The file is never written, renamed or deleted, and never read once the
+marker is set; a missing file sets no marker. For 24 hours `curation` carries
+`import_notice: {imported, at}`.
+
+### Wire
+
+- `ClientMsg::PerriQueueAct {request_id, op: defer|ignore|hold|unhide, repo,
+  number, reason?, deferred_to?, until?, resurface_on_new_head?,
+  until_head_changes?}` → `ServerMsg::PerriQueueActResult {request_id,
+  outcome, revision?, group?}`.
+- `ClientMsg::PerriQueueHistory {request_id, repo, number}` →
+  `ServerMsg::PerriQueueHistoryResp {request_id, entries, outcome}`.
+
+Both are accepted only from the verified Mac app (`perri_queue_verb_allowed`):
+a local process that is not the app gets `not_permitted`, and every network
+peer, paired device, satellite and routed read is refused before dispatch.
+
 ## Revision
 
 `perri-queue-revision.json` under the daemon's state directory (mode `0600`)
 holds the revision and the fingerprint (a SHA-256 over the sorted `(repo,
-number, group, reason, also_reviewed, ci_state, head_sha)` plus the counts) it
-was computed from. The revision goes up by one when the fingerprint changes and
+number, group, reason, also_reviewed, ci_state, head_sha)`, the counts, and
+every manual state's `(repo, number, state, set_by, set_at, until, reason
+hash)`) it was computed from. An op that changes nothing moves nothing. The revision goes up by one when the fingerprint changes and
 never goes back across restarts.
 
 ## Egress
 
 A work satellite's uplink keeps `group`, `reason`, `also_reviewed`,
 `my_last_verdict` and the dependabot `update_type`, `ecosystem`,
-`batch_ready`, `has_foreign_commits`. Titles, authors, versions, package names
-and the reviewed head are stripped; lists are capped and counts bounded.
+`batch_ready`, `has_foreign_commits`, and of a row's `hidden` only `state` and
+`set_by.kind`. Titles, authors, versions, package names, the reviewed head, a
+manual state's reason, person, label and times, and the import notice are
+stripped; lists are capped and counts bounded.
 
 ## Push timing
 
