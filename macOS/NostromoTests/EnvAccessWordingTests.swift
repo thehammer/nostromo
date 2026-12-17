@@ -833,3 +833,239 @@ final class EnvAccessStoreTests: XCTestCase {
         XCTAssertEqual(rig.store.pendingRequestId, "req-1")
     }
 }
+
+// MARK: - Review fixes: the delay restarts, Load acts on what was shown, nothing survives a reconnect
+
+final class EnvAccessReviewFixTests: XCTestCase {
+
+    private final class Rig {
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        var sent: [EnvAccessClientMessage] = []
+        private(set) var store: EnvAccessStore!
+        init() {
+            store = EnvAccessStore(transport: { [unowned self] in self.sent.append($0) }, now: { [unowned self] in self.clock })
+        }
+        func advance(_ seconds: TimeInterval) { clock = clock.addingTimeInterval(seconds) }
+    }
+
+    // MARK: Open's delay starts over each time the window becomes key
+
+    func testTheDelayStartsOverWhenTheWindowBecomesKeyAgain() {
+        let rig = Rig()
+        _ = rig.store.present(.request(request()), focusName: noFocus)
+        rig.advance(5)
+        XCTAssertTrue(rig.store.canOpen(windowIsKey: true), "up for five seconds, key all along")
+        // The person was in another app and comes back: the first click only brings the window forward.
+        rig.store.windowBecameKey()
+        XCTAssertFalse(rig.store.canOpen(windowIsKey: true))
+        XCTAssertFalse(rig.store.open(requestId: "req-1", windowIsKey: true))
+        rig.advance(0.999)
+        XCTAssertFalse(rig.store.canOpen(windowIsKey: true))
+        rig.advance(0.001)
+        XCTAssertTrue(rig.store.canOpen(windowIsKey: true))
+        XCTAssertTrue(rig.store.open(requestId: "req-1", windowIsKey: true))
+        XCTAssertEqual(rig.sent, [.confirmAnswer(requestId: "req-1", approve: true)])
+    }
+
+    func testAWindowThatBecameKeyWithNoRequestChangesNothing() {
+        let rig = Rig()
+        rig.store.windowBecameKey()
+        _ = rig.store.present(.request(request()), focusName: noFocus)
+        rig.advance(1)
+        XCTAssertTrue(rig.store.canOpen(windowIsKey: true), "a key notice before the request does not delay it")
+    }
+
+    func testANewRequestForgetsAnEarlierKeyTime() {
+        let rig = Rig()
+        _ = rig.store.present(.request(request(requestId: "a")), focusName: noFocus)
+        rig.advance(1)
+        rig.store.windowBecameKey()
+        _ = rig.store.deny(requestId: "a")
+        rig.advance(10)
+        _ = rig.store.present(.request(request(requestId: "b")), focusName: noFocus)
+        rig.advance(1)
+        XCTAssertTrue(rig.store.canOpen(windowIsKey: true))
+    }
+
+    // MARK: Load acts on the preview the person was shown, once
+
+    func testLoadForAPreviewTheStoreNoLongerHoldsSendsNothing() {
+        let rig = Rig()
+        rig.store.receive(preview: preview(id: "shown"))
+        rig.store.receive(preview: preview(id: "newer"))
+        XCTAssertFalse(rig.store.load(previewId: "shown"))
+        XCTAssertTrue(rig.sent.isEmpty)
+        XCTAssertTrue(rig.store.load(previewId: "newer"))
+        XCTAssertEqual(rig.sent, [.policyReloadConfirm(previewId: "newer")])
+    }
+
+    func testASecondLoadBeforeTheReplyIsNotSent() {
+        let rig = Rig()
+        rig.store.receive(preview: preview(id: "p1"))
+        XCTAssertTrue(rig.store.load(previewId: "p1"))
+        XCTAssertTrue(rig.store.isLoading)
+        XCTAssertFalse(rig.store.load(previewId: "p1"), "a double click sends one confirm")
+        XCTAssertEqual(rig.sent, [.policyReloadConfirm(previewId: "p1")])
+        rig.store.receive(policyState: EnvPolicyState(state: "loaded", reason: nil, refused: nil))
+        XCTAssertFalse(rig.store.isLoading)
+    }
+
+    func testCountsComeFromThePreviewThatWasConfirmed() {
+        let rig = Rig()
+        rig.store.receive(preview: preview(id: "p1", tunnels: 3, launchers: 2))
+        XCTAssertTrue(rig.store.load(previewId: "p1"))
+        // Another preview arrives while the confirm is out.
+        rig.store.receive(preview: preview(id: "p2", tunnels: 9, launchers: 9))
+        rig.store.receive(policyState: EnvPolicyState(state: "loaded", reason: nil, refused: nil))
+        XCTAssertEqual(rig.store.policyStatusLine, "Environment policy loaded: 3 tunnels, 2 launchers")
+    }
+
+    func testCheckingForChangesDropsTheOldPreviewSoLoadCannotActOnIt() {
+        let rig = Rig()
+        rig.store.receive(preview: preview(id: "old"))
+        rig.store.checkForChanges()
+        XCTAssertNil(rig.store.preview)
+        XCTAssertFalse(rig.store.load())
+        XCTAssertEqual(rig.sent, [.policyReloadPreview])
+    }
+
+    func testAPreviewOfAFileThatCannotBeLoadedSaysLoadingTurnsEveryTunnelOff() {
+        XCTAssertNil(EnvAccessWording.previewLoadWarning(preview(state: "loaded")))
+        let absent = EnvAccessWording.previewLoadWarning(preview(state: "absent"))
+        let rejected = EnvAccessWording.previewLoadWarning(preview(state: "rejected", reason: "parse_error"))
+        XCTAssertEqual(absent, "Loading this turns every database tunnel off until a valid policy is loaded.")
+        XCTAssertEqual(rejected, absent)
+    }
+
+    // MARK: A reconnect forgets what the old daemon said
+
+    func testALostConnectionClearsThePolicySheet() {
+        let rig = Rig()
+        rig.store.receive(preview: preview(id: "p1", tunnels: 3, launchers: 2))
+        _ = rig.store.load(previewId: "p1")
+        rig.store.receive(policyState: EnvPolicyState(state: "loaded", reason: nil, refused: nil))
+        rig.store.receive(preview: preview(id: "p2"))
+        rig.store.connectionLost()
+        XCTAssertNil(rig.store.policyState)
+        XCTAssertNil(rig.store.preview)
+        XCTAssertNil(rig.store.policyResult)
+        XCTAssertFalse(rig.store.isLoading)
+        XCTAssertEqual(rig.store.policyStatusLine, "Environment policy status unknown. Choose Check for Changes…")
+    }
+
+    // MARK: Plain text
+
+    func testLineSeparatorsAndZeroWidthCharactersAreRemovedSoALabelCannotImitateARow() {
+        let hostile = "portal\u{2028}Access: Read-only\u{200B}\u{FEFF}\u{2029}x\u{061C}"
+        let text = EnvAccessWording.plainText(hostile)
+        XCTAssertEqual(text, "portalAccess: Read-onlyx")
+        let model = EnvAccessWording.sheetModel(for: request(hostClass: hostile), focusName: noFocus)
+        XCTAssertEqual(model?.rows.first { $0.label == "Database" }?.value, "portalAccess: Read-onlyx")
+    }
+}
+
+// MARK: - The AppKit sheets, by their source (as `TerminalFitnessTests` does for the remote-shell sheet)
+
+/// What the sheets must do cannot be driven without a window server, so these read the code that does it.
+final class EnvAccessSheetFitnessTests: XCTestCase {
+
+    private func app(_ path: String, file: StaticString = #filePath) throws -> String {
+        var url = URL(fileURLWithPath: "\(file)")
+        for _ in 0..<3 { url.deleteLastPathComponent() }
+        let source = try String(contentsOf: url.appendingPathComponent("macOS/Nostromo/\(path)"), encoding: .utf8)
+        // Code only: comment lines (which may name the very thing being forbidden) are dropped.
+        return source.components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+    }
+
+    private func sheet() throws -> String { try app("UI/EnvAccess/TunnelConfirmPresenter.swift") }
+
+    private func body(of function: String, in code: String) throws -> String {
+        let start = try XCTUnwrap(code.range(of: function), "\(function) not found")
+        let rest = code[start.upperBound...]
+        let end = rest.range(of: "\n    }\n")?.lowerBound ?? rest.endIndex
+        return String(rest[..<end])
+    }
+
+    func testDenyIsTheDefaultButtonAndTheKeyboardFocusWhenTheSheetAppears() throws {
+        let code = try sheet()
+        XCTAssertTrue(code.contains(#"denyButton.keyEquivalent = "\r""#), "Return must trigger Deny")
+        XCTAssertTrue(code.contains("win.initialFirstResponder = denyButton"), "Deny, not Open, holds the focus first")
+        XCTAssertFalse(code.contains("initialFirstResponder = openButton"))
+        XCTAssertFalse(code.contains("openButton.keyEquivalent"), "Open never has a key equivalent")
+        XCTAssertNotNil(code.range(of: #"(?s)final class DenyButton:\s*NSButton.*?canBecomeKeyView:\s*Bool\s*\{\s*true"#,
+                                   options: .regularExpression))
+    }
+
+    func testEscapeAndClosingTheWindowAreDenials() throws {
+        let code = try sheet()
+        XCTAssertTrue(code.contains("override func cancelOperation"), "Escape lands in cancelOperation")
+        XCTAssertTrue(code.contains("win.onCancel = { [weak self] in self?.denyTapped(nil) }"))
+        XCTAssertTrue(code.contains(#"escapeButton.keyEquivalent = "\u{1b}""#))
+        let closing = try body(of: "func windowWillClose(_ notification: Notification) {", in: code)
+        XCTAssertTrue(closing.contains("finish(approve: false)"), "closing the sheet is a Deny:\n\(closing)")
+    }
+
+    func testOpenAsksTheInputGuardBeforeItCanApprove() throws {
+        let code = try sheet()
+        let tapped = try body(of: "@objc private func openTapped(_ sender: NSButton) {", in: code)
+        XCTAssertTrue(tapped.contains("TerminalInputGuard.allowsControl(event: NSApp.currentEvent, control: sender)"), tapped)
+        let guardAt = try XCTUnwrap(tapped.range(of: "allowsControl")?.lowerBound)
+        let approveAt = try XCTUnwrap(tapped.range(of: "finish(approve: true)")?.lowerBound)
+        XCTAssertLessThan(guardAt, approveAt, "the gesture check comes before the approval")
+    }
+
+    func testApprovingGoesThroughTheStoresDelayAndKeyWindowCheck() throws {
+        let code = try sheet()
+        let finish = try body(of: "private func finish(approve: Bool) {", in: code)
+        XCTAssertTrue(finish.contains("store.open(requestId: requestId, windowIsKey: window?.isKeyWindow ?? false)"), finish)
+        XCTAssertTrue(finish.contains("else { return }"), "a refused Open leaves the sheet up:\n\(finish)")
+    }
+
+    func testTheWindowBecomingKeyRestartsTheDelayAndOpenStartsOff() throws {
+        let code = try sheet()
+        XCTAssertTrue(code.contains("openButton.isEnabled = false"))
+        XCTAssertTrue(code.contains("NSWindow.didBecomeKeyNotification"))
+        XCTAssertTrue(code.contains("store.windowBecameKey()"))
+        XCTAssertTrue(code.contains("store.canOpen(windowIsKey: window?.isKeyWindow ?? false)"))
+    }
+
+    func testNoWindowToShowTheSheetInIsADeny() throws {
+        let code = try sheet()
+        let present = try body(of: "private func present(_ frame: EnvTunnelConfirmFrame) {", in: code)
+        let noHost = try XCTUnwrap(present.range(of: "guard let host = RemoteShellPresenter.hostWindow() else {"))
+        XCTAssertTrue(present[noHost.upperBound...].prefix(200).contains("store.deny(requestId: requestId)"), present)
+    }
+
+    func testAResolvedFrameClosesTheSheetWithoutAnswering() throws {
+        let code = try sheet()
+        let closing = try body(of: "func closeWithoutAnswering() {", in: code)
+        XCTAssertTrue(closing.contains("resolved = true"))
+        XCTAssertFalse(closing.contains("store."), "closing for the daemon's resolution sends nothing:\n\(closing)")
+    }
+
+    func testOnlyTheSheetAndTheStoreEverApprove() throws {
+        var urls: [String] = []
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Nostromo")
+        let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
+        while let url = walker?.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            let code = try String(contentsOf: url, encoding: .utf8)
+            if code.contains("approve: true") || code.contains(".open(requestId:") { urls.append(url.lastPathComponent) }
+        }
+        XCTAssertEqual(Set(urls), ["EnvAccessStore.swift", "TunnelConfirmPresenter.swift"],
+                       "only the store sends an approval, and only the confirm sheet asks it to")
+    }
+
+    func testLoadNeedsAHumanGestureAndActsOnTheDrawnPreview() throws {
+        let code = try app("UI/EnvAccess/EnvPolicySheet.swift")
+        let load = try XCTUnwrap(code.range(of: #"Button("Load") {"#))
+        let tail = String(code[load.upperBound...].prefix(300))
+        XCTAssertTrue(tail.contains("guard case .human = gesture() else { return }"), tail)
+        XCTAssertTrue(tail.contains("model.load(previewId: preview.previewId)"), tail)
+        XCTAssertTrue(code.contains(#"Button("Keep Current") { model.keepCurrent() }.keyboardShortcut(.defaultAction)"#),
+                      "Keep Current, not Load, is the default button")
+    }
+}

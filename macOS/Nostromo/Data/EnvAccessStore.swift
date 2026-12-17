@@ -182,6 +182,12 @@ enum EnvAccessWording {
         }
     }
 
+    /// What loading this preview does when the file on disk cannot be loaded: the daemon would apply it,
+    /// which turns every tunnel off. Nil when the file is fine.
+    static func previewLoadWarning(_ p: EnvPolicyPreview) -> String? {
+        p.state == "loaded" ? nil : "Loading this turns every database tunnel off until a valid policy is loaded."
+    }
+
     /// The watcher's banner. A session it only saw is never attributed to a focus.
     static func noticeText(_ n: EnvTunnelNotice, focusName: (String) -> String?) -> String {
         switch n.kind {
@@ -194,8 +200,8 @@ enum EnvAccessWording {
         }
     }
 
-    /// A daemon-supplied label or name as plain text: control characters and bidirectional overrides
-    /// removed, trimmed, at most `textLimit` characters.
+    /// A daemon-supplied label or name as plain text: control, format (zero-width, bidirectional) and
+    /// line- or paragraph-separator characters removed, trimmed, at most `textLimit` characters.
     static func plainText(_ text: String) -> String {
         let cleaned = String(String.UnicodeScalarView(text.unicodeScalars.filter { !isHidden($0) }))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -228,8 +234,8 @@ enum EnvAccessWording {
     }
 
     private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x00...0x1F, 0x7F...0x9F, 0x202A...0x202E, 0x2066...0x2069:
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
             return true
         default:
             return false
@@ -271,9 +277,15 @@ final class EnvAccessStore {
 
     private let now: () -> Date
     private var shownAt: Date?
+    /// When the sheet's window last became key: the delay starts over, so a click that only brought the
+    /// window forward cannot be followed at once by one on Open.
+    private var keySince: Date?
     /// Requests the sheet showed, kept until the daemon resolves them (for the banner's wording).
     private var shown: [String: EnvTunnelConfirmRequest] = [:]
     private var loadedCounts: (tunnels: Int, launchers: Int)?
+    /// The preview a Load was sent for, until the daemon replies: its counts become the loaded counts, and
+    /// a second Load for it is not sent.
+    private var confirming: EnvPolicyPreview?
 
     init(transport: @escaping (EnvAccessClientMessage) -> Void = { _ in },
          now: @escaping () -> Date = { Date() }) {
@@ -301,15 +313,23 @@ final class EnvAccessStore {
             }
             pendingRequestId = request.requestId
             shownAt = now()
+            keySince = nil
             shown[request.requestId] = request
             return .sheet(model)
         }
     }
 
-    /// Whether a click on Open may count now: the sheet has been up for `openDelay` and its window is key.
+    /// Whether a click on Open may count now: its window is key, and `openDelay` has passed since the sheet
+    /// appeared and since its window last became key.
     func canOpen(windowIsKey: Bool) -> Bool {
         guard windowIsKey, pendingRequestId != nil, let shownAt else { return false }
-        return now().timeIntervalSince(shownAt) >= Self.openDelay
+        return now().timeIntervalSince(max(shownAt, keySince ?? shownAt)) >= Self.openDelay
+    }
+
+    /// The sheet's window became key (the person came back to the app, or the sheet just appeared).
+    func windowBecameKey() {
+        guard pendingRequestId != nil else { return }
+        keySince = now()
     }
 
     /// Approve the pending request. Sends nothing unless it is the pending one (so never a second answer)
@@ -339,15 +359,26 @@ final class EnvAccessStore {
     }
 
     /// The connection dropped: the daemon forgot the request, so there is nothing left to answer.
+    ///
+    /// What the policy sheet knew is the old daemon's too (a restart reads the file again), so it goes as well.
     func connectionLost() {
         pendingRequestId = nil
         shown.removeAll()
+        policyState = nil
+        preview = nil
+        policyResult = nil
+        loadedCounts = nil
+        confirming = nil
+        changes.send()
     }
 
     // MARK: - Policy
 
+    /// Ask for a fresh preview. The old one goes at once: Load only ever acts on a preview the person was
+    /// shown, and the reply replaces it.
     func checkForChanges() {
         policyResult = nil
+        preview = nil
         transport(.policyReloadPreview)
         changes.send()
     }
@@ -358,12 +389,24 @@ final class EnvAccessStore {
         changes.send()
     }
 
-    /// Ask the daemon to load the previewed policy. The preview stays until the daemon replies.
+    /// Whether a Load has been sent and the daemon has not replied.
+    var isLoading: Bool { confirming != nil }
+
+    /// Ask the daemon to load the previewed policy. `previewId` is the preview the person was looking at:
+    /// nothing is sent if the store holds another one now, or a Load is already out.
+    @discardableResult
+    func load(previewId: String) -> Bool {
+        guard let preview, preview.previewId == previewId, confirming == nil else { return false }
+        confirming = preview
+        transport(.policyReloadConfirm(previewId: preview.previewId))
+        changes.send()
+        return true
+    }
+
     @discardableResult
     func load() -> Bool {
         guard let preview else { return false }
-        transport(.policyReloadConfirm(previewId: preview.previewId))
-        return true
+        return load(previewId: preview.previewId)
     }
 
     func keepCurrent() {
@@ -376,7 +419,7 @@ final class EnvAccessStore {
         policyState = state
         switch state.refused {
         case nil:
-            if let preview { loadedCounts = (preview.tunnels.count, preview.launchers.count) }
+            if let confirmed = confirming { loadedCounts = (confirmed.tunnels.count, confirmed.launchers.count) }
             policyResult = policyStatusLine
         case "preview_stale":
             policyResult = EnvAccessWording.stalePreviewResult
@@ -386,6 +429,7 @@ final class EnvAccessStore {
             policyResult = EnvAccessWording.unchangedResult
         }
         preview = nil
+        confirming = nil
         changes.send()
     }
 

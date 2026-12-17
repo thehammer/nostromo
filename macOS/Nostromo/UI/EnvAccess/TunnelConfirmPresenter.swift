@@ -123,8 +123,9 @@ final class TunnelConfirmPresenter {
 ///
 /// - **Deny** is the default button (`keyEquivalent = "\r"`), so Return denies, and Escape denies too
 ///   (`cancelOperation`). Closing the window without an answer is a Deny.
-/// - **Open** has no key equivalent. It is off for the first second on screen and while the window is not
-///   key (`EnvAccessStore.canOpen`, which `open` checks again). It is a key view whatever the Keyboard
+/// - **Open** has no key equivalent. It is off for the first second on screen (and a second after each time
+///   the window becomes key) and while the window is not key (`EnvAccessStore.canOpen`, which `open` checks
+///   again). Deny, not Open, has the keyboard focus when the sheet appears. Open is a key view whatever the Keyboard
 ///   navigation setting is, so Tab reaches it and Space presses it. Its action asks
 ///   `TerminalInputGuard.allowsControl` first: a synthesized click, a marked key or an Accessibility press
 ///   does nothing and leaves the sheet up.
@@ -133,6 +134,13 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
 
     /// Open is reachable with Tab whatever "Keyboard navigation" says. It is still never the default button.
     private final class OpenButton: NSButton {
+        override var canBecomeKeyView: Bool { true }
+        override var acceptsFirstResponder: Bool { true }
+    }
+
+    /// Deny takes the keyboard focus when the sheet appears, whatever the Keyboard navigation setting is,
+    /// so a stray Space or Return goes to Deny and never to Open.
+    private final class DenyButton: NSButton {
         override var canBecomeKeyView: Bool { true }
         override var acceptsFirstResponder: Bool { true }
     }
@@ -148,7 +156,7 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
     let requestId: String
     private let store: EnvAccessStore
 
-    private let denyButton = NSButton(frame: .zero)
+    private let denyButton = DenyButton(frame: .zero)
     private let openButton = OpenButton(frame: .zero)
     /// Invisible, so Escape has a key equivalent without a second visible button.
     private let escapeButton = NSButton(frame: .zero)
@@ -167,20 +175,22 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
         win.title = "Database connection"
         win.isReleasedWhenClosed = false
         win.appearance = NSAppearance(named: .darkAqua)
-        win.initialFirstResponder = nil
 
         super.init(window: win)
         win.delegate = self
         win.onCancel = { [weak self] in self?.denyTapped(nil) }
         buildContent(model: model)
+        win.initialFirstResponder = denyButton
         openButton.isEnabled = false
 
+        // Open's delay starts over each time the window becomes key, and Open is off while it is not.
         let center = NotificationCenter.default
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            observers.append(center.addObserver(forName: name, object: win, queue: .main) { [weak self] _ in
-                self?.refreshOpenEnabled()
-            })
-        }
+        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main) {
+            [weak self] _ in self?.windowBecameKey()
+        })
+        observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: win, queue: .main) {
+            [weak self] _ in self?.refreshOpenEnabled()
+        })
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -192,6 +202,13 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
 
     /// Called once the sheet is on its window: Open comes on after the delay, if the window is key then.
     func sheetDidBegin() {
+        windowBecameKey()
+    }
+
+    /// The window is key (again): Open is off and the delay starts over.
+    private func windowBecameKey() {
+        guard !resolved else { return }
+        store.windowBecameKey()
         refreshOpenEnabled()
         openTimer?.invalidate()
         let timer = Timer(timeInterval: EnvAccessStore.openDelay, repeats: false) { [weak self] _ in

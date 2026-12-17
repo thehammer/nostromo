@@ -67,7 +67,9 @@ final class EnvPolicyViewModel: ObservableObject {
 
     func checkForChanges() { store.checkForChanges() }
     func keepCurrent() { store.keepCurrent() }
-    @discardableResult func load() -> Bool { store.load() }
+    var isLoading: Bool { store.isLoading }
+    /// Load the preview the person is looking at (by id), never whatever the store holds by then.
+    @discardableResult func load(previewId: String) -> Bool { store.load(previewId: previewId) }
 }
 
 struct EnvPolicyView: View {
@@ -119,12 +121,17 @@ struct EnvPolicyView: View {
                         .foregroundColor(launcher.hashChanged ? Color(Theme.amber) : .primary)
                 }
             }
+            if let warning = EnvAccessWording.previewLoadWarning(preview) {
+                Text(warning).font(.callout).foregroundColor(Color(Theme.amber))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 // Keep Current is the default (Return); Load has no key equivalent.
                 Button("Load") {
                     guard case .human = gesture() else { return }
-                    model.load()
+                    model.load(previewId: preview.previewId)
                 }
+                .disabled(model.isLoading)
                 Button("Keep Current") { model.keepCurrent() }.keyboardShortcut(.defaultAction)
             }
         }
