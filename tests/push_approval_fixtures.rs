@@ -479,6 +479,8 @@ impl Harness {
                     jira_site: None,
                     host,
                     queue_unfetched: false,
+                    queue_hidden: vec![],
+                    curation: None,
                 },
                 t,
             );

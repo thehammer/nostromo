@@ -55,9 +55,10 @@ use tracing::{debug, warn};
 
 use crate::data::{
     github_client::GithubClient,
+    perri_activity::{fetch_activity, parse_activity, ActivityFacts},
     perri_queue::{CiState, PrQueueItem},
     perri_queue_native::{
-        api_base, base_headers, ci_state_for_sha, classify_bucket, fetch_check_runs_state, is_bot,
+        api_base, base_headers, ci_state_for_sha, curate_candidate, fetch_check_runs_state, is_bot,
         Candidate, QueueCaches,
     },
     perri_review_rules::{rule_review_from_cache, ReviewFact},
@@ -534,9 +535,8 @@ async fn apply_ci_only(
         if c.repo != repo || c.head_sha != sha {
             continue;
         }
-        changed |= c.ci_state != ci_state || c.actions_failed != actions_failed;
+        changed |= c.ci_state != ci_state;
         c.ci_state = ci_state;
-        c.actions_failed = actions_failed;
         touched.push(key.clone());
     }
     for key in &touched {
@@ -566,11 +566,19 @@ pub(crate) async fn probe_and_upsert(
     key: &(String, u64),
 ) -> ProbeResult {
     let (repo, number) = (key.0.as_str(), key.1);
-    let result = probe_pr(client, repo, number, me).await;
-    if let ProbeResult::Open(probed) = &result {
-        let (ci_state, actions_failed) =
+    let known_bot = caches.candidates.get(key).is_some_and(|c| c.is_bot);
+    let mut result = probe_pr_for(client, repo, number, me, known_bot).await;
+    if let ProbeResult::Open(probed) = &mut result {
+        // A bot PR the ledger had not seen: the probe did not ask for its
+        // commits, so one more read supplies them.  Rare (a new bot PR).
+        if !known_bot && is_bot(&probed.author) {
+            if let Some(facts) = fetch_activity(client, repo, number, me, true).await {
+                probed.activity = Some(facts);
+            }
+        }
+        let (ci_state, _) =
             ci_for_probed_head(client, caches, repo, number, &probed.head_sha).await;
-        upsert_from_probe(caches, me, probed, ci_state, actions_failed);
+        upsert_from_probe(caches, me, probed, ci_state);
     }
     result
 }
@@ -702,10 +710,11 @@ pub(crate) async fn ci_for_probed_head(
 /// Delegates to the full fetch's own [`classify_bucket`] — the targeted path
 /// must never carry a second copy of the bucket rules.
 pub(crate) fn qualifies(caches: &QueueCaches, key: &(String, u64), me: &str) -> bool {
+    let teams = caches.review_rules.my_team_ids(me);
     caches
         .candidates
         .get(key)
-        .is_some_and(|c| classify_bucket(c, me).is_some())
+        .is_some_and(|c| curate_candidate(c, me, &teams).is_some())
 }
 
 /// Drop an approval-suppression entry recorded against a superseded HEAD SHA.
@@ -740,7 +749,6 @@ pub(crate) fn upsert_from_probe(
     me: &str,
     probed: &ProbedPr,
     ci_state: CiState,
-    actions_failed: bool,
 ) {
     let key = (probed.repo.clone(), probed.number);
     let seq = match caches.candidates.get(&key) {
@@ -771,19 +779,22 @@ pub(crate) fn upsert_from_probe(
             .is_some_and(|existing| existing.rule_review)
     });
 
-    // Activity facts: a head that differs from the one our last review was made
-    // on is new commits, so the author responded: no timeline read needed.  A
-    // new review by the operator resets "author responded since my review", so
-    // the cached facts are dropped.  Facts read at an older `updated_at` are
-    // never trusted by the classifier (see `Candidate::fresh_activity`).
-    let (mut activity, mut activity_updated_at) = match caches.candidates.get(&key) {
-        Some(existing) if existing.my_review == probed.my_review => (
-            existing.activity.clone(),
-            existing.activity_updated_at.clone(),
-        ),
-        _ => (None, None),
-    };
-    let new_commits = !probed.my_review_commit.is_empty()
+    // Activity facts: the probe's own read when it produced one.  Otherwise a
+    // head that differs from the one our last review was made on is new
+    // commits, so the author responded: no timeline read needed.  A new review
+    // by the operator resets "author responded since my review", so the cached
+    // facts are dropped.
+    let (mut activity, mut activity_updated_at) =
+        match (&probed.activity, caches.candidates.get(&key)) {
+            (Some(facts), _) => (Some(facts.clone()), Some(probed.updated_at.clone())),
+            (None, Some(existing)) if existing.my_review == probed.my_review => (
+                existing.activity.clone(),
+                existing.activity_updated_at.clone(),
+            ),
+            _ => (None, None),
+        };
+    let new_commits = probed.activity.is_none()
+        && !probed.my_review_commit.is_empty()
         && !probed.head_sha.is_empty()
         && probed.head_sha != probed.my_review_commit;
     if new_commits {
@@ -793,6 +804,11 @@ pub(crate) fn upsert_from_probe(
         activity_updated_at = Some(probed.updated_at.clone());
     }
 
+    // A probe cannot see the reviewed-by search; the last poll's answer stands.
+    let in_reviewed_by = caches
+        .candidates
+        .get(&key)
+        .is_some_and(|existing| existing.in_reviewed_by);
     caches.candidates.insert(
         key.clone(),
         Candidate {
@@ -807,9 +823,10 @@ pub(crate) fn upsert_from_probe(
             updated_at: Some(probed.updated_at.clone()),
             head_sha: probed.head_sha.clone(),
             ci_state,
-            actions_failed,
+            closed_or_merged: false,
             in_requested: probed.in_requested,
             in_needs_review: probed.in_needs_review,
+            in_reviewed_by,
             my_review: probed.my_review.clone(),
             targeted_seen_at: Some(unix_now_secs()),
             head_ref: probed.head_ref.clone(),
@@ -818,6 +835,7 @@ pub(crate) fn upsert_from_probe(
             rule_review,
             activity,
             activity_updated_at,
+            held_target: None,
         },
     );
 
@@ -876,6 +894,9 @@ pub struct ProbedPr {
     pub approved: bool,
     /// Every review on the PR, as the rule evaluator needs it (no bodies).
     pub review_facts: Vec<ReviewFact>,
+    /// What happened since my last review, from the same read; `None` when it
+    /// could not be derived.
+    pub activity: Option<ActivityFacts>,
 }
 
 /// Why a probe produced no verdict.
@@ -916,7 +937,7 @@ pub enum ProbeResult {
 /// * **`reviewRequests` team entries are ignored.** The full fetch uses
 ///   `review-requested:@me`, which does not match team requests either
 ///   (`team-review-requested:` is a separate qualifier). The poll heals them.
-const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $number: Int!) {
+pub const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $number: Int!, $bot: Boolean!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       number
@@ -939,12 +960,32 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
           requestedReviewer {
             __typename
             ... on User { login }
-            ... on Team { slug }
+            ... on Team { slug databaseId }
           }
         }
       }
       reviews(last: 100) {
         nodes { state submittedAt author { login __typename } commit { oid } }
+      }
+      timelineItems(last: 100, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, HEAD_REF_FORCE_PUSHED_EVENT, REVIEW_DISMISSED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) {
+        nodes {
+          __typename
+          ... on IssueComment { author { login __typename } createdAt }
+          ... on PullRequestReview { author { login __typename } submittedAt }
+          ... on HeadRefForcePushedEvent { actor { login __typename } createdAt }
+          ... on ReviewDismissedEvent { createdAt review { author { login __typename } } }
+          ... on ReadyForReviewEvent { actor { login __typename } createdAt }
+          ... on ConvertToDraftEvent { actor { login __typename } createdAt }
+          ... on ReviewRequestedEvent {
+            createdAt
+            requestedReviewer { __typename ... on User { login } ... on Team { slug databaseId } }
+          }
+          ... on MentionedEvent { actor { login __typename } createdAt }
+        }
+      }
+      commits(last: 100) @include(if: $bot) {
+        totalCount
+        nodes { commit { oid signature { isValid wasSignedByGitHub } authors(first: 5) { totalCount nodes { user { login } } } } }
       }
     }
   }
@@ -955,6 +996,19 @@ const PR_PROBE_QUERY: &str = r#"query PrProbe($owner: String!, $name: String!, $
 /// Uses the raw `reqwest` client and [`api_base`] rather than `octocrab` so
 /// tests can redirect it with `API_BASE_OVERRIDE`.
 pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) -> ProbeResult {
+    probe_pr_for(client, repo, number, me, false).await
+}
+
+/// [`probe_pr`], also reading the branch's commit authors when the PR is
+/// known to be a bot's (`bot`), so a dependabot PR's "someone else pushed" fact
+/// comes from the same single read.
+pub async fn probe_pr_for(
+    client: &GithubClient,
+    repo: &str,
+    number: u64,
+    me: &str,
+    bot: bool,
+) -> ProbeResult {
     let Some((owner, name)) = repo.split_once('/') else {
         debug!(%repo, "perri targeted: probe repo is not owner/name");
         return ProbeResult::Failed(ProbeFailure::BadRepoSlug);
@@ -962,7 +1016,7 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
 
     let payload = serde_json::json!({
         "query": PR_PROBE_QUERY,
-        "variables": { "owner": owner, "name": name, "number": number },
+        "variables": { "owner": owner, "name": name, "number": number, "bot": bot },
     });
 
     let resp = match client
@@ -1090,6 +1144,8 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
         .and_then(|node| node.commit.as_ref().map(|c| c.oid.clone()))
         .unwrap_or_default();
     let my_review = my_review_node.map(|node| (node.state, node.submitted_at));
+    // The same activity facts the poll derives, from the same read.
+    let activity = parse_activity(&body, me);
 
     ProbeResult::Open(Box::new(ProbedPr {
         repo: repo.to_owned(),
@@ -1115,6 +1171,7 @@ pub async fn probe_pr(client: &GithubClient, repo: &str, number: u64, me: &str) 
         base_ref: pr.base_ref_name,
         approved: pr.review_decision.as_deref() == Some("APPROVED"),
         review_facts,
+        activity,
     }))
 }
 
@@ -1322,6 +1379,16 @@ pub fn diff_snapshots(
             (Some(t), Some(p)) => {
                 if t.bucket != p.bucket {
                     push("bucket", p.bucket.clone(), t.bucket.clone());
+                }
+                if t.group != p.group {
+                    push("group", format!("{:?}", p.group), format!("{:?}", t.group));
+                }
+                if t.reason != p.reason {
+                    push(
+                        "reason",
+                        format!("{:?}", p.reason),
+                        format!("{:?}", t.reason),
+                    );
                 }
                 if t.author_responded != p.author_responded {
                     push(

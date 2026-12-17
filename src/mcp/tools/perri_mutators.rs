@@ -108,7 +108,7 @@ pub async fn set_selected_index(
             .perri_queue_rx
             .borrow()
             .as_ref()
-            .map(|s| s.items.len())
+            .map(|s| s.items.len() + s.hidden.len())
             .unwrap_or(0);
         let clamped = if len == 0 { 0 } else { index.min(len - 1) };
         daemon.perri.selected_index.store(clamped, Ordering::SeqCst);
@@ -368,6 +368,7 @@ async fn load_pr_daemon(
         if let Some(idx) = snap
             .items
             .iter()
+            .chain(&snap.hidden)
             .position(|item| item.repo == repo && item.number == number)
         {
             daemon.perri.selected_index.store(idx, Ordering::SeqCst);

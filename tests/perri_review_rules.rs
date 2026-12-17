@@ -488,8 +488,8 @@ impl Rig {
     }
 
     /// The snapshot the queue would publish right now, from the ledger alone.
-    fn items(&self) -> Vec<PrQueueItem> {
-        render_with_suppression(&self.caches, ME, &self.suppress)
+    fn items(&mut self) -> Vec<PrQueueItem> {
+        render_with_suppression(&mut self.caches, ME, &self.suppress).visible
     }
 
     fn age(&mut self, secs: u64) {
@@ -888,6 +888,10 @@ async fn a_dependabot_pr_in_the_same_position_goes_to_the_dependabot_bucket() {
 
     let snap = rig.fetch().await;
 
+    // The title names no update and no branch was read: its facts are missing,
+    // so it is shown rather than held, in the dependabot bucket for an older
+    // client.
+    assert!(snap.hidden.is_empty());
     assert_eq!(numbers(&snap.items), vec![42]);
     assert_eq!(snap.items[0].bucket, "dependabot");
     assert!(snap.items[0].is_bot);
@@ -2148,6 +2152,8 @@ async fn relay_review_then_poll(
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()

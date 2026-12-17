@@ -907,6 +907,8 @@ fn a_work_satellites_unfetched_queue_marker_survives_the_uplink() {
             jira_site: None,
             host: Some("kobe".into()),
             queue_unfetched: unfetched,
+            queue_hidden: vec![],
+            curation: None,
         });
         let ServerMsg::PerriState {
             queue_unfetched, ..
@@ -939,6 +941,8 @@ fn a_work_satellites_review_frame_keeps_the_changed_lines_number() {
         jira_site: None,
         host: Some("kobe".into()),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     });
     let ServerMsg::PerriState { queue, .. } = &out else {
         panic!()

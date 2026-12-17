@@ -652,6 +652,22 @@ impl ReviewRulesCache {
             .map(|s| s.version)
     }
 
+    /// The ids (as decimal strings) of every cached team whose membership says
+    /// `me` belongs to it.  No request: teams not in the cache are unknown.
+    pub fn my_team_ids(&self, me: &str) -> Vec<String> {
+        let me = me.to_ascii_lowercase();
+        let mut ids: Vec<u64> = self
+            .members
+            .iter()
+            .filter_map(|(id, slot)| match &slot.entry {
+                MembersEntry::Readable { logins, .. } if logins.contains(&me) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter().map(|id| id.to_string()).collect()
+    }
+
     /// The version of the members entry for `team_id`, if there is one.
     pub fn members_version(&self, team_id: u64) -> Option<u64> {
         self.members.get(&team_id).map(|s| s.version)

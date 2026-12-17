@@ -33,7 +33,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
-use crate::{config::Config, data::dirty_file};
+use crate::{
+    config::Config,
+    data::{
+        dirty_file,
+        perri_curation::{
+            AlsoReviewed, DependabotFacts, MyVerdict, QueueCuration, QueueGroup, QueueReason,
+        },
+    },
+};
 
 // ── CI state ──────────────────────────────────────────────────────────────────
 
@@ -142,6 +150,24 @@ pub struct PrQueueItem {
     /// size phrase of a review notification). Absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_lines: Option<u64>,
+    /// Where the curated queue puts this row.  Absent from an older daemon's
+    /// frame; `bucket` above stays filled for such clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<QueueGroup>,
+    /// The one reason chip for the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<QueueReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_reviewed: Option<AlsoReviewed>,
+    /// The operator's newest verdict on the PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_verdict: Option<MyVerdict>,
+    /// The commit that verdict was made on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_reviewed_head: Option<String>,
+    /// What the daemon read about a dependabot PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependabot: Option<DependabotFacts>,
 }
 
 fn default_bucket() -> String {
@@ -159,6 +185,14 @@ pub struct PrQueueSnapshot {
     /// a device frame.
     #[serde(default)]
     pub review_rules: crate::data::perri_review_rules::ReviewRulesFact,
+    /// Rows the curated queue keeps out of sight (waiting on the author, held,
+    /// checks not ready), each carrying its `group` and `reason`.  `items`
+    /// holds only the rows that need the operator or are ready to approve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<PrQueueItem>,
+    /// Counts per group and the revision; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation: Option<QueueCuration>,
 }
 
 pub struct PerriQueueSource {
@@ -256,6 +290,7 @@ mod tests {
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&item).expect("serialize");
@@ -347,6 +382,7 @@ mod tests {
             is_bot: true,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&item).expect("serialize");
         let decoded: PrQueueItem = serde_json::from_str(&json).expect("deserialize");

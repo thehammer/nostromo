@@ -1,0 +1,100 @@
+{
+  "type": "perri_state",
+  "tag": "f-00000000",
+  "queue": [
+    {
+      "repo": "example-org/app",
+      "number": 101,
+      "title": "PR 101",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/101",
+      "ci_state": "success",
+      "head_sha": "sha-101",
+      "is_bot": false,
+      "group": "needs_you",
+      "reason": "review_requested",
+      "also_reviewed": "none"
+    },
+    {
+      "repo": "example-org/app",
+      "number": 102,
+      "title": "PR 102",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/102",
+      "ci_state": "success",
+      "head_sha": "sha-102",
+      "is_bot": false,
+      "group": "needs_you",
+      "reason": "new_pr",
+      "also_reviewed": "none"
+    }
+  ],
+  "current": null,
+  "queue_hidden": [
+    {
+      "repo": "example-org/app",
+      "number": 111,
+      "title": "PR 111",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/111",
+      "ci_state": "success",
+      "head_sha": "sha-111",
+      "is_bot": false,
+      "group": "awaiting_author",
+      "reason": "waiting_changes_requested",
+      "also_reviewed": "reviewed",
+      "my_last_verdict": "changes_requested",
+      "my_last_reviewed_head": "sha-111"
+    },
+    {
+      "repo": "example-org/app",
+      "number": 121,
+      "title": "PR 121",
+      "author": "dependabot[bot]",
+      "bucket": "dependabot",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/121",
+      "ci_state": "success",
+      "head_sha": "sha-121",
+      "is_bot": true,
+      "group": "held",
+      "reason": "held_rule_major",
+      "also_reviewed": "none",
+      "dependabot": {
+        "update_type": "major",
+        "ecosystem": "npm",
+        "from_version": "1.4.2",
+        "to_version": "2.0.0",
+        "package": "left-pad",
+        "batch_ready": false,
+        "has_foreign_commits": false
+      }
+    }
+  ],
+  "curation": {
+    "revision": 7,
+    "counts": {
+      "needs_you": 2,
+      "bumps_ready": 0,
+      "awaiting_author": 1,
+      "held": 1,
+      "deferred": 0,
+      "ignored": 0,
+      "ci_not_ready": 0
+    }
+  }
+}

@@ -1,0 +1,325 @@
+{
+  "me": "operator",
+  "prs": [
+    {
+      "id": "A",
+      "repo": "example-org/app",
+      "number": 101,
+      "author": "alice",
+      "author_type": "User",
+      "title": "feat: add the widget",
+      "head_ref": "feature/widget",
+      "head": "sha-a",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "requested"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "B",
+      "repo": "example-org/app",
+      "number": 102,
+      "author": "bob",
+      "author_type": "User",
+      "title": "fix: handle a null value",
+      "head_ref": "fix/null",
+      "head": "sha-b",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "W1",
+      "repo": "example-org/app",
+      "number": 111,
+      "author": "carol",
+      "author_type": "User",
+      "title": "refactor: split the parser",
+      "head_ref": "refactor/parser",
+      "head": "sha-w1",
+      "updated_at": "2026-12-14T10:00:05Z",
+      "search": [
+        "needs",
+        "reviewed"
+      ],
+      "ci": "success",
+      "reviews": [
+        {
+          "author": "operator",
+          "state": "CHANGES_REQUESTED",
+          "at": "2026-12-14T10:00:00Z",
+          "commit": "sha-w1"
+        }
+      ],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "W2",
+      "repo": "example-org/app",
+      "number": 112,
+      "author": "dave",
+      "author_type": "User",
+      "title": "docs: explain the cache",
+      "head_ref": "docs/cache",
+      "head": "sha-w2",
+      "updated_at": "2026-12-14T11:00:05Z",
+      "search": [
+        "needs",
+        "reviewed"
+      ],
+      "ci": "success",
+      "reviews": [
+        {
+          "author": "operator",
+          "state": "COMMENTED",
+          "at": "2026-12-14T11:00:00Z",
+          "commit": "sha-w2"
+        }
+      ],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "W3",
+      "repo": "example-org/app",
+      "number": 113,
+      "author": "erin",
+      "author_type": "User",
+      "title": "feat: retry on failure",
+      "head_ref": "feature/retry",
+      "head": "sha-w3",
+      "updated_at": "2026-12-14T13:00:05Z",
+      "search": [
+        "needs",
+        "reviewed"
+      ],
+      "ci": "success",
+      "reviews": [
+        {
+          "author": "operator",
+          "state": "CHANGES_REQUESTED",
+          "at": "2026-12-14T12:00:00Z",
+          "commit": "sha-w3"
+        },
+        {
+          "author": "frank",
+          "state": "COMMENTED",
+          "at": "2026-12-14T13:00:00Z",
+          "commit": "sha-w3"
+        }
+      ],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "W4",
+      "repo": "example-org/app",
+      "number": 114,
+      "author": "gina",
+      "author_type": "User",
+      "title": "fix: off by one",
+      "head_ref": "fix/off-by-one",
+      "head": "sha-w4",
+      "updated_at": "2026-12-14T13:00:05Z",
+      "search": [
+        "needs",
+        "reviewed"
+      ],
+      "ci": "success",
+      "reviews": [
+        {
+          "author": "operator",
+          "state": "CHANGES_REQUESTED",
+          "at": "2026-12-14T12:00:00Z",
+          "commit": "sha-w4"
+        },
+        {
+          "author": "frank",
+          "state": "CHANGES_REQUESTED",
+          "at": "2026-12-14T13:00:00Z",
+          "commit": "sha-w4"
+        }
+      ],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "W5",
+      "repo": "example-org/app",
+      "number": 115,
+      "author": "hank",
+      "author_type": "User",
+      "title": "chore: tidy imports",
+      "head_ref": "chore/imports",
+      "head": "sha-w5",
+      "updated_at": "2026-12-14T14:00:05Z",
+      "search": [
+        "needs",
+        "reviewed"
+      ],
+      "ci": "success",
+      "reviews": [
+        {
+          "author": "operator",
+          "state": "COMMENTED",
+          "at": "2026-12-14T14:00:00Z",
+          "commit": "sha-w5"
+        }
+      ],
+      "timeline": [],
+      "commits": null
+    },
+    {
+      "id": "H1",
+      "repo": "example-org/app",
+      "number": 121,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump left-pad from 1.4.2 to 2.0.0",
+      "head_ref": "dependabot/npm_and_yarn/left-pad-2.0.0",
+      "head": "sha-h1",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        }
+      ]
+    },
+    {
+      "id": "H2",
+      "repo": "example-org/app",
+      "number": 122,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump actions/setup-node from v3.1.0 to v3.2.0",
+      "head_ref": "dependabot/github_actions/actions/setup-node-3.2.0",
+      "head": "sha-h2",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        }
+      ]
+    },
+    {
+      "id": "H3",
+      "repo": "example-org/app",
+      "number": 123,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump the npm_and_yarn group across 1 directory with 3 updates",
+      "head_ref": "dependabot/npm_and_yarn/multi-abc123",
+      "head": "sha-h3",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        }
+      ]
+    },
+    {
+      "id": "H4",
+      "repo": "example-org/app",
+      "number": 124,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump symfony/console from 0.3.1 to 0.4.0",
+      "head_ref": "dependabot/composer/symfony/console-0.4.0",
+      "head": "sha-h4",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        }
+      ]
+    },
+    {
+      "id": "H5",
+      "repo": "example-org/app",
+      "number": 125,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump lodash from 4.17.20 to 4.17.21",
+      "head_ref": "dependabot/npm_and_yarn/lodash-4.17.21",
+      "head": "sha-h5",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "success",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        },
+        {
+          "login": "carol",
+          "signed_by_github": false
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "repo": "example-org/app",
+      "number": 131,
+      "author": "dependabot[bot]",
+      "author_type": "Bot",
+      "title": "Bump left-pad from 1.4.2 to 1.4.3",
+      "head_ref": "dependabot/npm_and_yarn/left-pad-1.4.3",
+      "head": "sha-r1",
+      "updated_at": "2026-12-15T09:00:00Z",
+      "search": [
+        "needs"
+      ],
+      "ci": "failure",
+      "reviews": [],
+      "timeline": [],
+      "commits": [
+        {
+          "login": "dependabot",
+          "signed_by_github": true
+        }
+      ]
+    }
+  ]
+}

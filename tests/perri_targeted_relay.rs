@@ -30,6 +30,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use nostromo::config::Config;
 use nostromo::data::github_client::GithubClient;
 use nostromo::data::perri_activity::ActivityFacts;
+use nostromo::data::perri_curation::QueueReason;
 use nostromo::data::perri_queue::{CiState, PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
     prefetch_targets, render_with_suppression, wait_for_wake, Candidate, PerriQueueNativeSource,
@@ -112,8 +113,14 @@ impl Harness {
     }
 
     /// The snapshot the queue would publish right now, from the ledger alone.
-    fn items(&self) -> Vec<PrQueueItem> {
-        render_with_suppression(&self.caches, ME, &self.suppress)
+    fn items(&mut self) -> Vec<PrQueueItem> {
+        render_with_suppression(&mut self.caches, ME, &self.suppress).visible
+    }
+
+    /// Visible and hidden rows.
+    fn all_items(&mut self) -> Vec<PrQueueItem> {
+        let r = render_with_suppression(&mut self.caches, ME, &self.suppress);
+        r.visible.into_iter().chain(r.hidden).collect()
     }
 
     fn candidate(&self, number: u64) -> Option<&Candidate> {
@@ -233,9 +240,10 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         updated_at: Some("2026-06-07T12:00:00Z".to_owned()),
         head_sha: head_sha.to_owned(),
         ci_state: CiState::Success,
-        actions_failed: false,
+        closed_or_merged: false,
         in_requested: false,
         in_needs_review: true,
+        in_reviewed_by: false,
         my_review: None,
         targeted_seen_at: None,
         head_ref: String::new(),
@@ -244,6 +252,7 @@ fn candidate(number: u64, head_sha: &str) -> Candidate {
         rule_review: false,
         activity: None,
         activity_updated_at: None,
+        held_target: None,
     }
 }
 
@@ -715,6 +724,7 @@ fn item(number: u64, bucket: &str, ci: CiState, sha: &str, new_activity: bool) -
         is_bot: false,
         tickets: vec![],
         changed_lines: None,
+        ..Default::default()
     }
 }
 
@@ -1007,11 +1017,11 @@ async fn my_changes_requested_leaves_buckets_1_and_2_without_entering_bucket_3()
         .await;
 
     assert_eq!(outcome, Outcome::Changed);
-    assert!(
-        h.items().is_empty(),
-        "the PR must leave the snapshot; got {:?}",
-        h.items()
-    );
+    // No facts have been read since the review, and nothing says it is the
+    // author's turn: it is shown (`facts_missing`) until the next poll reads
+    // them, then it waits.
+    assert_eq!(h.items().len(), 1, "got {:?}", h.items());
+    assert_eq!(h.items()[0].reason, Some(QueueReason::FactsMissing));
     assert!(
         h.candidate(42).is_some(),
         "but stay a candidate — it comes back when the author responds"
@@ -1142,7 +1152,6 @@ async fn ci_completed_restores_candidate_hidden_only_by_red_ci() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-42");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty(), "starts hidden by the CI filter");
 
@@ -1177,7 +1186,6 @@ async fn ci_read_failure_defers_and_does_not_unhide_a_red_ci_pr() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-42");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty(), "starts hidden by the CI filter");
 
@@ -1198,10 +1206,6 @@ async fn ci_read_failure_defers_and_does_not_unhide_a_red_ci_pr() {
         h.candidate(42).unwrap().ci_state,
         CiState::Failure,
         "the red verdict must stand"
-    );
-    assert!(
-        h.candidate(42).unwrap().actions_failed,
-        "the Actions-failure flag must stand"
     );
     assert!(
         h.items().is_empty(),
@@ -1375,7 +1379,8 @@ async fn review_requested_for_me_routes_a_bot_pr_to_the_dependabot_bucket() {
     h.apply(&ev("pr.review_requested").num(100).reviewer(ME))
         .await;
 
-    let items = h.items();
+    // A title that names no update is held by rule, so the row is hidden.
+    let items = h.all_items();
     assert_eq!(items.len(), 1, "got {items:?}");
     assert_eq!(items[0].bucket, "dependabot");
     assert!(items[0].is_bot);
@@ -1509,7 +1514,6 @@ async fn synchronize_restores_candidate_that_only_red_ci_had_hidden() {
     let mut h = Harness::new(&server);
     let mut hidden = candidate(42, "sha-old");
     hidden.ci_state = CiState::Failure;
-    hidden.actions_failed = true;
     seed(&mut h.caches, hidden);
     assert!(h.items().is_empty());
 
@@ -1935,6 +1939,7 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
         author_responded: true,
         others_reviewed: true,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:01:30Z".to_owned());
     seed(&mut h.caches, earlier);
@@ -1959,6 +1964,40 @@ async fn synchronize_with_the_head_i_reviewed_keeps_the_facts_already_read() {
     assert!(items[0].author_responded, "{:?}", items[0]);
     assert!(items[0].others_reviewed, "{:?}", items[0]);
     assert_eq!(activity_reads(&server).await, 0);
+}
+
+/// A probe cannot see the reviewed-by search, so a targeted update carries the
+/// last full poll's answer over: a PR GitHub lists as reviewed by me stays so.
+#[tokio::test]
+async fn a_targeted_update_keeps_the_reviewed_by_flag_of_the_last_poll() {
+    let server = MockServer::start().await;
+    let mut h = Harness::new(&server);
+    let mut earlier = candidate(42, "sha-1");
+    earlier.in_needs_review = false;
+    earlier.in_reviewed_by = true;
+    earlier.my_review = Some((
+        "COMMENTED".to_owned(),
+        Some("2026-06-07T12:00:00Z".to_owned()),
+    ));
+    seed(&mut h.caches, earlier);
+
+    let mut probe = Probe::new(42, "sha-2");
+    probe.review_decision = None;
+    probe.updated_at = "2026-06-07T13:00:00Z".to_owned();
+    probe.reviews = vec![(
+        "COMMENTED".to_owned(),
+        "2026-06-07T12:00:00Z".to_owned(),
+        ME.to_owned(),
+    )];
+    probe.review_commit = Some("sha-1".to_owned());
+    mount_probe(&server, &probe).await;
+    mount_check_runs_for(&server, "sha-2", "success").await;
+
+    h.apply(&ev("pr.synchronize").num(42)).await;
+
+    let c = h.candidate(42).expect("still in the ledger");
+    assert_eq!(c.head_sha, "sha-2", "the probe was applied");
+    assert!(c.in_reviewed_by, "the reviewed-by answer is carried over");
 }
 
 /// Facts read at an older `updated_at` are not trusted: the probe moved
@@ -1998,8 +2037,8 @@ async fn synchronize_with_a_moved_updated_at_does_not_trust_older_facts() {
 
 /// The operator requests changes again at the current head: "author responded
 /// since my review" starts over.  The cached `author_responded: true` belongs
-/// to the old review and must go, so the row leaves at once, as the coarse
-/// rule did, and the relay and the poll agree.
+/// to the old review and must go, so the row is judged on no facts (shown
+/// as `facts_missing`) until the next poll reads them.
 #[tokio::test]
 async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts() {
     let server = MockServer::start().await;
@@ -2014,6 +2053,7 @@ async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts
         author_responded: true,
         others_reviewed: false,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
     earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
@@ -2047,18 +2087,18 @@ async fn a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts
     )
     .await;
 
+    // The facts of the old review are gone and none are read yet: shown, as
+    // `facts_missing`, until the next poll reads them.
     let items = h.items();
-    assert!(
-        items.is_empty(),
-        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
-    );
+    assert_eq!(items.len(), 1, "got {items:?}");
+    assert_eq!(items[0].reason, Some(QueueReason::FactsMissing));
     assert!(h.candidate(42).unwrap().activity.is_none());
 }
 
 /// Same, through a probe: the probe sees a newer review of mine at the current
 /// head, so "author responded since my review" starts over.  The cached `author_responded: true` belongs
-/// to the old review and must go, so the row leaves at once, as the coarse
-/// rule did, and the relay and the poll agree.
+/// to the old review and must go, so the row is judged on no facts (shown
+/// as `facts_missing`) until the next poll reads them.
 #[tokio::test]
 async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drops_the_cached_facts()
 {
@@ -2074,6 +2114,7 @@ async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drop
         author_responded: true,
         others_reviewed: false,
         my_last_review: None,
+        ..Default::default()
     });
     earlier.activity_updated_at = Some("2026-06-07T12:10:00Z".to_owned());
     earlier.updated_at = Some("2026-06-07T12:10:00Z".to_owned());
@@ -2101,11 +2142,11 @@ async fn a_probe_that_sees_a_new_review_by_the_operator_at_the_current_head_drop
     h.apply(&ev("pr.review_requested").num(42).reviewer(ME))
         .await;
 
+    // The facts of the old review are gone and none are read yet: shown, as
+    // `facts_missing`, until the next poll reads them.
     let items = h.items();
-    assert!(
-        items.is_empty(),
-        "a fresh review of mine, nothing since: not in the queue; got {items:?}"
-    );
+    assert_eq!(items.len(), 1, "got {items:?}");
+    assert_eq!(items[0].reason, Some(QueueReason::FactsMissing));
     assert!(h.candidate(42).unwrap().activity.is_none());
 }
 
@@ -2330,6 +2371,8 @@ async fn targeted_publish_writes_queue_cache_and_bumps_generated_at() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     h.source
         .publish_snapshot(&tx, &h.client, snap, PrefetchScope::NewlyTopThree(&[]));
@@ -2778,6 +2821,8 @@ async fn divergence_warn_fires_on_disagreement() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Success, "sha-42", true)],
@@ -2850,6 +2895,8 @@ async fn divergence_audit_issues_no_github_request() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Failure, "other", true)],
@@ -2876,6 +2923,8 @@ async fn divergence_audit_stays_quiet_without_a_trustworthy_baseline() {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     let stale_prev = PrQueueSnapshot {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],
