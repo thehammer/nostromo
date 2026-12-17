@@ -314,7 +314,7 @@ class AppStore: ObservableObject {
     let envTunnelResolutions = PassthroughSubject<EnvTunnelResolved, Never>()
     let envTunnelNotices = PassthroughSubject<EnvTunnelNotice, Never>()
     let envTunnelConnectionLost = PassthroughSubject<Void, Never>()
-    /// One-line banners for those events ("Production database connection opened for 15 minutes"), shown
+    /// One-line banners for those events ("Production database connection approved for 15 minutes"), shown
     /// by the window that is key.
     let envAccessBanners = PassthroughSubject<EnvAccessBanner, Never>()
     /// Permission requests (AP2a): one event per `approval_request`, `approvals_snapshot`,
