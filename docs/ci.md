@@ -787,10 +787,14 @@ already did.
 files, every `scripts/` path a Swift job runs or reads (the `run:` text of `changes`, `swift-tests-mac-shard`,
 `swift-tests-mac`, `swift-tests-kit` and `ios-simulator-build`; the recipes of `mac-test`, `kit-test`,
 `kit-build-watchos`, `ios-test` and of every make target they depend on or call; both Xcode projects and schemes,
-`.xcconfig` files and both `Package.swift`; and, transitively, what those scripts themselves name by
-`scripts/<name>`, by a sibling file next to `$(dirname "$0")` / `$HERE`, or by a sibling import) and **fails if
-that set differs from `_SWIFT_JOB_SCRIPTS` or if any of it is skippable**; the message names the script and the
-fix (remove it from `_SCRIPTS_NOT_READ_BY_SWIFT`). `ScriptAllowListTests` fails on an entry that matches no
+`.xcconfig` files and both `Package.swift`, plus the Makefile's `$(shell ...)` / `!=` lines that run on every
+invocation; and, transitively, any script-looking file name in those scripts' code or strings that matches a
+tracked script, however the path is spelled, plus their sibling imports; comments and docstrings do not count) and
+**fails if that set differs from `_SWIFT_JOB_SCRIPTS` or if any of it is skippable**; the message names the script
+and the fix (remove it from `_SCRIPTS_NOT_READ_BY_SWIFT`). It refuses, loudly, what it cannot see inside: a local
+`uses: ./` action in one of those jobs and a Makefile `include`. The name match over-approximates on purpose (a
+false alarm asks for an entry in `_SWIFT_JOB_SCRIPTS`; a miss would be a silent skip), and
+`scripts/ci_changes.py` is not followed (it holds paths as data and opens nothing under `scripts/`). `ScriptAllowListTests` fails on an entry that matches no
 tracked file (so the list cannot rot into covering a future file of the same name) and on an entry that is a
 prefix of a Swift job script. The Swift read scanner counts a `scripts/...`, `.gitignore` or `README.md` literal as
 a repo read, like `src/...`, so a Swift test that starts reading a listed script fails

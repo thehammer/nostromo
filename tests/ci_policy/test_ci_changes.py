@@ -2101,7 +2101,10 @@ class CliTests(unittest.TestCase):
 #      shapes such as `golden("act/x.json")`).
 # Known blind spots (Perri), not widened by the fixture rule: pieces built from
 # non-literals (`"i" + "OS"`), and a literal in a file with no root hint
-# (`base + "/iOS/x.swift"`).
+# (`base + "/iOS/x.swift"`). Also: a walk of the whole `macOS` root (`sources(under: "macOS")`) is not asked
+# about `macOS/icon/x`: a bare `"macOS"` literal is how two Mac tests build a base URL for `Nostromo/...`
+# reads, so treating it as a walk of the icon sources would flag both (`FocusActivityWiringTests`,
+# `TerminalFitnessTests`). No test walks the root today; one that did would need the carve-out removed.
 # ---------------------------------------------------------------------------
 SWIFT_ROOTS = ["macOS", "iOS", "Shared"]
 SKIP_DIR_NAMES = {"build", ".build"}
@@ -3826,13 +3829,14 @@ WORKFLOW_PATH = ".github/workflows/ci.yml"
 LEAF_SCRIPTS = frozenset(("scripts/ci_changes.py",))
 SWIFT_BUILD_CONFIG_SUFFIXES = (".pbxproj", ".xcscheme", ".xcconfig")
 
-# `scripts/<name>`, including `$SRCROOT/../scripts/<name>`; not `macOS/scripts/<name>` (the lookbehinds).
-_SCRIPT_REF_RE = re.compile(r"(?:(?<![\w./-])|(?<=\.\./))(scripts(?:/[A-Za-z0-9_][A-Za-z0-9_.+-]*)+/?)")
-# `$(dirname "$0")/x`, `"$HERE"/x`, `${SCRIPT_DIR}/lib/x`: a file next to the script that names it.
-_SIBLING_REF_RE = re.compile(
-    r"(?:\$\(\s*dirname\s+\"?\$(?:0|\{BASH_SOURCE\[0\]\})\"?\s*\)|\$\{?(?:HERE|SCRIPT_DIR|SCRIPTDIR)\}?)\"?/"
-    r"([A-Za-z0-9_][A-Za-z0-9_./+-]*)"
-)
+# A `scripts/...` mention; `_is_repo_scripts_mention` decides whose scripts/ directory it is.
+_SCRIPT_MENTION_RE = re.compile(r"scripts(?:/[A-Za-z0-9_][A-Za-z0-9_.+-]*)+/?")
+# `$SRCROOT/scripts` is the app project's own directory, not the repo's.
+_PROJECT_RELATIVE_RE = re.compile(r"^\$[({]?(?:SRCROOT|PROJECT_DIR)[)}]?$")
+# Any script-looking file name in a script's code. A name that matches a tracked script anywhere under
+# scripts/ counts as a reference (over-approximate on purpose: the failure is a loud "add it to
+# _SWIFT_JOB_SCRIPTS", never a silent skip), whatever way the path is spelled (`$HERE/lib/x.sh`,
+# `${BASH_SOURCE%/*}/x.sh`, `os.path.join(ROOT, "scripts", "qa", "x.sh")`).
 _FILE_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.(?:py|sh|plist)\b")
 _BLOCK_SCALAR = ("|", "|-", "|+", ">", ">-", ">+")
 
@@ -3909,7 +3913,7 @@ def parse_makefile(text):
             if current is not None and not line.strip().startswith("#"):
                 rules[current][1].append(line.strip())
             continue
-        var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|:|\?|\+)?=\s*(.*)$", line)
+        var = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|:|\?|\+|!)?=\s*(.*)$", line)
         if var:
             variables[var.group(1)] = var.group(2)
             current = None
@@ -3924,6 +3928,22 @@ def parse_makefile(text):
         if line.strip() and not line.startswith("#"):
             current = None
     return {t: (deps, "\n".join(body)) for t, (deps, body) in rules.items()}, variables
+
+
+def makefile_parse_time_texts(text):
+    """Makefile text that runs on EVERY `make` invocation, before any recipe: `$(shell ...)` and `!=`
+    outside recipes. An `include` is refused: this guard cannot follow it."""
+    texts = []
+    for line in text.splitlines():
+        if re.match(r"^-?s?include\s", line):
+            raise AssertionError(
+                "the Makefile includes another file (%s): this guard cannot follow it" % line.strip()
+            )
+        if not line.startswith("\t") and (
+            "$(shell" in line or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*!=", line)
+        ):
+            texts.append(line)
+    return texts
 
 
 def _expand_variables(text, variables):
@@ -3978,8 +3998,29 @@ def _resolve_script_ref(ref, script_files):
     return bare
 
 
+def _is_repo_scripts_mention(text, start):
+    """`scripts/...` at `start` names the repo's scripts/ unless it is part of a longer name (`myscripts/`)
+    or sits under another literal directory (`macOS/scripts/`, `$SRCROOT/scripts/`, an absolute `/scripts/`).
+    Behind `./`, `../`, `$VAR/`, `${{ github.workspace }}/` or `$(CURDIR)/` it is the repo's."""
+    if start == 0:
+        return True
+    previous = text[start - 1]
+    if previous != "/":
+        return re.match(r"[\w.-]", previous) is None
+    before = text[max(0, start - 200):start - 1].rstrip("\"'")  # `"$ROOT"/scripts`: the quote closes the variable
+    found = re.search(r"([^\s/\"'`;&|<>=,:]*)$", before)
+    segment = found.group(1) if found else ""
+    if _PROJECT_RELATIVE_RE.match(segment):
+        return False
+    return segment in (".", "..") or "$" in segment or segment.endswith(("}", ")"))
+
+
 def script_refs(text, script_files):
-    return {_resolve_script_ref(m.group(1).rstrip("."), script_files) for m in _SCRIPT_REF_RE.finditer(text)}
+    return {
+        _resolve_script_ref(m.group(0).rstrip("."), script_files)
+        for m in _SCRIPT_MENTION_RE.finditer(text)
+        if _is_repo_scripts_mention(text, m.start())
+    }
 
 
 def python_code_strings(source):
@@ -4003,26 +4044,23 @@ def python_code_strings(source):
 
 
 def scripts_referenced_by_script(rel, text, script_files):
-    """Other scripts a script runs or reads: `scripts/<name>` in its code, a sibling named next to
-    `$(dirname "$0")` / `$HERE`, a sibling Python module it imports, a sibling file name in a string.
-    Comments and docstrings are not references."""
+    """Other scripts a script runs or reads: `scripts/<name>` in its code, a sibling Python module it
+    imports, and any script-looking file name in its code or strings that matches a tracked script's name
+    (see `_FILE_TOKEN_RE`). Comments and docstrings are not references."""
     base = posixpath.dirname(rel)
+    by_name = {}
+    for f in script_files:
+        by_name.setdefault(posixpath.basename(f), set()).add(f)
     found = set()
     if rel.endswith(".py"):
         code, imports = python_code_strings(text)
         found.update(base + "/" + name + ".py" for name in imports if base + "/" + name + ".py" in script_files)
-        found.update(
-            base + "/" + token
-            for token in _FILE_TOKEN_RE.findall(code)
-            if base + "/" + token in script_files
-        )
     elif rel.endswith(".sh"):
         code = "\n".join(l for l in text.splitlines() if not l.strip().startswith("#"))
-        found.update(
-            posixpath.normpath(base + "/" + m.group(1)) for m in _SIBLING_REF_RE.finditer(code)
-        )
     else:
         return set()
+    for token in _FILE_TOKEN_RE.findall(code):
+        found.update(by_name.get(token, ()))
     found.update(script_refs(code, script_files))
     found.discard(rel)
     return found
@@ -4058,6 +4096,7 @@ def derived_swift_job_script_refs(read, files):
     for text in list(texts):
         called |= make_targets_called(text, rules)
     texts.extend(make_recipe_texts(makefile, sorted(called)))
+    texts.extend(makefile_parse_time_texts(makefile))
     for rel in files:
         if rel.endswith(SWIFT_BUILD_CONFIG_SUFFIXES) or posixpath.basename(rel) == "Package.swift":
             if rel.startswith(("macOS/", "iOS/", "Shared/")):
@@ -4316,6 +4355,77 @@ class SwiftJobScriptDerivationBitesTests(unittest.TestCase):
             self.derive(workflow=self.WORKFLOW.replace("swift-tests-kit:", "swift-tests-kit-renamed:"))
         with self.assertRaises(AssertionError):
             self.derive(makefile=self.MAKEFILE.replace("kit-test:", "kit-tests:"))
+
+    def test_every_usual_way_of_calling_a_script_is_a_reference(self):
+        files = {"scripts/qa/helper.sh", "scripts/lib/x.sh"}
+        for text in (
+            "./scripts/qa/helper.sh",
+            "../scripts/qa/helper.sh",
+            '"$GITHUB_WORKSPACE/scripts/qa/helper.sh"',
+            "${{ github.workspace }}/scripts/qa/helper.sh",
+            "$(CURDIR)/scripts/qa/helper.sh",
+            '"$ROOT"/scripts/qa/helper.sh',
+            '"${SRCROOT}/../scripts/qa/helper.sh"',
+            "python3 -I scripts/qa/helper.sh --x",
+            "bash -c 'scripts/qa/helper.sh'",
+            "scripts/qa/helper.sh.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(script_refs(text, files), {"scripts/qa/helper.sh"})
+        self.assertEqual(script_refs("scripts/lib", files), {"scripts/lib/"})
+
+    def test_another_directorys_scripts_and_longer_names_are_not_references(self):
+        files = {"scripts/qa/helper.sh"}
+        for text in (
+            "macOS/scripts/qa/helper.sh",
+            "iOS/scripts/qa/helper.sh",
+            "$SRCROOT/scripts/qa/helper.sh",
+            '"${SRCROOT}/scripts/qa/helper.sh"',
+            "$(PROJECT_DIR)/scripts/qa/helper.sh",
+            "myscripts/qa/helper.sh",
+            "/scripts/qa/helper.sh",
+            "the scripts are here",
+            "scripts/",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(script_refs(text, files), set(), text)
+
+    def test_a_script_named_by_any_spelling_of_its_path_in_a_job_script_is_followed(self):
+        extra = {
+            "scripts/inline.py": (
+                'import os\n'
+                'p = os.path.join(ROOT, "scripts", "qa", "helper.sh")\n'
+                'q = os.path.join(os.path.dirname(__file__), "lib", "x.sh")\n'
+            ),
+            "scripts/block_script.sh": (
+                'source "${BASH_SOURCE%/*}/lib/y.sh"\n'
+                'DIR="$(cd "$(dirname "$0")" && pwd)"; . "$DIR/lib/z.sh"\n'
+                '"$ROOT/scripts/lib/w.sh"\n'
+            ),
+            "scripts/qa/helper.sh": "",
+            "scripts/lib/x.sh": "",
+            "scripts/lib/y.sh": "",
+            "scripts/lib/z.sh": "",
+            "scripts/lib/w.sh": "",
+        }
+        derived = self.derive(extra)
+        for name in ("qa/helper.sh", "lib/x.sh", "lib/y.sh", "lib/z.sh", "lib/w.sh"):
+            self.assertIn("scripts/" + name, derived)
+
+    def test_makefile_code_that_runs_at_parse_time_is_followed(self):
+        for line in ("HELPER := $(shell scripts/in_parse_time.sh)\n", "HELPER != scripts/in_parse_time.sh\n",
+                     "all: $(shell scripts/in_parse_time.sh)\n"):
+            with self.subTest(line=line):
+                derived = self.derive(
+                    {"scripts/in_parse_time.sh": ""}, makefile=line + self.MAKEFILE
+                )
+                self.assertIn("scripts/in_parse_time.sh", derived)
+
+    def test_a_makefile_include_fails_loudly(self):
+        for line in ("include other.mk\n", "-include other.mk\n", "sinclude other.mk\n"):
+            with self.subTest(line=line):
+                with self.assertRaises(AssertionError):
+                    self.derive(makefile=line + self.MAKEFILE)
 
     def test_the_failure_check_reports_a_derived_script_that_is_skippable(self):
         module = _mod()
