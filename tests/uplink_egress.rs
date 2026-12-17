@@ -43,6 +43,19 @@ fn mk(field: &str) -> String {
     format!("SECRET-MARKER-{field}")
 }
 
+/// A hidden row's manual-state facts, every free-text field planted.
+fn hidden_facts() -> Value {
+    json!({
+        "state": "deferred",
+        "reason": mk("hidden_reason"),
+        "deferred_to": mk("hidden_deferred_to"),
+        "set_by": {"kind": "operator", "label": mk("hidden_label")},
+        "set_at": "2026-12-15T08:00:00Z",
+        "until": "2026-12-22T08:00:00Z",
+        "resurface_on": ["new_head", "until"]
+    })
+}
+
 fn frame(v: Value) -> ServerMsg {
     serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("decode {v}: {e}"))
 }
@@ -246,6 +259,8 @@ fn allowed_frames() -> Vec<(&'static str, ServerMsg)> {
                            "bucket": mk("hidden_bucket"), "url": mk("hidden_url"),
                            "head_sha": mk("hidden_head"),
                            "my_last_reviewed_head": mk("hidden_reviewed_head"),
+                           "group": "deferred", "reason": "manual_defer",
+                           "hidden": hidden_facts(),
                            "dependabot": {"package": mk("hidden_package"),
                                           "from_version": mk("hidden_from"),
                                           "to_version": mk("hidden_to")}}],
@@ -2486,4 +2501,89 @@ fn the_metadata_shape_check_rejects_curation_text_and_oversize_numbers() {
     let mut v = base.clone();
     v["curation"]["revision"] = json!(9_000_000_000u64);
     assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize revision");
+}
+
+// ── Manual states on a work host's queue rows ────────────────────────────────
+
+fn perri_state_with_hidden() -> ServerMsg {
+    frame(json!({
+        "type": "perri_state", "tag": mk("perri_tag"), "host": HOST,
+        "queue": [],
+        "queue_hidden": [{"repo": mk("hidden_repo"), "number": 43,
+                          "title": mk("hidden_title"), "author": mk("hidden_author"),
+                          "bucket": "needs_review", "url": mk("hidden_url"),
+                          "group": "deferred", "reason": "manual_defer",
+                          "hidden": hidden_facts()}],
+        "current": null
+    }))
+}
+
+#[test]
+fn work_egress_a_hidden_row_keeps_its_state_and_who_kind_and_nothing_else() {
+    let input = perri_state_with_hidden();
+    assert!(
+        json_of(&input).contains("SECRET-MARKER-hidden_reason"),
+        "the fixture carries the reason"
+    );
+    let out = redact_for_uplink_metadata(input, &KEY).expect("published");
+    assert!(leaked(&json_of(&out)).is_empty(), "{}", json_of(&out));
+
+    let v = serde_json::to_value(&out).unwrap();
+    let hidden = &v["queue_hidden"][0]["hidden"];
+    assert_eq!(hidden["state"], "deferred");
+    assert_eq!(hidden["set_by"]["kind"], "operator");
+    // The reason, the person, the label and the times are gone.
+    assert!(hidden.get("deferred_to").is_none_or(|d| d.is_null()));
+    assert!(hidden["set_by"].get("label").is_none_or(|l| l == ""));
+    assert!(hidden.get("set_at").is_none_or(|d| d.is_null()));
+    assert!(hidden.get("until").is_none_or(|d| d.is_null()));
+    assert!(hidden.get("reason").is_none_or(|r| r == ""));
+    assert!(is_uplink_metadata_shape(&out));
+    // The row's own closed words stay.
+    assert_eq!(v["queue_hidden"][0]["group"], "deferred");
+    assert_eq!(v["queue_hidden"][0]["reason"], "manual_defer");
+}
+
+#[test]
+fn work_egress_a_frame_that_still_carries_a_manual_states_text_is_not_metadata_shaped() {
+    let redacted = redact_for_uplink_metadata(perri_state_with_hidden(), &KEY).unwrap();
+    let base = serde_json::to_value(&redacted).unwrap();
+    assert!(is_uplink_metadata_shape(&redacted));
+
+    for (what, patch) in [
+        ("a reason", json!({"reason": "still here"})),
+        ("a deferred_to", json!({"deferred_to": "dave"})),
+        ("a label", json!({"set_by": {"kind": "operator", "label": "my-mac"}})),
+        ("a set_at", json!({"set_at": "2026-12-15T08:00:00Z"})),
+        ("an until", json!({"until": "2026-12-22T08:00:00Z"})),
+        ("a resurface_on", json!({"resurface_on": ["new_head"]})),
+    ] {
+        let mut v = base.clone();
+        for (k, val) in patch.as_object().unwrap() {
+            v["queue_hidden"][0]["hidden"][k] = val.clone();
+        }
+        assert!(
+            !is_uplink_metadata_shape(&frame(v)),
+            "a frame that still carries {what} passes the metadata shape check"
+        );
+    }
+}
+
+#[test]
+fn work_egress_a_rule_hold_keeps_its_state_and_its_rule_kind() {
+    let input = frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST,
+        "queue": [],
+        "queue_hidden": [{"repo": "example-org/app", "number": 121, "title": "t",
+                          "author": "dependabot[bot]", "bucket": "dependabot", "url": "u",
+                          "group": "held", "reason": "held_rule_major",
+                          "hidden": {"state": "held", "set_by": {"kind": "rule", "label": ""},
+                                     "resurface_on": ["target_version"]}}],
+        "current": null
+    }));
+    let out = redact_for_uplink_metadata(input, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["queue_hidden"][0]["hidden"]["state"], "held");
+    assert_eq!(v["queue_hidden"][0]["hidden"]["set_by"]["kind"], "rule");
+    assert!(is_uplink_metadata_shape(&out));
 }

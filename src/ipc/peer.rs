@@ -2466,6 +2466,60 @@ mod tests {
     use super::*;
     use crate::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
 
+    fn perri_queue_messages() -> Vec<ClientMsg> {
+        vec![
+            ClientMsg::PerriQueueAct {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Defer,
+                repo: "example-org/app".into(),
+                number: 1,
+                reason: Some("later".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+            },
+            ClientMsg::PerriQueueHistory {
+                request_id: "r".into(),
+                repo: "example-org/app".into(),
+                number: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn only_the_verified_mac_app_may_change_or_read_a_prs_manual_state() {
+        use crate::ipc::devices::SatelliteAdmin;
+        assert!(perri_queue_verb_allowed(PeerTrust::OperatorApp));
+        let others = [
+            PeerTrust::LocalOther,
+            PeerTrust::Tcp,
+            PeerTrust::Paired,
+            PeerTrust::Routed,
+            PeerTrust::Satellite { admin: SatelliteAdmin::Full },
+            PeerTrust::Satellite { admin: SatelliteAdmin::RevokeOnly },
+            PeerTrust::Satellite { admin: SatelliteAdmin::ReadOnly },
+            PeerTrust::Satellite { admin: SatelliteAdmin::Off },
+        ];
+        for trust in others {
+            assert!(
+                !perri_queue_verb_allowed(trust),
+                "{trust:?} must not reach the Perri queue verbs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_perri_queue_verbs_are_refused_to_the_network_and_to_satellites_and_name_no_session() {
+        let tags = SensitiveTags::in_memory();
+        for msg in perri_queue_messages() {
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+            assert!(refused_for_network(&msg));
+            assert!(!satellite_allowed(&msg));
+            assert!(!targets_sensitive_session(&msg, &tags));
+        }
+    }
+
     #[test]
     fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
         use crate::data::fred_needs_you::{
