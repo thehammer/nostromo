@@ -7,15 +7,16 @@
 //! [`POLL_INTERVAL`] it reads one process snapshot and, for each process that
 //! [`match_tunnel`] recognises:
 //!
-//! 1. **sanctioned** (left alone) when it, an ancestor, or its process group
-//!    is a child in the broker's live ledger;
+//! 1. **sanctioned** (left alone) when it or an ancestor is a child in the
+//!    broker's live ledger, or it is in such a child's process group and
+//!    nothing ties it to an agent session (step 2);
 //! 2. else **attributed**: `ancestry` when an ancestor is a live agent
 //!    session's `claude`; else `env_marker` when its environment carries
 //!    [`AGENT_SESSION_ENV`] equal to a live session's tag; else `none`;
 //! 3. **acted on**: attributed and the policy's `watcher` is `enforce` (or
 //!    there is no policy): SIGKILL its process group (only the process when
-//!    the group is the daemon's own, pid 0 or 1, or holds a live agent
-//!    session's `claude`), audited `env_tunnel_unsanctioned_killed`;
+//!    the group is the daemon's own, pid 0 or 1, a broker tunnel's, or holds
+//!    a live agent session's `claude`), audited `env_tunnel_unsanctioned_killed`;
 //!    attributed under `observe`, or `none` (the operator's own terminal):
 //!    audited `env_tunnel_unsanctioned_seen`, never killed. Either way one
 //!    [`ServerMsg::EnvTunnelUnsanctioned`] goes to the operator connections
@@ -143,9 +144,10 @@ pub struct Outcome {
 /// Is `args` (argv joined by spaces) a tunnel process, and which kind?
 ///
 /// The executable's basename is `session-manager-plugin`; or it is `aws` /
-/// `aws2`, or `python*` running the AWS CLI (`-m awscli`, or a script named
-/// `aws` / `aws2`), and the CLI's arguments hold `ssm` then `start-session`,
-/// or `ecs` then `execute-command` or `run-task`.
+/// `aws2`, or `python*` running the AWS CLI (`-m awscli`, a script named
+/// `aws` / `aws2`, or `-c` code that names `awscli`), and the CLI's arguments
+/// hold `ssm` then `start-session`, or `ecs` then `execute-command` or
+/// `run-task`.
 pub fn match_tunnel(args: &str) -> Option<TunnelKind> {
     let words: Vec<&str> = args.split_whitespace().collect();
     let (&exe, rest) = words.split_first()?;
@@ -177,10 +179,17 @@ fn aws_cli_args<'a>(name: &str, rest: &'a [&'a str]) -> Option<&'a [&'a str]> {
     while let Some(&word) = rest.get(i) {
         match word {
             "-m" => return (rest.get(i + 1) == Some(&"awscli")).then(|| &rest[i + 2..]),
-            // `-c` runs a command string, and a module other than awscli is
-            // not the CLI.
+            // A module other than awscli is not the CLI.
             w if w.starts_with("-m") => return (w == "-mawscli").then(|| &rest[i + 1..]),
-            w if w.starts_with("-c") => return None,
+            // `-c` runs a command string: the CLI when the code loads awscli
+            // (`ps` has joined argv, so the code's end is not known: all the
+            // rest is searched).
+            w if w.starts_with("-c") => {
+                return rest[i..]
+                    .iter()
+                    .any(|w| w.contains("awscli"))
+                    .then(|| &rest[i..])
+            }
             // Options that take a value.
             "-W" | "-X" => i += 2,
             w if w.starts_with('-') => i += 1,
@@ -336,31 +345,38 @@ impl TunnelWatcher {
             };
             let chain = ancestors(&by_pid, row);
             let ledger = ledger.get_or_insert_with(|| (self.cfg.ledger)().into_iter().collect());
-            let sanctioned = ledger.contains(&row.pid)
-                || ledger.contains(&row.pgid)
-                || chain.iter().any(|p| ledger.contains(p));
-            if sanctioned {
+            if ledger.contains(&row.pid) || chain.iter().any(|p| ledger.contains(p)) {
+                continue;
+            }
+            let (attribution, focus_tag) = self.attribute(row.pid, &chain);
+            // A member of a broker tunnel's group that its parent left behind
+            // (the plugin after the CLI exited) is the broker's too, unless
+            // something ties it to an agent session: any same-session process
+            // can join that group with setpgid(2).
+            if attribution == Attribution::None && ledger.contains(&row.pgid) {
                 continue;
             }
             acted.insert(row.pid);
-            outcomes.push(self.act(row, kind, &chain, &rows));
+            let safe_group = !ledger.contains(&row.pgid) && self.group_is_safe(row.pgid, &rows);
+            outcomes.push(self.act(row, kind, attribution, focus_tag, safe_group));
         }
         outcomes
     }
 
-    /// Attribute one unsanctioned tunnel process, then kill or only report it.
+    /// Kill or only report one unsanctioned tunnel process: its whole group
+    /// when `safe_group`, else the process alone.
     fn act(
         &self,
         row: &ProcessRow,
         kind: TunnelKind,
-        chain: &[u32],
-        rows: &[ProcessRow],
+        attribution: Attribution,
+        focus_tag: Option<String>,
+        safe_group: bool,
     ) -> Outcome {
-        let (attribution, focus_tag) = self.attribute(row.pid, chain);
         let enforce = (self.cfg.mode)().unwrap_or_default() == WatcherMode::Enforce;
         let action = match &focus_tag {
             Some(_) if enforce => {
-                if self.group_is_safe(row.pgid, rows) {
+                if safe_group {
                     self.cfg.killer.kill_group(row.pgid);
                 } else {
                     self.cfg.killer.kill_pid(row.pid);

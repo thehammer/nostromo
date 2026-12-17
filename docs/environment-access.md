@@ -190,13 +190,16 @@ policy has loaded it reads the process table every second (`ps -axo pid=,ppid=,p
 timeout; a failed read is logged and retried) and looks at every process that is
 
 - `session-manager-plugin` (the executable's basename), or
-- the AWS CLI (`aws`, `aws2`, or `python*` running `-m awscli` or a script named `aws`) whose
+- the AWS CLI (`aws`, `aws2`, or `python*` running `-m awscli`, a script named `aws`, or `-c` code
+  that names `awscli`) whose
   arguments hold `ssm` … `start-session`, `ecs` … `execute-command` or `ecs` … `run-task`.
 
 Then, for each such process:
 
-1. **Sanctioned**, and left alone, when it, one of its ancestors or its process group is a tunnel in
-   the broker's live ledger (a daemon-opened tunnel and the plugin it starts).
+1. **Sanctioned**, and left alone, when it or one of its ancestors is a tunnel in the broker's live
+   ledger (a daemon-opened tunnel and the plugin it starts), or it is in such a tunnel's process
+   group and nothing ties it to an agent session (step 2): the plugin a tunnel's CLI left behind. A
+   process an agent moved into a tunnel's group with `setpgid` is still attributed and killed, alone.
 2. **Attributed** to an agent session: `ancestry` when one of its ancestors is a live agent session's
    `claude`; else `env_marker` when its environment holds `NOSTROMO_AGENT_SESSION` equal to a live
    session's focus tag (every agent session's `claude` is spawned with it, so everything it starts
@@ -211,8 +214,8 @@ Then, for each such process:
 | `none` | audited `env_tunnel_unsanctioned_seen`, never killed (the operator's own terminal) | the same |
 
 The group is killed, not only the process, so the AWS CLI and its plugin go together. The process
-alone is killed instead when its group is the daemon's own, pid 0 or 1, or holds a live agent
-session's `claude` (killing that group would end the session, not the tunnel); the rest of a
+alone is killed instead when its group is the daemon's own, pid 0 or 1, a broker tunnel's, or holds
+a live agent session's `claude` (killing that group would end the session, not the tunnel); the rest of a
 tunnel's processes are then caught by the same poll or the next.
 
 Each action also sends `env_tunnel_unsanctioned` (`kind`, `focus_tag` or `null`, `action`: `killed` or

@@ -90,6 +90,10 @@ fn match_tunnel_recognises_the_tunnel_command_lines() {
             "aws --profile x ssm start-session",
             TunnelKind::SsmStartSession,
         ),
+        (
+            "python3 -c import sys; from awscli.clidriver import main; sys.exit(main()) ecs execute-command --task t",
+            TunnelKind::EcsExecuteCommand,
+        ),
     ];
     for (args, want) in cases {
         assert_eq!(match_tunnel(args), Some(*want), "{args}");
@@ -106,6 +110,7 @@ fn match_tunnel_ignores_everything_that_only_mentions_a_tunnel() {
         "cat /usr/local/bin/session-manager-plugin",
         "aws ecs list-tasks",
         "python3 script.py ssm start-session",
+        "python3 -c print('ssm start-session')",
         "aws s3 ls",
         "",
     ] {
@@ -638,6 +643,30 @@ fn a_process_in_a_broker_tunnels_group_is_left_alone_even_after_it_was_reparente
     assert_eq!(w.poll(), vec![]);
 
     w.assert_untouched("a reparented member of the broker's group");
+}
+
+#[test]
+fn an_agent_process_that_joined_a_broker_tunnels_group_is_killed_alone() {
+    // Any process in the daemon's session can setpgid(2) into a tunnel's group:
+    // sharing the group sanctions nothing an agent session is tied to, and
+    // the broker's group is never signalled as a whole.
+    let w = World::enforcing()
+        .with(vec![
+            row(400, OWN_PID, 400, SSM),
+            row(620, CLAUDE, 400, SSM),
+            row(621, 1, 400, PLUGIN),
+        ])
+        .marker(621, TAG)
+        .ledgered(&[400]);
+
+    let out = w.poll();
+
+    let acted: Vec<(u32, Attribution)> = out.iter().map(|o| (o.pid, o.attribution)).collect();
+    assert_eq!(
+        acted,
+        vec![(620, Attribution::Ancestry), (621, Attribution::EnvMarker)]
+    );
+    assert_eq!(w.kills(), vec![Kill::Pid(620), Kill::Pid(621)]);
 }
 
 #[test]
