@@ -72,6 +72,14 @@ final class EnvAccessWireTests: XCTestCase {
         ]
     }
 
+    /// The watcher's frame (G2w). Its fixtures come with G2w's change, which may land before or after this
+    /// one, so they are checked when present and never required: `testTheWatcherNoticeDecodes...` below
+    /// pins the same frames inline.
+    private let watcherFixtures: [String: (action: String, kind: String, focusTag: String?)] = [
+        "server-env-tunnel-unsanctioned.json": ("killed", "ssm_start_session", "cody-fixture"),
+        "server-env-tunnel-unsanctioned-none.json": ("seen", "session_manager_plugin", nil),
+    ]
+
     private var clientChecks: [String: EnvAccessClientMessage] {
         [
             "client-env-tunnel-confirm-answer.json": .confirmAnswer(requestId: requestId, approve: true),
@@ -87,9 +95,42 @@ final class EnvAccessWireTests: XCTestCase {
         let names = try FileManager.default.contentsOfDirectory(atPath: Self.fixtureDirectory().path)
             .filter { $0.hasSuffix(".json") }
         XCTAssertGreaterThan(names.count, 10, "the fixture directory should be found")
-        let checked = Set(serverChecks.keys).union(clientChecks.keys)
+        let checked = Set(serverChecks.keys).union(clientChecks.keys).union(watcherFixtures.keys)
         XCTAssertEqual(Set(names).subtracting(checked), [], "a fixture with no check here: add one")
-        XCTAssertEqual(checked.subtracting(names), [], "a check for a fixture that is gone")
+        XCTAssertEqual(checked.subtracting(names).subtracting(watcherFixtures.keys), [],
+                       "a check for a fixture that is gone")
+    }
+
+    func testTheWatcherFixturesDecodeWhenPresent() throws {
+        let present = Set(try FileManager.default.contentsOfDirectory(atPath: Self.fixtureDirectory().path))
+        for (name, want) in watcherFixtures where present.contains(name) {
+            let n = try decode(EnvTunnelUnsanctioned.self, fixture: name)
+            XCTAssertEqual(n.action, want.action, name)
+            XCTAssertEqual(n.kind, want.kind, name)
+            XCTAssertEqual(n.focusTag, want.focusTag, name)
+        }
+    }
+
+    func testTheWatcherNoticeDecodesAndIsRoutedByTheClient() throws {
+        let killed: [String: Any] = ["type": "env_tunnel_unsanctioned", "kind": "ssm_start_session",
+                                     "focus_tag": "cody-fixture", "action": "killed"]
+        guard case .envTunnelUnsanctioned(let k) = try decodedMessage(object: killed) else {
+            return XCTFail("a watcher notice is routed")
+        }
+        XCTAssertEqual(k.notice, EnvTunnelNotice(kind: .killed, focusTag: "cody-fixture"))
+
+        let seen: [String: Any] = ["type": "env_tunnel_unsanctioned", "kind": "session_manager_plugin",
+                                   "focus_tag": NSNull(), "action": "seen"]
+        guard case .envTunnelUnsanctioned(let s) = try decodedMessage(object: seen) else {
+            return XCTFail("a watcher notice with no focus is routed")
+        }
+        XCTAssertEqual(s.notice, EnvTunnelNotice(kind: .seen, focusTag: nil))
+    }
+
+    func testAnActionTheAppDoesNotKnowIsWordedAsSeenNeverAsStopped() throws {
+        let frame: [String: Any] = ["kind": "ecs_run_task", "focus_tag": "cody-fixture", "action": "paused"]
+        let n = try JSONDecoder().decode(EnvTunnelUnsanctioned.self, from: try data(frame))
+        XCTAssertEqual(n.notice.kind, .seen)
     }
 
     func testEveryServerFixtureDecodesIntoItsType() throws {
@@ -242,7 +283,7 @@ final class EnvAccessWireTests: XCTestCase {
     private let closedFactKeys: Set<String> = [
         "request_id", "tunnel_id", "class", "access", "host_class", "launcher", "ttl_secs", "focus_tag",
         "expires_at", "outcome", "port", "code", "tunnels", "id", "name", "hash_changed", "preview_id",
-        "state", "reason", "refused", "launchers",
+        "state", "reason", "refused", "launchers", "kind", "action",
         // client frames
         "type", "approve",
     ]
@@ -262,6 +303,7 @@ final class EnvAccessWireTests: XCTestCase {
             ("EnvPolicyPreviewLauncher", EnvPolicyPreviewLauncher.CodingKeys.allCases.map(\.rawValue)),
             ("EnvPolicyPreview", EnvPolicyPreview.CodingKeys.allCases.map(\.rawValue)),
             ("EnvPolicyState", EnvPolicyState.CodingKeys.allCases.map(\.rawValue)),
+            ("EnvTunnelUnsanctioned", EnvTunnelUnsanctioned.CodingKeys.allCases.map(\.rawValue)),
         ]
     }
 

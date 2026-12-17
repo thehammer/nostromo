@@ -181,10 +181,9 @@ When the daemon resolves the request, the sheet closes and a one-line banner say
 
 **Watcher notice.** When the process watcher (G2w) stops an AWS session an agent started outside Nostromo, the
 app shows a banner, "Stopped an AWS session an agent started outside Nostromo (<focus name>)"; one the watcher
-only saw reads "An AWS session started outside Nostromo" (never a focus). Each is added to "Recent". The app's
-banner and list are in place; the decoder for the daemon's notice frame is added with the watcher's wire (there is
-no `env_tunnel_unsanctioned` frame or fixture in this repo yet), and until then the app ignores it like any
-unknown frame type.
+only saw reads "An AWS session started outside Nostromo" (never a focus). Each is added to "Recent". The app
+decodes `env_tunnel_unsanctioned` (`kind`, `focus_tag`, `action`); an `action` other than `killed` is worded as
+"seen", so a banner never says a session was stopped unless the daemon said so.
 
 ## Limits and TTLs
 

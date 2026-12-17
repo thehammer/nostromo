@@ -2251,6 +2251,8 @@ class AppStore: ObservableObject {
             envTunnelConfirmFrames.send(frame)
         case .envTunnelResolved(let resolved):
             envTunnelResolutions.send(resolved)
+        case .envTunnelUnsanctioned(let unsanctioned):
+            envTunnelNotices.send(unsanctioned.notice)
         case .envPolicyPreview(let preview):
             EnvAccessStore.shared.receive(preview: preview)
         case .envPolicyState(let state):

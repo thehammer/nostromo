@@ -432,6 +432,8 @@ enum ServerMsg {
     case envTunnelConfirm(EnvTunnelConfirmFrame)
     /// How a tunnel confirm request ended: the sheet closes.
     case envTunnelResolved(EnvTunnelResolved)
+    /// The process watcher found an AWS session started outside Nostromo (G2w).
+    case envTunnelUnsanctioned(EnvTunnelUnsanctioned)
     /// What a policy reload would load.
     case envPolicyPreview(EnvPolicyPreview)
     /// The policy the daemon holds (the reply to a reload confirm).
@@ -3185,6 +3187,12 @@ class NostromodClient {
                 return .envTunnelResolved(m)
             }
             log.error("failed to decode env_tunnel_resolved")
+
+        case "env_tunnel_unsanctioned":
+            if let m = try? decoder.decode(EnvTunnelUnsanctioned.self, from: raw) {
+                return .envTunnelUnsanctioned(m)
+            }
+            log.error("failed to decode env_tunnel_unsanctioned")
 
         case "env_policy_preview":
             if let m = try? decoder.decode(EnvPolicyPreview.self, from: raw) {

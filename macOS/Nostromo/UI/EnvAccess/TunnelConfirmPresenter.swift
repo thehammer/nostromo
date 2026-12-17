@@ -89,20 +89,20 @@ final class TunnelConfirmPresenter {
     /// The daemon says a request is over.
     private func handleResolved(_ resolved: EnvTunnelResolved) {
         let banner = store.resolve(resolved)
-        if let onScreen = sheet, onScreen.requestId == resolved.requestId {
-            sheet = nil
-            onScreen.closeWithoutAnswering()
-        }
+        if sheet?.requestId == resolved.requestId { closeSheetWithoutAnswering() }
         if let banner { AppStore.shared.envAccessBanners.send(banner) }
     }
 
     /// The daemon forgot the request with its connection: the sheet has nothing left to answer.
     private func handleConnectionLost() {
         store.connectionLost()
-        if let onScreen = sheet {
-            sheet = nil
-            onScreen.closeWithoutAnswering()
-        }
+        closeSheetWithoutAnswering()
+    }
+
+    private func closeSheetWithoutAnswering() {
+        guard let onScreen = sheet else { return }
+        sheet = nil
+        onScreen.closeWithoutAnswering()
     }
 
     private func handleNotice(_ notice: EnvTunnelNotice) {

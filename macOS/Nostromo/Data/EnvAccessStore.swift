@@ -327,7 +327,7 @@ final class EnvAccessStore {
     func deny(requestId: String) -> Bool {
         guard pendingRequestId == requestId else { return false }
         pendingRequestId = nil
-        transport(.confirmAnswer(requestId: requestId, approve: false))
+        sendDeny(requestId)
         return true
     }
 

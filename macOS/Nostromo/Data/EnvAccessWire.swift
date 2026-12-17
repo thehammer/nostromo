@@ -105,6 +105,27 @@ struct EnvTunnelResolved: Decodable, Equatable {
     }
 }
 
+/// `env_tunnel_unsanctioned` (G2w): the process watcher found an AWS session or task started outside the
+/// tunnel broker. `action` is `killed` (it stopped it) or `seen` (it only noticed). `kind` names what it
+/// matched (`session_manager_plugin`, `ssm_start_session`, `ecs_execute_command`, `ecs_run_task`); the
+/// banner does not use it, and the daemon sends no pid, command line, path or host with it. `focusTag` is
+/// the agent session it was tied to, null when none.
+struct EnvTunnelUnsanctioned: Decodable, Equatable {
+    let kind: String
+    let focusTag: String?
+    let action: String
+
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case kind, focusTag = "focus_tag", action
+    }
+
+    /// What the app shows. Anything but `killed` is worded as "seen": the banner never claims a session
+    /// was stopped unless the daemon said it stopped one.
+    var notice: EnvTunnelNotice {
+        EnvTunnelNotice(kind: action == "killed" ? .killed : .seen, focusTag: focusTag)
+    }
+}
+
 /// `env_tunnel_opened`: the reply to an open, to the asker alone (the CLI). Mirrored for completeness.
 struct EnvTunnelOpened: Decodable, Equatable {
     let tunnelId: String
