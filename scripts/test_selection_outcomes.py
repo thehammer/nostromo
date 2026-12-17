@@ -69,10 +69,7 @@ FAILED_CASE = re.compile(
 )
 SHA = re.compile(r"^[0-9a-f]{40}$")
 CLASS_NAME = ts.CLASS_NAME
-
-
-def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+_is_int = ts._is_int
 
 
 def _names(value):
