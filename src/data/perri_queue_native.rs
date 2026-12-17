@@ -119,10 +119,10 @@ use crate::{
             import,
             revision::RevisionTracker,
             rules::{
-                bump_verdict, curate, fold_manual, resurface_cause, Bump, CandidateFacts,
-                ResurfaceFacts,
+                bump_verdict, curate, fold_manual, judge_manual, Bump, CandidateFacts,
+                ManualVerdict, ResurfaceFacts,
             },
-            store::{HiddenEntry, HiddenStore},
+            store::HiddenEntry,
             Curated, ImportNotice, ManualState, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
             QueueReason, Resurface, SetBy,
         },
@@ -707,8 +707,16 @@ pub fn classify(
     now_secs: u64,
     scope: &TicketScope,
     entry: Option<&HiddenEntry>,
+    entry_applies: bool,
 ) -> Option<PrQueueItem> {
-    let curated = fold_manual(curate_candidate(c, me, my_teams)?, entry);
+    // A manual state in doubt (see `judge_manual`) does not place the row; it
+    // still rides along in `hidden`.
+    let auto = curate_candidate(c, me, my_teams)?;
+    let curated = if entry_applies {
+        fold_manual(auto, entry)
+    } else {
+        auto
+    };
 
     // The short-lived approval suppression (a bridge over search-index lag) is
     // checked after the curated rules.  An unresolved (empty) head_sha never
@@ -891,7 +899,7 @@ pub fn render_with_suppression(
         &store,
         now,
         &caches.ticket_scope,
-        &caches.manual.store,
+        &caches.manual,
     );
     record_hold_targets(caches, me, &teams);
     let revision = caches.revision.observe(
@@ -921,13 +929,13 @@ fn import_notice(manual: &ManualStates) -> Option<ImportNotice> {
     })
 }
 
-/// Apply the re-surface rules to every manual state, before a render:
-/// a re-request clears any state, `until` passing clears it, a new head clears
-/// an ignore or a defer that comes back on one, and a different target version
-/// clears a hold.  When the dependabot rule holds the PR again after its hold
-/// lifted on a new version, that is audited too.  A draft keeps its state
-/// (only `until` applies); a PR the ledger does not hold is judged on `until`
-/// alone.  Closed and merged PRs are retired by [`retire_closed_manual`].
+/// Apply the re-surface rules ([`judge_manual`]) to every manual state,
+/// before a render, clearing and auditing what an event cleared.  A state in
+/// doubt is kept (the render shows its row).  When the dependabot rule holds
+/// the PR again after its hold lifted on a new version, that is audited too.
+/// A draft keeps its state, and a PR the ledger does not hold is judged on the
+/// clock alone (`until`, or a clock that ran ahead).  Closed and merged PRs are
+/// retired by [`retire_closed_manual`].
 fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
     let now = caches.manual.clock.now();
     caches.manual.audit.prune_if_due(now);
@@ -940,27 +948,22 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
     let mut cleared: Vec<(String, u64, AuditEvent, AuditCause)> = Vec::new();
     for e in caches.manual.store.entries() {
         let c = find_candidate(&caches.candidates, &e.repo, e.number);
-        let cause = match c {
-            Some(c) if !c.draft && !c.closed_or_merged => {
-                let target = dependabot::is_dependabot(&c.author)
-                    .then(|| dependabot::target_version(&c.title, &c.head_ref))
-                    .flatten();
-                resurface_cause(
-                    e,
-                    &ResurfaceFacts {
-                        now,
-                        head_sha: &c.head_sha,
-                        rerequested: requested_since(c, me, teams, e.set_at),
-                        target_version: target.as_deref(),
-                    },
-                )
-            }
-            _ => e
-                .until
-                .is_some_and(|u| now >= u)
-                .then_some((AuditEvent::Expired, AuditCause::Until)),
+        let verdict = match c {
+            Some(c) if !c.draft && !c.closed_or_merged => judge_candidate(e, c, me, teams, now),
+            // Not judged against the ledger: the clock alone applies.
+            _ => judge_manual(
+                e,
+                &ResurfaceFacts {
+                    now,
+                    head_sha: &e.head_sha,
+                    requests: &[],
+                    requests_fresh: true,
+                    listed_requested: false,
+                    target_version: e.target_version.as_deref(),
+                },
+            ),
         };
-        if let Some((event, cause)) = cause {
+        if let ManualVerdict::Cleared(event, cause) = verdict {
             cleared.push((e.repo.clone(), e.number, event, cause));
         }
     }
@@ -990,25 +993,47 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
     }
 }
 
-/// Was a review requested of me, or of a team of mine, after `since`?  From
-/// the activity read (fresh or not: a request that happened did happen).
-fn requested_since(
+/// Judge a manual state against what the ledger knows about its PR now.
+fn judge_candidate(
+    e: &HiddenEntry,
     c: &Candidate,
     me: &str,
     teams: &[String],
-    since: chrono::DateTime<Utc>,
-) -> bool {
+    now: chrono::DateTime<Utc>,
+) -> ManualVerdict {
+    let target = dependabot::is_dependabot(&c.author)
+        .then(|| dependabot::target_version(&c.title, &c.head_ref))
+        .flatten();
+    let requests = requests_of_me(c, me, teams);
+    judge_manual(
+        e,
+        &ResurfaceFacts {
+            now,
+            head_sha: &c.head_sha,
+            requests: &requests,
+            requests_fresh: c.fresh_activity().is_some(),
+            listed_requested: c.in_requested,
+            target_version: target.as_deref(),
+        },
+    )
+}
+
+/// When a review was requested of me, or of a team of mine, from the activity
+/// read (fresh or not: a request that happened did happen).
+fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<chrono::DateTime<Utc>> {
     let Some(facts) = c.activity.as_ref() else {
-        return false;
+        return Vec::new();
     };
-    facts.review_requests.iter().any(|(who, at)| {
-        let mine = match who.strip_prefix("team:") {
+    facts
+        .review_requests
+        .iter()
+        .filter(|(who, _)| match who.strip_prefix("team:") {
             Some(id) => teams.iter().any(|t| t.eq_ignore_ascii_case(id)),
             None => crate::data::perri_queue_targeted::logins_match(who, me),
-        };
-        mine && chrono::DateTime::parse_from_rfc3339(at)
-            .is_ok_and(|t| t.with_timezone(&Utc) > since)
-    })
+        })
+        .filter_map(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .collect()
 }
 
 /// The ledger entry for `(repo, number)`, the repository case-folded.
@@ -1105,7 +1130,13 @@ pub fn apply_queue_op(
     let teams = caches.review_rules.my_team_ids(me);
     let row = find_candidate(&caches.candidates, repo, number).and_then(|c| {
         let auto = curate_candidate(c, me, &teams)?;
-        let shown = fold_manual(auto, caches.manual.store.get(&c.repo, c.number));
+        let now = caches.manual.clock.now();
+        let shown = match caches.manual.store.get(&c.repo, c.number) {
+            Some(e) if judge_candidate(e, c, me, &teams, now) == ManualVerdict::Applies => {
+                fold_manual(auto, Some(e))
+            }
+            _ => auto,
+        };
         let target_version = dependabot::is_dependabot(&c.author)
             .then(|| dependabot::target_version(&c.title, &c.head_ref))
             .flatten();
@@ -1141,6 +1172,27 @@ pub fn apply_queue_op(
         },
         rendered,
     ))
+}
+
+/// The snapshot a render made between fetches becomes: the render's rows and
+/// curation over `current`'s health facts.  A stale or failed `current` stays
+/// stale, with its error and its `generated_at` (the rows are as old as the
+/// last fetch that landed); a healthy one is stamped now.
+pub fn republished_snapshot(current: &PrQueueSnapshot, rendered: Rendered) -> PrQueueSnapshot {
+    let healthy = !current.stale && current.error.is_none();
+    PrQueueSnapshot {
+        generated_at: if healthy {
+            Some(Utc::now())
+        } else {
+            current.generated_at
+        },
+        items: rendered.visible,
+        stale: current.stale,
+        error: current.error.clone(),
+        review_rules: current.review_rules.clone(),
+        hidden: rendered.hidden,
+        curation: Some(rendered.curation),
+    }
 }
 
 /// Remember the target version of each PR now in `held` (the first one seen
@@ -1210,15 +1262,19 @@ pub fn render_items(
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
-    store: &HiddenStore,
+    manual: &ManualStates,
 ) -> (Vec<PrQueueItem>, Vec<PrQueueItem>, QueueCounts) {
+    let manual_now = manual.clock.now();
     let mut ordered: Vec<&Candidate> = candidates.values().collect();
     ordered.sort_by_key(|c| c.seq);
     let items: Vec<PrQueueItem> = ordered
         .into_iter()
         .filter_map(|c| {
-            let entry = store.get(&c.repo, c.number);
-            classify(c, me, my_teams, suppress, now_secs, scope, entry)
+            let entry = manual.store.get(&c.repo, c.number);
+            let applies = entry.is_some_and(|e| {
+                judge_candidate(e, c, me, my_teams, manual_now) == ManualVerdict::Applies
+            });
+            classify(c, me, my_teams, suppress, now_secs, scope, entry, applies)
         })
         .collect();
 
@@ -1421,7 +1477,20 @@ impl PerriQueueNativeSource {
                         snap.stale = true;
                         snap.error = Some(format!("GitHub auth check failed: {e:#}"));
                         let _ = tx.send(Some(snap));
-                        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                        // Ops still get an answer while the login is unknown
+                        // (no fetch has landed, so there is no ledger: an op
+                        // is `not_found`, a history read works).
+                        let retry =
+                            tokio::time::sleep(std::time::Duration::from_secs(interval_secs));
+                        tokio::pin!(retry);
+                        loop {
+                            tokio::select! {
+                                _ = &mut retry => break,
+                                Some(cmd) = commands.recv() => {
+                                    self.serve_command(cmd, &client, "", &mut caches, &suppress, &tx);
+                                }
+                            }
+                        }
                         // A reconnect's deferred batch must survive an auth
                         // retry, exactly as the old `pending` local did. A
                         // targeted batch is still not replayed — the full
@@ -1542,6 +1611,11 @@ impl PerriQueueNativeSource {
                         }
                         Ok(applied)
                     }
+                    // An unhide that could not be saved still shows the row.
+                    Err(QueueOpError::NotSaved) => {
+                        self.republish(client, me, caches, suppress, tx);
+                        Err(QueueOpError::NotSaved)
+                    }
                     Err(e) => Err(e),
                 };
                 let _ = reply.send(answer);
@@ -1575,8 +1649,10 @@ impl PerriQueueNativeSource {
         }
     }
 
-    /// Publish a render made between wakes, keeping the last snapshot's
-    /// health facts.  Nothing coherent to publish over a failed snapshot.
+    /// Publish a render made between wakes (an op, an expiry), keeping the
+    /// last snapshot's health facts.  Over a failed fetch it is published too,
+    /// still marked stale, so an expiry or an unhide during an outage reaches
+    /// every screen.
     fn publish_rendered(
         &self,
         tx: &watch::Sender<Option<PrQueueSnapshot>>,
@@ -1584,18 +1660,10 @@ impl PerriQueueNativeSource {
         rendered: Rendered,
     ) {
         let current = tx.borrow().clone();
-        let Some(current) = current.filter(|s| !s.stale && s.error.is_none()) else {
+        let Some(current) = current else {
             return;
         };
-        let snap = PrQueueSnapshot {
-            generated_at: Some(Utc::now()),
-            items: rendered.visible,
-            stale: false,
-            error: None,
-            review_rules: current.review_rules.clone(),
-            hidden: rendered.hidden,
-            curation: Some(rendered.curation),
-        };
+        let snap = republished_snapshot(&current, rendered);
         self.publish_snapshot(
             tx,
             client,
@@ -4253,6 +4321,116 @@ mod tests {
         assert!(snap.stale && snap.items.is_empty());
         assert!(snap.error.is_some());
         assert!(is_unfetched(&snap), "{snap:?}");
+    }
+
+    // ── a frame rendered between fetches reaches the screen in an outage ─────
+
+    /// The run loop itself: a hold, then a fetch that fails, then an unhide.
+    /// The unhide's frame is published over the failed snapshot, still stale.
+    #[tokio::test]
+    async fn an_unhide_while_the_last_fetch_failed_is_published_still_marked_stale() {
+        use crate::data::perri_curation::clock::FixedClock;
+        use crate::data::perri_curation::handle::HiddenStoreHandle;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        API_BASE_OVERRIDE.with(|c| *c.borrow_mut() = Some(server.uri()));
+        mount_pr_mocks(&server, "sha-1").await;
+        let (source, dir) = make_source();
+        let suppress = Arc::new(Mutex::new(SuppressStore::new(
+            dir.path().join("approvals-state.json"),
+            std::time::Duration::from_secs(900),
+        )));
+        let clock = Arc::new(FixedClock::new(
+            "2026-06-07T13:00:00Z".parse().unwrap(),
+            chrono_tz::Tz::UTC,
+        ));
+        let (handle, commands) = HiddenStoreHandle::channel("test");
+        let (tx, mut rx) = watch::channel(None);
+        let (_dirty_tx, mut dirty_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+        let (_approvals_tx, mut approvals_rx) = mpsc::unbounded_channel();
+        let (_relay_tx, mut relay_rx) = mpsc::unbounded_channel();
+        let run = source.run(
+            tx,
+            &mut dirty_rx,
+            &mut refresh_rx,
+            &mut approvals_rx,
+            &mut relay_rx,
+            suppress,
+            3600,
+            ManualStates::in_memory(clock),
+            commands,
+        );
+        tokio::pin!(run);
+        let listed = |s: &PrQueueSnapshot| s.items.iter().any(|i| i.number == 42);
+
+        // Drive the run loop until a published snapshot satisfies `pred`.
+        macro_rules! published {
+            ($pred:expr) => {{
+                let deadline = tokio::time::sleep(std::time::Duration::from_secs(20));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut run => panic!("run() returned"),
+                        _ = &mut deadline => panic!("no such snapshot was published"),
+                        changed = rx.changed() => {
+                            changed.expect("published");
+                            let snap = rx.borrow().clone().expect("a snapshot");
+                            if $pred(&snap) {
+                                break snap;
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+        // Answer one op through the run loop.
+        macro_rules! act {
+            ($op:expr) => {{
+                let op = handle.apply($op, SetBy::operator("test"));
+                tokio::pin!(op);
+                loop {
+                    tokio::select! {
+                        _ = &mut run => panic!("run() returned"),
+                        answer = &mut op => break answer,
+                    }
+                }
+            }};
+        }
+
+        let snap = published!(|s: &PrQueueSnapshot| !s.stale && listed(s));
+        assert!(snap.error.is_none());
+        let applied = act!(QueueOp::Hold {
+            repo: "Carefeed/admin-portal".into(),
+            number: 42,
+            reason: "parked".into(),
+            until: None,
+        })
+        .expect("the hold is accepted");
+        assert_eq!(applied.row_group, QueueGroup::Held);
+        published!(|s: &PrQueueSnapshot| !listed(s));
+
+        // GitHub's searches fail from here on.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        refresh_tx.send(()).unwrap();
+        published!(|s: &PrQueueSnapshot| s.stale);
+
+        let applied = act!(QueueOp::Unhide {
+            repo: "Carefeed/admin-portal".into(),
+            number: 42,
+        })
+        .expect("the unhide is accepted");
+        assert!(applied.changed);
+        let snap = published!(|s: &PrQueueSnapshot| listed(s));
+        assert!(snap.stale, "the data is still as old as the last fetch");
+        assert!(snap.error.is_some(), "the failure is still said");
     }
 
     /// Call `fetch()` with the given suppress store, returning the snapshot.

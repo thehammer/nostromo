@@ -5401,8 +5401,9 @@ pub enum ServerMsg {
         snapshot: crate::data::authored_prs::AuthoredPrsSnapshot,
     },
     /// Targeted answer to `PerriQueueAct`: `ok` or a code (`invalid_args`,
-    /// `not_found`, `no_effect_on_checks`, `perri_off`, `not_permitted`,
-    /// `requires_secure_connection`, …). On `ok`, the queue's revision after
+    /// `not_found`, `no_effect_on_checks`, `head_unknown`, `not_saved`,
+    /// `perri_off`, `not_permitted`, `requires_secure_connection`, …). On
+    /// `ok`, the queue's revision after
     /// the op and the group the row now shows in.
     PerriQueueActResult {
         request_id: String,

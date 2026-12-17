@@ -18,6 +18,8 @@ pub const MAX_DEFERRED_TO: usize = 39;
 pub const MAX_UNTIL_DAYS: i64 = 30;
 /// A defer with no `until` comes back after this long.
 pub const DEFAULT_DEFER_DAYS: i64 = 7;
+/// The longest a zone's clocks skip (a DST gap), in minutes.
+const MAX_GAP_MINUTES: i64 = 180;
 
 /// A reason: required, one line, 1–140 scalars after trimming, and no
 /// character a person cannot see for what it is.  Every control character
@@ -53,7 +55,8 @@ pub fn deferred_to(raw: &str) -> Result<String, QueueOpError> {
 }
 
 /// When a state comes back: an RFC 3339 instant, or `YYYY-MM-DD` meaning
-/// 00:00 of that day in the clock's zone.  Strictly in the future, and at most
+/// 00:00 of that day in the clock's zone (the first valid instant after it
+/// when that midnight does not exist).  Strictly in the future, and at most
 /// [`MAX_UNTIL_DAYS`] ahead.
 pub fn until(raw: &str, clock: &dyn QueueClock) -> Result<DateTime<Utc>, QueueOpError> {
     let raw = raw.trim();
@@ -63,10 +66,14 @@ pub fn until(raw: &str, clock: &dyn QueueClock) -> Result<DateTime<Utc>, QueueOp
         let midnight = day
             .and_hms_opt(0, 0, 0)
             .ok_or(QueueOpError::InvalidArgs("until_format"))?;
-        clock
-            .zone()
-            .from_local_datetime(&midnight)
-            .earliest()
+        // Where the clocks skip midnight (a DST change at 00:00), the day
+        // starts at the first minute that exists.
+        let zone = clock.zone();
+        (0..=MAX_GAP_MINUTES)
+            .find_map(|m| {
+                zone.from_local_datetime(&(midnight + Duration::minutes(m)))
+                    .earliest()
+            })
             .ok_or(QueueOpError::InvalidArgs("until_format"))?
             .with_timezone(&Utc)
     } else {

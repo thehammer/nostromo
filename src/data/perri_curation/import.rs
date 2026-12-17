@@ -2,8 +2,9 @@
 //! (`<perri_state_dir>/ignore.jsonl`, one JSON object per line: `repo`,
 //! `number`, `head` or `head_sha`, `reason`, `note`).
 //!
-//! It runs once a queue fetch has landed, and only while the store has no
-//! import marker.  The file is opened read-only, a symlink is refused, and at
+//! It runs once a queue fetch has landed, and only while there is no import
+//! marker and the holds file was readable (a store it could not read may have
+//! lost states the operator cleared since: re-importing could hide them).  The file is opened read-only, a symlink is refused, and at
 //! most 256 KiB and 50 lines are read.  A line becomes `ignored` (back on a new
 //! head, set by `import`) only when its PR is open and its head is still the
 //! line's; otherwise it goes to the audit alone.  Lines that do not parse, and
@@ -69,7 +70,8 @@ pub async fn run(
     caches: &mut QueueCaches,
     perri_state_dir: &Path,
 ) -> ImportOutcome {
-    if caches.manual.store.import_done().is_some() {
+    let store = &caches.manual.store;
+    if store.import_done().is_some() || store.unreadable() {
         return ImportOutcome::default();
     }
     let Some(text) = read_capped(&perri_state_dir.join(IGNORE_FILE)) else {
@@ -95,6 +97,11 @@ pub async fn run(
     for (repo, number, head, reason) in lines {
         let now = caches.manual.clock.now();
         if caches.manual.store.get(&repo, number).is_some() {
+            let mut line = AuditEntry::bare(now, &repo, number, AuditEvent::ImportedSkipped)
+                .with_cause(AuditCause::Existing);
+            line.set_by = Some(SetBy::import());
+            line.head_sha = Some(head.clone());
+            caches.manual.audit.append(&line);
             out.skipped += 1;
             continue;
         }
@@ -129,9 +136,15 @@ pub async fn run(
         match skip {
             None => {
                 let line = AuditEntry::about(now, AuditEvent::Imported, &entry);
-                caches.manual.store.put(entry);
-                caches.manual.audit.append(&line);
-                out.imported += 1;
+                let before = caches.manual.store.entries().to_vec();
+                if caches.manual.store.put(entry).saved {
+                    caches.manual.audit.append(&line);
+                    out.imported += 1;
+                } else {
+                    // Never hide a row on a state that would not survive.
+                    caches.manual.store.restore(before);
+                    out.skipped += 1;
+                }
             }
             Some(cause) => {
                 let mut line = AuditEntry::about(now, AuditEvent::ImportedSkipped, &entry);

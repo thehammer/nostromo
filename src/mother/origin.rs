@@ -1086,7 +1086,7 @@ const BACKUP_MS_DIGITS: usize = 13;
 /// numbered copy is added, and all but the newest
 /// [`NUMBERED_BACKUPS_KEPT`] numbered copies are removed (each holds session
 /// ids, so they must not pile up).
-fn keep_backup(path: &Path) -> Option<PathBuf> {
+pub(crate) fn keep_backup(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let plain = path.with_file_name(format!("{name}.bak"));
     let numbered = numbered_backups(path, &name);

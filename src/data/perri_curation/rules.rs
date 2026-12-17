@@ -36,7 +36,7 @@
 //! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
 //! update type, ecosystem or commit author is `facts_missing`, not a hold.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 
 use crate::data::{
     perri_activity::{ActivityFacts, MyLastVerdict},
@@ -44,7 +44,7 @@ use crate::data::{
         audit::{AuditCause, AuditEvent},
         dependabot,
         store::HiddenEntry,
-        AlsoReviewed, Curated, DependabotFacts, Ecosystem, ManualState, QueueGroup, QueueReason,
+        validate, AlsoReviewed, Curated, DependabotFacts, Ecosystem, ManualState, QueueGroup, QueueReason,
         UpdateType,
     },
     perri_queue::CiState,
@@ -470,43 +470,90 @@ pub fn fold_manual(auto: Curated, entry: Option<&HiddenEntry>) -> Curated {
     }
 }
 
+/// A review requested up to this long before a state was set counts as
+/// requested after it: the daemon's clock may run a little ahead of GitHub's.
+pub const REREQUEST_SKEW: Duration = Duration::minutes(2);
+
 /// What the daemon knows now about a PR that has a manual state.
 #[derive(Debug, Clone)]
 pub struct ResurfaceFacts<'a> {
     pub now: DateTime<Utc>,
-    /// The PR's current head; empty when unknown (never a change).
+    /// The PR's current head; empty when unknown.
     pub head_sha: &'a str,
-    /// A review was requested of me (or a team of mine) after the state was set.
-    pub rerequested: bool,
+    /// When a review was requested of me (or a team of mine), as far as the
+    /// timeline read knows (an older read's requests did happen too).
+    pub requests: &'a [DateTime<Utc>],
+    /// The timeline read describes the PR as it is now (read at its current
+    /// `updated_at`).
+    pub requests_fresh: bool,
+    /// The `review-requested:@me` search lists the PR.
+    pub listed_requested: bool,
     /// The version a dependabot bump now moves to, when one can be read.
     pub target_version: Option<&'a str>,
 }
 
-/// Does an event clear the entry, and how is it audited?  Re-request clears
-/// everything; `until` passing clears the state; a new head clears an ignore
-/// and a defer that come back on one (and "shown by hand"), never a hold; a
-/// different target version clears a hold.
-pub fn resurface_cause(
-    entry: &HiddenEntry,
-    f: &ResurfaceFacts<'_>,
-) -> Option<(AuditEvent, AuditCause)> {
-    if f.rerequested {
-        return Some((AuditEvent::Resurfaced, AuditCause::Rerequested));
+/// What a manual state does to its row now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualVerdict {
+    /// It places the row.
+    Applies,
+    /// It is kept, but a fact it depends on cannot be read: the row shows
+    /// where the automatic rules put it until the fact is known again.
+    InDoubt,
+    /// An event cleared it, audited as given.
+    Cleared(AuditEvent, AuditCause),
+}
+
+/// Judge a manual state against what is known now.  Doubt shows the row.
+///
+/// - A review requested after the state was set (the 2-minute margin of
+///   [`REREQUEST_SKEW`] included) clears any state.
+/// - A `set_at` or `until` more than 30 days past now can only come from a
+///   clock that ran ahead: the state is expired (`clock_ahead`).
+/// - `until` passing clears it.
+/// - A new head clears an ignore or a defer that comes back on one, and
+///   "shown by hand"; a stored head that was never known counts as old.  A
+///   hold survives it.
+/// - A different target version clears a hold.
+/// - Otherwise a defer, ignore or hold is in doubt, and shows, while the
+///   PR's head is unknown (when it would come back on a new one), while the
+///   timeline read is missing but the review-requested search lists the PR,
+///   or while a dependabot hold's target version cannot be read.
+pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdict {
+    let since = entry.set_at.min(f.now) - REREQUEST_SKEW;
+    if f.requests.iter().any(|at| *at > since) {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::Rerequested);
+    }
+    let cap = f.now + Duration::days(validate::MAX_UNTIL_DAYS);
+    let ahead = entry.set_at > cap || entry.until.is_some_and(|u| u > cap);
+    if ahead && entry.state != ManualState::ShownByHand {
+        return ManualVerdict::Cleared(AuditEvent::Expired, AuditCause::ClockAhead);
     }
     if entry.until.is_some_and(|u| f.now >= u) {
-        return Some((AuditEvent::Expired, AuditCause::Until));
+        return ManualVerdict::Cleared(AuditEvent::Expired, AuditCause::Until);
     }
-    let new_head =
-        !f.head_sha.is_empty() && !entry.head_sha.is_empty() && f.head_sha != entry.head_sha;
-    if new_head && entry.resurface_on_new_head && entry.state != ManualState::Held {
-        return Some((AuditEvent::Resurfaced, AuditCause::NewHead));
+    let on_new_head = entry.resurface_on_new_head && entry.state != ManualState::Held;
+    if on_new_head && !f.head_sha.is_empty() && f.head_sha != entry.head_sha {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::NewHead);
     }
-    if entry.state == ManualState::Held {
+    let held = entry.state == ManualState::Held;
+    if held {
         if let (Some(was), Some(now)) = (entry.target_version.as_deref(), f.target_version) {
             if was != now {
-                return Some((AuditEvent::Resurfaced, AuditCause::TargetVersion));
+                return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::TargetVersion);
             }
         }
     }
-    None
+    let hides = matches!(
+        entry.state,
+        ManualState::Deferred | ManualState::Ignored | ManualState::Held
+    );
+    let doubt = (on_new_head && f.head_sha.is_empty())
+        || (!f.requests_fresh && f.listed_requested)
+        || (held && entry.target_version.is_some() && f.target_version.is_none());
+    if hides && doubt {
+        ManualVerdict::InDoubt
+    } else {
+        ManualVerdict::Applies
+    }
 }

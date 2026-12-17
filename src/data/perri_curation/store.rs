@@ -3,8 +3,13 @@
 //!
 //! An entry is keyed by `(repo, number)`, the repository case-folded; a later
 //! write replaces an earlier one.  At most [`MAX_ENTRIES`] are kept: the oldest
-//! is retired first (the caller audits it).  The file also carries the marker
-//! that Perri's ignore file was imported, so the import runs once.
+//! is retired first (the caller audits it).
+//!
+//! The marker that Perri's ignore file was imported lives in its own file,
+//! `<state_root>/perri-queue-import.json`, so a torn or corrupt holds file
+//! cannot lose it (and with it bring back states the operator cleared).  A
+//! holds file that cannot be read starts empty (every row shown) and counts as
+//! "imported": the import never runs over a store it could not read.
 
 use std::path::{Path, PathBuf};
 
@@ -12,10 +17,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{ManualState, SetBy};
-use crate::mother::origin::{load_json_checked, write_private};
+use crate::mother::origin::{keep_backup, write_private};
 
 /// File name under the daemon's state root.
 pub const HOLDS_FILE: &str = "perri-queue-holds.json";
+/// The import marker's file name under the daemon's state root.
+pub const IMPORT_MARKER_FILE: &str = "perri-queue-import.json";
 /// The most entries kept; the oldest `set_at` goes first.
 pub const MAX_ENTRIES: usize = 500;
 
@@ -68,17 +75,29 @@ pub struct ImportDone {
 struct StoreFile {
     #[serde(default)]
     entries: Vec<HiddenEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Where an earlier build of this slice kept the marker; read, never
+    /// written.
+    #[serde(default, skip_serializing)]
     import_done: Option<ImportDone>,
 }
 
-/// What [`HiddenStore::put`] replaced and retired.
+/// What [`HiddenStore::put`] replaced and retired, and whether it reached the
+/// disk.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PutOutcome {
     /// The PR's previous entry.
     pub replaced: Option<HiddenEntry>,
     /// Entries dropped to stay within [`MAX_ENTRIES`], oldest first.
     pub retired: Vec<HiddenEntry>,
+    /// The file was written.  When not, the change holds in memory only.
+    pub saved: bool,
+}
+
+/// What [`HiddenStore::remove`] took out, and whether that reached the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub entry: HiddenEntry,
+    pub saved: bool,
 }
 
 /// The entries, persisted on every change.  Without a path (tests, a daemon
@@ -86,18 +105,40 @@ pub struct PutOutcome {
 #[derive(Debug, Default)]
 pub struct HiddenStore {
     path: Option<PathBuf>,
+    marker_path: Option<PathBuf>,
     file: StoreFile,
+    import_done: Option<ImportDone>,
+    unreadable: bool,
 }
 
 impl HiddenStore {
-    /// Load `<state_root>/perri-queue-holds.json`.  A missing file starts
-    /// empty; an unreadable one starts empty and is kept as a backup.
+    /// Load `<state_root>/perri-queue-holds.json` and the import marker.  A
+    /// missing holds file starts empty; an unreadable one starts empty, is kept
+    /// as a backup, and is remembered as [`Self::unreadable`].
     pub fn load(state_root: &Path) -> Self {
         let path = state_root.join(HOLDS_FILE);
-        let (file, _) = load_json_checked::<StoreFile>(&path);
+        let marker_path = state_root.join(IMPORT_MARKER_FILE);
+        let (file, unreadable) = match read_json::<StoreFile>(&path, "perri queue holds file") {
+            Read::Missing => (StoreFile::default(), false),
+            Read::Parsed(file) => (file, false),
+            Read::Unreadable => (StoreFile::default(), true),
+        };
+        let import_done = match read_json::<ImportDone>(&marker_path, "perri queue import marker")
+        {
+            Read::Missing => file.import_done,
+            Read::Parsed(done) => Some(done),
+            // A marker that cannot be read still says the import ran.
+            Read::Unreadable => Some(ImportDone {
+                at: DateTime::UNIX_EPOCH,
+                imported: 0,
+            }),
+        };
         HiddenStore {
             path: Some(path),
+            marker_path: Some(marker_path),
             file,
+            import_done,
+            unreadable,
         }
     }
 
@@ -109,6 +150,11 @@ impl HiddenStore {
         self.path.as_deref()
     }
 
+    /// The holds file existed at load but could not be read or parsed.
+    pub fn unreadable(&self) -> bool {
+        self.unreadable
+    }
+
     pub fn entries(&self) -> &[HiddenEntry] {
         &self.file.entries
     }
@@ -118,7 +164,8 @@ impl HiddenStore {
     }
 
     /// Set the PR's entry, replacing any earlier one, and retire the oldest
-    /// beyond [`MAX_ENTRIES`].  Saved before it returns.
+    /// beyond [`MAX_ENTRIES`].  Saved before it returns; the outcome says
+    /// whether the save landed.
     pub fn put(&mut self, entry: HiddenEntry) -> PutOutcome {
         let replaced = self.take(&entry.repo, entry.number);
         self.file.entries.push(entry);
@@ -134,27 +181,46 @@ impl HiddenStore {
                 .unwrap_or(0);
             retired.push(self.file.entries.remove(oldest));
         }
-        self.save();
-        PutOutcome { replaced, retired }
+        let saved = self.save();
+        PutOutcome {
+            replaced,
+            retired,
+            saved,
+        }
     }
 
     /// Drop the PR's entry.  Saved before it returns.
-    pub fn remove(&mut self, repo: &str, number: u64) -> Option<HiddenEntry> {
-        let removed = self.take(repo, number);
-        if removed.is_some() {
-            self.save();
-        }
-        removed
+    pub fn remove(&mut self, repo: &str, number: u64) -> Option<Removed> {
+        let entry = self.take(repo, number)?;
+        let saved = self.save();
+        Some(Removed { entry, saved })
+    }
+
+    /// Put the entries back as they were, in memory only: after a failed save
+    /// the file still holds them.
+    pub fn restore(&mut self, entries: Vec<HiddenEntry>) {
+        self.file.entries = entries;
     }
 
     pub fn import_done(&self) -> Option<ImportDone> {
-        self.file.import_done
+        self.import_done
     }
 
-    /// Record that the import ran, so it never runs again.
-    pub fn mark_import_done(&mut self, at: DateTime<Utc>, imported: u32) {
-        self.file.import_done = Some(ImportDone { at, imported });
-        self.save();
+    /// Record that the import ran, so it never runs again.  Returns whether
+    /// the marker reached the disk.
+    pub fn mark_import_done(&mut self, at: DateTime<Utc>, imported: u32) -> bool {
+        let done = ImportDone { at, imported };
+        self.import_done = Some(done);
+        match &self.marker_path {
+            None => true,
+            Some(path) => {
+                let saved = write_private(path, &done).is_ok();
+                if !saved {
+                    tracing::warn!("perri queue import marker could not be saved");
+                }
+                saved
+            }
+        }
     }
 
     fn take(&mut self, repo: &str, number: u64) -> Option<HiddenEntry> {
@@ -166,11 +232,48 @@ impl HiddenStore {
         Some(self.file.entries.remove(i))
     }
 
-    fn save(&self) {
-        if let Some(path) = &self.path {
-            if write_private(path, &self.file).is_err() {
-                tracing::warn!("perri queue holds could not be saved");
+    /// Write the file; `true` when it landed (or there is no file).
+    fn save(&self) -> bool {
+        let Some(path) = &self.path else {
+            return true;
+        };
+        match write_private(path, &self.file) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error_kind = ?e.kind(), "perri queue holds could not be saved");
+                false
             }
+        }
+    }
+}
+
+enum Read<T> {
+    Missing,
+    Parsed(T),
+    Unreadable,
+}
+
+/// Read a JSON file, logging a failure by kind and `what` (never content).  A
+/// file that does not parse is kept as a backup.
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Read<T> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+        Err(e) => {
+            tracing::warn!(error_kind = ?e.kind(), "{what} could not be read; starting empty");
+            return Read::Unreadable;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Read::Parsed(value),
+        Err(_) => {
+            let backed_up = keep_backup(path).is_some();
+            tracing::warn!(
+                bytes = bytes.len(),
+                backed_up,
+                "{what} could not be parsed; starting empty (the file is kept as a backup)"
+            );
+            Read::Unreadable
         }
     }
 }

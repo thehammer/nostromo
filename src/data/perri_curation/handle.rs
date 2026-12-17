@@ -84,8 +84,16 @@ pub enum QueueOpError {
     InvalidArgs(&'static str),
     /// No such open PR in the queue's ledger.
     NotFound,
-    /// Unhide on a row whose checks are failing or running.
+    /// Unhide on a row whose checks are failing or running and that has no
+    /// manual state to clear.
     NoEffectOnChecks,
+    /// Defer, ignore or hold on a row whose head could not be read: a state
+    /// set now could not come back on a new head.
+    HeadUnknown,
+    /// The change could not be written to disk.  A defer, ignore or hold is
+    /// not applied; an unhide holds in memory (the row is shown) until the
+    /// daemon restarts.
+    NotSaved,
     /// Reserved: the primary that owns the states cannot be reached (Q2b).
     PrimaryUnreachable,
     /// Reserved: the PR's states live on another Mac (Q2b).
@@ -100,6 +108,8 @@ impl QueueOpError {
             QueueOpError::InvalidArgs(_) => "invalid_args",
             QueueOpError::NotFound => "not_found",
             QueueOpError::NoEffectOnChecks => "no_effect_on_checks",
+            QueueOpError::HeadUnknown => "head_unknown",
+            QueueOpError::NotSaved => "not_saved",
             QueueOpError::PrimaryUnreachable => "primary_unreachable",
             QueueOpError::NotOnThisMac => "not_on_this_mac",
             QueueOpError::PerriOff => "perri_off",
@@ -156,8 +166,9 @@ impl ManualStates {
     }
 
     /// Write `entry` as the PR's state, auditing `set` or `changed`, and
-    /// auditing anything the store retired to make room.
-    pub fn put(&mut self, entry: HiddenEntry) {
+    /// auditing anything the store retired to make room.  When the file cannot
+    /// be written nothing changes, in memory or in the audit: `NotSaved`.
+    pub fn put(&mut self, entry: HiddenEntry) -> Result<(), QueueOpError> {
         let now = self.clock.now();
         let event = if self.store.get(&entry.repo, entry.number).is_some() {
             AuditEvent::Changed
@@ -165,16 +176,23 @@ impl ManualStates {
             AuditEvent::Set
         };
         let line = AuditEntry::about(now, event, &entry);
+        let before = self.store.entries().to_vec();
         let outcome = self.store.put(entry);
+        if !outcome.saved {
+            self.store.restore(before);
+            return Err(QueueOpError::NotSaved);
+        }
         self.audit.append(&line);
         for gone in &outcome.retired {
             self.audit.append(
                 &AuditEntry::about(now, AuditEvent::Retired, gone).with_cause(AuditCause::Capacity),
             );
         }
+        Ok(())
     }
 
-    /// Clear the PR's state, auditing `event` (and `cause`).
+    /// Clear the PR's state, auditing `event` (and `cause`).  Clearing shows
+    /// the row, so it holds in memory even when the file cannot be written.
     pub fn clear(
         &mut self,
         repo: &str,
@@ -182,7 +200,7 @@ impl ManualStates {
         event: AuditEvent,
         cause: Option<AuditCause>,
     ) -> Option<HiddenEntry> {
-        let gone = self.store.remove(repo, number)?;
+        let gone = self.store.remove(repo, number)?.entry;
         let mut line = AuditEntry::about(self.clock.now(), event, &gone);
         line.cause = cause;
         self.audit.append(&line);
@@ -273,6 +291,10 @@ pub fn decide(
     let Some(wanted) = wanted else {
         return unhide(manual, repo, number, actor, row, existing);
     };
+    // A state set on an unknown head could never come back on a new one.
+    if row.head_sha.is_empty() {
+        return Err(QueueOpError::HeadUnknown);
+    }
 
     // The same values again change nothing.  A defer with no `until` keeps
     // the one it has.
@@ -307,7 +329,7 @@ pub fn decide(
         until,
         resurface_on_new_head: wanted.resurface_on_new_head,
         target_version,
-    });
+    })?;
     Ok(true)
 }
 
@@ -322,9 +344,11 @@ struct Wanted {
 }
 
 /// "Show in Needs you": clear a manual state, and for a row the rules put in
-/// `awaiting_author`, keep it in Needs you until the head changes.  No effect
-/// on a row whose checks are not ready.  A rule hold re-applies (the answer's
-/// group says so).
+/// `awaiting_author`, keep it in Needs you until the head changes.  On a row
+/// whose checks are not ready it clears a manual state (the checks rule then
+/// places the row) and otherwise has no effect.  A rule hold re-applies (the
+/// answer's group says so).  An unhide shows the row, so it holds in memory
+/// even when the file cannot be written; the answer is then `not_saved`.
 fn unhide(
     manual: &mut ManualStates,
     repo: &str,
@@ -333,7 +357,13 @@ fn unhide(
     row: &RowView,
     existing: Option<HiddenEntry>,
 ) -> Result<bool, QueueOpError> {
-    if row.shown == QueueGroup::CiNotReady {
+    let hides = existing.as_ref().is_some_and(|e| {
+        matches!(
+            e.state,
+            ManualState::Deferred | ManualState::Ignored | ManualState::Held
+        )
+    });
+    if row.shown == QueueGroup::CiNotReady && !hides {
         return Err(QueueOpError::NoEffectOnChecks);
     }
     let shown_by_hand = (row.auto == QueueGroup::AwaitingAuthor).then(|| HiddenEntry {
@@ -349,25 +379,28 @@ fn unhide(
         resurface_on_new_head: true,
         target_version: None,
     });
-    match (existing, shown_by_hand) {
+    let saved = match (existing, shown_by_hand) {
         (Some(e), _) if e.state == ManualState::ShownByHand && e.head_sha == row.head_sha => {
-            Ok(false)
+            return Ok(false);
         }
         (Some(e), by_hand) => {
-            if let Some(by_hand) = by_hand {
-                manual.store.put(by_hand);
-            } else {
-                manual.store.remove(repo, number);
-            }
+            let saved = match by_hand {
+                Some(by_hand) => manual.store.put(by_hand).saved,
+                None => manual.store.remove(repo, number).is_none_or(|r| r.saved),
+            };
             audit_unhidden(manual, &e, actor);
-            Ok(true)
+            saved
         }
         (None, Some(by_hand)) => {
             audit_unhidden(manual, &by_hand, actor);
-            manual.store.put(by_hand);
-            Ok(true)
+            manual.store.put(by_hand).saved
         }
-        (None, None) => Ok(false),
+        (None, None) => return Ok(false),
+    };
+    if saved {
+        Ok(true)
+    } else {
+        Err(QueueOpError::NotSaved)
     }
 }
 

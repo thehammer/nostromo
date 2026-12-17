@@ -67,6 +67,11 @@ pub enum AuditCause {
     Malformed,
     /// Import lines past the limit (counted).
     OverLimit,
+    /// A `set_at` or `until` more than 30 days ahead: the clock ran ahead
+    /// when it was set.
+    ClockAhead,
+    /// An import line whose PR already had a state.
+    Existing,
     #[serde(other)]
     Unknown,
 }

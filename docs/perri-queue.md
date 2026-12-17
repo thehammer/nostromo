@@ -238,9 +238,10 @@ read):
 
 | Event | Clears | Audit |
 |---|---|---|
-| A review requested of the operator (or a team of his) after the state was set | every manual state | `resurfaced`, cause `rerequested` |
+| A review requested of the operator (or a team of his) after the state was set, or up to 2 minutes before it (a margin for the daemon's clock running a little ahead of GitHub's) | every manual state | `resurfaced`, cause `rerequested` |
+| A `set_at` or `until` more than 30 days past now (only a clock that ran ahead when the state was set can make one) | every state but `shown_by_hand` | `expired`, cause `clock_ahead` |
 | `until` passes | the state (the queue wakes at the soonest `until` to re-render) | `expired`, cause `until` |
-| New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand` | `resurfaced`, cause `new_head` |
+| New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand`. A stored head that was never known (an empty one) counts as old once the PR's head is known. | `resurfaced`, cause `new_head` |
 | New head | **not** `held` | |
 | A dependabot PR's target version differs from the one held at | `held`, after which the dependabot rule judges it again (a major is held again by rule, audited `set` by `rule`) | `resurfaced`, cause `target_version` |
 | The PR closed or merged | the state | `retired`, cause `closed` or `merged` |
@@ -251,12 +252,45 @@ Still open (no longer listed for the operator), it keeps its state and is not
 probed again until it is back. Reopened, a PR is judged fresh: its state was
 retired.
 
+### Doubt shows the row
+
+A fact a manual state depends on that cannot be read never keeps the row out
+of sight. While one is missing the state is **kept** (nothing is cleared or
+audited) but does not place the row: it shows where the automatic rules alone
+put it (usually `needs_you`), still carrying `hidden`, until the fact is known
+again. A defer, ignore or hold is in doubt:
+
+- while the PR's head cannot be read, for a defer or ignore that comes back on
+  a new head;
+- while the timeline read is missing (failed, put off by the read budget, or
+  older than the PR's `updated_at`) and the `review-requested:@me` search lists
+  the PR: the listing may be a re-request the timeline would have shown;
+- while a held dependabot PR's target version cannot be read.
+
+Hidden on purpose, by design (the exhaustive test in
+`tests/perri_curation_manual.rs` names the same list):
+
+- a hold whose head changed or cannot be read (a hold survives rebases);
+- a defer or ignore set not to come back on a new head, whatever its head;
+- a review request older than the state (beyond the 2-minute margin);
+- a missing timeline read on a PR the review-requested search does not list
+  (no evidence of a request);
+- a `set_at` ahead of the clock by less than 30 days.
+
+A holds file that cannot be read starts empty: every row is shown. A frame
+rendered between fetches (an op, an expiry) is published even while the last
+fetch failed, still marked `stale` with its `error`, so an unhide or a passed
+`until` reaches every screen during a GitHub outage.
+
 ### Unhide
 
-"Show in Needs you" clears a manual state. On a row the rules put in
-`awaiting_author`, it also keeps it in `needs_you` for this head. It has no
-effect on `ci_not_ready` (`no_effect_on_checks`), and a rule hold re-applies:
-the answer's `group` says `held`.
+"Show in Needs you" clears a manual state (defer, ignore or hold). On a row
+the rules put in `awaiting_author`, it also keeps it in `needs_you` for this
+head. On a row whose checks are failing or running it still clears a manual
+state, and the checks rule then places the row (`group: ci_not_ready`; green
+checks later bring it to `needs_you`, not back to `held`); with no manual
+state to clear there it has no effect (`no_effect_on_checks`). A rule hold
+re-applies: the answer's `group` says `held`.
 
 ### Bounds
 
@@ -269,11 +303,18 @@ the answer's `group` says `held`.
 - `deferred_to`: optional; 1 to 39 characters of `[A-Za-z0-9-]`, a leading `@`
   dropped; shown as typed.
 - `until`: an RFC 3339 instant, or `YYYY-MM-DD` (00:00 that day in the
-  daemon's zone); strictly in the future, at most 30 days ahead.
+  daemon's zone, or the first minute that exists where the clocks skip
+  midnight for daylight saving); strictly in the future, at most 30 days
+  ahead.
 - An argument the verb does not take is refused.
 
 Every refusal is `invalid_args`. The other answers are `not_found` (no such
-open PR in the queue), `no_effect_on_checks`, `perri_off` (the queue does not
+open PR in the queue), `no_effect_on_checks`, `head_unknown` (defer, ignore
+or hold while the PR's head cannot be read: a state set then could never come
+back on a new head, so it is refused; try again after the next poll; unhide is
+never refused for it), `not_saved` (the state file could not be written: a
+defer, ignore or hold is not applied; an unhide holds in memory, the row
+shown, until the daemon restarts), `perri_off` (the queue does not
 run here) and, from the server, `not_permitted` (not the verified Mac app) and
 `requires_secure_connection` (a network peer). `primary_unreachable` and
 `not_on_this_mac` are reserved for sharing across Macs. The same op twice
@@ -283,7 +324,11 @@ changes nothing and does not move the revision.
 
 `perri-queue-holds.json` under the daemon's state directory (mode `0600`,
 written atomically): the entries, at most 500 (the oldest is retired first,
-audited `retired`, cause `capacity`), and the import marker.
+audited `retired`, cause `capacity`). A file that cannot be read or parsed
+starts empty (it is kept as a backup), so every row is shown.
+
+`perri-queue-import.json` beside it (mode `0600`, written atomically) is the
+import marker, kept apart so a torn holds file cannot lose it.
 
 ### Audit
 
@@ -299,14 +344,17 @@ Logs carry closed words and counts only: never a reason, a title or a login.
 
 ### The one-time import
 
-Once the first queue fetch lands, and only while the store has no import
-marker, the daemon reads Perri's ignore file (`ignore.jsonl` in Perri's state
+Once the first queue fetch lands, and only while there is no import marker
+and the holds file was readable at start (re-importing over a store that
+could not be read could hide a PR the operator has since unhidden), the
+daemon reads Perri's ignore file (`ignore.jsonl` in Perri's state
 directory): read-only, a symlink refused, at most 256 KiB and 50 lines. Each
 line (`repo`, `number`, `head` or `head_sha`, `reason`, `note`; other keys are
 ignored) becomes `ignored`, back on a new head, `set_by: import`, with the
 reason `reason · note` (control characters dropped, cut to 140), **only** when
 its PR is open and its head is still the line's. Otherwise it is in the audit
-alone (`imported_skipped`, cause `closed`, `out_of_date` or `unreadable`).
+alone (`imported_skipped`, cause `closed`, `out_of_date` or `unreadable`; a
+PR that already has a state is skipped with cause `existing`).
 Lines that do not parse, and lines past the 50th, are counted in one entry
 each. The file is never written, renamed or deleted, and never read once the
 marker is set; a missing file sets no marker. For 24 hours `curation` carries
