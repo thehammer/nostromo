@@ -1,0 +1,409 @@
+import Combine
+import Foundation
+
+// The environment-access state the Mac keeps, and every string the tunnel confirm sheet, the policy
+// sheet and the banners show. Nothing here imports AppKit: it compiles into the test target too.
+//
+// What opens a production database tunnel is a person's click on Open (`EnvTunnelConfirmSheet`). This
+// store only remembers what the daemon asked, decides whether a click may count (the sheet has been up
+// a second, and its window is key), sends each answer exactly once, and words the outcomes. Anything it
+// cannot show truthfully is answered Deny, never left for the daemon to time out.
+
+// MARK: - What the sheets and banners say
+
+struct EnvTunnelSheetRow: Equatable {
+    let label: String
+    let value: String
+
+    /// "Environment: Production".
+    var text: String { "\(label): \(value)" }
+}
+
+/// What the "Open a production database connection?" sheet says.
+struct EnvTunnelSheetModel: Equatable {
+    let title: String
+    /// Environment, Access, Database, Launcher, Asked by, Closes after: in that order.
+    let rows: [EnvTunnelSheetRow]
+    let footer: String
+    /// "Open for 15 minutes".
+    let openTitle: String
+    let denyTitle: String
+    /// Production's title and rows wear the app's warning tint.
+    let isProduction: Bool
+}
+
+enum EnvAccessBannerSeverity: Equatable {
+    case info, warning
+}
+
+/// A one-line banner.
+struct EnvAccessBanner: Equatable {
+    let message: String
+    let severity: EnvAccessBannerSeverity
+}
+
+/// What the process watcher (G2w) did about an AWS session started outside Nostromo.
+struct EnvTunnelNotice: Equatable {
+    enum Kind: Equatable { case killed, seen }
+    let kind: Kind
+    let focusTag: String?
+}
+
+/// One line of the policy sheet's "Recent" list.
+struct EnvAccessRecentEntry: Equatable {
+    let message: String
+    let at: Date
+}
+
+// MARK: - Words
+
+enum EnvAccessWording {
+
+    /// The longest daemon-supplied label, focus name or id shown.
+    static let textLimit = 60
+    static let sheetFooter = "Nothing else is shown here on purpose: no command or query text."
+    static let denyTitle = "Deny"
+    static let unknownReasonWords = "the daemon gave a reason this app does not know"
+    static let notASession = "not a Nostromo session"
+    static let stalePreviewResult = "The file changed since this preview. Check again."
+    static let invalidPreviewResult = "That preview is no longer valid. Check again."
+    static let unchangedResult = "The policy was not changed. Check again."
+
+    /// "15 minutes". Rounded up to whole minutes, so a sheet never says a tunnel closes sooner than it does.
+    static func minutes(_ ttlSecs: Int) -> String {
+        let n = max(1, (ttlSecs + 59) / 60)
+        return n == 1 ? "1 minute" : "\(n) minutes"
+    }
+
+    /// The confirm sheet's text, or nil when the request names a class, an access or a TTL this app does
+    /// not know how to say (the caller answers Deny).
+    static func sheetModel(for request: EnvTunnelConfirmRequest,
+                           focusName: (String) -> String?) -> EnvTunnelSheetModel? {
+        guard let environment = environmentName(request.envClass),
+              let access = accessName(request.access),
+              request.ttlSecs > 0 else { return nil }
+        let asker: String
+        if let tag = request.focusTag {
+            asker = plainText(focusName(tag) ?? tag)
+        } else {
+            asker = notASession
+        }
+        let closesAfter = minutes(request.ttlSecs)
+        return EnvTunnelSheetModel(
+            title: "Open a \(environment.lowercased()) database connection?",
+            rows: [
+                EnvTunnelSheetRow(label: "Environment", value: environment),
+                EnvTunnelSheetRow(label: "Access", value: access),
+                EnvTunnelSheetRow(label: "Database", value: plainText(request.hostClass)),
+                EnvTunnelSheetRow(label: "Launcher", value: plainText(request.launcher)),
+                EnvTunnelSheetRow(label: "Asked by", value: asker),
+                EnvTunnelSheetRow(label: "Closes after", value: closesAfter),
+            ],
+            footer: sheetFooter,
+            openTitle: "Open for \(closesAfter)",
+            denyTitle: denyTitle,
+            isProduction: request.envClass == "production")
+    }
+
+    /// How a request ended, in one line. Nil for an outcome that needs no banner (the requester or the
+    /// operator went away: the sheet just closes).
+    static func toast(outcome: String, request: EnvTunnelConfirmRequest) -> EnvAccessBanner? {
+        guard let environment = environmentName(request.envClass) else { return nil }
+        let subject = "\(environment) database connection"
+        switch outcome {
+        case "approved":
+            return EnvAccessBanner(message: "\(subject) opened for \(minutes(request.ttlSecs))", severity: .info)
+        case "denied":
+            return EnvAccessBanner(message: "\(subject) denied", severity: .info)
+        case "timed_out":
+            return EnvAccessBanner(message: "\(subject) timed out (no answer in 2 minutes)", severity: .warning)
+        default:
+            return nil
+        }
+    }
+
+    /// Why a policy file was not loaded, in words. `code` is the daemon's closed `RejectReason` code.
+    static func rejectReasonWords(_ code: String?) -> String {
+        switch code {
+        case "not_found":          return "the policy file could not be opened"
+        case "not_regular_file":   return "the policy path is not a regular file"
+        case "symlink":            return "the policy file is a symbolic link"
+        case "owner_not_root":     return "the policy file is not owned by root"
+        case "writable_by_others": return "other users can change the policy file"
+        case "parent_insecure":    return "the folder holding the policy file is not secure"
+        case "too_large":          return "the policy file is too large"
+        case "parse_error":        return "the policy file is not valid TOML"
+        case "schema_error":       return "the policy file has a wrong or missing setting"
+        case "forbidden_role":     return "a tunnel uses a database role the policy forbids"
+        case "production_write":   return "a production tunnel allows writing"
+        default:                   return unknownReasonWords
+        }
+    }
+
+    /// The policy sheet's state line. `counts` are of the policy last loaded through this app (the daemon's
+    /// state frame carries none).
+    static func policyStatusLine(state: EnvPolicyState?, counts: (tunnels: Int, launchers: Int)?) -> String {
+        guard let state else { return "Environment policy status unknown. Choose Check for Changes\u{2026}" }
+        switch state.state {
+        case "loaded":
+            guard let counts else { return "Environment policy loaded" }
+            return "Environment policy loaded: \(countWords(counts.tunnels, "tunnel")), \(countWords(counts.launchers, "launcher"))"
+        case "absent":
+            return "Environment policy not loaded: no policy file is installed"
+        case "rejected":
+            return "Environment policy not loaded: \(rejectReasonWords(state.reason))"
+        default:
+            return "Environment policy not loaded: the daemon gave a state this app does not know"
+        }
+    }
+
+    /// "<id> · Production · Read-only · <host_class> · 15 minutes".
+    static func previewTunnelLine(_ t: EnvPolicyPreviewTunnel) -> String {
+        [plainText(t.id), environmentName(t.envClass) ?? "Unknown", accessName(t.access) ?? "Unknown",
+         plainText(t.hostClass), minutes(t.ttlSecs)].joined(separator: separator)
+    }
+
+    /// "<name>", with " · script changed" when the launcher's pin differs from the loaded policy's.
+    static func previewLauncherLine(_ l: EnvPolicyPreviewLauncher) -> String {
+        l.hashChanged ? "\(plainText(l.name))\(separator)script changed" : plainText(l.name)
+    }
+
+    /// What the file on disk is, above the preview's lists.
+    static func previewHeader(_ p: EnvPolicyPreview) -> String {
+        switch p.state {
+        case "loaded":
+            return "File on disk: \(countWords(p.tunnels.count, "tunnel")), \(countWords(p.launchers.count, "launcher"))"
+        case "absent":
+            return "File on disk: no policy file is installed"
+        case "rejected":
+            return "File on disk can't be loaded: \(rejectReasonWords(p.reason))"
+        default:
+            return "File on disk can't be loaded: the daemon gave a state this app does not know"
+        }
+    }
+
+    /// The watcher's banner. A session it only saw is never attributed to a focus.
+    static func noticeText(_ n: EnvTunnelNotice, focusName: (String) -> String?) -> String {
+        switch n.kind {
+        case .seen:
+            return "An AWS session started outside Nostromo"
+        case .killed:
+            let base = "Stopped an AWS session an agent started outside Nostromo"
+            guard let tag = n.focusTag else { return base }
+            return "\(base) (\(plainText(focusName(tag) ?? tag)))"
+        }
+    }
+
+    /// A daemon-supplied label or name as plain text: control characters and bidirectional overrides
+    /// removed, trimmed, at most `textLimit` characters.
+    static func plainText(_ text: String) -> String {
+        let cleaned = String(String.UnicodeScalarView(text.unicodeScalars.filter { !isHidden($0) }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count > textLimit else { return cleaned }
+        return String(cleaned.prefix(textLimit - 1)) + "\u{2026}"
+    }
+
+    // MARK: Private
+
+    private static let separator = " \u{00B7} "
+
+    private static func environmentName(_ envClass: String) -> String? {
+        switch envClass {
+        case "production": return "Production"
+        case "staging":    return "Staging"
+        default:           return nil
+        }
+    }
+
+    private static func accessName(_ access: String) -> String? {
+        switch access {
+        case "read":  return "Read-only"
+        case "write": return "Read and write"
+        default:      return nil
+        }
+    }
+
+    private static func countWords(_ n: Int, _ noun: String) -> String {
+        n == 1 ? "1 \(noun)" : "\(n) \(noun)s"
+    }
+
+    private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x00...0x1F, 0x7F...0x9F, 0x202A...0x202E, 0x2066...0x2069:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - Store
+
+/// The one pending tunnel confirm request (answered at most once: an answer clears it), the policy sheet's state and the
+/// watcher's recent notices.
+///
+/// Main thread only (it is fed from `AppStore.handle` and called from AppKit actions).
+final class EnvAccessStore {
+    static let shared = EnvAccessStore()
+
+    /// How long the confirm sheet must be on screen before Open can count.
+    static let openDelay: TimeInterval = 1
+    /// How many notices "Recent" keeps.
+    static let recentCapacity = 20
+
+    /// What `present` decided about a confirm frame.
+    enum Presentation: Equatable {
+        case sheet(EnvTunnelSheetModel)
+        /// Answered Deny; nothing to show.
+        case refused
+    }
+
+    /// Sends one frame to the daemon (`AppStore` points it at the client; dropped when not connected).
+    var transport: (EnvAccessClientMessage) -> Void
+    /// Fires after any state the policy sheet shows changes.
+    let changes = PassthroughSubject<Void, Never>()
+
+    private(set) var pendingRequestId: String?
+    private(set) var policyState: EnvPolicyState?
+    private(set) var preview: EnvPolicyPreview?
+    private(set) var policyResult: String?
+    private(set) var recent: [EnvAccessRecentEntry] = []
+
+    private let now: () -> Date
+    private var shownAt: Date?
+    /// Requests the sheet showed, kept until the daemon resolves them (for the banner's wording).
+    private var shown: [String: EnvTunnelConfirmRequest] = [:]
+    private var loadedCounts: (tunnels: Int, launchers: Int)?
+
+    init(transport: @escaping (EnvAccessClientMessage) -> Void = { _ in },
+         now: @escaping () -> Date = { Date() }) {
+        self.transport = transport
+        self.now = now
+    }
+
+    var policyStatusLine: String {
+        EnvAccessWording.policyStatusLine(state: policyState, counts: loadedCounts)
+    }
+
+    // MARK: - Confirm requests
+
+    /// A confirm frame arrived. A request that can be shown becomes the pending one and the sheet's model
+    /// comes back; every other frame (and a second request while one is pending) is answered Deny at once.
+    func present(_ frame: EnvTunnelConfirmFrame, focusName: (String) -> String?) -> Presentation {
+        switch frame {
+        case .malformed(let requestId):
+            sendDeny(requestId)
+            return .refused
+        case .request(let request):
+            guard pendingRequestId == nil, let model = EnvAccessWording.sheetModel(for: request, focusName: focusName) else {
+                sendDeny(request.requestId)
+                return .refused
+            }
+            pendingRequestId = request.requestId
+            shownAt = now()
+            shown[request.requestId] = request
+            return .sheet(model)
+        }
+    }
+
+    /// Whether a click on Open may count now: the sheet has been up for `openDelay` and its window is key.
+    func canOpen(windowIsKey: Bool) -> Bool {
+        guard windowIsKey, pendingRequestId != nil, let shownAt else { return false }
+        return now().timeIntervalSince(shownAt) >= Self.openDelay
+    }
+
+    /// Approve the pending request. Sends nothing unless it is the pending one (so never a second answer)
+    /// and `canOpen(windowIsKey:)` holds.
+    @discardableResult
+    func open(requestId: String, windowIsKey: Bool) -> Bool {
+        guard pendingRequestId == requestId, canOpen(windowIsKey: windowIsKey) else { return false }
+        pendingRequestId = nil
+        transport(.confirmAnswer(requestId: requestId, approve: true))
+        return true
+    }
+
+    /// Deny the pending request, once. Also what closing the sheet, Escape and Return do.
+    @discardableResult
+    func deny(requestId: String) -> Bool {
+        guard pendingRequestId == requestId else { return false }
+        pendingRequestId = nil
+        transport(.confirmAnswer(requestId: requestId, approve: false))
+        return true
+    }
+
+    /// The daemon says the request is over. The banner is for a request the sheet showed.
+    func resolve(_ resolved: EnvTunnelResolved) -> EnvAccessBanner? {
+        if pendingRequestId == resolved.requestId { pendingRequestId = nil }
+        guard let request = shown.removeValue(forKey: resolved.requestId) else { return nil }
+        return EnvAccessWording.toast(outcome: resolved.outcome, request: request)
+    }
+
+    /// The connection dropped: the daemon forgot the request, so there is nothing left to answer.
+    func connectionLost() {
+        pendingRequestId = nil
+        shown.removeAll()
+    }
+
+    // MARK: - Policy
+
+    func checkForChanges() {
+        policyResult = nil
+        transport(.policyReloadPreview)
+        changes.send()
+    }
+
+    func receive(preview: EnvPolicyPreview) {
+        self.preview = preview
+        policyResult = nil
+        changes.send()
+    }
+
+    /// Ask the daemon to load the previewed policy. The preview stays until the daemon replies.
+    @discardableResult
+    func load() -> Bool {
+        guard let preview else { return false }
+        transport(.policyReloadConfirm(previewId: preview.previewId))
+        return true
+    }
+
+    func keepCurrent() {
+        preview = nil
+        changes.send()
+    }
+
+    /// The reply to a reload confirm: the policy the daemon holds now, and why a confirm changed nothing.
+    func receive(policyState state: EnvPolicyState) {
+        policyState = state
+        switch state.refused {
+        case nil:
+            if let preview { loadedCounts = (preview.tunnels.count, preview.launchers.count) }
+            policyResult = policyStatusLine
+        case "preview_stale":
+            policyResult = EnvAccessWording.stalePreviewResult
+        case "preview_unknown", "preview_expired":
+            policyResult = EnvAccessWording.invalidPreviewResult
+        default:
+            policyResult = EnvAccessWording.unchangedResult
+        }
+        preview = nil
+        changes.send()
+    }
+
+    // MARK: - Watcher notices
+
+    /// Add a notice to "Recent" (newest first, `recentCapacity` kept) and return its banner.
+    @discardableResult
+    func record(_ notice: EnvTunnelNotice, focusName: (String) -> String?) -> EnvAccessBanner {
+        let message = EnvAccessWording.noticeText(notice, focusName: focusName)
+        recent.insert(EnvAccessRecentEntry(message: message, at: now()), at: 0)
+        if recent.count > Self.recentCapacity { recent.removeLast(recent.count - Self.recentCapacity) }
+        changes.send()
+        return EnvAccessBanner(message: message, severity: notice.kind == .killed ? .warning : .info)
+    }
+
+    // MARK: - Private
+
+    private func sendDeny(_ requestId: String) {
+        transport(.confirmAnswer(requestId: requestId, approve: false))
+    }
+}

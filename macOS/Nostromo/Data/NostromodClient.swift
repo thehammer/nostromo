@@ -425,6 +425,18 @@ enum ServerMsg {
     /// How a confirm request ended: the sheet closes, and a failed connection says why.
     case remoteShellResolved(RemoteShellResolved)
 
+    // ── environment access (G3) ───────────────────────────────────────────────
+    /// A database tunnel waiting for a person's click. Sent only to a verified app that declared
+    /// `env_tunnel_confirm`. A frame that is damaged but names its request is `.malformed`, so it is
+    /// still answered (Deny).
+    case envTunnelConfirm(EnvTunnelConfirmFrame)
+    /// How a tunnel confirm request ended: the sheet closes.
+    case envTunnelResolved(EnvTunnelResolved)
+    /// What a policy reload would load.
+    case envPolicyPreview(EnvPolicyPreview)
+    /// The policy the daemon holds (the reply to a reload confirm).
+    case envPolicyState(EnvPolicyState)
+
     case unknown
 }
 
@@ -1225,9 +1237,13 @@ class NostromodClient {
     /// The client capability that says this app shows command cards for offered commands. The daemon sends
     /// `command_offers` only to a connection that declared it (running an offer also needs `run_command_ui`).
     static let commandOffersUICapability = "command_offers_ui"
+    /// The client capability that says this app shows the database-tunnel confirm sheet and the environment
+    /// policy reload preview. The daemon sends `env_tunnel_confirm_request` only to a verified app that
+    /// declared it, and ends every request that needs a click `no_operator` when none has.
+    static let envTunnelConfirmCapability = "env_tunnel_confirm"
     static let operatorCapabilities = [terminalUICapability, remoteShellConfirmCapability, terminalFollowUICapability,
                                        terminalStagingUICapability, terminalStagingOnlyUICapability,
-                                       runCommandUICapability, commandOffersUICapability]
+                                       runCommandUICapability, commandOffersUICapability, envTunnelConfirmCapability]
 
     /// Clean, unambiguous round-trip probe: no side effects, no fan-out
     /// ambiguity (unlike `session_send`, which is answered by a broadcast
@@ -2155,6 +2171,18 @@ class NostromodClient {
     /// Send one remote-shell frame (the vocabulary request, a New Remote Shell request, or the answer
     /// to a confirm sheet). Dropped when not connected.
     func sendRemoteShell(_ msg: RemoteShellClientMessage) {
+        guard let body = msg.encoded() else { return }
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0 else { return }
+        writeFrameLocked(body, to: curFd, type: msg.wireType, tag: nil)
+    }
+
+    // MARK: - Environment access (G3)
+
+    /// Send one environment-access frame (the answer to a tunnel confirm sheet, the policy preview or
+    /// the reload confirm). Dropped when not connected.
+    func sendEnvAccess(_ msg: EnvAccessClientMessage) {
         guard let body = msg.encoded() else { return }
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
@@ -3143,6 +3171,32 @@ class NostromodClient {
             } else {
                 log.error("failed to decode remote_shell_resolved")
             }
+
+        // Environment access (G3). Never logged beyond the frame type: closed facts, but a hostile one
+        // must not reach the log either.
+        case "env_tunnel_confirm_request":
+            if let frame = EnvTunnelConfirmFrame.decode(raw: raw, using: decoder) {
+                return .envTunnelConfirm(frame)
+            }
+            log.error("an env_tunnel_confirm_request frame named no request")
+
+        case "env_tunnel_resolved":
+            if let m = try? decoder.decode(EnvTunnelResolved.self, from: raw) {
+                return .envTunnelResolved(m)
+            }
+            log.error("failed to decode env_tunnel_resolved")
+
+        case "env_policy_preview":
+            if let m = try? decoder.decode(EnvPolicyPreview.self, from: raw) {
+                return .envPolicyPreview(m)
+            }
+            log.error("failed to decode env_policy_preview")
+
+        case "env_policy_state":
+            if let m = try? decoder.decode(EnvPolicyState.self, from: raw) {
+                return .envPolicyState(m)
+            }
+            log.error("failed to decode env_policy_state")
 
         default:
             break

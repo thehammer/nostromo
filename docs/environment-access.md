@@ -134,7 +134,57 @@ The prompt (`env_tunnel_confirm_request`) goes only to verified operator-app con
 declared the `env_tunnel_confirm` capability. It shows the tunnel id, class, access, the
 `host_class` label, the launcher's name, the TTL and the agent session the daemon found in the
 asker's ancestry (`focus_tag`; never something the asker says). Only an answer from such a
-connection counts. Until the Mac app declares the capability (G3), every prompt ends `no_operator`.
+connection counts. The Mac app declares the capability (a daemon that never sees it ends every prompt
+`no_operator`).
+
+### What the Mac app shows
+
+The Mac app has two sheets and a banner. Every string below is pinned by a test
+(`EnvAccessWordingTests`); `<...>` is a daemon field, shown as plain text and cut at 60 characters.
+
+**The confirm sheet.** The title is "Open a production database connection?" or "Open a staging
+database connection?". The rows, in order:
+
+- "Environment: Production" or "Environment: Staging"
+- "Access: Read-only" or "Access: Read and write"
+- "Database: <host_class>"
+- "Launcher: <launcher>"
+- "Asked by: <the app's name for the focus>", or "Asked by: not a Nostromo session" when `focus_tag` is null
+- "Closes after: <N> minutes" (the TTL, rounded up to whole minutes)
+
+The footer reads "Nothing else is shown here on purpose: no command or query text." The buttons are
+"Open for <N> minutes" and "Deny". Deny is the default button and the Escape action; closing the sheet is
+a Deny. Open is off for the first second the sheet is on screen and while its window is not the key
+window, and a synthesized click or key does nothing. Production rows and the title use the app's warning
+tint. There is one sheet at a time: a second request while one is on screen is answered Deny, and so is
+any request the sheet cannot show truthfully (an unknown `class` or `access`, a missing field, a TTL of
+zero, no window to show it in). The sheet shows only the closed fields of `env_tunnel_confirm_request`;
+the wire has no command, query, path, host, account id or SSO URL, and the Swift types have no field for one.
+
+When the daemon resolves the request, the sheet closes and a one-line banner says how it ended:
+"Production database connection opened for <N> minutes", "Production database connection denied" or
+"Production database connection timed out (no answer in 2 minutes)" ("Staging" for a staging tunnel).
+
+**Environment Policy… (app menu).** A sheet with the state line, a preview and the recent notices.
+
+- State line: "Environment policy loaded: 3 tunnels, 2 launchers", or "Environment policy not loaded:
+  <reason in words>" (one wording for `absent` and for each rejection code). The daemon does not push
+  its policy state, so the line reads "Environment policy status unknown. Choose Check for Changes…"
+  until the app has asked.
+- "Check for Changes…" sends `env_policy_reload_preview`. The preview lists each tunnel (id, class, access,
+  database label, TTL) and each launcher, with "script changed" on a launcher whose pin differs from the
+  loaded policy's.
+- "Load" sends `env_policy_reload_confirm` (a person's click only). "Keep Current" drops the preview.
+  The result is a line under the state; a `preview_stale` refusal reads "The file changed since this
+  preview. Check again."
+- "Recent" lists the watcher's last 20 notices (kept in memory).
+
+**Watcher notice.** When the process watcher (G2w) stops an AWS session an agent started outside Nostromo, the
+app shows a banner, "Stopped an AWS session an agent started outside Nostromo (<focus name>)"; one the watcher
+only saw reads "An AWS session started outside Nostromo" (never a focus). Each is added to "Recent". The app's
+banner and list are in place; the decoder for the daemon's notice frame is added with the watcher's wire (there is
+no `env_tunnel_unsanctioned` frame or fixture in this repo yet), and until then the app ignores it like any
+unknown frame type.
 
 ## Limits and TTLs
 

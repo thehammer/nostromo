@@ -35,6 +35,7 @@ import AppKit
     func showSettings(_ sender: Any?)
     func showPairDevice(_ sender: Any?)
     func showDevices(_ sender: Any?)
+    func showEnvironmentPolicy(_ sender: Any?)
     func resumeConversation(_ sender: Any?)
     func showKeyboardShortcuts(_ sender: Any?)
 }
@@ -57,9 +58,11 @@ enum MainMenu {
         settings.target = target
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
-        // Device administration. No key equivalents: pairing and revoking are deliberate acts.
+        // Device administration and the environment policy. No key equivalents: pairing, revoking and loading a
+        // policy are deliberate acts.
         for (title, action) in [("Pair a Device\u{2026}", #selector(MainMenuActions.showPairDevice(_:))),
-                                ("Devices\u{2026}", #selector(MainMenuActions.showDevices(_:)))] {
+                                ("Devices\u{2026}", #selector(MainMenuActions.showDevices(_:))),
+                                ("Environment Policy\u{2026}", #selector(MainMenuActions.showEnvironmentPolicy(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = target
             appMenu.addItem(item)
