@@ -246,7 +246,8 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
                 .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor])
             text.append(NSAttributedString(string: row.value, attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: tint]))
-            let label = NSTextField(wrappingLabelWithAttributedString: text)
+            let label = NSTextField(labelWithAttributedString: text)
+            label.lineBreakMode = .byWordWrapping
             label.preferredMaxLayoutWidth = textWidth
             label.maximumNumberOfLines = 0
             label.isSelectable = false
