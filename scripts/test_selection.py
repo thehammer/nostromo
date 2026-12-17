@@ -102,7 +102,9 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "Timer", "TrackerGateClock", "TrackerGateEditLog", "TrackerGateHarness", "TrackerHostileTextTests",
     "TrackerLargeBoardTests", "TrackerManualClock", "TrackerManualScheduler", "TrackerPaneClockTests",
     "TrackerPaneViewTests", "TrackerRowLayoutTests", "TrackerScrollSafetyTests", "TrackerStoreTests",
-    "TrackerTickingClock", "TranscriptModeChipTests", "TranscriptViewMenuTests", "UplinkSecurityCopyTests",
+    "TrackerTickingClock", "TranscriptLinkAdversarialTests", "TranscriptLinkDisplayAndSweepTests",
+    "TranscriptLinkHostGuardTests", "TranscriptLinkPolicyTests", "TranscriptLinkStreamingTests",
+    "TranscriptModeChipTests", "TranscriptViewMenuTests", "UplinkSecurityCopyTests",
     "W", "WiringRequester", "WiringScheduler", "WorkQueryTests", "WorkWireDecodingTests",
 ))
 
