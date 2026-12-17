@@ -21,6 +21,16 @@ extension ToastSeverity {
     }
 }
 
+extension EnvAccessBannerSeverity {
+    /// The toast's severity for an environment-access banner.
+    var toastSeverity: ToastSeverity {
+        switch self {
+        case .info:    return .info
+        case .warning: return .warning
+        }
+    }
+}
+
 // MARK: - ToastBannerView
 
 /// Stackable auto-dismissing banner overlay.

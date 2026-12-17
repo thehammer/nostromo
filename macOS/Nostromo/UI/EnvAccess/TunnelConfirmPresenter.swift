@@ -4,15 +4,6 @@ import os
 
 private let envLog = Logger(subsystem: "com.hammer.nostromo", category: "env-access")
 
-extension EnvAccessBannerSeverity {
-    var toastSeverity: ToastSeverity {
-        switch self {
-        case .info:    return .info
-        case .warning: return .warning
-        }
-    }
-}
-
 /// The single app-wide owner of the database-tunnel confirm sheet.
 ///
 /// - An `env_tunnel_confirm_request` becomes an `EnvTunnelConfirmSheet` on the key window (the main

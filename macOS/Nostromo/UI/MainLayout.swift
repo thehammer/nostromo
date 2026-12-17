@@ -425,7 +425,7 @@ class MainLayout: NSView {
         AppStore.shared.envAccessBanners
             .receive(on: DispatchQueue.main)
             .sink { [weak self] banner in
-                guard let self, self.window != nil, self.window === RemoteShellPresenter.hostWindow() else { return }
+                guard let self, let window = self.window, window === (NSApp.keyWindow ?? NSApp.mainWindow) else { return }
                 self.toastView.showToast(message: banner.message, severity: banner.severity.toastSeverity)
             }
             .store(in: &cancellables)
