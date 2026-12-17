@@ -741,7 +741,7 @@ real name, and skips the rest.
 
 | Output | Gates | `false` (skip) only when EVERY changed path is |
 |---|---|---|
-| `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift` |
+| `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift`, or under `macOS/icon/` |
 | `kit` | `Swift tests (NostromoKit)` | in the base list below, or under `macOS/` or `iOS/` except `macOS/Nostromo/UI/MotherJobGrouping.swift` |
 | `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
@@ -751,9 +751,50 @@ real name, and skips the rest.
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
 Python test suites (the suite rule below). Prefix matching is case-sensitive and needs the slash:
-`ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `Shared/**`,
-`.github/**`, `scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any
-group. `tests/fixtures/**` is decided per fixture directory (next section).
+`ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `tests/fixtures/**` is
+decided per fixture directory (next section). The base list also holds the exact root file `.gitignore`
+(no Swift build or test step reads it; `macOS/.gitignore` and `.gitignore.bak` are NOT carved out) and the scripts
+below. Not skippable for any group: `Shared/**`, `.github/**`, `bin/**`, `Makefile`, `README.md`, every
+`scripts/` path that is not on the explicit list below, and any unknown path.
+
+`README.md` stays non-skippable on purpose. Its name appears as string data in
+`TranscriptLinkPolicyTests` (`mismatch("README.md", ...)`), a file that uses `#filePath` (an XCTest `file:`
+default). The drift scanner treats a root-hinting file's `README.md` literal as a repo read, the scanner is
+deliberately not weakened and there is no per-file exemption, so the guard fails if `README.md` is carved out
+(`SwiftScriptAndRootFileReadScannerTests.test_readme_is_not_carved_out_because_...`). Fixing it means changing
+that Swift test to not look like it reads the repo root, not a change to the classifier.
+
+**`macOS/icon/`** (`build-icon.sh`, `icon_tools.py`, `icon-manifest.json`, the two SVGs, `preview/`) is skippable
+for `mac` only (`kit` and `ios` already skip all of `macOS/`). Only `make mac-icon` (a developer command) and the
+Python test `tests/ios_policy/test_app_icon_assets.py` (covered by `code`) read it; neither Xcode project
+references it, and the generated catalogs the apps build from live under `macOS/Nostromo/` and `iOS/`, which stay
+non-skippable. The prefix needs the slash: a bare `macOS/icon` and `macOS/iconx/a` are unknown.
+
+**Scripts.** A script is skippable for all three Swift groups only if it is on the EXPLICIT list
+`_SCRIPTS_NOT_READ_BY_SWIFT` in `scripts/ci_changes.py`: exact files (`scripts/ci_remote.py`,
+`scripts/testflight.sh`, `scripts/vendor-a2ui.sh`, ...) and `scripts/<dir>/` prefixes (`debug`, `gates`, `lib`,
+`qa`, `tracker`; the slash is required). It is deliberately not "`scripts/**` minus a keep-list": **a new script,
+a new directory under `scripts/`, `scripts/__pycache__/...`, a case or suffix lookalike and a bare `scripts/qa`
+run every Swift job** until someone adds the script to the list. `_SWIFT_JOB_SCRIPTS` documents the scripts the
+Swift jobs run or read, which must never be on the list: `scripts/ci_changes.py` (the gate itself),
+`scripts/mac_shards.py` (`make mac-test SHARD=n`, the shard report), `scripts/ci_mac_aggregate.py` (the
+`Swift tests (Mac app)` aggregate, which runs even when `mac` is `false`), `scripts/build-identity.sh` (the run-script
+phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS) and `scripts/ios_archive_check.py` (iOS).
+`code`, `pymac` and `rsmac` do not change: a script still runs the Python jobs, and the Rust macOS job where it
+already did.
+
+`tests/ci_policy/test_ci_changes.py` keeps both lists honest. `SwiftJobScriptDerivationTests` derives, from the
+files, every `scripts/` path a Swift job runs or reads (the `run:` text of `changes`, `swift-tests-mac-shard`,
+`swift-tests-mac`, `swift-tests-kit` and `ios-simulator-build`; the recipes of `mac-test`, `kit-test`,
+`kit-build-watchos`, `ios-test` and of every make target they depend on or call; both Xcode projects and schemes,
+`.xcconfig` files and both `Package.swift`; and, transitively, what those scripts themselves name by
+`scripts/<name>`, by a sibling file next to `$(dirname "$0")` / `$HERE`, or by a sibling import) and **fails if
+that set differs from `_SWIFT_JOB_SCRIPTS` or if any of it is skippable**; the message names the script and the
+fix (remove it from `_SCRIPTS_NOT_READ_BY_SWIFT`). `ScriptAllowListTests` fails on an entry that matches no
+tracked file (so the list cannot rot into covering a future file of the same name) and on an entry that is a
+prefix of a Swift job script. The Swift read scanner counts a `scripts/...`, `.gitignore` or `README.md` literal as
+a repo read, like `src/...`, so a Swift test that starts reading a listed script fails
+`test_no_swift_source_reads_a_path_the_classifier_would_skip`. Each guard has a bites test on a snippet.
 
 **The `rsmac` gate (`Rust macOS (platform code)`).** The Linux jobs cannot compile or run a `target_os = "macos"`
 branch, and the daemon's hosts are Macs. `rsmac` is `true` when ANY changed path is relevant:
@@ -840,7 +881,8 @@ read by `bin/nostromo-launch-smoke`, which belongs to the separate `macOS launch
 `fixtures` (`tests/ios_policy/test_x.py`, `tests/ci_remote/fixtures/run.json`, `tests/launch_smoke/x.sh`) and
 every `tests/<name>.py` is skippable for all three Swift groups: no Swift file and no script a Swift job runs
 reads a `tests/<suite>/` path. Other files directly in `tests/` (`tests/cases.json`, `tests/README.md`) and the
-bare `tests` stay non-skippable. `scripts/**`, `.github/**`, `Makefile` and `bin/**` still run everything.
+bare `tests` stay non-skippable. `.github/**`, `Makefile`, `bin/**` and every script not on the list above still
+run everything.
 
 **Drift guard for both rules** (`tests/ci_policy/test_ci_changes.py`, `FixtureReadMapTests`,
 `FixtureReadScannerBitesTests`): the guard derives `{key: reading groups}` from the Swift sources (read shapes
@@ -887,7 +929,7 @@ what the same change ran before this split.
 | 10 | `macOS/Nostromo/UI/MotherJobGrouping.swift` | T | T | F | T | 4 | 6 (7) |
 | 11 | `iOS/Nostromo/X.swift`, `tests/fixtures/a.json` | T | T | T | T | 5 | 6 (6) |
 | 12 | `iOS/Nostromo/X.swift`, `tests/ios_policy/test_y.py` | T | T | T | T | 5 | 6 (6) |
-| 13 | `macOS/X.swift` plus `.github/**`, `scripts/**`, `Makefile`, `README.md` or `bin/**` | T | T | T | T | 5 | 6-7 |
+| 13 | `macOS/X.swift` plus `.github/**`, an unlisted or Swift-job `scripts/` path, `Makefile`, `README.md` or `bin/**` | T | T | T | T | 5 | 6-7 |
 | 14 | rename `macOS/A.swift` to `iOS/A.swift` (both sides listed) | T | F | T | T | 4 | n/a |
 | 15 | empty list | T | T | T | T | 5 | n/a |
 | 16 | malformed or look-alike paths (`macOS/../src/x`, `/abs`, `./macOS/x`, `macOS//x`, `ios/x`, `iOSX/y`) | T | T | T | T | 5 | n/a |
@@ -921,6 +963,22 @@ Fixture and suite rows (`GroupGateTableTests` rows 19-36 are N1-N18). "Swift" co
 | N17 | `tests/foo.py` | F | F | F | T | 0 | 1 |
 | N18 | `tests/ios_policy/test_x.py`, `scripts/x.py` | T | T | T | T | 5 | 6 |
 
+Script, icon and root-file rows (`GroupGateTableTests` rows 37-41; `SwiftGateCarveOutTests` also pins the `pymac` and
+`rsmac` columns, which did not change):
+
+| # | Changed paths | mac | kit | ios | code |
+|---|---|---|---|---|---|
+| 37 | `scripts/ci_remote.py`; `scripts/qa/lib/x.sh`; `scripts/tracker/tests/test_x.py` (each alone) | F | F | F | T |
+| 38 | any script a Swift job runs (`scripts/mac_shards.py`, `scripts/ci_changes.py`, ...); a new `scripts/brand_new_script.py`; `scripts/newdir/x.sh`; bare `scripts`; `scripts/qa`; `Scripts/ci_remote.py` | T | T | T | T |
+| 39 | `macOS/icon/nostromo-icon.svg` | F | F | F | T |
+| 39 | bare `macOS/icon`; `macOS/iconx/a` | T | F | F | T |
+| 40 | `.gitignore` | F | F | F | T |
+| 40 | `macOS/.gitignore` | T | F | F | T |
+| 40 | `README.md`; `README.md.bak`; `readme.md` | T | T | T | T |
+| 41 | `scripts/ci_remote.py`, `macOS/Nostromo/X.swift` | T | F | F | T |
+| 41 | `README.md`, `Shared/NostromoKit/Sources/X.swift` | T | T | T | T |
+| 41 | `macOS/icon/x.svg`, `iOS/Nostromo/X.swift` | F | F | T | T |
+
 `Python tooling tests` and the Python policy suites that scan Swift (`tests/ios_policy`,
 `tests/hit_test_policy`, `tests/state_path_policy`, `tests/mac_shards`, `tests/ci_policy`) are gated by `code`,
 not by the Swift gates. They run on macos-26 whenever any non-docs path changes, so this split does not
@@ -937,7 +995,8 @@ What each PR shape runs:
 | `src/**`, `tests/*.rs`, `Cargo.*`, `rust-toolchain.toml`, `build.rs` (with or without docs) | skipped | runs | runs | Rust (~17 min) |
 | the same plus `tests/fixtures/<key>/**` | only the groups that read `<key>` (a new, unclassified key: all three) | runs | runs | Mac shards (~22 min) |
 | only `tests/<suite>/**` Python tests | skipped | runs | runs | Python (~6 min) |
-| anything under `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
+| only scripts no Swift job reads (`scripts/ci_remote.py`, `scripts/qa/**`, ...), `macOS/icon/**`, `.gitignore` (with or without docs and Rust) | skipped | runs | runs | Rust (~17 min) |
+| anything under `Shared/`, `.github/`, `bin/`, `Makefile`, `README.md`, a script a Swift job runs or one not on the list, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
 | a push to `main`, or a dispatch | runs | runs | runs | n/a |
 
 Not skipped by anything, ever: `Detect changed paths` itself, the `Build & Lint` and
