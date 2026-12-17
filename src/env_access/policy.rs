@@ -14,14 +14,14 @@
 //! there only by an isolated QA instance (see [`InstanceFacts`]); anywhere else
 //! the overrides are refused loudly.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -343,7 +343,7 @@ fn resolved(p: &Path) -> PathBuf {
 // ── the schema ───────────────────────────────────────────────────────────────
 
 /// `watcher`: what G2w's process watcher does with an unsanctioned tunnel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatcherMode {
     Observe,
@@ -445,6 +445,260 @@ impl Policy {
     pub fn launcher(&self, name: &str) -> Option<&LauncherEntry> {
         self.launchers.iter().find(|l| l.name == name)
     }
+}
+
+// ── what a reload changes ────────────────────────────────────────────────────
+
+/// How one entry of a candidate policy compares with the loaded one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryChange {
+    Added,
+    Removed,
+    Changed,
+    Unchanged,
+}
+
+/// Which part of a tunnel entry changed. Closed words only: `Target` says
+/// that where the tunnel connects changed, never what it connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelAspect {
+    Class,
+    Access,
+    ReadOnlyDbUser,
+    /// The AWS identity (SSO start URL, region and session, account, role,
+    /// region), the bastion, the database host or its port.
+    Target,
+    /// The effective TTL (an explicit value equal to the class default is no
+    /// change).
+    Ttl,
+    /// Which launchers may ask for it.
+    LauncherSet,
+    /// `host_class`.
+    Label,
+}
+
+/// Which part of a launcher entry changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherAspect {
+    /// Its path or its pinned SHA-256.
+    Script,
+    /// The set of tunnels it may ask for (order ignored).
+    Tunnels,
+}
+
+/// A policy-wide setting that changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicySetting {
+    Watcher,
+    /// Compared as a case-insensitive set.
+    ForbiddenRoles,
+    Ports,
+}
+
+/// One candidate tunnel against the loaded policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelDiff {
+    pub id: String,
+    /// `Added`, `Changed` or `Unchanged`.
+    pub change: EntryChange,
+    /// Sorted, no repeats; empty unless `Changed`.
+    pub aspects: Vec<TunnelAspect>,
+}
+
+/// One candidate launcher against the loaded policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherDiff {
+    pub name: String,
+    /// `Added`, `Changed` or `Unchanged`.
+    pub change: EntryChange,
+    /// Sorted, no repeats; empty unless `Changed`.
+    pub aspects: Vec<LauncherAspect>,
+}
+
+/// What loading a candidate policy over the loaded one changes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicyDiff {
+    /// One per candidate tunnel, in the candidate's order.
+    pub tunnels: Vec<TunnelDiff>,
+    /// Loaded tunnel ids the candidate does not have, in the loaded order.
+    pub removed_tunnels: Vec<String>,
+    /// One per candidate launcher, in the candidate's order.
+    pub launchers: Vec<LauncherDiff>,
+    /// Loaded launcher names the candidate does not have.
+    pub removed_launchers: Vec<String>,
+    /// Sorted; empty unless both sides are policies.
+    pub settings: Vec<PolicySetting>,
+}
+
+/// What loading `candidate` over `current` changes. No current policy: every
+/// candidate entry is `Added`. No candidate (the file is absent or rejected):
+/// every current entry is removed. Entries are matched by tunnel id and
+/// launcher name, so reordering, whitespace and comments change nothing.
+pub fn diff(current: Option<&Policy>, candidate: Option<&Policy>) -> PolicyDiff {
+    let mut out = PolicyDiff::default();
+    if let Some(new) = candidate {
+        for t in &new.tunnels {
+            let (change, aspects) = match current.and_then(|c| c.tunnel(t.id.as_str())) {
+                None => (EntryChange::Added, Vec::new()),
+                Some(old) => {
+                    let mut aspects = tunnel_aspects(old, t);
+                    if launchers_of(current, t.id.as_str())
+                        != launchers_of(candidate, t.id.as_str())
+                    {
+                        aspects.insert(TunnelAspect::LauncherSet);
+                    }
+                    changed_or_not(aspects)
+                }
+            };
+            out.tunnels.push(TunnelDiff {
+                id: t.id.to_string(),
+                change,
+                aspects,
+            });
+        }
+        for l in &new.launchers {
+            let (change, aspects) = match current.and_then(|c| c.launcher(&l.name)) {
+                None => (EntryChange::Added, Vec::new()),
+                Some(old) => {
+                    let mut aspects = BTreeSet::new();
+                    if old.path != l.path || old.sha256 != l.sha256 {
+                        aspects.insert(LauncherAspect::Script);
+                    }
+                    let set =
+                        |e: &LauncherEntry| e.tunnels.iter().cloned().collect::<BTreeSet<_>>();
+                    if set(old) != set(l) {
+                        aspects.insert(LauncherAspect::Tunnels);
+                    }
+                    changed_or_not(aspects)
+                }
+            };
+            out.launchers.push(LauncherDiff {
+                name: l.name.clone(),
+                change,
+                aspects,
+            });
+        }
+    }
+    if let Some(old) = current {
+        out.removed_tunnels = old
+            .tunnels
+            .iter()
+            .filter(|t| candidate.and_then(|c| c.tunnel(t.id.as_str())).is_none())
+            .map(|t| t.id.to_string())
+            .collect();
+        out.removed_launchers = old
+            .launchers
+            .iter()
+            .filter(|l| candidate.and_then(|c| c.launcher(&l.name)).is_none())
+            .map(|l| l.name.clone())
+            .collect();
+    }
+    if let (Some(old), Some(new)) = (current, candidate) {
+        let roles = |p: &Policy| {
+            p.forbidden_roles
+                .iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>()
+        };
+        if old.watcher != new.watcher {
+            out.settings.push(PolicySetting::Watcher);
+        }
+        if roles(old) != roles(new) {
+            out.settings.push(PolicySetting::ForbiddenRoles);
+        }
+        if old.ports != new.ports {
+            out.settings.push(PolicySetting::Ports);
+        }
+    }
+    out
+}
+
+fn changed_or_not<A>(aspects: BTreeSet<A>) -> (EntryChange, Vec<A>) {
+    if aspects.is_empty() {
+        (EntryChange::Unchanged, Vec::new())
+    } else {
+        (EntryChange::Changed, aspects.into_iter().collect())
+    }
+}
+
+/// The names of the launchers in `policy` that may ask for tunnel `id`.
+fn launchers_of<'a>(policy: Option<&'a Policy>, id: &str) -> BTreeSet<&'a str> {
+    policy
+        .map(|p| {
+            p.launchers
+                .iter()
+                .filter(|l| l.tunnels.iter().any(|t| t == id))
+                .map(|l| l.name.as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every field of a tunnel entry belongs to exactly one aspect. The entry is
+/// destructured in full, so a new field does not compile until it is given one.
+fn tunnel_aspects(old: &TunnelEntry, new: &TunnelEntry) -> BTreeSet<TunnelAspect> {
+    let TunnelEntry {
+        id: _,
+        class,
+        access,
+        host_class,
+        read_only_db_user,
+        sso_start_url,
+        sso_region,
+        sso_session,
+        account_id,
+        role_name,
+        region,
+        target,
+        remote_host,
+        remote_port,
+        ttl_secs: _,
+    } = old;
+    let mut aspects = BTreeSet::new();
+    if *class != new.class {
+        aspects.insert(TunnelAspect::Class);
+    }
+    if *access != new.access {
+        aspects.insert(TunnelAspect::Access);
+    }
+    if *read_only_db_user != new.read_only_db_user {
+        aspects.insert(TunnelAspect::ReadOnlyDbUser);
+    }
+    let where_it_connects = (
+        sso_start_url,
+        sso_region,
+        sso_session,
+        account_id,
+        role_name,
+        region,
+        target,
+        remote_host,
+        remote_port,
+    ) != (
+        &new.sso_start_url,
+        &new.sso_region,
+        &new.sso_session,
+        &new.account_id,
+        &new.role_name,
+        &new.region,
+        &new.target,
+        &new.remote_host,
+        &new.remote_port,
+    );
+    if where_it_connects {
+        aspects.insert(TunnelAspect::Target);
+    }
+    if old.ttl_secs() != new.ttl_secs() {
+        aspects.insert(TunnelAspect::Ttl);
+    }
+    if *host_class != new.host_class {
+        aspects.insert(TunnelAspect::Label);
+    }
+    aspects
 }
 
 /// Parse and validate policy text (no file checks).

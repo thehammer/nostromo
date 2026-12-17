@@ -6,9 +6,12 @@ import SwiftUI
 /// one control that loads it.
 ///
 /// The daemon reads the policy at start and afterwards only when a person confirms a reload here, so
-/// **Load** is a person's click (`DeviceWindowGesture`: a synthetic click, a marked key or an
-/// Accessibility press does nothing). The preview shows closed facts only (ids, classes, access,
-/// labels, TTLs, launcher names, "script changed"); every string comes from `EnvAccessWording`.
+/// **Load** is a person's click (`EnvAccessGesture.permitsLoad`: a synthetic click, even in a QA build,
+/// a marked key or an Accessibility press with VoiceOver off does nothing). The preview shows what
+/// loading the file CHANGES against the policy the daemon holds, in closed words (added and changed
+/// entries first, then removals, then the unchanged ones collapsed), never a host, account or role;
+/// every string comes from `EnvAccessWording`. The lists scroll; Load and Keep Current stay below them,
+/// always on screen, however long the policy.
 ///
 /// Also lists the watcher's last notices ("Recent"), kept in memory by `EnvAccessStore`.
 final class EnvPolicySheet: NSWindowController {
@@ -24,7 +27,7 @@ final class EnvPolicySheet: NSWindowController {
         let model = EnvPolicyViewModel(store: store)
         window.contentView = NSHostingView(rootView: EnvPolicyView(
             model: model,
-            gesture: { [weak self] in DeviceWindowGesture.verdict(in: self?.window, event: currentEvent()) },
+            gesture: { [weak self] in EnvAccessGesture.permitsLoad(event: currentEvent(), window: self?.window) },
             done: { [weak self] in self?.dismiss() }))
         window.setContentSize(Self.contentSize)
     }
@@ -74,7 +77,8 @@ final class EnvPolicyViewModel: ObservableObject {
 
 struct EnvPolicyView: View {
     @ObservedObject var model: EnvPolicyViewModel
-    let gesture: () -> HumanGestureVerdict
+    /// Whether the input behind Load's action was a person's own, in this window.
+    let gesture: () -> Bool
     let done: () -> Void
 
     var body: some View {
@@ -89,12 +93,21 @@ struct EnvPolicyView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Button("Check for Changes\u{2026}") { model.checkForChanges() }
-            if let preview = model.preview {
-                previewSection(preview)
+            // Everything that can grow scrolls; the buttons below never leave the window.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let preview = model.preview {
+                        previewList(preview)
+                        Divider()
+                    }
+                    recentSection
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Divider()
-            recentSection
-            Spacer(minLength: 0)
+            .frame(maxHeight: .infinity)
+            if let preview = model.preview {
+                loadButtons(preview)
+            }
             HStack {
                 Spacer()
                 Button("Done", action: done).keyboardShortcut(.cancelAction)
@@ -104,36 +117,69 @@ struct EnvPolicyView: View {
         .frame(width: 520, height: 560, alignment: .topLeading)
     }
 
-    private func previewSection(_ preview: EnvPolicyPreview) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func previewList(_ preview: EnvPolicyPreview) -> some View {
+        let sections = EnvAccessWording.previewSections(preview)
+        return VStack(alignment: .leading, spacing: 8) {
             Text(EnvAccessWording.previewHeader(preview)).font(.subheadline.weight(.semibold))
-            if !preview.tunnels.isEmpty {
-                Text("Tunnels").font(.caption).foregroundColor(.secondary)
-                ForEach(Array(preview.tunnels.enumerated()), id: \.offset) { _, tunnel in
-                    Text(EnvAccessWording.previewTunnelLine(tunnel)).font(.callout)
-                        .foregroundColor(tunnel.envClass == "production" ? Color(Theme.amber) : .primary)
-                }
+            if let notice = sections.notice {
+                Text(notice).font(.callout).foregroundColor(Color(Theme.amber))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if !preview.launchers.isEmpty {
-                Text("Launchers").font(.caption).foregroundColor(.secondary)
-                ForEach(Array(preview.launchers.enumerated()), id: \.offset) { _, launcher in
-                    Text(EnvAccessWording.previewLauncherLine(launcher)).font(.callout)
-                        .foregroundColor(launcher.hashChanged ? Color(Theme.amber) : .primary)
+            if let watcher = sections.watcherLine {
+                Text(watcher).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            if !sections.changed.isEmpty {
+                Text(preview.showsChanges ? "Added and changed" : "In the file").font(.caption).foregroundColor(.secondary)
+                items(sections.changed)
+            }
+            if !sections.removed.isEmpty {
+                Text("Removed").font(.caption).foregroundColor(.secondary)
+                items(sections.removed)
+            }
+            if !sections.unchanged.isEmpty {
+                DisclosureGroup(EnvAccessWording.unchangedSummary(sections.unchanged.count)) {
+                    items(sections.unchanged)
                 }
+                .font(.caption)
             }
             if let warning = EnvAccessWording.previewLoadWarning(preview) {
                 Text(warning).font(.callout).foregroundColor(Color(Theme.amber))
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
-                // Keep Current is the default (Return); Load has no key equivalent.
-                Button("Load") {
-                    guard case .human = gesture() else { return }
-                    model.load(previewId: preview.previewId)
+        }
+    }
+
+    private func items(_ list: [EnvPolicyPreviewItem]) -> some View {
+        ForEach(Array(list.enumerated()), id: \.offset) { _, item in
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.line).font(.callout)
+                    .foregroundColor(item.isProduction ? Color(Theme.amber) : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let change = item.changeLine {
+                    Text(change).font(.caption.weight(.semibold))
+                        .foregroundColor(item.warnings.isEmpty ? .secondary : Color(Theme.amber))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .disabled(model.isLoading)
-                Button("Keep Current") { model.keepCurrent() }.keyboardShortcut(.defaultAction)
+                ForEach(Array(item.warnings.enumerated()), id: \.offset) { _, warning in
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(Color(Theme.amber))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+        }
+    }
+
+    /// Outside the scroll view: always visible.
+    private func loadButtons(_ preview: EnvPolicyPreview) -> some View {
+        HStack {
+            // Keep Current is the default (Return); Load has no key equivalent.
+            Button("Load") {
+                guard gesture() else { return }
+                model.load(previewId: preview.previewId)
+            }
+            .disabled(model.isLoading)
+            Button("Keep Current") { model.keepCurrent() }.keyboardShortcut(.defaultAction)
         }
     }
 
@@ -143,16 +189,11 @@ struct EnvPolicyView: View {
             if model.recent.isEmpty {
                 Text("Nothing recent.").font(.callout).foregroundColor(.secondary)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(model.recent.enumerated()), id: \.offset) { _, entry in
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(entry.message).font(.callout).fixedSize(horizontal: false, vertical: true)
-                                Text(entry.at, style: .relative).font(.caption).foregroundColor(.secondary)
-                            }
-                        }
+                ForEach(Array(model.recent.enumerated()), id: \.offset) { _, entry in
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(entry.message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Text(entry.at, style: .relative).font(.caption).foregroundColor(.secondary)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }

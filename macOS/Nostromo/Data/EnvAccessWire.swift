@@ -166,42 +166,141 @@ struct EnvTunnelList: Decodable, Equatable {
     enum CodingKeys: String, CodingKey, CaseIterable { case tunnels }
 }
 
-/// One tunnel in an `env_policy_preview`.
+/// One tunnel in an `env_policy_preview` (also a removed one, in `removedTunnels`).
+///
+/// `change` (`added`, `removed`, `changed`, `unchanged`) and `changed` (which aspects, in closed words:
+/// `class`, `access`, `read_only_db_user`, `target`, `ttl`, `launcher_set`, `label`) compare the file with
+/// the policy the daemon holds. They stay raw strings: a word this app does not know is shown as a
+/// change it cannot name, never dropped. An older daemon sends neither, nor `read_only_db_user`.
 struct EnvPolicyPreviewTunnel: Decodable, Equatable {
     let id: String
     let envClass: String
     let access: String
     let hostClass: String
     let ttlSecs: Int
+    /// Nil from a daemon that does not send it.
+    let readOnlyDbUser: Bool?
+    let change: String?
+    let changed: [String]
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case id, envClass = "class", access, hostClass = "host_class", ttlSecs = "ttl_secs"
+        case readOnlyDbUser = "read_only_db_user", change, changed
+    }
+
+    init(id: String, envClass: String, access: String, hostClass: String, ttlSecs: Int,
+         readOnlyDbUser: Bool? = nil, change: String? = nil, changed: [String] = []) {
+        self.id = id
+        self.envClass = envClass
+        self.access = access
+        self.hostClass = hostClass
+        self.ttlSecs = ttlSecs
+        self.readOnlyDbUser = readOnlyDbUser
+        self.change = change
+        self.changed = changed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        envClass = try c.decode(String.self, forKey: .envClass)
+        access = try c.decode(String.self, forKey: .access)
+        hostClass = try c.decode(String.self, forKey: .hostClass)
+        ttlSecs = try c.decode(Int.self, forKey: .ttlSecs)
+        readOnlyDbUser = try c.decodeIfPresent(Bool.self, forKey: .readOnlyDbUser)
+        change = try c.decodeIfPresent(String.self, forKey: .change)
+        changed = try c.decodeIfPresent([String].self, forKey: .changed) ?? []
     }
 }
 
-/// One launcher in an `env_policy_preview`. `hashChanged`: its pin differs from the loaded policy's
-/// (or it is new), shown as "script changed".
+/// One launcher in an `env_policy_preview` (also a removed one). `tunnels`: the ids it may open.
+/// `hashChanged`: its pin differs from the loaded policy's (or it is new). `change` as for a tunnel;
+/// `changed` names `script` (its path or pin) and `tunnels` (the set it may open).
 struct EnvPolicyPreviewLauncher: Decodable, Equatable {
     let name: String
     let tunnels: [String]
     let hashChanged: Bool
+    let change: String?
+    let changed: [String]
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case name, tunnels, hashChanged = "hash_changed"
+        case name, tunnels, hashChanged = "hash_changed", change, changed
+    }
+
+    init(name: String, tunnels: [String], hashChanged: Bool, change: String? = nil, changed: [String] = []) {
+        self.name = name
+        self.tunnels = tunnels
+        self.hashChanged = hashChanged
+        self.change = change
+        self.changed = changed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        tunnels = try c.decode([String].self, forKey: .tunnels)
+        hashChanged = try c.decode(Bool.self, forKey: .hashChanged)
+        change = try c.decodeIfPresent(String.self, forKey: .change)
+        changed = try c.decodeIfPresent([String].self, forKey: .changed) ?? []
     }
 }
 
 /// `env_policy_preview`: what loading the policy file on disk now would load. `state` is `loaded`,
 /// `absent` or `rejected` (with `reason`).
+///
+/// `current` is what the daemon holds now, the baseline of the change marks; a daemon that sends change
+/// marks always sends it, so its absence means an older daemon and a preview that cannot say what changed.
 struct EnvPolicyPreview: Decodable, Equatable {
     let previewId: String
     let state: String
     let reason: String?
     let tunnels: [EnvPolicyPreviewTunnel]
     let launchers: [EnvPolicyPreviewLauncher]
+    let current: String?
+    let removedTunnels: [EnvPolicyPreviewTunnel]
+    let removedLaunchers: [EnvPolicyPreviewLauncher]
+    /// The file's `watcher` setting (`enforce` or `observe`), when it can be loaded.
+    let watcher: String?
+    /// `watcher`, `forbidden_roles`, `ports`: settings that differ from the loaded policy's.
+    let settingsChanged: [String]
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case previewId = "preview_id", state, reason, tunnels, launchers
+        case current, removedTunnels = "removed_tunnels", removedLaunchers = "removed_launchers"
+        case watcher, settingsChanged = "settings_changed"
+    }
+
+    /// Whether the daemon said what changed.
+    var showsChanges: Bool { current != nil }
+
+    init(previewId: String, state: String, reason: String?, tunnels: [EnvPolicyPreviewTunnel],
+         launchers: [EnvPolicyPreviewLauncher], current: String? = nil,
+         removedTunnels: [EnvPolicyPreviewTunnel] = [], removedLaunchers: [EnvPolicyPreviewLauncher] = [],
+         watcher: String? = nil, settingsChanged: [String] = []) {
+        self.previewId = previewId
+        self.state = state
+        self.reason = reason
+        self.tunnels = tunnels
+        self.launchers = launchers
+        self.current = current
+        self.removedTunnels = removedTunnels
+        self.removedLaunchers = removedLaunchers
+        self.watcher = watcher
+        self.settingsChanged = settingsChanged
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        previewId = try c.decode(String.self, forKey: .previewId)
+        state = try c.decode(String.self, forKey: .state)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        tunnels = try c.decode([EnvPolicyPreviewTunnel].self, forKey: .tunnels)
+        launchers = try c.decode([EnvPolicyPreviewLauncher].self, forKey: .launchers)
+        current = try c.decodeIfPresent(String.self, forKey: .current)
+        removedTunnels = try c.decodeIfPresent([EnvPolicyPreviewTunnel].self, forKey: .removedTunnels) ?? []
+        removedLaunchers = try c.decodeIfPresent([EnvPolicyPreviewLauncher].self, forKey: .removedLaunchers) ?? []
+        watcher = try c.decodeIfPresent(String.self, forKey: .watcher)
+        settingsChanged = try c.decodeIfPresent([String].self, forKey: .settingsChanged) ?? []
     }
 }
 

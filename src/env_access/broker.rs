@@ -43,7 +43,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::launcher::{self, LauncherRefusal};
-use super::policy::{self, Policy, PolicyLocation, PolicyState, TunnelEntry};
+use super::policy::{
+    self, EntryChange, LauncherAspect, LauncherEntry, Policy, PolicyLocation, PolicyState,
+    TunnelAspect, TunnelEntry,
+};
 use super::{aws_profile, EnvClass, TunnelId, ENV_TUNNEL_CONFIRM};
 use crate::approvals::audit::{AuditLog, Entry, EnvTunnelFacts, Event};
 use crate::approvals::guard::{process_snapshot, ProcessTable};
@@ -1051,42 +1054,76 @@ impl EnvAccessBroker {
             },
         );
         let current = st.policy.policy().cloned();
+        let current_code = st.policy.code();
         drop(st);
         self.audit(Event::EnvPolicyReloadPreviewed {
             approver: approver(conn_key),
         });
-        let (tunnels, launchers) = match loaded.state.policy() {
+        let candidate = loaded.state.policy().map(Arc::as_ref);
+        let old = current.as_deref();
+        let changes = policy::diff(old, candidate);
+        let tunnel = |t: &TunnelEntry, change: EntryChange, changed: Vec<TunnelAspect>| {
+            EnvPolicyPreviewTunnel {
+                id: t.id.to_string(),
+                class: t.class,
+                access: t.access,
+                host_class: t.host_class.clone(),
+                ttl_secs: t.ttl_secs(),
+                read_only_db_user: t.read_only_db_user,
+                change: Some(change),
+                changed,
+            }
+        };
+        let launcher = |l: &LauncherEntry, change: EntryChange, changed: Vec<LauncherAspect>| {
+            EnvPolicyPreviewLauncher {
+                name: l.name.clone(),
+                tunnels: l.tunnels.clone(),
+                hash_changed: change != EntryChange::Removed
+                    && old
+                        .and_then(|c| c.launcher(&l.name))
+                        .is_none_or(|o| o.sha256 != l.sha256),
+                change: Some(change),
+                changed,
+            }
+        };
+        let (tunnels, launchers) = match candidate {
             Some(p) => (
                 p.tunnels
                     .iter()
-                    .map(|t| EnvPolicyPreviewTunnel {
-                        id: t.id.to_string(),
-                        class: t.class,
-                        access: t.access,
-                        host_class: t.host_class.clone(),
-                        ttl_secs: t.ttl_secs(),
-                    })
+                    .zip(changes.tunnels)
+                    .map(|(t, d)| tunnel(t, d.change, d.aspects))
                     .collect(),
                 p.launchers
                     .iter()
-                    .map(|l| EnvPolicyPreviewLauncher {
-                        name: l.name.clone(),
-                        tunnels: l.tunnels.clone(),
-                        hash_changed: current
-                            .as_ref()
-                            .and_then(|c| c.launcher(&l.name))
-                            .is_none_or(|old| old.sha256 != l.sha256),
-                    })
+                    .zip(changes.launchers)
+                    .map(|(l, d)| launcher(l, d.change, d.aspects))
                     .collect(),
             ),
             None => (Vec::new(), Vec::new()),
         };
+        let removed_tunnels = changes
+            .removed_tunnels
+            .iter()
+            .filter_map(|id| old.and_then(|c| c.tunnel(id)))
+            .map(|t| tunnel(t, EntryChange::Removed, Vec::new()))
+            .collect();
+        let removed_launchers = changes
+            .removed_launchers
+            .iter()
+            .filter_map(|name| old.and_then(|c| c.launcher(name)))
+            .map(|l| launcher(l, EntryChange::Removed, Vec::new()))
+            .collect();
         Some(ServerMsg::EnvPolicyPreview {
             preview_id,
             state: loaded.state.code().into(),
             reason: loaded.state.reason_code().map(Into::into),
             tunnels,
             launchers,
+            current: Some(current_code.into()),
+            removed_tunnels,
+            removed_launchers,
+            watcher: candidate.map(|p| p.watcher),
+            settings_changed: changes.settings,
         })
     }
 

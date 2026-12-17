@@ -49,6 +49,29 @@ struct EnvTunnelNotice: Equatable {
     let focusTag: String?
 }
 
+/// One entry, or one changed setting, in the reload preview.
+struct EnvPolicyPreviewItem: Equatable {
+    /// What the entry is ("<id> · Production · Read-only · …", "<name> · can open: …").
+    let line: String
+    /// "Added", "Removed", "Changed: where it connects, read-only user"; nil when unchanged or unknown.
+    let changeLine: String?
+    /// Plain words for a change that loosens or moves a sensitive tunnel, shown in the warning style.
+    let warnings: [String]
+    /// Production entries wear the warning tint.
+    let isProduction: Bool
+}
+
+/// The reload preview, in the order the sheet shows it: what is added or changed first, then what goes,
+/// then what stays the same (collapsed).
+struct EnvPolicyPreviewSections: Equatable {
+    /// Above the lists: a first load, or a daemon that cannot say what changed.
+    let notice: String?
+    let changed: [EnvPolicyPreviewItem]
+    let removed: [EnvPolicyPreviewItem]
+    let unchanged: [EnvPolicyPreviewItem]
+    let watcherLine: String?
+}
+
 /// One line of the policy sheet's "Recent" list.
 struct EnvAccessRecentEntry: Equatable {
     let message: String
@@ -59,8 +82,10 @@ struct EnvAccessRecentEntry: Equatable {
 
 enum EnvAccessWording {
 
-    /// The longest daemon-supplied label, focus name or id shown.
+    /// The longest daemon-supplied label, focus name or id shown, in characters (grapheme clusters)…
     static let textLimit = 60
+    /// …and in Unicode scalars, so one character stacked with combining marks cannot pass as short.
+    static let scalarLimit = 120
     static let sheetFooter = "Nothing else is shown here on purpose: no command or query text."
     static let denyTitle = "Deny"
     static let unknownReasonWords = "the daemon gave a reason this app does not know"
@@ -68,6 +93,11 @@ enum EnvAccessWording {
     static let stalePreviewResult = "The file changed since this preview. Check again."
     static let invalidPreviewResult = "That preview is no longer valid. Check again."
     static let unchangedResult = "The policy was not changed. Check again."
+    static let noChangeMarksNotice = "This daemon can't say what changed. Below is everything in the file, not just the changes."
+    static let firstLoadNotice = "No policy is loaded now, so everything below is new."
+    static let unknownChangeWords = "something this app does not know"
+    /// After a label with characters outside printable ASCII, which can imitate another label.
+    static let unusualCharactersMarker = " (unusual characters)"
 
     /// "15 minutes". Rounded up to whole minutes, so a sheet never says a tunnel closes sooner than it does.
     static func minutes(_ ttlSecs: Int) -> String {
@@ -112,7 +142,8 @@ enum EnvAccessWording {
         let subject = "\(environment) database connection"
         switch outcome {
         case "approved":
-            return EnvAccessBanner(message: "\(subject) opened for \(minutes(request.ttlSecs))", severity: .info)
+            // Approved, not opened: the tunnel can still fail to start (the daemon reports that separately).
+            return EnvAccessBanner(message: "\(subject) approved for \(minutes(request.ttlSecs))", severity: .info)
         case "denied":
             return EnvAccessBanner(message: "\(subject) denied", severity: .info)
         case "timed_out":
@@ -157,15 +188,155 @@ enum EnvAccessWording {
         }
     }
 
-    /// "<id> · Production · Read-only · <host_class> · 15 minutes".
+    /// "<id> · Production · Read-only · <host_class> · 15 minutes", then whether opening it asks (when the
+    /// daemon says whether its database user is read-only).
     static func previewTunnelLine(_ t: EnvPolicyPreviewTunnel) -> String {
-        [plainText(t.id), environmentName(t.envClass) ?? "Unknown", accessName(t.access) ?? "Unknown",
-         plainText(t.hostClass), minutes(t.ttlSecs)].joined(separator: separator)
+        var parts = [previewLabel(t.id), environmentName(t.envClass) ?? "Unknown", accessName(t.access) ?? "Unknown",
+                     previewLabel(t.hostClass), minutes(t.ttlSecs)]
+        if let readOnly = t.readOnlyDbUser {
+            let opensWithoutAsking = t.envClass == "staging" && t.access == "read" && readOnly
+            parts.append(opensWithoutAsking ? "opens without asking" : "asks each time")
+        }
+        return parts.joined(separator: separator)
     }
 
-    /// "<name>", with " · script changed" when the launcher's pin differs from the loaded policy's.
+    /// "<name> · can open: <id>, <id>", with " · script changed" from a daemon that sends no change marks
+    /// (a newer one says so in the change line).
     static func previewLauncherLine(_ l: EnvPolicyPreviewLauncher) -> String {
-        l.hashChanged ? "\(plainText(l.name))\(separator)script changed" : plainText(l.name)
+        let line = "\(previewLabel(l.name))\(separator)can open: \(l.tunnels.map(previewLabel).joined(separator: ", "))"
+        return l.hashChanged && l.change == nil ? "\(line)\(separator)script changed" : line
+    }
+
+    static func tunnelAspectWords(_ aspect: String) -> String {
+        switch aspect {
+        case "class":             return "environment"
+        case "access":            return "access"
+        case "read_only_db_user": return "read-only user"
+        case "target":            return "where it connects"
+        case "ttl":               return "time limit"
+        case "launcher_set":      return "which launchers can open it"
+        case "label":             return "label"
+        default:                  return unknownChangeWords
+        }
+    }
+
+    static func launcherAspectWords(_ aspect: String) -> String {
+        switch aspect {
+        case "script":  return "script"
+        case "tunnels": return "tunnels it can open"
+        default:        return unknownChangeWords
+        }
+    }
+
+    static func previewChangeLine(_ t: EnvPolicyPreviewTunnel) -> String? {
+        changeLine(t.change, aspects: t.changed.map(tunnelAspectWords))
+    }
+
+    static func previewChangeLine(_ l: EnvPolicyPreviewLauncher) -> String? {
+        changeLine(l.change, aspects: l.changed.map(launcherAspectWords))
+    }
+
+    /// What a change to a tunnel means, in plain words, when it moves or loosens it.
+    static func previewWarnings(_ t: EnvPolicyPreviewTunnel) -> [String] {
+        guard t.change == "changed" else { return [] }
+        let production = t.envClass == "production"
+        let write = t.access == "write"
+        let kind = production ? "production tunnel" : write ? "staging write tunnel" : "staging tunnel"
+        var warnings: [String] = []
+        if t.changed.contains("target") {
+            warnings.append("This changes where a \(kind) connects.")
+        }
+        if t.changed.contains("class") {
+            warnings.append(production ? "This makes a tunnel production." : "This changes a production tunnel to staging.")
+        }
+        if t.changed.contains("access") && write {
+            warnings.append("This lets a staging tunnel write.")
+        }
+        if t.changed.contains("read_only_db_user") {
+            if production || write {
+                warnings.append("This changes the read-only user of a \(kind).")
+            } else if t.readOnlyDbUser == true {
+                warnings.append("This lets a staging tunnel open without asking.")
+            }
+        }
+        return warnings
+    }
+
+    static func watcherLine(_ mode: String?) -> String? {
+        switch mode {
+        case nil:       return nil
+        case "enforce": return "Watcher: stops AWS sessions an agent starts outside Nostromo"
+        case "observe": return "Watcher: only reports AWS sessions started outside Nostromo, never stops them"
+        default:        return "Watcher: a setting this app does not know"
+        }
+    }
+
+    static func settingChangeLine(_ setting: String) -> String {
+        switch setting {
+        case "watcher":         return "Changed: watcher"
+        case "forbidden_roles": return "Changed: forbidden roles"
+        case "ports":           return "Changed: local port range"
+        default:                return "Changed: a setting this app does not know"
+        }
+    }
+
+    static func settingWarning(_ setting: String, watcher: String?) -> String? {
+        switch setting {
+        case "watcher" where watcher == "observe":
+            return "This lets AWS sessions an agent starts outside Nostromo keep running."
+        case "forbidden_roles":
+            return "This changes which roles no tunnel may use."
+        default:
+            return nil
+        }
+    }
+
+    static func unchangedSummary(_ n: Int) -> String {
+        "Unchanged: \(countWords(n, "entry", plural: "entries"))"
+    }
+
+    /// The preview in the sheet's order. A daemon that sends no change marks gets the whole file under a
+    /// notice saying so, never lists that look like changes.
+    static func previewSections(_ p: EnvPolicyPreview) -> EnvPolicyPreviewSections {
+        let tunnelItem = { (t: EnvPolicyPreviewTunnel, marked: Bool) in
+            EnvPolicyPreviewItem(line: previewTunnelLine(t), changeLine: marked ? previewChangeLine(t) : nil,
+                                 warnings: marked ? previewWarnings(t) : [], isProduction: t.envClass == "production")
+        }
+        let launcherItem = { (l: EnvPolicyPreviewLauncher, marked: Bool) in
+            EnvPolicyPreviewItem(line: previewLauncherLine(l), changeLine: marked ? previewChangeLine(l) : nil,
+                                 warnings: [], isProduction: false)
+        }
+        guard p.showsChanges else {
+            return EnvPolicyPreviewSections(
+                notice: noChangeMarksNotice,
+                changed: p.tunnels.map { tunnelItem($0, false) } + p.launchers.map { launcherItem($0, false) },
+                removed: [], unchanged: [], watcherLine: watcherLine(p.watcher))
+        }
+        // Anything not plainly "unchanged" (an unknown word included) is shown as a change.
+        let tunnelChanged = { (t: EnvPolicyPreviewTunnel) in t.change != "unchanged" }
+        let launcherChanged = { (l: EnvPolicyPreviewLauncher) in l.change != "unchanged" }
+        let settings = p.settingsChanged.map { setting in
+            EnvPolicyPreviewItem(line: settingChangeLine(setting), changeLine: nil,
+                                 warnings: settingWarning(setting, watcher: p.watcher).map { [$0] } ?? [],
+                                 isProduction: false)
+        }
+        return EnvPolicyPreviewSections(
+            notice: p.current == "loaded" ? nil : firstLoadNotice,
+            changed: p.tunnels.filter(tunnelChanged).map { tunnelItem($0, true) }
+                + p.launchers.filter(launcherChanged).map { launcherItem($0, true) }
+                + settings,
+            removed: p.removedTunnels.map { tunnelItem($0, true) } + p.removedLaunchers.map { launcherItem($0, true) },
+            unchanged: p.tunnels.filter { !tunnelChanged($0) }.map { tunnelItem($0, true) }
+                + p.launchers.filter { !launcherChanged($0) }.map { launcherItem($0, true) },
+            watcherLine: watcherLine(p.watcher))
+    }
+
+    /// A daemon label in the preview: `plainText`, marked when it holds anything outside printable ASCII
+    /// (a lookalike of another label). The daemon's own schema allows only ASCII in ids, labels and
+    /// launcher names, so the mark means an older or misbehaving daemon.
+    static func previewLabel(_ raw: String) -> String {
+        let unusual = raw.unicodeScalars.contains { !(0x20...0x7E).contains($0.value) }
+        return unusual ? plainText(raw) + unusualCharactersMarker : plainText(raw)
     }
 
     /// What the file on disk is, above the preview's lists.
@@ -200,13 +371,33 @@ enum EnvAccessWording {
         }
     }
 
-    /// A daemon-supplied label or name as plain text: control, format (zero-width, bidirectional) and
-    /// line- or paragraph-separator characters removed, trimmed, at most `textLimit` characters.
+    /// A daemon-supplied label or name as plain text, on one line: control, format (zero-width,
+    /// bidirectional), line- or paragraph-separator, default-ignorable and blank-looking characters removed,
+    /// every run of whitespace one space, trimmed, and at most `textLimit` characters and `scalarLimit`
+    /// scalars (cut at a whole character, with an ellipsis).
     static func plainText(_ text: String) -> String {
-        let cleaned = String(String.UnicodeScalarView(text.unicodeScalars.filter { !isHidden($0) }))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleaned.count > textLimit else { return cleaned }
-        return String(cleaned.prefix(textLimit - 1)) + "\u{2026}"
+        var scalars = String.UnicodeScalarView()
+        var pendingSpace = false
+        for scalar in text.unicodeScalars where !isHidden(scalar) {
+            if scalar.properties.isWhitespace {
+                pendingSpace = !scalars.isEmpty
+                continue
+            }
+            if pendingSpace { scalars.append(" ") }
+            pendingSpace = false
+            scalars.append(scalar)
+        }
+        let cleaned = String(scalars)
+        guard cleaned.count > textLimit || cleaned.unicodeScalars.count > scalarLimit else { return cleaned }
+        var kept = ""
+        var keptScalars = 0
+        for character in cleaned {
+            let n = character.unicodeScalars.count
+            guard kept.count + 1 < textLimit, keptScalars + n < scalarLimit else { break }
+            kept.append(character)
+            keptScalars += n
+        }
+        return kept.trimmingCharacters(in: .whitespaces) + "\u{2026}"
     }
 
     // MARK: Private
@@ -229,11 +420,26 @@ enum EnvAccessWording {
         }
     }
 
-    private static func countWords(_ n: Int, _ noun: String) -> String {
-        n == 1 ? "1 \(noun)" : "\(n) \(noun)s"
+    private static func countWords(_ n: Int, _ noun: String, plural: String? = nil) -> String {
+        n == 1 ? "1 \(noun)" : "\(n) \(plural ?? noun + "s")"
     }
 
+    private static func changeLine(_ change: String?, aspects: [String]) -> String? {
+        switch change {
+        case nil, "unchanged": return nil
+        case "added":          return "Added"
+        case "removed":        return "Removed"
+        case "changed":        return aspects.isEmpty ? "Changed" : "Changed: \(aspects.joined(separator: ", "))"
+        default:               return "Changed: \(unknownChangeWords)"
+        }
+    }
+
+    /// Characters that draw as nothing (or as blank space that is not whitespace), so a label could hide
+    /// text or padding in them. Hangul fillers and the blank Braille pattern are not default-ignorable.
+    private static let blankLooking: Set<UInt32> = [0x2800, 0x3164, 0x115F, 0x1160, 0xFFA0]
+
     private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isDefaultIgnorableCodePoint || blankLooking.contains(scalar.value) { return true }
         switch scalar.properties.generalCategory {
         case .control, .format, .lineSeparator, .paragraphSeparator:
             return true

@@ -4,6 +4,41 @@ import os
 
 private let envLog = Logger(subsystem: "com.hammer.nostromo", category: "env-access")
 
+/// The gesture checks of the two controls that loosen environment access: Open on the tunnel confirm
+/// sheet and Load on the policy sheet. Both are `HumanGesture.permit` with synthetic input never allowed,
+/// so a QA build started with `NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1` cannot approve a tunnel or load a
+/// policy by app-control automation either.
+///
+/// An Accessibility press with no event still counts while VoiceOver is on (`HumanGesture`'s rule): a
+/// VoiceOver user presses a button with the VoiceOver cursor (VO-Space), which reaches the app as an
+/// Accessibility press with no event of its own, so requiring an event would lock VoiceOver users out.
+enum EnvAccessGesture {
+
+    /// Open: a real click in its own window. A key press never counts (Open is mouse-only: an agent that
+    /// brings the app forward while the person types elsewhere must not turn their typing into an Open).
+    static func permitsOpen(event: NSEvent?, control: NSView,
+                            voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled },
+                            now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
+        if event?.type == .keyDown { return false }
+        let verdict = HumanGesture.permit(event, control: control, voiceOverEnabled: voiceOverEnabled,
+                                          allowsSynthetic: { false }, now: now)
+        if case .human = verdict { return true }
+        return false
+    }
+
+    /// Load: a person's click or key in the policy sheet's own window (a SwiftUI button has no view of its
+    /// own, so the window's content view stands for it, as in `DeviceWindowGesture`).
+    static func permitsLoad(event: NSEvent?, window: NSWindow?,
+                            voiceOverEnabled: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled },
+                            now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> Bool {
+        guard let view = window?.contentView else { return false }
+        let verdict = HumanGesture.permit(event, control: view, voiceOverEnabled: voiceOverEnabled,
+                                          allowsSynthetic: { false }, now: now)
+        if case .human = verdict { return true }
+        return false
+    }
+}
+
 /// The single app-wide owner of the database-tunnel confirm sheet.
 ///
 /// - An `env_tunnel_confirm_request` becomes an `EnvTunnelConfirmSheet` on the key window (the main
@@ -114,19 +149,23 @@ final class TunnelConfirmPresenter {
 ///
 /// - **Deny** is the default button (`keyEquivalent = "\r"`), so Return denies, and Escape denies too
 ///   (`cancelOperation`). Closing the window without an answer is a Deny.
-/// - **Open** has no key equivalent. It is off for the first second on screen (and a second after each time
-///   the window becomes key) and while the window is not key (`EnvAccessStore.canOpen`, which `open` checks
-///   again). Deny, not Open, has the keyboard focus when the sheet appears. Open is a key view whatever the Keyboard
-///   navigation setting is, so Tab reaches it and Space presses it. Its action asks
-///   `TerminalInputGuard.allowsControl` first: a synthesized click, a marked key or an Accessibility press
-///   does nothing and leaves the sheet up.
+/// - **Open** has no key equivalent and is mouse-only: it never takes the keyboard focus (Tab skips it,
+///   so Space cannot press it) and its action refuses a key event. Every prompt here is production, a
+///   staging write, or a staging read through a user that may write, so this holds for all of them. The
+///   stricter of the two choices on purpose: restarting the delay when Open gains focus would still let
+///   an agent that brought the app forward turn the person's Tab-then-Space into an Open a second later.
+///   Open is off for the first second on screen (and a second after each time the window becomes key) and
+///   while the window is not key (`EnvAccessStore.canOpen`, which `open` checks again). Its action asks
+///   `EnvAccessGesture.permitsOpen` first: a synthesized click (even in a QA build), a key press or an
+///   Accessibility press with VoiceOver off does nothing and leaves the sheet up.
 /// - `closeWithoutAnswering` (the daemon resolved the request) sends nothing.
 final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
 
-    /// Open is reachable with Tab whatever "Keyboard navigation" says. It is still never the default button.
-    private final class OpenButton: NSButton {
-        override var canBecomeKeyView: Bool { true }
-        override var acceptsFirstResponder: Bool { true }
+    /// Mouse-only: never a key view or first responder, whatever "Keyboard navigation" says, so no typing
+    /// can reach it. Never the default button either.
+    final class OpenButton: NSButton {
+        override var canBecomeKeyView: Bool { false }
+        override var acceptsFirstResponder: Bool { false }
     }
 
     /// Deny takes the keyboard focus when the sheet appears, whatever the Keyboard navigation setting is,
@@ -242,18 +281,7 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
 
         var rows: [NSView] = [titleLabel]
         for row in model.rows {
-            let text = NSMutableAttributedString(string: row.label + ": ", attributes: [
-                .font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor])
-            text.append(NSAttributedString(string: row.value, attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: tint]))
-            let label = NSTextField(labelWithAttributedString: text)
-            label.lineBreakMode = .byWordWrapping
-            label.preferredMaxLayoutWidth = textWidth
-            label.maximumNumberOfLines = 0
-            label.isSelectable = false
-            label.setAccessibilityIdentifier("env-tunnel-row-\(row.label)")
-            label.setAccessibilityLabel(row.text)
-            rows.append(label)
+            rows.append(rowView(row, tint: tint, width: textWidth))
         }
 
         let footer = NSTextField(wrappingLabelWithString: model.footer)
@@ -309,6 +337,47 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
         window?.fitContent(toWidth: Self.contentWidth)
     }
 
+    /// "Label: value" on one line. The value is a single-line field that truncates with an ellipsis and
+    /// never wraps, so no label the daemon or an agent chose can spill into the rows below and pass for
+    /// one of them. "Asked by" (a name an agent can set) also sits in a bordered box of its own.
+    private func rowView(_ row: EnvTunnelSheetRow, tint: NSColor, width: CGFloat) -> NSView {
+        let label = NSTextField(labelWithString: row.label + ":")
+        label.font = .systemFont(ofSize: 13)
+        label.textColor = .secondaryLabelColor
+        label.isSelectable = false
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        let value = NSTextField(labelWithString: row.value)
+        value.font = .systemFont(ofSize: 13, weight: .semibold)
+        value.textColor = tint
+        value.isSelectable = false
+        value.usesSingleLineMode = true
+        value.maximumNumberOfLines = 1
+        value.lineBreakMode = .byTruncatingTail
+        value.cell?.wraps = false
+        value.cell?.truncatesLastVisibleLine = true
+        value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        value.setAccessibilityIdentifier("env-tunnel-row-\(row.label)")
+        if row.label == "Asked by" {
+            value.isBordered = true
+            value.drawsBackground = true
+            value.backgroundColor = NSColor.white.withAlphaComponent(0.08)
+            value.setAccessibilityIdentifier("env-tunnel-asked-by")
+        }
+
+        let line = NSStackView(views: [label, value])
+        line.orientation = .horizontal
+        line.alignment = .firstBaseline
+        line.spacing = 4
+        line.translatesAutoresizingMaskIntoConstraints = false
+        line.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true
+        line.setAccessibilityElement(true)
+        line.setAccessibilityRole(.staticText)
+        line.setAccessibilityLabel(row.text)
+        return line
+    }
+
     private func configureButtons(model: EnvTunnelSheetModel) {
         denyButton.title = model.denyTitle
         denyButton.bezelStyle = .rounded
@@ -319,6 +388,7 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
 
         openButton.title = model.openTitle
         openButton.bezelStyle = .rounded
+        openButton.refusesFirstResponder = true
         openButton.target = self
         openButton.action = #selector(openTapped(_:))
         openButton.setAccessibilityIdentifier("env-tunnel-open")
@@ -331,9 +401,9 @@ final class EnvTunnelConfirmSheet: NSWindowController, NSWindowDelegate {
         finish(approve: false)
     }
 
-    /// The only thing that can open a database tunnel from this sheet: a person's click, or Tab then Space.
+    /// The only thing that can open a database tunnel from this sheet: a person's click.
     @objc private func openTapped(_ sender: NSButton) {
-        guard TerminalInputGuard.allowsControl(event: NSApp.currentEvent, control: sender) else {
+        guard EnvAccessGesture.permitsOpen(event: NSApp.currentEvent, control: sender) else {
             envLog.notice("open refused: not a human gesture (request \(self.requestId, privacy: .public))")
             return
         }
