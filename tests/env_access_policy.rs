@@ -1802,3 +1802,758 @@ fn asking_the_daemon_for_a_tunnel_is_allowed() {
         assert_eq!(verdict(command), GuardVerdict::Allow, "{command}");
     }
 }
+
+// ── what a reload would change (policy::diff) ────────────────────────────────
+
+/// `policy::diff` says what loading a candidate over the loaded policy changes:
+/// per entry added / removed / changed (and which facet) / unchanged, plus the
+/// top-level settings that moved. These tests build two policies from small
+/// placeholder documents and read only the diff's public fields.
+mod policy_diff {
+    use nostromo::env_access::policy::{
+        self, diff, EntryChange, LauncherAspect, LauncherDiff, Policy, PolicyDiff, PolicySetting,
+        TunnelAspect, TunnelDiff,
+    };
+
+    #[derive(Clone)]
+    struct T {
+        id: String,
+        class: String,
+        access: String,
+        label: String,
+        ro: bool,
+        start_url: String,
+        sso_region: String,
+        session: String,
+        account: String,
+        role: String,
+        region: String,
+        target: String,
+        host: String,
+        port: u16,
+        ttl: Option<u64>,
+    }
+
+    impl T {
+        fn staging(id: &str) -> Self {
+            Self {
+                id: id.into(),
+                class: "staging".into(),
+                access: "read".into(),
+                label: "portal database".into(),
+                ro: true,
+                start_url: "https://example.awsapps.com/start".into(),
+                sso_region: "us-east-2".into(),
+                session: "example".into(),
+                account: "000000000000".into(),
+                role: "example-readonly".into(),
+                region: "us-east-2".into(),
+                target: "i-00000000000000000".into(),
+                host: "db.example.internal".into(),
+                port: 3306,
+                ttl: None,
+            }
+        }
+
+        fn production(id: &str) -> Self {
+            Self {
+                class: "production".into(),
+                account: "000000000001".into(),
+                role: "example-prod-readonly".into(),
+                target: "i-00000000000000001".into(),
+                host: "db-prod.example.internal".into(),
+                ..Self::staging(id)
+            }
+        }
+
+        fn render(&self) -> String {
+            let ttl = self
+                .ttl
+                .map(|t| format!("ttl_secs = {t}\n"))
+                .unwrap_or_default();
+            format!(
+                "\n[[tunnel]]\nid = \"{}\"\nclass = \"{}\"\naccess = \"{}\"\nhost_class = \"{}\"\n\
+                 read_only_db_user = {}\nsso_start_url = \"{}\"\nsso_region = \"{}\"\n\
+                 sso_session = \"{}\"\naccount_id = \"{}\"\nrole_name = \"{}\"\nregion = \"{}\"\n\
+                 target = \"{}\"\nremote_host = \"{}\"\nremote_port = {}\n{ttl}",
+                self.id,
+                self.class,
+                self.access,
+                self.label,
+                self.ro,
+                self.start_url,
+                self.sso_region,
+                self.session,
+                self.account,
+                self.role,
+                self.region,
+                self.target,
+                self.host,
+                self.port
+            )
+        }
+    }
+
+    #[derive(Clone)]
+    struct L {
+        name: String,
+        path: String,
+        sha: String,
+        tunnels: Vec<String>,
+    }
+
+    impl L {
+        fn new(name: &str, sha_digit: char, tunnels: &[&str]) -> Self {
+            Self {
+                name: name.into(),
+                path: format!("/abs/path/{name}.sh"),
+                sha: sha_digit.to_string().repeat(64),
+                tunnels: tunnels.iter().map(|t| (*t).to_owned()).collect(),
+            }
+        }
+
+        fn render(&self) -> String {
+            let list = self
+                .tunnels
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "\n[[launcher]]\nname = \"{}\"\npath = \"{}\"\nsha256 = \"{}\"\ntunnels = [{list}]\n",
+                self.name, self.path, self.sha
+            )
+        }
+    }
+
+    #[derive(Clone)]
+    struct Doc {
+        watcher: String,
+        forbidden: Vec<String>,
+        ports: (u16, u16),
+        tunnels: Vec<T>,
+        launchers: Vec<L>,
+    }
+
+    impl Doc {
+        fn render(&self) -> String {
+            let forbidden = self
+                .forbidden
+                .iter()
+                .map(|r| format!("\"{r}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut text = format!(
+                "version = 1\nforbidden_roles = [{forbidden}]\nwatcher = \"{}\"\n",
+                self.watcher
+            );
+            for t in &self.tunnels {
+                text.push_str(&t.render());
+            }
+            for l in &self.launchers {
+                text.push_str(&l.render());
+            }
+            text.push_str(&format!(
+                "\n[ports]\nfirst = {}\nlast = {}\n",
+                self.ports.0, self.ports.1
+            ));
+            text
+        }
+
+        fn policy(&self) -> Policy {
+            policy::parse(&self.render()).unwrap_or_else(|e| {
+                panic!("the test document is invalid ({e:?}):\n{}", self.render())
+            })
+        }
+
+        fn tunnel(&mut self, id: &str) -> &mut T {
+            self.tunnels.iter_mut().find(|t| t.id == id).unwrap()
+        }
+
+        fn launcher(&mut self, name: &str) -> &mut L {
+            self.launchers.iter_mut().find(|l| l.name == name).unwrap()
+        }
+    }
+
+    /// Two staging tunnels (one read through a read-only user, one write), one
+    /// production read, and two launchers.
+    fn base() -> Doc {
+        let mut write = T::staging("staging-b");
+        write.access = "write".into();
+        write.ro = false;
+        write.ttl = Some(1800);
+        Doc {
+            watcher: "enforce".into(),
+            forbidden: vec!["example-admin-role".into()],
+            ports: (21000, 21009),
+            tunnels: vec![
+                T::staging("staging-a"),
+                write,
+                T::production("production-a"),
+            ],
+            launchers: vec![
+                L::new("launcher-one", '0', &["staging-a", "staging-b"]),
+                L::new("launcher-two", '1', &["staging-a"]),
+            ],
+        }
+    }
+
+    /// Whatever the case, a Changed entry names its facets, an Unchanged one
+    /// names none, and facets are sorted and never repeated.
+    fn check_shape(d: &PolicyDiff) {
+        for t in &d.tunnels {
+            assert!(
+                t.aspects.windows(2).all(|w| w[0] < w[1]),
+                "tunnel {} aspects not sorted/unique: {:?}",
+                t.id,
+                t.aspects
+            );
+            match t.change {
+                EntryChange::Changed => {
+                    assert!(!t.aspects.is_empty(), "{} Changed with no aspect", t.id)
+                }
+                EntryChange::Unchanged => assert!(
+                    t.aspects.is_empty(),
+                    "{} Unchanged with {:?}",
+                    t.id,
+                    t.aspects
+                ),
+                EntryChange::Added => {}
+                EntryChange::Removed => panic!("{} is in `tunnels` as Removed", t.id),
+            }
+        }
+        for l in &d.launchers {
+            assert!(
+                l.aspects.windows(2).all(|w| w[0] < w[1]),
+                "launcher {} aspects not sorted/unique: {:?}",
+                l.name,
+                l.aspects
+            );
+            match l.change {
+                EntryChange::Changed => {
+                    assert!(!l.aspects.is_empty(), "{} Changed with no aspect", l.name)
+                }
+                EntryChange::Unchanged => assert!(
+                    l.aspects.is_empty(),
+                    "{} Unchanged with {:?}",
+                    l.name,
+                    l.aspects
+                ),
+                EntryChange::Added => {}
+                EntryChange::Removed => panic!("{} is in `launchers` as Removed", l.name),
+            }
+        }
+    }
+
+    fn between(current: &Doc, candidate: &Doc) -> PolicyDiff {
+        let d = diff(Some(&current.policy()), Some(&candidate.policy()));
+        check_shape(&d);
+        d
+    }
+
+    /// The base policy loaded, then `edit` applied to a copy of it.
+    fn edited(edit: impl FnOnce(&mut Doc)) -> PolicyDiff {
+        let current = base();
+        let mut candidate = base();
+        edit(&mut candidate);
+        between(&current, &candidate)
+    }
+
+    fn t<'a>(d: &'a PolicyDiff, id: &str) -> &'a TunnelDiff {
+        d.tunnels
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("no tunnel {id} in the diff"))
+    }
+
+    fn l<'a>(d: &'a PolicyDiff, name: &str) -> &'a LauncherDiff {
+        d.launchers
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("no launcher {name} in the diff"))
+    }
+
+    /// Exactly `expected` tunnels are Changed (with those aspects); every other
+    /// tunnel is Unchanged; nothing was removed.
+    fn assert_tunnels(d: &PolicyDiff, expected: &[(&str, Vec<TunnelAspect>)]) {
+        for entry in &d.tunnels {
+            match expected.iter().find(|(id, _)| *id == entry.id) {
+                Some((_, aspects)) => {
+                    assert_eq!(entry.change, EntryChange::Changed, "{}", entry.id);
+                    assert_eq!(&entry.aspects, aspects, "{}", entry.id);
+                }
+                None => assert_eq!(entry.change, EntryChange::Unchanged, "{}", entry.id),
+            }
+        }
+        assert!(d.removed_tunnels.is_empty());
+    }
+
+    fn assert_launchers(d: &PolicyDiff, expected: &[(&str, Vec<LauncherAspect>)]) {
+        for entry in &d.launchers {
+            match expected.iter().find(|(n, _)| *n == entry.name) {
+                Some((_, aspects)) => {
+                    assert_eq!(entry.change, EntryChange::Changed, "{}", entry.name);
+                    assert_eq!(&entry.aspects, aspects, "{}", entry.name);
+                }
+                None => assert_eq!(entry.change, EntryChange::Unchanged, "{}", entry.name),
+            }
+        }
+        assert!(d.removed_launchers.is_empty());
+    }
+
+    fn assert_everything_unchanged(d: &PolicyDiff) {
+        assert_tunnels(d, &[]);
+        assert_launchers(d, &[]);
+        assert!(d.settings.is_empty(), "settings moved: {:?}", d.settings);
+    }
+
+    fn ids(d: &PolicyDiff) -> Vec<&str> {
+        d.tunnels.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    // ── first load, and a file that is not loadable ──────────────────────────
+
+    #[test]
+    fn with_no_policy_loaded_every_candidate_entry_is_added_and_no_setting_is_reported() {
+        let cand = base().policy();
+        let d = diff(None, Some(&cand));
+        assert_eq!(ids(&d), ["staging-a", "staging-b", "production-a"]);
+        assert!(d.tunnels.iter().all(|t| t.change == EntryChange::Added));
+        assert_eq!(
+            d.launchers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            ["launcher-one", "launcher-two"]
+        );
+        assert!(d.launchers.iter().all(|l| l.change == EntryChange::Added));
+        assert!(d.removed_tunnels.is_empty() && d.removed_launchers.is_empty());
+        assert!(
+            d.settings.is_empty(),
+            "there is nothing to compare settings with"
+        );
+    }
+
+    #[test]
+    fn with_no_candidate_every_loaded_entry_is_listed_as_removed_in_loaded_order() {
+        let cur = base().policy();
+        let d = diff(Some(&cur), None);
+        assert!(d.tunnels.is_empty() && d.launchers.is_empty());
+        assert_eq!(
+            d.removed_tunnels,
+            ["staging-a", "staging-b", "production-a"]
+        );
+        assert_eq!(d.removed_launchers, ["launcher-one", "launcher-two"]);
+        assert!(d.settings.is_empty());
+    }
+
+    #[test]
+    fn nothing_loaded_and_no_candidate_is_an_empty_diff() {
+        let d = diff(None, None);
+        assert!(d.tunnels.is_empty() && d.launchers.is_empty());
+        assert!(d.removed_tunnels.is_empty() && d.removed_launchers.is_empty());
+        assert!(d.settings.is_empty());
+    }
+
+    #[test]
+    fn the_same_policy_over_itself_changes_nothing() {
+        let d = edited(|_| {});
+        assert_eq!(ids(&d), ["staging-a", "staging-b", "production-a"]);
+        assert_everything_unchanged(&d);
+    }
+
+    // ── (a) a launcher is granted (or loses) a tunnel ────────────────────────
+
+    #[test]
+    fn granting_a_launcher_another_tunnel_changes_the_launcher_and_that_tunnel() {
+        let d = edited(|c| c.launcher("launcher-two").tunnels.push("staging-b".into()));
+        assert_launchers(&d, &[("launcher-two", vec![LauncherAspect::Tunnels])]);
+        assert_tunnels(&d, &[("staging-b", vec![TunnelAspect::LauncherSet])]);
+        assert!(d.settings.is_empty());
+    }
+
+    #[test]
+    fn granting_a_launcher_a_production_tunnel_is_visible_on_the_tunnel() {
+        let d = edited(|c| {
+            c.launcher("launcher-one")
+                .tunnels
+                .push("production-a".into())
+        });
+        assert_launchers(&d, &[("launcher-one", vec![LauncherAspect::Tunnels])]);
+        assert_tunnels(&d, &[("production-a", vec![TunnelAspect::LauncherSet])]);
+    }
+
+    #[test]
+    fn taking_a_tunnel_away_from_a_launcher_changes_both_just_the_same() {
+        let d = edited(|c| {
+            c.launcher("launcher-one")
+                .tunnels
+                .retain(|t| t != "staging-b")
+        });
+        assert_launchers(&d, &[("launcher-one", vec![LauncherAspect::Tunnels])]);
+        assert_tunnels(&d, &[("staging-b", vec![TunnelAspect::LauncherSet])]);
+    }
+
+    #[test]
+    fn a_launcher_whose_script_path_or_pin_changed_reports_its_script_not_its_tunnels() {
+        let d = edited(|c| c.launcher("launcher-one").sha = "a".repeat(64));
+        assert_launchers(&d, &[("launcher-one", vec![LauncherAspect::Script])]);
+        assert_tunnels(&d, &[]);
+
+        let d = edited(|c| c.launcher("launcher-two").path = "/abs/path/moved.sh".into());
+        assert_launchers(&d, &[("launcher-two", vec![LauncherAspect::Script])]);
+
+        let d = edited(|c| {
+            let one = c.launcher("launcher-one");
+            one.path = "/abs/path/moved.sh".into();
+            one.sha = "b".repeat(64);
+        });
+        assert_launchers(&d, &[("launcher-one", vec![LauncherAspect::Script])]);
+    }
+
+    #[test]
+    fn a_launcher_changed_in_script_and_tunnels_lists_script_first() {
+        let d = edited(|c| {
+            let two = c.launcher("launcher-two");
+            two.sha = "c".repeat(64);
+            two.tunnels.push("production-a".into());
+        });
+        assert_eq!(
+            l(&d, "launcher-two").aspects,
+            [LauncherAspect::Script, LauncherAspect::Tunnels]
+        );
+    }
+
+    // ── (b) read_only_db_user ────────────────────────────────────────────────
+
+    #[test]
+    fn flipping_read_only_db_user_on_a_staging_read_tunnel_is_a_change_to_just_that() {
+        let d = edited(|c| c.tunnel("staging-a").ro = false);
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::ReadOnlyDbUser])]);
+        assert_launchers(&d, &[]);
+    }
+
+    #[test]
+    fn flipping_read_only_db_user_on_a_staging_write_tunnel_is_a_change_to_just_that() {
+        let d = edited(|c| c.tunnel("staging-b").ro = true);
+        assert_tunnels(&d, &[("staging-b", vec![TunnelAspect::ReadOnlyDbUser])]);
+    }
+
+    // ── (c) where a tunnel connects ──────────────────────────────────────────
+
+    #[test]
+    fn repointing_a_tunnel_at_another_account_role_bastion_host_or_port_is_a_target_change() {
+        for field in [
+            "sso_start_url",
+            "sso_region",
+            "sso_session",
+            "account_id",
+            "role_name",
+            "region",
+            "target",
+            "remote_host",
+            "remote_port",
+        ] {
+            let d = edited(|c| repoint(c.tunnel("staging-a"), field));
+            assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Target])]);
+            assert!(d.settings.is_empty(), "{field}");
+            assert_launchers(&d, &[]);
+        }
+    }
+
+    /// Move `field` of `t` somewhere else (and nothing more).
+    fn repoint(t: &mut T, field: &str) {
+        match field {
+            "sso_start_url" => t.start_url = "https://example-other.awsapps.com/start".into(),
+            "sso_region" => t.sso_region = "us-west-2".into(),
+            "sso_session" => t.session = "example-other".into(),
+            "account_id" => t.account = "000000000002".into(),
+            "role_name" => t.role = "example-other-role".into(),
+            "region" => t.region = "us-west-2".into(),
+            "target" => t.target = "i-00000000000000002".into(),
+            "remote_host" => t.host = "db-other.example.internal".into(),
+            "remote_port" => t.port = 5432,
+            other => panic!("no such field {other}"),
+        }
+    }
+
+    #[test]
+    fn repointing_a_production_tunnel_is_a_target_change_too() {
+        let d = edited(|c| c.tunnel("production-a").account = "000000000003".into());
+        assert_tunnels(&d, &[("production-a", vec![TunnelAspect::Target])]);
+    }
+
+    #[test]
+    fn several_target_fields_changed_at_once_name_the_target_once() {
+        let d = edited(|c| {
+            let t = c.tunnel("staging-a");
+            t.account = "000000000002".into();
+            t.role = "example-other-role".into();
+            t.host = "db-other.example.internal".into();
+        });
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Target])]);
+    }
+
+    // ── the other facets of a tunnel ─────────────────────────────────────────
+
+    #[test]
+    fn changing_a_tunnels_environment_class_is_a_class_change() {
+        // Explicit, equal TTLs, so the class change does not also move the
+        // effective TTL (the defaults differ by class).
+        let current = {
+            let mut b = base();
+            b.tunnel("staging-a").ttl = Some(600);
+            b
+        };
+        let mut candidate = current.clone();
+        candidate.tunnel("staging-a").class = "production".into();
+        let d = between(&current, &candidate);
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Class])]);
+    }
+
+    #[test]
+    fn a_class_change_that_moves_the_default_ttl_reports_the_ttl_too_in_enum_order() {
+        let d = edited(|c| c.tunnel("staging-a").class = "production".into());
+        assert_tunnels(
+            &d,
+            &[("staging-a", vec![TunnelAspect::Class, TunnelAspect::Ttl])],
+        );
+    }
+
+    #[test]
+    fn changing_read_to_write_is_an_access_change() {
+        let d = edited(|c| c.tunnel("staging-a").access = "write".into());
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Access])]);
+    }
+
+    #[test]
+    fn changing_a_tunnels_time_limit_is_a_ttl_change() {
+        let d = edited(|c| c.tunnel("staging-a").ttl = Some(1200));
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Ttl])]);
+        let d = edited(|c| c.tunnel("staging-b").ttl = Some(900));
+        assert_tunnels(&d, &[("staging-b", vec![TunnelAspect::Ttl])]);
+        let d = edited(|c| c.tunnel("production-a").ttl = Some(600));
+        assert_tunnels(&d, &[("production-a", vec![TunnelAspect::Ttl])]);
+    }
+
+    #[test]
+    fn spelling_out_the_class_default_time_limit_changes_nothing() {
+        let d = edited(|c| c.tunnel("staging-a").ttl = Some(policy::STAGING_DEFAULT_TTL_SECS));
+        assert_everything_unchanged(&d);
+        let d =
+            edited(|c| c.tunnel("production-a").ttl = Some(policy::PRODUCTION_DEFAULT_TTL_SECS));
+        assert_everything_unchanged(&d);
+        // And dropping an explicit default is just as quiet.
+        let mut current = base();
+        current.tunnel("staging-a").ttl = Some(policy::STAGING_DEFAULT_TTL_SECS);
+        let d = between(&current, &base());
+        assert_everything_unchanged(&d);
+    }
+
+    #[test]
+    fn relabelling_a_tunnel_is_a_label_change() {
+        let d = edited(|c| c.tunnel("staging-a").label = "reports database".into());
+        assert_tunnels(&d, &[("staging-a", vec![TunnelAspect::Label])]);
+    }
+
+    #[test]
+    fn a_tunnel_changed_in_many_ways_lists_each_facet_once_in_a_fixed_order() {
+        let d = edited(|c| {
+            // staging-b: write, no read-only user, ttl 1800, in launcher-one.
+            let t = c.tunnel("staging-b");
+            t.label = "reports database".into();
+            t.ttl = Some(600);
+            t.account = "000000000002".into();
+            t.host = "db-other.example.internal".into(); // a second target field
+            t.ro = true;
+            t.access = "read".into();
+            c.launcher("launcher-one")
+                .tunnels
+                .retain(|id| id != "staging-b");
+        });
+        assert_eq!(
+            t(&d, "staging-b").aspects,
+            [
+                TunnelAspect::Access,
+                TunnelAspect::ReadOnlyDbUser,
+                TunnelAspect::Target,
+                TunnelAspect::Ttl,
+                TunnelAspect::LauncherSet,
+                TunnelAspect::Label,
+            ]
+        );
+        assert_eq!(t(&d, "staging-b").change, EntryChange::Changed);
+    }
+
+    // ── (d) settings ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn switching_the_watcher_from_enforce_to_observe_is_a_watcher_setting_change_only() {
+        let d = edited(|c| c.watcher = "observe".into());
+        assert_eq!(d.settings, [PolicySetting::Watcher]);
+        assert_tunnels(&d, &[]);
+        assert_launchers(&d, &[]);
+    }
+
+    #[test]
+    fn switching_the_watcher_back_to_enforce_is_reported_too() {
+        let mut current = base();
+        current.watcher = "observe".into();
+        let d = between(&current, &base());
+        assert_eq!(d.settings, [PolicySetting::Watcher]);
+    }
+
+    #[test]
+    fn adding_or_removing_a_forbidden_role_is_a_forbidden_roles_change() {
+        let d = edited(|c| c.forbidden.push("example-other-admin".into()));
+        assert_eq!(d.settings, [PolicySetting::ForbiddenRoles]);
+        assert_tunnels(&d, &[]);
+        let d = edited(|c| c.forbidden.clear());
+        assert_eq!(d.settings, [PolicySetting::ForbiddenRoles]);
+    }
+
+    #[test]
+    fn forbidden_roles_are_compared_as_a_case_insensitive_set() {
+        let d = edited(|c| c.forbidden = vec!["EXAMPLE-Admin-Role".into()]);
+        assert!(
+            d.settings.is_empty(),
+            "only the case differs: {:?}",
+            d.settings
+        );
+        let d = edited(|c| {
+            c.forbidden = vec!["example-admin-role".into(), "Example-Admin-Role".into()]
+        });
+        assert!(
+            d.settings.is_empty(),
+            "a repeat adds nothing: {:?}",
+            d.settings
+        );
+
+        let mut current = base();
+        current.forbidden = vec!["example-a".into(), "example-b".into()];
+        let mut candidate = base();
+        candidate.forbidden = vec!["example-b".into(), "example-a".into()];
+        assert!(
+            between(&current, &candidate).settings.is_empty(),
+            "order is not a change"
+        );
+    }
+
+    #[test]
+    fn moving_the_local_port_range_is_a_ports_change() {
+        let d = edited(|c| c.ports = (22000, 22009));
+        assert_eq!(d.settings, [PolicySetting::Ports]);
+        let d = edited(|c| c.ports = (21000, 21019));
+        assert_eq!(d.settings, [PolicySetting::Ports]);
+        assert_tunnels(&d, &[]);
+    }
+
+    #[test]
+    fn several_settings_changed_at_once_come_in_a_fixed_order() {
+        let d = edited(|c| {
+            c.ports = (22000, 22009);
+            c.forbidden.clear();
+            c.watcher = "observe".into();
+        });
+        assert_eq!(
+            d.settings,
+            [
+                PolicySetting::Watcher,
+                PolicySetting::ForbiddenRoles,
+                PolicySetting::Ports
+            ]
+        );
+    }
+
+    // ── layout is not meaning ────────────────────────────────────────────────
+
+    #[test]
+    fn reordering_tunnels_launchers_and_a_launchers_tunnel_list_changes_nothing() {
+        let current = base();
+        let mut candidate = base();
+        candidate.tunnels.reverse();
+        candidate.launchers.reverse();
+        candidate.launcher("launcher-one").tunnels.reverse();
+        candidate.forbidden.reverse();
+        let d = between(&current, &candidate);
+        assert_everything_unchanged(&d);
+        assert_eq!(
+            ids(&d),
+            ["production-a", "staging-b", "staging-a"],
+            "entries come back in the candidate's order"
+        );
+        assert_eq!(
+            d.launchers
+                .iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>(),
+            ["launcher-two", "launcher-one"]
+        );
+    }
+
+    #[test]
+    fn whitespace_and_comment_only_edits_of_the_file_change_nothing() {
+        let current = base();
+        let noisy = current
+            .render()
+            .replace('\n', "\n\n# a comment about the next line\n")
+            .replace(" = ", "   =   ");
+        let candidate = policy::parse(&noisy).expect("the noisy text is still a valid policy");
+        let d = diff(Some(&current.policy()), Some(&candidate));
+        check_shape(&d);
+        assert_everything_unchanged(&d);
+    }
+
+    // ── added and removed entries ────────────────────────────────────────────
+
+    #[test]
+    fn a_new_tunnel_and_a_new_launcher_are_added_and_the_rest_is_unchanged() {
+        let d = edited(|c| {
+            c.tunnels.push(T::staging("staging-c"));
+            c.launchers
+                .push(L::new("launcher-three", '2', &["staging-c"]));
+        });
+        assert_eq!(
+            ids(&d),
+            ["staging-a", "staging-b", "production-a", "staging-c"]
+        );
+        assert_eq!(t(&d, "staging-c").change, EntryChange::Added);
+        assert_eq!(l(&d, "launcher-three").change, EntryChange::Added);
+        for id in ["staging-a", "staging-b", "production-a"] {
+            assert_eq!(t(&d, id).change, EntryChange::Unchanged, "{id}");
+        }
+        assert!(d.removed_tunnels.is_empty() && d.removed_launchers.is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_and_a_launcher_dropped_from_the_file_are_listed_as_removed() {
+        let d = edited(|c| {
+            c.tunnels.retain(|t| t.id != "staging-b");
+            c.launchers.retain(|l| l.name != "launcher-two");
+            c.launcher("launcher-one")
+                .tunnels
+                .retain(|t| t != "staging-b");
+        });
+        assert_eq!(ids(&d), ["staging-a", "production-a"]);
+        assert_eq!(d.removed_tunnels, ["staging-b"]);
+        assert_eq!(d.removed_launchers, ["launcher-two"]);
+        assert_eq!(l(&d, "launcher-one").change, EntryChange::Changed);
+        assert_eq!(l(&d, "launcher-one").aspects, [LauncherAspect::Tunnels]);
+        assert_eq!(
+            t(&d, "staging-a").aspects,
+            [TunnelAspect::LauncherSet],
+            "launcher-two no longer lists it"
+        );
+        assert_eq!(t(&d, "production-a").change, EntryChange::Unchanged);
+    }
+
+    #[test]
+    fn removed_entries_keep_the_loaded_policys_order() {
+        let d = edited(|c| {
+            c.launchers.clear();
+            c.tunnels.retain(|t| t.id == "staging-b");
+        });
+        assert_eq!(d.removed_tunnels, ["staging-a", "production-a"]);
+        assert_eq!(d.removed_launchers, ["launcher-one", "launcher-two"]);
+    }
+}

@@ -1145,6 +1145,7 @@
 		EA000000000000000000T002 /* EnvAccessStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F002 /* EnvAccessStore.swift */; };
 		EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F005 /* EnvAccessWireTests.swift */; };
 		EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F006 /* EnvAccessWordingTests.swift */; };
+		EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -1940,6 +1941,7 @@
 		EA000000000000000000F004 /* EnvPolicySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvPolicySheet.swift; sourceTree = "<group>"; };
 		EA000000000000000000F005 /* EnvAccessWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWireTests.swift; sourceTree = "<group>"; };
 		EA000000000000000000F006 /* EnvAccessWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWordingTests.swift; sourceTree = "<group>"; };
+		EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessSheetLayoutTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -2349,6 +2351,7 @@
 				TP000000000000000000F028 /* RemoteShellWireTests.swift */,
 				EA000000000000000000F005 /* EnvAccessWireTests.swift */,
 				EA000000000000000000F006 /* EnvAccessWordingTests.swift */,
+				EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */,
 				TP000000000000000000F029 /* ProjectDetectionTests.swift */,
 				TP000000000000000000F030 /* TerminalChromeModelTests.swift */,
 				TP000000000000000000F031 /* IdleCountdownModelTests.swift */,
@@ -3484,6 +3487,7 @@
 				TP000000000000000000T028 /* RemoteShellWireTests.swift in Sources */,
 				EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */,
 				EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */,
+				EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */,
 				TP000000000000000000T029 /* ProjectDetectionTests.swift in Sources */,
 				TP000000000000000000T030 /* TerminalChromeModelTests.swift in Sources */,
 				TP000000000000000000T031 /* IdleCountdownModelTests.swift in Sources */,

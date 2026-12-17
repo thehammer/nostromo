@@ -67,6 +67,7 @@ final class EnvAccessWireTests: XCTestCase {
             "server-env-tunnel-refused.json": { try self.checkRefused() },
             "server-env-tunnel-list.json": { try self.checkList() },
             "server-env-policy-preview.json": { try self.checkPreview() },
+            "server-env-policy-preview-first-load.json": { try self.checkFirstLoadPreview() },
             "server-env-policy-state.json": { try self.checkRejectedStateWithRefusal() },
             "server-env-policy-state-loaded.json": { try self.checkLoadedState() },
         ]
@@ -203,14 +204,104 @@ final class EnvAccessWireTests: XCTestCase {
         XCTAssertNil(p.reason)
         XCTAssertEqual(p.tunnels, [
             EnvPolicyPreviewTunnel(id: "staging-portal-read", envClass: "staging", access: "read",
-                                   hostClass: "portal database", ttlSecs: 3600),
+                                   hostClass: "portal database", ttlSecs: 3600,
+                                   readOnlyDbUser: true, change: "unchanged", changed: []),
+            EnvPolicyPreviewTunnel(id: "staging-portal-write", envClass: "staging", access: "write",
+                                   hostClass: "portal database", ttlSecs: 1800,
+                                   readOnlyDbUser: false, change: "changed",
+                                   changed: ["read_only_db_user", "target"]),
             EnvPolicyPreviewTunnel(id: "production-portal-read", envClass: "production", access: "read",
-                                   hostClass: "portal database", ttlSecs: 900),
+                                   hostClass: "portal database", ttlSecs: 900,
+                                   readOnlyDbUser: true, change: "added", changed: []),
         ])
         XCTAssertEqual(p.launchers, [
             EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["staging-portal-read", "production-portal-read"],
-                                     hashChanged: true),
+                                     hashChanged: true, change: "changed", changed: ["tunnels"]),
         ])
+        XCTAssertEqual(p.current, "loaded")
+        XCTAssertTrue(p.showsChanges)
+        XCTAssertEqual(p.removedTunnels, [
+            EnvPolicyPreviewTunnel(id: "staging-reports-read", envClass: "staging", access: "read",
+                                   hostClass: "reports database", ttlSecs: 7200,
+                                   readOnlyDbUser: true, change: "removed", changed: []),
+        ])
+        XCTAssertEqual(p.removedLaunchers, [])
+        XCTAssertEqual(p.watcher, "observe")
+        XCTAssertEqual(p.settingsChanged, ["watcher"])
+    }
+
+    private func checkFirstLoadPreview() throws {
+        let p = try decode(EnvPolicyPreview.self, fixture: "server-env-policy-preview-first-load.json")
+        XCTAssertEqual(p.previewId, previewId)
+        XCTAssertEqual(p.state, "loaded")
+        XCTAssertEqual(p.current, "absent")
+        XCTAssertTrue(p.showsChanges, "a daemon that names its current state sends change marks")
+        XCTAssertEqual(p.tunnels, [
+            EnvPolicyPreviewTunnel(id: "staging-portal-read", envClass: "staging", access: "read",
+                                   hostClass: "portal database", ttlSecs: 3600,
+                                   readOnlyDbUser: true, change: "added", changed: []),
+            EnvPolicyPreviewTunnel(id: "production-portal-read", envClass: "production", access: "read",
+                                   hostClass: "portal database", ttlSecs: 900,
+                                   readOnlyDbUser: true, change: "added", changed: []),
+        ])
+        XCTAssertEqual(p.launchers, [
+            EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["staging-portal-read"], hashChanged: true,
+                                     change: "added", changed: []),
+        ])
+        XCTAssertEqual(p.removedTunnels, [])
+        XCTAssertEqual(p.removedLaunchers, [])
+        XCTAssertEqual(p.watcher, "enforce")
+        XCTAssertEqual(p.settingsChanged, [])
+    }
+
+    /// The keys an older daemon never sent.
+    private static let changeMarkKeys = ["current", "removed_tunnels", "removed_launchers", "watcher", "settings_changed"]
+
+    func testAPreviewFromADaemonThatSendsNoChangeMarksDecodesWithNoMarksAndSaysSo() throws {
+        var frame = try fixtureObject("server-env-policy-preview.json")
+        for key in Self.changeMarkKeys { frame.removeValue(forKey: key) }
+        frame["tunnels"] = (try XCTUnwrap(frame["tunnels"] as? [[String: Any]])).map { t -> [String: Any] in
+            var t = t
+            for key in ["read_only_db_user", "change", "changed"] { t.removeValue(forKey: key) }
+            return t
+        }
+        frame["launchers"] = (try XCTUnwrap(frame["launchers"] as? [[String: Any]])).map { l -> [String: Any] in
+            var l = l
+            for key in ["change", "changed"] { l.removeValue(forKey: key) }
+            return l
+        }
+        let p = try JSONDecoder().decode(EnvPolicyPreview.self, from: try data(frame))
+        XCTAssertNil(p.current)
+        XCTAssertFalse(p.showsChanges)
+        XCTAssertEqual(p.removedTunnels, [])
+        XCTAssertEqual(p.removedLaunchers, [])
+        XCTAssertNil(p.watcher)
+        XCTAssertEqual(p.settingsChanged, [])
+        XCTAssertEqual(p.tunnels.count, 3)
+        for t in p.tunnels {
+            XCTAssertNil(t.readOnlyDbUser, t.id)
+            XCTAssertNil(t.change, t.id)
+            XCTAssertEqual(t.changed, [], t.id)
+        }
+        XCTAssertNil(p.launchers[0].change)
+        XCTAssertEqual(p.launchers[0].changed, [])
+        XCTAssertTrue(p.launchers[0].hashChanged, "hash_changed keeps its meaning")
+    }
+
+    func testTheDaemonsNewChangeKeysAreAllOptionalWhenDecoding() throws {
+        // Dropping any one new key (alone) from a golden frame must not cost the frame.
+        for key in Self.changeMarkKeys {
+            var frame = try fixtureObject("server-env-policy-preview.json")
+            frame.removeValue(forKey: key)
+            XCTAssertNoThrow(try JSONDecoder().decode(EnvPolicyPreview.self, from: try data(frame)), key)
+        }
+        for key in ["read_only_db_user", "change", "changed"] {
+            var frame = try fixtureObject("server-env-policy-preview.json")
+            var tunnels = try XCTUnwrap(frame["tunnels"] as? [[String: Any]])
+            tunnels[1].removeValue(forKey: key)
+            frame["tunnels"] = tunnels
+            XCTAssertNoThrow(try JSONDecoder().decode(EnvPolicyPreview.self, from: try data(frame)), key)
+        }
     }
 
     private func checkRejectedStateWithRefusal() throws {
@@ -284,6 +375,9 @@ final class EnvAccessWireTests: XCTestCase {
         "request_id", "tunnel_id", "class", "access", "host_class", "launcher", "ttl_secs", "focus_tag",
         "expires_at", "outcome", "port", "code", "tunnels", "id", "name", "hash_changed", "preview_id",
         "state", "reason", "refused", "launchers", "kind", "action",
+        // the change marks of a policy preview
+        "read_only_db_user", "change", "changed", "current", "removed_tunnels", "removed_launchers",
+        "watcher", "settings_changed",
         // client frames
         "type", "approve",
     ]
@@ -355,6 +449,7 @@ final class EnvAccessWireTests: XCTestCase {
             ("refused", try decode(EnvTunnelRefused.self, fixture: "server-env-tunnel-refused.json")),
             ("list", try decode(EnvTunnelList.self, fixture: "server-env-tunnel-list.json")),
             ("preview", try decode(EnvPolicyPreview.self, fixture: "server-env-policy-preview.json")),
+            ("first-load preview", try decode(EnvPolicyPreview.self, fixture: "server-env-policy-preview-first-load.json")),
             ("state", try decode(EnvPolicyState.self, fixture: "server-env-policy-state.json")),
         ]
         for (owner, value) in decoded {
@@ -447,8 +542,10 @@ final class EnvAccessWireTests: XCTestCase {
         let message = try decodedMessage(fixture: "server-env-policy-preview.json")
         guard case .envPolicyPreview(let p) = message else { return XCTFail("decoded as \(message)") }
         XCTAssertEqual(p.previewId, previewId)
-        XCTAssertEqual(p.tunnels.count, 2)
+        XCTAssertEqual(p.tunnels.count, 3)
         XCTAssertEqual(p.launchers.count, 1)
+        XCTAssertEqual(p.current, "loaded")
+        XCTAssertEqual(p.settingsChanged, ["watcher"])
     }
 
     func testTheClientTurnsAPolicyStateFrameIntoAServerMessage() throws {

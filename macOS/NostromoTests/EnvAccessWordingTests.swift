@@ -204,14 +204,14 @@ final class EnvAccessWordingTests: XCTestCase {
         let production = request(envClass: "production", ttl: 900)
         let staging = request(envClass: "staging", access: "write", ttl: 1800)
         XCTAssertEqual(EnvAccessWording.toast(outcome: "approved", request: production),
-                       EnvAccessBanner(message: "Production database connection opened for 15 minutes", severity: .info))
+                       EnvAccessBanner(message: "Production database connection approved for 15 minutes", severity: .info))
         XCTAssertEqual(EnvAccessWording.toast(outcome: "denied", request: production),
                        EnvAccessBanner(message: "Production database connection denied", severity: .info))
         XCTAssertEqual(EnvAccessWording.toast(outcome: "timed_out", request: production),
                        EnvAccessBanner(message: "Production database connection timed out (no answer in 2 minutes)",
                                        severity: .warning))
         XCTAssertEqual(EnvAccessWording.toast(outcome: "approved", request: staging),
-                       EnvAccessBanner(message: "Staging database connection opened for 30 minutes", severity: .info))
+                       EnvAccessBanner(message: "Staging database connection approved for 30 minutes", severity: .info))
         XCTAssertEqual(EnvAccessWording.toast(outcome: "denied", request: staging),
                        EnvAccessBanner(message: "Staging database connection denied", severity: .info))
         XCTAssertEqual(EnvAccessWording.toast(outcome: "timed_out", request: staging),
@@ -305,12 +305,13 @@ final class EnvAccessWordingTests: XCTestCase {
         XCTAssertFalse(line.contains("godmode"))
     }
 
-    func testAPreviewLauncherLineFlagsAChangedScript() {
+    func testAPreviewLauncherLineListsTheTunnelsItCanOpenAndFlagsAChangedScriptFromAnOldDaemon() {
         XCTAssertEqual(EnvAccessWording.previewLauncherLine(
-            EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["a"], hashChanged: false)), "staging-db")
+            EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["a"], hashChanged: false)),
+                       "staging-db · can open: a")
         XCTAssertEqual(EnvAccessWording.previewLauncherLine(
-            EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["a"], hashChanged: true)),
-                       "staging-db · script changed")
+            EnvPolicyPreviewLauncher(name: "staging-db", tunnels: ["a", "b"], hashChanged: true)),
+                       "staging-db · can open: a, b · script changed")
     }
 
     func testThePreviewHeaderForEveryState() {
@@ -569,7 +570,7 @@ final class EnvAccessStoreTests: XCTestCase {
 
     func testTheDaemonsResolvedFrameClosesTheRequestAndGivesItsBanner() {
         let cases: [(String, EnvAccessBanner?)] = [
-            ("approved", EnvAccessBanner(message: "Production database connection opened for 15 minutes", severity: .info)),
+            ("approved", EnvAccessBanner(message: "Production database connection approved for 15 minutes", severity: .info)),
             ("denied", EnvAccessBanner(message: "Production database connection denied", severity: .info)),
             ("timed_out", EnvAccessBanner(message: "Production database connection timed out (no answer in 2 minutes)",
                                           severity: .warning)),
@@ -590,7 +591,7 @@ final class EnvAccessStoreTests: XCTestCase {
         let rig = Rig()
         _ = show(rig, request(envClass: "staging", access: "write", ttl: 1800))
         XCTAssertEqual(rig.store.resolve(EnvTunnelResolved(requestId: "req-1", outcome: "approved")),
-                       EnvAccessBanner(message: "Staging database connection opened for 30 minutes", severity: .info))
+                       EnvAccessBanner(message: "Staging database connection approved for 30 minutes", severity: .info))
     }
 
     func testResolvingARequestTheStoreNeverKnewGivesNoBannerAndDisturbsNothing() {
@@ -620,7 +621,7 @@ final class EnvAccessStoreTests: XCTestCase {
         opened.advance(2)
         XCTAssertTrue(opened.store.open(requestId: "req-1", windowIsKey: true))
         XCTAssertEqual(opened.store.resolve(EnvTunnelResolved(requestId: "req-1", outcome: "approved"))?.message,
-                       "Production database connection opened for 15 minutes")
+                       "Production database connection approved for 15 minutes")
 
         let denied = Rig()
         _ = show(denied)
@@ -1007,13 +1008,48 @@ final class EnvAccessSheetFitnessTests: XCTestCase {
         XCTAssertTrue(closing.contains("finish(approve: false)"), "closing the sheet is a Deny:\n\(closing)")
     }
 
-    func testOpenAsksTheInputGuardBeforeItCanApprove() throws {
+    func testOpenAsksTheEnvAccessGestureBeforeItCanApprove() throws {
         let code = try sheet()
         let tapped = try body(of: "@objc private func openTapped(_ sender: NSButton) {", in: code)
-        XCTAssertTrue(tapped.contains("TerminalInputGuard.allowsControl(event: NSApp.currentEvent, control: sender)"), tapped)
-        let guardAt = try XCTUnwrap(tapped.range(of: "allowsControl")?.lowerBound)
+        XCTAssertTrue(tapped.contains("EnvAccessGesture.permitsOpen(event: NSApp.currentEvent, control: sender)"), tapped)
+        XCTAssertFalse(tapped.contains("TerminalInputGuard"), "the terminal's guard lets a QA build's synthetic input through")
+        let guardAt = try XCTUnwrap(tapped.range(of: "permitsOpen")?.lowerBound)
         let approveAt = try XCTUnwrap(tapped.range(of: "finish(approve: true)")?.lowerBound)
         XCTAssertLessThan(guardAt, approveAt, "the gesture check comes before the approval")
+    }
+
+    func testTheGestureChecksNeverAllowSyntheticInputAndOpenRefusesAKey() throws {
+        let code = try sheet()
+        let gate = try XCTUnwrap(code.range(of: "enum EnvAccessGesture {"), "EnvAccessGesture is in the confirm sheet's file")
+        let rest = String(code[gate.upperBound...])
+        let open = try XCTUnwrap(rest.range(of: "static func permitsOpen("))
+        let load = try XCTUnwrap(rest.range(of: "static func permitsLoad("))
+        let openBody = String(rest[open.lowerBound..<(open.lowerBound < load.lowerBound ? load.lowerBound : rest.endIndex)])
+        let loadBody = String(rest[load.lowerBound..<(load.lowerBound < open.lowerBound ? open.lowerBound : rest.endIndex)])
+        XCTAssertTrue(openBody.contains("allowsSynthetic: { false }"), openBody)
+        XCTAssertTrue(loadBody.contains("allowsSynthetic: { false }"), loadBody)
+        XCTAssertTrue(openBody.contains(".keyDown"), "Open is mouse-only:\n\(openBody)")
+        XCTAssertTrue(loadBody.contains("contentView"), "Load's control is its window's content view:\n\(loadBody)")
+    }
+
+    func testOpenCanNeverBecomeAKeyViewOrTheFirstResponder() throws {
+        let code = try sheet()
+        let open = try XCTUnwrap(code.range(of: #"class OpenButton:\s*NSButton\s*\{"#, options: .regularExpression),
+                                 "OpenButton not found")
+        let cls = String(code[open.upperBound...].prefix(400))
+        XCTAssertNotNil(cls.range(of: #"canBecomeKeyView:\s*Bool\s*\{\s*false\s*\}"#, options: .regularExpression), cls)
+        XCTAssertNotNil(cls.range(of: #"acceptsFirstResponder:\s*Bool\s*\{\s*false\s*\}"#, options: .regularExpression), cls)
+        XCTAssertTrue(code.contains("openButton.refusesFirstResponder = true"))
+    }
+
+    func testTheRowValuesAreSingleLineTruncatingFieldsAndAskedByHasItsOwnStyle() throws {
+        let code = try sheet()
+        XCTAssertTrue(code.contains("maximumNumberOfLines = 1"), "a row value is one line")
+        XCTAssertTrue(code.contains(".byTruncatingTail"), "a long value ends in an ellipsis")
+        XCTAssertTrue(code.contains("usesSingleLineMode = true"))
+        XCTAssertFalse(code.contains(".byWordWrapping"), "no row wraps onto a line that could pass for another row")
+        XCTAssertTrue(code.contains(#"setAccessibilityIdentifier("env-tunnel-asked-by")"#),
+                      "the Asked by value is styled apart from the other rows")
     }
 
     func testApprovingGoesThroughTheStoresDelayAndKeyWindowCheck() throws {
@@ -1063,9 +1099,548 @@ final class EnvAccessSheetFitnessTests: XCTestCase {
         let code = try app("UI/EnvAccess/EnvPolicySheet.swift")
         let load = try XCTUnwrap(code.range(of: #"Button("Load") {"#))
         let tail = String(code[load.upperBound...].prefix(300))
-        XCTAssertTrue(tail.contains("guard case .human = gesture() else { return }"), tail)
-        XCTAssertTrue(tail.contains("model.load(previewId: preview.previewId)"), tail)
+        let gestureAt = try XCTUnwrap(tail.range(of: "gesture()")?.lowerBound, tail)
+        let loadAt = try XCTUnwrap(tail.range(of: "model.load(previewId: preview.previewId)")?.lowerBound, tail)
+        XCTAssertLessThan(gestureAt, loadAt, "the gesture is asked before anything is loaded:\n\(tail)")
+        XCTAssertTrue(code.contains("EnvAccessGesture.permitsLoad("), "the sheet's gesture is the env-access one")
+        XCTAssertFalse(code.contains("HumanGesture.permit"), "no direct HumanGesture call that could allow synthetic input")
+        XCTAssertFalse(code.contains("DeviceWindowGesture"))
         XCTAssertTrue(code.contains(#"Button("Keep Current") { model.keepCurrent() }.keyboardShortcut(.defaultAction)"#),
                       "Keep Current, not Load, is the default button")
+    }
+
+    /// Backstop for `EnvPolicySheetLayoutTests` (which measures the buttons): the preview list scrolls and
+    /// Load and Keep Current are not inside what scrolls.
+    func testThePreviewListScrollsAndLoadAndKeepCurrentAreOutsideIt() throws {
+        let code = try app("UI/EnvAccess/EnvPolicySheet.swift")
+        let start = try XCTUnwrap(code.range(of: "ScrollView {"), "the policy sheet scrolls its lists")
+        var depth = 1
+        var end = start.upperBound
+        while end < code.endIndex, depth > 0 {
+            if code[end] == "{" { depth += 1 } else if code[end] == "}" { depth -= 1 }
+            end = code.index(after: end)
+        }
+        let scrolled = String(code[start.upperBound..<end])
+        XCTAssertTrue(scrolled.contains("previewList"), "the preview list is what scrolls:\n\(scrolled)")
+        XCTAssertFalse(scrolled.contains(#"Button("Load")"#), "Load must not scroll away")
+        XCTAssertFalse(scrolled.contains(#"Button("Keep Current")"#), "Keep Current must not scroll away")
+        XCTAssertTrue(code.contains(#"Button("Load")"#) && code.contains(#"Button("Keep Current")"#))
+        let list = try body(of: "private func previewList(", in: code)
+        XCTAssertFalse(list.contains("Button("), "no button inside the list that scrolls")
+    }
+}
+
+// MARK: - The reload preview says what changed
+
+private func markedTunnel(id: String = "staging-portal-read", envClass: String = "staging", access: String = "read",
+                          hostClass: String = "portal database", ttl: Int = 3600, readOnlyDbUser: Bool? = nil,
+                          change: String? = nil, changed: [String] = []) -> EnvPolicyPreviewTunnel {
+    EnvPolicyPreviewTunnel(id: id, envClass: envClass, access: access, hostClass: hostClass, ttlSecs: ttl,
+                           readOnlyDbUser: readOnlyDbUser, change: change, changed: changed)
+}
+
+private func markedLauncher(name: String = "staging-db", tunnels: [String] = ["staging-portal-read"],
+                            hashChanged: Bool = false, change: String? = nil,
+                            changed: [String] = []) -> EnvPolicyPreviewLauncher {
+    EnvPolicyPreviewLauncher(name: name, tunnels: tunnels, hashChanged: hashChanged, change: change, changed: changed)
+}
+
+final class EnvAccessChangeWordingTests: XCTestCase {
+
+    private let unknown = "something this app does not know"
+
+    // MARK: Aspect words
+
+    func testEveryTunnelAspectHasItsOwnPlainWords() {
+        let expected: [(String, String)] = [
+            ("class", "environment"), ("access", "access"), ("read_only_db_user", "read-only user"),
+            ("target", "where it connects"), ("ttl", "time limit"),
+            ("launcher_set", "which launchers can open it"), ("label", "label"),
+        ]
+        for (aspect, words) in expected {
+            XCTAssertEqual(EnvAccessWording.tunnelAspectWords(aspect), words, aspect)
+        }
+        for aspect in ["", "future_aspect", "Target", "account_id"] {
+            XCTAssertEqual(EnvAccessWording.tunnelAspectWords(aspect), unknown, aspect)
+        }
+    }
+
+    func testEveryLauncherAspectHasItsOwnPlainWords() {
+        XCTAssertEqual(EnvAccessWording.launcherAspectWords("script"), "script")
+        XCTAssertEqual(EnvAccessWording.launcherAspectWords("tunnels"), "tunnels it can open")
+        for aspect in ["", "path", "sha256", "future_aspect"] {
+            XCTAssertEqual(EnvAccessWording.launcherAspectWords(aspect), unknown, aspect)
+        }
+    }
+
+    // MARK: Change lines
+
+    func testATunnelsChangeLineNamesWhatChangedInTheOrderTheDaemonSentIt() {
+        let t = { (change: String?, changed: [String]) in
+            EnvAccessWording.previewChangeLine(markedTunnel(change: change, changed: changed))
+        }
+        XCTAssertEqual(t("added", []), "Added")
+        XCTAssertEqual(t("removed", []), "Removed")
+        XCTAssertEqual(t("changed", ["target", "read_only_db_user"]), "Changed: where it connects, read-only user")
+        XCTAssertEqual(t("changed", ["read_only_db_user"]), "Changed: read-only user")
+        XCTAssertEqual(t("changed", ["launcher_set"]), "Changed: which launchers can open it")
+        XCTAssertEqual(t("changed", []), "Changed")
+        XCTAssertNil(t("unchanged", []))
+        XCTAssertNil(t(nil, []))
+    }
+
+    func testAChangeWordOrAspectTheAppDoesNotKnowIsShownAsAChangeItCannotName() {
+        let t = { (change: String?, changed: [String]) in
+            EnvAccessWording.previewChangeLine(markedTunnel(change: change, changed: changed))
+        }
+        XCTAssertEqual(t("teleported", []), "Changed: something this app does not know")
+        XCTAssertEqual(t("changed", ["target", "future_aspect"]), "Changed: where it connects, something this app does not know")
+    }
+
+    func testALaunchersChangeLineNamesWhatChanged() {
+        let l = { (change: String?, changed: [String]) in
+            EnvAccessWording.previewChangeLine(markedLauncher(change: change, changed: changed))
+        }
+        XCTAssertEqual(l("added", []), "Added")
+        XCTAssertEqual(l("removed", []), "Removed")
+        XCTAssertEqual(l("changed", ["tunnels"]), "Changed: tunnels it can open")
+        XCTAssertEqual(l("changed", ["script", "tunnels"]), "Changed: script, tunnels it can open")
+        XCTAssertEqual(l("changed", []), "Changed")
+        XCTAssertNil(l("unchanged", []))
+        XCTAssertNil(l(nil, []))
+        XCTAssertEqual(l("teleported", []), "Changed: something this app does not know")
+    }
+
+    // MARK: Warnings
+
+    private func warnings(_ envClass: String, _ access: String, ro: Bool? = nil, _ changed: [String],
+                          change: String? = "changed") -> [String] {
+        EnvAccessWording.previewWarnings(markedTunnel(envClass: envClass, access: access, readOnlyDbUser: ro,
+                                                      change: change, changed: changed))
+    }
+
+    func testRepointingATunnelWarnsInTheWordsOfItsKind() {
+        XCTAssertEqual(warnings("production", "read", ro: true, ["target"]),
+                       ["This changes where a production tunnel connects."])
+        XCTAssertEqual(warnings("staging", "write", ro: false, ["target"]),
+                       ["This changes where a staging write tunnel connects."])
+        XCTAssertEqual(warnings("staging", "read", ro: true, ["target"]),
+                       ["This changes where a staging tunnel connects."])
+    }
+
+    func testChangingATunnelsEnvironmentWarnsInTheDirectionItMoved() {
+        XCTAssertEqual(warnings("production", "read", ro: true, ["class"]), ["This makes a tunnel production."])
+        XCTAssertEqual(warnings("staging", "read", ro: true, ["class"]), ["This changes a production tunnel to staging."])
+    }
+
+    func testLettingAStagingTunnelWriteWarns() {
+        XCTAssertEqual(warnings("staging", "write", ro: false, ["access"]), ["This lets a staging tunnel write."])
+        XCTAssertEqual(warnings("staging", "read", ro: true, ["access"]), [], "narrowing to read is not a warning")
+    }
+
+    func testFlippingTheReadOnlyUserWarnsAccordingToWhatItNowMeans() {
+        XCTAssertEqual(warnings("staging", "read", ro: true, ["read_only_db_user"]),
+                       ["This lets a staging tunnel open without asking."])
+        XCTAssertEqual(warnings("staging", "read", ro: false, ["read_only_db_user"]), [],
+                       "a read tunnel that now asks each time is the safer way round")
+        XCTAssertEqual(warnings("production", "read", ro: true, ["read_only_db_user"]),
+                       ["This changes the read-only user of a production tunnel."])
+        XCTAssertEqual(warnings("staging", "write", ro: true, ["read_only_db_user"]),
+                       ["This changes the read-only user of a staging write tunnel."])
+        XCTAssertEqual(warnings("staging", "write", ro: false, ["read_only_db_user"]),
+                       ["This changes the read-only user of a staging write tunnel."])
+    }
+
+    func testSeveralWarningsComeInAFixedOrderWhateverOrderTheDaemonSentTheAspects() {
+        XCTAssertEqual(warnings("production", "read", ro: true, ["read_only_db_user", "class", "target"]),
+                       ["This changes where a production tunnel connects.",
+                        "This makes a tunnel production.",
+                        "This changes the read-only user of a production tunnel."])
+    }
+
+    func testChangesThatLoosenNothingHaveNoWarning() {
+        for aspect in ["ttl", "label", "launcher_set", "future_aspect"] {
+            XCTAssertEqual(warnings("production", "read", ro: true, [aspect]), [], aspect)
+        }
+    }
+
+    func testOnlyAChangedTunnelCarriesWarnings() {
+        let changes: [String?] = ["added", "removed", "unchanged", nil]
+        for change in changes {
+            XCTAssertEqual(warnings("production", "read", ro: true, ["target", "class"], change: change), [],
+                           "\(change ?? "nil")")
+        }
+    }
+
+    // MARK: Lines
+
+    func testAPreviewTunnelLineSaysWhetherOpeningItAsksWhenTheDaemonSaysWhetherItsUserIsReadOnly() {
+        XCTAssertEqual(EnvAccessWording.previewTunnelLine(markedTunnel(readOnlyDbUser: true)),
+                       "staging-portal-read · Staging · Read-only · portal database · 60 minutes · opens without asking")
+        XCTAssertEqual(EnvAccessWording.previewTunnelLine(markedTunnel(readOnlyDbUser: false)),
+                       "staging-portal-read · Staging · Read-only · portal database · 60 minutes · asks each time")
+        XCTAssertEqual(EnvAccessWording.previewTunnelLine(markedTunnel(id: "w", access: "write", ttl: 1800, readOnlyDbUser: true)),
+                       "w · Staging · Read and write · portal database · 30 minutes · asks each time",
+                       "a write tunnel always asks")
+        XCTAssertEqual(EnvAccessWording.previewTunnelLine(
+            markedTunnel(id: "p", envClass: "production", ttl: 900, readOnlyDbUser: true)),
+                       "p · Production · Read-only · portal database · 15 minutes · asks each time",
+                       "a production tunnel always asks")
+    }
+
+    func testAPreviewTunnelLineFromADaemonThatDoesNotSayAddsNothingAboutAsking() {
+        XCTAssertEqual(EnvAccessWording.previewTunnelLine(markedTunnel(readOnlyDbUser: nil)),
+                       "staging-portal-read · Staging · Read-only · portal database · 60 minutes")
+    }
+
+    func testAnIdOrLabelWithUnusualCharactersIsMarkedSoItCannotPassForAnother() {
+        XCTAssertEqual(EnvAccessWording.unusualCharactersMarker, " (unusual characters)")
+        XCTAssertEqual(EnvAccessWording.previewLabel("portal database"), "portal database")
+        // A Cyrillic "а" in an otherwise ordinary id, accents, a zero-width space and a tab.
+        for raw in ["st\u{0430}ging-portal-read", "port\u{00E9}", "portal\u{200B}database", "portal\tdatabase"] {
+            let shown = EnvAccessWording.previewLabel(raw)
+            XCTAssertTrue(shown.hasSuffix(EnvAccessWording.unusualCharactersMarker), "\(raw.debugDescription) -> \(shown)")
+        }
+        XCTAssertEqual(EnvAccessWording.previewLabel("portal\u{200B}database"),
+                       "portaldatabase (unusual characters)", "the hidden character is dropped and the label marked")
+        let line = EnvAccessWording.previewTunnelLine(markedTunnel(id: "st\u{0430}ging-portal-read", hostClass: "porta\u{200B}l"))
+        XCTAssertTrue(line.hasPrefix("st\u{0430}ging-portal-read (unusual characters) · Staging"), line)
+        XCTAssertTrue(line.contains("portal (unusual characters) · "), line)
+    }
+
+    func testAPreviewLauncherLineListsTheTunnelIdsItCanOpenInTheOrderSent() {
+        XCTAssertEqual(EnvAccessWording.previewLauncherLine(markedLauncher(tunnels: ["b", "a", "c"])),
+                       "staging-db · can open: b, a, c")
+        XCTAssertEqual(EnvAccessWording.previewLauncherLine(markedLauncher(tunnels: ["a"], change: "changed", changed: ["tunnels"])),
+                       "staging-db · can open: a")
+    }
+
+    func testAScriptChangedSuffixIsOnlyForADaemonThatSendsNoChangeMarks() {
+        XCTAssertEqual(EnvAccessWording.previewLauncherLine(markedLauncher(tunnels: ["a"], hashChanged: true)),
+                       "staging-db · can open: a · script changed")
+        XCTAssertEqual(EnvAccessWording.previewLauncherLine(markedLauncher(tunnels: ["a"], hashChanged: false)),
+                       "staging-db · can open: a")
+        // A newer daemon says it in the change line (`script`), not twice.
+        for change in ["changed", "added", "unchanged"] {
+            let line = EnvAccessWording.previewLauncherLine(markedLauncher(tunnels: ["a"], hashChanged: true, change: change))
+            XCTAssertFalse(line.contains("script changed"), "\(change): \(line)")
+        }
+    }
+
+    func testTheWatcherLineSaysWhatTheWatcherWillDo() {
+        XCTAssertEqual(EnvAccessWording.watcherLine("enforce"),
+                       "Watcher: stops AWS sessions an agent starts outside Nostromo")
+        XCTAssertEqual(EnvAccessWording.watcherLine("observe"),
+                       "Watcher: only reports AWS sessions started outside Nostromo, never stops them")
+        XCTAssertNil(EnvAccessWording.watcherLine(nil))
+        XCTAssertEqual(EnvAccessWording.watcherLine("pause"), "Watcher: a setting this app does not know")
+    }
+
+    func testEverySettingChangeHasItsOwnLine() {
+        XCTAssertEqual(EnvAccessWording.settingChangeLine("watcher"), "Changed: watcher")
+        XCTAssertEqual(EnvAccessWording.settingChangeLine("forbidden_roles"), "Changed: forbidden roles")
+        XCTAssertEqual(EnvAccessWording.settingChangeLine("ports"), "Changed: local port range")
+        XCTAssertEqual(EnvAccessWording.settingChangeLine("future_setting"), "Changed: a setting this app does not know")
+    }
+
+    func testOnlyASettingThatLoosensTheWatcherOrMovesTheRoleListWarns() {
+        XCTAssertEqual(EnvAccessWording.settingWarning("watcher", watcher: "observe"),
+                       "This lets AWS sessions an agent starts outside Nostromo keep running.")
+        XCTAssertNil(EnvAccessWording.settingWarning("watcher", watcher: "enforce"), "turning the watcher on is not a warning")
+        XCTAssertNil(EnvAccessWording.settingWarning("watcher", watcher: nil))
+        XCTAssertEqual(EnvAccessWording.settingWarning("forbidden_roles", watcher: "enforce"),
+                       "This changes which roles no tunnel may use.")
+        XCTAssertNil(EnvAccessWording.settingWarning("ports", watcher: "observe"))
+        XCTAssertNil(EnvAccessWording.settingWarning("future_setting", watcher: "observe"))
+    }
+
+    func testTheUnchangedSummaryCountsEntries() {
+        XCTAssertEqual(EnvAccessWording.unchangedSummary(1), "Unchanged: 1 entry")
+        XCTAssertEqual(EnvAccessWording.unchangedSummary(2), "Unchanged: 2 entries")
+        XCTAssertEqual(EnvAccessWording.unchangedSummary(14), "Unchanged: 14 entries")
+    }
+
+    func testTheNoticesSayExactlyWhatTheyAreFor() {
+        XCTAssertEqual(EnvAccessWording.noChangeMarksNotice,
+                       "This daemon can't say what changed. Below is everything in the file, not just the changes.")
+        XCTAssertEqual(EnvAccessWording.firstLoadNotice, "No policy is loaded now, so everything below is new.")
+    }
+
+    // MARK: Sections
+
+    func testADaemonThatSendsNoChangeMarksGetsTheWholeFileUnderANoticeAndNeverALookOfChanges() {
+        let p = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t1"), markedTunnel(id: "t2", envClass: "production", ttl: 900)],
+            launchers: [markedLauncher(name: "l1", tunnels: ["t1"], hashChanged: true)])
+        XCTAssertFalse(p.showsChanges)
+        let s = EnvAccessWording.previewSections(p)
+        XCTAssertEqual(s.notice, EnvAccessWording.noChangeMarksNotice)
+        XCTAssertEqual(s.changed.map(\.line), [
+            "t1 · Staging · Read-only · portal database · 60 minutes",
+            "t2 · Production · Read-only · portal database · 15 minutes",
+            "l1 · can open: t1 · script changed",
+        ], "every tunnel, then every launcher")
+        XCTAssertTrue(s.changed.allSatisfy { $0.changeLine == nil && $0.warnings.isEmpty })
+        XCTAssertEqual(s.changed.map(\.isProduction), [false, true, false])
+        XCTAssertEqual(s.removed, [])
+        XCTAssertEqual(s.unchanged, [])
+        XCTAssertNil(s.watcherLine)
+    }
+
+    func testAnOldDaemonsPreviewGetsNoWarningsEvenIfAnEntryCarriesStrayChangeWords() {
+        let p = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t1", envClass: "production", change: "changed", changed: ["target"])],
+            launchers: [])
+        let s = EnvAccessWording.previewSections(p)
+        XCTAssertEqual(s.notice, EnvAccessWording.noChangeMarksNotice)
+        XCTAssertEqual(s.changed.count, 1)
+        XCTAssertNil(s.changed[0].changeLine)
+        XCTAssertEqual(s.changed[0].warnings, [])
+    }
+
+    private func richPreview(current: String? = "loaded", watcher: String? = "observe",
+                             settings: [String] = ["watcher"]) -> EnvPolicyPreview {
+        EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [
+                markedTunnel(id: "same", readOnlyDbUser: true, change: "unchanged"),
+                markedTunnel(id: "moved", envClass: "production", ttl: 900, readOnlyDbUser: true,
+                             change: "changed", changed: ["target"]),
+                markedTunnel(id: "fresh", access: "write", ttl: 1800, readOnlyDbUser: false, change: "added"),
+            ],
+            launchers: [
+                markedLauncher(name: "quiet", tunnels: ["same"], change: "unchanged"),
+                markedLauncher(name: "granted", tunnels: ["same", "moved"], change: "changed", changed: ["tunnels"]),
+            ],
+            current: current,
+            removedTunnels: [markedTunnel(id: "gone", ttl: 7200, readOnlyDbUser: true, change: "removed")],
+            removedLaunchers: [markedLauncher(name: "retired", tunnels: ["gone"], change: "removed")],
+            watcher: watcher, settingsChanged: settings)
+    }
+
+    func testChangesComeFirstThenRemovalsThenTheUnchangedOnes() {
+        let s = EnvAccessWording.previewSections(richPreview())
+        XCTAssertNil(s.notice)
+        XCTAssertEqual(s.watcherLine, "Watcher: only reports AWS sessions started outside Nostromo, never stops them")
+
+        XCTAssertEqual(s.changed, [
+            EnvPolicyPreviewItem(
+                line: "moved · Production · Read-only · portal database · 15 minutes · asks each time",
+                changeLine: "Changed: where it connects",
+                warnings: ["This changes where a production tunnel connects."], isProduction: true),
+            EnvPolicyPreviewItem(
+                line: "fresh · Staging · Read and write · portal database · 30 minutes · asks each time",
+                changeLine: "Added", warnings: [], isProduction: false),
+            EnvPolicyPreviewItem(
+                line: "granted · can open: same, moved",
+                changeLine: "Changed: tunnels it can open", warnings: [], isProduction: false),
+            EnvPolicyPreviewItem(
+                line: "Changed: watcher", changeLine: nil,
+                warnings: ["This lets AWS sessions an agent starts outside Nostromo keep running."], isProduction: false),
+        ], "added and changed tunnels, then launchers, then settings")
+
+        XCTAssertEqual(s.removed, [
+            EnvPolicyPreviewItem(
+                line: "gone · Staging · Read-only · portal database · 120 minutes · opens without asking",
+                changeLine: "Removed", warnings: [], isProduction: false),
+            EnvPolicyPreviewItem(line: "retired · can open: gone", changeLine: "Removed", warnings: [], isProduction: false),
+        ])
+
+        XCTAssertEqual(s.unchanged.map(\.line), [
+            "same · Staging · Read-only · portal database · 60 minutes · opens without asking",
+            "quiet · can open: same",
+        ])
+        XCTAssertTrue(s.unchanged.allSatisfy { $0.changeLine == nil && $0.warnings.isEmpty })
+    }
+
+    func testEachChangedSettingIsOneItemInThePreviewOrderAndAWatcherTurnedToEnforceDoesNotWarn() {
+        let s = EnvAccessWording.previewSections(
+            richPreview(watcher: "enforce", settings: ["ports", "watcher", "forbidden_roles"]))
+        let settings = s.changed.suffix(3)
+        XCTAssertEqual(settings.map(\.line), ["Changed: local port range", "Changed: watcher", "Changed: forbidden roles"])
+        XCTAssertEqual(settings.map(\.warnings), [[], [], ["This changes which roles no tunnel may use."]])
+        XCTAssertTrue(settings.allSatisfy { $0.changeLine == nil && !$0.isProduction })
+    }
+
+    func testAFirstLoadSaysEverythingIsNewWhateverTheCurrentStateWas() {
+        for current in ["absent", "rejected"] {
+            let p = EnvPolicyPreview(
+                previewId: "p", state: "loaded", reason: nil,
+                tunnels: [markedTunnel(id: "t1", readOnlyDbUser: true, change: "added"),
+                          markedTunnel(id: "t2", envClass: "production", ttl: 900, readOnlyDbUser: true, change: "added")],
+                launchers: [markedLauncher(name: "l1", tunnels: ["t1"], change: "added")],
+                current: current, watcher: "enforce")
+            XCTAssertTrue(p.showsChanges, current)
+            let s = EnvAccessWording.previewSections(p)
+            XCTAssertEqual(s.notice, EnvAccessWording.firstLoadNotice, current)
+            XCTAssertEqual(s.changed.count, 3, current)
+            XCTAssertEqual(s.changed.map(\.changeLine), ["Added", "Added", "Added"], current)
+            XCTAssertEqual(s.removed, [], current)
+            XCTAssertEqual(s.unchanged, [], current)
+            XCTAssertEqual(s.watcherLine, "Watcher: stops AWS sessions an agent starts outside Nostromo", current)
+        }
+    }
+
+    func testARewriteThatChangesNothingShowsNothingAsChangedAndAllEntriesUnderUnchanged() {
+        let p = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t1", readOnlyDbUser: true, change: "unchanged"),
+                      markedTunnel(id: "t2", readOnlyDbUser: false, change: "unchanged")],
+            launchers: [markedLauncher(name: "l1", tunnels: ["t1"], change: "unchanged")],
+            current: "loaded", watcher: "enforce")
+        let s = EnvAccessWording.previewSections(p)
+        XCTAssertNil(s.notice)
+        XCTAssertEqual(s.changed, [])
+        XCTAssertEqual(s.removed, [])
+        XCTAssertEqual(s.unchanged.count, 3)
+    }
+
+    func testAChangeWordTheAppDoesNotKnowIsNeverHiddenAmongTheUnchanged() {
+        let p = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "odd", readOnlyDbUser: true, change: "teleported")],
+            launchers: [], current: "loaded")
+        let s = EnvAccessWording.previewSections(p)
+        XCTAssertEqual(s.unchanged, [])
+        XCTAssertEqual(s.changed.map(\.changeLine), ["Changed: something this app does not know"])
+    }
+
+    func testAFileThatCannotBeLoadedListsEverythingTheDaemonHoldsAsRemoved() {
+        let p = EnvPolicyPreview(
+            previewId: "p", state: "rejected", reason: "parse_error", tunnels: [], launchers: [],
+            current: "loaded",
+            removedTunnels: [markedTunnel(id: "gone", readOnlyDbUser: true, change: "removed")],
+            removedLaunchers: [markedLauncher(name: "retired", tunnels: ["gone"], change: "removed")])
+        let s = EnvAccessWording.previewSections(p)
+        XCTAssertNil(s.notice)
+        XCTAssertEqual(s.changed, [])
+        XCTAssertEqual(s.removed.map(\.changeLine), ["Removed", "Removed"])
+        XCTAssertNil(s.watcherLine, "no candidate, no watcher")
+    }
+
+    func testTheSectionsOfOneEditAreNotAllTheSameAsTheSectionsOfAnother() {
+        // The whole point: four edits that used to read identically now read differently.
+        let base = markedTunnel(id: "t", readOnlyDbUser: true, change: "unchanged")
+        let launcherGranted = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t", readOnlyDbUser: true, change: "changed", changed: ["launcher_set"])],
+            launchers: [markedLauncher(name: "l", tunnels: ["t"], change: "changed", changed: ["tunnels"])],
+            current: "loaded", watcher: "enforce")
+        let readOnlyFlipped = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t", readOnlyDbUser: true, change: "changed", changed: ["read_only_db_user"])],
+            launchers: [markedLauncher(name: "l", tunnels: ["t"], change: "unchanged")],
+            current: "loaded", watcher: "enforce")
+        let repointed = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [markedTunnel(id: "t", readOnlyDbUser: true, change: "changed", changed: ["target"])],
+            launchers: [markedLauncher(name: "l", tunnels: ["t"], change: "unchanged")],
+            current: "loaded", watcher: "enforce")
+        let observing = EnvPolicyPreview(
+            previewId: "p", state: "loaded", reason: nil,
+            tunnels: [base], launchers: [markedLauncher(name: "l", tunnels: ["t"], change: "unchanged")],
+            current: "loaded", watcher: "observe", settingsChanged: ["watcher"])
+        let all = [launcherGranted, readOnlyFlipped, repointed, observing].map { EnvAccessWording.previewSections($0) }
+        for i in all.indices { for j in all.indices where i < j { XCTAssertNotEqual(all[i], all[j], "edits \(i) and \(j)") } }
+        XCTAssertEqual(all[1].changed.first?.warnings, ["This lets a staging tunnel open without asking."])
+        XCTAssertEqual(all[2].changed.first?.warnings, ["This changes where a staging tunnel connects."])
+        XCTAssertEqual(all[3].changed.last?.warnings, ["This lets AWS sessions an agent starts outside Nostromo keep running."])
+    }
+}
+
+// MARK: - Agent-set text cannot pretend to be another row
+
+final class EnvAccessPlainTextTests: XCTestCase {
+
+    private func plain(_ s: String) -> String { EnvAccessWording.plainText(s) }
+
+    func testALongRunOfSpacesCannotPadOneRowOutIntoAnother() throws {
+        let hostile = "Perri" + String(repeating: " ", count: 30) + "Closes after: 1 minute"
+        XCTAssertEqual(plain(hostile), "Perri Closes after: 1 minute")
+        let model = try XCTUnwrap(EnvAccessWording.sheetModel(
+            for: EnvTunnelConfirmRequest(requestId: "r", tunnelId: "t", envClass: "production", access: "read",
+                                         hostClass: "portal database", launcher: "staging-db", ttlSecs: 900,
+                                         focusTag: "tag", expiresAt: "2026-12-16T15:02:00Z"),
+            focusName: { _ in hostile }))
+        XCTAssertEqual(model.rows.count, 6, "the name cannot add a row")
+        XCTAssertEqual(model.rows[4].text, "Asked by: Perri Closes after: 1 minute")
+        XCTAssertEqual(model.rows[5].text, "Closes after: 15 minutes", "the real row is still the daemon's")
+        XCTAssertFalse(model.rows[4].value.contains("  "))
+    }
+
+    func testEveryKindOfWhitespaceRunBecomesOneAsciiSpaceAndTheEndsAreTrimmed() {
+        XCTAssertEqual(plain("a\u{3000}b"), "a b", "ideographic space")
+        XCTAssertEqual(plain("a\u{2003}\u{2003}b"), "a b", "em space")
+        XCTAssertEqual(plain("a\u{00A0}\u{00A0}b"), "a b", "no-break space")
+        XCTAssertEqual(plain("a\u{2009} \u{3000}\u{00A0}b"), "a b", "a mixed run")
+        XCTAssertEqual(plain("\u{3000}\u{00A0}  x \u{2003}"), "x")
+        XCTAssertEqual(plain("   "), "")
+    }
+
+    func testBlankLookingCharactersAreRemovedNotKeptAsPadding() {
+        for (name, scalar) in [("hangul filler", "\u{3164}"), ("blank braille", "\u{2800}"),
+                               ("hangul choseong filler", "\u{115F}"), ("hangul jungseong filler", "\u{1160}"),
+                               ("halfwidth hangul filler", "\u{FFA0}")] {
+            XCTAssertEqual(plain("a\(scalar)b"), "ab", name)
+            XCTAssertEqual(plain("a \(scalar)\(scalar) b"), "a b", "\(name) between spaces")
+        }
+        XCTAssertEqual(plain("\u{3164}\u{2800}\u{115F}\u{1160}\u{FFA0}"), "", "a label of nothing visible is empty")
+    }
+
+    func testDefaultIgnorableCharactersAreRemoved() {
+        let scalars: [UInt32] = [0x00AD, 0x034F, 0x061C, 0x17B4, 0x180B, 0x200B, 0x2060, 0xFE00, 0xFEFF, 0xE0001]
+        for value in scalars {
+            let scalar = String(Unicode.Scalar(value)!)
+            XCTAssertEqual(plain("a\(scalar)b"), "ab", "U+\(String(value, radix: 16, uppercase: true))")
+        }
+    }
+
+    func testOneCharacterStackedWithManyCombiningMarksCannotPassAsShort() {
+        let stacked = "e" + String(repeating: "\u{0301}", count: 200)
+        XCTAssertEqual(stacked.count, 1, "the input really is one character")
+        let result = plain(stacked)
+        XCTAssertLessThanOrEqual(result.unicodeScalars.count, EnvAccessWording.scalarLimit)
+        XCTAssertLessThanOrEqual(result.count, EnvAccessWording.textLimit)
+        XCTAssertTrue(result.hasSuffix("\u{2026}"), "it was cut, so it says so")
+
+        let prefixed = plain("x" + stacked)
+        XCTAssertLessThanOrEqual(prefixed.unicodeScalars.count, EnvAccessWording.scalarLimit)
+        XCTAssertTrue(prefixed.hasPrefix("x"))
+    }
+
+    func testTheScalarCapCutsAtWholeCharactersNeverInsideOne() {
+        let cluster = "e\u{0301}\u{0301}\u{0301}"                       // 4 scalars, 1 character
+        let result = plain(String(repeating: cluster, count: 40))        // 40 characters, 160 scalars
+        XCTAssertLessThanOrEqual(result.unicodeScalars.count, EnvAccessWording.scalarLimit)
+        XCTAssertLessThanOrEqual(result.count, EnvAccessWording.textLimit)
+        XCTAssertTrue(result.hasSuffix("\u{2026}"))
+        let kept = result.dropLast()
+        XCTAssertFalse(kept.isEmpty, "a lot of it fits")
+        XCTAssertTrue(kept.allSatisfy { String($0) == cluster }, "every kept character is a whole one: \(result.debugDescription)")
+    }
+
+    func testTheCapsAreSixtyCharactersAndOneHundredTwentyScalars() {
+        XCTAssertEqual(EnvAccessWording.textLimit, 60)
+        XCTAssertEqual(EnvAccessWording.scalarLimit, 120)
+    }
+
+    func testSeventyPlainCharactersBecomeFiftyNineAndAnEllipsis() {
+        XCTAssertEqual(plain(String(repeating: "a", count: 70)), String(repeating: "a", count: 59) + "\u{2026}")
+        XCTAssertEqual(plain(String(repeating: "a", count: 61)), String(repeating: "a", count: 59) + "\u{2026}")
+    }
+
+    func testTextAtExactlyTheCapsIsUnchanged() {
+        let sixty = String(repeating: "a", count: 60)
+        XCTAssertEqual(plain(sixty), sixty)
+        let twoScalarsEach = String(repeating: "e\u{0301}", count: 60)        // 60 characters, 120 scalars
+        XCTAssertEqual(plain(twoScalarsEach), twoScalarsEach)
+    }
+
+    func testOrdinaryLabelsPassThroughUntouched() {
+        for label in ["portal database", "staging-db", "Cody", "reports database 2", "a b c"] {
+            XCTAssertEqual(plain(label), label)
+        }
     }
 }

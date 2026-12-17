@@ -7214,6 +7214,11 @@ mod tests {
                 reason: None,
                 tunnels: vec![],
                 launchers: vec![],
+                current: None,
+                removed_tunnels: vec![],
+                removed_launchers: vec![],
+                watcher: None,
+                settings_changed: vec![],
             },
             ServerMsg::EnvPolicyState {
                 state: "absent".into(),
