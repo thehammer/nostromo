@@ -1014,7 +1014,7 @@ class ProjectFileBiteTests(unittest.TestCase):
                 self.assertTrue(has(pbxproj_violations(mutated), "test target condition"))
 
     def test_the_condition_in_the_app_target_is_caught(self):
-        anchor = "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo;\n"
+        anchor = "\t\t\t\tINFOPLIST_FILE = Nostromo/Info.plist;\n"  # the app target's configurations
         for count_name, mutated in [
             ("the line", mutate(PBXPROJ, anchor, "\t\t\t\t" + RECORDER_CONDITION_LINE + "\n" + anchor)),
             ("a user-defined setting", mutate(PBXPROJ, anchor, "\t\t\t\tNOSTROMO_COVERAGE_RECORDER_CONDITION = NOSTROMO_COVERAGE_RECORDER;\n" + anchor)),
