@@ -21,7 +21,7 @@ use std::time::Duration;
 use nostromo::data::fred_needs_you::{FredSourceState, NeedsYouKind};
 use nostromo::data::slack::model::ConvKind as ModelKind;
 use nostromo::data::slack::socket::translate;
-use nostromo::data::slack::source::{LiveOffReason, SlackEvent};
+use nostromo::data::slack::source::{LiveOffReason, SlackCommand, SlackEvent, SlackMode};
 use serde_json::{json, Value};
 
 #[path = "support/fake_slack.rs"]
@@ -824,27 +824,61 @@ async fn a_wake_is_not_a_failure_so_five_wakes_in_a_row_never_slow_the_retries()
 // 7. Wake while Live
 // ═════════════════════════════════════════════════════════════════════════════
 
-#[tokio::test]
-async fn a_wake_while_live_catches_up_on_a_new_connection_and_is_live_again_within_thirty_seconds()
-{
+/// A wake while Live: the channel closes the connection, tells the engine
+/// (`LiveOff`), dials a new one and tells the engine again (`GoLive`); the
+/// engine publishes each of those and is Live again once it has reconciled.
+///
+/// `engine_busy`: the engine is inside a call to Slack that does not answer
+/// when the wake arrives (so it handles nothing and publishes nothing until it
+/// answers). The new connection is then up while the view still says Live from
+/// before the wake: "Live and two connections" is not "back", the view must
+/// have left Live and come back.
+async fn a_wake_while_live(engine_busy: bool) {
     let live = Live::up(standard().await).await;
     let log = live.record();
+    let left_live = || log.states().iter().any(|s| *s != FredSourceState::Live);
+    if engine_busy {
+        // The engine is in the middle of its five-minute reconcile pass, its
+        // first call answered 0.8 s (real time) late.
+        let before = live.fake.requests("users.conversations");
+        live.fake
+            .slow("users.conversations", Duration::from_millis(800));
+        live.advance(301).await;
+        assert!(
+            until(|| live.fake.requests("users.conversations") > before, 3_000).await,
+            "the reconcile pass never started"
+        );
+    }
     live.wake();
+    if engine_busy {
+        assert!(
+            until(|| live.fake.connections() == 2, 5_000).await,
+            "no new connection after the wake"
+        );
+        assert_eq!(
+            (live.state(), log.states()),
+            (FredSourceState::Live, vec![FredSourceState::Live]),
+            "the busy engine must not have published anything yet"
+        );
+        live.fake.slow("users.conversations", Duration::ZERO);
+    }
     let back = live
         .advance_until(
-            || live.fake.connections() == 2 && live.state() == FredSourceState::Live,
-            30,
+            || live.fake.connections() == 2 && left_live() && live.state() == FredSourceState::Live,
+            // A late answer costs real time, not clock time, and each simulated
+            // second takes a few real milliseconds: leave room for it.
+            if engine_busy { 120 } else { 30 },
         )
         .await;
     assert!(
         back.is_some(),
-        "not Live on a new connection within 30 s: connections {}, state {:?}, seen {:?}",
+        "not Live again on a new connection in time: connections {}, state {:?}, seen {:?}",
         live.fake.connections(),
         live.state(),
         log.states()
     );
     assert!(
-        log.states().iter().any(|s| *s != FredSourceState::Live),
+        left_live(),
         "a wake must leave Live (catching up) until the new connection is reconciled: {:?}",
         log.states()
     );
@@ -859,6 +893,61 @@ async fn a_wake_while_live_catches_up_on_a_new_connection_and_is_live_again_with
         .advance_until(|| live.has_row("slack:D1"), 5)
         .await
         .is_some());
+}
+
+#[tokio::test]
+async fn a_wake_while_live_catches_up_on_a_new_connection_and_is_live_again_within_thirty_seconds()
+{
+    a_wake_while_live(false).await;
+}
+
+#[tokio::test]
+async fn a_wake_while_the_engine_is_busy_is_not_taken_for_live_again_before_the_view_has_left_live()
+{
+    a_wake_while_live(true).await;
+}
+
+/// The state log keeps a state that was published and replaced with no
+/// await in between (the engine takes two commands back to back and has
+/// nothing due in between, so no observer task gets to run): the view then
+/// only ever shows `Live` to anyone polling it.
+#[tokio::test]
+async fn the_state_log_sees_a_state_that_is_replaced_before_any_observer_runs() {
+    let live = Live::engine(standard().await, Opts::default()).await;
+    live.cmd
+        .send(SlackCommand::SetMode(SlackMode::Reconcile))
+        .await
+        .unwrap();
+    assert!(until(|| live.state() == FredSourceState::Live, 3_000).await);
+    // A reconcile pass, so the next `GoLive` has to wait out its minimum gap
+    // and the engine does no I/O for it.
+    let before = live.fake.requests("users.conversations");
+    live.clock.advance(Duration::from_secs(301));
+    assert!(
+        until(|| live.fake.requests("users.conversations") > before, 3_000).await,
+        "no reconcile pass"
+    );
+    real_ms(100).await;
+    assert_eq!(live.state(), FredSourceState::Live);
+
+    let log = live.record();
+    live.cmd.try_send(SlackCommand::GoLive).unwrap();
+    live.cmd
+        .try_send(SlackCommand::SetMode(SlackMode::Reconcile))
+        .unwrap();
+    assert!(
+        until(|| log.states().len() >= 3, 3_000).await,
+        "the log missed the state between the two commands: {:?}",
+        log.states()
+    );
+    assert_eq!(
+        log.states(),
+        vec![
+            FredSourceState::Live,
+            FredSourceState::LiveOff,
+            FredSourceState::Live
+        ]
+    );
 }
 
 #[tokio::test]

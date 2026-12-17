@@ -74,8 +74,22 @@ pub struct Live {
     /// Send a ping frame at every simulated step, as Slack does, so a quiet
     /// socket is not taken for dead. A silent fake ignores it.
     pub keepalive: bool,
+    /// Every distinct state the engine published, in order, noted by the
+    /// engine's own task right after each command and step (see [`pump`]).
+    journal: Journal,
     engine: JoinHandle<()>,
     channel: Option<JoinHandle<()>>,
+}
+
+type Journal = Arc<Mutex<Vec<FredSourceState>>>;
+
+/// Append the view's state to `journal` when it differs from the last one.
+fn note(journal: &Journal, rx: &watch::Receiver<SlackView>) {
+    let state = rx.borrow().input.status.state;
+    let mut seen = journal.lock().unwrap();
+    if seen.last() != Some(&state) {
+        seen.push(state);
+    }
 }
 
 impl Drop for Live {
@@ -87,16 +101,29 @@ impl Drop for Live {
     }
 }
 
-async fn pump(mut src: SlackSource, mut cmds: mpsc::Receiver<SlackCommand>) {
+/// The engine's task. The engine publishes on a `watch` channel, which keeps
+/// only the latest value: an observer that waits for `changed()` misses a state
+/// that was replaced before it ran. So the journal is written here, straight
+/// after each call that can publish, before anything else can.
+async fn pump(
+    mut src: SlackSource,
+    mut cmds: mpsc::Receiver<SlackCommand>,
+    rx: watch::Receiver<SlackView>,
+    journal: Journal,
+) {
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
-                Some(c) => src.handle(c).await,
+                Some(c) => {
+                    src.handle(c).await;
+                    note(&journal, &rx);
+                }
                 None => return,
             },
             _ = tokio::time::sleep(Duration::from_millis(1)) => {}
         }
         src.step().await;
+        note(&journal, &rx);
     }
 }
 
@@ -138,7 +165,9 @@ impl Live {
         let (src, rx) = SlackSource::new(store, factory(fake.base_url(), clock.clone()), cfg);
         let retry_rx = src.subscribe_retry();
         let (cmd, cmd_rx) = mpsc::channel(32);
-        let engine = tokio::spawn(pump(src, cmd_rx));
+        let journal: Journal = Arc::new(Mutex::new(Vec::new()));
+        note(&journal, &rx);
+        let engine = tokio::spawn(pump(src, cmd_rx, rx.clone(), journal.clone()));
         let live = Live {
             fake,
             clock,
@@ -149,6 +178,7 @@ impl Live {
             retry_rx,
             creds,
             keepalive: true,
+            journal,
             engine,
             channel: None,
         };
@@ -353,46 +383,34 @@ impl Live {
 
     // ── watching ──────────────────────────────────────────────────────────
 
-    /// Record every distinct state the view publishes from now on.
+    /// Record every distinct state the engine publishes from now on (and the
+    /// one it is in now). Lossless: see [`pump`].
     pub fn record(&self) -> StateLog {
-        let seen = Arc::new(Mutex::new(vec![self.state()]));
-        let mut rx = self.rx.clone();
-        let log = seen.clone();
-        let task = tokio::spawn(async move {
-            while rx.changed().await.is_ok() {
-                let s = rx.borrow_and_update().input.status.state;
-                let mut v = log.lock().unwrap();
-                if v.last() != Some(&s) {
-                    v.push(s);
-                }
-            }
-        });
-        StateLog { seen, task }
+        let from = self.journal.lock().unwrap().len().saturating_sub(1);
+        StateLog {
+            journal: self.journal.clone(),
+            from: Mutex::new(from),
+        }
     }
 }
 
 pub struct StateLog {
-    seen: Arc<Mutex<Vec<FredSourceState>>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for StateLog {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    journal: Journal,
+    from: Mutex<usize>,
 }
 
 impl StateLog {
     pub fn states(&self) -> Vec<FredSourceState> {
-        self.seen.lock().unwrap().clone()
+        let from = *self.from.lock().unwrap();
+        self.journal.lock().unwrap()[from..].to_vec()
     }
 
     pub fn saw(&self, s: FredSourceState) -> bool {
-        self.seen.lock().unwrap().contains(&s)
+        self.states().contains(&s)
     }
 
     /// Forget what was seen so far.
     pub fn clear(&self) {
-        self.seen.lock().unwrap().clear();
+        *self.from.lock().unwrap() = self.journal.lock().unwrap().len();
     }
 }
