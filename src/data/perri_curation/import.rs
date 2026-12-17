@@ -4,7 +4,9 @@
 //!
 //! It runs once a queue fetch has landed, and only while there is no import
 //! marker and the holds file was readable (a store it could not read may have
-//! lost states the operator cleared since: re-importing could hide them).  The file is opened read-only, a symlink is refused, and at
+//! lost states the operator cleared since: re-importing could hide them).  The
+//! marker is saved before any line is: when it cannot be, nothing is imported.
+//! The file is opened read-only, a symlink is refused, and at
 //! most 256 KiB and 50 lines are read.  A line becomes `ignored` (back on a new
 //! head, set by `import`) only when its PR is open and its head is still the
 //! line's; otherwise it goes to the audit alone.  Lines that do not parse, and
@@ -77,6 +79,21 @@ pub async fn run(
     let Some(text) = read_capped(&perri_state_dir.join(IGNORE_FILE)) else {
         return ImportOutcome::default();
     };
+
+    // The marker first: if it cannot be saved, nothing is imported, so the
+    // next start cannot import the same lines over states the operator has
+    // cleared since.  It is written again with the count once done.
+    if !caches
+        .manual
+        .store
+        .mark_import_done(caches.manual.clock.now(), 0)
+    {
+        tracing::warn!(
+            outcome = "marker_not_saved",
+            "perri ignore file not imported: the import marker could not be saved"
+        );
+        return ImportOutcome::default();
+    }
 
     let mut out = ImportOutcome {
         ran: true,
@@ -170,6 +187,8 @@ pub async fn run(
             caches.manual.audit.append(&line);
         }
     }
+    // A failed rewrite leaves the first marker: never imported again, only
+    // the notice's count is lost (logged by the store).
     caches.manual.store.mark_import_done(now, out.imported);
     tracing::info!(
         imported = out.imported,

@@ -97,11 +97,13 @@ pub struct ActivityFacts {
     /// `None` when not asked, or when the branch has more than 100 commits.
     pub foreign_commits: Option<bool>,
     /// Every review request in the timeline the read saw, as `(who, when)`:
-    /// `who` is a login or `team:<database id>`, `when` RFC 3339.  Whether or
+    /// `who` is a login or `team:<database id>`, `when` RFC 3339 (empty when
+    /// GitHub gave no time).  Whether or
     /// not I reviewed: a manual state is cleared by a request made after it
     /// was set.
     pub review_requests: Vec<(String, String)>,
-    /// When I was mentioned (RFC 3339), whether or not I reviewed: a manual
+    /// When I was mentioned (RFC 3339; empty when GitHub gave no time),
+    /// whether or not I reviewed: a manual
     /// state is cleared by a mention made after it was set.
     pub mentions: Vec<String>,
     /// What the same read said about the PR's own state.
@@ -526,10 +528,17 @@ fn timeline_event(n: GqlTimelineNode) -> Option<TimelineEvent> {
         "MentionedEvent" => (TimelineKind::Mentioned, actor_of(&n.actor), n.created_at),
         _ => return None,
     };
+    // A request or a mention with no time is kept with an empty one: it puts
+    // a manual state in doubt (shown) rather than vanish.  It never counts as
+    // after my review (an empty time is never "after").
+    let at = match kind {
+        TimelineKind::ReviewRequested | TimelineKind::Mentioned => at.unwrap_or_default(),
+        _ => at?,
+    };
     Some(TimelineEvent {
         kind,
         actor: actor.unwrap_or_default(),
-        at: at?,
+        at,
     })
 }
 

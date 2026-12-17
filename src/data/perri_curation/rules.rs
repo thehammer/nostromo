@@ -481,8 +481,9 @@ pub struct ResurfaceFacts<'a> {
     /// The PR's current head; empty when unknown.
     pub head_sha: &'a str,
     /// When a review was requested of me (or a team of mine), as far as the
-    /// timeline read knows (an older read's requests did happen too).
-    pub requests: &'a [DateTime<Utc>],
+    /// timeline read knows (an older read's requests did happen too); `None`
+    /// is a request whose time could not be read.
+    pub requests: &'a [Option<DateTime<Utc>>],
     /// When I was mentioned, as far as the timeline read knows; `None` is a
     /// mention whose time could not be read.
     pub mentions: &'a [Option<DateTime<Utc>>],
@@ -491,6 +492,10 @@ pub struct ResurfaceFacts<'a> {
     pub requests_fresh: bool,
     /// The `review-requested:@me` search lists the PR.
     pub listed_requested: bool,
+    /// The PR's `updated_at` now; `None` when unknown.  With a timeline read
+    /// that is not current, a PR that changed after the state was set may
+    /// hold a request or a mention the read has not seen.
+    pub updated_at: Option<DateTime<Utc>>,
     /// The version a dependabot bump now moves to, when one can be read.
     pub target_version: Option<&'a str>,
 }
@@ -518,17 +523,20 @@ pub enum ManualVerdict {
 /// - A `set_at` or `until` more than 30 days past now can only come from a
 ///   clock that ran ahead: the state is expired (`clock_ahead`).
 /// - `until` passing clears it.
-/// - A new head clears an ignore or a defer that comes back on one, and
-///   "shown by hand"; a stored head that was never known counts as old.  A
-///   hold survives it.
+/// - A new head clears an ignore or a defer that comes back on one (a stored
+///   head that was never known counts as old), and "shown by hand" (only
+///   against a stored head that was known: the daemon stores the head into a
+///   shown-by-hand state once it can read it).  A hold survives it.
 /// - A different target version clears a hold.
 /// - Otherwise a defer, ignore or hold is in doubt, and shows, while the
 ///   PR's head is unknown (when it would come back on a new one), while the
-///   timeline read is missing but the review-requested search lists the PR,
+///   timeline read is not current and the review-requested search lists the
+///   PR or the PR changed after the state was set (or when it changed is
+///   unknown), while a request or a mention has a time that cannot be read,
 ///   or while a dependabot hold's target version cannot be read.
 pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdict {
     let since = entry.set_at.min(f.now) - REREQUEST_SKEW;
-    if f.requests.iter().any(|at| *at > since) {
+    if f.requests.iter().flatten().any(|at| *at > since) {
         return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::Rerequested);
     }
     let hides = matches!(
@@ -547,7 +555,10 @@ pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdic
         return ManualVerdict::Cleared(AuditEvent::Expired, AuditCause::Until);
     }
     let on_new_head = entry.resurface_on_new_head && entry.state != ManualState::Held;
-    if on_new_head && !f.head_sha.is_empty() && f.head_sha != entry.head_sha {
+    // An empty stored head is not a change for "shown by hand": it only ever
+    // lifts a row, so clearing it on a guess would hide the row again.
+    let stored_known = !entry.head_sha.is_empty() || entry.state != ManualState::ShownByHand;
+    if on_new_head && stored_known && !f.head_sha.is_empty() && f.head_sha != entry.head_sha {
         return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::NewHead);
     }
     let held = entry.state == ManualState::Held;
@@ -558,9 +569,13 @@ pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdic
             }
         }
     }
+    // A read that is not current may have missed a request or a mention made
+    // since the state was set: GitHub moves `updated_at` on each of them.
+    let changed_since = f.updated_at.is_none_or(|at| at > since);
     let doubt = (on_new_head && f.head_sha.is_empty())
-        || (!f.requests_fresh && f.listed_requested)
+        || (!f.requests_fresh && (f.listed_requested || changed_since))
         || (held && entry.target_version.is_some() && f.target_version.is_none())
+        || f.requests.iter().any(Option::is_none)
         || f.mentions.iter().any(Option::is_none);
     if hides && doubt {
         ManualVerdict::InDoubt

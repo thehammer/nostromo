@@ -945,8 +945,17 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
         .retain(|key| !open_in_ledger(candidates, &key.0, key.1));
 
     let mut cleared: Vec<(String, u64, AuditEvent, AuditCause)> = Vec::new();
+    let mut heads_now_known: Vec<(String, u64, String)> = Vec::new();
     for e in caches.manual.store.entries() {
         let c = find_candidate(&caches.candidates, &e.repo, e.number);
+        if let Some(c) = c.filter(|c| {
+            e.state == ManualState::ShownByHand
+                && e.head_sha.is_empty()
+                && !c.head_sha.is_empty()
+                && !c.closed_or_merged
+        }) {
+            heads_now_known.push((e.repo.clone(), e.number, c.head_sha.clone()));
+        }
         let verdict = match c {
             Some(c) if !c.draft && !c.closed_or_merged => judge_candidate(e, c, me, teams, now),
             // Not judged against the ledger: the clock alone applies.
@@ -959,6 +968,7 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
                     mentions: &[],
                     requests_fresh: true,
                     listed_requested: false,
+                    updated_at: None,
                     target_version: e.target_version.as_deref(),
                 },
             ),
@@ -966,6 +976,11 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
         if let ManualVerdict::Cleared(event, cause) = verdict {
             cleared.push((e.repo.clone(), e.number, event, cause));
         }
+    }
+    // "Shown by hand" set while the head was unknown learns it now, silently:
+    // only a head that differs from a known one clears it.
+    for (repo, number, head) in heads_now_known {
+        caches.manual.store.record_head(&repo, number, &head);
     }
     for (repo, number, event, cause) in cleared {
         let Some(gone) = caches.manual.clear(&repo, number, event, Some(cause)) else {
@@ -1015,14 +1030,16 @@ fn judge_candidate(
             mentions: &mentions,
             requests_fresh: c.fresh_activity().is_some(),
             listed_requested: c.in_requested,
+            updated_at: c.updated_at.as_deref().and_then(parse_time),
             target_version: target.as_deref(),
         },
     )
 }
 
 /// When a review was requested of me, or of a team of mine, from the activity
-/// read (fresh or not: a request that happened did happen).
-fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<chrono::DateTime<Utc>> {
+/// read (fresh or not: a request that happened did happen).  A time that does
+/// not parse is `None`: the state is then in doubt, never cleared nor ignored.
+fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<Option<chrono::DateTime<Utc>>> {
     let Some(facts) = c.activity.as_ref() else {
         return Vec::new();
     };
@@ -1033,9 +1050,15 @@ fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<chrono::Date
             Some(id) => teams.iter().any(|t| t.eq_ignore_ascii_case(id)),
             None => crate::data::perri_queue_targeted::logins_match(who, me),
         })
-        .filter_map(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .map(|(_, at)| parse_time(at))
         .collect()
+}
+
+/// An RFC 3339 time, or `None` when it does not parse.
+fn parse_time(at: &str) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// When I was mentioned, from the activity read (fresh or not).  A time that
@@ -1045,15 +1068,7 @@ fn mentions_of_me(c: &Candidate) -> Vec<Option<chrono::DateTime<Utc>>> {
     let Some(facts) = c.activity.as_ref() else {
         return Vec::new();
     };
-    facts
-        .mentions
-        .iter()
-        .map(|at| {
-            chrono::DateTime::parse_from_rfc3339(at)
-                .ok()
-                .map(|t| t.with_timezone(&Utc))
-        })
-        .collect()
+    facts.mentions.iter().map(|at| parse_time(at)).collect()
 }
 
 /// The ledger entry for `(repo, number)`, the repository case-folded.

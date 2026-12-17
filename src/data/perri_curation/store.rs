@@ -75,9 +75,10 @@ pub struct ImportDone {
 struct StoreFile {
     #[serde(default)]
     entries: Vec<HiddenEntry>,
-    /// Where an earlier build of this slice kept the marker; read, never
-    /// written.
-    #[serde(default, skip_serializing)]
+    /// Where an earlier build of this slice kept the marker.  Moved to the
+    /// marker file at load; written back here only while that move has not
+    /// landed, so a save of the holds file never loses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     import_done: Option<ImportDone>,
 }
 
@@ -118,14 +119,33 @@ impl HiddenStore {
     pub fn load(state_root: &Path) -> Self {
         let path = state_root.join(HOLDS_FILE);
         let marker_path = state_root.join(IMPORT_MARKER_FILE);
-        let (file, unreadable) = match read_json::<StoreFile>(&path, "perri queue holds file") {
+        let (mut file, unreadable) = match read_json::<StoreFile>(&path, "perri queue holds file") {
             Read::Missing => (StoreFile::default(), false),
             Read::Parsed(file) => (file, false),
             Read::Unreadable => (StoreFile::default(), true),
         };
         let import_done = match read_json::<ImportDone>(&marker_path, "perri queue import marker") {
-            Read::Missing => file.import_done,
-            Read::Parsed(done) => Some(done),
+            // An earlier build kept the marker in the holds file: move it to
+            // its own file now, before anything saves the holds file.  Until
+            // the move lands it stays in the holds file too.
+            Read::Missing => match file.import_done {
+                Some(done) if write_private(&marker_path, &done).is_ok() => {
+                    file.import_done = None;
+                    Some(done)
+                }
+                Some(done) => {
+                    tracing::warn!(
+                        outcome = "marker_not_moved",
+                        "perri queue import marker could not be saved; kept in the holds file"
+                    );
+                    Some(done)
+                }
+                None => None,
+            },
+            Read::Parsed(done) => {
+                file.import_done = None;
+                Some(done)
+            }
             // A marker that cannot be read still says the import ran.
             Read::Unreadable => Some(ImportDone {
                 at: DateTime::UNIX_EPOCH,
@@ -199,6 +219,22 @@ impl HiddenStore {
     /// the file still holds them.
     pub fn restore(&mut self, entries: Vec<HiddenEntry>) {
         self.file.entries = entries;
+    }
+
+    /// Store the head of the PR's entry, in place, when it was not known.
+    /// Saved; a failed save keeps it in memory (the next start learns it
+    /// again).  No audit: nothing about the state changed.
+    pub fn record_head(&mut self, repo: &str, number: u64, head: &str) {
+        let Some(e) = self
+            .file
+            .entries
+            .iter_mut()
+            .find(|e| e.is_for(repo, number) && e.head_sha.is_empty())
+        else {
+            return;
+        };
+        e.head_sha = head.to_owned();
+        self.save();
     }
 
     pub fn import_done(&self) -> Option<ImportDone> {

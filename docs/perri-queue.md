@@ -242,7 +242,7 @@ read):
 | The operator mentioned by name after the state was set, with the same 2-minute margin (a mention before it does not count) | `deferred`, `ignored`, `held` | `resurfaced`, cause `mentioned_you` |
 | A `set_at` or `until` more than 30 days past now (only a clock that ran ahead when the state was set can make one) | every state but `shown_by_hand` | `expired`, cause `clock_ahead` |
 | `until` passes | the state (the queue wakes at the soonest `until` to re-render) | `expired`, cause `until` |
-| New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand`. A stored head that was never known (an empty one) counts as old once the PR's head is known. | `resurfaced`, cause `new_head` |
+| New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand`. For a defer or ignore, a stored head that was never known (an empty one) counts as old once the PR's head is known. For `shown_by_hand` it does not: the head is stored into the state, silently (no audit), once it can be read, and only a head that differs from a known one clears it. | `resurfaced`, cause `new_head` |
 | New head | **not** `held` | |
 | A dependabot PR's target version differs from the one held at | `held`, after which the dependabot rule judges it again (a major is held again by rule, audited `set` by `rule`) | `resurfaced`, cause `target_version` |
 | The PR closed or merged | the state | `retired`, cause `closed` or `merged` |
@@ -276,9 +276,14 @@ again. A defer, ignore or hold is in doubt:
 - while the timeline read is missing (failed, put off by the read budget, or
   older than the PR's `updated_at`) and the `review-requested:@me` search lists
   the PR: the listing may be a re-request the timeline would have shown;
+- while the timeline read is missing and the PR changed after the state was
+  set (its `updated_at` is later than `set_at`, with the 2-minute margin) or
+  when it changed is unknown, listed or not: GitHub moves `updated_at` on a
+  mention or a request, and a mention has no second source;
 - while a held dependabot PR's target version cannot be read;
-- while a mention of the operator is in the timeline with a time that cannot be
-  read: it may be after the state.
+- while a mention of the operator, or a review request of him, is in the
+  timeline with a time that cannot be read (or none): it may be after the
+  state.
 
 Hidden on purpose, by design (the exhaustive test in
 `tests/perri_curation_manual.rs` names the same list):
@@ -287,8 +292,10 @@ Hidden on purpose, by design (the exhaustive test in
 - a hold whose head changed or cannot be read (a hold survives rebases);
 - a defer or ignore set not to come back on a new head, whatever its head;
 - a review request older than the state (beyond the 2-minute margin);
-- a failed or stale timeline read on a PR the review-requested search does
-  not list (no evidence of a request);
+- a failed or stale timeline read on a PR nothing has touched since the state
+  was set (its `updated_at` is not later than `set_at`, with the 2-minute
+  margin) and that the review-requested search does not list: nothing
+  happened that the read could have missed;
 - a `set_at` ahead of the clock by no more than 30 days;
 - an `until` still ahead, within 30 days;
 - a target version, which means nothing to a defer or an ignore;
@@ -348,7 +355,10 @@ audited `retired`, cause `capacity`). A file that cannot be read or parsed
 starts empty (it is kept as a backup), so every row is shown.
 
 `perri-queue-import.json` beside it (mode `0600`, written atomically) is the
-import marker, kept apart so a torn holds file cannot lose it.
+import marker, kept apart so a torn holds file cannot lose it. A holds file
+from an earlier build that still carries the marker inside it has the marker
+moved to its own file at start, before anything saves the holds file (until
+that move lands, the marker is also kept in the holds file).
 
 ### Audit
 
@@ -377,7 +387,10 @@ alone (`imported_skipped`, cause `closed`, `out_of_date` or `unreadable`; a
 PR that already has a state is skipped with cause `existing`).
 Lines that do not parse, and lines past the 50th, are counted in one entry
 each. The file is never written, renamed or deleted, and never read once the
-marker is set; a missing file sets no marker. For 24 hours `curation` carries
+marker is set; a missing file sets no marker. The marker is saved before
+any line is imported: when it cannot be saved, nothing is imported (logged
+`marker_not_saved`), so a later start can never import the same lines again
+over states the operator has cleared. For 24 hours `curation` carries
 `import_notice: {imported, at}`.
 
 ### Wire
