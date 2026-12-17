@@ -1239,8 +1239,9 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // `device_decision_card` (a work host's decision in full: its own
         // carrier, never published), then the three Slack frames (S1d:
         // `slack_state`, `slack_conversation`, `slack_result`: Sensitive,
-        // never published)
-        151,
+        // never published), then the seven environment-tunnel frames (G2:
+        // LocalOnly, dropped too)
+        158,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

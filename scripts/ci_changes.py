@@ -264,6 +264,7 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
     (
         "auth_failure",
         "ecs",
+        "env_access",
         "fake-aws",
         "focus_layout_clamped.json",
         "focus_layout_split.json",

@@ -1101,6 +1101,14 @@ impl SessionManager {
 
     /// The registry of sensitive tags/jobs (a shared handle: clones see the
     /// same registrations).
+    /// The agent session whose `claude` is one of `pids`: how the environment
+    /// tunnel broker names the session in a process ancestry (never from
+    /// anything the asker says).
+    pub fn agent_tag_lookup(&self) -> crate::env_access::broker::FocusLookup {
+        let book = self.peer_book.clone();
+        std::sync::Arc::new(move |pids: &[u32]| pids.iter().find_map(|p| book.tag_of(*p)))
+    }
+
     pub fn sensitive_tags(&self) -> SensitiveTags {
         self.sensitive.clone()
     }

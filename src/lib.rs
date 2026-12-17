@@ -11,6 +11,7 @@ pub mod config;
 pub mod conversations;
 pub mod data;
 pub mod device_cli;
+pub mod env_access;
 pub mod huey;
 pub mod ipc;
 pub mod markdown_blocks;

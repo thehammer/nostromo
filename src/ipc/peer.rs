@@ -1274,7 +1274,14 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // the agent's stated reason. Local clients only.
         ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
-        | ServerMsg::RemoteShellResolved { .. } => ServerClass::LocalOnly,
+        | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. } => ServerClass::LocalOnly,
 
         ServerMsg::Activity(event) => ServerClass::Activity(event.focus_tag.as_deref()),
 
@@ -1876,6 +1883,12 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::RemoteShellTargetsRequest
         | ClientMsg::RemoteShellOpen { .. }
         | ClientMsg::RemoteShellAnswer { .. }
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }
         // Agent follow: invite, stop, resume. A network peer does none of them.
         | ClientMsg::TerminalFollowInvite { .. }
         | ClientMsg::TerminalFollowInviteStagingOnly { .. }
@@ -2141,6 +2154,12 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::RemoteShellTargetsRequest
         | ClientMsg::RemoteShellOpen { .. }
         | ClientMsg::RemoteShellAnswer { .. }
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }
         | ClientMsg::TerminalFollowInvite { .. }
         | ClientMsg::TerminalFollowInviteStagingOnly { .. }
         | ClientMsg::TerminalFollowStop { .. }
@@ -4366,6 +4385,21 @@ mod tests {
                 channel: "app_control".into(),
             },
             ClientMsg::CommandOffersSetEnabled { enabled: false },
+            ClientMsg::EnvTunnelConfirmAnswer {
+                request_id: "r".into(),
+                approve: true,
+            },
+            ClientMsg::EnvTunnelOpen {
+                tunnel_id: "staging-portal-read".into(),
+            },
+            ClientMsg::EnvTunnelClose {
+                tunnel_id: "staging-portal-read".into(),
+            },
+            ClientMsg::EnvTunnelList,
+            ClientMsg::EnvPolicyReloadPreview,
+            ClientMsg::EnvPolicyReloadConfirm {
+                preview_id: "p".into(),
+            },
         ]
     }
 
@@ -4404,7 +4438,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 146;
+    const CLIENT_MSG_VARIANTS: usize = 152;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4558,6 +4592,12 @@ mod tests {
             ClientMsg::SlackMarkRead { .. } => 143,
             ClientMsg::SlackSignIn { .. } => 144,
             ClientMsg::SlackSignOut { .. } => 145,
+            ClientMsg::EnvTunnelConfirmAnswer { .. } => 146,
+            ClientMsg::EnvTunnelOpen { .. } => 147,
+            ClientMsg::EnvTunnelClose { .. } => 148,
+            ClientMsg::EnvTunnelList => 149,
+            ClientMsg::EnvPolicyReloadPreview => 150,
+            ClientMsg::EnvPolicyReloadConfirm { .. } => 151,
         }
     }
 
@@ -4621,8 +4661,9 @@ mod tests {
         // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
         // 142 with `DeviceActDecide` and the decisions switch's two verbs.
         // 146 with the four Slack verbs (S1d), all the operator app's alone.
-        assert_eq!(CLIENT_MSG_VARIANTS, 146);
-        assert_eq!(every_client_msg().len(), 146);
+        // 152 with the six environment-tunnel verbs (G2), none for a network peer.
+        assert_eq!(CLIENT_MSG_VARIANTS, 152);
+        assert_eq!(every_client_msg().len(), 152);
     }
 
     #[test]
@@ -7113,6 +7154,81 @@ mod tests {
                     "{name} {trust:?}"
                 );
             }
+        }
+    }
+
+    /// Every environment-tunnel frame (G2): asked for, answered and reported
+    /// on local connections only. A network peer can do none of it and is told
+    /// none of it.
+    #[test]
+    fn every_env_access_frame_stays_off_the_network() {
+        use crate::env_access::{Access, EnvClass};
+        let client = [
+            ClientMsg::EnvTunnelConfirmAnswer {
+                request_id: "r".into(),
+                approve: true,
+            },
+            ClientMsg::EnvTunnelOpen {
+                tunnel_id: "t-1".into(),
+            },
+            ClientMsg::EnvTunnelClose {
+                tunnel_id: "t-1".into(),
+            },
+            ClientMsg::EnvTunnelList,
+            ClientMsg::EnvPolicyReloadPreview,
+            ClientMsg::EnvPolicyReloadConfirm {
+                preview_id: "p".into(),
+            },
+        ];
+        for msg in &client {
+            assert_eq!(network_policy(msg), NetworkPolicy::Refused, "{msg:?}");
+        }
+        let server = [
+            ServerMsg::EnvTunnelConfirmRequest {
+                request_id: "r".into(),
+                tunnel_id: "t-1".into(),
+                class: EnvClass::Production,
+                access: Access::Read,
+                host_class: "portal database".into(),
+                launcher: "prod-db".into(),
+                ttl_secs: 900,
+                focus_tag: Some("x1".into()),
+                expires_at: "2026-01-01T00:00:00Z".into(),
+            },
+            ServerMsg::EnvTunnelResolved {
+                request_id: "r".into(),
+                outcome: "approved".into(),
+            },
+            ServerMsg::EnvTunnelOpened {
+                tunnel_id: "t-1".into(),
+                port: 33100,
+                expires_at: "2026-01-01T00:00:00Z".into(),
+            },
+            ServerMsg::EnvTunnelRefused {
+                code: "denied".into(),
+            },
+            ServerMsg::EnvTunnelList { tunnels: vec![] },
+            ServerMsg::EnvPolicyPreview {
+                preview_id: "p".into(),
+                state: "loaded".into(),
+                reason: None,
+                tunnels: vec![],
+                launchers: vec![],
+            },
+            ServerMsg::EnvPolicyState {
+                state: "absent".into(),
+                reason: None,
+                refused: None,
+            },
+        ];
+        let tags = SensitiveTags::in_memory();
+        for msg in server {
+            assert_eq!(classify_server_msg(&msg), ServerClass::LocalOnly, "{msg:?}");
+            assert!(
+                outbound(PeerTrust::Tcp, msg.clone(), &tags).is_none(),
+                "{msg:?}"
+            );
+            assert!(outbound(PeerTrust::LocalOther, msg, &tags).is_some());
         }
     }
 

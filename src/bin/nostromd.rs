@@ -321,6 +321,27 @@ async fn main() -> Result<()> {
         terminals.lock().unwrap().set_remote_launcher(launcher);
     }
 
+    // ── Environment tunnels (G2) ──────────────────────────────────────────────
+    // The root-owned policy is read now (and again only on a reload the
+    // operator app confirms); tunnels an earlier run left are swept. Without an
+    // audit log there is no broker, and every tunnel request is refused.
+    match nostromo::approvals::audit::AuditLog::open(
+        nostromo::approvals::ApprovalsPaths::resolve().dir(),
+    ) {
+        Ok(audit) => {
+            let mut cfg = nostromo::env_access::BrokerConfig::new(
+                nostromo::env_access::PolicyLocation::from_env(),
+                nostromo::terminal::ecs::aws::AwsCliSource::from_config(&config.terminal),
+                nostromo::env_access::aws_profile::default_dir(),
+                Arc::new(audit),
+            );
+            cfg.focus = session_mgr.lock().unwrap().agent_tag_lookup();
+            let broker = nostromo::env_access::EnvAccessBroker::start(cfg);
+            terminals.lock().unwrap().set_env_access(broker);
+        }
+        Err(e) => warn!("env access: no audit log, so no tunnels: {e}"),
+    }
+
     // ── Decision registry (W6 decision modals) ─────────────────────────────────
     // Shared between the IPC server (routes ClientMsg::DecisionAnswer, tracks
     // Topic::Decision subscribers) and the daemon-hosted MCP backend
@@ -335,7 +356,17 @@ async fn main() -> Result<()> {
     let socket_path = nostromo::ipc::default_socket_path();
     // Only the verified Mac app may answer decisions. In QA mode the isolated
     // QA instance's bundle id is accepted too; the user's daemon never sets it.
-    let qa_mode = std::env::var("NOSTROMO_QA_DAEMON").is_ok_and(|v| v == "1");
+    // The flag alone comes from the (user-writable) launchd plist, so it counts
+    // only for an isolated QA instance: its own HOME and socket, never the
+    // operator's (see `InstanceFacts`).
+    let instance = nostromo::env_access::InstanceFacts::from_process();
+    let qa_mode = instance.qa_flag && instance.is_qa_instance();
+    if instance.qa_flag && !qa_mode {
+        warn!(
+            "NOSTROMO_QA_DAEMON=1 refused for the operator-app check: this daemon runs on the default \
+             HOME or socket, not as an isolated QA instance; only the installed app is accepted"
+        );
+    }
     if qa_mode {
         warn!(
             "NOSTROMO_QA_DAEMON=1: QA MODE. The QA app bundle ({}) is accepted as the operator app. \
@@ -1357,6 +1388,15 @@ async fn main() -> Result<()> {
 
     // Release the power assertion first (the OS drops it at process exit anyway).
     keep_awake.release_now().await;
+
+    // Every environment tunnel closes with the daemon (SIGTERM, then SIGKILL).
+    let env_access = terminals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .env_access();
+    if let Some(broker) = env_access {
+        broker.shutdown().await;
+    }
 
     // Kill all child processes cleanly before exiting.
     {

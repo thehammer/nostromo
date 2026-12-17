@@ -3605,6 +3605,18 @@ fn handle_client_msg(
             handle_remote_shell_msg(msg, cap, peer, conn_key, terminals, targeted_tx);
         }
 
+        // Environment tunnels (G2). Open, close and list from a local peer
+        // (the person's click, not the asker, is the authority); answers and
+        // policy reloads from the verified app alone.
+        msg @ (ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }) => {
+            handle_env_access_msg(msg, trust, cap, peer, conn_key, terminals, targeted_tx);
+        }
+
         // Agent follow: invite, stop, resume. Operator app only.
         msg @ (ClientMsg::TerminalFollowInvite { .. }
         | ClientMsg::TerminalFollowInviteStagingOnly { .. }
@@ -5633,6 +5645,118 @@ fn lock_terminals(
     terminals: &Mutex<TerminalManager>,
 ) -> std::sync::MutexGuard<'_, TerminalManager> {
     terminals.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The environment tunnel verbs (see `crate::env_access::broker`). A network
+/// peer never gets here (`refuse_for_network`). The asker's pid comes from the
+/// socket, never from the frame.
+fn handle_env_access_msg(
+    msg: ClientMsg,
+    trust: PeerTrust,
+    cap: Option<&OperatorCap>,
+    peer: Option<&PeerInfo>,
+    conn_key: &str,
+    terminals: &Arc<Mutex<TerminalManager>>,
+    targeted_tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    use crate::env_access::{OpenRequest, TunnelRefusal};
+    let tunnels = lock_terminals(terminals).env_access();
+    let Some(tunnels) = tunnels else {
+        let reply = match msg {
+            ClientMsg::EnvTunnelOpen { .. } | ClientMsg::EnvTunnelClose { .. } => {
+                ServerMsg::EnvTunnelRefused {
+                    code: TunnelRefusal::PolicyAbsent.code().into(),
+                }
+            }
+            ClientMsg::EnvTunnelList => ServerMsg::EnvTunnelList { tunnels: vec![] },
+            _ => return,
+        };
+        let _ = targeted_tx.send(reply);
+        return;
+    };
+    // The verified app's answers, previews and reloads need its cap too.
+    let operator = trust == PeerTrust::OperatorApp && cap.is_some();
+    match msg {
+        ClientMsg::EnvTunnelOpen { tunnel_id } => {
+            let req = OpenRequest {
+                tunnel_id,
+                peer_pid: peer
+                    .and_then(|p| u32::try_from(p.pid).ok())
+                    .filter(|p| *p > 1),
+            };
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                let gone = {
+                    let tx = tx.clone();
+                    async move { tx.closed().await }
+                };
+                let reply = match tunnels.open_until(req, gone).await {
+                    Ok(opened) => ServerMsg::EnvTunnelOpened {
+                        tunnel_id: opened.tunnel_id.clone(),
+                        port: opened.port,
+                        expires_at: opened
+                            .expires_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    },
+                    Err(refusal) => ServerMsg::EnvTunnelRefused {
+                        code: refusal.code().into(),
+                    },
+                };
+                // The asker left while the tunnel opened: nobody holds its port.
+                if let (Err(_), ServerMsg::EnvTunnelOpened { tunnel_id, .. }) =
+                    (tx.send(reply.clone()), &reply)
+                {
+                    let _ = tunnels.close(tunnel_id).await;
+                }
+            });
+        }
+        ClientMsg::EnvTunnelClose { tunnel_id } => {
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                let reply = match tunnels.close(&tunnel_id).await {
+                    Ok(()) => ServerMsg::EnvTunnelList {
+                        tunnels: tunnels.list(),
+                    },
+                    Err(refusal) => ServerMsg::EnvTunnelRefused {
+                        code: refusal.code().into(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+        ClientMsg::EnvTunnelList => {
+            let _ = targeted_tx.send(ServerMsg::EnvTunnelList {
+                tunnels: tunnels.list(),
+            });
+        }
+        ClientMsg::EnvTunnelConfirmAnswer {
+            request_id,
+            approve,
+        } => {
+            if operator && !tunnels.answer(trust, conn_key, &request_id, approve) {
+                debug!(
+                    conn_key,
+                    "env tunnel answer for no pending request: ignored"
+                );
+            }
+        }
+        ClientMsg::EnvPolicyReloadPreview if operator => {
+            if let Some(reply) = tunnels.preview(trust, conn_key) {
+                let _ = targeted_tx.send(reply);
+            }
+        }
+        ClientMsg::EnvPolicyReloadConfirm { preview_id } if operator => {
+            let tx = targeted_tx.clone();
+            let conn_key = conn_key.to_owned();
+            tokio::spawn(async move {
+                if let Some(reply) = tunnels.confirm_reload(trust, &conn_key, &preview_id).await {
+                    let _ = tx.send(reply);
+                }
+            });
+        }
+        // A preview or reload from anyone but the verified app is ignored.
+        _ => {}
+    }
 }
 
 /// A terminal verb from a local peer. Without an [`OperatorCap`] it changes
@@ -7735,7 +7859,14 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         // each goes to chosen connections only, never to everyone.
         ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
-        | ServerMsg::RemoteShellResolved { .. } => false,
+        | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. } => false,
         // This variant is TUI-internal; the daemon never produces it and should
         // never forward it even if it somehow appears.
         ServerMsg::DaemonReconnected => false,

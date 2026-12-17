@@ -1,0 +1,6 @@
+{
+  "type": "env_policy_state",
+  "state": "rejected",
+  "reason": "parse_error",
+  "refused": "preview_stale"
+}

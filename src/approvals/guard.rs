@@ -4,6 +4,12 @@
 //! runs one. [`evaluate`] decides from the PreToolUse hook payload and a
 //! [`PaneProbe`] alone: no config file, env switch, permission mode or rule
 //! list can turn a block into an allow.
+//!
+//! Database tunnels are not the guard's to allow: the daemon alone opens a
+//! port-forward, for a launcher pinned in the root-owned environment policy
+//! ([`crate::env_access`]). The guard still blocks every typed SSM/ECS session
+//! in every environment, whatever the profile. The full contract, rewritten
+//! for sanctioned tunnels, is in `docs/production-shell-guard.md`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -145,7 +151,7 @@ pub struct SystemPaneProbe {
 }
 
 /// `(pid, ppid, args)` for every process.
-type ProcessTable = Vec<(u32, u32, String)>;
+pub type ProcessTable = Vec<(u32, u32, String)>;
 
 /// How long one `tmux` or `ps` run may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -212,30 +218,35 @@ impl SystemPaneProbe {
 
     fn processes(&self) -> Result<&ProcessTable, ProbeError> {
         self.processes
-            .get_or_init(|| {
-                let mut cmd = Command::new("/bin/ps");
-                cmd.env_clear();
-                cmd.args(["-axo", "pid=,ppid=,args="]);
-                let out = run_with_timeout(&mut cmd, "ps")?;
-                if !out.status.success() {
-                    return Err(ProbeError::Failed {
-                        command: "ps".into(),
-                        message: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-                    });
-                }
-                Ok(String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        let mut it = line.split_whitespace();
-                        let pid = it.next()?.parse().ok()?;
-                        let ppid = it.next()?.parse().ok()?;
-                        Some((pid, ppid, it.collect::<Vec<_>>().join(" ")))
-                    })
-                    .collect())
-            })
+            .get_or_init(process_snapshot)
             .as_ref()
             .map_err(Clone::clone)
     }
+}
+
+/// One `ps -axo pid=,ppid=,args=` snapshot of every process, bounded by
+/// [`PROBE_TIMEOUT`] and run with an empty environment. Shared by the pane
+/// probe and the environment-access launcher check.
+pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env_clear();
+    cmd.args(["-axo", "pid=,ppid=,args="]);
+    let out = run_with_timeout(&mut cmd, "ps")?;
+    if !out.status.success() {
+        return Err(ProbeError::Failed {
+            command: "ps".into(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let ppid = it.next()?.parse().ok()?;
+            Some((pid, ppid, it.collect::<Vec<_>>().join(" ")))
+        })
+        .collect())
 }
 
 /// tmux at a fixed install location, so a `tmux` an agent puts earlier on

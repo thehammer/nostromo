@@ -3620,6 +3620,35 @@ pub enum ClientMsg {
         request_id: String,
         device: String,
     },
+
+    // ── environment access (G2; never from a network peer) ───────────────────
+    /// The person's answer to an `EnvTunnelConfirmRequest`. Operator app only;
+    /// from anyone else it is ignored.
+    EnvTunnelConfirmAnswer {
+        request_id: String,
+        approve: bool,
+    },
+    /// Open the policy tunnel `tunnel_id` (`nostromo tunnel open`). A local
+    /// peer; the daemon checks the asker's ancestry for a pinned launcher.
+    /// Replies `EnvTunnelOpened` or `EnvTunnelRefused`.
+    EnvTunnelOpen {
+        tunnel_id: String,
+    },
+    /// Close an open tunnel. Replies `EnvTunnelList` or `EnvTunnelRefused`.
+    EnvTunnelClose {
+        tunnel_id: String,
+    },
+    /// The tunnels open now. Replies `EnvTunnelList`.
+    EnvTunnelList,
+    /// Read and validate the policy file now, without loading it. Operator
+    /// app only. Replies `EnvPolicyPreview`.
+    EnvPolicyReloadPreview,
+    /// Load the policy shown in the preview `preview_id`: the same connection,
+    /// within 120 s, and the file unchanged since. Operator app only. Replies
+    /// `EnvPolicyState`.
+    EnvPolicyReloadConfirm {
+        preview_id: String,
+    },
 }
 
 // ── background tasks ──────────────────────────────────────────────────────────
@@ -5747,6 +5776,107 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seen_fingerprint: Option<String>,
     },
+
+    // ── environment access (G2; local peers only, never a network peer) ──────
+    /// A pinned launcher asked for a tunnel the policy says needs a person's
+    /// click. Targeted to operator-app connections that declared
+    /// `env_tunnel_confirm`, and to no one else. Closed facts only: no
+    /// account, host, path or command.
+    EnvTunnelConfirmRequest {
+        request_id: String,
+        tunnel_id: String,
+        class: crate::env_access::EnvClass,
+        access: crate::env_access::Access,
+        /// The policy's label for what the tunnel reaches (`portal database`).
+        host_class: String,
+        /// The launcher's name from the policy.
+        launcher: String,
+        ttl_secs: u64,
+        /// The agent session whose `claude` is an ancestor of the asker, as the
+        /// daemon worked it out; `null` when none is.
+        focus_tag: Option<String>,
+        /// RFC 3339 UTC: when the daemon gives up waiting.
+        expires_at: String,
+    },
+    /// How a tunnel confirm request ended (the sheet closes): `approved`,
+    /// `denied`, `timed_out`, `operator_gone` or `requester_gone`. Targeted to
+    /// the same connections as the request.
+    EnvTunnelResolved {
+        request_id: String,
+        outcome: String,
+    },
+    /// The tunnel is open on `127.0.0.1:port` until `expires_at` (RFC 3339 UTC).
+    /// The reply to `env_tunnel_open`, to the asker alone.
+    EnvTunnelOpened {
+        tunnel_id: String,
+        port: u16,
+        expires_at: String,
+    },
+    /// An `env_tunnel_open` or `env_tunnel_close` was refused; `code` is one of
+    /// a closed set (see `docs/environment-access.md`).
+    EnvTunnelRefused {
+        code: String,
+    },
+    /// The tunnels open now (the reply to `env_tunnel_list` and to a close).
+    EnvTunnelList {
+        tunnels: Vec<EnvTunnelListEntry>,
+    },
+    /// What a policy reload would load, for the operator app to confirm.
+    /// Closed facts only: ids, classes, access, labels, TTLs, launcher names
+    /// and whether each launcher's pin differs from the loaded policy's. Never
+    /// an account id, host, path or URL.
+    EnvPolicyPreview {
+        preview_id: String,
+        /// `loaded`, `absent` or `rejected`: what the file on disk is now.
+        state: String,
+        /// The rejection reason when `state` is `rejected`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        tunnels: Vec<EnvPolicyPreviewTunnel>,
+        launchers: Vec<EnvPolicyPreviewLauncher>,
+    },
+    /// The policy the daemon holds (`loaded`, `absent` or `rejected` with its
+    /// `reason`). The reply to `env_policy_reload_confirm`; `refused` says why a
+    /// confirm changed nothing (`preview_unknown`, `preview_expired`,
+    /// `preview_stale`).
+    EnvPolicyState {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
+}
+
+/// One open tunnel in `EnvTunnelList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvTunnelListEntry {
+    pub tunnel_id: String,
+    pub class: crate::env_access::EnvClass,
+    pub access: crate::env_access::Access,
+    pub host_class: String,
+    pub port: u16,
+    /// RFC 3339 UTC.
+    pub expires_at: String,
+}
+
+/// One tunnel in an `EnvPolicyPreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPolicyPreviewTunnel {
+    pub id: String,
+    pub class: crate::env_access::EnvClass,
+    pub access: crate::env_access::Access,
+    pub host_class: String,
+    pub ttl_secs: u64,
+}
+
+/// One launcher in an `EnvPolicyPreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPolicyPreviewLauncher {
+    pub name: String,
+    pub tunnels: Vec<String>,
+    /// Its pin differs from the loaded policy's (or it is new).
+    pub hash_changed: bool,
 }
 
 /// How a satellite's uplink to its primary is secured, or why it is not up
