@@ -1400,7 +1400,8 @@ push run of the merge commit is read the same way. A **false negative** is a fai
 that the advice did not select (`select` or `mac gate off`; `run all` cannot have one), whether or not
 the map knew the class. A class the map did not know (one added since the map's commit, the
 new-class case of "Gating later" below, or one of the up to 10% the map may leave out) counts too and
-is flagged `"unmapped": true` (summary column "in map": `no`). It is a `::warning::` and a row of the
+is flagged `"unmapped": true` (summary column "in map": `no`). Each row keeps the advice's `selected` and
+`skipped` classes to judge this (a `run all` row stores `selected: []`: everything ran). It is a `::warning::` and a row of the
 summary table; the workflow still succeeds.
 
 Rows whose CI is still running or missing are `pending` and recomputed on the next run; final rows
