@@ -7,18 +7,28 @@
       that commit and NostromoBuildDirty is 0; with --build both targets carry that build number.
   ios_archive_check.py entitlements-file <path>   the committed entitlements file exists and carries aps-environment
   ios_archive_check.py entitlement          read an entitlements plist on stdin: aps-environment must be production
-  ios_archive_check.py key-file <path>      the file exists and only its owner can read it (never reads it)
-  ios_archive_check.py export-options <in> <out> <export|upload>   copy ExportOptions.plist with its destination set
+  ios_archive_check.py key-file <path> <key id>   the file exists, only its owner can read it (never reads it)
+      and it keeps the name Apple gave it, AuthKey_<key id>.p8 (altool finds the key by that name)
+  ios_archive_check.py export-options <in> <out> export   copy ExportOptions.plist with its destination set
   ios_archive_check.py summary <X.xcarchive>   print `key=value` lines: version, build, commit
+  ios_archive_check.py disk-free <path> <min GB>   at least that much space is free where <path> would be written
+  ios_archive_check.py record <file> <commit> <build> <version>   write the last-upload record (atomically, 0600)
+  ios_archive_check.py record-read <file>   print the record as `key=value` lines; exit 1 when there is none
 
 Exit 0 when everything holds; otherwise 1 with one line per problem on stderr. None of these
-reads, prints or logs a key: `key-file` looks at the file's mode only.
+reads, prints or logs a key: `key-file` looks at the file's mode and name only, and its messages never
+carry the path or the key id. The record holds the commit, build number, marketing version and UTC time,
+never a credential or a path.
 """
 
+import datetime
+import json
 import os
 import plistlib
+import shutil
 import stat
 import sys
+import tempfile
 
 APP = "Products/Applications"
 MANIFEST = "PrivacyInfo.xcprivacy"
@@ -98,7 +108,9 @@ def check_entitlements_file(path):
     return [] if "aps-environment" in ent else [f"{path} has no aps-environment"]
 
 
-def check_key_file(path):
+def check_key_file(path, key_id):
+    if os.path.basename(path) != f"AuthKey_{key_id}.p8":
+        return ["the key file is not named AuthKey_<key id>.p8: rename the key file to the name Apple gave it"]
     try:
         st = os.stat(path)
     except OSError:
@@ -108,6 +120,57 @@ def check_key_file(path):
     if st.st_mode & 0o077:
         return ["the key file is readable by group or others: chmod 600 it"]
     return []
+
+
+def check_disk_free(path, min_gb):
+    probe = os.path.abspath(path)
+    while not os.path.exists(probe) and os.path.dirname(probe) != probe:
+        probe = os.path.dirname(probe)
+    free_gb = shutil.disk_usage(probe).free / 1e9
+    if free_gb < min_gb:
+        return [f"only {free_gb:.1f} GB free, below the {min_gb:g} GB floor (an archive needs several GB)"]
+    return []
+
+
+def _make_private_dir(path):
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for d in reversed(missing):
+        os.mkdir(d, 0o700)
+
+
+def write_record(path, commit, build, version):
+    directory = os.path.dirname(path)
+    _make_private_dir(directory)
+    record = {
+        "commit": commit,
+        "build": build,
+        "version": version,
+        "time": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    fd, tmp = tempfile.mkstemp(prefix=".last-upload.", dir=directory)  # mkstemp creates it 0600
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(record, fh)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def read_record(path):
+    try:
+        with open(path) as fh:
+            record = json.load(fh)
+        return [f"{k}={record[k]}" for k in ("commit", "build", "version", "time")], []
+    except (OSError, ValueError, KeyError, TypeError):
+        return [], ["there is no readable upload record"]
 
 
 def main(argv):
@@ -133,9 +196,17 @@ def main(argv):
         problems = check_entitlement(sys.stdin.buffer.read())
     elif cmd == "entitlements-file" and len(rest) == 1:
         problems = check_entitlements_file(rest[0])
-    elif cmd == "key-file" and len(rest) == 1:
-        problems = check_key_file(rest[0])
-    elif cmd == "export-options" and len(rest) == 3 and rest[2] in ("export", "upload"):
+    elif cmd == "key-file" and len(rest) == 2:
+        problems = check_key_file(rest[0], rest[1])
+    elif cmd == "disk-free" and len(rest) == 2:
+        problems = check_disk_free(rest[0], float(rest[1]))
+    elif cmd == "record" and len(rest) == 4:
+        write_record(*rest)
+    elif cmd == "record-read" and len(rest) == 1:
+        lines, problems = read_record(rest[0])
+        if lines:
+            print("\n".join(lines))
+    elif cmd == "export-options" and len(rest) == 3 and rest[2] == "export":
         opts = _plist(rest[0])
         opts["destination"] = rest[2]
         with open(rest[1], "wb") as fh:
