@@ -2572,9 +2572,12 @@ fn a_target_version_that_means_nothing_to_a_defer_or_ignore(c: &Case) -> bool {
     c.state != ManualState::Held && c.held_tv.is_some() && c.held_tv != c.now_tv
 }
 
+/// One named way a manual state may keep a row hidden.
+type OnPurpose = (&'static str, fn(&Case) -> bool);
+
 /// The whole allow-list: the ways a manual state may keep a row hidden, by
 /// name.  A case the daemon keeps hidden that none of these describes is a bug.
-const HIDDEN_ON_PURPOSE: &[(&str, fn(&Case) -> bool)] = &[
+const HIDDEN_ON_PURPOSE: &[OnPurpose] = &[
     ("no event at all", no_event_at_all),
     (
         "a hold whose head changed or is unknown",

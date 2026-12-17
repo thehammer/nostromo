@@ -706,16 +706,15 @@ pub fn classify(
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
-    entry: Option<&HiddenEntry>,
-    entry_applies: bool,
+    manual: Option<(&HiddenEntry, ManualVerdict)>,
 ) -> Option<PrQueueItem> {
     // A manual state in doubt (see `judge_manual`) does not place the row; it
     // still rides along in `hidden`.
     let auto = curate_candidate(c, me, my_teams)?;
-    let curated = if entry_applies {
-        fold_manual(auto, entry)
-    } else {
-        auto
+    let entry = manual.map(|(e, _)| e);
+    let curated = match manual {
+        Some((e, ManualVerdict::Applies)) => fold_manual(auto, Some(e)),
+        _ => auto,
     };
 
     // The short-lived approval suppression (a bridge over search-index lag) is
@@ -1270,11 +1269,11 @@ pub fn render_items(
     let items: Vec<PrQueueItem> = ordered
         .into_iter()
         .filter_map(|c| {
-            let entry = manual.store.get(&c.repo, c.number);
-            let applies = entry.is_some_and(|e| {
-                judge_candidate(e, c, me, my_teams, manual_now) == ManualVerdict::Applies
-            });
-            classify(c, me, my_teams, suppress, now_secs, scope, entry, applies)
+            let entry = manual
+                .store
+                .get(&c.repo, c.number)
+                .map(|e| (e, judge_candidate(e, c, me, my_teams, manual_now)));
+            classify(c, me, my_teams, suppress, now_secs, scope, entry)
         })
         .collect();
 

@@ -270,12 +270,15 @@ again. A defer, ignore or hold is in doubt:
 Hidden on purpose, by design (the exhaustive test in
 `tests/perri_curation_manual.rs` names the same list):
 
+- no event at all;
 - a hold whose head changed or cannot be read (a hold survives rebases);
 - a defer or ignore set not to come back on a new head, whatever its head;
 - a review request older than the state (beyond the 2-minute margin);
-- a missing timeline read on a PR the review-requested search does not list
-  (no evidence of a request);
-- a `set_at` ahead of the clock by less than 30 days.
+- a failed or stale timeline read on a PR the review-requested search does
+  not list (no evidence of a request);
+- a `set_at` ahead of the clock by no more than 30 days;
+- an `until` still ahead, within 30 days;
+- a target version, which means nothing to a defer or an ignore.
 
 A holds file that cannot be read starts empty: every row is shown. A frame
 rendered between fetches (an op, an expiry) is published even while the last
