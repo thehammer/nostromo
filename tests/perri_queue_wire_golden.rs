@@ -379,6 +379,53 @@ fn history_resp() -> ServerMsg {
     }
 }
 
+/// A history whose newest line is a mention clearing a state.
+fn history_mention_resp() -> ServerMsg {
+    let entry = AuditEntry {
+        ts: "2026-12-17T09:00:00Z".parse().unwrap(),
+        repo: "example-org/app".into(),
+        number: 102,
+        event: AuditEvent::Resurfaced,
+        state: None,
+        reason_code: None,
+        reason: None,
+        deferred_to: None,
+        set_by: None,
+        head_sha: Some("sha-102".into()),
+        resurface_on: Vec::new(),
+        cause: Some(AuditCause::MentionedYou),
+        count: None,
+    };
+    ServerMsg::PerriQueueHistoryResp {
+        request_id: "req-3".into(),
+        entries: vec![entry],
+        outcome: "ok".into(),
+    }
+}
+
+#[test]
+fn a_history_line_for_a_mention_carries_the_cause_mentioned_you_on_the_wire() {
+    golden(
+        "frame-perri-queue-history-mention-resp.json",
+        &history_mention_resp(),
+    );
+    let text = std::fs::read_to_string(fixture_path("frame-perri-queue-history-mention-resp.json"))
+        .unwrap();
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match msg {
+        ServerMsg::PerriQueueHistoryResp { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].event, AuditEvent::Resurfaced);
+            assert_eq!(entries[0].cause, Some(AuditCause::MentionedYou));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(AuditCause::MentionedYou).unwrap(),
+        "mentioned_you"
+    );
+}
+
 #[test]
 fn the_manual_state_messages_match_their_committed_golden_files_byte_for_byte() {
     golden("frame-perri-queue-act.json", &act());

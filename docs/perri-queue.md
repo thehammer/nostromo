@@ -208,9 +208,9 @@ write replaces an earlier one.
 
 | State | Group | Comes back when |
 |---|---|---|
-| `deferred` | `deferred` | `until` passes (default 7 days), a new head (unless `resurface_on_new_head: false`), a re-request, or unhide. |
-| `ignored` | `ignored` | A new head (unless `until_head_changes: false`), `until`, a re-request, or unhide. |
-| `held` | `held` | `until`, a re-request, unhide, or (dependabot) a different target version. **Not** a new head. |
+| `deferred` | `deferred` | `until` passes (default 7 days), a new head (unless `resurface_on_new_head: false`), a re-request, a mention, or unhide. |
+| `ignored` | `ignored` | A new head (unless `until_head_changes: false`), `until`, a re-request, a mention, or unhide. |
+| `held` | `held` | `until`, a re-request, a mention, unhide, or (dependabot) a different target version. **Not** a new head. |
 | `shown_by_hand` | `needs_you` (`shown_by_hand`) | Unhide on a row waiting on its author: the automatic `awaiting_author` is lifted until the head changes. |
 
 They are set by the operator (the Mac app's `PerriQueueAct`, recorded as
@@ -239,12 +239,23 @@ read):
 | Event | Clears | Audit |
 |---|---|---|
 | A review requested of the operator (or a team of his) after the state was set, or up to 2 minutes before it (a margin for the daemon's clock running a little ahead of GitHub's) | every manual state | `resurfaced`, cause `rerequested` |
+| The operator mentioned by name after the state was set, with the same 2-minute margin (a mention before it does not count) | `deferred`, `ignored`, `held` | `resurfaced`, cause `mentioned_you` |
 | A `set_at` or `until` more than 30 days past now (only a clock that ran ahead when the state was set can make one) | every state but `shown_by_hand` | `expired`, cause `clock_ahead` |
 | `until` passes | the state (the queue wakes at the soonest `until` to re-render) | `expired`, cause `until` |
 | New head | `ignored` (unless `until_head_changes: false`), `deferred` (unless `resurface_on_new_head: false`), `shown_by_hand`. A stored head that was never known (an empty one) counts as old once the PR's head is known. | `resurfaced`, cause `new_head` |
 | New head | **not** `held` | |
 | A dependabot PR's target version differs from the one held at | `held`, after which the dependabot rule judges it again (a major is held again by rule, audited `set` by `rule`) | `resurfaced`, cause `target_version` |
 | The PR closed or merged | the state | `retired`, cause `closed` or `merged` |
+
+A mention is the operator's decision (2026-12-17): someone addressed him by
+name, so a defer, an ignore and a hold end. The row then shows where the
+automatic rules put it: on a PR he reviewed, the mention since his review reads
+`mentioned_you`; on one he never reviewed it reads as the rules say, and the
+history line carries the cause `mentioned_you`.
+
+Three events do **not** clear a manual state, on purpose (they are noisy): the
+author replying, a dismissal of the operator's review, and "ready for review"
+again. They stay in the exhaustive test's hidden-on-purpose list.
 
 A PR with a state that is not open in the ledger is probed once (the existing
 one-PR GraphQL read, at most 10 a poll) to learn whether it closed or merged.
@@ -265,7 +276,9 @@ again. A defer, ignore or hold is in doubt:
 - while the timeline read is missing (failed, put off by the read budget, or
   older than the PR's `updated_at`) and the `review-requested:@me` search lists
   the PR: the listing may be a re-request the timeline would have shown;
-- while a held dependabot PR's target version cannot be read.
+- while a held dependabot PR's target version cannot be read;
+- while a mention of the operator is in the timeline with a time that cannot be
+  read: it may be after the state.
 
 Hidden on purpose, by design (the exhaustive test in
 `tests/perri_curation_manual.rs` names the same list):
@@ -278,7 +291,11 @@ Hidden on purpose, by design (the exhaustive test in
   not list (no evidence of a request);
 - a `set_at` ahead of the clock by no more than 30 days;
 - an `until` still ahead, within 30 days;
-- a target version, which means nothing to a defer or an ignore.
+- a target version, which means nothing to a defer or an ignore;
+- a mention of the operator before the state was set (beyond the 2-minute
+  margin);
+- the author replying, a dismissal and "ready for review" again, which never
+  clear a manual state.
 
 A holds file that cannot be read starts empty: every row is shown. A frame
 rendered between fetches (an op, an expiry) is published even while the last

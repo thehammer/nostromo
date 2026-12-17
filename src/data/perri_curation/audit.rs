@@ -53,6 +53,8 @@ pub enum AuditEvent {
 pub enum AuditCause {
     NewHead,
     Rerequested,
+    /// The operator was mentioned after the state was set.
+    MentionedYou,
     Until,
     TargetVersion,
     Closed,

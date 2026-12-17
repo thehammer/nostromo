@@ -1908,6 +1908,7 @@ fn quiet_facts(head: &str) -> ResurfaceFacts<'_> {
         now: ts(START),
         head_sha: head,
         requests: &[],
+        mentions: &[],
         requests_fresh: true,
         listed_requested: false,
         target_version: None,
@@ -1969,6 +1970,133 @@ fn with_nothing_else_going_on_the_stored_and_current_heads_alone_decide_the_verd
 #[test]
 fn the_re_request_margin_is_two_minutes() {
     assert_eq!(REREQUEST_SKEW, Span::minutes(2));
+}
+
+// ── A mention of the operator clears a defer, an ignore and a hold ───────────
+
+const MENTIONED_YOU: ManualVerdict =
+    ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::MentionedYou);
+
+/// When the one mention in the timeline was made, against `set_at`.
+#[derive(Debug, Clone, Copy)]
+enum Mention {
+    Nothing,
+    TenMinutesBefore,
+    TwoMinutesBefore,
+    OneMinuteBefore,
+    SameInstant,
+    After,
+    TimeUnreadable,
+}
+
+impl Mention {
+    fn at(self, set_at: DateTime<Utc>) -> Vec<Option<DateTime<Utc>>> {
+        match self {
+            Mention::Nothing => vec![],
+            Mention::TenMinutesBefore => vec![Some(set_at - Span::minutes(10))],
+            Mention::TwoMinutesBefore => vec![Some(set_at - Span::minutes(2))],
+            Mention::OneMinuteBefore => vec![Some(set_at - Span::minutes(1))],
+            Mention::SameInstant => vec![Some(set_at)],
+            Mention::After => vec![Some(set_at + Span::hours(1))],
+            Mention::TimeUnreadable => vec![None],
+        }
+    }
+
+    /// Later than the state, the 2-minute margin included.
+    fn counts(self) -> bool {
+        matches!(
+            self,
+            Mention::OneMinuteBefore | Mention::SameInstant | Mention::After
+        )
+    }
+}
+
+#[test]
+fn a_mention_after_the_state_clears_a_defer_an_ignore_and_a_hold_and_nothing_else_does() {
+    let mentions = [
+        Mention::Nothing,
+        Mention::TenMinutesBefore,
+        Mention::TwoMinutesBefore,
+        Mention::OneMinuteBefore,
+        Mention::SameInstant,
+        Mention::After,
+        Mention::TimeUnreadable,
+    ];
+    // (what the daemon knows, the PR's head now, the timeline read is fresh,
+    // the review-requested search lists the PR)
+    let worlds = [
+        ("head known and unchanged, fresh read", "sha-1", true, false),
+        ("stale read, PR not listed", "sha-1", false, false),
+        ("stale read, PR listed as requested", "sha-1", false, true),
+        ("head unreadable", "", true, false),
+    ];
+    for state in [
+        ManualState::Deferred,
+        ManualState::Ignored,
+        ManualState::Held,
+        ManualState::ShownByHand,
+    ] {
+        for (world, head, fresh, listed) in worlds {
+            for mention in mentions {
+                let entry = manual_entry(state, "sha-1", true);
+                let mentions = mention.at(entry.set_at);
+                let got = judge_manual(
+                    &entry,
+                    &ResurfaceFacts {
+                        now: ts(START),
+                        head_sha: head,
+                        requests: &[],
+                        mentions: &mentions,
+                        requests_fresh: fresh,
+                        listed_requested: listed,
+                        target_version: None,
+                    },
+                );
+                // What is in doubt when no mention clears the state: an
+                // unreadable mention time, a stale read of a PR the search
+                // lists, and, for a state that comes back on a new head, a head
+                // that cannot be read.
+                let in_doubt = matches!(mention, Mention::TimeUnreadable)
+                    || (!fresh && listed)
+                    || (head.is_empty() && state != ManualState::Held);
+                let want = if state == ManualState::ShownByHand {
+                    // It only ever lifts a row: a mention neither clears it
+                    // nor puts it in doubt.
+                    APPLIES
+                } else if mention.counts() {
+                    MENTIONED_YOU
+                } else if in_doubt {
+                    IN_DOUBT
+                } else {
+                    APPLIES
+                };
+                assert_eq!(got, want, "{state:?}, {world}, mention: {mention:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mention_is_measured_from_the_earlier_of_set_at_and_now() {
+    // The state says it was set an hour from now (a clock that ran ahead).
+    // A mention is judged against now, so one a minute ago counts and one ten
+    // minutes ago does not.
+    let mut entry = manual_entry(ManualState::Deferred, "sha-1", true);
+    entry.set_at = ts(START) + Span::hours(1);
+    for (mention, want) in [
+        (ts(START) - Span::minutes(1), MENTIONED_YOU),
+        (ts(START) - Span::minutes(10), APPLIES),
+    ] {
+        let mentions = [Some(mention)];
+        let got = judge_manual(
+            &entry,
+            &ResurfaceFacts {
+                mentions: &mentions,
+                ..quiet_facts("sha-1")
+            },
+        );
+        assert_eq!(got, want, "mention at {mention}");
+    }
 }
 
 // ── Perri round 1: a stale or failed fetch does not freeze the screen ────────
@@ -2388,6 +2516,9 @@ struct Case {
     set_at: Span,
     /// A review request of me, as an offset from `set_at`.
     request: Option<Span>,
+    /// A mention of me, as an offset from `set_at`: none at all, one whose
+    /// time cannot be read (`Some(None)`), or one at that offset.
+    mention: Option<Option<Span>>,
     /// The timeline read describes the PR as it is now.
     fresh: bool,
     /// The review-requested search lists the PR.
@@ -2400,7 +2531,7 @@ struct Case {
 
 /// How many values each dimension of [`Case`] takes, in the order
 /// [`case_at`] reads them.
-const DIMENSIONS: [usize; 11] = [3, 2, 2, 3, 6, 4, 5, 2, 2, 2, 3];
+const DIMENSIONS: [usize; 12] = [3, 2, 2, 3, 6, 4, 5, 2, 2, 2, 3, 6];
 
 fn case_at(mut i: usize) -> Case {
     let mut pick = |n: usize| {
@@ -2441,6 +2572,14 @@ fn case_at(mut i: usize) -> Case {
     let listed = [false, true][pick(2)];
     let held_tv = [None, Some("2.0")][pick(2)];
     let now_tv = [None, Some("2.0"), Some("3.0")][pick(3)];
+    let mention = [
+        None,
+        Some(Some(-Span::minutes(10))),
+        Some(Some(-Span::minutes(1))),
+        Some(Some(Span::zero())),
+        Some(Some(Span::minutes(1))),
+        Some(None),
+    ][pick(6)];
     Case {
         state,
         ron,
@@ -2449,6 +2588,7 @@ fn case_at(mut i: usize) -> Case {
         until,
         set_at,
         request,
+        mention,
         fresh,
         listed,
         held_tv,
@@ -2473,9 +2613,26 @@ impl Case {
         self.request.map(|d| self.set_at_time() + d)
     }
 
-    /// A request counts as after the state when it is later than this.
+    /// When I was mentioned, as the timeline read gives it: `None` is a
+    /// mention whose time cannot be read.
+    fn mentions(&self) -> Vec<Option<DateTime<Utc>>> {
+        self.mention
+            .into_iter()
+            .map(|m| m.map(|d| self.set_at_time() + d))
+            .collect()
+    }
+
+    /// A request or a mention counts as after the state when it is later than
+    /// this.
     fn request_horizon(&self) -> DateTime<Utc> {
         self.set_at_time().min(Case::now()) - Span::minutes(2)
+    }
+
+    fn mention_counts(&self) -> bool {
+        self.mentions()
+            .iter()
+            .flatten()
+            .any(|t| *t > self.request_horizon())
     }
 
     fn head_sensitive(&self) -> bool {
@@ -2492,12 +2649,14 @@ impl Case {
         entry.until = self.until_time();
         entry.target_version = self.held_tv.map(str::to_owned);
         let requests: Vec<DateTime<Utc>> = self.request_time().into_iter().collect();
+        let mentions = self.mentions();
         judge_manual(
             &entry,
             &ResurfaceFacts {
                 now: Case::now(),
                 head_sha: self.current,
                 requests: &requests,
+                mentions: &mentions,
                 requests_fresh: self.fresh,
                 listed_requested: self.listed,
                 target_version: self.now_tv,
@@ -2514,6 +2673,12 @@ fn reasons_to_show(c: &Case) -> Vec<&'static str> {
     let mut why = Vec::new();
     if c.request_time().is_some_and(|t| t > c.request_horizon()) {
         why.push("a review was requested of me after the state was set");
+    }
+    if c.mention_counts() {
+        why.push("a mention of me after the state was set");
+    }
+    if c.mention == Some(None) {
+        why.push("a mention whose time cannot be read");
     }
     if c.until_time().is_some_and(|u| u <= now) {
         why.push("its until has passed");
@@ -2535,6 +2700,7 @@ fn reasons_to_show(c: &Case) -> Vec<&'static str> {
 
 fn no_event_at_all(c: &Case) -> bool {
     c.request.is_none()
+        && c.mention.is_none()
         && c.until.is_none()
         && c.set_at <= Span::zero()
         && c.fresh
@@ -2553,6 +2719,13 @@ fn a_defer_or_ignore_set_not_to_come_back(c: &Case) -> bool {
 
 fn a_request_older_than_the_state(c: &Case) -> bool {
     c.request_time().is_some_and(|t| t <= c.request_horizon())
+}
+
+fn a_mention_older_than_the_state(c: &Case) -> bool {
+    c.mentions()
+        .iter()
+        .flatten()
+        .any(|t| *t <= c.request_horizon())
 }
 
 fn a_stale_read_on_an_unlisted_pr(c: &Case) -> bool {
@@ -2592,6 +2765,10 @@ const HIDDEN_ON_PURPOSE: &[OnPurpose] = &[
         a_request_older_than_the_state,
     ),
     (
+        "a mention before the state (beyond the 2-minute margin)",
+        a_mention_older_than_the_state,
+    ),
+    (
         "a failed or stale timeline read on a PR the review-requested search does not list",
         a_stale_read_on_an_unlisted_pr,
     ),
@@ -2607,6 +2784,18 @@ const HIDDEN_ON_PURPOSE: &[OnPurpose] = &[
         "a target version means nothing to a defer or an ignore",
         a_target_version_that_means_nothing_to_a_defer_or_ignore,
     ),
+];
+
+/// The events that never clear a defer, an ignore or a hold, by name.  The
+/// enumeration below cannot take them (`judge_manual` does not see them), so
+/// `an_author_reply_a_dismissal_or_ready_again_never_clears_a_manual_state`
+/// proves each one at the queue level, and `docs/perri-queue.md` names the same
+/// list.  A hidden case is hidden on purpose for these too: none of them is a
+/// reason to show a row.
+const NEVER_CLEARS: [&str; 3] = [
+    "the author replying",
+    "a dismissal",
+    "\"ready for review\" again",
 ];
 
 /// One example per kind of failure, at most ~60 lines.
@@ -2695,4 +2884,214 @@ fn every_manual_state_with_a_resurface_event_an_expired_date_an_unknown_or_chang
         digest_kinds(&failures)
     );
     assert!(shown > 0 && applies > 0, "the enumeration covers both");
+}
+
+// ── A mention clears a manual state; three noisy events do not ───────────────
+
+/// After every state in these tests is set (the clock reads `START`).
+const AFTER_SET: &str = "2026-12-15T10:30:00Z";
+/// Before it, beyond the 2-minute margin.
+const BEFORE_SET: &str = "2026-12-15T09:00:00Z";
+
+fn user(login: &str) -> Value {
+    json!({"login": login, "__typename": "User"})
+}
+
+fn mention_of(who: &str, at: &str) -> Value {
+    json!({"__typename": "MentionedEvent", "actor": user(who), "createdAt": at})
+}
+
+/// The three manual states that a mention clears, as the ops that set them.
+fn hiding_ops(n: u64) -> [(&'static str, QueueOp, QueueGroup); 3] {
+    [
+        ("defer", defer(n, "ask later", Some("dave"), None), Deferred),
+        ("ignore", ignore(n, "not mine", Some(false)), Ignored),
+        ("hold", hold(n, "parked"), Held),
+    ]
+}
+
+#[tokio::test]
+async fn a_mention_of_the_operator_after_the_state_brings_a_pr_he_never_reviewed_back_and_says_why()
+{
+    for (what, op, group) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(group), "{what}");
+        assert!(!r.visible("B"), "{what}: hidden before the mention");
+
+        h.world.push_timeline("B", mention_of(ME, AFTER_SET));
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(NeedsYou), "{what}");
+        assert!(r.visible("B"), "{what}: shown after the mention");
+        assert!(h.caches.manual.store.get(REPO, B).is_none(), "{what}");
+
+        let newest = &h.history(B)[0];
+        assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+        assert_eq!(newest.cause, Some(AuditCause::MentionedYou), "{what}");
+        assert!(
+            h.audit_lines().iter().any(|l| l["number"] == B
+                && l["event"] == "resurfaced"
+                && l["cause"] == "mentioned_you"),
+            "{what}: the audit line says mentioned_you"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_mention_after_the_state_brings_back_a_pr_the_operator_reviewed_with_the_reason_mentioned_you(
+) {
+    for (what, op, group) in hiding_ops(W1) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        let r = h.poll().await;
+        assert_eq!(r.placed("W1").map(|p| p.0), Some(group), "{what}");
+
+        h.world.push_timeline("W1", mention_of(ME, AFTER_SET));
+        let r = h.poll().await;
+        assert_eq!(r.placed("W1"), Some((NeedsYou, MentionedYou)), "{what}");
+        assert!(r.visible("W1"), "{what}");
+        let newest = &h.history(W1)[0];
+        assert_eq!(newest.event, AuditEvent::Resurfaced, "{what}");
+        assert_eq!(newest.cause, Some(AuditCause::MentionedYou), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_mention_before_the_state_or_of_someone_else_leaves_the_state_alone() {
+    for (what, op, group) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        h.world.push_timeline("B", mention_of(ME, BEFORE_SET));
+        h.world
+            .push_timeline("B", mention_of("someone-else", AFTER_SET));
+        let r = h.poll().await;
+        assert_eq!(r.placed("B").map(|p| p.0), Some(group), "{what}");
+        assert!(!r.visible("B"), "{what}");
+        assert!(h.caches.manual.store.get(REPO, B).is_some(), "{what}");
+        assert_eq!(h.history(B)[0].event, AuditEvent::Set, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_mention_does_not_clear_a_row_the_operator_showed_by_hand() {
+    let mut h = Harness::new().await;
+    h.poll().await;
+    h.ok(unhide(W1));
+    let r = h.poll().await;
+    assert_eq!(r.placed("W1"), Some((NeedsYou, ShownByHand)));
+
+    h.world.push_timeline("W1", mention_of(ME, AFTER_SET));
+    h.poll().await;
+    let kept = h.caches.manual.store.get(REPO, W1).expect("still stored");
+    assert_eq!(kept.state, ManualState::ShownByHand);
+    assert!(
+        h.history(W1)
+            .iter()
+            .all(|e| e.event != AuditEvent::Resurfaced),
+        "nothing resurfaced"
+    );
+}
+
+#[tokio::test]
+async fn a_mention_whose_time_cannot_be_read_shows_the_row_and_keeps_the_state() {
+    for (what, op, _) in hiding_ops(B) {
+        let mut h = Harness::new().await;
+        h.poll().await;
+        h.ok(op);
+        h.world.push_timeline("B", mention_of(ME, "not-a-time"));
+        let r = h.poll().await;
+        assert!(r.visible("B"), "{what}: in doubt, so on the screen");
+        assert!(
+            h.caches.manual.store.get(REPO, B).is_some(),
+            "{what}: the state is not cleared on a guess"
+        );
+        assert!(
+            h.history(B)
+                .iter()
+                .all(|e| e.event != AuditEvent::Resurfaced),
+            "{what}"
+        );
+    }
+}
+
+/// What each name in [`NEVER_CLEARS`] looks like in the timeline of W1, after
+/// the state was set and after the operator's review.
+fn never_clearing_events() -> [Value; 3] {
+    [
+        json!({"__typename": "IssueComment", "author": user("carol"), "createdAt": AFTER_SET}),
+        json!({"__typename": "ReviewDismissedEvent", "createdAt": AFTER_SET,
+               "review": {"author": user(ME)}}),
+        json!({"__typename": "ReadyForReviewEvent", "actor": user("carol"), "createdAt": AFTER_SET}),
+    ]
+}
+
+#[tokio::test]
+async fn an_author_reply_a_dismissal_or_ready_again_never_clears_a_manual_state() {
+    for (name, node) in NEVER_CLEARS.iter().zip(never_clearing_events()) {
+        // The same event, with no state, does put W1 in front of the operator:
+        // the test would notice if it stopped being an event the queue sees.
+        let mut control = Harness::new().await;
+        control.world.push_timeline("W1", node.clone());
+        let r = control.poll().await;
+        assert_eq!(
+            r.placed("W1").map(|p| p.0),
+            Some(NeedsYou),
+            "{name}: control"
+        );
+
+        for (what, op, group) in hiding_ops(W1) {
+            let mut h = Harness::new().await;
+            h.poll().await;
+            h.ok(op);
+            h.world.push_timeline("W1", node.clone());
+            let r = h.poll().await;
+            assert_eq!(r.placed("W1").map(|p| p.0), Some(group), "{name}, {what}");
+            assert!(!r.visible("W1"), "{name}, {what}");
+            assert!(
+                h.caches.manual.store.get(REPO, W1).is_some(),
+                "{name}, {what}"
+            );
+            assert!(
+                h.history(W1)
+                    .iter()
+                    .all(|e| e.event != AuditEvent::Resurfaced),
+                "{name}, {what}"
+            );
+
+            // And a mention on top of it still clears the state.
+            h.world.push_timeline("W1", mention_of(ME, AFTER_SET));
+            // The PR moved again, so its timeline is read again.
+            h.world.pr("W1")["updated_at"] = json!("2026-12-15T13:00:00Z");
+            let r = h.poll().await;
+            assert_eq!(
+                r.placed("W1").map(|p| p.0),
+                Some(NeedsYou),
+                "{name}, {what}"
+            );
+            assert_eq!(
+                h.history(W1)[0].cause,
+                Some(AuditCause::MentionedYou),
+                "{name}, {what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_docs_name_the_same_events_that_never_clear_and_the_mention_cause() {
+    let docs = include_str!("../docs/perri-queue.md")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for name in NEVER_CLEARS {
+        assert!(
+            docs.contains(name),
+            "docs/perri-queue.md does not name {name}"
+        );
+    }
+    assert!(docs.contains("mentioned_you"));
 }

@@ -101,6 +101,9 @@ pub struct ActivityFacts {
     /// not I reviewed: a manual state is cleared by a request made after it
     /// was set.
     pub review_requests: Vec<(String, String)>,
+    /// When I was mentioned (RFC 3339), whether or not I reviewed: a manual
+    /// state is cleared by a mention made after it was set.
+    pub mentions: Vec<String>,
     /// What the same read said about the PR's own state.
     pub is_draft: bool,
     pub closed_or_merged: bool,
@@ -196,10 +199,20 @@ impl ActivityFacts {
             .filter(|e| e.kind == TimelineKind::ReviewRequested && !e.actor.is_empty())
             .map(|e| (e.actor.clone(), e.at.clone()))
             .collect();
+        let mentions: Vec<String> = timeline
+            .iter()
+            .filter(|e| {
+                e.kind == TimelineKind::Mentioned
+                    && !e.actor.is_empty()
+                    && logins_match(&e.actor, me)
+            })
+            .map(|e| e.at.clone())
+            .collect();
         let Some((t, review)) = mine else {
             return ActivityFacts {
                 head_oid: head_oid.to_owned(),
                 review_requests,
+                mentions,
                 ..ActivityFacts::default()
             };
         };
@@ -261,6 +274,7 @@ impl ActivityFacts {
             my_last_reviewed_head: review.commit_oid.clone(),
             head_oid: head_oid.to_owned(),
             review_requests,
+            mentions,
             ..ActivityFacts::default()
         }
     }

@@ -483,6 +483,9 @@ pub struct ResurfaceFacts<'a> {
     /// When a review was requested of me (or a team of mine), as far as the
     /// timeline read knows (an older read's requests did happen too).
     pub requests: &'a [DateTime<Utc>],
+    /// When I was mentioned, as far as the timeline read knows; `None` is a
+    /// mention whose time could not be read.
+    pub mentions: &'a [Option<DateTime<Utc>>],
     /// The timeline read describes the PR as it is now (read at its current
     /// `updated_at`).
     pub requests_fresh: bool,
@@ -508,6 +511,10 @@ pub enum ManualVerdict {
 ///
 /// - A review requested after the state was set (the 2-minute margin of
 ///   [`REREQUEST_SKEW`] included) clears any state.
+/// - A mention of me after the state was set (the same margin) clears a
+///   defer, an ignore and a hold.  An author reply, a dismissal and "ready for
+///   review again" do not.  A mention before the state does not count; one
+///   whose time cannot be read puts the state in doubt.
 /// - A `set_at` or `until` more than 30 days past now can only come from a
 ///   clock that ran ahead: the state is expired (`clock_ahead`).
 /// - `until` passing clears it.
@@ -523,6 +530,13 @@ pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdic
     let since = entry.set_at.min(f.now) - REREQUEST_SKEW;
     if f.requests.iter().any(|at| *at > since) {
         return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::Rerequested);
+    }
+    let hides = matches!(
+        entry.state,
+        ManualState::Deferred | ManualState::Ignored | ManualState::Held
+    );
+    if hides && f.mentions.iter().flatten().any(|at| *at > since) {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::MentionedYou);
     }
     let cap = f.now + Duration::days(validate::MAX_UNTIL_DAYS);
     let ahead = entry.set_at > cap || entry.until.is_some_and(|u| u > cap);
@@ -544,13 +558,10 @@ pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdic
             }
         }
     }
-    let hides = matches!(
-        entry.state,
-        ManualState::Deferred | ManualState::Ignored | ManualState::Held
-    );
     let doubt = (on_new_head && f.head_sha.is_empty())
         || (!f.requests_fresh && f.listed_requested)
-        || (held && entry.target_version.is_some() && f.target_version.is_none());
+        || (held && entry.target_version.is_some() && f.target_version.is_none())
+        || f.mentions.iter().any(Option::is_none);
     if hides && doubt {
         ManualVerdict::InDoubt
     } else {

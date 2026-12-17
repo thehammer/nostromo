@@ -956,6 +956,7 @@ fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
                     now,
                     head_sha: &e.head_sha,
                     requests: &[],
+                    mentions: &[],
                     requests_fresh: true,
                     listed_requested: false,
                     target_version: e.target_version.as_deref(),
@@ -1004,12 +1005,14 @@ fn judge_candidate(
         .then(|| dependabot::target_version(&c.title, &c.head_ref))
         .flatten();
     let requests = requests_of_me(c, me, teams);
+    let mentions = mentions_of_me(c);
     judge_manual(
         e,
         &ResurfaceFacts {
             now,
             head_sha: &c.head_sha,
             requests: &requests,
+            mentions: &mentions,
             requests_fresh: c.fresh_activity().is_some(),
             listed_requested: c.in_requested,
             target_version: target.as_deref(),
@@ -1032,6 +1035,24 @@ fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<chrono::Date
         })
         .filter_map(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).ok())
         .map(|t| t.with_timezone(&Utc))
+        .collect()
+}
+
+/// When I was mentioned, from the activity read (fresh or not).  A time that
+/// does not parse is `None`: the state is then in doubt, never cleared nor
+/// ignored.
+fn mentions_of_me(c: &Candidate) -> Vec<Option<chrono::DateTime<Utc>>> {
+    let Some(facts) = c.activity.as_ref() else {
+        return Vec::new();
+    };
+    facts
+        .mentions
+        .iter()
+        .map(|at| {
+            chrono::DateTime::parse_from_rfc3339(at)
+                .ok()
+                .map(|t| t.with_timezone(&Utc))
+        })
         .collect()
 }
 
