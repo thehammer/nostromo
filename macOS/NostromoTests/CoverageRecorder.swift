@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import XCTest
 
@@ -46,24 +45,33 @@ final class CoverageRecorder: NSObject, XCTestObservation {
         return letter(first) && scalars.dropFirst().allSatisfy { letter($0) || ($0 >= "0" && $0 <= "9") }
     }
 
-    /// Creates `directory`. Without a runtime (the profile symbols are missing) it writes `<dir>/RECORDER-ERROR`,
-    /// which fails the nightly shard rather than publishing an empty map, and returns nil.
+    /// Creates `directory`. Without a runtime (a build without the recorder condition) it writes
+    /// `<dir>/RECORDER-ERROR`, which fails the nightly shard rather than publishing an empty map, and returns nil.
     static func start(directory: URL, runtime: ProfileRuntime?) -> CoverageRecorder? {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard let runtime else {
             FileManager.default.createFile(atPath: directory.appendingPathComponent(errorMarker).path,
-                                           contents: Data("runtime symbols missing\n".utf8))
+                                           contents: Data("profile runtime not compiled in\n".utf8))
             return nil
         }
         return CoverageRecorder(directory: directory, runtime: runtime)
     }
 
+    /// The real profile runtime, or nil in a build without the NOSTROMO_COVERAGE_RECORDER compilation condition
+    /// (every PR build): only the nightly compiles `CoverageRecorderProfileRuntime.swift`, see there.
+    static func linkedRuntime() -> ProfileRuntime? {
+        #if NOSTROMO_COVERAGE_RECORDER
+        return LLVMProfileRuntime()
+        #else
+        return nil
+        #endif
+    }
+
     /// Called once by `TestBundleSetup`. Prints one marker line to stderr that the nightly checks for.
     static func install(environment: [String: String] = ProcessInfo.processInfo.environment) {
         guard let dir = directory(from: environment) else { return }
-        let runtime = LLVMProfileRuntime(imagePath: Bundle(for: CoverageRecorder.self).executablePath)
-        guard let recorder = start(directory: dir, runtime: runtime) else {
-            printToStandardError("coverage-recorder: ERROR runtime symbols missing")
+        guard let recorder = start(directory: dir, runtime: linkedRuntime()) else {
+            printToStandardError("coverage-recorder: ERROR profile runtime not compiled in (NOSTROMO_COVERAGE_RECORDER unset)")
             return
         }
         printToStandardError("coverage-recorder: active dir=\(dir.path)")
@@ -94,39 +102,4 @@ final class CoverageRecorder: NSObject, XCTestObservation {
     private static func printToStandardError(_ line: String) {
         FileHandle.standardError.write(Data((line + "\n").utf8))
     }
-}
-
-/// The real profile runtime of the test bundle's own image, resolved with `dlsym` at run time. Never declared
-/// with `@_silgen_name`/extern: an uninstrumented build (every PR build) has no such symbols and must still link.
-/// `init` fails when any symbol is absent.
-final class LLVMProfileRuntime: ProfileRuntime {
-    private typealias Reset = @convention(c) () -> Void
-    private typealias SetFilename = @convention(c) (UnsafePointer<CChar>) -> Void
-    private typealias Write = @convention(c) () -> Int32
-
-    private let resetCounters: Reset
-    private let setFilenamePointer: SetFilename
-    private let writeFile: Write
-
-    init?(imagePath: String?) {
-        guard let imagePath, let handle = dlopen(imagePath, RTLD_NOLOAD | RTLD_LAZY),
-              let reset = dlsym(handle, "__llvm_profile_reset_counters"),
-              let setName = dlsym(handle, "__llvm_profile_set_filename"),
-              let write = dlsym(handle, "__llvm_profile_write_file")
-        else { return nil }
-        resetCounters = unsafeBitCast(reset, to: Reset.self)
-        setFilenamePointer = unsafeBitCast(setName, to: SetFilename.self)
-        writeFile = unsafeBitCast(write, to: Write.self)
-    }
-
-    func reset() { resetCounters() }
-
-    /// The runtime keeps the pointer it is given (it does not copy the name), so each name is a C string that is
-    /// deliberately never freed: one small allocation per test class, for the life of the process.
-    func setFilename(_ path: String) {
-        guard let name = strdup(path) else { return }
-        setFilenamePointer(name)
-    }
-
-    func write() -> Int32 { writeFile() }
 }

@@ -61,6 +61,10 @@ jobs:
 
       # xcodebuild forwards TEST_RUNNER_-prefixed variables to the test process with the prefix
       # removed; both are set and the recorder's marker line shows which one arrived.
+      # NOSTROMO_COVERAGE_RECORDER_CONDITION turns on the NOSTROMO_COVERAGE_RECORDER compilation
+      # condition in the NostromoTests target only, which compiles the recorder's link-time bindings
+      # to the profile runtime (macOS/NostromoTests/CoverageRecorderProfileRuntime.swift). They link
+      # only in a coverage build, so nothing else ever sets it (a policy test pins that).
       - name: make mac-test (shard, with coverage)
         id: test
         timeout-minutes: 55
@@ -70,7 +74,7 @@ jobs:
           TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR: ${{ runner.temp }}/profraw
         run: |
           mkdir -p "$NOSTROMO_TEST_COVERAGE_DIR"
-          make mac-test SHARD="$SHARD" MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES"
+          make mac-test SHARD="$SHARD" MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER"
 
       # Never a half map: no marker line, no profile or an error marker fails the shard.
       - name: Check the coverage recorder ran
@@ -88,9 +92,10 @@ jobs:
             echo "::error::no 'coverage-recorder: active' line in the test log: the recorder never started"
             exit 1
           fi
-          count=$(find "$PROFRAW_DIR" -maxdepth 1 -name '*.profraw' | wc -l)
+          # Per-class profiles only: _tail.profraw is the runtime's at-exit write, not a class.
+          count=$(find "$PROFRAW_DIR" -maxdepth 1 -name '*.profraw' ! -name '_tail.profraw' | wc -l)
           if [ "$count" -eq 0 ]; then
-            echo "::error::the recorder wrote no .profraw file"
+            echo "::error::the recorder wrote no per-class .profraw file"
             exit 1
           fi
           echo "profiles: $count"

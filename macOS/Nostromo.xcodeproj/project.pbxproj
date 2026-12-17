@@ -858,6 +858,7 @@
 		ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */; };
 		ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TBG01 /* TestBundleSetup.swift */; };
 		ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */; };
+		ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */; };
 		ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */; };
 		ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TIG01 /* TestIsolationTests.swift */; };
 		ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */; };
@@ -1736,6 +1737,7 @@
 		ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodebaseCreateTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TBG01 /* TestBundleSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestBundleSetup.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorder.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderProfileRuntime.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TIG01 /* TestIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestIsolationTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoStateIsolationTests.swift; sourceTree = "<group>"; };
@@ -2709,6 +2711,7 @@
 				ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */,
 				ZZ0000000000000000TBG01 /* TestBundleSetup.swift */,
 				ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */,
+				ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */,
 				ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */,
 				ZZ0000000000000000TIG01 /* TestIsolationTests.swift */,
 				ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */,
@@ -4068,6 +4071,7 @@
 				ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */,
 				ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */,
 				ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */,
+				ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */,
 				ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */,
 				ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */,
 				ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */,
@@ -4286,6 +4290,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -4301,6 +4306,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;

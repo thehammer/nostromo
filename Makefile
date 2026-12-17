@@ -386,7 +386,9 @@ MAC_TEST_MAX_ALLOWANCE ?= 300
 ## assignment is macOS/ci/mac-shards.json, see docs/ci.md). Without SHARD it runs everything.
 ## The selection args are computed first so a bad config fails the target.
 ## MAC_TEST_EXTRA_FLAGS is empty everywhere except the nightly class-map workflow
-## (.github/workflows/test-class-map-nightly.yml), which passes `-enableCodeCoverage YES`.
+## (.github/workflows/test-class-map-nightly.yml), which passes `-enableCodeCoverage YES` and
+## NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER (compiles the coverage recorder's
+## profile-runtime bindings into NostromoTests; a build without coverage could not link them).
 ## Empty, the command is exactly the one every PR check runs.
 MAC_TEST_EXTRA_FLAGS ?=
 mac-test:
