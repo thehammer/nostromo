@@ -111,7 +111,7 @@ struct FredSlackConnectModel: CustomStringConvertible, CustomDebugStringConverti
         case .missingScopes:
             return "The app is missing permissions. Add them in the app's OAuth & Permissions page, reinstall, and copy the new token."
         case .unexpectedWriteScopes:
-            return "This token can post or change things in Slack. Remove those permissions from the app (keep only reading and "
+            return "This token carries permissions Fred doesn't use. Remove them from the app (keep only reading and "
                 + "marking read), reinstall, and try again."
         case .keychainDenied: return "macOS didn't let Nostromo save to the Keychain. Try again and choose Allow."
         case .unsupportedHost: return "Slack can only be connected on a Mac."
