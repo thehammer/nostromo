@@ -76,8 +76,8 @@ class TodaysConstantsTests(unittest.TestCase):
     def test_the_plan_is_exactly_the_four_documented_commands(self):
         self.assertEqual(runner.plan(), [
             ["cargo", "test", "--lib", "--no-fail-fast", "--", "data::google_client", "data::keep_awake",
-             "data::slack", "ipc::memory_pressure", "ipc::orphans", "ipc::peer_verify", "ipc::task_output",
-             "terminal::session"],
+             "data::slack", "env_access::watcher", "ipc::memory_pressure", "ipc::orphans", "ipc::peer_verify",
+             "ipc::task_output", "terminal::session"],
             ["cargo", "test", "--bin", "nostromd", "--no-fail-fast"],
             ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--", "--show-output"],
             ["cargo", "test", "--no-fail-fast", "--test", "run_orphan_sweep"],
