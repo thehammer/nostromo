@@ -15,7 +15,7 @@ use std::sync::{Arc, RwLock};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::audit::{AuditEntry, AuditEvent, AuditLog};
+use super::audit::{AuditCause, AuditEntry, AuditEvent, AuditLog};
 use super::clock::{QueueClock, SystemClock};
 use super::store::{HiddenEntry, HiddenStore};
 use super::{validate, ManualState, QueueGroup, SetBy};
@@ -169,8 +169,7 @@ impl ManualStates {
         self.audit.append(&line);
         for gone in &outcome.retired {
             self.audit.append(
-                &AuditEntry::about(now, AuditEvent::Retired, gone)
-                    .with_cause(super::audit::AuditCause::Capacity),
+                &AuditEntry::about(now, AuditEvent::Retired, gone).with_cause(AuditCause::Capacity),
             );
         }
     }
@@ -181,7 +180,7 @@ impl ManualStates {
         repo: &str,
         number: u64,
         event: AuditEvent,
-        cause: Option<super::audit::AuditCause>,
+        cause: Option<AuditCause>,
     ) -> Option<HiddenEntry> {
         let gone = self.store.remove(repo, number)?;
         let mut line = AuditEntry::about(self.clock.now(), event, &gone);
@@ -215,6 +214,12 @@ pub fn decide(
     let (repo, number) = op.pr();
     validate::pr(repo, number)?;
     let clock = Arc::clone(&manual.clock);
+    let parse_until = |until: &Option<String>| {
+        until
+            .as_deref()
+            .map(|u| validate::until(u, clock.as_ref()))
+            .transpose()
+    };
     // Arguments first: a bad op is `invalid_args` whether or not the PR is open.
     let wanted = match op {
         QueueOp::Defer {
@@ -229,10 +234,7 @@ pub fn decide(
                 .as_deref()
                 .map(validate::deferred_to)
                 .transpose()?;
-            let until_at = until
-                .as_deref()
-                .map(|u| validate::until(u, clock.as_ref()))
-                .transpose()?;
+            let until_at = parse_until(until)?;
             Some(Wanted {
                 state: ManualState::Deferred,
                 reason,
@@ -251,10 +253,7 @@ pub fn decide(
             state: ManualState::Ignored,
             reason: validate::reason(reason)?,
             deferred_to: None,
-            until: until
-                .as_deref()
-                .map(|u| validate::until(u, clock.as_ref()))
-                .transpose()?,
+            until: parse_until(until)?,
             until_given: true,
             resurface_on_new_head: until_head_changes.unwrap_or(true),
         }),
@@ -262,10 +261,7 @@ pub fn decide(
             state: ManualState::Held,
             reason: validate::reason(reason)?,
             deferred_to: None,
-            until: until
-                .as_deref()
-                .map(|u| validate::until(u, clock.as_ref()))
-                .transpose()?,
+            until: parse_until(until)?,
             until_given: true,
             resurface_on_new_head: false,
         }),
@@ -357,29 +353,29 @@ fn unhide(
         (Some(e), _) if e.state == ManualState::ShownByHand && e.head_sha == row.head_sha => {
             Ok(false)
         }
-        (Some(e), Some(by_hand)) => {
-            let now = manual.clock.now();
-            let mut line = AuditEntry::about(now, AuditEvent::Unhidden, &e);
-            line.set_by = Some(actor.clone());
-            manual.audit.append(&line);
-            manual.store.put(by_hand);
-            Ok(true)
-        }
-        (Some(e), None) => {
-            manual.store.remove(repo, number);
-            let mut line = AuditEntry::about(manual.clock.now(), AuditEvent::Unhidden, &e);
-            line.set_by = Some(actor.clone());
-            manual.audit.append(&line);
+        (Some(e), by_hand) => {
+            if let Some(by_hand) = by_hand {
+                manual.store.put(by_hand);
+            } else {
+                manual.store.remove(repo, number);
+            }
+            audit_unhidden(manual, &e, actor);
             Ok(true)
         }
         (None, Some(by_hand)) => {
-            let line = AuditEntry::about(manual.clock.now(), AuditEvent::Unhidden, &by_hand);
+            audit_unhidden(manual, &by_hand, actor);
             manual.store.put(by_hand);
-            manual.audit.append(&line);
             Ok(true)
         }
         (None, None) => Ok(false),
     }
+}
+
+/// Audit an unhide of `about`, attributed to `actor` (not to whoever set it).
+fn audit_unhidden(manual: &mut ManualStates, about: &HiddenEntry, actor: &SetBy) {
+    let mut line = AuditEntry::about(manual.clock.now(), AuditEvent::Unhidden, about);
+    line.set_by = Some(actor.clone());
+    manual.audit.append(&line);
 }
 
 // ── the handle ────────────────────────────────────────────────────────────────
@@ -439,11 +435,7 @@ impl HiddenStoreHandle {
     }
 
     /// The PR's audit history, newest first, at most 50.
-    pub async fn history(
-        &self,
-        repo: &str,
-        number: u64,
-    ) -> Result<Vec<super::audit::AuditEntry>, QueueOpError> {
+    pub async fn history(&self, repo: &str, number: u64) -> Result<Vec<AuditEntry>, QueueOpError> {
         validate::pr(repo, number)?;
         let (reply, answer) = oneshot::channel();
         self.tx
