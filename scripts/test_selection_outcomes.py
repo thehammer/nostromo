@@ -66,7 +66,9 @@ LEDGER_ARTIFACT = "test-selection-ledger"
 LEDGER_MEMBER = "ledger.jsonl"
 CI_WORKFLOW = "ci.yml"
 MAX_ADVICE_BYTES = 256 * 1024
-MAX_LEDGER_BYTES = 16 * 1024 * 1024
+# 60 days of rows (~2,000 at ~33 PR heads a day); a select or mac_gate_off row lists every known class
+# (selected + skipped, ~23 KB for ~790 classes): ~46 MB at worst.
+MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_LOG_BYTES = 32 * 1024 * 1024
 KEEP_DAYS = 60
 MAX_PAGES = 10
@@ -125,7 +127,9 @@ def validate_advice(advice, run_head_sha):
             raise ValueError("%s is not a count" % key)
     selected, skipped = _names(advice.get("selected")), _names(advice.get("skipped"))
     mode = advice["mode"]
+    selected_count = len(selected)
     if mode == "run_all":
+        selected = []  # everything runs: no false negative is possible, and the full list is ~23 KB a row
         share = 100.0
     elif advice["total_tests"]:
         share = round(100.0 * advice["selected_tests"] / advice["total_tests"], 1)
@@ -135,7 +139,7 @@ def validate_advice(advice, run_head_sha):
         "pr": pr,
         "head_sha": head,
         "mode": mode,
-        "selected_count": len(selected),
+        "selected_count": selected_count,
         "total_classes": advice["total_classes"],
         "percent": share,
         "selected": selected,
