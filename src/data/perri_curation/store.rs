@@ -221,7 +221,10 @@ mod tests {
         again.repo = "Example-Org/App".into();
         again.state = ManualState::Held;
         let outcome = store.put(again);
-        assert_eq!(outcome.replaced.map(|e| e.state), Some(ManualState::Ignored));
+        assert_eq!(
+            outcome.replaced.map(|e| e.state),
+            Some(ManualState::Ignored)
+        );
         assert_eq!(store.entries().len(), 1);
         assert_eq!(
             store.get("example-org/app", 7).map(|e| e.state),

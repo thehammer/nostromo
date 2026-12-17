@@ -112,7 +112,10 @@ use crate::{
         perri_curation::{
             audit::{AuditCause, AuditEntry, AuditEvent},
             dependabot,
-            handle::{decide, Applied, Command, HandleReceiver, ManualStates, QueueOp, QueueOpError, RowView},
+            handle::{
+                decide, Applied, Command, HandleReceiver, ManualStates, QueueOp, QueueOpError,
+                RowView,
+            },
             import,
             revision::RevisionTracker,
             rules::{
@@ -1014,13 +1017,11 @@ fn find_candidate<'a>(
     repo: &str,
     number: u64,
 ) -> Option<&'a Candidate> {
-    candidates
-        .get(&(repo.to_owned(), number))
-        .or_else(|| {
-            candidates
-                .values()
-                .find(|c| c.number == number && c.repo.eq_ignore_ascii_case(repo))
-        })
+    candidates.get(&(repo.to_owned(), number)).or_else(|| {
+        candidates
+            .values()
+            .find(|c| c.number == number && c.repo.eq_ignore_ascii_case(repo))
+    })
 }
 
 fn open_in_ledger(candidates: &HashMap<(String, u64), Candidate>, repo: &str, number: u64) -> bool {

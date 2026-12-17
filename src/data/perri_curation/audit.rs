@@ -238,8 +238,7 @@ impl AuditLog {
             }
         }
         if dropped > 0 {
-            if let Err(e) =
-                crate::ipc::device_sharing::write_private_atomic(&path, kept.as_bytes())
+            if let Err(e) = crate::ipc::device_sharing::write_private_atomic(&path, kept.as_bytes())
             {
                 tracing::warn!(error_kind = ?e.kind(), "perri queue audit could not be pruned");
                 return 0;

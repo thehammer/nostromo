@@ -306,7 +306,10 @@ fn golden<T: serde::Serialize>(name: &str, value: &T) {
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!("{name} is missing ({e}); generate it with UPDATE_GOLDEN=1 cargo test --test perri_queue_wire_golden")
     });
-    assert_eq!(have, want, "{name} no longer matches what the daemon serialises");
+    assert_eq!(
+        have, want,
+        "{name} no longer matches what the daemon serialises"
+    );
 }
 
 fn act() -> ClientMsg {
@@ -393,27 +396,40 @@ fn the_golden_manual_state_messages_decode_and_reencode_identically() {
     let msg: ClientMsg = serde_json::from_str(&text).unwrap();
     assert!(matches!(
         msg,
-        ClientMsg::PerriQueueAct { op: PerriQueueVerb::Defer, number: 102, .. }
+        ClientMsg::PerriQueueAct {
+            op: PerriQueueVerb::Defer,
+            number: 102,
+            ..
+        }
     ));
     assert_eq!(again(&msg), text);
 
     let text = read("frame-perri-queue-history.json");
     let msg: ClientMsg = serde_json::from_str(&text).unwrap();
-    assert!(matches!(msg, ClientMsg::PerriQueueHistory { number: 102, .. }));
+    assert!(matches!(
+        msg,
+        ClientMsg::PerriQueueHistory { number: 102, .. }
+    ));
     assert_eq!(again(&msg), text);
 
     let text = read("frame-perri-queue-act-result.json");
     let msg: ServerMsg = serde_json::from_str(&text).unwrap();
     assert!(matches!(
         msg,
-        ServerMsg::PerriQueueActResult { revision: Some(8), group: Some(QueueGroup::Deferred), .. }
+        ServerMsg::PerriQueueActResult {
+            revision: Some(8),
+            group: Some(QueueGroup::Deferred),
+            ..
+        }
     ));
     assert_eq!(again(&msg), text);
 
     let text = read("frame-perri-queue-history-resp.json");
     let msg: ServerMsg = serde_json::from_str(&text).unwrap();
     match &msg {
-        ServerMsg::PerriQueueHistoryResp { entries, outcome, .. } => {
+        ServerMsg::PerriQueueHistoryResp {
+            entries, outcome, ..
+        } => {
             assert_eq!(outcome, "ok");
             assert_eq!(entries.len(), 2);
             assert_eq!(entries[0].event, AuditEvent::Resurfaced);
@@ -451,7 +467,13 @@ fn an_act_message_without_the_optional_arguments_omits_their_keys() {
         until_head_changes: None,
     };
     let v = serde_json::to_value(&msg).unwrap();
-    for key in ["reason", "deferred_to", "until", "resurface_on_new_head", "until_head_changes"] {
+    for key in [
+        "reason",
+        "deferred_to",
+        "until",
+        "resurface_on_new_head",
+        "until_head_changes",
+    ] {
         assert!(v.get(key).is_none(), "{key}");
     }
     assert_eq!(v["op"], "unhide");
@@ -459,7 +481,8 @@ fn an_act_message_without_the_optional_arguments_omits_their_keys() {
 
 #[test]
 fn an_unknown_verb_decodes_to_unknown_rather_than_failing_the_frame() {
-    let text = r#"{"type":"perri_queue_act","request_id":"r","op":"teleport","repo":"a/b","number":1}"#;
+    let text =
+        r#"{"type":"perri_queue_act","request_id":"r","op":"teleport","repo":"a/b","number":1}"#;
     match serde_json::from_str::<ClientMsg>(text).unwrap() {
         ClientMsg::PerriQueueAct { op, .. } => assert_eq!(op, PerriQueueVerb::Unknown),
         other => panic!("{other:?}"),
@@ -468,11 +491,26 @@ fn an_unknown_verb_decodes_to_unknown_rather_than_failing_the_frame() {
 
 #[test]
 fn the_manual_state_words_are_snake_case_on_the_wire() {
-    assert_eq!(serde_json::to_string(&ManualState::ShownByHand).unwrap(), "\"shown_by_hand\"");
-    assert_eq!(serde_json::to_string(&QueueReason::ManualHold).unwrap(), "\"manual_hold\"");
-    assert_eq!(serde_json::to_string(&QueueReason::ManualDefer).unwrap(), "\"manual_defer\"");
-    assert_eq!(serde_json::to_string(&QueueReason::ManualIgnore).unwrap(), "\"manual_ignore\"");
-    assert_eq!(serde_json::to_string(&QueueReason::ShownByHand).unwrap(), "\"shown_by_hand\"");
+    assert_eq!(
+        serde_json::to_string(&ManualState::ShownByHand).unwrap(),
+        "\"shown_by_hand\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualHold).unwrap(),
+        "\"manual_hold\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualDefer).unwrap(),
+        "\"manual_defer\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualIgnore).unwrap(),
+        "\"manual_ignore\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ShownByHand).unwrap(),
+        "\"shown_by_hand\""
+    );
     assert_eq!(
         serde_json::from_str::<ManualState>("\"brand_new\"").unwrap(),
         ManualState::Unknown

@@ -29,10 +29,7 @@ pub fn reason(raw: &str) -> Result<String, QueueOpError> {
     if trimmed.is_empty() {
         return Err(QueueOpError::InvalidArgs("reason_empty"));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || is_hidden_char(c))
-    {
+    if trimmed.chars().any(|c| c.is_control() || is_hidden_char(c)) {
         return Err(QueueOpError::InvalidArgs("reason_characters"));
     }
     if trimmed.chars().count() > MAX_REASON_SCALARS {

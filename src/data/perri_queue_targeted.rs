@@ -920,7 +920,9 @@ pub enum ProbeResult {
     Open(Box<ProbedPr>),
     /// Closed or merged — the same verdict `get_pr_head_sha` reaches.
     /// `merged` tells the two apart (the manual states' audit says which).
-    Terminal { merged: bool },
+    Terminal {
+        merged: bool,
+    },
     /// No verdict was established — see [`ProbeFailure`].
     Failed(ProbeFailure),
 }

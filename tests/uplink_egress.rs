@@ -2553,7 +2553,10 @@ fn work_egress_a_frame_that_still_carries_a_manual_states_text_is_not_metadata_s
     for (what, patch) in [
         ("a reason", json!({"reason": "still here"})),
         ("a deferred_to", json!({"deferred_to": "dave"})),
-        ("a label", json!({"set_by": {"kind": "operator", "label": "my-mac"}})),
+        (
+            "a label",
+            json!({"set_by": {"kind": "operator", "label": "my-mac"}}),
+        ),
         ("a set_at", json!({"set_at": "2026-12-15T08:00:00Z"})),
         ("an until", json!({"until": "2026-12-22T08:00:00Z"})),
         ("a resurface_on", json!({"resurface_on": ["new_head"]})),

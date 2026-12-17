@@ -362,9 +362,12 @@ impl Harness {
         self.apply_as(op, &SetBy::operator("test-mac"))
     }
 
-    fn apply_as(&mut self, op: QueueOp, actor: &SetBy) -> Result<(Applied, Rendered), QueueOpError> {
-        let (applied, rendered) =
-            apply_queue_op(&mut self.caches, ME, &self.suppress, &op, actor)?;
+    fn apply_as(
+        &mut self,
+        op: QueueOp,
+        actor: &SetBy,
+    ) -> Result<(Applied, Rendered), QueueOpError> {
+        let (applied, rendered) = apply_queue_op(&mut self.caches, ME, &self.suppress, &op, actor)?;
         let snap = PrQueueSnapshot {
             items: rendered.visible,
             hidden: rendered.hidden,
@@ -574,8 +577,8 @@ async fn a_re_request_brings_back_a_defer_and_a_hold_too() {
 }
 
 #[tokio::test]
-async fn a_rebase_keeps_the_operators_hold_and_a_newer_target_version_lifts_it_for_the_rule_to_judge()
-{
+async fn a_rebase_keeps_the_operators_hold_and_a_newer_target_version_lifts_it_for_the_rule_to_judge(
+) {
     let mut h = Harness::new().await;
     let r = h.poll().await;
     assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)));
@@ -592,7 +595,11 @@ async fn a_rebase_keeps_the_operators_hold_and_a_newer_target_version_lifts_it_f
     let r = h.poll().await;
     assert_eq!(r.placed("H1").map(|p| p.0), Some(Held));
     let facts = r.row("H1").unwrap().hidden.clone().unwrap();
-    assert_eq!(facts.set_by.kind, SetByKind::Operator, "still the manual hold");
+    assert_eq!(
+        facts.set_by.kind,
+        SetByKind::Operator,
+        "still the manual hold"
+    );
     assert_eq!(facts.reason, "waiting for the maintainer's release notes");
 
     // Retargeted to a newer version: the manual hold lifts, and the
@@ -622,7 +629,8 @@ async fn a_rebase_keeps_the_operators_hold_and_a_newer_target_version_lifts_it_f
 }
 
 #[tokio::test]
-async fn a_hidden_pr_that_merged_is_gone_from_every_group_within_one_poll_and_its_history_says_so() {
+async fn a_hidden_pr_that_merged_is_gone_from_every_group_within_one_poll_and_its_history_says_so()
+{
     let mut h = Harness::new().await;
     h.poll().await;
     h.ok(ignore(B, "not mine", None));
@@ -700,7 +708,10 @@ async fn an_until_more_than_30_days_ahead_or_not_in_the_future_is_refused() {
     let now = ts(START);
     for (what, until) in [
         ("31 days", rfc(now + Span::days(31))),
-        ("30 days and a second", rfc(now + Span::days(30) + Span::seconds(1))),
+        (
+            "30 days and a second",
+            rfc(now + Span::days(30) + Span::seconds(1)),
+        ),
         ("now", rfc(now)),
         ("a second ago", rfc(now - Span::seconds(1))),
         ("yesterday as a date", "2026-12-14".to_owned()),
@@ -709,7 +720,10 @@ async fn an_until_more_than_30_days_ahead_or_not_in_the_future_is_refused() {
         let e = refused(h.apply(defer(B, "later", None, Some(&until))));
         assert!(is_invalid_args(e), "{what}: {e:?}");
     }
-    assert!(h.caches.manual.store.entries().is_empty(), "nothing written");
+    assert!(
+        h.caches.manual.store.entries().is_empty(),
+        "nothing written"
+    );
 
     // 30 days exactly is the limit, and allowed.
     let (applied, _) = h.ok(defer(B, "later", None, Some(&rfc(now + Span::days(30)))));
@@ -776,7 +790,10 @@ async fn a_reason_longer_than_140_scalars_or_with_a_hidden_character_is_refused(
             assert!(is_invalid_args(e), "{verb} with {what}: {e:?}");
         }
     }
-    assert!(h.caches.manual.store.entries().is_empty(), "nothing written");
+    assert!(
+        h.caches.manual.store.entries().is_empty(),
+        "nothing written"
+    );
 }
 
 #[tokio::test]
@@ -811,7 +828,13 @@ async fn deferred_to_is_a_github_login_of_up_to_39_characters() {
     assert_eq!(ok39.len(), 39);
     let (_, r) = h.ok(defer(B, "later", Some(&ok39), None));
     assert_eq!(
-        r.row("B").unwrap().hidden.as_ref().unwrap().deferred_to.as_deref(),
+        r.row("B")
+            .unwrap()
+            .hidden
+            .as_ref()
+            .unwrap()
+            .deferred_to
+            .as_deref(),
         Some(ok39.as_str())
     );
 
@@ -834,7 +857,13 @@ async fn a_leading_at_sign_on_deferred_to_is_dropped() {
     h.poll().await;
     let (_, r) = h.ok(defer(B, "later", Some("@dave"), None));
     assert_eq!(
-        r.row("B").unwrap().hidden.as_ref().unwrap().deferred_to.as_deref(),
+        r.row("B")
+            .unwrap()
+            .hidden
+            .as_ref()
+            .unwrap()
+            .deferred_to
+            .as_deref(),
         Some("dave")
     );
 }
@@ -921,7 +950,10 @@ async fn a_changed_reason_is_a_change() {
 async fn unhide_on_a_row_waiting_on_its_author_shows_it_in_needs_you_for_this_head_only() {
     let mut h = Harness::new().await;
     let r = h.poll().await;
-    assert_eq!(r.placed("W1"), Some((AwaitingAuthor, WaitingChangesRequested)));
+    assert_eq!(
+        r.placed("W1"),
+        Some((AwaitingAuthor, WaitingChangesRequested))
+    );
 
     let (applied, r) = h.ok(unhide(W1));
     assert!(applied.changed);
@@ -946,7 +978,10 @@ async fn unhide_on_a_row_waiting_on_its_author_shows_it_in_needs_you_for_this_he
     let newest = &h.history(W1)[0];
     assert_eq!(newest.event, AuditEvent::Resurfaced);
     assert_eq!(newest.cause, Some(AuditCause::NewHead));
-    assert!(h.history(W1).iter().any(|e| e.event == AuditEvent::Unhidden));
+    assert!(h
+        .history(W1)
+        .iter()
+        .any(|e| e.event == AuditEvent::Unhidden));
 }
 
 #[tokio::test]
@@ -1192,7 +1227,9 @@ async fn the_import_reads_at_most_50_lines_and_counts_the_rest() {
     h.poll().await;
     let mut text = String::new();
     for _ in 0..53 {
-        text.push_str("{\"repo\":\"example-org/app\",\"number\":121,\"head\":\"sha-h1\",\"reason\":\"r\"}\n");
+        text.push_str(
+            "{\"repo\":\"example-org/app\",\"number\":121,\"head\":\"sha-h1\",\"reason\":\"r\"}\n",
+        );
     }
     write_import_file(&h, &text);
     let outcome = run_import(&mut h).await;
@@ -1247,7 +1284,12 @@ async fn every_kind_of_audit_line_carries_exactly_the_same_13_keys() {
     h.poll().await;
 
     h.ok(ignore(B, "not mine", None));
-    h.ok(defer(B, "after lunch", Some("dave"), Some(&rfc(ts(START) + Span::hours(1)))));
+    h.ok(defer(
+        B,
+        "after lunch",
+        Some("dave"),
+        Some(&rfc(ts(START) + Span::hours(1))),
+    ));
     h.ok(unhide(W1));
     h.ok(ignore(A, "not mine", Some(false)));
     h.ok(hold(H1, "parked"));
@@ -1288,7 +1330,12 @@ async fn every_kind_of_audit_line_carries_exactly_the_same_13_keys() {
         ]
     );
     for line in &lines {
-        let mut keys: Vec<&str> = line.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = line
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(keys, AUDIT_KEYS, "{line}");
     }
@@ -1435,7 +1482,10 @@ async fn logs_carry_closed_words_and_counts_never_a_reason_a_title_or_a_login() 
     let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
     assert!(!text.is_empty(), "the capture works");
     for secret in ["SECRET-", "mallory-9", title.as_str(), "bob"] {
-        assert!(!text.contains(secret), "the logs contain {secret:?}:\n{text}");
+        assert!(
+            !text.contains(secret),
+            "the logs contain {secret:?}:\n{text}"
+        );
     }
 }
 
@@ -1468,7 +1518,12 @@ async fn the_handle_answers_through_the_run_loop_and_says_perri_off_without_one(
 
     let ask = handle.history(REPO, B);
     let serve = async {
-        if let Some(Command::History { repo, number, reply }) = rx.recv().await {
+        if let Some(Command::History {
+            repo,
+            number,
+            reply,
+        }) = rx.recv().await
+        {
             let _ = reply.send(Ok(h.caches.manual.audit.history(&repo, number)));
         }
     };
@@ -1580,10 +1635,17 @@ async fn a_state_whose_pr_left_the_list_but_is_still_open_is_kept_and_probed_onc
     let r = h.poll().await;
     assert!(r.row("B").is_none(), "B is not listed");
     assert_eq!(probes_of(&h, B).await, 1, "one probe finds out it is open");
-    assert!(h.caches.manual.store.get(REPO, B).is_some(), "its state stays");
+    assert!(
+        h.caches.manual.store.get(REPO, B).is_some(),
+        "its state stays"
+    );
 
     h.poll().await;
-    assert_eq!(probes_of(&h, B).await, 0, "not probed again while it stays away");
+    assert_eq!(
+        probes_of(&h, B).await,
+        0,
+        "not probed again while it stays away"
+    );
     assert!(h.caches.manual.store.get(REPO, B).is_some());
 
     // Listed again: the ignore still applies.

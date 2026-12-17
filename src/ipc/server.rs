@@ -7564,8 +7564,10 @@ fn perri_queue_op(
     until: Option<String>,
     resurface_on_new_head: Option<bool>,
     until_head_changes: Option<bool>,
-) -> Result<crate::data::perri_curation::handle::QueueOp, crate::data::perri_curation::handle::QueueOpError>
-{
+) -> Result<
+    crate::data::perri_curation::handle::QueueOp,
+    crate::data::perri_curation::handle::QueueOpError,
+> {
     use crate::data::perri_curation::{handle::QueueOp, validate};
     use crate::ipc::protocol::PerriQueueVerb;
     let given: Vec<&str> = [

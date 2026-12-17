@@ -2496,10 +2496,18 @@ mod tests {
             PeerTrust::Tcp,
             PeerTrust::Paired,
             PeerTrust::Routed,
-            PeerTrust::Satellite { admin: SatelliteAdmin::Full },
-            PeerTrust::Satellite { admin: SatelliteAdmin::RevokeOnly },
-            PeerTrust::Satellite { admin: SatelliteAdmin::ReadOnly },
-            PeerTrust::Satellite { admin: SatelliteAdmin::Off },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Full,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::RevokeOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::ReadOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Off,
+            },
         ];
         for trust in others {
             assert!(
