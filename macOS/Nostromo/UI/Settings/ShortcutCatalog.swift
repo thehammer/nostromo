@@ -212,6 +212,8 @@ enum ShortcutCatalog {
         "UI/Terminal/PasteConfirmSheet.swift": sheetButtons,
         "UI/Terminal/RemoteShellConfirmSheet.swift": sheetButtons,
         "UI/Terminal/RemoteShellFailureSheet.swift": sheetButtons,
+        "UI/EnvAccess/TunnelConfirmPresenter.swift": "Deny is the default button (Return) and Esc denies, the standard sheet keys; Open has no key equivalent",
+        "UI/EnvAccess/EnvPolicySheet.swift": "Keep Current is the default button (Return) and Done the cancel button (Esc), the standard sheet keys; Load has no key equivalent",
         "UI/Terminal/StagingConfirmSheet.swift": sheetButtons,
         "UI/Views/MotherJobDetail.swift": "Esc presses Done on the Gates and review details sheet, the standard sheet key",
         "UI/Terminal/RunCommandGate.swift": "Gesture bookkeeping for the Run Command buttons (PersonPressButton): Space and Return press them; binds no key",
