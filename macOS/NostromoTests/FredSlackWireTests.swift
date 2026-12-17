@@ -200,7 +200,7 @@ final class FredSlackWireTests: XCTestCase {
             "req-refused-4": .authFailed, "req-refused-5": .missingScopes, "req-refused-6": .unexpectedWriteScopes,
             "req-refused-7": .keychainDenied, "req-refused-8": .keychainUnavailable, "req-refused-9": .unsupportedHost,
             "req-refused-10": .rateLimited, "req-refused-11": .beyondNewest, "req-refused-12": .notFound,
-            "req-refused-13": .network, "req-refused-14": .markReadUnavailable, "req-refused-15": .other,
+            "req-refused-13": .network, "req-refused-14": .markReadUnavailable, "req-refused-15": .markReadOlder, "req-refused-16": .other,
             "req-ok-1": nil, "req-ok-2": nil, "req-ok-3": nil, "req-ok-4": nil,
         ]
         let frames = try fixtureObjects("slack-result-refusals.json")

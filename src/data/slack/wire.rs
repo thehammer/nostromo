@@ -93,6 +93,8 @@ pub enum SlackRefusal {
     UnsupportedHost,
     RateLimited,
     BeyondNewest,
+    /// Mark read refused: older than what Slack already shows as read.
+    MarkReadOlder,
     NotFound,
     Network,
     /// Mark read is not offered: the sign-in has no write permission. A local

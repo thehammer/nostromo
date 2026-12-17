@@ -117,7 +117,7 @@ struct FredSlackConnectModel: CustomStringConvertible, CustomDebugStringConverti
         case .unsupportedHost: return "Slack can only be connected on a Mac."
         case .network: return "Couldn't reach Slack. Check the connection and try again."
         case .notOperatorApp, .notSignedIn, .keychainUnavailable, .rateLimited, .beyondNewest, .notFound,
-             .markReadUnavailable, .other:
+             .markReadUnavailable, .markReadOlder, .other:
             return "Couldn't connect Slack."
         }
     }

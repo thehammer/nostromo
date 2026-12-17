@@ -18,6 +18,7 @@ enum FredSlackConversationWording {
     static let rateLimited = "Slack asked Fred to slow down; try again in a minute."
     static let network = "Couldn't reach Slack."
     static let couldNotMark = "Couldn't mark read."
+    static let markReadOlder = "That is older than what Slack already shows as read."
     static let focusGone = "The message you were in scrolled out of view. Click in this thread, then press ⌘⇧M again."
     static let loading = "Loading…"
     static let couldNotLoad = "Couldn't load this conversation."
@@ -33,6 +34,7 @@ enum FredSlackConversationWording {
         switch reason {
         case .rateLimited: return rateLimited
         case .network: return network
+        case .markReadOlder: return markReadOlder
         default: return couldNotMark
         }
     }
