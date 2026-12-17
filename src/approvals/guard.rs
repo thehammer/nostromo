@@ -240,9 +240,9 @@ impl SystemPaneProbe {
     }
 }
 
-/// One `ps -axo pid=,ppid=,args=` snapshot of every process, bounded by
-/// [`PROBE_TIMEOUT`] and run with an empty environment. Shared by the pane
-/// probe and the environment-access launcher check.
+/// `(pid, ppid, args)` for every process: [`process_snapshot_grouped`] without
+/// the group. Shared by the pane probe and the environment-access launcher
+/// check.
 pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
     Ok(process_snapshot_grouped()?
         .into_iter()
@@ -253,8 +253,9 @@ pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
 /// `(pid, ppid, pgid, args)` for every process.
 pub type GroupedProcessTable = Vec<(u32, u32, u32, String)>;
 
-/// [`process_snapshot`] with each process's group: one
-/// `ps -axo pid=,ppid=,pgid=,args=`. Used by the tunnel watcher.
+/// One `ps -axo pid=,ppid=,pgid=,args=` snapshot of every process, bounded by
+/// [`PROBE_TIMEOUT`] and run with an empty environment. Used by the tunnel
+/// watcher, and by [`process_snapshot`] for everyone else.
 pub fn process_snapshot_grouped() -> Result<GroupedProcessTable, ProbeError> {
     let mut cmd = Command::new("/bin/ps");
     cmd.env_clear();
@@ -890,7 +891,7 @@ fn policy_write(payload: &HookPayload, cwd: &Path) -> Option<GuardVerdict> {
         })
 }
 
-/// Is `path` inside (or) the policy directory of either platform, after `~`
+/// Is `path` inside the policy directory of either platform, after `~`
 /// expansion (with `home`), joining a relative path onto `cwd`, and resolving
 /// `.` and `..` lexically? Compared without case everywhere (macOS file
 /// systems usually ignore it; on Linux this only blocks more).
