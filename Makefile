@@ -385,6 +385,12 @@ MAC_TEST_MAX_ALLOWANCE ?= 300
 ## SHARD=1|2|3 runs one third of the classes (CI runs the three in parallel jobs; the
 ## assignment is macOS/ci/mac-shards.json, see docs/ci.md). Without SHARD it runs everything.
 ## The selection args are computed first so a bad config fails the target.
+## MAC_TEST_EXTRA_FLAGS is empty everywhere except the nightly class-map workflow
+## (.github/workflows/test-class-map-nightly.yml), which passes `-enableCodeCoverage YES` and
+## NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER (compiles the coverage recorder's
+## profile-runtime bindings into NostromoTests; a build without coverage could not link them).
+## Empty, the command is exactly the one every PR check runs.
+MAC_TEST_EXTRA_FLAGS ?=
 mac-test:
 	set -o pipefail; mkdir -p macOS/build; \
 	shard_args=""; \
@@ -392,7 +398,7 @@ mac-test:
 	cd macOS && xcodebuild -project Nostromo.xcodeproj -scheme NostromoTests \
 	  -destination 'platform=macOS' -derivedDataPath build $$shard_args \
 	  -test-timeouts-enabled YES -default-test-execution-time-allowance $(MAC_TEST_ALLOWANCE) \
-	  -maximum-test-execution-time-allowance $(MAC_TEST_MAX_ALLOWANCE) test \
+	  -maximum-test-execution-time-allowance $(MAC_TEST_MAX_ALLOWANCE) $(MAC_TEST_EXTRA_FLAGS) test \
 	  2>&1 | tee build/mac-test-full.log \
 	  | grep --line-buffered -E "error:|Executed [0-9]+ tests|Test Case .* failed|\*\* TEST|MEMORY-CAPTURE-COST|exceeded its execution time"
 

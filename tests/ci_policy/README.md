@@ -28,3 +28,16 @@ commit SHA with a version comment), `test_rust_toolchain_pin.py`, `test_nextest_
 and `test_deep_fuzz_workflow.py`. `workflow_steps.py`
 is the shared `uses:` step reader (not a test module). `test_nextest_pin.py` reads
 `.config/nextest.toml` with `tomllib` (Python 3.11+).
+
+The test-selection (advisory) feature has four more modules, all stdlib only and with every check paired
+with a "bites" test: `test_test_selection_decide.py` (the pure decision table for `scripts/test_selection.py`,
+its always-run set and completeness guard, the `advise` command line and `find-map` against a fake API),
+`test_test_selection_map.py` (`scripts/test_selection_map.py`: per-shard coverage export with a fake command
+runner, and the all-or-nothing merge), `test_test_selection_outcomes.py` (`scripts/test_selection_outcomes.py`:
+the false-negative ledger against a fake API with in-memory artifacts, its API budget (no re-reads, the
+evaluation cap, the rate-limit floor), and the no-auth-on-redirect handler), and
+`test_test_selection_workflows.py` (text policy for the nightly, advisory and outcomes workflows, the
+`MAC_TEST_EXTRA_FLAGS` hook in the Makefile, the recorder's `NOSTROMO_COVERAGE_RECORDER` compilation
+condition (set only on the NostromoTests target and only by the nightly; the profile-runtime symbols only
+inside its `#if`), and that `ci.yml` never mentions any of it).
+The Swift side, `macOS/NostromoTests/CoverageRecorderTests.swift`, only runs on CI.

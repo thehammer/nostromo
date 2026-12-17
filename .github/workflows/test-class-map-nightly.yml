@@ -1,0 +1,171 @@
+name: Test class map (nightly)
+
+# Records, on `main` only, which source files each Mac test class executes (docs/ci.md, "Test
+# selection (advisory)"). Each shard runs the normal `make mac-test SHARD=n` with code coverage on
+# and NOSTROMO_TEST_COVERAGE_DIR set, so `CoverageRecorder` (macOS/NostromoTests) writes one
+# profile per test class; scripts/test_selection_map.py turns the profiles into a per-shard map and
+# merges the three into the `mac-test-class-map` artifact that `Test selection (advisory)` reads.
+#
+# Nothing gates on this workflow. It is red when a shard's tests fail (it doubles as a full-suite
+# run on main); the map is still published then, with "full_suite_passed": false. A shard whose
+# recorder did not run, or a merge that fails validation, publishes no map at all.
+#
+# Security: read-only token, no secrets, `main` only (a dispatch on any other ref does nothing, so
+# no branch can publish a map). tests/ci_policy/test_test_selection_workflows.py pins these.
+
+on:
+  schedule:
+    # 08:17 UTC: night in US Central, off the hour.
+    - cron: '17 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-class-map
+  cancel-in-progress: false
+
+jobs:
+  record:
+    name: Record class map shard ${{ matrix.shard }}/3
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The same Xcode as the PR shards in ci.yml (a policy test asserts they are equal).
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_26.4.1.app
+
+      # The same pinned font as the PR shards in ci.yml: the layout goldens need it.
+      - name: Install Fira Code Nerd Font (pinned)
+        env:
+          FIRA_VERSION: v3.4.0
+          FIRA_SHA256: 7cc4ffd8f7a1fc914cdab7b149808298165ff7a7f40e40d82dea9ebe41e8ca0b
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/FiraCode.zip" \
+            "https://github.com/ryanoasis/nerd-fonts/releases/download/${FIRA_VERSION}/FiraCode.zip"
+          echo "${FIRA_SHA256}  $RUNNER_TEMP/FiraCode.zip" | shasum -a 256 -c -
+          mkdir -p "$HOME/Library/Fonts"
+          unzip -q -o "$RUNNER_TEMP/FiraCode.zip" 'FiraCodeNerdFont-*.ttf' -d "$HOME/Library/Fonts"
+
+      # xcodebuild forwards TEST_RUNNER_-prefixed variables to the test process with the prefix
+      # removed; both are set and the recorder's marker line shows which one arrived.
+      # NOSTROMO_COVERAGE_RECORDER_CONDITION turns on the NOSTROMO_COVERAGE_RECORDER compilation
+      # condition in the NostromoTests target only, which compiles the recorder's link-time bindings
+      # to the profile runtime (macOS/NostromoTests/CoverageRecorderProfileRuntime.swift). They link
+      # only in a coverage build, so nothing else ever sets it (a policy test pins that).
+      - name: make mac-test (shard, with coverage)
+        id: test
+        timeout-minutes: 55
+        env:
+          SHARD: ${{ matrix.shard }}
+          NOSTROMO_TEST_COVERAGE_DIR: ${{ runner.temp }}/profraw
+          TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR: ${{ runner.temp }}/profraw
+        run: |
+          mkdir -p "$NOSTROMO_TEST_COVERAGE_DIR"
+          make mac-test SHARD="$SHARD" MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER"
+
+      # Never a half map: no marker line, no profile or an error marker fails the shard.
+      - name: Check the coverage recorder ran
+        id: check
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        env:
+          PROFRAW_DIR: ${{ runner.temp }}/profraw
+        run: |
+          set -euo pipefail
+          if [ -e "$PROFRAW_DIR/RECORDER-ERROR" ]; then
+            echo "::error::the coverage recorder could not find the profile runtime (RECORDER-ERROR)"
+            exit 1
+          fi
+          if ! grep -q "coverage-recorder: active" macOS/build/mac-test-full.log; then
+            echo "::error::no 'coverage-recorder: active' line in the test log: the recorder never started"
+            exit 1
+          fi
+          # Per-class profiles only: _tail.profraw is the runtime's at-exit write, not a class.
+          count=$(find "$PROFRAW_DIR" -maxdepth 1 -name '*.profraw' ! -name '_tail.profraw' | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "::error::the recorder wrote no per-class .profraw file"
+            exit 1
+          fi
+          echo "profiles: $count"
+
+      # Runs after a test failure too (the map is still useful); not after a failed check.
+      - name: Build the shard's class map
+        id: map
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          SHARD: ${{ matrix.shard }}
+          PROFRAW_DIR: ${{ runner.temp }}/profraw
+        run: >-
+          python3 -I scripts/test_selection_map.py shard --shard "$SHARD"
+          --profraw-dir "$PROFRAW_DIR" --build-dir macOS/build
+          --log macOS/build/mac-test-full.log --repo-root .
+          --out "$RUNNER_TEMP/shard-$SHARD.json"
+
+      - name: Upload the shard's class map
+        if: ${{ !cancelled() && steps.map.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-class-map-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload full test log
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-class-map-log-shard-${{ matrix.shard }}
+          path: macOS/build/mac-test-full.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge:
+    name: Merge class map
+    needs: record
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      # main at the same commit the shards recorded (git ls-files lists the uncovered sources).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download the shard maps
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: test-class-map-shard-*
+          path: ${{ runner.temp }}/shards
+
+      # Fails (and publishes nothing) when validation fails: docs/ci.md lists the checks.
+      - name: Merge and validate
+        env:
+          RECORD_RESULT: ${{ needs.record.result }}
+          COMMIT: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 -I scripts/test_selection_map.py merge --in "$RUNNER_TEMP/shards"
+          --out "$RUNNER_TEMP/map/class-map.json" --commit "$COMMIT" --run-id "$RUN_ID"
+          --tests-passed "$RECORD_RESULT" --repo-root . --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the class map
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-test-class-map
+          path: ${{ runner.temp }}/map/class-map.json
+          if-no-files-found: error
+          retention-days: 30
