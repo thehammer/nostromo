@@ -7,10 +7,12 @@
 //! Precedence, in order (the order *is* the behaviour):
 //!
 //! 1. Closed, merged, draft, or the operator's own PR: absent.
-//! 2. My newest verdict is an approval and the PR is *known* to be at the head
-//!    I approved (fresh facts, or a known head equal to the reviewed one) with
-//!    nothing re-surfaced: absent.  A doubtful head shows the row
-//!    (`facts_missing`) when `updated_at` moved since the approval.
+//! 2. Fresh facts (read at the PR's current `updated_at`) carry my approval,
+//!    the head is the one I approved and nothing re-surfaced: absent.  This is
+//!    the only candidate that is absent on purpose.  A doubtful approval (no
+//!    facts, stale facts, an unknown head) is shown: `facts_missing` before the
+//!    checks when `updated_at` moved since the approval, else as the later
+//!    rules place it.
 //! 3. A review request of me on a human's PR: `needs_you`, over failing checks.
 //! 4. Failing checks (any PR), or unfinished checks on a dependabot PR:
 //!    `ci_not_ready`.  A dependabot PR whose checks are unknown is `needs_you`
@@ -25,9 +27,11 @@
 //!    mentioned, dismissed, ready again, re-requested): `needs_you`.
 //! 7. My newest review is a comment or a change request at this head:
 //!    `awaiting_author`.
-//! 8. GitHub lists the PR for me, or I asked changes and no facts were read,
-//!    or GitHub says I reviewed it and no read told us the verdict:
-//!    `needs_you`.
+//! 8. Never absent: a candidate (GitHub lists it, or its `reviewed-by:@me`
+//!    search returns it) that no rule above placed is `needs_you`: `new_pr`
+//!    when I never reviewed it, `review_dismissed` for a dismissed review, else
+//!    `facts_missing`.  A review of mine that no facts know of (none read, or
+//!    read before it) is `author_replied` when `updated_at` moved since it.
 //!
 //! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
 //! update type, ecosystem or commit author is `facts_missing`, not a hold.
@@ -133,17 +137,21 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
     };
 
     // 2. Approved at this head, and nothing since: not on the queue at all.
-    // Only when the head is known: the facts were read at the PR's current
-    // `updated_at`, or the PR's own head is known and is the one I approved.
+    // The only candidate that is absent on purpose, and only on fresh facts:
+    // they were read at the PR's current `updated_at`, they carry my approval,
+    // and the head (the PR's own, else the one they read) is the one I
+    // approved.  Anything less is doubtful and shown (below).
     let facts_fresh = act.is_some() && !f.facts_stale;
-    let head_known_same = same_head && (facts_fresh || !f.head_sha.is_empty());
-    if verdict == MyLastVerdict::Approved && resurface.is_none() && !new_head && head_known_same {
+    let approved_in_facts = act.is_some_and(|a| a.my_last_verdict == MyLastVerdict::Approved);
+    if approved_in_facts && facts_fresh && same_head && resurface.is_none() {
         return None;
     }
+    let head_known_same = same_head && (facts_fresh || !f.head_sha.is_empty());
     // Approved, but the head is not known to be the one I approved, and the PR
     // changed since: a push may be hiding behind a failed read.  Shown, and the
     // reason is not claimed (the head is unknown).  If `updated_at` has not
-    // moved there was no push, and the PR stays as the later rules place it.
+    // moved, the later rules place it (checks, a hold), else it is shown at the
+    // end as `facts_missing`.
     let approval_doubtful = verdict == MyLastVerdict::Approved
         && resurface.is_none()
         && !new_head
@@ -263,11 +271,13 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
     }
 
     // I reviewed it (any verdict but an approval, which rule 2 and the
-    // doubtful-approval case above own) and no facts were read (the read
-    // failed or was skipped): nothing says it is the author's turn, so it is
-    // shown.  Deliberately every verdict, so a state GitHub adds later cannot
-    // reopen the hole.
-    if act.is_none() && reviewed && verdict != MyLastVerdict::Approved {
+    // doubtful-approval case above own) and no facts that know my verdict were
+    // read (the read failed or was skipped, or the facts were read before my
+    // review): nothing says it is the author's turn, so it is shown.
+    // Deliberately every verdict, so a state GitHub adds later cannot reopen
+    // the hole.
+    let no_verdict_read = act.is_none_or(|a| a.my_last_verdict == MyLastVerdict::None);
+    if no_verdict_read && reviewed && verdict != MyLastVerdict::Approved {
         let reason = if verdict == MyLastVerdict::Dismissed {
             QueueReason::ReviewDismissed
         } else if f.coarse_author_responded {
@@ -282,22 +292,20 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
     if f.requested {
         return Some(needs_you(QueueReason::ReviewRequested, also_reviewed));
     }
-    if f.listed {
-        let reason = if verdict == MyLastVerdict::Approved {
-            // Reached only with an unknown head: no push is known.
-            QueueReason::FactsMissing
-        } else if reviewed {
-            QueueReason::NewCommits
-        } else {
+    // Never absent: a candidate (GitHub lists it, or says I reviewed it) that
+    // no rule above placed is shown.  Every hiding outcome is an explicit
+    // `return` above; this is the golden rule for whatever they miss.  A new
+    // head reaching here is not known (rule 6 owns a known one), so no push is
+    // claimed.
+    if f.listed || f.reviewed_by_me {
+        let reason = if f.listed && !reviewed {
             QueueReason::NewPr
+        } else if verdict == MyLastVerdict::Dismissed {
+            QueueReason::ReviewDismissed
+        } else {
+            QueueReason::FactsMissing
         };
         return Some(needs_you(reason, also_reviewed));
-    }
-    // GitHub says I reviewed it, but no read has told us the verdict (the
-    // reviews read failed and the facts, if any, are older or do not reach my
-    // review): shown until a read succeeds.
-    if f.reviewed_by_me && !reviewed {
-        return Some(needs_you(QueueReason::FactsMissing, also_reviewed));
     }
     None
 }

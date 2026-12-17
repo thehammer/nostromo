@@ -1382,6 +1382,82 @@ async fn a_pr_whose_newest_review_of_mine_was_dismissed_is_shown_when_its_activi
     }
 }
 
+// ── Facts read before my review, then my review, then a failed re-read ───────
+
+/// How many times the reviews API was asked about PR `number` in the last poll.
+async fn reviews_reads(h: &Harness, number: u64) -> usize {
+    let wanted = format!("/repos/{REPO}/pulls/{number}/reviews");
+    h.server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == wanted)
+        .count()
+}
+
+#[tokio::test]
+async fn a_review_of_mine_made_after_the_facts_were_read_is_shown_when_the_re_read_fails() {
+    const FIRST_SEEN: &str = "2026-12-14T09:00:00Z";
+    const MY_REVIEW: &str = "2026-12-14T10:00:00Z";
+    // `updated_at` after my review: inside the 30 s grace window (my own review
+    // bumps it, so it says nothing), or an hour later (the author may have
+    // answered).
+    let updates = [
+        ("inside the grace window", "2026-12-14T10:00:10Z", false),
+        ("an hour later", "2026-12-14T11:00:00Z", true),
+    ];
+    for state in ["CHANGES_REQUESTED", "COMMENTED", "DISMISSED"] {
+        for (when, updated_at, author_may_have_replied) in updates {
+            let label = format!("{state}, updated {when}");
+            let mut h = Harness::new().await;
+
+            // Poll 1: GitHub lists W2 for me and I have not reviewed it.  Its
+            // facts are read, and carry no verdict of mine.
+            let p = h.world.pr("W2");
+            p["reviews"] = json!([]);
+            p["search"] = json!(["needs"]);
+            p["updated_at"] = json!(FIRST_SEEN);
+            let r = h.poll().await;
+            assert_eq!(r.placed("W2"), Some((NeedsYou, NewPr)), "{label}: poll 1");
+            assert!(
+                h.activity_read_numbers().await.contains(&112),
+                "{label}: W2's facts are read at poll 1"
+            );
+
+            // Poll 2: I reviewed it, so GitHub no longer lists it (only the
+            // reviewed-by search returns it) and it moved.  Its facts cannot be
+            // re-read, so the ones from before my review are all there is.
+            let p = h.world.pr("W2");
+            let head = p["head"].clone();
+            p["reviews"] = json!([{"author": ME, "state": state,
+                                   "at": MY_REVIEW, "commit": head}]);
+            p["search"] = json!(["reviewed"]);
+            p["updated_at"] = json!(updated_at);
+            h.world.failing_reads = vec![112];
+            let r = h.poll().await;
+            assert!(
+                h.activity_read_numbers().await.contains(&112),
+                "{label}: the re-read was attempted (and failed)"
+            );
+            assert!(
+                reviews_reads(&h, 112).await > 0,
+                "{label}: the reviews API was asked about my review"
+            );
+
+            let reason = if state == "DISMISSED" {
+                ReviewDismissed
+            } else if author_may_have_replied {
+                AuthorReplied
+            } else {
+                FactsMissing
+            };
+            assert_eq!(r.placed("W2"), Some((NeedsYou, reason)), "{label}: poll 2");
+            assert!(r.visible_ids().contains(&"W2".to_owned()), "{label}");
+        }
+    }
+}
+
 // ── The chip clears once I have reviewed the new version ─────────────────────
 
 fn h1_review_at_current_head(h: &mut Harness, state: &str, at: &str) {

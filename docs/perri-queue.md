@@ -29,16 +29,20 @@ only when the curated result does. Every row carries `group`, `reason` and
 The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
 
 1. Closed, merged, draft, or the operator's own: absent.
-2. The newest review is an approval and the PR is **known** to be at the head
-   that was approved, with nothing re-surfaced: absent. "Known" means the facts
-   were read at the PR's current `updated_at`, or the PR's own head is known
-   and equals the reviewed one. An approval seen only through the reviews API,
-   or facts older than `updated_at` with an unknown head, hide nothing. If the
-   PR's `updated_at` moved after the approval, the row is `needs_you` with the
-   reason `facts_missing` whether or not GitHub lists it (the reason is not
-   `new_commits`: nothing says a push happened). If `updated_at` has not moved
-   there was no push; the PR is then placed by the later rules (absent when
-   GitHub does not list it).
+2. **Approved at the current known head, fresh facts, nothing moved**:
+   absent. Fresh means the activity facts were read at the PR's current
+   `updated_at` and carry the operator's approval; the head (the PR's own,
+   else the one the facts read) equals the approved one; and the facts show no
+   re-surface event (step 6). This is the only way a candidate is absent on
+   purpose (see "Never absent" in step 8). An approval seen only through the
+   reviews API, facts older than `updated_at` (even with the PR's own head
+   known and equal: what moved is not known), or an unknown head, hide
+   nothing. If the PR's `updated_at` moved after the approval, the row is
+   `needs_you` with the reason `facts_missing` before the checks, whether or
+   not GitHub lists it (the reason is not `new_commits`: nothing says a push
+   happened). If `updated_at` has not moved, the later rules place it (failing
+   checks, a hold) and otherwise it is `needs_you` (`facts_missing`) until a
+   read succeeds.
 3. A review request of the operator on a **human's** PR is `needs_you`
    (`review_requested` / `review_requested_again`), also over failing checks.
    A dependabot PR keeps step 4 first.
@@ -96,20 +100,36 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    `awaiting_author` (`waiting_commented` / `waiting_changes_requested`).
    `also_reviewed` says whether another human reviewed, or asked for changes,
    after the operator.
-8. GitHub lists the PR for the operator: `needs_you` (`review_requested`,
-   `new_pr`, `new_commits`). A change request or a comment with no facts read
-   (the read failed, or the 40-read budget skipped it) is `needs_you` as well
-   (`author_replied`, or `facts_missing`): nothing says it is the author's
-   turn. So is one whose newest review of the operator's was dismissed
-   (`review_dismissed`): whatever the operator's verdict was, a PR the
-   operator reviewed and no facts were read for is never absent. A PR GitHub
-   lists for the operator is not asked about the operator's review, so with
-   no facts it shows as `new_pr` end to end, whatever its review state.
-   So is a PR that GitHub's `reviewed-by:@me` search
-   returns while no read has told the daemon the operator's verdict (the
-   reviews read failed, and the activity facts are missing, older than the PR
-   or do not include the review; for instance both reads failed on the first
-   poll after a restart): it is `facts_missing` until a read succeeds.
+8. **Never absent.** A candidate (GitHub lists it for the operator, or its
+   `reviewed-by:@me` search returns it) that no step above placed is
+   `needs_you`: `review_requested` when a review is requested, `new_pr` when
+   the operator never reviewed it, `review_dismissed` when the operator's
+   newest review was dismissed, else `facts_missing` (a known new head is
+   step 6's `new_commits`; one reaching here is not known, so no push is
+   claimed). A change request, a comment or a dismissed review that no facts
+   know of (the read failed, the 40-read budget skipped it, or the facts were
+   read before the review, for instance while the PR was still listed) is
+   `needs_you` as well (`review_dismissed`, else `author_replied` when
+   `updated_at` moved more than 30 s after the review, else `facts_missing`):
+   nothing says it is the author's turn. A PR GitHub lists for the operator
+   is not asked about the operator's review, so with no facts it shows as
+   `new_pr` end to end, whatever its review state. A PR that the
+   `reviewed-by:@me` search returns while no read has told the daemon the
+   operator's verdict (for instance both reads failed on the first poll after
+   a restart) is `facts_missing` until a read succeeds.
+
+   The allow-list of candidates that are absent **on purpose** has exactly
+   one entry, step 2's *approved at the current known head, fresh facts,
+   nothing moved*. Every other candidate gets a row (visible, or in a hidden
+   group by a rule with a named reason). The test
+   `no_candidate_is_ever_absent_except_an_approval_at_the_known_head_on_fresh_facts`
+   in `tests/perri_curation_rules.rs` names that entry (`ABSENT_ON_PURPOSE`,
+   checked by `absent_on_purpose`) and enumerates every combination of listed,
+   reviewed-by, the reviews API's state (each state, an unknown one, none),
+   the facts (none, without the operator's verdict, with each verdict; fresh
+   or stale; head same, different or unknown), `updated_at` inside the grace
+   window or an hour later, the checks and the author, and fails on any
+   absence outside that entry.
 
 Precedence between the hiding groups: `ci_not_ready`, then `held`, then
 `awaiting_author`.
@@ -126,7 +146,7 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   the coarse "`updated_at` moved after my review" rule (more than 30 s after
   it: the grace window absorbs GitHub stamping `updated_at` for the review
   itself, so a change within 30 s of a review is not counted), and an approval hides
-  only when the PR's own head is known to be the approved one.
+  only on fresh facts at the approved head.
 - A dependabot PR is offered for approval only on known-clean facts. Commit
   authors are identified by the resolved login, else the commit's dependabot
   no-reply email (only dependabot's real id, `49699333+dependabot[bot]@users.noreply.github.com`,
@@ -141,9 +161,11 @@ Precedence between the hiding groups: `ci_not_ready`, then `held`, then
   commit to be GitHub-signed and its author to be dependabot by login (or, with
   no login, by that real noreply address).
 - A PR approved at a known head can flicker into `needs_you` on a rate-limited
-  poll (the head read failed, so the approval cannot be trusted to hide it).
-  That is the accepted cost of showing anything doubtful; it returns to absent
-  on the next successful read.
+  poll, or while its facts are older than its `updated_at` and not yet re-read
+  (a failed read, or the 40-read budget; after a restart, every approved PR
+  until it is read), because the approval cannot be trusted to hide it. That
+  is the accepted cost of showing anything doubtful; it returns to absent on
+  the next successful read.
 - Every enum decodes an unknown word to `unknown`, which a client shows.
 
 ## What is read, and what it costs

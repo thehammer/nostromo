@@ -565,10 +565,11 @@ fn stale<'a>(a: &'a ActivityFacts) -> CandidateFacts<'a> {
 }
 
 #[test]
-fn an_approval_hides_only_when_the_head_is_known() {
+fn an_approval_hides_only_on_fresh_facts_at_a_known_equal_head() {
     let approved = reviewed(MyLastVerdict::Approved, HEAD);
 
-    // Fresh facts at the reviewed head: hidden, even with the head unknown.
+    // Fresh facts at the reviewed head: hidden, even with the PR's own head
+    // unknown (the facts know it).
     let f = CandidateFacts {
         activity: Some(&approved),
         head_sha: "",
@@ -588,8 +589,13 @@ fn an_approval_hides_only_when_the_head_is_known() {
         "stale facts and an unknown head"
     );
 
-    // Stale facts, but the PR's own head is known and is the approved one.
-    assert_eq!(verdict(&stale(&approved)), None, "head known and equal");
+    // Stale facts, even with the PR's own head known and the approved one: the
+    // facts are older than the PR, so the row is shown (no push is claimed).
+    assert_eq!(
+        verdict(&stale(&approved)),
+        NEEDS_YOU_FACTS_MISSING,
+        "head known and equal, facts stale"
+    );
 
     // Head known and different: back, whatever the facts' age.
     let f = CandidateFacts {
@@ -634,9 +640,14 @@ fn an_approval_known_only_from_the_reviews_api_is_not_trusted_to_hide() {
         verdict(&moved),
         Some((QueueGroup::NeedsYou, QueueReason::FactsMissing))
     );
-    // `updated_at` has not moved: there was no push, nothing asks for it.
-    let f = CandidateFacts { listed: false, ..f };
-    assert_eq!(verdict(&f), None);
+    // `updated_at` has not moved and GitHub does not list it: still shown.  An
+    // approval read only from the reviews API never hides a PR I reviewed.
+    let f = CandidateFacts {
+        listed: false,
+        reviewed_by_me: true,
+        ..f
+    };
+    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING);
 }
 
 #[test]
@@ -851,32 +862,35 @@ fn a_stale_approval_with_an_unknown_head_is_shown_as_facts_missing_once_the_pr_m
 }
 
 #[test]
-fn a_stale_approval_with_an_unknown_head_and_no_movement_is_unchanged() {
+fn a_stale_approval_with_an_unknown_head_and_no_movement_is_shown_as_facts_missing() {
     let a = reviewed(MyLastVerdict::Approved, HEAD);
-    // Not listed and `updated_at` has not moved: there was no push.
-    let f = CandidateFacts {
-        listed: false,
-        head_sha: "",
-        coarse_author_responded: false,
-        ..stale(&a)
-    };
-    assert_eq!(verdict(&f), None);
-    // Listed: shown, but as missing facts, never as new commits.
-    let f = CandidateFacts { listed: true, ..f };
-    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING);
+    // Listed or not, `updated_at` unmoved or not: the facts are older than the
+    // PR and its head is unknown, so it is shown, never as new commits.
+    for listed in [false, true] {
+        let f = CandidateFacts {
+            listed,
+            reviewed_by_me: true,
+            head_sha: "",
+            coarse_author_responded: false,
+            ..stale(&a)
+        };
+        assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "listed {listed}");
+    }
 }
 
 #[test]
-fn a_stale_approval_with_a_known_head_is_judged_by_that_head_not_by_updated_at() {
+fn a_stale_approval_is_shown_and_only_a_known_new_head_says_new_commits() {
     let a = reviewed(MyLastVerdict::Approved, HEAD);
     for listed in [false, true] {
-        // Known and the approved one: still hidden, whatever moved.
+        // Known and the approved one, but the facts are stale: shown, with no
+        // push claimed.
         let same = CandidateFacts {
             listed,
+            reviewed_by_me: true,
             coarse_author_responded: true,
             ..stale(&a)
         };
-        assert_eq!(verdict(&same), None, "listed {listed}");
+        assert_eq!(verdict(&same), NEEDS_YOU_FACTS_MISSING, "listed {listed}");
         // Known and different: a push, and the row says so.
         let pushed = CandidateFacts {
             listed,
@@ -909,11 +923,12 @@ fn a_stale_approval_with_a_resurface_event_names_that_event_not_missing_facts() 
 }
 
 #[test]
-fn an_approval_known_only_from_the_reviews_api_is_shown_once_the_pr_moved() {
+fn an_approval_known_only_from_the_reviews_api_is_always_shown() {
     let api_only = |listed: bool, head_sha: &'static str, moved: bool| CandidateFacts {
         my_review: Some(("APPROVED", Some("2026-12-14T10:00:00Z"))),
         activity: None,
         listed,
+        reviewed_by_me: true,
         head_sha,
         coarse_author_responded: moved,
         ..base()
@@ -927,8 +942,13 @@ fn an_approval_known_only_from_the_reviews_api_is_shown_once_the_pr_moved() {
                 "listed {listed}, head {head_sha:?}"
             );
         }
-        // Not moved and not listed: nothing asks for it.
-        assert_eq!(verdict(&api_only(false, head_sha, false)), None);
+        // Not moved and not listed: still shown.  Nothing says which head I
+        // approved, so the approval cannot hide the PR.
+        assert_eq!(
+            verdict(&api_only(false, head_sha, false)),
+            NEEDS_YOU_FACTS_MISSING,
+            "head {head_sha:?}"
+        );
         // Not moved but GitHub lists it: shown, with no push claimed.
         assert_eq!(
             verdict(&api_only(true, head_sha, false)),
@@ -1518,5 +1538,359 @@ fn a_pr_i_reviewed_whose_activity_facts_carry_no_verdict_of_mine_is_shown() {
             ..base()
         };
         assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING, "{label}");
+    }
+}
+
+// ── Facts read before my review ──────────────────────────────────────────────
+
+#[test]
+fn facts_read_before_my_review_do_not_hide_a_review_the_reviews_api_found() {
+    // The facts were read while I had not reviewed yet: no verdict of mine, no
+    // reviewed head, no review.  The reviews API has since found my review, the
+    // PR is not listed for me (it may be unlisted: I reviewed it), and the
+    // facts cannot be re-read (stale) or were never re-read after my review.
+    let before_my_review = ActivityFacts {
+        my_last_verdict: MyLastVerdict::None,
+        head_oid: HEAD.to_owned(),
+        ..Default::default()
+    };
+    for state in ["CHANGES_REQUESTED", "COMMENTED", "DISMISSED"] {
+        for facts_stale in [false, true] {
+            for listed in [false, true] {
+                for coarse in [false, true] {
+                    let f = CandidateFacts {
+                        my_review: Some((state, Some("2026-12-14T10:00:00Z"))),
+                        listed,
+                        reviewed_by_me: true,
+                        activity: Some(&before_my_review),
+                        facts_stale,
+                        coarse_author_responded: coarse,
+                        ..base()
+                    };
+                    let reason = if state == "DISMISSED" {
+                        QueueReason::ReviewDismissed
+                    } else if coarse {
+                        QueueReason::AuthorReplied
+                    } else {
+                        QueueReason::FactsMissing
+                    };
+                    assert_eq!(
+                        verdict(&f),
+                        Some((QueueGroup::NeedsYou, reason)),
+                        "{state}, stale={facts_stale}, listed={listed}, coarse={coarse}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ── Never absent: every candidate combination ────────────────────────────────
+
+/// The one candidate that is absent on purpose.
+const ABSENT_ON_PURPOSE: &str = "approved at the current known head, fresh facts, nothing moved";
+
+/// How the PR's head and the facts' head relate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeadCase {
+    /// The PR's head is the one I reviewed, and the facts read the same.
+    Same,
+    /// The PR's head moved on; the facts read the new one too.
+    Different,
+    /// Neither the PR's head nor the facts' head is known.
+    Unknown,
+    /// The PR's own head is unknown, but the facts know it (the reviewed one).
+    PrUnknownFactsKnow,
+}
+
+impl HeadCase {
+    /// `(the PR's own head, the head the facts read)`.
+    fn shas(self) -> (&'static str, &'static str) {
+        match self {
+            HeadCase::Same => (HEAD, HEAD),
+            HeadCase::Different => ("sha-new", "sha-new"),
+            HeadCase::Unknown => ("", ""),
+            HeadCase::PrUnknownFactsKnow => ("", HEAD),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FactsCase {
+    Absent,
+    /// Read, but before any review of mine: no verdict, no reviewed head.
+    NoVerdictOfMine,
+    /// Read, and my newest review (at `HEAD`) is this verdict.
+    Verdict(MyLastVerdict),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AuthorCase {
+    Human,
+    DependabotCleanPatch,
+    DependabotHeldMajor,
+}
+
+/// One point of the cross product, described by every dimension by name.
+#[derive(Debug, Clone, Copy)]
+struct Combo {
+    listed: bool,
+    reviewed_by_me: bool,
+    api_review: Option<&'static str>,
+    facts: FactsCase,
+    /// Facts older than the PR's `updated_at` (never set when there are none).
+    facts_stale: bool,
+    head: HeadCase,
+    coarse_author_responded: bool,
+    ci_state: CiState,
+    author: AuthorCase,
+}
+
+impl Combo {
+    fn is_candidate(&self) -> bool {
+        self.listed || self.reviewed_by_me
+    }
+
+    fn activity(&self) -> Option<ActivityFacts> {
+        let head_oid = self.head.shas().1.to_owned();
+        match self.facts {
+            FactsCase::Absent => None,
+            FactsCase::NoVerdictOfMine => Some(ActivityFacts {
+                head_oid,
+                ..Default::default()
+            }),
+            FactsCase::Verdict(v) => Some(ActivityFacts {
+                head_oid,
+                ..reviewed(v, HEAD)
+            }),
+        }
+    }
+
+    /// The head the rules can know: the PR's own, else the facts'.
+    fn known_head(&self) -> &'static str {
+        let (sha, oid) = self.head.shas();
+        if !sha.is_empty() || self.facts == FactsCase::Absent {
+            sha
+        } else {
+            oid
+        }
+    }
+
+    /// A head different from the one I reviewed is known.
+    fn new_head_is_known(&self) -> bool {
+        matches!(self.facts, FactsCase::Verdict(_))
+            && !self.known_head().is_empty()
+            && self.known_head() != HEAD
+    }
+
+    fn a_dismissal_is_given(&self) -> bool {
+        self.api_review == Some("DISMISSED")
+            || self.facts == FactsCase::Verdict(MyLastVerdict::Dismissed)
+    }
+
+    fn candidate_facts<'a>(&self, activity: Option<&'a ActivityFacts>) -> CandidateFacts<'a> {
+        let author = match self.author {
+            AuthorCase::Human => base(),
+            AuthorCase::DependabotCleanPatch => clean_patch(),
+            AuthorCase::DependabotHeldMajor => held_major(),
+        };
+        CandidateFacts {
+            listed: self.listed,
+            reviewed_by_me: self.reviewed_by_me,
+            requested: false,
+            my_review: self.api_review.map(|s| (s, Some("2026-12-14T10:00:00Z"))),
+            activity,
+            facts_stale: self.facts_stale,
+            head_sha: self.head.shas().0,
+            coarse_author_responded: self.coarse_author_responded,
+            ci_state: self.ci_state,
+            ..author
+        }
+    }
+}
+
+/// The whole allow-list: a candidate absent on purpose, by name.  Anything not
+/// named here must be shown.
+fn absent_on_purpose(c: &Combo) -> Option<&'static str> {
+    let approved_in_fresh_facts =
+        c.facts == FactsCase::Verdict(MyLastVerdict::Approved) && !c.facts_stale;
+    let at_the_known_head = matches!(c.head, HeadCase::Same | HeadCase::PrUnknownFactsKnow);
+    (approved_in_fresh_facts && at_the_known_head).then_some(ABSENT_ON_PURPOSE)
+}
+
+/// What is wrong with how `curate` treats this combination, if anything.
+fn never_absent_problems(c: &Combo) -> Vec<String> {
+    let activity = c.activity();
+    let got = verdict(&c.candidate_facts(activity.as_ref()));
+    let tag = format!(
+        "[facts {:?}, head {:?}, stale {}]",
+        c.facts, c.head, c.facts_stale
+    );
+    let mut problems = Vec::new();
+    match (absent_on_purpose(c), got) {
+        (Some(_), None) => {}
+        (Some(name), Some(_)) => problems.push(format!("allow-listed ({name}) but shown {tag}")),
+        (None, None) => problems.push(format!("absent, but not allow-listed {tag}")),
+        (None, Some(_)) => {}
+    }
+    if let Some((_, reason)) = got {
+        let claim = |what: &str| format!("false claim of {what} {tag}");
+        match reason {
+            QueueReason::NewCommits if !c.new_head_is_known() => {
+                problems.push(claim("new commits: no new head is known"))
+            }
+            QueueReason::AuthorReplied if !c.coarse_author_responded => {
+                problems.push(claim("an author reply: updated_at did not move"))
+            }
+            QueueReason::ReviewDismissed if !c.a_dismissal_is_given() => {
+                problems.push(claim("a dismissed review: none is given"))
+            }
+            QueueReason::ReviewRequested | QueueReason::ReviewRequestedAgain => {
+                problems.push(claim("a review request: none exists"))
+            }
+            _ => {}
+        }
+    }
+    problems
+        .into_iter()
+        .map(|p| format!("{p} | {c:?} -> {got:?}"))
+        .collect()
+}
+
+/// One example per kind of failure, at most ~60 lines.
+fn digest(failures: &[String]) -> String {
+    let mut kinds: std::collections::BTreeMap<&str, (usize, &str)> = Default::default();
+    for line in failures {
+        let kind = line.split_once(" | ").map_or(line.as_str(), |(k, _)| k);
+        kinds.entry(kind).or_insert((0, line.as_str())).0 += 1;
+    }
+    let mut lines: Vec<String> = kinds
+        .values()
+        .take(60)
+        .map(|(n, first)| format!("{n} x {first}"))
+        .collect();
+    if kinds.len() > 60 {
+        lines.push(format!("... and {} more kinds", kinds.len() - 60));
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn no_candidate_is_ever_absent_except_an_approval_at_the_known_head_on_fresh_facts() {
+    let api_reviews = [
+        None,
+        Some("APPROVED"),
+        Some("CHANGES_REQUESTED"),
+        Some("COMMENTED"),
+        Some("DISMISSED"),
+        Some("PENDING"),
+        Some("SOMETHING_NEW"),
+    ];
+    let verdicts = [
+        MyLastVerdict::Approved,
+        MyLastVerdict::ChangesRequested,
+        MyLastVerdict::Commented,
+        MyLastVerdict::Dismissed,
+    ];
+    let heads = [
+        HeadCase::Same,
+        HeadCase::Different,
+        HeadCase::Unknown,
+        HeadCase::PrUnknownFactsKnow,
+    ];
+    // (facts, stale, head).  Without facts there is nothing to be stale, and
+    // "the facts know the head" has no meaning.
+    let mut facts_cases = Vec::new();
+    for head in &heads[..3] {
+        facts_cases.push((FactsCase::Absent, false, *head));
+    }
+    let present = std::iter::once(FactsCase::NoVerdictOfMine)
+        .chain(verdicts.into_iter().map(FactsCase::Verdict));
+    for facts in present {
+        for stale in [false, true] {
+            for head in heads {
+                facts_cases.push((facts, stale, head));
+            }
+        }
+    }
+
+    let mut candidates = 0usize;
+    let mut allow_listed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for listed in [true, false] {
+        for reviewed_by_me in [true, false] {
+            for api_review in api_reviews {
+                for (facts, facts_stale, head) in &facts_cases {
+                    for coarse_author_responded in [false, true] {
+                        for ci_state in [
+                            CiState::Success,
+                            CiState::Failure,
+                            CiState::Pending,
+                            CiState::Unknown,
+                        ] {
+                            for author in [
+                                AuthorCase::Human,
+                                AuthorCase::DependabotCleanPatch,
+                                AuthorCase::DependabotHeldMajor,
+                            ] {
+                                let c = Combo {
+                                    listed,
+                                    reviewed_by_me,
+                                    api_review,
+                                    facts: *facts,
+                                    facts_stale: *facts_stale,
+                                    head: *head,
+                                    coarse_author_responded,
+                                    ci_state,
+                                    author,
+                                };
+                                if !c.is_candidate() {
+                                    continue;
+                                }
+                                candidates += 1;
+                                allow_listed += usize::from(absent_on_purpose(&c).is_some());
+                                failures.extend(never_absent_problems(&c));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The enumeration itself must not silently shrink.
+    assert!(
+        candidates > 10_000,
+        "only {candidates} candidates enumerated"
+    );
+    assert!(allow_listed > 0, "the allow-list entry is never exercised");
+    assert!(
+        failures.is_empty(),
+        "{} combinations failed (of {candidates}); one example per kind:\n{}",
+        failures.len(),
+        digest(&failures)
+    );
+}
+
+#[test]
+fn a_dismissal_the_facts_know_of_is_named_listed_or_not() {
+    // The facts read my dismissed review at this head and nothing after it:
+    // no rule hides it, and the row says why it is back.
+    let a = reviewed(MyLastVerdict::Dismissed, HEAD);
+    for listed in [true, false] {
+        for facts_stale in [false, true] {
+            let f = CandidateFacts {
+                activity: Some(&a),
+                facts_stale,
+                listed,
+                reviewed_by_me: true,
+                ..base()
+            };
+            assert_eq!(
+                verdict(&f),
+                Some((QueueGroup::NeedsYou, QueueReason::ReviewDismissed)),
+                "listed={listed} stale={facts_stale}"
+            );
+        }
     }
 }
