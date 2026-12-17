@@ -413,6 +413,8 @@ fn queue_frame(host: Option<&str>, queue: Vec<PrQueueItem>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 
@@ -2455,6 +2457,8 @@ fn unfetched_queue_frame(host: Option<&str>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: true,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 
@@ -3330,6 +3334,8 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             current,
             jira_site,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => ServerMsg::PerriState {
             tag,
@@ -3338,6 +3344,8 @@ fn unfetched_frame(host: Option<&str>) -> ServerMsg {
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_hidden,
+            curation,
         },
         other => panic!("{other:?}"),
     }
@@ -3351,6 +3359,8 @@ fn fetched_frame(host: Option<&str>, items: Vec<PrQueueItem>) -> ServerMsg {
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     frame_of(&snapshot, host)
 }
@@ -3367,6 +3377,8 @@ fn frame_of(
             current,
             jira_site,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => ServerMsg::PerriState {
             tag,
@@ -3375,6 +3387,8 @@ fn frame_of(
             jira_site,
             host: host.map(str::to_string),
             queue_unfetched,
+            queue_hidden,
+            curation,
         },
         other => panic!("{other:?}"),
     }
@@ -3425,6 +3439,117 @@ async fn a_daemon_restart_does_not_re_push_the_reviews_that_were_already_request
     assert!(posts[0]["body"].as_str().unwrap().starts_with("PR #4823"));
 }
 
+#[tokio::test]
+async fn a_requested_review_first_seen_in_the_hidden_list_is_pushed_and_counted_like_a_visible_one()
+{
+    // The push engine reads the `requested` bucket and nothing else: not the
+    // group, not the checks, not which list (visible or hidden) the row is in.
+    // So a requested row that first appears hidden (here: waiting on its
+    // author) pushes once, is in the badge, and moving to the visible list
+    // later is not news.
+    let waiting = |n| PrQueueItem {
+        group: Some(nostromo::data::perri_curation::QueueGroup::AwaitingAuthor),
+        reason: Some(nostromo::data::perri_curation::QueueReason::WaitingCommented),
+        ..requested(n)
+    };
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    rig.engine.ingest(fetched_frame(None, vec![]), t0 + secs(5));
+    rig.engine.step_at(t0 + secs(5)).await;
+    assert!(rig.posts().await.is_empty());
+
+    rig.engine
+        .ingest(grouped_frame(vec![], vec![waiting(4821)]), t0 + secs(400));
+    rig.engine.step_at(t0 + secs(400)).await;
+    rig.engine.step_at(t0 + secs(520)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert!(posts[0]["body"].as_str().unwrap().starts_with("PR #4821"));
+    assert_eq!(rig.waiting("dev-1").1, 1, "and it is in the badge");
+
+    // It moves to the visible list: not news again.
+    rig.engine
+        .ingest(grouped_frame(vec![requested(4821)], vec![]), t0 + secs(900));
+    rig.engine.step_at(t0 + secs(900)).await;
+    rig.engine.step_at(t0 + secs(1100)).await;
+    assert_eq!(rig.posts().await.len(), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1);
+}
+
+#[tokio::test]
+async fn a_human_pr_with_a_review_request_and_failing_checks_is_visible_and_pushes_as_requested() {
+    // A review request of me on a human's PR beats red checks: the row is a
+    // visible Needs-you row in the `requested` bucket, so it pushes when it
+    // first appears, red, and is in the badge.
+    use nostromo::data::perri_curation::{QueueGroup, QueueReason};
+    use nostromo::data::perri_queue::CiState;
+    let red = PrQueueItem {
+        ci_state: CiState::Failure,
+        group: Some(QueueGroup::NeedsYou),
+        reason: Some(QueueReason::ReviewRequested),
+        ..requested(4821)
+    };
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    rig.engine.ingest(fetched_frame(None, vec![]), t0 + secs(5));
+    rig.engine.step_at(t0 + secs(5)).await;
+    assert!(rig.posts().await.is_empty());
+
+    rig.engine
+        .ingest(grouped_frame(vec![red.clone()], vec![]), t0 + secs(400));
+    rig.engine.step_at(t0 + secs(400)).await;
+    rig.engine.step_at(t0 + secs(520)).await;
+    let posts = rig.posts().await;
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert!(posts[0]["body"].as_str().unwrap().starts_with("PR #4821"));
+    assert_eq!(rig.waiting("dev-1").1, 1, "and it is in the badge");
+
+    // The checks go green: the same row, not news again.
+    let green = PrQueueItem {
+        ci_state: CiState::Success,
+        ..red
+    };
+    rig.engine
+        .ingest(grouped_frame(vec![green], vec![]), t0 + secs(900));
+    rig.engine.step_at(t0 + secs(900)).await;
+    rig.engine.step_at(t0 + secs(1100)).await;
+    assert_eq!(rig.posts().await.len(), 1);
+    assert_eq!(rig.waiting("dev-1").1, 1);
+}
+
+#[tokio::test]
+async fn a_dependabot_pr_with_failing_checks_is_hidden_and_never_pushed_or_counted() {
+    // A bot's PR with red checks is a hidden `ci_not_ready` row in the
+    // `dependabot` bucket: it is not a review request, so it is not news.
+    use nostromo::data::perri_curation::{QueueGroup, QueueReason};
+    use nostromo::data::perri_queue::CiState;
+    let bot = PrQueueItem {
+        ci_state: CiState::Failure,
+        group: Some(QueueGroup::CiNotReady),
+        reason: Some(QueueReason::ChecksFailing),
+        ..pr("Carefeed/admin-portal", 4830, "dependabot", Some(10))
+    };
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    rig.engine.ingest(fetched_frame(None, vec![]), t0 + secs(5));
+    rig.engine
+        .ingest(grouped_frame(vec![], vec![bot]), t0 + secs(400));
+    for t in [400, 520, 3600] {
+        rig.engine.step_at(t0 + secs(t)).await;
+    }
+    assert!(rig.posts().await.is_empty(), "{:#?}", rig.posts().await);
+    assert_eq!(rig.waiting("dev-1").1, 0);
+}
+
 /// What `perri_queue_native` publishes when GitHub fails before its first
 /// successful fetch (client init, auth check, first search): an empty queue,
 /// `stale`, an `error`, and no `generated_at`.
@@ -3436,6 +3561,8 @@ fn failed_first_fetch_frame(host: Option<&str>) -> ServerMsg {
             stale: true,
             error: Some("GitHub auth check failed: connection refused".into()),
             review_rules: Default::default(),
+            hidden: vec![],
+            curation: None,
         },
         host,
     )
@@ -3486,6 +3613,8 @@ async fn a_failure_after_a_good_fetch_keeps_the_old_queue_and_is_not_unfetched()
         stale: true,
         error: Some("GitHub auth check failed: timed out".into()),
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     };
     assert!(!flag(frame_of(&snapshot, None)));
 
@@ -4499,4 +4628,65 @@ async fn a_decision_resolved_in_the_same_step_it_started_is_withdrawn_without_wa
     assert_eq!(posts[1]["collapse_id"], posts[0]["collapse_id"]);
     assert_eq!(posts[1]["body"], "Fred no longer needs you");
     assert_eq!(posts[1]["badge"], 0);
+}
+
+// ── a row moving between groups is not news ──────────────────────────────────
+
+/// A frame whose queue is split into the rows that need the operator and the
+/// hidden ones, as the curated queue publishes it.
+fn grouped_frame(visible: Vec<PrQueueItem>, hidden: Vec<PrQueueItem>) -> ServerMsg {
+    frame_of(
+        &nostromo::data::perri_queue::PrQueueSnapshot {
+            generated_at: Some(base()),
+            items: visible,
+            stale: false,
+            error: None,
+            review_rules: Default::default(),
+            hidden,
+            curation: None,
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+async fn moving_a_review_between_needs_you_and_awaiting_author_pushes_nothing_and_withdraws_nothing(
+) {
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    let w1 = requested(4821);
+    let other = requested(4822);
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(1),
+    );
+    // W1 goes to awaiting author, then comes back.
+    rig.engine.ingest(
+        grouped_frame(vec![other.clone()], vec![w1.clone()]),
+        t0 + secs(60),
+    );
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(120),
+    );
+    for t in [1, 60, 120, 125, 600, 3600] {
+        rig.engine.step_at(t0 + secs(t)).await;
+    }
+
+    assert!(
+        rig.posts().await.is_empty(),
+        "no push for a row that only changed group: {:#?}",
+        rig.posts().await
+    );
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2), "and nothing was withdrawn");
+
+    // While hidden it is still the same item: counted, not withdrawn.
+    rig.engine
+        .ingest(grouped_frame(vec![other], vec![w1]), t0 + secs(3700));
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2));
 }

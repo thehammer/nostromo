@@ -20,14 +20,20 @@ use crate::mcp::state::McpSharedState;
 
 /// Handle `perri.list_pr_queue()`.
 ///
-/// Returns the items array from the live `PrQueueSnapshot`, or `[]` when no
-/// snapshot is available yet.  Fields match `PrQueueItem` field-for-field.
+/// Returns the items array from the live `PrQueueSnapshot` (the rows that need
+/// the operator, then the hidden ones), or `[]` when no snapshot is available
+/// yet.  Fields match `PrQueueItem` field-for-field; each row carries its
+/// `group`.  Interim: every row is returned as before; the curated default
+/// comes with the MCP slice.
 pub fn list_pr_queue(state: &McpSharedState) -> Value {
     state
         .perri_queue_rx
         .borrow()
         .as_ref()
-        .map(|s| serde_json::to_value(&s.items).unwrap_or(Value::Array(vec![])))
+        .map(|s| {
+            let rows: Vec<_> = s.items.iter().chain(&s.hidden).collect();
+            serde_json::to_value(rows).unwrap_or(Value::Array(vec![]))
+        })
         .unwrap_or(Value::Array(vec![]))
 }
 
@@ -157,6 +163,37 @@ mod tests {
             "stale": false, "error": null, "head_sha": "abc123"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn list_pr_queue_returns_every_row_visible_first_then_hidden() {
+        use crate::data::perri_curation::QueueGroup;
+        use crate::data::perri_queue::{PrQueueItem, PrQueueSnapshot};
+        let row = |number, group| PrQueueItem {
+            repo: "acme/web".into(),
+            number,
+            group: Some(group),
+            ..Default::default()
+        };
+        let snap = PrQueueSnapshot {
+            items: vec![row(1, QueueGroup::NeedsYou)],
+            hidden: vec![row(2, QueueGroup::AwaitingAuthor), row(3, QueueGroup::Held)],
+            ..Default::default()
+        };
+        let mut state = McpSharedState::for_test();
+        let (_tx, rx) = tokio::sync::watch::channel(Some(snap));
+        state.perri_queue_rx = rx;
+
+        let out = list_pr_queue(&state);
+        let rows = out.as_array().unwrap();
+        let seen: Vec<(u64, &str)> = rows
+            .iter()
+            .map(|r| (r["number"].as_u64().unwrap(), r["group"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(1, "needs_you"), (2, "awaiting_author"), (3, "held")]
+        );
     }
 
     #[test]

@@ -340,6 +340,8 @@ mod uplink_half {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         }
     }
 

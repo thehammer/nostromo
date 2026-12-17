@@ -4179,6 +4179,16 @@ pub enum ServerMsg {
         /// would otherwise push every requested review once the fetch lands).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_unfetched: bool,
+        /// Rows the curated queue keeps out of sight (waiting on the author,
+        /// held, checks not ready), each with its `group` and `reason`.
+        /// Additive: absent from an older daemon (read as none) and omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queue_hidden: Vec<PrQueueItem>,
+        /// Counts per group and the queue revision. Additive: absent from an
+        /// older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curation: Option<crate::data::perri_curation::QueueCuration>,
     },
 
     /// Broadcast snapshot of Fred's mailbox + calendar state. Re-sent whenever
@@ -7334,6 +7344,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
     }
 
@@ -7359,6 +7371,7 @@ mod tests {
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         };
         let snap = PrSnapshot {
             pr_number: Some(42),
@@ -7390,7 +7403,54 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
+    }
+
+    #[test]
+    fn perri_state_round_trips_hidden_rows_and_curation() {
+        use crate::data::perri_curation::{QueueCounts, QueueCuration, QueueGroup, QueueReason};
+        use crate::data::perri_queue::PrQueueItem;
+        let hidden = PrQueueItem {
+            repo: "acme/web".into(),
+            number: 7,
+            group: Some(QueueGroup::AwaitingAuthor),
+            reason: Some(QueueReason::WaitingCommented),
+            ..Default::default()
+        };
+        round_trip_server(ServerMsg::PerriState {
+            tag: "perri".into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: None,
+            queue_unfetched: false,
+            queue_hidden: vec![hidden],
+            curation: Some(QueueCuration {
+                revision: 3,
+                counts: QueueCounts {
+                    awaiting_author: 1,
+                    ..Default::default()
+                },
+            }),
+        });
+    }
+
+    #[test]
+    fn perri_state_without_hidden_rows_or_curation_decodes_and_omits_them() {
+        let frame = r#"{"type":"perri_state","tag":"perri","queue":[],"current":null}"#;
+        match serde_json::from_str::<ServerMsg>(frame).unwrap() {
+            ServerMsg::PerriState {
+                queue_hidden,
+                curation,
+                ..
+            } => {
+                assert!(queue_hidden.is_empty());
+                assert_eq!(curation, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -7402,6 +7462,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["type"], "perri_state");
@@ -7426,6 +7488,8 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["jira_site"], "carefeed.atlassian.net");

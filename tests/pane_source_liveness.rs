@@ -48,10 +48,13 @@ fn seeded_queue_snapshot() -> PrQueueSnapshot {
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         }],
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
     }
 }
 

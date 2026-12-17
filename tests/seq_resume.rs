@@ -2384,6 +2384,8 @@ fn perri_frame(site: &str, host: Option<&str>) -> ServerMsg {
         jira_site: Some(site.into()),
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 

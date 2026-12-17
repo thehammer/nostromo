@@ -342,6 +342,8 @@ fn queue_frame(host: Option<&str>, queue: Vec<PrQueueItem>) -> ServerMsg {
         jira_site: None,
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 

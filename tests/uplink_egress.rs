@@ -236,7 +236,19 @@ fn allowed_frames() -> Vec<(&'static str, ServerMsg)> {
                            "author": mk("pr_author"), "bucket": mk("pr_bucket"),
                            "new_activity": true, "url": format!("https://example.com/{}", mk("pr_url")),
                            "head_sha": mk("pr_head_sha"), "is_bot": true,
-                           "tickets": [mk("pr_ticket")]}],
+                           "tickets": [mk("pr_ticket")],
+                           "my_last_reviewed_head": mk("pr_reviewed_head"),
+                           "dependabot": {"package": mk("dep_package"),
+                                          "from_version": mk("dep_from"),
+                                          "to_version": mk("dep_to")}}],
+                "queue_hidden": [{"repo": mk("hidden_repo"), "number": 43,
+                           "title": mk("hidden_title"), "author": mk("hidden_author"),
+                           "bucket": mk("hidden_bucket"), "url": mk("hidden_url"),
+                           "head_sha": mk("hidden_head"),
+                           "my_last_reviewed_head": mk("hidden_reviewed_head"),
+                           "dependabot": {"package": mk("hidden_package"),
+                                          "from_version": mk("hidden_from"),
+                                          "to_version": mk("hidden_to")}}],
                 "current": null}),
             ),
         ),
@@ -2357,4 +2369,119 @@ fn the_metadata_shape_check_rejects_a_perri_frame_with_an_activity_fact_set() {
             "{field}: true must fail the work shape check"
         );
     }
+}
+
+// ── the curated groups: closed words pass, text does not ─────────────────────
+
+fn curated_frame() -> ServerMsg {
+    curated_frame_with_reason("held_rule_major")
+}
+
+fn curated_frame_with_reason(reason: &str) -> ServerMsg {
+    let row = |n: u64| {
+        json!({"repo": "example-org/app", "number": n, "bucket": "dependabot",
+               "title": mk("title"), "author": mk("author"), "url": mk("url"),
+               "head_sha": mk("sha"), "group": "held", "reason": reason,
+               "also_reviewed": "reviewed", "my_last_verdict": "commented",
+               "my_last_reviewed_head": mk("reviewed_head"),
+               "dependabot": {"update_type": "major", "ecosystem": "npm",
+                              "package": mk("package"), "from_version": mk("from"),
+                              "to_version": mk("to"), "batch_ready": false,
+                              "has_foreign_commits": true}})
+    };
+    frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST, "current": null,
+        "queue": [row(1)], "queue_hidden": [row(2)],
+        "curation": {"revision": 9_000_000_000u64,
+                     "counts": {"needs_you": 4_000_000_000u64, "held": 1}}
+    }))
+}
+
+#[test]
+fn work_egress_keeps_the_closed_curation_words_and_strips_the_text() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(leaked(&json_of(&out)), Vec::<String>::new(), "{v}");
+
+    for list in ["queue", "queue_hidden"] {
+        let row = &v[list][0];
+        assert_eq!(row["group"], "held", "{list}");
+        assert_eq!(row["reason"], "held_rule_major", "{list}");
+        assert_eq!(row["also_reviewed"], "reviewed", "{list}");
+        assert_eq!(row["my_last_verdict"], "commented", "{list}");
+        let d = &row["dependabot"];
+        assert_eq!(d["update_type"], "major");
+        assert_eq!(d["ecosystem"], "npm");
+        assert_eq!(d["has_foreign_commits"], true);
+        assert_eq!(d["batch_ready"], false);
+        for gone in ["package", "from_version", "to_version"] {
+            assert!(d.get(gone).is_none(), "{list}: {gone} left the host");
+        }
+        assert!(row.get("my_last_reviewed_head").is_none(), "{list}");
+    }
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+}
+
+#[test]
+fn work_egress_keeps_the_new_target_version_reason_word() {
+    let out =
+        redact_for_uplink_metadata(curated_frame_with_reason("new_target_version"), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    for list in ["queue", "queue_hidden"] {
+        assert_eq!(v[list][0]["reason"], "new_target_version", "{list}: {v}");
+        assert_eq!(v[list][0]["group"], "held", "{list}");
+    }
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+}
+
+#[test]
+fn work_egress_caps_every_curation_count() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert!(v["curation"]["revision"].as_u64().unwrap() <= 100_000);
+    assert!(v["curation"]["counts"]["needs_you"].as_u64().unwrap() <= 100_000);
+    assert_eq!(v["curation"]["counts"]["held"], 1);
+}
+
+#[test]
+fn work_egress_caps_the_hidden_list_like_the_queue() {
+    let rows: Vec<Value> = (0..600)
+        .map(|n| {
+            json!({"repo": "example-org/app", "number": n, "bucket": "needs_review",
+                   "title": "", "author": "", "url": "", "group": "awaiting_author"})
+        })
+        .collect();
+    let msg = frame(json!({"type": "perri_state", "tag": "perri", "host": HOST,
+                           "current": null, "queue": [], "queue_hidden": rows}));
+    let out = redact_for_uplink_metadata(msg, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["queue_hidden"].as_array().unwrap().len(), 512);
+    assert!(is_uplink_metadata_shape(&out));
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_curation_text_and_oversize_numbers() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    assert!(is_uplink_metadata_shape(&out), "control");
+    let base = serde_json::to_value(&out).unwrap();
+
+    for (list, key, value) in [
+        ("queue", "my_last_reviewed_head", json!("abc123")),
+        ("queue_hidden", "my_last_reviewed_head", json!("abc123")),
+    ] {
+        let mut v = base.clone();
+        v[list][0][key] = value;
+        assert!(!is_uplink_metadata_shape(&frame(v)), "{list}.{key}");
+    }
+    for field in ["package", "from_version", "to_version"] {
+        let mut v = base.clone();
+        v["queue_hidden"][0]["dependabot"][field] = json!("left-pad");
+        assert!(!is_uplink_metadata_shape(&frame(v)), "{field}");
+    }
+    let mut v = base.clone();
+    v["curation"]["counts"]["held"] = json!(4_000_000_000u64);
+    assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize count");
+    let mut v = base.clone();
+    v["curation"]["revision"] = json!(9_000_000_000u64);
+    assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize revision");
 }
