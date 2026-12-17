@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -340,7 +341,9 @@ def advise(args):
             changes = []
     except (OSError, ValueError):
         changes = None
-    if problem:
+    if getattr(args, "map_lookup", None) == "error":
+        decision = _run_all(["selector error"])  # find-map could not ask the API: not the same as no map
+    elif problem:
         decision = _run_all([problem])
     elif changes is None:
         decision = _run_all(["selector error"], _classes_or_none(class_map))
@@ -427,9 +430,15 @@ class GitHubApi:
     def __init__(self, token):
         self._token = token
         self._opener = urllib.request.build_opener(NoAuthRedirectHandler())
+        # Requests left this hour, from the last response that said (None until one does). The limit is
+        # shared with every workflow of the repository, so long readers stop well above zero.
+        self.rate_remaining = None
 
     def _read(self, path, max_bytes):
         with self._opener.open(build_request(API + path, self._token), timeout=60) as resp:
+            remaining = resp.headers.get("X-RateLimit-Remaining")
+            if remaining is not None and str(remaining).strip().isdigit():
+                self.rate_remaining = int(str(remaining).strip())
             body = resp.read(max_bytes + 1)
         if len(body) > max_bytes:
             raise ValueError("response over %d bytes" % max_bytes)
@@ -474,17 +483,25 @@ def find_map_run(api, repo):
 
 
 def find_map(args, api):
+    """Writes `run_id=<id or empty>` and `lookup=found|none|error`; always exits 0 (advisory). A 404 (the
+    nightly workflow is not on main yet) is `none`; any other failure is `error`, which `advise` reports as
+    `run all: selector error` rather than `no map`."""
+    run_id, lookup = None, "none"
     try:
         if api is None:
             api = GitHubApi(os.environ["GITHUB_TOKEN"])
         run_id = find_map_run(api, args.repo)
-    except Exception as err:  # advisory: no map is a valid answer
+        lookup = "found" if run_id is not None else "none"
+    except urllib.error.HTTPError as err:
+        print("find-map: HTTP %s" % err.code, file=sys.stderr)
+        lookup = "none" if err.code == 404 else "error"
+    except Exception as err:
         print("find-map: %s" % type(err).__name__, file=sys.stderr)
-        run_id = None
-    line = "run_id=%s" % (run_id if run_id is not None else "")
+        lookup = "error"
+    lines = ["run_id=%s" % (run_id if run_id is not None else ""), "lookup=%s" % lookup]
     with open(args.output, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
-    print(line)
+        f.write("\n".join(lines) + "\n")
+    print("\n".join(lines))
     return 0
 
 
@@ -504,6 +521,7 @@ def _parse_args(argv):
     p.add_argument("--merge-sha")
     p.add_argument("--base-sha")
     p.add_argument("--map-run-id")
+    p.add_argument("--map-lookup")
     p.add_argument("--now")
     return parser.parse_args(argv)
 

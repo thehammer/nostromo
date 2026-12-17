@@ -17,10 +17,18 @@ One ledger row per pull request head, keyed by (pr, head_sha):
    shard passed in a later attempt is flaky;
 4. the post-merge outcome, when the pull request merged with this head, is the `CI` push run of
    the merge commit, parsed the same way;
-5. a false negative is a failing, non-flaky class in the row's `skipped` list.
+5. a false negative is a failing, non-flaky class that the row did not select (modes `select` and
+   `mac_gate_off`), whether or not the map knew the class: one it did not know (a class added since
+   the map, or one the map left out) is flagged `unmapped`.
 
 Rows whose CI is still running or missing stay `pending` and are recomputed next time; final rows
-are kept as they are; rows older than 60 days are dropped. Standard library only; Python 3.9+.
+are kept as they are; rows older than 60 days are dropped.
+
+API budget (the token's limit is shared with every workflow of the repository): an advisory run
+already in the previous ledger is never read again, at most `--max-evaluations` rows are evaluated
+per run (oldest first; the rest wait as a backlog), and the run stops reading as soon as the API
+reports fewer than `--rate-floor` requests left, writing the partial ledger. Standard library only;
+Python 3.9+.
 Runs under `python3 -I`, so test_selection.py (the API client and validators) is loaded by path.
 """
 
@@ -62,6 +70,8 @@ MAX_LEDGER_BYTES = 16 * 1024 * 1024
 MAX_LOG_BYTES = 32 * 1024 * 1024
 KEEP_DAYS = 60
 MAX_PAGES = 10
+MAX_EVALUATIONS = 150
+RATE_FLOOR = 300
 PER_PAGE = 100
 MAC_SHARD_JOB = re.compile(r"^Mac tests shard [1-3]/3$")
 FAILED_CASE = re.compile(
@@ -128,13 +138,14 @@ def validate_advice(advice, run_head_sha):
         "selected_count": len(selected),
         "total_classes": advice["total_classes"],
         "percent": share,
+        "selected": selected,
         "skipped": skipped,
     }
 
 
 ROW_KEYS = (
     "pr", "head_sha", "advisory_run_id", "advisory_created_at", "trusted", "mode", "selected_count",
-    "total_classes", "percent", "skipped", "status", "pr_failures", "post_merge_failures", "flaky",
+    "total_classes", "percent", "selected", "skipped", "status", "pr_failures", "post_merge_failures", "flaky",
     "false_negatives",
 )
 
@@ -152,12 +163,12 @@ def validate_row(row):
     if not isinstance(row["percent"], (int, float)) or isinstance(row["percent"], bool):
         raise ValueError("ledger row percent malformed")
     ts.parse_time(row["advisory_created_at"])
-    for key in ("skipped", "pr_failures", "post_merge_failures", "flaky"):
+    for key in ("selected", "skipped", "pr_failures", "post_merge_failures", "flaky"):
         row[key] = _names(row[key])
     negatives = row["false_negatives"]
     if not isinstance(negatives, list) or not all(
-        isinstance(n, dict) and set(n) == {"class", "when"} and isinstance(n["class"], str)
-        and CLASS_NAME.match(n["class"]) and n["when"] in ("pr", "post-merge")
+        isinstance(n, dict) and set(n) == {"class", "when", "unmapped"} and isinstance(n["class"], str)
+        and CLASS_NAME.match(n["class"]) and n["when"] in ("pr", "post-merge") and isinstance(n["unmapped"], bool)
         for n in negatives
     ):
         raise ValueError("ledger row false_negatives malformed")
@@ -216,6 +227,15 @@ def ci_outcome(api, repo, event, sha):
     return failing, flaky - failing
 
 
+def false_negatives(row, failing, when):
+    """Failing classes the row did not select. Not `failing & skipped`: `skipped` holds only classes the map
+    knew, so a failing class added since the map (or one it left out) would never count."""
+    if row["mode"] == "run_all":
+        return []
+    selected, known = set(row["selected"]), set(row["selected"]) | set(row["skipped"])
+    return [{"class": c, "when": when, "unmapped": c not in known} for c in sorted(set(failing) - selected)]
+
+
 def evaluate(api, repo, row):
     """`row` with its outcome fields filled in (status, failures, flaky, false negatives)."""
     row = dict(row, status="pending", pr_failures=[], post_merge_failures=[], flaky=[], false_negatives=[])
@@ -236,9 +256,7 @@ def evaluate(api, repo, row):
             final = True
     elif pull.get("merged") is True or pull.get("state") == "closed" or head != row["head_sha"]:
         final = True  # closed unmerged, or merged / still open with a newer head: this head never lands
-    skipped = set(row["skipped"]) if row["mode"] != "run_all" else set()
-    negatives = [{"class": c, "when": "pr"} for c in sorted(failing & skipped)]
-    negatives += [{"class": c, "when": "post-merge"} for c in sorted(post_failing & skipped)]
+    negatives = false_negatives(row, failing, "pr") + false_negatives(row, post_failing, "post-merge")
     row.update(
         status="final" if final else "pending",
         pr_failures=sorted(failing),
@@ -316,12 +334,33 @@ def advice_row(api, repo, run):
 # Ledger
 # ---------------------------------------------------------------------------
 
-def update_ledger(api, repo, now, days):
+OUTCOME_DEFAULTS = (("status", "pending"), ("pr_failures", []), ("post_merge_failures", []), ("flaky", []),
+                    ("false_negatives", []))
+
+
+def _as_pending(row):
+    """`row` with any outcome field it lacks (a row not evaluated yet) set to its pending default."""
+    return dict({k: v for k, v in OUTCOME_DEFAULTS}, **row)
+
+
+def update_ledger(api, repo, now, days, max_evaluations=MAX_EVALUATIONS, rate_floor=RATE_FLOOR):
     """(rows sorted by key, notes) after one pass."""
     notes = []
     rows = previous_ledger(api, repo)
+    read_runs = {row["advisory_run_id"] for row in rows.values()}
+
+    def rate_low():
+        remaining = getattr(api, "rate_remaining", None)
+        return remaining is not None and remaining < rate_floor
+
+    stopped = False
     fresh = {}
     for run in sorted(advisory_runs(api, repo, now - datetime.timedelta(days=days)), key=lambda r: r["id"]):
+        if run["id"] in read_runs:
+            continue  # its advice is in the ledger already: never read twice
+        if rate_low():
+            stopped = True
+            break
         try:
             row = advice_row(api, repo, run)
         except Exception as err:
@@ -334,21 +373,30 @@ def update_ledger(api, repo, now, days):
             continue
         rows[key] = row
     cutoff = now - datetime.timedelta(days=KEEP_DAYS)
-    out = {}
-    for key, row in rows.items():
-        if ts.parse_time(row["advisory_created_at"]) < cutoff:
-            continue
-        if row.get("status") != "final":
-            try:
-                row = evaluate(api, repo, row)
-            except Exception as err:
-                notes.append("PR %d: outcome not read (%s)" % (row["pr"], type(err).__name__))
-                row = dict(
-                    row, status="pending", pr_failures=row.get("pr_failures", []),
-                    post_merge_failures=row.get("post_merge_failures", []), flaky=row.get("flaky", []),
-                    false_negatives=row.get("false_negatives", []),
-                )
-        out[key] = {k: row[k] for k in ROW_KEYS}
+    kept = {key: row for key, row in rows.items() if ts.parse_time(row["advisory_created_at"]) >= cutoff}
+    waiting = sorted(
+        (key for key, row in kept.items() if row.get("status") != "final"),
+        key=lambda key: (ts.parse_time(kept[key]["advisory_created_at"]), key),
+    )
+    evaluated = 0
+    for key in waiting:
+        if evaluated >= max_evaluations:
+            break
+        if rate_low():
+            stopped = True
+            break
+        evaluated += 1
+        try:
+            kept[key] = evaluate(api, repo, kept[key])
+        except Exception as err:
+            notes.append("PR %d: outcome not read (%s)" % (kept[key]["pr"], type(err).__name__))
+            kept[key] = _as_pending(dict(kept[key], status="pending"))
+    if stopped:
+        notes.append("stopped early: API rate limit remaining %s below floor %d"
+                     % (getattr(api, "rate_remaining", None), rate_floor))
+    if len(waiting) > evaluated:
+        notes.append("backlog: %d rows not evaluated (cap %d per run)" % (len(waiting) - evaluated, max_evaluations))
+    out = {key: {k: _as_pending(row)[k] for k in ROW_KEYS} for key, row in kept.items()}
     return [out[k] for k in sorted(out)], notes
 
 
@@ -356,7 +404,7 @@ def summary_lines(rows, notes):
     esc = ts.escape_markdown
     trusted = [r for r in rows if r["trusted"]]
     selects = [r for r in trusted if r["mode"] == "select"]
-    negatives = [(r["pr"], n["class"], n["when"]) for r in trusted for n in r["false_negatives"]]
+    negatives = [(r["pr"], n["class"], n["when"], n["unmapped"]) for r in trusted for n in r["false_negatives"]]
     failures = sorted({c for r in trusted for c in r["pr_failures"] + r["post_merge_failures"]})
     flaky = sorted({c for r in trusted for c in r["flaky"]})
     lines = [
@@ -373,8 +421,9 @@ def summary_lines(rows, notes):
         "- false negatives: %d" % len(negatives),
     ]
     if negatives:
-        lines += ["", "| PR | class | when |", "| --- | --- | --- |"]
-        lines += ["| #%d | %s | %s |" % (pr, esc(cls), when) for pr, cls, when in sorted(negatives)]
+        lines += ["", "| PR | class | when | in map |", "| --- | --- | --- | --- |"]
+        lines += ["| #%d | %s | %s | %s |" % (pr, esc(cls), when, "no" if unmapped else "yes")
+                  for pr, cls, when, unmapped in sorted(negatives)]
     if flaky:
         lines += ["", "- flaky classes: " + ", ".join(esc(c) for c in flaky)]
     if notes:
@@ -393,6 +442,10 @@ def _parse_args(argv):
     parser.add_argument("--out", required=True)
     parser.add_argument("--summary")
     parser.add_argument("--now")
+    parser.add_argument("--max-evaluations", type=int, default=MAX_EVALUATIONS,
+                        help="rows evaluated per run at most (default %(default)s); the rest wait")
+    parser.add_argument("--rate-floor", type=int, default=RATE_FLOOR,
+                        help="stop reading when the API reports fewer requests left (default %(default)s)")
     return parser.parse_args(argv)
 
 
@@ -401,7 +454,7 @@ def main(argv=None, api=None):
     try:
         if api is None:
             api = ts.GitHubApi(os.environ["GITHUB_TOKEN"])
-        rows, notes = update_ledger(api, args.repo, _now(args.now), args.days)
+        rows, notes = update_ledger(api, args.repo, _now(args.now), args.days, args.max_evaluations, args.rate_floor)
     except Exception as err:
         print("test-selection-outcomes: %s: %s" % (type(err).__name__, err), file=sys.stderr)
         return 1
@@ -412,8 +465,8 @@ def main(argv=None, api=None):
     for row in rows:
         if row["trusted"]:
             for n in row["false_negatives"]:
-                print("::warning::test selection would have skipped failing class %s on PR #%d (%s)"
-                      % (n["class"], row["pr"], n["when"]))
+                print("::warning::test selection would have skipped failing class %s on PR #%d (%s)%s"
+                      % (n["class"], row["pr"], n["when"], " (not in the map)" if n["unmapped"] else ""))
     lines = summary_lines(rows, notes)
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as f:

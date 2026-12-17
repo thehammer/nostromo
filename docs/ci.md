@@ -1301,19 +1301,28 @@ no required check and no job of `ci.yml`; every pull request still runs every sh
 ### The map
 
 Each nightly shard runs the normal `make mac-test SHARD=<n>` (the same split as the PR shards) with
-`MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES"` and `NOSTROMO_TEST_COVERAGE_DIR` set (also as
-`TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR`, which xcodebuild forwards to the test process without the
-prefix). `MAC_TEST_EXTRA_FLAGS` is empty everywhere else, so `make mac-test` and every PR job run
-exactly the command they ran before; a policy test asserts that `ci.yml` never sets it.
+`MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER"`
+and `NOSTROMO_TEST_COVERAGE_DIR` set (also as `TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR`, which xcodebuild
+forwards to the test process without the prefix). `MAC_TEST_EXTRA_FLAGS` is empty everywhere else, so
+`make mac-test` and every PR job run exactly the command they ran before; a policy test asserts that
+`ci.yml` never sets it and never mentions `NOSTROMO_COVERAGE_RECORDER`.
 
 `CoverageRecorder` (`macOS/NostromoTests/CoverageRecorder.swift`), installed by the bundle's principal
 class only when the variable is set, resets the LLVM profile counters when a test class's suite starts
-and writes `<dir>/<Class>.profraw` when it finishes. It resolves the profile runtime with `dlsym` in the
-test bundle's own image, so an uninstrumented build (every PR build) still links and the recorder is
-simply never installed. It prints `coverage-recorder: active dir=<dir>` once; with the variable set but
-the runtime symbols missing it prints `coverage-recorder: ERROR runtime symbols missing` and writes
-`<dir>/RECORDER-ERROR`. The shard fails unless the log has the active line, at least one profile
-exists and there is no error marker. Granularity is the class, never finer; bundle setup is attributed
+and writes `<dir>/<Class>.profraw` when it finishes. The three profile-runtime functions
+(`__llvm_profile_reset_counters`, `__llvm_profile_set_filename`, `__llvm_profile_write_file`) are
+hidden-visibility symbols in compiler-rt: once linked they are local to the image, so `dlsym` cannot find
+them. `CoverageRecorderProfileRuntime.swift` binds them at link time (`@_silgen_name`), and the whole
+file is inside `#if NOSTROMO_COVERAGE_RECORDER`. That compilation condition is on only when the build
+passes `NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER` (the NostromoTests target maps it
+into `SWIFT_ACTIVE_COMPILATION_CONDITIONS`; no other target does), which only the nightly does, beside
+`-enableCodeCoverage YES`: an uninstrumented build that referenced the symbols would not link. So there
+are two switches: the compilation condition (is the binding compiled in) and the environment variable
+(is the recorder installed). It prints `coverage-recorder: active dir=<dir>` once; with the variable set
+in a build without the condition it prints `coverage-recorder: ERROR profile runtime not compiled in
+(NOSTROMO_COVERAGE_RECORDER unset)` and writes `<dir>/RECORDER-ERROR`. The shard fails unless the log
+has the active line, at least one per-class profile exists (`_tail.profraw` does not count) and there is
+no error marker. Granularity is the class, never finer; bundle setup is attributed
 to no class.
 
 `scripts/test_selection_map.py shard` turns each profile into the repo files that class covered
@@ -1334,6 +1343,18 @@ package coverage missing), under 90% of the classes the logs ran have an entry, 
 20 MB. Test failures do not stop it: the map is published with `"full_suite_passed": false` and the
 workflow is red (it doubles as a full-suite run on `main`). The test step's limit is 55 minutes
 (coverage costs an estimated 10-30% on top of the ~22-minute PR step), inside a 100-minute job.
+
+**Cost.** About 135 hosted macOS runner-minutes a day (~4,000 a month): three shard jobs of about 45
+minutes each. The estimate: a PR Mac shard job on `main` takes 23-34 minutes (median ~26; about 22 of
+them in the test step); coverage adds 10-30% to the test step (~25-29 minutes); turning ~260 per-class
+profiles per shard into a map (`llvm-profdata` and `llvm-cov export` per class, in parallel) is
+estimated at ~10 minutes; checkout, Xcode selection and the font ~3 minutes. The first nightly's
+timings replace this estimate. The repository is public, so the minutes are not billed, but they use
+the same hosted macOS capacity as the PR shards; the 08:17 UTC schedule is night in US Central, when
+few PRs run. **To turn it off:** `gh workflow disable test-class-map-nightly.yml` (or Actions, `Test
+class map (nightly)`, "Disable workflow"); `gh workflow enable` turns it back on. While it is off the
+newest map ages: the advisory reports `run all: map stale (<h>h)` after 48 hours and `run all: no map`
+once the last map's artifact expires (30 days). Nothing else depends on it.
 
 ### The report
 
@@ -1376,13 +1397,29 @@ the `CI` pull_request runs of that head: the failed `Mac tests shard n/3` jobs' 
 classes (`Test Case '-[NostromoTests.<Class> <test>]' failed`). A class that failed in one attempt and
 whose shard passed in a later one is **flaky**. If the pull request merged with that head, the `CI`
 push run of the merge commit is read the same way. A **false negative** is a failing, non-flaky class
-that the advice skipped (`select` or `mac gate off`; `run all` cannot have one). It is a `::warning::`
-and a row of the summary table; the workflow still succeeds.
+that the advice did not select (`select` or `mac gate off`; `run all` cannot have one), whether or not
+the map knew the class. A class the map did not know (one added since the map's commit, the
+new-class case of "Gating later" below, or one of the up to 10% the map may leave out) counts too and
+is flagged `"unmapped": true` (summary column "in map": `no`). It is a `::warning::` and a row of the
+summary table; the workflow still succeeds.
 
 Rows whose CI is still running or missing are `pending` and recomputed on the next run; final rows
 are kept as they are; rows are replaced by `(pr, head_sha)`, so re-runs are idempotent; rows older than
 60 days are dropped. Advice produced by a fork's pull request is kept with `"trusted": false` and never
-counted. Read the summary as: rows (final, pending, untrusted), how many would have selected and the
+counted. `"trusted": true` means only that the advisory run's head repository is this repository (a
+same-repository branch): it does **not** mean the advice came from `main`'s code. The advisory job runs
+the pull request's merge commit, so a same-repository pull request's advice comes from that pull
+request's own copy of `test_selection.py`; a reviewer of a change to the selector reads its rows with
+that in mind.
+
+The job's API calls share the `GITHUB_TOKEN` hourly limit (1,000 requests per repository) with every
+other workflow, including `CI rerun lost macOS runners` and the advisory's `find-map`. So an advisory
+run whose id is already in the previous ledger (final or pending) is never read again; at most 150
+pending rows (`--max-evaluations`) are evaluated per run, oldest first, the rest noted as `backlog: <n>
+rows not evaluated`; and before every advice read and row evaluation the script checks the last
+`X-RateLimit-Remaining` it saw and stops below 300 (`--rate-floor`), noting `stopped early: API rate
+limit ...` and writing the partial ledger (unread runs are read next time while they are inside the
+14-day window). Read the summary as: rows (final, pending, untrusted), how many would have selected and the
 median share of tests, failing Mac classes seen, false negatives (with PR, class and whether PR-time
 or post-merge), flaky classes.
 
@@ -1410,8 +1447,10 @@ or post-merge), flaky classes.
 
 - No map yet, map expired, download failed, map unreadable or older than 48 hours: the report says
   `run all: no map` (or `map unreadable`, `map stale (<h>h)`), the advice is uploaded, the job succeeds.
-- Selector or API error in `find-map` or `advise`: `run all: selector error`, exit 0. A runner or
-  checkout failure is covered by the job's `continue-on-error`.
+- Selector or API error in `find-map` or `advise`: `run all: selector error`, exit 0 (`find-map` writes
+  `lookup=error`, which `advise --map-lookup` turns into that reason). A 404 from the runs listing (the
+  nightly workflow is not on `main` yet) is `no map`. A runner or checkout failure is covered by the
+  job's `continue-on-error`.
 - Nightly: a shard that loses its runner or times out leaves no map that night (the report shows the
   older map's age, then `stale`); an inactive or broken recorder fails its shard and publishes no map,
   never a partial one; test failures publish the map with `full_suite_passed: false` and a red run.
@@ -1431,7 +1470,8 @@ Gating is a separate decision, taken only on the ledger's evidence:
   and pushes to `main` and the nightly always run everything.
 - **New classes:** the map only knows classes that existed at its commit. The gate must also run every
   class the pull request's test files declare that the map does not list (a new class added to an
-  existing file is otherwise in neither `selected` nor `skipped`).
+  existing file is otherwise in neither `selected` nor `skipped`). The ledger already counts such a
+  class as an (`unmapped`) false negative when it fails, so the advisory evidence includes this case.
 - **Kill switch:** the repository variable `TEST_SELECTION_GATE`; unset or anything but `on` means full
   runs. The advisory keeps running either way.
 - **Auto-disable:** flipping a repository variable needs a write credential, which this design does not

@@ -2,8 +2,14 @@ name: Test selection outcomes
 
 # Joins each `Test selection (advisory)` report with the Mac shard results of the same pull request
 # head (every attempt) and of its merge commit on main, and keeps a ledger of what selection would
-# have missed: a false negative is a failing, non-flaky class that the advice skipped (docs/ci.md,
-# "Test selection (advisory)"). A false negative is a `::warning::`; nothing gates on this workflow.
+# have missed: a false negative is a failing, non-flaky class that the advice did not select, even
+# one the map did not know (docs/ci.md, "Test selection (advisory)"). A false negative is a
+# `::warning::`; nothing gates on this workflow.
+#
+# API budget: the token's hourly limit is shared with every workflow of the repository (including
+# `CI rerun lost macOS runners`), so the script never re-reads an advisory run already in the
+# ledger, evaluates at most 150 rows per run and stops, writing the partial ledger, once fewer than
+# 300 requests are left.
 #
 # Security: read-only token, no secrets, `main` only, and it checks out nothing but main. Every
 # downloaded artifact and log is data: size-capped, schema-checked, never executed. The API token

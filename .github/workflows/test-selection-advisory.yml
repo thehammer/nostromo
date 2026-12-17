@@ -65,12 +65,13 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MAP_RUN_ID: ${{ steps.find.outputs.run_id }}
+          MAP_LOOKUP: ${{ steps.find.outputs.lookup }}
         run: >-
           python3 -I scripts/test_selection.py advise
           --map "$RUNNER_TEMP/map/class-map.json" --changes "$RUNNER_TEMP/changes.bin"
           --out "$RUNNER_TEMP/advice/advice.json" --summary "$GITHUB_STEP_SUMMARY"
           --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --merge-sha "$GITHUB_SHA"
-          --base-sha "$BASE_SHA" --map-run-id "$MAP_RUN_ID"
+          --base-sha "$BASE_SHA" --map-run-id "$MAP_RUN_ID" --map-lookup "$MAP_LOOKUP"
 
       # Read by `Test selection outcomes` to count false negatives.
       - name: Upload the advice
