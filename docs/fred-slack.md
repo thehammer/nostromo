@@ -333,7 +333,8 @@ slack_host = "kobe"   # optional; a host name (^[a-z][a-z0-9-]{0,15}$)
 Server to client, all `ServerClass::Sensitive`, topic `fred`:
 
 * `slack_state { status, workspace?, me?, elsewhere_host?, mark_read_available, conversations[<=500] }`:
-  broadcast on change and retained under `fred:slack` (replaced, never appended). `status` is a
+  broadcast on change (an identical one is sent again only on a wake and on a republish; see "Reading often" in
+  `docs/fred.md`) and retained under `fred:slack` (replaced, never appended). `status` is a
   `FredSourceStatus` (source `slack`) whose `reason` is one of `sign_in_ended | keychain_denied |
   socket_mode_off | app_token_invalid | elsewhere | unsupported` (`Unknown` on decode).
   `mark_read_available` is false on a read-only app: Mark read is then refused with
