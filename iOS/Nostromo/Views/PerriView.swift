@@ -117,6 +117,11 @@ struct PerriView: View {
         let url: URL?
         let isPrimary: Bool
         var section: PerriQueueSection { PerriQueueSection.of(item.group) }
+
+        /// SwiftUI row identity only: the PR and the block it is filed in, so a PR that moves between blocks
+        /// is a new row, not an old one recycled with the previous block's chip. (The legacy name is pinned
+        /// by `PaneContentViewForEachIdentityTests`.)
+        var bucketScopedId: String { "\(id)#\(section.rawValue)" }
     }
 
     private func blocks(hosted: [PerriHostSection], showsPrimary: Bool) -> [HostBlock] {
@@ -199,7 +204,7 @@ struct PerriView: View {
             if needsYou.isEmpty {
                 Text(PerriQueueSection.emptyNeedsYou).foregroundStyle(.secondary)
             }
-            ForEach(needsYou) { row in
+            ForEach(needsYou, id: \.bucketScopedId) { row in
                 rowView(row, block: block, now: now, zone: zone)
             }
         } header: {
@@ -212,7 +217,7 @@ struct PerriView: View {
             if !rows.isEmpty {
                 Section {
                     DisclosureGroup(isExpanded: openGroups.binding(for: section)) {
-                        ForEach(rows) { row in
+                        ForEach(rows, id: \.bucketScopedId) { row in
                             rowView(row, block: block, now: now, zone: zone)
                         }
                     } label: {
@@ -520,7 +525,6 @@ private struct PerriQueueRowContent: View {
 
 /// Which collapsed blocks are open, remembered on this device (one `UserDefaults` key per block).
 /// Every block starts closed.
-@MainActor
 private final class PerriOpenGroups: ObservableObject {
     static func key(_ section: PerriQueueSection) -> String { "perriQueue.group.open.\(section.rawValue)" }
 
