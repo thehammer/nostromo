@@ -191,7 +191,7 @@ async fn diagnostics_reports_what_the_tunnel_watcher_does_only_where_there_is_a_
     let policy: Arc<Mutex<Option<WatcherMode>>> = Arc::default();
     state.env_watcher = Some(Arc::new({
         let policy = Arc::clone(&policy);
-        move || watcher_status(*policy.lock().unwrap())
+        move || serde_json::to_value(watcher_status(*policy.lock().unwrap())).unwrap()
     }));
     let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
     assert_eq!(

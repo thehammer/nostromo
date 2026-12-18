@@ -175,9 +175,10 @@ pub struct DaemonMcpBackend {
 
 // ── shared state ───────────────────────────────────────────────────────────────
 
-/// The tunnel watcher's status now, read on demand.
-pub type EnvWatcherStatusSource =
-    Arc<dyn Fn() -> crate::env_access::watcher::WatcherStatus + Send + Sync>;
+/// The tunnel watcher's status now, read on demand, as the closed-facts JSON
+/// object the daemon builds (`{"mode": …, "source": …}`). Opaque here: this
+/// tree names nothing of the environment-access code.
+pub type EnvWatcherStatusSource = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 
 /// Cheap-clone shared state passed to all MCP tool handlers.
 ///

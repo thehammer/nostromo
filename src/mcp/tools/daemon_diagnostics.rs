@@ -98,9 +98,7 @@ pub fn handle(state: &McpSharedState) -> Value {
     // The tunnel watcher's effective mode and where it came from: closed
     // words only. Absent where this server runs outside the daemon.
     if let Some(status) = &state.env_watcher {
-        if let Ok(value) = serde_json::to_value(status()) {
-            obj.insert("env_access_watcher".to_string(), value);
-        }
+        obj.insert("env_access_watcher".to_string(), status());
     }
 
     // Approval cards the satellite's forwarder withheld from a device: a

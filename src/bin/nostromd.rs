@@ -331,8 +331,10 @@ async fn main() -> Result<()> {
     // (or only reports them: under `watcher = "observe"`, and whenever there
     // is no valid policy). It logs the mode it starts in.
     let mut tunnel_watcher: Option<nostromo::env_access::WatcherHandle> = None;
-    let mut env_watcher_status: nostromo::mcp::state::EnvWatcherStatusSource =
-        Arc::new(|| nostromo::env_access::watcher::WatcherStatus::NOT_RUNNING);
+    let mut env_watcher_status: nostromo::mcp::state::EnvWatcherStatusSource = Arc::new(|| {
+        serde_json::to_value(nostromo::env_access::watcher::WatcherStatus::NOT_RUNNING)
+            .unwrap_or_default()
+    });
     match nostromo::approvals::audit::AuditLog::open(
         nostromo::approvals::ApprovalsPaths::resolve().dir(),
     ) {
@@ -357,7 +359,8 @@ async fn main() -> Result<()> {
                 Arc::clone(&broker),
                 Arc::clone(&broker),
             );
-            env_watcher_status = Arc::new(move || status.watcher_status());
+            env_watcher_status =
+                Arc::new(move || serde_json::to_value(status.watcher_status()).unwrap_or_default());
             let watcher = nostromo::env_access::WatcherConfig::new(
                 Arc::new(move || ledger.ledgered_pids()),
                 Arc::new(move || mode.policy_state().policy().map(|p| p.watcher)),
