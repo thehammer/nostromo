@@ -286,7 +286,9 @@ wants to hide can. The limits:
   (options bundled with `-m`) is not read as the CLI either.
 - **A process that drops the marker and leaves the tree.** `env -u NOSTROMO_AGENT_SESSION` plus a
   double fork (or `nohup … &` after the shell exits, or `launchctl`) leaves no ancestry and no
-  marker: it is `none`, only reported.
+  marker: it is `none`, only reported. Keeping the marker but giving itself a terminal (`script`,
+  a pty library) after leaving the tree has the same effect, since a marker-only process with a
+  terminal is only reported; it is no easier than dropping the marker.
 - **SDK data-channel clients.** A tunnel built on the SSM data channel without the plugin or the
   AWS CLI (an SDK, a reimplementation) is not seen at all.
 - **Processes nobody tagged.** Mother jobs and TUI agent views are not spawned by the daemon, carry
