@@ -1680,6 +1680,7 @@ async fn the_primary_forwards_a_decide_to_a_work_host_and_no_other_kind() {
                 server_time_ms: real_now_ms(),
                 by: Some(format!("{PHONE} {secret}")),
                 choice: Some("b".into()),
+                revision: None,
             },
         })
         .await;
@@ -1707,6 +1708,7 @@ async fn a_work_hosts_word_on_anything_but_a_decide_it_was_sent_reaches_nobody()
                     server_time_ms: 1,
                     by: Some("anyone".into()),
                     choice: Some("a".into()),
+                    revision: None,
                 },
             })
             .await;

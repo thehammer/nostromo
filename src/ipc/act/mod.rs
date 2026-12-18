@@ -20,9 +20,12 @@ mod executor_approve_tests;
 #[cfg(test)]
 mod executor_decide_tests;
 #[cfg(test)]
+mod executor_perri_queue_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
 pub mod images;
+pub mod perri_queue;
 pub mod primary;
 #[cfg(test)]
 mod primary_tests;
@@ -285,6 +288,12 @@ pub enum ActRefusal {
     ImageTooLarge,
     /// Not base64, not the media type's bytes, or no dimensions in its header.
     ImageUnreadable,
+    /// A `perri_queue` for a primary whose Perri queue is not running.
+    PerriOff,
+    /// A `perri_queue` for a PR that is not in the queue's ledger.
+    NotFound,
+    /// An unhide of a row that is waiting on its checks and has no note to clear.
+    NoEffectOnChecks,
     #[serde(other)]
     Unknown,
 }
@@ -319,6 +328,9 @@ impl ActRefusal {
             ActRefusal::TooManyImages => "too_many_images",
             ActRefusal::ImageTooLarge => "image_too_large",
             ActRefusal::ImageUnreadable => "image_unreadable",
+            ActRefusal::PerriOff => "perri_off",
+            ActRefusal::NotFound => "not_found",
+            ActRefusal::NoEffectOnChecks => "no_effect_on_checks",
             ActRefusal::Unknown => "unknown",
         }
     }
@@ -339,6 +351,9 @@ pub enum ActKind {
     Answer,
     Approve,
     Decide,
+    /// Defer, ignore, hold or unhide a PR in the Perri queue. Run by the
+    /// primary only.
+    PerriQueue,
 }
 
 impl ActKind {
@@ -349,6 +364,7 @@ impl ActKind {
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
+            ActKind::PerriQueue => "perri_queue",
         }
     }
 }
@@ -371,6 +387,10 @@ pub enum ActivityKind {
     /// A phone that holds Act added an Apple Watch (the watch redeemed the code
     /// the phone asked for). Closed facts only: which phone, and when.
     AddedWatch,
+    /// A device that holds Act changed the Perri review queue (deferred,
+    /// ignored, held or unhid a PR). The row's `op` names which; never the PR,
+    /// the reason or the person.
+    ChangedReviewQueue,
 }
 
 /// One line of a Mac's Device activity log (`device-activity.jsonl`). Never
@@ -405,6 +425,10 @@ pub struct ActivityEntry {
     pub image_count: u32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub image_bytes: u64,
+    /// On a `changed_review_queue` line (and the refusal of one that was recorded): which change (`defer`, `ignore`,
+    /// `hold` or `unhide`). A closed word, never the PR, reason or person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {

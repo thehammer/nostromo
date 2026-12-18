@@ -307,6 +307,39 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   request, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames
   (`tests/push_approval_privacy.rs`).
 
+## `perri_queue`: changing the Perri queue from a device
+
+A seventh signed Act verb lets an accepted Act iPhone or iPad **defer, ignore, hold or unhide** a PR in the
+operator's Perri queue (a manual state; see [perri-queue.md](perri-queue.md), "From a phone"). It changes a note in
+the primary's own store. Nothing is written to GitHub and no check, review or merge changes.
+
+* **Frame.** `device_act_perri_queue {host, op: defer|ignore|hold|unhide, repo, number, reason?, deferred_to?, until?,
+  resurface_on_new_head?, until_head_changes?, proof}`. `host` is the primary's `Welcome.host`. The envelope is the
+  usual `nostromo-act/1\n{kind}\n{device}\n{host}\n{tag}\n{action_id}\n{created_at_ms}\n{body_sha256}` with kind
+  `perri_queue` and tag `perri` (the verb is about no session).
+* **Body.** `{op}\n{repo}\n{number}\n{until or "-"}\n{flags}\n{b64url sha256(reason or "")}\n{b64url sha256(deferred_to or "")}`.
+  `flags` is `resurface_on_new_head` then `until_head_changes`, each `0` or `1` (an absent flag is its default,
+  `1`). The reason and `deferred_to` are signed as digests: change either after signing and the proof is `bad_proof`.
+  An argument the verb does not take (a `deferred_to` on a hold) is `malformed`.
+* **Primary only.** The queue's states live on the primary (Q2b), so the primary runs the verb itself, through the
+  same local executor a decision of its own sessions uses. A `host` naming a satellite or a work Mac is refused
+  `host_unreachable`; it is never forwarded and a satellite that is sent one anyway refuses it.
+* **Gate order.** The device holds Act on the primary now (else `not_accepted`); the proof (`bad_proof`); replay (the
+  recorded result is returned, nothing is applied twice); freshness, 60 s like an approve (`expired`, `clock_skew`);
+  the daemon's own `perri_curation::validate` bounds (a reason over 140 characters is `too_long`; a line break, a hidden
+  character, a bad `deferred_to` or `until` is `malformed`); then the store applies it, recorded as set by the
+  operator under the device's name. The store's own refusals map to `not_found` (the PR is not in the ledger),
+  `no_effect_on_checks` (an unhide of a row waiting on its checks) and `perri_off` (the queue is not running).
+* **Answer.** `device_act_result` with state `answered` and the queue's `revision` after the change, or `refused` and
+  one of the reasons above. A write that cannot reach the primary's store is never made anywhere else.
+* **Face ID per action.** The phone asks for Face ID for each signed action, as for every Act verb. There is no
+  standing approval and no unsigned device path.
+* **Advertised.** `Welcome.features` lists `act_perri_queue_v1` only on a primary whose store is in `Home` mode; a
+  satellite, a work Mac and a primary with the queue off do not.
+* **Log.** The Device activity log row is kind `changed_review_queue` with a closed `op` word (a refusal after the
+  change was recorded as received keeps the `op` on its `refused_action` row). Like every Device activity row it
+  names the device; it never holds a repo, a PR number, a reason or a person.
+
 ## Threat notes
 
 * The phone to primary hop is `wss://` pinned to the daemon's key once the phone is secured, and plain `ws://`

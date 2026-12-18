@@ -656,6 +656,7 @@ async fn no_log_line_of_the_primary_holds_the_picture() {
             server_time_ms: real_now_ms(),
             by: None,
             choice: None,
+            revision: None,
         },
     };
     sat.send(&reply(ActState::Received)).await;

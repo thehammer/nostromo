@@ -2020,6 +2020,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // A device's answer to an open decision: signed, checked on the primary
         // and again by the satellite.
         | ClientMsg::DeviceActDecide { .. }
+        // A device's signed change to the Perri queue: no session is named; the
+        // primary runs it itself.
+        | ClientMsg::DeviceActPerriQueue { .. }
         // A phone's signed request for a watch pairing code: the same hook, for
         // a `Paired` peer that holds Act only.
         | ClientMsg::DeviceActPairWatch { .. }
@@ -2128,6 +2131,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActDecide { .. }
+        | ClientMsg::DeviceActPerriQueue { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
@@ -2547,6 +2551,40 @@ mod tests {
             assert!(refused_for_network(&msg));
             assert!(!satellite_allowed(&msg));
             assert!(!targets_sensitive_session(&msg, &tags));
+        }
+    }
+
+    fn a_device_perri_queue() -> ClientMsg {
+        ClientMsg::DeviceActPerriQueue {
+            host: "example-primary".into(),
+            op: crate::ipc::protocol::PerriQueueVerb::Hold,
+            repo: "example-org/app".into(),
+            number: 1,
+            reason: Some("parked".into()),
+            deferred_to: None,
+            until: None,
+            resurface_on_new_head: None,
+            until_head_changes: None,
+            proof: crate::ipc::act::ActProof {
+                action_id: "a".into(),
+                created_at_ms: 0,
+                sig: "s".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_devices_signed_perri_queue_is_no_network_verb_and_no_satellite_may_forward_it() {
+        let tags = SensitiveTags::in_memory();
+        let msg = a_device_perri_queue();
+        assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+        assert!(refused_for_network(&msg));
+        assert!(!satellite_allowed(&msg));
+        // It names no session or focus, so no sensitivity rule can be what lets it by.
+        assert!(!targets_sensitive_session(&msg, &tags));
+        for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+            assert!(trust.is_network());
+            assert!(refuse_for_network(&msg, &tags), "{trust:?}");
         }
     }
 
@@ -4354,6 +4392,22 @@ mod tests {
                     sig: "s".into(),
                 },
             },
+            ClientMsg::DeviceActPerriQueue {
+                host: "h".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Hold,
+                repo: "example-org/app".into(),
+                number: 1,
+                reason: Some("parked".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
             ClientMsg::DeviceDecisionsSet {
                 request_id: "r".into(),
                 enabled: true,
@@ -4699,7 +4753,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 156;
+    const CLIENT_MSG_VARIANTS: usize = 157;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4863,6 +4917,7 @@ mod tests {
             ClientMsg::PerriQueueHistory { .. } => 153,
             ClientMsg::PerriHiddenWrite { .. } => 154,
             ClientMsg::PerriHiddenHistory { .. } => 155,
+            ClientMsg::DeviceActPerriQueue { .. } => 156,
         }
     }
 
@@ -4929,8 +4984,9 @@ mod tests {
         // 152 with the six environment-tunnel verbs (G2), none for a network peer.
         // 154 with the Perri queue's two manual-state verbs (Q2m), the verified app's alone.
         // 156 with the satellite's two forwarded manual-state verbs (Q2b), carried on its uplink alone.
-        assert_eq!(CLIENT_MSG_VARIANTS, 156);
-        assert_eq!(every_client_msg().len(), 156);
+        // 157 with the device's signed Perri queue verb (Q2c), the Act hook's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 157);
+        assert_eq!(every_client_msg().len(), 157);
     }
 
     #[test]
@@ -5025,7 +5081,8 @@ mod tests {
 
     /// Device Act verbs the daemon takes that no phone sends yet: the phone job
     /// moves each into [`ACT_DEVICE_VERBS`] (precedent: device approvals slice 1).
-    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] = &["DeviceActPairWatch"];
+    const ACT_DEVICE_VERBS_AHEAD_OF_THE_PHONE: &[&str] =
+        &["DeviceActPairWatch", "DeviceActPerriQueue"];
 
     #[test]
     fn the_act_hook_takes_exactly_the_device_act_verbs_for_a_paired_device_only() {

@@ -1452,6 +1452,7 @@ fn nothing_of_a_picture_send_may_leave_a_work_host() {
             server_time_ms: 2,
             by: None,
             choice: None,
+            revision: None,
         },
         ServerMsg::DeviceActivity {
             request_id: "r1".into(),

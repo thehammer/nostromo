@@ -1,0 +1,57 @@
+{
+  "defer": {
+    "deferred_to": "dave",
+    "host": "studio",
+    "number": 102,
+    "op": "defer",
+    "proof": {
+      "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "reason": "waiting on the schema review",
+    "repo": "example-org/app",
+    "resurface_on_new_head": false,
+    "type": "device_act_perri_queue",
+    "until": "2026-12-22"
+  },
+  "hold": {
+    "host": "studio",
+    "number": 102,
+    "op": "hold",
+    "proof": {
+      "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "reason": "parked until the schema lands",
+    "repo": "example-org/app",
+    "type": "device_act_perri_queue"
+  },
+  "ignore": {
+    "host": "studio",
+    "number": 102,
+    "op": "ignore",
+    "proof": {
+      "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "reason": "not mine to review",
+    "repo": "example-org/app",
+    "type": "device_act_perri_queue",
+    "until_head_changes": false
+  },
+  "unhide": {
+    "host": "studio",
+    "number": 102,
+    "op": "unhide",
+    "proof": {
+      "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+      "created_at_ms": 1733400001000,
+      "sig": "MEQCIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAiAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"
+    },
+    "repo": "example-org/app",
+    "type": "device_act_perri_queue"
+  }
+}

@@ -1680,6 +1680,7 @@ impl DeviceHub {
                 | ClientMsg::DeviceActAnswer { .. }
                 | ClientMsg::DeviceActApprove { .. }
                 | ClientMsg::DeviceActDecide { .. }
+                | ClientMsg::DeviceActPerriQueue { .. }
                 | ClientMsg::DeviceActStatus { .. }
         ) {
             self.act.handle(&**self, device_id, msg);
@@ -1764,6 +1765,7 @@ impl DeviceHub {
                 server_time_ms: now_ms,
                 by: None,
                 choice: None,
+                revision: None,
             });
         };
         if !matches!(
@@ -1875,6 +1877,7 @@ impl DeviceHub {
             suppressed: 0,
             image_count: 0,
             image_bytes: 0,
+            op: None,
         });
     }
 

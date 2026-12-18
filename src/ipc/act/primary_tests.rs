@@ -297,6 +297,7 @@ fn result_msg(host: &str, action_id: &str, state: ActState) -> ServerMsg {
         server_time_ms: 2,
         by: None,
         choice: None,
+        revision: None,
     }
 }
 
@@ -426,6 +427,7 @@ impl Draft {
             ActKind::Answer => "answer",
             ActKind::Approve => "approve",
             ActKind::Decide => "decide",
+            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
         };
         let bytes = canonical(
             kind,
@@ -493,6 +495,7 @@ impl Draft {
                     proof,
                 }
             }
+            ActKind::PerriQueue => unreachable!("a perri_queue is drafted in its own tests"),
         }
     }
 }
@@ -1692,6 +1695,7 @@ fn answer_result(
         server_time_ms: 2,
         by: Some(by.into()),
         choice: Some(choice.into()),
+        revision: None,
     }
 }
 
@@ -2793,6 +2797,7 @@ mod primary_decide_tests {
             host: PRIMARY.into(),
             registry: Arc::clone(&registry),
             gate: Arc::new(move |_tag: &str| *g.lock().unwrap()),
+            perri_queue: None,
         });
         Local {
             r,

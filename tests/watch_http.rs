@@ -1060,6 +1060,9 @@ async fn act_refuses_every_verb_not_on_the_watch_list_as_not_allowed() {
                "proof": proof}),
         json!({"type": "device_act_stop", "host": "kobe", "tag": "cody-1", "proof": proof}),
         json!({"type": "device_act_pair_watch", "nonce": fresh_nonce(), "proof": proof}),
+        // A watch has no screen to change the Perri queue from.
+        json!({"type": "device_act_perri_queue", "host": "kobe", "op": "hold",
+               "repo": "example-org/app", "number": 1, "reason": "parked", "proof": proof}),
         json!({"type": "session_send", "tag": "cody-1", "text": "hi"}),
         json!({"type": "session_attach", "tag": "cody-1", "host": "kobe"}),
         json!({"type": "device_set_tier", "request_id": "r", "device": "x", "tier": "act"}),

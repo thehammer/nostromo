@@ -799,6 +799,7 @@ async fn an_answer_the_satellite_does_not_give_in_time_is_pending_and_a_later_st
                 server_time_ms: real_now_ms(),
                 by: Some(WRIST.into()),
                 choice: Some("deny".into()),
+                revision: None,
             },
         })
         .await;

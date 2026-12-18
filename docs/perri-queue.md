@@ -407,6 +407,14 @@ Both are accepted only from the verified Mac app (`perri_queue_verb_allowed`):
 a local process that is not the app gets `not_permitted`, and every network
 peer, paired device, satellite and routed read is refused before dispatch.
 
+### From a phone
+
+An accepted Act iPhone or iPad can defer, ignore, hold or unhide a PR with the signed `device_act_perri_queue` verb
+(`act_perri_queue_v1`). The primary runs it, through the same store and the same `perri_curation::validate` bounds
+as the Mac verb, and records it as set by the operator under the device's name. Face ID is asked for each change; a
+change for any host but the primary is refused `host_unreachable`. See
+[device-approvals.md](device-approvals.md), "`perri_queue`".
+
 ## Revision
 
 `perri-queue-revision.json` under the daemon's state directory (mode `0600`)
