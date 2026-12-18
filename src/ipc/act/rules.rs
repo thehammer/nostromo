@@ -13,6 +13,7 @@ use std::time::Instant;
 use super::images::{
     images_body, CheckedImage, DeviceActImage, IMAGE_BYTES_PER_HOUR, IMAGE_BYTES_PER_MINUTE,
 };
+use super::perri_queue::{perri_queue_body, shape_ok, PerriQueueBody, PERRI_QUEUE_TAG};
 use super::proof::{self, PublicKey};
 use super::{ActKind, ActProof, ActRefusal};
 use super::{
@@ -37,6 +38,8 @@ pub struct Action<'a> {
     pub approve: Option<ApproveBody<'a>>,
     /// The open decision a decide names; `None` for any other verb.
     pub decide: Option<DecideBody<'a>>,
+    /// The change to the Perri queue a `perri_queue` names; `None` for any other verb.
+    pub perri_queue: Option<PerriQueueBody<'a>>,
     /// The pictures a send carries, as sent (empty for a text-only send and
     /// every other verb).
     pub images: &'a [DeviceActImage],
@@ -92,6 +95,7 @@ impl<'a> Action<'a> {
                 answer: None,
                 approve: None,
                 decide: None,
+                perri_queue: None,
                 images,
                 checked: None,
                 proof,
@@ -110,6 +114,7 @@ impl<'a> Action<'a> {
                 answer: None,
                 approve: None,
                 decide: None,
+                perri_queue: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -137,6 +142,7 @@ impl<'a> Action<'a> {
                 }),
                 approve: None,
                 decide: None,
+                perri_queue: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -163,6 +169,7 @@ impl<'a> Action<'a> {
                     answer: *answer,
                 }),
                 decide: None,
+                perri_queue: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -186,6 +193,41 @@ impl<'a> Action<'a> {
                     request_id,
                     card_digest,
                     answer,
+                }),
+                perri_queue: None,
+                images: &[],
+                checked: None,
+                proof,
+            }),
+            ClientMsg::DeviceActPerriQueue {
+                host,
+                op,
+                repo,
+                number,
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                until_head_changes,
+                proof,
+            } => Some(Self {
+                kind: ActKind::PerriQueue,
+                host,
+                tag: PERRI_QUEUE_TAG,
+                text: None,
+                turn_id: None,
+                answer: None,
+                approve: None,
+                decide: None,
+                perri_queue: Some(PerriQueueBody {
+                    op: *op,
+                    repo,
+                    number: *number,
+                    reason: reason.as_deref(),
+                    deferred_to: deferred_to.as_deref(),
+                    until: until.as_deref(),
+                    resurface_on_new_head: *resurface_on_new_head,
+                    until_head_changes: *until_head_changes,
                 }),
                 images: &[],
                 checked: None,
@@ -242,8 +284,11 @@ impl<'a> Action<'a> {
                     .into_bytes(),
             );
         }
+        if let (ActKind::PerriQueue, Some(q)) = (self.kind, &self.perri_queue) {
+            return Cow::Owned(perri_queue_body(q).unwrap_or_default().into_bytes());
+        }
         match (self.kind, &self.answer) {
-            (ActKind::Approve | ActKind::Decide, _) => Cow::Borrowed(&[]),
+            (ActKind::Approve | ActKind::Decide | ActKind::PerriQueue, _) => Cow::Borrowed(&[]),
             (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
             (ActKind::Stop, _) => Cow::Borrowed(self.turn_id.unwrap_or_default().as_bytes()),
             (ActKind::Answer, Some(a)) => Cow::Owned(
@@ -305,6 +350,9 @@ impl<'a> Action<'a> {
             if !ok {
                 return Err(ActRefusal::Malformed);
             }
+        }
+        if self.kind == ActKind::PerriQueue && !self.perri_queue.is_some_and(|q| shape_ok(&q)) {
+            return Err(ActRefusal::Malformed);
         }
         if let Some(a) = &self.answer {
             // Bounded: the label is one option's own text, never a message.
@@ -476,7 +524,7 @@ pub fn check_fresh(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
 /// [`check_fresh`] with the expiry of `kind`: 60 s for an approve, 120 s for the rest.
 pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
     let expiry = match kind {
-        ActKind::Approve | ActKind::Decide => ACT_APPROVAL_EXPIRY,
+        ActKind::Approve | ActKind::Decide | ActKind::PerriQueue => ACT_APPROVAL_EXPIRY,
         _ => ACT_EXPIRY,
     };
     check_fresh_within(created_at_ms, now_ms, expiry)
@@ -592,8 +640,10 @@ impl DeviceLimits {
             return false;
         }
         // An answer sent as a message spends the same allowance as a send.
-        if !matches!(kind, ActKind::Stop | ActKind::Approve | ActKind::Decide)
-            && self.messages.take(now) != Verdict::Allow
+        if !matches!(
+            kind,
+            ActKind::Stop | ActKind::Approve | ActKind::Decide | ActKind::PerriQueue
+        ) && self.messages.take(now) != Verdict::Allow
         {
             return false;
         }

@@ -500,6 +500,7 @@ impl Server {
                 host,
                 registry: Arc::clone(decisions),
                 gate,
+                perri_queue: Some(primary_perri_queue_apply(Arc::clone(session_mgr))),
             });
     }
 
@@ -1524,6 +1525,16 @@ where
         // names itself, to a network peer: the `host` the phone signs for.
         if let Some(name) = h.act_router().local_host() {
             features.push(super::protocol::FEATURE_ACT_DECIDE.to_string());
+            // Only a primary that keeps the queue's states itself runs a
+            // device's change to them.
+            if session_mgr
+                .lock()
+                .unwrap()
+                .perri_queue_handle()
+                .is_some_and(|q| q.mode() == crate::data::perri_curation::StoreMode::Home)
+            {
+                features.push(super::protocol::FEATURE_ACT_PERRI_QUEUE.to_string());
+            }
             if trust.is_network() {
                 *host = Some(name.to_string());
             }
@@ -5704,6 +5715,7 @@ fn handle_client_msg(
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
         | ClientMsg::DeviceActDecide { .. }
+        | ClientMsg::DeviceActPerriQueue { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -7600,6 +7612,33 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
             message: format!("{}: {}", refusal.code, refusal.message),
         },
     }
+}
+
+/// How the primary applies a device's change to the Perri queue: the queue's
+/// handle, read when the change comes (the queue may start after the server
+/// does), run to its answer on the thread the executor runs on.
+///
+/// The executor is synchronous and runs on a runtime worker, so the wait hands
+/// that worker's other tasks to a sibling (`block_in_place`, as the GitHub
+/// token read does). A current-thread runtime cannot do that without
+/// stalling the queue's own run loop: the change is then `perri_off`, never
+/// applied by another route. The daemon's runtime is multi-threaded.
+fn primary_perri_queue_apply(
+    session_mgr: Arc<Mutex<SessionManager>>,
+) -> super::act::primary::PerriQueueApply {
+    use crate::data::perri_curation::handle::QueueOpError;
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    Arc::new(move |op, actor| {
+        let Some(handle) = session_mgr.lock().unwrap().perri_queue_handle() else {
+            return Err(QueueOpError::PerriOff);
+        };
+        match Handle::try_current() {
+            Ok(rt) if rt.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| rt.block_on(handle.apply(op, actor)))
+            }
+            _ => Err(QueueOpError::PerriOff),
+        }
+    })
 }
 
 /// A personal satellite's `PerriHiddenWrite` or `PerriHiddenHistory`: judged

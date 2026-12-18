@@ -48,6 +48,8 @@ use super::{
 };
 use crate::approvals::broker::DeviceAnswerResult;
 use crate::approvals::wire::QuestionAnswer;
+use crate::data::perri_curation::handle::{Applied, QueueOp, QueueOpError};
+use crate::data::perri_curation::SetBy;
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::decisions::DecisionRegistry;
 use crate::ipc::devices::{DeviceKind, Egress};
@@ -200,6 +202,13 @@ pub struct ActRouter {
 /// caller's step.
 pub type FocusDecisionsGate = Arc<dyn Fn(&str) -> DecisionsGate + Send + Sync>;
 
+/// How the primary applies a device's change to the Perri queue: the daemon's
+/// `HiddenStoreHandle::apply`, run to its answer. `PerriOff` when the queue is
+/// not running. Called from the executor's synchronous run, so it must not
+/// need the thread it is called on.
+pub type PerriQueueApply =
+    Arc<dyn Fn(QueueOp, SetBy) -> Result<Applied, QueueOpError> + Send + Sync>;
+
 /// What the primary needs to answer a decision of its own sessions: its host
 /// name (what `Welcome.host` tells a network peer), the registry the sessions'
 /// MCP tool raises decisions in, and its own gate.
@@ -208,6 +217,9 @@ pub struct LocalDecisions {
     pub host: String,
     pub registry: Arc<Mutex<DecisionRegistry>>,
     pub gate: FocusDecisionsGate,
+    /// How a device's change to the Perri queue is applied here; `None`: the
+    /// queue is not running (`perri_off`).
+    pub perri_queue: Option<PerriQueueApply>,
 }
 
 /// Who the executor's target answers for while one frame runs.
@@ -220,6 +232,7 @@ type LocalWho = (proof::PublicKey, String, DeviceKind);
 struct LocalTarget {
     registry: Arc<Mutex<DecisionRegistry>>,
     gate: FocusDecisionsGate,
+    perri_queue: Option<PerriQueueApply>,
     who: Mutex<Option<LocalWho>>,
 }
 
@@ -268,6 +281,15 @@ impl ActTarget for LocalTarget {
             .lock()
             .unwrap()
             .answer_from_device_if(req, &|tag| (self.gate)(tag) == DecisionsGate::Open)
+    }
+    fn perri_queue_here(&self) -> bool {
+        true
+    }
+    fn perri_queue(&self, op: QueueOp, actor: SetBy) -> Result<Applied, QueueOpError> {
+        match &self.perri_queue {
+            Some(apply) => apply(op, actor),
+            None => Err(QueueOpError::PerriOff),
+        }
     }
     fn send(
         &self,
@@ -329,6 +351,7 @@ impl ActRouter {
         let target = Arc::new(LocalTarget {
             registry: d.registry,
             gate: d.gate,
+            perri_queue: d.perri_queue,
             who: Mutex::new(None),
         });
         let (executor, _outcomes) = ActExecutor::new(
@@ -377,14 +400,19 @@ impl ActRouter {
         let Some(action) = Action::of(msg) else {
             return;
         };
-        // A decide for the primary's own session runs here; any other verb for
-        // it falls through to `host_unreachable`.
-        if let Some(local) = self
-            .local
-            .get()
-            .filter(|l| action.kind == ActKind::Decide && action.host == l.host)
-        {
+        // A decide for the primary's own session, and a change to the Perri
+        // queue, run here; any other verb for it falls through to
+        // `host_unreachable`.
+        if let Some(local) = self.local.get().filter(|l| {
+            matches!(action.kind, ActKind::Decide | ActKind::PerriQueue) && action.host == l.host
+        }) {
             return self.run_local(hub, local, device_id, &action, msg);
+        }
+        // The queue's states live on the primary only: a change naming any
+        // other host is never forwarded.
+        if action.kind == ActKind::PerriQueue {
+            self.remember_refused_approve(device_id, &action, ActRefusal::HostUnreachable);
+            return self.refuse(hub, device_id, &action, ActRefusal::HostUnreachable);
         }
         // An approve or a decide refused before is refused again, whatever has
         // changed since: a refusal is for good.
@@ -413,8 +441,14 @@ impl ActRouter {
             return self.refuse(hub, device_id, action, reason);
         }
         let Some(key) = hub.act_key(device_id) else {
-            self.remember_refused_approve(device_id, action, ActRefusal::NotAct);
-            return self.refuse(hub, device_id, action, ActRefusal::NotAct);
+            // A change to the queue names the standing it needs: the primary's
+            // acceptance of the device.
+            let reason = match action.kind {
+                ActKind::PerriQueue => ActRefusal::NotAccepted,
+                _ => ActRefusal::NotAct,
+            };
+            self.remember_refused_approve(device_id, action, reason);
+            return self.refuse(hub, device_id, action, reason);
         };
         self.run_local_frame(hub, local, device_id, key, msg);
     }
@@ -593,6 +627,7 @@ impl ActRouter {
                             server_time_ms: now_ms,
                             by: None,
                             choice: None,
+                            revision: None,
                         },
                     );
                     return Ok(());
@@ -671,6 +706,7 @@ impl ActRouter {
                 server_time_ms: now_ms,
                 by: None,
                 choice: None,
+                revision: None,
             },
         );
         // Every refusal is counted in the log, and a flood (a copied token
@@ -713,6 +749,7 @@ impl ActRouter {
             suppressed,
             image_count: 0,
             image_bytes: 0,
+            op: None,
         });
         // The host it named hears it too, if it is a connected personal one.
         if hub.router().host_egress(action.host) == Some(Egress::Personal) {
@@ -908,6 +945,7 @@ impl ActRouter {
                 choice: choice
                     .filter(|_| is_answer_state(state))
                     .map(|c| chat_safe::redacted_name(c, QUESTION_TEXT_CAP, &record.name)),
+                revision: None,
             },
         ))
     }
@@ -925,7 +963,10 @@ fn bounded(s: &str) -> String {
 
 /// A refused signed answer to an approval or a decision stays refused.
 fn is_final_on_refusal(kind: ActKind) -> bool {
-    matches!(kind, ActKind::Approve | ActKind::Decide)
+    matches!(
+        kind,
+        ActKind::Approve | ActKind::Decide | ActKind::PerriQueue
+    )
 }
 
 #[cfg(test)]
@@ -964,6 +1005,7 @@ mod refused_cap_tests {
                 answer: DeviceApproveAnswer::AllowOnce,
             }),
             decide: None,
+            perri_queue: None,
             images: &[],
             checked: None,
             proof,
@@ -1066,6 +1108,7 @@ mod refused_cap_tests {
             server_time_ms: 2,
             by: None,
             choice: None,
+            revision: None,
         };
         let work = SatelliteRecord {
             name: "w".into(),
@@ -1106,6 +1149,7 @@ mod refused_cap_tests {
             answer: None,
             approve: None,
             decide: None,
+            perri_queue: None,
             images: &images,
             checked: None,
             proof: &p,

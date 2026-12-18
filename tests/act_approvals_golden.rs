@@ -396,6 +396,7 @@ fn the_card_the_gate_the_switch_and_the_results_are_committed() {
                 server_time_ms: 1_733_400_002_050,
                 by: by.map(str::to_owned),
                 choice: choice.map(str::to_owned),
+                revision: None,
             }
         };
     let refused = |r| result(ActState::Refused, Some(r), None, None);

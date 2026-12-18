@@ -47,7 +47,8 @@ pub fn is_action_line(e: &ActivityEntry) -> bool {
         | ActivityKind::ApprovedRequest
         | ActivityKind::DeniedRequest
         | ActivityKind::AnsweredDecision
-        | ActivityKind::AddedWatch => true,
+        | ActivityKind::AddedWatch
+        | ActivityKind::ChangedReviewQueue => true,
     }
 }
 
@@ -451,6 +452,7 @@ mod tests {
             suppressed: 0,
             image_count: 0,
             image_bytes: 0,
+            op: None,
         }
     }
 
@@ -543,6 +545,7 @@ mod tests {
             suppressed: 0,
             image_count: 0,
             image_bytes: 0,
+            op: None,
         }
     }
 

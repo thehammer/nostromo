@@ -516,7 +516,7 @@ impl Draft {
         let (kind, body) = match self.kind {
             ActKind::Send => ("send", self.text.clone()),
             ActKind::Stop => ("stop", self.turn_id.clone().unwrap_or_default()),
-            ActKind::Answer | ActKind::Approve | ActKind::Decide => {
+            ActKind::Answer | ActKind::Approve | ActKind::Decide | ActKind::PerriQueue => {
                 unreachable!("answers, approves and decides are drafted in their own tests")
             }
         };
@@ -549,7 +549,7 @@ impl Draft {
                 turn_id: self.turn_id.clone(),
                 proof,
             },
-            ActKind::Answer | ActKind::Approve | ActKind::Decide => {
+            ActKind::Answer | ActKind::Approve | ActKind::Decide | ActKind::PerriQueue => {
                 unreachable!("answers, approves and decides are drafted in their own tests")
             }
         }

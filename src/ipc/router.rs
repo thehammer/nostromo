@@ -3742,6 +3742,7 @@ mod tests {
             server_time_ms: 2,
             by: None,
             choice: None,
+            revision: None,
         }
     }
 

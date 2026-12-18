@@ -1369,6 +1369,13 @@ pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
 /// (`docs/device-decisions.md`, "On the primary").
 pub const FEATURE_ACT_DECIDE: &str = "act_decide_v1";
 
+/// The primary runs a signed `device_act_perri_queue` (defer, ignore, hold or
+/// unhide a PR in the Perri queue) for an accepted Act device. Advertised only
+/// by a primary whose manual states live in its own store (`Home` mode): a
+/// satellite, a work Mac and a primary whose queue is off never list it
+/// (`docs/device-approvals.md`, "`perri_queue`").
+pub const FEATURE_ACT_PERRI_QUEUE: &str = "act_perri_queue_v1";
+
 /// The primary relays a paired Act device's pictures (`device_act_send.images`).
 /// The phone offers picture controls only against a primary that lists this AND
 /// a chat whose `session_device_gate` carries `images`.
@@ -3617,6 +3624,32 @@ pub enum ClientMsg {
         answer: DeviceDecisionAnswer,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act device's defer, ignore, hold or unhide of a PR in the Perri
+    /// queue (kind `perri_queue`, `tag` `"perri"`). The signed body is
+    /// `"{op}\n{repo}\n{number}\n{until or -}\n{flags}\n{b64url sha256(reason)}\n
+    /// {b64url sha256(deferred_to)}"` (`docs/device-approvals.md`). Handled by
+    /// the act pre-dispatch hook for a `Paired` peer only, and run by the
+    /// primary itself: `host` must name the primary, any other host is
+    /// `host_unreachable`. Nothing is written to GitHub.
+    DeviceActPerriQueue {
+        host: String,
+        op: PerriQueueVerb,
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        /// Defer only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resurface_on_new_head: Option<bool>,
+        /// Ignore only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_head_changes: Option<bool>,
+        proof: crate::ipc::act::ActProof,
+    },
     /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
     /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
     /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
@@ -5728,6 +5761,10 @@ pub enum ServerMsg {
         /// With `answered` / `answered_elsewhere`: the option chosen.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
+        /// With `answered` for a `perri_queue`: the queue's revision after the
+        /// change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// To the phone that sent `DeviceActPairWatch` (that connection only): a
     /// single-use code, locked to a watch, that the watch redeems over HTTP
@@ -13518,6 +13555,7 @@ mod act_send_wire_tests {
             server_time_ms: 2,
             by: None,
             choice: None,
+            revision: None,
         });
         assert_eq!(r["type"], "device_act_result");
         assert_eq!(r["state"], "refused");

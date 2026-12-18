@@ -1517,6 +1517,7 @@ mod slice2 {
                 server_time_ms,
                 by,
                 choice,
+                revision: None,
             } => {
                 assert!(at_ms > 1_700_000_000_000 && server_time_ms > 1_700_000_000_000);
                 ServerMsg::DeviceActResult {
@@ -1528,6 +1529,7 @@ mod slice2 {
                     server_time_ms: SERVER_TIME_MS,
                     by,
                     choice,
+                    revision: None,
                 }
             }
             other => panic!("not a result: {other:?}"),
@@ -2805,6 +2807,7 @@ mod images_golden {
             server_time_ms: 1_733_400_002_050,
             by: None,
             choice: None,
+            revision: None,
         };
         json!({
             "too_many_images": result(ActRefusal::TooManyImages),

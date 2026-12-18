@@ -412,6 +412,7 @@ fn the_request_resolved_switch_and_result_frames_are_committed() {
                 server_time_ms: 1_733_400_002_050,
                 by: by.map(str::to_owned),
                 choice: choice.map(str::to_owned),
+                revision: None,
             }
         };
     let refused = |r| result(ActState::Refused, Some(r), None, None);
