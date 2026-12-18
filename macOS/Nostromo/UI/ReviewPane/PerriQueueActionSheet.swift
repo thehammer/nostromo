@@ -82,7 +82,7 @@ struct PerriQueueActionSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel", action: onClose).keyboardShortcut(.cancelAction)
+                Button("Cancel", action: onClose)
                 Button("Send") { send() }.disabled(!draft.canSubmit || sending)
             }
         }

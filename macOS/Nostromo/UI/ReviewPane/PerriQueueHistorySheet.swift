@@ -24,7 +24,7 @@ struct PerriQueueHistorySheet: View {
             content
             HStack {
                 Spacer()
-                Button("Close", action: onClose).keyboardShortcut(.cancelAction)
+                Button("Close", action: onClose)
             }
         }
         .padding(16)
