@@ -61,7 +61,8 @@ Nostromo keeps its own vocabulary on the wire and in the audit log. The mapping 
 | The tracker's CI poller, authored-PR list | GitHub source events (checks, reviews) | Later |
 | Terminal follow | On a hub lane of its own (`terminal`). Follow still decides what is sent and when (its line handling, redaction, caps and flood pause are the terminal's digester); the lane writes it into the session. Behaviour unchanged (see "Followed surfaces") | Done |
 | Peer messages between sessions | Claude Code's own transport stays; the daemon observes what its sessions receive (`peer.received` on `peer://<to>/<from>`), audits it and flags suspected loops, behind `observe_peer_messages` (off by default); nothing is told | Done (received messages; hosted senders by verified pid) |
-| Mother's `awaiting` pushes, approvals, decisions | The operator as an actor with a push sink | Later |
+| Mother's `awaiting` pushes, approvals, decisions, job completions | The operator as an actor with push sinks (the Mac, the phone through the direct APNs sender), so caps, quiet hours and repeat-dropping live in one place. The answer to an approval stays outside: it is a reply, not a fact | Later (see O-1) |
+| Tracker changes shown to agents (the `<nostromo-note>` in front of the user's next message) | A plane event that rides along and never wakes, with audit and a cap | Later (see O-2) |
 
 ## Where it runs
 
@@ -439,6 +440,30 @@ during a notice turn counts as caused work (decide after a week of `sender_turn:
 - **P6 Persisted counters**, if a restart forgetting a loop in progress matters.
 
 After that, in the order above: significance and expectations for the terminal, the browser.
+
+### Other things to move onto the plane (a scan on 2026-12-18)
+
+A quick scan of what still reaches an agent or the operator without going through the plane. It is not an
+audit. Nearly everything written into an agent's session already goes through it; the one other path is
+terminal follow's fallback when no engine is attached. What is left is mostly aimed at the operator.
+
+- **O-1 What reaches the operator (first).** Mother's `awaiting` prompts, approvals, decisions and job
+  completions reach the phone and the Mac through paths of their own. Make the operator an actor with push
+  sinks, so caps, quiet hours and repeat-dropping live in one place. The direct APNs sender gives the phone
+  sink. Needs first: a notion of urgency (the plane's lanes have none, and the operator's attention is the
+  scarce resource), and a rule for what may interrupt (presence as a source, see "What the Mac app
+  becomes"). An approval is a question, not a fact: the plane carries that it is waiting, never the answer.
+- **O-2 Tracker changes shown to agents.** Today a tracker change reaches a session as a `<nostromo-note>`
+  in front of the user's next message. Carried as a plane event in a "rides along, never wakes" lane it would
+  gain audit and a cap. The gain is small, because it already wakes nobody. Do it with O-1, or when a second
+  ride-along kind appears (the device-source line is one), not alone.
+- **O-3 Pollers become observers.** The tracker's check poller and the authored-PR list read GitHub on their
+  own cadence. As observers of relay and poll events they would cost fewer `gh` calls and agree with what
+  agents are told (the `gh` poller driven by claims is the same idea). Poll-only repositories have no relay,
+  so a poll source with per-event notices has to exist first.
+
+Stays off the plane: the user's typed messages, device messages from the Act tier (the operator's own signed
+words, never capped or loop-guarded), and the answers to approval requests.
 
 ## Known gaps
 
