@@ -759,6 +759,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::EnvTunnelList { .. }
         | ServerMsg::EnvPolicyPreview { .. }
         | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. }
         | ServerMsg::DaemonReconnected
         | ServerMsg::MotherNoticeState { .. }
         | ServerMsg::AuthoredPrPreview { .. }

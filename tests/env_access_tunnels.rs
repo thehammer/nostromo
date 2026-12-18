@@ -2962,6 +2962,7 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 state: "rejected".into(),
                 reason: Some("parse_error".into()),
                 refused: Some("preview_stale".into()),
+                watcher: None,
             }),
         ),
         (
@@ -2970,6 +2971,25 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 state: "loaded".into(),
                 reason: None,
                 refused: None,
+                watcher: None,
+            }),
+        ),
+        (
+            "server-env-tunnel-unsanctioned",
+            server(ServerMsg::EnvTunnelUnsanctioned {
+                kind: nostromo::env_access::watcher::TunnelKind::SsmStartSession,
+                focus_tag: Some("cody-fixture".into()),
+                action: nostromo::env_access::watcher::WatcherAction::Killed,
+                count: 1,
+            }),
+        ),
+        (
+            "server-env-tunnel-unsanctioned-none",
+            server(ServerMsg::EnvTunnelUnsanctioned {
+                kind: nostromo::env_access::watcher::TunnelKind::SessionManagerPlugin,
+                focus_tag: None,
+                action: nostromo::env_access::watcher::WatcherAction::Seen,
+                count: 1,
             }),
         ),
     ]
@@ -3053,6 +3073,7 @@ fn the_golden_files_cover_every_new_message() {
         "env_tunnel_refused",
         "env_policy_preview",
         "env_policy_state",
+        "env_tunnel_unsanctioned",
     ] {
         assert!(tags.contains(want), "no golden frame for {want}");
     }
@@ -3072,6 +3093,7 @@ fn optional_fields_that_are_absent_are_left_out_of_the_frame() {
         state: "loaded".into(),
         reason: None,
         refused: None,
+        watcher: None,
     })
     .unwrap();
     assert_eq!(

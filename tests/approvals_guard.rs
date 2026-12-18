@@ -21,9 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nostromo::approvals::audit::{Entry, Event, MAX_RECORDED_STRING_BYTES};
 use nostromo::approvals::guard::{
-    deny_output_json, evaluate, hook_settings_json, resolve_guard_path, GuardError, GuardVerdict,
-    HookPayload, PaneInfo, PaneProbe, ProbeError, TmuxSocket, BLOCK_RUN_TASK, FAIL_CLOSED_MESSAGE,
-    GUARD_BIN_ENV, GUARD_MESSAGE, GUARD_SENTINEL_PATH, RULE_COMMAND, RULE_TMUX_INPUT,
+    block_message, deny_output_json, deny_output_json_for, evaluate, hook_settings_json,
+    resolve_guard_path, GuardError, GuardVerdict, HookPayload, PaneInfo, PaneProbe, ProbeError,
+    TmuxSocket, BLOCK_RUN_TASK, FAIL_CLOSED_MESSAGE, GUARD_BIN_ENV, GUARD_MESSAGE,
+    GUARD_SENTINEL_PATH, POLICY_WRITE_MESSAGE, RULE_COMMAND, RULE_POLICY_WRITE, RULE_TMUX_INPUT,
     RULE_TOOL_NAME,
 };
 use serde_json::{json, Value};
@@ -7038,4 +7039,179 @@ mod work_capped {
             "quote-split ecs_connect",
         );
     }
+}
+
+// ── G2w: an agent may not write the environment policy ───────────────────────────────────
+//
+// The policy file is root-owned, so a write would fail anyway; the guard blocks the attempt
+// before it is made, with its own wording, so the agent asks the user instead of working
+// round it. The match is on the resolved path, case-insensitively on every platform.
+
+const MAC_POLICY: &str = "/Library/Application Support/Nostromo/environments.toml";
+const LINUX_POLICY: &str = "/etc/nostromo/environments.toml";
+
+/// Every file-writing tool, with the input field that carries its path.
+const FILE_WRITE_TOOLS: [(&str, &str); 4] = [
+    ("Write", "file_path"),
+    ("Edit", "file_path"),
+    ("MultiEdit", "file_path"),
+    ("NotebookEdit", "notebook_path"),
+];
+
+fn file_tool_call(tool: &str, field: &str, path: &str, cwd: &str) -> HookPayload {
+    payload_from(json!({
+        "session_id": "s-1", "tool_use_id": "toolu_1", "hook_event_name": "PreToolUse",
+        "permission_mode": "bypassPermissions", "cwd": cwd,
+        "tool_name": tool, "tool_input": { field: path },
+    }))
+}
+
+/// Evaluates every write tool against `path` (with `cwd`) and expects the policy-write block,
+/// without a single probe call (a file path never needs tmux).
+#[track_caller]
+fn assert_policy_write_blocked(path: &str, cwd: &str) {
+    for (tool, field) in FILE_WRITE_TOOLS {
+        let probe = FakeProbe::default();
+        let verdict = evaluate(&file_tool_call(tool, field, path, cwd), &probe);
+        assert_blocked(verdict, RULE_POLICY_WRITE, &format!("{tool} {path}"));
+        assert_eq!(probe.calls(), 0, "{tool} {path}: no probe call");
+    }
+}
+
+#[track_caller]
+fn assert_write_allowed(path: &str, cwd: &str) {
+    for (tool, field) in FILE_WRITE_TOOLS {
+        let probe = FakeProbe::default();
+        let verdict = evaluate(&file_tool_call(tool, field, path, cwd), &probe);
+        assert_allowed(verdict, &format!("{tool} {path}"));
+    }
+}
+
+/// `~` followed by enough `..` to reach `/` from `$HOME`, then `rest` (no leading slash).
+/// `None` when `HOME` is not set to an absolute path.
+fn home_relative_to_root(rest: &str) -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    if !home.starts_with('/') {
+        return None;
+    }
+    let depth = home.split('/').filter(|c| !c.is_empty()).count();
+    Some(format!("~{}/{rest}", "/..".repeat(depth)))
+}
+
+#[test]
+fn g2w_writing_the_environment_policy_on_either_platform_is_blocked() {
+    assert_policy_write_blocked(MAC_POLICY, "/tmp");
+    assert_policy_write_blocked(LINUX_POLICY, "/tmp");
+}
+
+#[test]
+fn g2w_writing_any_other_file_in_the_policy_directory_is_blocked() {
+    assert_policy_write_blocked("/Library/Application Support/Nostromo/other.toml", "/tmp");
+    assert_policy_write_blocked("/Library/Application Support/Nostromo/notes.txt", "/tmp");
+    assert_policy_write_blocked("/etc/nostromo/other.toml", "/tmp");
+    assert_policy_write_blocked("/etc/nostromo/environments.toml.bak", "/tmp");
+}
+
+#[test]
+fn g2w_dot_dot_and_dot_segments_do_not_hide_a_policy_write() {
+    assert_policy_write_blocked(
+        "/Library/Application Support/Other/../Nostromo/x.toml",
+        "/tmp",
+    );
+    assert_policy_write_blocked("/etc/./nostromo//environments.toml", "/tmp");
+    assert_policy_write_blocked("/usr/../etc/nostromo/environments.toml", "/tmp");
+}
+
+#[test]
+fn g2w_a_home_relative_path_that_climbs_to_the_root_is_still_a_policy_write() {
+    let Some(mac) = home_relative_to_root("Library/Application Support/Nostromo/environments.toml")
+    else {
+        eprintln!("HOME is not an absolute path; skipping");
+        return;
+    };
+    let linux = home_relative_to_root("etc/nostromo/environments.toml").unwrap();
+
+    assert_policy_write_blocked(&mac, "/tmp");
+    assert_policy_write_blocked(&linux, "/tmp");
+}
+
+#[test]
+fn g2w_the_policy_path_in_another_case_is_blocked_on_every_platform() {
+    assert_policy_write_blocked(
+        "/library/application support/nostromo/environments.toml",
+        "/tmp",
+    );
+    assert_policy_write_blocked(
+        "/LIBRARY/APPLICATION SUPPORT/NOSTROMO/ENVIRONMENTS.TOML",
+        "/tmp",
+    );
+    assert_policy_write_blocked("/ETC/NOSTROMO/environments.toml", "/tmp");
+    assert_policy_write_blocked("/Etc/Nostromo/Environments.toml", "/tmp");
+}
+
+#[test]
+fn g2w_a_relative_path_is_resolved_against_the_call_directory() {
+    assert_policy_write_blocked("Nostromo/environments.toml", "/Library/Application Support");
+    assert_policy_write_blocked("nostromo/environments.toml", "/etc");
+    assert_policy_write_blocked("environments.toml", "/etc/nostromo");
+    assert_policy_write_blocked("../etc/nostromo/environments.toml", "/usr");
+}
+
+#[test]
+fn g2w_lookalike_directories_and_plain_files_elsewhere_are_allowed() {
+    assert_write_allowed(
+        "/Library/Application Support/NostromoX/environments.toml",
+        "/tmp",
+    );
+    assert_write_allowed(
+        "/Library/Application Support/Other/environments.toml",
+        "/tmp",
+    );
+    assert_write_allowed("/etc/nostromo-other/x", "/tmp");
+    assert_write_allowed("/etc/nostromo.toml", "/tmp");
+    assert_write_allowed("/tmp/environments.toml", "/tmp");
+    assert_write_allowed("environments.toml", "/tmp");
+    assert_write_allowed("nostromo/environments.toml", "/tmp");
+    assert_write_allowed("~/environments.toml", "/tmp");
+}
+
+#[test]
+fn g2w_reading_the_policy_file_is_allowed() {
+    for path in [MAC_POLICY, LINUX_POLICY] {
+        let probe = FakeProbe::default();
+
+        let verdict = evaluate(&file_tool_call("Read", "file_path", path, "/tmp"), &probe);
+
+        assert_allowed(verdict, &format!("Read {path}"));
+        assert_eq!(probe.calls(), 0, "no probe call for {path}");
+    }
+}
+
+#[test]
+fn g2w_the_policy_block_tells_the_agent_to_ask_the_user() {
+    assert_eq!(
+        POLICY_WRITE_MESSAGE,
+        "Blocked by Nostromo's production-shell guard: agents may not change the environment policy. Ask the user."
+    );
+    assert_eq!(block_message(RULE_POLICY_WRITE), POLICY_WRITE_MESSAGE);
+    assert_eq!(block_message(RULE_COMMAND), GUARD_MESSAGE);
+    assert_eq!(block_message(RULE_TMUX_INPUT), GUARD_MESSAGE);
+    assert_eq!(block_message(RULE_TOOL_NAME), GUARD_MESSAGE);
+
+    let out: Value = serde_json::from_str(&deny_output_json_for(RULE_POLICY_WRITE))
+        .expect("the hook output is JSON");
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecisionReason"],
+        POLICY_WRITE_MESSAGE
+    );
+
+    // The existing output is unchanged for every other rule.
+    assert_eq!(deny_output_json(), deny_output_json_for(RULE_COMMAND));
+    let out: Value = serde_json::from_str(&deny_output_json()).unwrap();
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecisionReason"],
+        GUARD_MESSAGE
+    );
 }

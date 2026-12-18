@@ -175,6 +175,11 @@ pub struct DaemonMcpBackend {
 
 // ── shared state ───────────────────────────────────────────────────────────────
 
+/// The tunnel watcher's status now, read on demand, as the closed-facts JSON
+/// object the daemon builds (`{"mode": …, "source": …}`). Opaque here: this
+/// tree names nothing of the environment-access code.
+pub type EnvWatcherStatusSource = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 /// Cheap-clone shared state passed to all MCP tool handlers.
 ///
 /// Backed by `Arc`s so cloning is O(1).
@@ -204,6 +209,10 @@ pub struct McpSharedState {
     /// The device-admin slot, for the approval-cards-withheld counter in
     /// `nostromo.get_daemon_diagnostics` (a number only).
     pub device_hub: Option<crate::ipc::device_hub::HubSlot>,
+
+    /// What the tunnel watcher does now (`nostromo.get_daemon_diagnostics`
+    /// reports it as `env_access_watcher`: closed words only).
+    pub env_watcher: Option<EnvWatcherStatusSource>,
 
     /// Live per-focus PR-under-review snapshots (W7 — D6).
     ///
@@ -327,6 +336,7 @@ impl McpSharedState {
             perri_queue_rx,
             keep_awake: None,
             device_hub: None,
+            env_watcher: None,
             perri_pr_rx,
             perri_pr_tx: None,
             fred_mailbox_rx,

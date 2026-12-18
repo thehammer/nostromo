@@ -384,6 +384,11 @@ impl EnvAccessBroker {
         self.lock().policy.clone()
     }
 
+    /// What the tunnel watcher does under the policy held now.
+    pub fn watcher_status(&self) -> super::watcher::WatcherStatus {
+        super::watcher::watcher_status(self.lock().policy.policy().map(|p| p.watcher))
+    }
+
     // ── operator connections ─────────────────────────────────────────────────
 
     /// A verified operator-app connection, or its capabilities changed. Any
@@ -408,6 +413,21 @@ impl EnvAccessBroker {
             },
         );
         end_pending_if_unanswerable(&mut st);
+    }
+
+    /// Send `msg` to every operator connection that declared
+    /// [`ENV_TUNNEL_CONFIRM`] (the tunnel watcher's notices).
+    pub fn notify_operators(&self, msg: &ServerMsg) {
+        let st = self.lock();
+        for op in st.operators.values().filter(|op| op.can_confirm()) {
+            let _ = op.tx.send(msg.clone());
+        }
+    }
+
+    /// The tunnel processes (each its own group) the broker has ledgered now:
+    /// what the tunnel watcher leaves alone.
+    pub fn ledgered_pids(&self) -> Vec<u32> {
+        self.ledger.pids()
     }
 
     /// An operator connection went away.
@@ -1153,6 +1173,9 @@ impl EnvAccessBroker {
                 state: st.policy.code().into(),
                 reason: st.policy.reason_code().map(Into::into),
                 refused: Some(code.into()),
+                watcher: Some(super::watcher::watcher_status(
+                    st.policy.policy().map(|p| p.watcher),
+                )),
             })
         };
         let Some(preview) = preview else {
@@ -1188,6 +1211,7 @@ impl EnvAccessBroker {
             state: loaded.state.code().into(),
             reason: loaded.state.reason_code().map(Into::into),
             refused: None,
+            watcher: Some(self.watcher_status()),
         })
     }
 

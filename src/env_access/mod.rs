@@ -8,6 +8,7 @@
 //! - [`aws_profile`]: the daemon's own AWS config, written from the policy.
 //! - [`broker`]: the request flow (limits, prompt, spawn, TTL, close, audit).
 //! - [`cli`]: `nostromo tunnel …` and `nostromo policy …`.
+//! - [`watcher`]: kills SSM/ECS sessions an agent started outside the broker.
 //!
 //! The environment class always comes from the policy, never from a profile
 //! name, `AWS_PROFILE`, `~/.aws/config` or anything else an agent can write.
@@ -21,9 +22,11 @@ pub mod broker;
 pub mod cli;
 pub mod launcher;
 pub mod policy;
+pub mod watcher;
 
 pub use broker::{BrokerConfig, EnvAccessBroker, OpenRequest, Opened, TunnelRefusal};
 pub use policy::{InstanceFacts, Policy, PolicyLocation, PolicyState, RejectReason};
+pub use watcher::{TunnelWatcher, WatcherConfig, WatcherHandle};
 
 /// The capability an operator connection declares when it can show the
 /// tunnel confirm sheet: the only connections a prompt goes to.

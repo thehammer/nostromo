@@ -28,7 +28,7 @@ use nostromo::approvals::guard::{
 use nostromo::env_access::broker::AuditSink;
 use nostromo::env_access::launcher::{self, LauncherRefusal};
 use nostromo::env_access::policy::{
-    self, InstanceFacts, PolicyLocation, PolicyState, RejectReason,
+    self, InstanceFacts, PolicyLocation, PolicyState, RejectReason, WatcherMode,
 };
 use nostromo::env_access::{cli, Access, BrokerConfig, EnvAccessBroker, EnvClass, OpenRequest};
 use nostromo::env_access::{TunnelRefusal, ENV_TUNNEL_CONFIRM};
@@ -551,6 +551,10 @@ fn reject_scenarios() -> Vec<(&'static str, RejectReason, Setup)> {
         valid_policy().replace("watcher = \"enforce\"", "watcher = \"bogus\""),
     ));
     v.push(schema(
+        "a watcher mode spelled off (the spelling is none)",
+        valid_policy().replace("watcher = \"enforce\"", "watcher = \"off\""),
+    ));
+    v.push(schema(
         "a staging ttl over four hours",
         one_staging("example-readonly", Some(14401)),
     ));
@@ -711,6 +715,53 @@ fn a_rejected_state_reports_its_reason_code() {
     assert_eq!(state.reason_code(), Some("parse_error"));
     assert_eq!(load_text(&valid_policy()).code(), "loaded");
     assert_eq!(load_text(&valid_policy()).reason_code(), None);
+}
+
+// The tunnel watcher's mode is a policy key (`watcher`): `none` switches the
+// watcher off, `observe` only reports, `enforce` kills. A policy that does not
+// say defaults to `enforce`.
+
+fn loaded_watcher_mode(text: &str) -> WatcherMode {
+    match load_text(text) {
+        PolicyState::Loaded(p) => p.watcher,
+        other => panic!("expected Loaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_watcher_mode_a_policy_names_is_the_mode_it_loads_with() {
+    for (spelling, want) in [
+        ("none", WatcherMode::Off),
+        ("observe", WatcherMode::Observe),
+        ("enforce", WatcherMode::Enforce),
+    ] {
+        let text = valid_policy().replace(
+            "watcher = \"enforce\"",
+            &format!("watcher = \"{spelling}\""),
+        );
+        assert_eq!(loaded_watcher_mode(&text), want, "watcher = \"{spelling}\"");
+    }
+}
+
+#[test]
+fn a_valid_policy_without_a_watcher_key_loads_with_enforce() {
+    let text = valid_policy().replace("\nwatcher = \"enforce\"", "");
+    assert!(!text.contains("watcher"), "the key is really gone: {text}");
+
+    assert_eq!(loaded_watcher_mode(&text), WatcherMode::Enforce);
+    assert_eq!(WatcherMode::default(), WatcherMode::Enforce);
+}
+
+#[test]
+fn the_watcher_modes_are_the_words_the_policy_and_the_wire_use() {
+    for (mode, word) in [
+        (WatcherMode::Observe, "observe"),
+        (WatcherMode::Enforce, "enforce"),
+        (WatcherMode::Off, "none"),
+    ] {
+        assert_eq!(mode.as_str(), word);
+        assert_eq!(serde_json::to_value(mode).unwrap(), json!(word));
+    }
 }
 
 #[test]

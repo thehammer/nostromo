@@ -607,6 +607,35 @@ fn an_ordinary_terminal_still_inherits_the_daemons_environment_minus_the_scrubbe
 }
 
 #[test]
+fn a_user_terminal_never_carries_the_agent_session_marker() {
+    // The tunnel watcher (G2w) reads NOSTROMO_AGENT_SESSION to tie a process
+    // to an agent session. A shell the operator types in must not carry it
+    // (else the operator's own tunnel would be killed as an agent's), and a
+    // marker inherited from the daemon must not pass through.
+    assert!(
+        SCRUBBED_ENV.contains(&"NOSTROMO_AGENT_SESSION"),
+        "the marker is scrubbed from every terminal: {SCRUBBED_ENV:?}"
+    );
+
+    let (_dir, cwd) = scratch_dir();
+    let s = TerminalSession::spawn_argv(
+        &argv(&["/usr/bin/env"]),
+        &cwd,
+        &[("ONLY_THIS".to_string(), "given".to_string())],
+        80,
+        24,
+    )
+    .expect("spawn");
+
+    let names = printed_env_names(&s);
+
+    assert!(
+        !names.contains("NOSTROMO_AGENT_SESSION"),
+        "a terminal's environment: {names:?}"
+    );
+}
+
+#[test]
 fn resizing_changes_what_the_child_sees_and_what_size_reports() {
     let (_dir, cwd) = scratch_dir();
     let s = spawn_sh("printf READY; read x; stty size; sleep 30", &cwd);
