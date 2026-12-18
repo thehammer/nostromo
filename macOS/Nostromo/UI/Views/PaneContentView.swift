@@ -207,7 +207,19 @@ struct PaneContentView: View {
                     jsonView(value)
                 }
             case .prList(let items):
+                // A frame with no `curation` (a daemon older than the curated queue): the bucket list.
                 prListView(items)
+            case .curatedPrList(let curated):
+                PerriCuratedQueueView(
+                    content: curated, actions: rowActions, queue: rowActions?.queue ?? .live,
+                    reviewing: reviewing,
+                    isMarked: { item in
+                        PRSelection.isMarked(
+                            repo: item.repo, number: item.number,
+                            addressMarked: address?.marks(repo: item.repo, number: item.number) ?? false,
+                            selected: selectedPR)
+                    },
+                    isPerriFocus: isPerriFocus, onLoadPR: onLoadPR, openExternalURL: openExternalURL)
             case .loading:
                 loadingView
             case .error(let message):

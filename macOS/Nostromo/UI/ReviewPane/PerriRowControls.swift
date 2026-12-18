@@ -13,6 +13,37 @@ struct PerriRowActions {
     /// Draws the controls on this PR's row as if the pointer were over it. For tests only: a real
     /// pointer cannot be delivered to a window parked off screen in CI.
     var hoverOverride: Int? = nil
+    /// What the curated queue's actions do (Defer, Ignore, Hold, Show in Needs you, History).
+    var queue: PerriQueueActions = .live
+}
+
+/// What the curated queue's actions do, injected so tests see the calls and fix the clock and zone.
+struct PerriQueueActions {
+    /// Sends one `perri_queue_act`; the completion gets the daemon's answer.
+    var act: (ClientPerriQueueAct, @escaping (PerriQueueActOutcome) -> Void) -> Void
+    /// Asks for one PR's history, newest first.
+    var history: (_ repo: String, _ number: Int, _ done: @escaping (PerriQueueHistoryOutcome) -> Void) -> Void
+    var copyLink: (String) -> Void
+    var now: () -> Date = { Date() }
+    var zone: () -> TimeZone = { .current }
+    /// What "Couldn't reach <primary>" names.
+    var primaryName: String = "your main Mac"
+    /// Where open and closed blocks and the import notice are remembered, per Mac.
+    var defaults: UserDefaults = .standard
+
+    var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone()
+        return calendar
+    }
+
+    static let live = PerriQueueActions(
+        act: { msg, done in AppStore.shared.perriQueueAct(msg, completion: done) },
+        history: { repo, number, done in AppStore.shared.perriQueueHistory(repo: repo, number: number, completion: done) },
+        copyLink: { link in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(link, forType: .string)
+        })
 }
 
 extension PerriRowActions {
@@ -272,5 +303,135 @@ struct PerriReviewingRow: View {
                 Button("Open ticket \(key)") { actions.openTicket(reviewing.repo, reviewing.number, key, offset) }
             }
         }
+    }
+}
+
+// MARK: - The curated queue's row
+
+/// A row of the curated Perri queue: number, title, author, the reason chip, the check glyph, the bump's
+/// size, and for a hidden row who parked it and when it comes back. Hovering draws the side-pane
+/// controls (bottom) and the curation buttons (top); every action is also a named accessibility action.
+struct PerriCuratedRow: View {
+    let item: PrListItemModel
+    let text: PerriQueueRowText
+    let marked: Bool
+    let actions: PerriRowActions
+    /// The write actions this row offers on hover (empty with the store off, and on a Checks row).
+    let hoverActions: [PerriQueueAction]
+    /// Every action this row offers, for VoiceOver.
+    let allActions: [PerriQueueAction]
+    let onLoad: () -> Void
+    let onAction: (PerriQueueAction) -> Void
+    @State private var hovered = false
+
+    private var showsControls: Bool { marked || hovered || actions.hoverOverride == item.number }
+
+    private var controls: PerriRowControls {
+        PerriRowControls(repo: item.repo, number: item.number, actions: actions, tickets: item.tickets)
+    }
+
+    var body: some View {
+        Button(action: onLoad) { content.contentShape(Rectangle()) }
+            .buttonStyle(.plain)
+            .hidingBehindControls { if showsControls { controls } }
+            .overlay(alignment: .bottomTrailing) { if showsControls { controls } }
+            .overlay(alignment: .topTrailing) {
+                if hovered || actions.hoverOverride == item.number {
+                    PerriCurationButtons(number: item.number, actions: hoverActions, onAction: onAction)
+                }
+            }
+            .onHover { hovered = $0 }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text.spoken)
+            .accessibilityAction(named: Text("Open conversation for pull request \(item.number) in side pane")) {
+                actions.openConversation(item.repo, item.number)
+            }
+            .accessibilityAction(named: Text("Open diff for pull request \(item.number)")) {
+                actions.openDiff(item.repo, item.number)
+            }
+            .accessibilityActions {
+                ForEach(Array(allActions.enumerated()), id: \.offset) { _, action in
+                    Button(PerriQueueWording.actionName(action)) { onAction(action) }
+                }
+            }
+    }
+
+    private var content: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle().fill(ciColor).frame(width: 10, height: 10).padding(.top, 4)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("#\(item.number)")
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(text.title).font(.headline).lineLimit(2)
+                    if let bump = text.bump {
+                        Text(bump).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                Text(text.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(text.chip)
+                    .font(.caption2)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.15))
+                    .clipShape(Capsule())
+                if let line = text.hiddenLine {
+                    Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                if let note = text.note {
+                    Text(note).font(.caption).italic().foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 4)
+        .padding(.leading, 4)
+        .background(marked ? Color.accentColor.opacity(0.16) : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+
+    private var ciColor: Color {
+        switch item.ciState {
+        case .success: return .green
+        case .pending: return .orange
+        case .failure: return .red
+        case .unknown: return .gray
+        }
+    }
+}
+
+/// Defer, Ignore, Hold (or Show in Needs you) on a hovered row.
+struct PerriCurationButtons: View {
+    let number: Int
+    let actions: [PerriQueueAction]
+    let onAction: (PerriQueueAction) -> Void
+
+    var body: some View {
+        if !actions.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(Array(actions.enumerated()), id: \.offset) { _, action in
+                    Button { onAction(action) } label: {
+                        Text(Self.label(action))
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1).fixedSize()
+                            .foregroundColor(Color(white: 0.92))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color(white: 0.24)))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(PerriQueueWording.actionName(action)) for #\(number)")
+                    .accessibilityLabel("\(PerriQueueWording.actionName(action)) pull request \(number)")
+                }
+            }
+            .padding(3)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.9))
+            .padding(.trailing, 4)
+        }
+    }
+
+    /// The button's text: the action's name without the ellipsis the menu carries.
+    static func label(_ action: PerriQueueAction) -> String {
+        PerriQueueWording.actionName(action).replacingOccurrences(of: "…", with: "")
     }
 }

@@ -33,6 +33,19 @@
 		RT0000000000000000000022 /* ReviewPaneAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RT0000000000000000000021 /* ReviewPaneAccessibilityTests.swift */; };
 		RP0000000000000000000029 /* PerriRowControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = RP0000000000000000000028 /* PerriRowControls.swift */; };
 		RP0000000000000000000030 /* PerriRowControls.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RP0000000000000000000028 /* PerriRowControls.swift */; };
+		Q40000000000000000000002 /* PerriQueueData.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000001 /* PerriQueueData.swift */; };
+		Q40000000000000000000003 /* PerriQueueData.swift in TestSources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000001 /* PerriQueueData.swift */; };
+		Q40000000000000000000005 /* PerriQueueModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000004 /* PerriQueueModel.swift */; };
+		Q40000000000000000000006 /* PerriQueueModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000004 /* PerriQueueModel.swift */; };
+		Q40000000000000000000008 /* PerriQueueActionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000007 /* PerriQueueActionSheet.swift */; };
+		Q40000000000000000000009 /* PerriQueueActionSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000007 /* PerriQueueActionSheet.swift */; };
+		Q40000000000000000000011 /* PerriQueueHistorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000010 /* PerriQueueHistorySheet.swift */; };
+		Q40000000000000000000012 /* PerriQueueHistorySheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000010 /* PerriQueueHistorySheet.swift */; };
+		Q40000000000000000000014 /* PerriCuratedQueueView.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000013 /* PerriCuratedQueueView.swift */; };
+		Q40000000000000000000015 /* PerriCuratedQueueView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000013 /* PerriCuratedQueueView.swift */; };
+		Q40000000000000000000017 /* PerriQueuePaneTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000016 /* PerriQueuePaneTests.swift */; };
+		Q40000000000000000000019 /* PerriQueueActionSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000018 /* PerriQueueActionSheetTests.swift */; };
+		Q40000000000000000000021 /* PerriQueueWordingMacTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = Q40000000000000000000020 /* PerriQueueWordingMacTests.swift */; };
 		RP0000000000000000000026 /* PerriFocusContainerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = RP0000000000000000000025 /* PerriFocusContainerView.swift */; };
 		RP0000000000000000000027 /* PerriFocusContainerView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RP0000000000000000000025 /* PerriFocusContainerView.swift */; };
 		RP0000000000000000000023 /* ReviewSidePaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = RP0000000000000000000022 /* ReviewSidePaneView.swift */; };
@@ -1180,6 +1193,14 @@
 		RT0000000000000000000019 /* ReviewPaneRedactionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewPaneRedactionTests.swift; sourceTree = "<group>"; };
 		RT0000000000000000000021 /* ReviewPaneAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewPaneAccessibilityTests.swift; sourceTree = "<group>"; };
 		RP0000000000000000000028 /* PerriRowControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriRowControls.swift; sourceTree = "<group>"; };
+		Q40000000000000000000001 /* PerriQueueData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueData.swift; sourceTree = "<group>"; };
+		Q40000000000000000000004 /* PerriQueueModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueModel.swift; sourceTree = "<group>"; };
+		Q40000000000000000000007 /* PerriQueueActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueActionSheet.swift; sourceTree = "<group>"; };
+		Q40000000000000000000010 /* PerriQueueHistorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueHistorySheet.swift; sourceTree = "<group>"; };
+		Q40000000000000000000013 /* PerriCuratedQueueView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriCuratedQueueView.swift; sourceTree = "<group>"; };
+		Q40000000000000000000016 /* PerriQueuePaneTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueuePaneTests.swift; sourceTree = "<group>"; };
+		Q40000000000000000000018 /* PerriQueueActionSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueActionSheetTests.swift; sourceTree = "<group>"; };
+		Q40000000000000000000020 /* PerriQueueWordingMacTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueWordingMacTests.swift; sourceTree = "<group>"; };
 		RP0000000000000000000025 /* PerriFocusContainerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriFocusContainerView.swift; sourceTree = "<group>"; };
 		RP0000000000000000000022 /* ReviewSidePaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewSidePaneView.swift; sourceTree = "<group>"; };
 		RP0000000000000000000019 /* ReviewTabController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewTabController.swift; sourceTree = "<group>"; };
@@ -2059,6 +2080,7 @@
 				HH000000000000000000060 /* TranscriptLoadHarness.swift */,
 				II000000000000000000040 /* LoadHarnessTargeting.swift */,
 				AA0000020000000000000001 /* Models.swift */,
+				Q40000000000000000000001 /* PerriQueueData.swift */,
 				AA0000020000000000000002 /* NostromodClient.swift */,
 				BP0000000000000000000004 /* DeviceAdminModel.swift */,
 				BP0000000000000000000001 /* DeviceWire.swift */,
@@ -2550,6 +2572,9 @@
 				RT0000000000000000000009 /* ReviewPaneTestSupport.swift */,
 				RT0000000000000000000011 /* ReviewWebViewIntegrationTests.swift */,
 				RT0000000000000000000013 /* PerriRowControlsRenderTests.swift */,
+				Q40000000000000000000016 /* PerriQueuePaneTests.swift */,
+				Q40000000000000000000018 /* PerriQueueActionSheetTests.swift */,
+				Q40000000000000000000020 /* PerriQueueWordingMacTests.swift */,
 				RT000000000000000000064 /* GitHubSignedOut404HintTests.swift */,
 				RT000000000000000000062 /* PerriTicketControlRenderTests.swift */,
 				RT000000000000000000060 /* PerriTicketControlTests.swift */,
@@ -2937,6 +2962,10 @@
 				RP0000000000000000000022 /* ReviewSidePaneView.swift */,
 				RP0000000000000000000025 /* PerriFocusContainerView.swift */,
 				RP0000000000000000000028 /* PerriRowControls.swift */,
+				Q40000000000000000000004 /* PerriQueueModel.swift */,
+				Q40000000000000000000007 /* PerriQueueActionSheet.swift */,
+				Q40000000000000000000010 /* PerriQueueHistorySheet.swift */,
+				Q40000000000000000000013 /* PerriCuratedQueueView.swift */,
 			);
 			path = ReviewPane;
 			sourceTree = "<group>";
@@ -3353,6 +3382,11 @@
 				SP0000000000000000000002 /* SocketSafety.swift in Sources */,
 				KK0000000000000000000021 /* TabRegionView.swift in Sources */,
 				RP0000000000000000000029 /* PerriRowControls.swift in Sources */,
+				Q40000000000000000000002 /* PerriQueueData.swift in Sources */,
+				Q40000000000000000000005 /* PerriQueueModel.swift in Sources */,
+				Q40000000000000000000008 /* PerriQueueActionSheet.swift in Sources */,
+				Q40000000000000000000011 /* PerriQueueHistorySheet.swift in Sources */,
+				Q40000000000000000000014 /* PerriCuratedQueueView.swift in Sources */,
 				RP0000000000000000000026 /* PerriFocusContainerView.swift in Sources */,
 				RP0000000000000000000023 /* ReviewSidePaneView.swift in Sources */,
 				RP0000000000000000000020 /* ReviewTabController.swift in Sources */,
@@ -3876,6 +3910,11 @@
 				KK0000000000000000000031 /* LayoutChangeClassifierTests.swift in Sources */,
 				KK0000000000000000000022 /* TabRegionView.swift in TestSources */,
 				RP0000000000000000000030 /* PerriRowControls.swift in TestSources */,
+				Q40000000000000000000003 /* PerriQueueData.swift in TestSources */,
+				Q40000000000000000000006 /* PerriQueueModel.swift in TestSources */,
+				Q40000000000000000000009 /* PerriQueueActionSheet.swift in TestSources */,
+				Q40000000000000000000012 /* PerriQueueHistorySheet.swift in TestSources */,
+				Q40000000000000000000015 /* PerriCuratedQueueView.swift in TestSources */,
 				RP0000000000000000000027 /* PerriFocusContainerView.swift in TestSources */,
 				RP0000000000000000000024 /* ReviewSidePaneView.swift in TestSources */,
 				RP0000000000000000000021 /* ReviewTabController.swift in TestSources */,
@@ -3894,6 +3933,9 @@
 				RT0000000000000000000010 /* ReviewPaneTestSupport.swift in Sources */,
 				RT0000000000000000000012 /* ReviewWebViewIntegrationTests.swift in Sources */,
 				RT0000000000000000000014 /* PerriRowControlsRenderTests.swift in Sources */,
+				Q40000000000000000000017 /* PerriQueuePaneTests.swift in Sources */,
+				Q40000000000000000000019 /* PerriQueueActionSheetTests.swift in Sources */,
+				Q40000000000000000000021 /* PerriQueueWordingMacTests.swift in Sources */,
 				RT000000000000000000065 /* GitHubSignedOut404HintTests.swift in Sources */,
 				RT000000000000000000063 /* PerriTicketControlRenderTests.swift in Sources */,
 				RT000000000000000000061 /* PerriTicketControlTests.swift in Sources */,

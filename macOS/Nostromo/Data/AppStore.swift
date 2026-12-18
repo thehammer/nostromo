@@ -178,6 +178,14 @@ class AppStore: ObservableObject {
     @Published private(set) var perriQueueStale:     Bool           = false
     @Published private(set) var perriQueueError:     String?        = nil
     @Published private(set) var perriQueueLoading:   Bool           = true
+    /// The curated queue's counts and revision from the last `perri_state` frame; nil until one carries
+    /// them (not fetched yet, or an older daemon). The sidebar pill reads Needs you from it.
+    @Published private(set) var perriCuration:       PerriQueueCuration? = nil
+    /// Answers to `perri_queue_act` and `perri_queue_history`, by `request_id`.
+    let perriQueueRequests = PerriQueueRequestRouter()
+    /// Test seams: receive the verbs instead of the daemon connection when set.
+    var perriQueueActSender: ((ClientPerriQueueAct) -> Bool)?
+    var perriQueueHistorySender: ((ClientPerriQueueHistory) -> Bool)?
     private var perriHealth = PerriQueueHealth() {
         didSet {
             if perriQueueStale != perriHealth.stale { perriQueueStale = perriHealth.stale }
@@ -1771,6 +1779,7 @@ class AppStore: ObservableObject {
         authoredPrsDemand.connectionLost()
         if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
         slackRequests.failAll(reason: .network)
+        perriQueueRequests.failAll()
         if keepAwakeState != nil { keepAwakeState = nil }
         if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
         if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
@@ -1913,8 +1922,10 @@ class AppStore: ObservableObject {
         case .sessionSummaryUpdate(let tag, let summary):
             FocusStore.shared.updateSummary(tag: tag, summary: summary)
 
-        case .perriState(let tag, let queue, let current, let jiraSite):
+        case .perriState(let tag, let queue, let current, let jiraSite, let curation):
             if perriJiraSite != jiraSite { perriJiraSite = jiraSite }
+            // Before the queue, so the pill never reads the new rows with the old count.
+            if perriCuration != curation?.curation { perriCuration = curation?.curation }
             // Daemon push is an additive, lower-latency source feeding the same
             // publishers the file-watchers already drive.  The file-watcher path
             // is preserved (not removed) in this wedge.
@@ -1943,6 +1954,12 @@ class AppStore: ObservableObject {
             } else if perriDetailByTag[tag] != nil {
                 perriDetailByTag.removeValue(forKey: tag)
             }
+
+        case .perriQueueActResult(let result):
+            perriQueueRequests.deliver(result)
+
+        case .perriQueueHistoryResp(let response):
+            perriQueueRequests.deliver(response)
 
         case .fredState(let mailbox, let calendar, let needsYou, let sources):
             fredMailbox  = mailbox
@@ -2330,6 +2347,7 @@ class AppStore: ObservableObject {
         case .jsonSnapshot:   return "jsonSnapshot"
         case .describedInterface: return "describedInterface"
         case .prList:         return "prList"
+        case .curatedPrList:  return "prList"
         case .loading:        return "loading"
         case .error:          return "error"
         case .code:           return "code"

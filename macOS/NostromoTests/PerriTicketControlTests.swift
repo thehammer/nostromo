@@ -262,7 +262,7 @@ final class PerriTicketControlTests: XCTestCase {
         let json = #"{"type":"perri_state","tag":"perri","queue":[{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested","new_activity":false,"url":"u","tickets":["CORE-1","PAYM-2"]},{"repo":"a/b","number":2,"title":"t","author":"x","bucket":"requested","new_activity":false,"url":"u"}],"current":null,"jira_site":"carefeed.atlassian.net"}"#
         let raw = Data(json.utf8)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
-        guard case .perriState(_, let queue, _, _) = NostromodClient().decode(type_: "perri_state", json: obj, raw: raw)
+        guard case .perriState(_, let queue, _, _, _) = NostromodClient().decode(type_: "perri_state", json: obj, raw: raw)
         else { return XCTFail("not a perri_state") }
         XCTAssertEqual(queue.map(\.tickets), [["CORE-1", "PAYM-2"], []])
     }
