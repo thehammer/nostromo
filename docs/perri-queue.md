@@ -415,9 +415,52 @@ every manual state's `(repo, number, state, set_by, set_at, until, reason
 hash)`) it was computed from. An op that changes nothing moves nothing. The revision goes up by one when the fingerprint changes and
 never goes back across restarts.
 
+## Several Macs
+
+A hidden state is the operator's, not one Mac's: a PR held on one Mac is held
+in every Mac's section, and the phone's badge counts each PR once. Every Mac
+that runs Perri lists the same PRs (one org), so the states are shared. The
+queue handle has three modes, chosen at daemon start from the uplink
+configuration (`StoreMode`, on the wire as `curation.store`: `home`,
+`replica`, `off`; `home` is left off the wire):
+
+- **Single writer (`home`).** The primary, or a daemon with no uplink, keeps
+  the store, the audit and the import marker, and is the only place a state
+  is written. After every change it sends `perri_hidden_sync` (the whole set,
+  at most 500 entries, with `store_revision`) to each **personal** satellite's
+  uplink, at most once per 500 ms, and once on admission.
+- **Replica (`replica`, a personal satellite).** The set is the last one
+  received (in memory, never written to disk). A write (`apply`) or a history
+  read goes up the uplink as `perri_hidden_write` / `perri_hidden_history`
+  with a `request_id` and waits at most 5 s for `perri_hidden_write_result` /
+  `perri_hidden_history_resp`. The primary checks every argument again and
+  records the actor with `via` set to the satellite's name from its own
+  record; its audit is the log. Two writes that race (the primary's pane and a
+  satellite's Perri) are applied in the order they reach the primary: the
+  later wins on every Mac, and both are in the history. The queue revision
+  includes `store_revision`, so every Mac's revision moves when a state
+  changes. The one-time import of Perri's ignore file goes through the same
+  path: the marker is set only after the primary has answered every line it
+  was asked about, and when the primary cannot be reached nothing is marked
+  and the next start tries again.
+- **Work Macs excluded (`off`, a work satellite).** No manual states: `apply`
+  and `history` answer `not_on_this_mac`, the set is empty, the import does
+  not run, and rows carry the automatic groups only. A work satellite is never
+  sent `perri_hidden_sync`, and a `perri_hidden_write` it sends is refused
+  `not_on_this_mac`. The Mac reads `curation.store` to hide the write actions.
+- **Unreachable.** A replica with no uplink, or no answer within 5 s, answers
+  `primary_unreachable`. Nothing is applied locally, queued or retried for the
+  operator: a write the primary did not accept did not happen. The last set
+  stays on screen until the uplink is back, when the primary sends the whole
+  set again.
+
+`perri_hidden_sync` and the two answers are accepted only from a satellite's
+own uplink; a local, TCP, paired or routed peer's copy is ignored, and the
+write and history verbs are refused for every network peer.
+
 ## Egress
 
-A work satellite's uplink keeps `group`, `reason`, `also_reviewed`,
+A work satellite's uplink keeps `curation.store` (a closed word), `group`, `reason`, `also_reviewed`,
 `my_last_verdict` and the dependabot `update_type`, `ecosystem`,
 `batch_ready`, `has_foreign_commits`, and of a row's `hidden` only `state` and
 `set_by.kind`. Titles, authors, versions, package names, the reviewed head, a

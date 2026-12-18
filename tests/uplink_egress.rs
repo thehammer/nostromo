@@ -1256,8 +1256,11 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // `slack_state`, `slack_conversation`, `slack_result`: Sensitive,
         // never published), then the seven environment-tunnel frames (G2:
         // LocalOnly, dropped too), then the Perri queue's two manual-state
-        // answers (Q2m: LocalOnly, dropped too)
-        160,
+        // answers (Q2m: LocalOnly, dropped too), then the three manual-state
+        // frames between a primary and a personal satellite (Q2b:
+        // `perri_hidden_sync`, `perri_hidden_write_result`,
+        // `perri_hidden_history_resp`: SatelliteControl, never published)
+        163,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

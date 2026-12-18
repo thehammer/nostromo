@@ -152,6 +152,12 @@ satellite's focus list as the retraction of the per-focus frames it retained for
 (`session_state`, `session_bridge`, `approval_pending`, `tracker_summary`, `perri_state`). There is no separate
 retraction frame.
 
+## The Perri queue's manual states
+
+The primary keeps the operator's hidden PRs (defer, ignore, hold) and sends the whole set to each **personal**
+satellite on its uplink (`perri_hidden_sync`), which forwards its own writes up. A **work** satellite is never sent the
+set and has no manual states; nothing about them leaves a work host. See `docs/perri-queue.md`, "Several Macs".
+
 ## What the operator flips
 
 1. On each Mac: `[device_sharing] share_sessions_with_devices = true` in `config.toml` and restart, or the app's

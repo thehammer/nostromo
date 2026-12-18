@@ -2549,6 +2549,119 @@ mod tests {
         }
     }
 
+    fn perri_hidden_messages() -> Vec<ClientMsg> {
+        vec![
+            ClientMsg::PerriHiddenWrite {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Hold,
+                repo: "example-org/app".into(),
+                number: 1,
+                reason: Some("later".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+                actor: crate::data::perri_curation::SetBy::operator("example-satellite"),
+            },
+            ClientMsg::PerriHiddenHistory {
+                request_id: "r".into(),
+                repo: "example-org/app".into(),
+                number: 1,
+            },
+        ]
+    }
+
+    fn perri_hidden_frames() -> Vec<ServerMsg> {
+        vec![
+            ServerMsg::PerriHiddenSync {
+                store_revision: 3,
+                entries: Vec::new(),
+            },
+            ServerMsg::PerriHiddenWriteResult {
+                request_id: "r".into(),
+                outcome: "ok".into(),
+                revision: Some(4),
+                group: None,
+            },
+            ServerMsg::PerriHiddenHistoryResp {
+                request_id: "r".into(),
+                entries: Vec::new(),
+                outcome: "ok".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_satellites_forwarded_manual_state_verbs_are_refused_to_every_network_trust_and_admitted_on_an_uplink(
+    ) {
+        let tags = SensitiveTags::in_memory();
+        for msg in perri_hidden_messages() {
+            // The network policy: refused, whatever the peer's trust.
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused, "{msg:?}");
+            assert!(refused_for_network(&msg), "{msg:?}");
+            for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+                assert!(trust.is_network());
+                assert!(refuse_for_network(&msg, &tags), "{trust:?} {msg:?}");
+                assert!(!perri_queue_verb_allowed(trust), "{trust:?}");
+            }
+            // Only a satellite's own uplink carries them, and it is judged by
+            // `satellite_allowed`, not by the network policy.
+            assert!(satellite_allowed(&msg), "{msg:?}");
+            // They name a PR, never a session or focus.
+            assert!(!targets_sensitive_session(&msg, &tags));
+        }
+    }
+
+    #[test]
+    fn the_manual_state_frames_to_a_satellite_go_to_that_uplink_and_to_no_network_peer() {
+        use crate::ipc::devices::SatelliteAdmin;
+        let tags = SensitiveTags::in_memory();
+        for frame in perri_hidden_frames() {
+            assert!(
+                matches!(classify_server_msg(&frame), ServerClass::SatelliteControl),
+                "{frame:?}"
+            );
+            for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+                assert!(!may_receive(trust, &frame, &tags), "{trust:?} {frame:?}");
+                assert!(outbound(trust, frame.clone(), &tags).is_none());
+            }
+            for admin in [
+                SatelliteAdmin::Full,
+                SatelliteAdmin::RevokeOnly,
+                SatelliteAdmin::ReadOnly,
+                SatelliteAdmin::Off,
+            ] {
+                assert!(
+                    may_receive(PeerTrust::Satellite { admin }, &frame, &tags),
+                    "an uplink is sent {frame:?} at {admin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_manual_state_answer_is_a_refusal_only_when_it_says_requires_secure_connection() {
+        let result = |outcome: &str| ServerMsg::PerriHiddenWriteResult {
+            request_id: "r".into(),
+            outcome: outcome.into(),
+            revision: None,
+            group: None,
+        };
+        let history = |outcome: &str| ServerMsg::PerriHiddenHistoryResp {
+            request_id: "r".into(),
+            entries: Vec::new(),
+            outcome: outcome.into(),
+        };
+        let answers: [&dyn Fn(&str) -> ServerMsg; 2] = [&result, &history];
+        for answer in answers {
+            assert!(is_refusal(&answer("requires_secure_connection")));
+            assert!(!is_refusal(&answer("ok")));
+            assert!(!is_refusal(&answer("not_on_this_mac")));
+        }
+        // The primary's set is never a refusal.
+        assert!(!is_refusal(&perri_hidden_frames()[0]));
+    }
+
     #[test]
     fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
         use crate::data::fred_needs_you::{
@@ -4814,8 +4927,9 @@ mod tests {
         // 146 with the four Slack verbs (S1d), all the operator app's alone.
         // 152 with the six environment-tunnel verbs (G2), none for a network peer.
         // 154 with the Perri queue's two manual-state verbs (Q2m), the verified app's alone.
-        assert_eq!(CLIENT_MSG_VARIANTS, 154);
-        assert_eq!(every_client_msg().len(), 154);
+        // 156 with the satellite's two forwarded manual-state verbs (Q2b), carried on its uplink alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 156);
+        assert_eq!(every_client_msg().len(), 156);
     }
 
     #[test]
@@ -4891,6 +5005,9 @@ mod tests {
         "DeviceSetTier",
         "DeviceAcceptancesReport",
         "DeviceRotateToken",
+        // A personal satellite's forwarded manual-state write and history read.
+        "PerriHiddenWrite",
+        "PerriHiddenHistory",
     ];
 
     /// The verbs `DeviceHub::act_dispatch` takes, for a `Paired` peer with a

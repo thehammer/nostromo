@@ -865,3 +865,657 @@ impl HandleReceiver {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::perri_curation::{ManualState, SetByKind};
+
+    const REPO: &str = "example-org/app";
+
+    fn hold(number: u64, reason: &str) -> QueueOp {
+        QueueOp::Hold {
+            repo: REPO.into(),
+            number,
+            reason: reason.into(),
+            until: None,
+        }
+    }
+
+    fn entry(number: u64) -> HiddenEntry {
+        HiddenEntry {
+            repo: REPO.into(),
+            number,
+            state: ManualState::Held,
+            reason: "parked".into(),
+            deferred_to: None,
+            set_by: SetBy::operator("example-primary"),
+            set_at: "2026-12-15T08:00:00Z".parse().unwrap(),
+            head_sha: format!("sha-{number}"),
+            until: None,
+            resurface_on_new_head: false,
+            target_version: None,
+        }
+    }
+
+    /// A way up that remembers what it is sent.  `up: false` is no uplink.
+    struct FakeLink {
+        up: bool,
+        sent: Mutex<Vec<ReplicaRequest>>,
+    }
+
+    impl FakeLink {
+        fn new(up: bool) -> Arc<Self> {
+            Arc::new(FakeLink {
+                up,
+                sent: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Wait until `n` requests have gone up, and return the id of the last.
+        async fn id_of_request(&self, n: usize) -> String {
+            loop {
+                if let Some(r) = self.sent.lock().unwrap().get(n - 1) {
+                    return match r {
+                        ReplicaRequest::Write { request_id, .. }
+                        | ReplicaRequest::History { request_id, .. } => request_id.clone(),
+                    };
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    impl PrimaryLink for FakeLink {
+        fn send(&self, request: ReplicaRequest) -> bool {
+            if self.up {
+                self.sent.lock().unwrap().push(request);
+            }
+            self.up
+        }
+    }
+
+    fn replica(link: Option<&Arc<FakeLink>>) -> (HiddenStoreHandle, HandleReceiver) {
+        let (handle, rx) = HiddenStoreHandle::channel_for("example-satellite", StoreMode::Replica);
+        if let Some(link) = link {
+            let way: Arc<dyn PrimaryLink> = link.clone();
+            handle.replica_link().attach(way);
+        }
+        (handle, rx)
+    }
+
+    fn ok_write(revision: u64, group: QueueGroup) -> ReplicaAnswer {
+        ReplicaAnswer::Write {
+            outcome: "ok".into(),
+            revision: Some(revision),
+            group: Some(group),
+        }
+    }
+
+    fn write_answer(outcome: &str) -> ReplicaAnswer {
+        ReplicaAnswer::Write {
+            outcome: outcome.into(),
+            revision: None,
+            group: None,
+        }
+    }
+
+    // ── the closed set of refusals ───────────────────────────────────────────
+
+    #[test]
+    fn every_refusal_code_names_its_refusal_again() {
+        for e in [
+            QueueOpError::NotFound,
+            QueueOpError::NoEffectOnChecks,
+            QueueOpError::HeadUnknown,
+            QueueOpError::NotSaved,
+            QueueOpError::PrimaryUnreachable,
+            QueueOpError::NotOnThisMac,
+            QueueOpError::PerriOff,
+        ] {
+            assert_eq!(QueueOpError::from_code(e.code()), e, "{}", e.code());
+        }
+        // Bad arguments keep their code (the detail word is the primary's own).
+        assert_eq!(
+            QueueOpError::from_code("invalid_args").code(),
+            "invalid_args"
+        );
+    }
+
+    #[test]
+    fn a_code_this_build_does_not_know_is_a_refusal_not_a_success() {
+        for word in ["", "ok", "teleported", "NOT_FOUND", "not found"] {
+            assert_eq!(
+                QueueOpError::from_code(word).code(),
+                "invalid_args",
+                "{word:?}"
+            );
+        }
+    }
+
+    // ── what an op looks like on the uplink ─────────────────────────────────
+
+    #[test]
+    fn a_defer_carries_all_its_arguments_up() {
+        let op = QueueOp::Defer {
+            repo: REPO.into(),
+            number: 102,
+            reason: "ask dave".into(),
+            deferred_to: Some("dave".into()),
+            until: Some("2026-12-22".into()),
+            resurface_on_new_head: Some(false),
+        };
+        let w = op.to_wire();
+        assert_eq!(w.op, PerriQueueVerb::Defer);
+        assert_eq!((w.repo.as_str(), w.number), (REPO, 102));
+        assert_eq!(w.reason.as_deref(), Some("ask dave"));
+        assert_eq!(w.deferred_to.as_deref(), Some("dave"));
+        assert_eq!(w.until.as_deref(), Some("2026-12-22"));
+        assert_eq!(w.resurface_on_new_head, Some(false));
+        assert_eq!(w.until_head_changes, None);
+    }
+
+    #[test]
+    fn an_ignore_a_hold_and_an_unhide_carry_only_their_own_arguments_up() {
+        let w = QueueOp::Ignore {
+            repo: REPO.into(),
+            number: 5,
+            reason: "not mine".into(),
+            until: Some("2026-12-22".into()),
+            until_head_changes: Some(true),
+        }
+        .to_wire();
+        assert_eq!(w.op, PerriQueueVerb::Ignore);
+        assert_eq!(w.reason.as_deref(), Some("not mine"));
+        assert_eq!(w.until.as_deref(), Some("2026-12-22"));
+        assert_eq!(w.until_head_changes, Some(true));
+        assert_eq!((w.deferred_to, w.resurface_on_new_head), (None, None));
+
+        let w = QueueOp::Hold {
+            repo: REPO.into(),
+            number: 6,
+            reason: "parked".into(),
+            until: None,
+        }
+        .to_wire();
+        assert_eq!(w.op, PerriQueueVerb::Hold);
+        assert_eq!((w.number, w.reason.as_deref()), (6, Some("parked")));
+        assert_eq!(
+            (
+                w.deferred_to,
+                w.until,
+                w.resurface_on_new_head,
+                w.until_head_changes
+            ),
+            (None, None, None, None)
+        );
+
+        let w = QueueOp::Unhide {
+            repo: REPO.into(),
+            number: 7,
+        }
+        .to_wire();
+        assert_eq!(w.op, PerriQueueVerb::Unhide);
+        assert_eq!((w.repo.as_str(), w.number), (REPO, 7));
+        assert_eq!(w.reason, None);
+        assert_eq!(w.until, None);
+    }
+
+    // ── a work Mac: no manual states ─────────────────────────────────────────
+
+    #[test]
+    fn a_work_mac_refuses_every_op_and_every_history_read_and_asks_the_run_loop_nothing() {
+        let (handle, mut rx) = HiddenStoreHandle::channel_for("kobe", StoreMode::Off);
+        assert_eq!(handle.mode(), StoreMode::Off);
+        let actor = SetBy::operator("kobe");
+        tokio_test_block(async {
+            for op in [
+                hold(1, "parked"),
+                QueueOp::Unhide {
+                    repo: REPO.into(),
+                    number: 1,
+                },
+                QueueOp::Ignore {
+                    repo: REPO.into(),
+                    number: 1,
+                    reason: "no".into(),
+                    until: None,
+                    until_head_changes: None,
+                },
+            ] {
+                assert_eq!(
+                    handle.apply(op, actor.clone()).await,
+                    Err(QueueOpError::NotOnThisMac)
+                );
+            }
+            assert_eq!(
+                handle.history(REPO, 1).await,
+                Err(QueueOpError::NotOnThisMac)
+            );
+        });
+        assert!(rx.try_recv().is_none(), "nothing reached the run loop");
+        assert!(handle.snapshot().is_empty());
+        assert!(
+            handle.subscribe_sync().is_none(),
+            "a work Mac offers nothing"
+        );
+        // A set sent to a work Mac is ignored.
+        handle.deliver_sync(3, vec![entry(1)]);
+        assert!(rx.try_recv().is_none());
+    }
+
+    /// Run `fut` to completion on a throwaway runtime (for a plain `#[test]`).
+    fn tokio_test_block<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
+    // ── a personal satellite: writes go up ───────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_with_no_uplink_says_primary_unreachable_and_applies_nothing() {
+        let (handle, mut rx) = replica(None);
+        let actor = SetBy::operator("example-satellite");
+        assert_eq!(
+            handle.apply(hold(1, "parked"), actor).await,
+            Err(QueueOpError::PrimaryUnreachable)
+        );
+        assert_eq!(
+            handle.history(REPO, 1).await,
+            Err(QueueOpError::PrimaryUnreachable)
+        );
+        assert!(rx.try_recv().is_none(), "nothing reached the run loop");
+        assert!(handle.snapshot().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_with_an_uplink_that_refuses_the_frame_says_primary_unreachable_at_once() {
+        let link = FakeLink::new(false);
+        let (handle, _rx) = replica(Some(&link));
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            handle.apply(hold(1, "parked"), SetBy::operator("x")).await,
+            Err(QueueOpError::PrimaryUnreachable)
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "no wait for a send that failed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_write_goes_up_as_given_and_the_primarys_ok_is_the_answer_with_nothing_applied_here(
+    ) {
+        let link = FakeLink::new(true);
+        let (handle, mut rx) = replica(Some(&link));
+        let actor = SetBy::perri("focus-7");
+        let write = handle.apply(hold(102, "parked"), actor.clone());
+        let primary = async {
+            let id = link.id_of_request(1).await;
+            handle
+                .replica_link()
+                .answer(&id, ok_write(7, QueueGroup::Held));
+        };
+        let (applied, ()) = tokio::join!(write, primary);
+        assert_eq!(
+            applied,
+            Ok(Applied {
+                row_group: QueueGroup::Held,
+                revision: 7,
+                changed: true
+            })
+        );
+        let sent = link.sent.lock().unwrap();
+        match &sent[0] {
+            ReplicaRequest::Write {
+                request_id,
+                op,
+                actor: sent,
+            } => {
+                assert!(!request_id.is_empty());
+                assert_eq!(*op, hold(102, "parked"));
+                assert_eq!(sent.kind, SetByKind::Perri);
+                assert_eq!(sent.label, "focus-7");
+                assert_eq!(sent.via, None, "the primary says which satellite");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_none(),
+            "the replica applied nothing itself"
+        );
+        assert!(
+            handle.snapshot().is_empty(),
+            "the set changes when the primary sends it, not when it says ok"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_primarys_refusal_of_a_write_comes_back_as_that_refusal() {
+        for (word, want) in [
+            ("not_found", QueueOpError::NotFound),
+            ("no_effect_on_checks", QueueOpError::NoEffectOnChecks),
+            ("head_unknown", QueueOpError::HeadUnknown),
+            ("not_saved", QueueOpError::NotSaved),
+            ("not_on_this_mac", QueueOpError::NotOnThisMac),
+            ("perri_off", QueueOpError::PerriOff),
+        ] {
+            let link = FakeLink::new(true);
+            let (handle, _rx) = replica(Some(&link));
+            let write = handle.apply(hold(1, "parked"), SetBy::operator("x"));
+            let primary = async {
+                let id = link.id_of_request(1).await;
+                handle.replica_link().answer(&id, write_answer(word));
+            };
+            let (got, ()) = tokio::join!(write, primary);
+            assert_eq!(got, Err(want), "{word}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_not_ok_and_not_a_known_word_is_a_refusal_not_a_success() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        let write = handle.apply(hold(1, "parked"), SetBy::operator("x"));
+        let primary = async {
+            let id = link.id_of_request(1).await;
+            handle.replica_link().answer(&id, write_answer("OK"));
+        };
+        let (got, ()) = tokio::join!(write, primary);
+        assert_eq!(got.unwrap_err().code(), "invalid_args");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_history_read_goes_up_and_returns_the_primarys_entries() {
+        use crate::data::perri_curation::audit::AuditEvent;
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        let read = handle.history(REPO, 102);
+        let primary = async {
+            let id = link.id_of_request(1).await;
+            let line = AuditEntry::about(
+                "2026-12-15T08:00:00Z".parse().unwrap(),
+                AuditEvent::Set,
+                &entry(102),
+            );
+            handle.replica_link().answer(
+                &id,
+                ReplicaAnswer::History {
+                    outcome: "ok".into(),
+                    entries: vec![line],
+                },
+            );
+        };
+        let (entries, ()) = tokio::join!(read, primary);
+        let entries = entries.expect("the primary's history");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].number, 102);
+        let sent = link.sent.lock().unwrap();
+        match &sent[0] {
+            ReplicaRequest::History { repo, number, .. } => {
+                assert_eq!((repo.as_str(), *number), (REPO, 102));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_history_read_with_a_bad_pr_reference_is_refused_before_anything_goes_up() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        let err = handle.history("not a repo", 0).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_args");
+        assert!(link.sent.lock().unwrap().is_empty());
+    }
+
+    // ── the five-second wait ─────────────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_the_primary_never_answers_fails_at_five_seconds_and_not_before() {
+        assert_eq!(REPLICA_TIMEOUT, Duration::from_secs(5));
+        let link = FakeLink::new(true);
+        let (handle, mut rx) = replica(Some(&link));
+        let h = handle.clone();
+        let started = tokio::time::Instant::now();
+        let waiting =
+            tokio::spawn(async move { h.apply(hold(1, "parked"), SetBy::operator("x")).await });
+        link.id_of_request(1).await;
+
+        tokio::time::advance(Duration::from_millis(4999)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "still waiting at 4.999 s");
+
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let result = waiting.await.unwrap();
+        assert_eq!(result, Err(QueueOpError::PrimaryUnreachable));
+        assert!(started.elapsed() >= REPLICA_TIMEOUT);
+        assert!(rx.try_recv().is_none() && handle.snapshot().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_history_read_the_primary_never_answers_also_fails_at_five_seconds() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        let started = tokio::time::Instant::now();
+        let got = handle.history(REPO, 1).await;
+        assert_eq!(got, Err(QueueOpError::PrimaryUnreachable));
+        assert_eq!(started.elapsed(), REPLICA_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_comes_after_the_timeout_neither_panics_nor_answers_a_later_request() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        assert_eq!(
+            handle.apply(hold(1, "first"), SetBy::operator("x")).await,
+            Err(QueueOpError::PrimaryUnreachable)
+        );
+        let late_id = link.id_of_request(1).await;
+
+        // A second request; the first one's late answer must not complete it.
+        let second = handle.apply(hold(2, "second"), SetBy::operator("x"));
+        let primary = async {
+            let id = link.id_of_request(2).await;
+            assert_ne!(id, late_id, "each request has its own id");
+            handle
+                .replica_link()
+                .answer(&late_id, ok_write(99, QueueGroup::Held));
+            handle
+                .replica_link()
+                .answer("h-nobody-asked", ok_write(98, QueueGroup::Held));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            handle
+                .replica_link()
+                .answer(&id, ok_write(8, QueueGroup::Deferred));
+        };
+        let (got, ()) = tokio::join!(second, primary);
+        assert_eq!(
+            got,
+            Ok(Applied {
+                row_group: QueueGroup::Deferred,
+                revision: 8,
+                changed: true
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_the_uplink_drops_every_waiting_request_fails_at_once() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        let (a, b) = (handle.clone(), handle.clone());
+        let started = tokio::time::Instant::now();
+        let write =
+            tokio::spawn(async move { a.apply(hold(1, "parked"), SetBy::operator("x")).await });
+        let read = tokio::spawn(async move { b.history(REPO, 1).await });
+        link.id_of_request(2).await;
+
+        handle.replica_link().link_down();
+
+        assert_eq!(write.await.unwrap(), Err(QueueOpError::PrimaryUnreachable));
+        assert_eq!(read.await.unwrap(), Err(QueueOpError::PrimaryUnreachable));
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "failed when the link dropped, not at the timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_link_that_dropped_does_not_fail_the_next_request_that_goes_up() {
+        let link = FakeLink::new(true);
+        let (handle, _rx) = replica(Some(&link));
+        handle.replica_link().link_down();
+        let write = handle.apply(hold(1, "parked"), SetBy::operator("x"));
+        let primary = async {
+            let id = link.id_of_request(1).await;
+            handle
+                .replica_link()
+                .answer(&id, ok_write(2, QueueGroup::Held));
+        };
+        let (got, ()) = tokio::join!(write, primary);
+        assert_eq!(got.unwrap().revision, 2);
+    }
+
+    // ── the set a primary offers, and what a replica does with one ───────────
+
+    #[test]
+    fn only_a_home_handle_offers_a_set_and_only_a_replica_takes_one() {
+        for (mode, offers, takes) in [
+            (StoreMode::Home, true, false),
+            (StoreMode::Replica, false, true),
+            (StoreMode::Off, false, false),
+        ] {
+            let (handle, mut rx) = HiddenStoreHandle::channel_for("x", mode);
+            assert_eq!(handle.subscribe_sync().is_some(), offers, "{mode:?}");
+            handle.deliver_sync(4, vec![entry(1)]);
+            match rx.try_recv() {
+                Some(Command::Sync {
+                    store_revision,
+                    entries,
+                }) => {
+                    assert!(takes, "{mode:?} took a set");
+                    assert_eq!((store_revision, entries.len()), (4, 1));
+                }
+                None => assert!(!takes, "{mode:?} ignored a set it should take"),
+                Some(_) => panic!("{mode:?}: a command that is not a sync"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_home_handle_offers_the_set_once_per_change_and_nothing_when_it_is_the_same() {
+        let (handle, rx) = HiddenStoreHandle::channel("example-primary");
+        let mut offer = handle.subscribe_sync().expect("a home handle offers a set");
+        let mut store = HiddenStore::in_memory();
+
+        // Nothing has changed since the handle was made.
+        rx.publish(&store);
+        assert!(!offer.has_changed().unwrap());
+
+        store.put(entry(1));
+        rx.publish(&store);
+        assert!(offer.has_changed().unwrap());
+        let seen = offer.borrow_and_update().clone();
+        assert_eq!(seen.store_revision, store.store_revision());
+        assert_eq!(seen.entries.len(), 1);
+        assert_eq!(handle.snapshot().len(), 1);
+
+        // The same set again is not a change.
+        rx.publish(&store);
+        assert!(!offer.has_changed().unwrap());
+
+        // A second PR, and the counter moved with it.
+        store.put(entry(2));
+        rx.publish(&store);
+        assert!(offer.has_changed().unwrap());
+        let seen2 = offer.borrow_and_update().clone();
+        assert!(seen2.store_revision > seen.store_revision);
+        assert_eq!(seen2.entries.len(), 2);
+    }
+
+    #[test]
+    fn a_replica_and_a_work_mac_publish_their_snapshot_and_offer_nothing() {
+        for mode in [StoreMode::Replica, StoreMode::Off] {
+            let (handle, rx) = HiddenStoreHandle::channel_for("x", mode);
+            let mut store = HiddenStore::in_memory();
+            store.put(entry(1));
+            rx.publish(&store);
+            assert_eq!(handle.snapshot().len(), 1, "{mode:?}");
+            assert!(handle.subscribe_sync().is_none(), "{mode:?}");
+        }
+    }
+
+    // ── what each mode keeps on disk ─────────────────────────────────────────
+
+    #[test]
+    fn a_replica_keeps_only_its_import_marker_and_never_touches_a_holds_file() {
+        use crate::data::perri_curation::clock::SystemClock;
+        use crate::data::perri_curation::store::{HOLDS_FILE, IMPORT_MARKER_FILE};
+        let dir = tempfile::tempdir().unwrap();
+        // A holds file left by an earlier life as a primary.
+        let mut home = ManualStates::load(dir.path(), Arc::new(SystemClock::new()));
+        home.store.put(entry(1));
+        let holds = dir.path().join(HOLDS_FILE);
+        let holds_before = std::fs::read(&holds).unwrap();
+
+        let mut mirror =
+            ManualStates::for_mode(StoreMode::Replica, dir.path(), Arc::new(SystemClock::new()));
+        assert_eq!(mirror.mode, StoreMode::Replica);
+        assert!(
+            mirror.store.entries().is_empty(),
+            "the primary's set is not read from disk"
+        );
+        assert!(!mirror.store.mirror_received());
+
+        mirror.store.replace_mirror(vec![entry(7), entry(8)], 41);
+        assert!(mirror.store.mirror_received());
+        assert_eq!(mirror.store.store_revision(), 41);
+        assert_eq!(mirror.store.entries().len(), 2);
+        assert_eq!(
+            std::fs::read(&holds).unwrap(),
+            holds_before,
+            "the holds file is untouched"
+        );
+
+        // The marker is the one thing it writes, and it survives a restart.
+        assert!(mirror.store.import_done().is_none());
+        assert!(mirror
+            .store
+            .mark_import_done("2026-12-15T09:00:00Z".parse().unwrap(), 2));
+        assert!(dir.path().join(IMPORT_MARKER_FILE).exists());
+        let again =
+            ManualStates::for_mode(StoreMode::Replica, dir.path(), Arc::new(SystemClock::new()));
+        assert_eq!(again.store.import_done().unwrap().imported, 2);
+        assert_eq!(std::fs::read(&holds).unwrap(), holds_before);
+    }
+
+    #[test]
+    fn a_work_mac_keeps_nothing_on_disk() {
+        use crate::data::perri_curation::clock::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let off = ManualStates::for_mode(StoreMode::Off, dir.path(), Arc::new(SystemClock::new()));
+        assert_eq!(off.mode, StoreMode::Off);
+        assert!(off.store.entries().is_empty());
+        assert!(off.store.import_done().is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_home_mac_loads_its_states_from_disk_as_before() {
+        use crate::data::perri_curation::clock::SystemClock;
+        let dir = tempfile::tempdir().unwrap();
+        let mut first =
+            ManualStates::for_mode(StoreMode::Home, dir.path(), Arc::new(SystemClock::new()));
+        assert_eq!(first.mode, StoreMode::Home);
+        first.store.put(entry(1));
+        let second =
+            ManualStates::for_mode(StoreMode::Home, dir.path(), Arc::new(SystemClock::new()));
+        assert_eq!(second.store.entries().len(), 1);
+        assert_eq!(second.store.store_revision(), first.store.store_revision());
+    }
+}

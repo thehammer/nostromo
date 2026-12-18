@@ -196,9 +196,12 @@ pub async fn run(
     out
 }
 
+/// `(repo, number, head, reason)` of one line to import.
+type ImportLine = (String, u64, String, String);
+
 /// The lines worth importing, the count that did not parse, and the count past
 /// the limit.
-fn parse_lines(text: &str) -> (Vec<(String, u64, String, String)>, u32, u32) {
+fn parse_lines(text: &str) -> (Vec<ImportLine>, u32, u32) {
     let (mut malformed, mut over_limit) = (0, 0);
     let mut lines = Vec::new();
     for (i, raw) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {

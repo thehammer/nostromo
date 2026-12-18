@@ -1,0 +1,29 @@
+{
+  "type": "perri_hidden_history_resp",
+  "request_id": "h2",
+  "entries": [
+    {
+      "ts": "2026-12-15T08:00:00Z",
+      "repo": "example-org/app",
+      "number": 102,
+      "event": "set",
+      "state": "deferred",
+      "reason_code": "deferred",
+      "reason": "waiting on the schema review",
+      "deferred_to": "dave",
+      "set_by": {
+        "kind": "operator",
+        "label": "test-mac",
+        "via": "example-satellite"
+      },
+      "head_sha": "sha-102",
+      "resurface_on": [
+        "new_head",
+        "until"
+      ],
+      "cause": null,
+      "count": null
+    }
+  ],
+  "outcome": "ok"
+}

@@ -1,0 +1,15 @@
+{
+  "type": "perri_hidden_write",
+  "request_id": "h1",
+  "op": "defer",
+  "repo": "example-org/app",
+  "number": 102,
+  "reason": "waiting on the schema review",
+  "deferred_to": "dave",
+  "until": "2026-12-22",
+  "resurface_on_new_head": true,
+  "actor": {
+    "kind": "operator",
+    "label": "example-satellite"
+  }
+}
