@@ -8,14 +8,31 @@
       "class": "staging",
       "access": "read",
       "host_class": "portal database",
-      "ttl_secs": 3600
+      "ttl_secs": 3600,
+      "read_only_db_user": true,
+      "change": "unchanged"
+    },
+    {
+      "id": "staging-portal-write",
+      "class": "staging",
+      "access": "write",
+      "host_class": "portal database",
+      "ttl_secs": 1800,
+      "read_only_db_user": false,
+      "change": "changed",
+      "changed": [
+        "read_only_db_user",
+        "target"
+      ]
     },
     {
       "id": "production-portal-read",
       "class": "production",
       "access": "read",
       "host_class": "portal database",
-      "ttl_secs": 900
+      "ttl_secs": 900,
+      "read_only_db_user": true,
+      "change": "added"
     }
   ],
   "launchers": [
@@ -25,7 +42,27 @@
         "staging-portal-read",
         "production-portal-read"
       ],
-      "hash_changed": true
+      "hash_changed": true,
+      "change": "changed",
+      "changed": [
+        "tunnels"
+      ]
     }
+  ],
+  "current": "loaded",
+  "removed_tunnels": [
+    {
+      "id": "staging-reports-read",
+      "class": "staging",
+      "access": "read",
+      "host_class": "reports database",
+      "ttl_secs": 7200,
+      "read_only_db_user": true,
+      "change": "removed"
+    }
+  ],
+  "watcher": "observe",
+  "settings_changed": [
+    "watcher"
   ]
 }

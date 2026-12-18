@@ -1,0 +1,37 @@
+{
+  "type": "env_policy_preview",
+  "preview_id": "0c9d2f64-51b7-4e0a-b3a8-7d1e6f4a2c95",
+  "state": "loaded",
+  "tunnels": [
+    {
+      "id": "staging-portal-read",
+      "class": "staging",
+      "access": "read",
+      "host_class": "portal database",
+      "ttl_secs": 3600,
+      "read_only_db_user": true,
+      "change": "added"
+    },
+    {
+      "id": "production-portal-read",
+      "class": "production",
+      "access": "read",
+      "host_class": "portal database",
+      "ttl_secs": 900,
+      "read_only_db_user": true,
+      "change": "added"
+    }
+  ],
+  "launchers": [
+    {
+      "name": "staging-db",
+      "tunnels": [
+        "staging-portal-read"
+      ],
+      "hash_changed": true,
+      "change": "added"
+    }
+  ],
+  "current": "absent",
+  "watcher": "enforce"
+}

@@ -138,7 +138,85 @@ The prompt (`env_tunnel_confirm_request`) goes only to verified operator-app con
 declared the `env_tunnel_confirm` capability. It shows the tunnel id, class, access, the
 `host_class` label, the launcher's name, the TTL and the agent session the daemon found in the
 asker's ancestry (`focus_tag`; never something the asker says). Only an answer from such a
-connection counts. Until the Mac app declares the capability (G3), every prompt ends `no_operator`.
+connection counts. The Mac app declares the capability (a daemon that never sees it ends every prompt
+`no_operator`).
+
+### What the Mac app shows
+
+The Mac app has two sheets and a banner. Every string below is pinned by a test
+(`EnvAccessWordingTests`); `<...>` is a daemon field (or a focus name), shown as plain text on one line:
+control, format, default-ignorable and blank-looking characters (U+2800, U+3164, U+115F, U+1160, U+FFA0) are
+removed, every run of whitespace becomes one space, and the text is cut, with an ellipsis, at 60 characters
+or 120 Unicode scalars, whichever comes first.
+
+**The confirm sheet.** The title is "Open a production database connection?" or "Open a staging
+database connection?". The rows, in order:
+
+- "Environment: Production" or "Environment: Staging"
+- "Access: Read-only" or "Access: Read and write"
+- "Database: <host_class>"
+- "Launcher: <launcher>"
+- "Asked by: <the app's name for the focus>", or "Asked by: not a Nostromo session" when `focus_tag` is null.
+  An agent can choose its session's name, so the name sits in a bordered box of its own.
+- "Closes after: <N> minutes" (the TTL, rounded up to whole minutes)
+
+The footer reads "Nothing else is shown here on purpose: no command or query text." The buttons are
+"Open for <N> minutes" and "Deny". Deny is the default button and the Escape action; closing the sheet is
+a Deny. Every row's value is a single line that truncates and never wraps into the rows below. Open is
+off for the first second the sheet is on screen (and for a second after each time its window becomes
+key) and while its window is not the key window. Open is mouse-only: it never takes the keyboard focus and
+a key press never counts, so an agent that brings the app forward while you type elsewhere cannot turn
+your Tab and Space into an Open. A synthesized click does nothing, in the user's app and in a QA build
+started with `NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1` alike. An Accessibility press with no event counts
+only while VoiceOver is on: VoiceOver's own press (VO-Space) arrives that way. Production rows and the title use the app's warning
+tint. There is one sheet at a time: a second request while one is on screen is answered Deny, and so is
+any request the sheet cannot show truthfully (an unknown `class` or `access`, a missing field, a TTL of
+zero, no window to show it in). The sheet shows only the closed fields of `env_tunnel_confirm_request`;
+the wire has no command, query, path, host, account id or SSO URL, and the Swift types have no field for one.
+
+When the daemon resolves the request, the sheet closes and a one-line banner says how it ended:
+"Production database connection approved for <N> minutes", "Production database connection denied" or
+"Production database connection timed out (no answer in 2 minutes)" ("Staging" for a staging tunnel).
+
+**Environment Policy… (app menu).** A sheet with the state line, a preview and the recent notices.
+
+- State line: "Environment policy loaded: 3 tunnels, 2 launchers", or "Environment policy not loaded:
+  <reason in words>" (one wording for `absent` and for each rejection code). The daemon does not push
+  its policy state, so the line reads "Environment policy status unknown. Choose Check for Changes…"
+  until the app has asked.
+- "Check for Changes…" sends `env_policy_reload_preview`. The preview shows what loading the file
+  changes against the policy the daemon holds. Each tunnel line is "<id> · <Environment> · <Access> ·
+  <label> · <N minutes> · opens without asking" (a staging read through a read-only user) or "… · asks each
+  time"; each launcher line is "<name> · can open: <id>, <id>". Under it a change line: "Added", "Removed"
+  or "Changed: <aspects>", the aspects in words ("environment", "access", "read-only user", "where it
+  connects", "time limit", "which launchers can open it", "label"; for a launcher "script" and "tunnels it
+  can open"). Never what it connects to: no host, account or role. Added and changed entries come first
+  (with changed settings: "Changed: watcher", "Changed: forbidden roles", "Changed: local port range"), then
+  "Removed", then "Unchanged: <N> entries", collapsed. "Watcher: stops AWS sessions an agent starts outside
+  Nostromo" or "Watcher: only reports AWS sessions started outside Nostromo, never stops them".
+- Changes that move or loosen a tunnel carry a warning in plain words: "This changes where a production
+  tunnel connects." (or "staging write tunnel", "staging tunnel"), "This makes a tunnel production.",
+  "This changes a production tunnel to staging.", "This lets a staging tunnel write.", "This lets a staging
+  tunnel open without asking.", "This changes the read-only user of a production tunnel." (or "staging write
+  tunnel"), "This lets AWS sessions an agent starts outside Nostromo keep running.", "This changes which
+  roles no tunnel may use."
+- With no policy loaded the preview says "No policy is loaded now, so everything below is new." A label
+  with anything outside printable ASCII is marked " (unusual characters)" (the daemon's schema allows
+  only ASCII letters, digits, spaces and hyphens in labels, so any change to a label, lookalike or not,
+  is shown as "Changed: label"). A daemon too old to send change marks gets "This daemon can't say what
+  changed. Below is everything in the file, not just the changes." above the whole file.
+- The lists scroll; "Load" and "Keep Current" stay below them, always on screen. "Load" sends
+  `env_policy_reload_confirm` (a person's click only, never synthetic input, even in a QA build). "Keep
+  Current" is the default button and drops the preview.
+  The result is a line under the state; a `preview_stale` refusal reads "The file changed since this
+  preview. Check again."
+- "Recent" lists the watcher's last 20 notices (kept in memory).
+
+**Watcher notice.** When the process watcher (G2w) stops an AWS session an agent started outside Nostromo, the
+app shows a banner, "Stopped an AWS session an agent started outside Nostromo (<focus name>)"; one the watcher
+only saw reads "An AWS session started outside Nostromo" (never a focus). Each is added to "Recent". The app
+decodes `env_tunnel_unsanctioned` (`kind`, `focus_tag`, `action`); an `action` other than `killed` is worded as
+"seen", so a banner never says a session was stopped unless the daemon said so.
 
 ## Limits and TTLs
 
@@ -175,8 +253,24 @@ then still hold exactly what the daemon wrote, or the tunnel is refused (`tunnel
 ## Reloading
 
 The operator app asks for a preview (`env_policy_reload_preview`): the daemon validates the file as
-at start and answers with closed facts only (tunnel ids, classes, access, labels, TTLs, launcher
-names and whether each launcher's pin changed), never account ids, hosts, paths or URLs. Confirming
+at start and answers with closed facts only (tunnel ids, classes, access, labels, TTLs, whether the
+database user is read-only, launcher names, the tunnel ids each launcher may open and whether each
+launcher's pin changed), never account ids, roles, hosts, paths or URLs. It also says what loading the
+file changes against the policy it holds (`policy::diff`), additively on the same frame:
+
+- `current`: the state the daemon holds now (`loaded`, `absent`, `rejected`), the baseline. A daemon
+  that sends change marks always sends it.
+- Per tunnel and launcher, `change`: `added`, `changed` or `unchanged` (entries are matched by tunnel
+  id and launcher name, so reordering, whitespace and comments change nothing); for `changed`,
+  `changed` lists the aspects: for a tunnel `class`, `access`, `read_only_db_user`, `target` (any of the
+  SSO start URL, region and session, account, role, region, bastion, database host or port), `ttl` (the
+  effective TTL), `launcher_set` (which launchers may ask for it), `label`; for a launcher `script` (its
+  path or pin) and `tunnels` (the set it may ask for).
+- `removed_tunnels` and `removed_launchers`: the loaded entries the file no longer has (`change:
+  removed`). With no file that can be loaded, every loaded entry is removed.
+- `watcher` (the file's setting) and `settings_changed` (`watcher`, `forbidden_roles`, `ports`).
+
+With no policy loaded every entry is `added`. Confirming
 (`env_policy_reload_confirm`) works only from the same connection, within 120 s, with the file
 unchanged since the preview (else `preview_unknown`, `preview_expired` or `preview_stale`). Open
 tunnels keep running to their own expiry unless their entry changed or vanished; those close with

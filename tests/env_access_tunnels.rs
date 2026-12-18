@@ -59,9 +59,11 @@ fn fixed_now() -> DateTime<Utc> {
 }
 
 /// Strings that must never reach the audit log, a preview or a prompt.
-const SECRETS: [&str; 9] = [
+const SECRETS: [&str; 11] = [
     "000000000000",
     "000000000001",
+    "000000000002",
+    "db-new.example.internal",
     "i-00000000000000000",
     "i-00000000000000001",
     "db.example.internal",
@@ -230,6 +232,14 @@ struct Spec {
     omit: Vec<&'static str>,
     ttl: Vec<(&'static str, u64)>,
     pin: Option<String>,
+    /// Tunnel ids whose `read_only_db_user` is flipped from the standard value.
+    flip_read_only: Vec<&'static str>,
+    /// Tunnel ids repointed at another account and another host.
+    repoint: Vec<&'static str>,
+    /// Tunnel ids the launcher is granted on top of the standard ones.
+    grant: Vec<&'static str>,
+    /// `watcher = "..."` (default `enforce`).
+    watcher: Option<&'static str>,
 }
 
 fn hex_sha256(bytes: &[u8]) -> String {
@@ -240,8 +250,9 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn policy_text(launcher: &Path, real_pin: &str, ports: (u32, u32), spec: &Spec) -> String {
-    let mut text = String::from(
-        "version = 1\nforbidden_roles = [\"example-admin-role\"]\nwatcher = \"enforce\"\n",
+    let mut text = format!(
+        "version = 1\nforbidden_roles = [\"example-admin-role\"]\nwatcher = \"{}\"\n",
+        spec.watcher.unwrap_or("enforce")
     );
     let mut launcher_ids = Vec::new();
     for (id, class, access, ro, host_class, ttl) in TUNNELS {
@@ -254,7 +265,19 @@ fn policy_text(launcher: &Path, real_pin: &str, ports: (u32, u32), spec: &Spec) 
             .find(|(i, _)| *i == id)
             .map(|(_, t)| *t)
             .or(ttl);
-        let (role, account, target, host) = if class == "staging" {
+        let ro = if spec.flip_read_only.contains(&id) {
+            !ro
+        } else {
+            ro
+        };
+        let (role, account, target, host) = if spec.repoint.contains(&id) {
+            (
+                "example-readonly",
+                "000000000002",
+                "i-00000000000000000",
+                "db-new.example.internal",
+            )
+        } else if class == "staging" {
             (
                 "example-readonly",
                 "000000000000",
@@ -289,7 +312,7 @@ remote_host = "{host}"
 remote_port = 3306
 {ttl}"#
         ));
-        if id != RESTRICTED {
+        if id != RESTRICTED || spec.grant.contains(&id) {
             launcher_ids.push(format!("\"{id}\""));
         }
     }
@@ -1861,6 +1884,325 @@ async fn a_preview_says_which_launcher_pins_changed_and_changes_nothing_by_itsel
     assert_eq!(fx.broker.policy_state(), before, "a preview loads nothing");
 }
 
+// What a preview says CHANGED (not merely what the file holds): every entry is
+// marked against the policy the daemon holds now, so an edit that only moves a
+// launcher's grants, a read-only attestation, a target or the watcher cannot
+// read the same as no edit at all.
+
+fn preview_json(fx: &Fx) -> Value {
+    j(&fx
+        .broker
+        .preview(PeerTrust::OperatorApp, "c1")
+        .expect("a preview"))
+}
+
+fn entry<'a>(v: &'a Value, list: &str, key: &str, id: &str) -> &'a Value {
+    v[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no `{list}` array in {v}"))
+        .iter()
+        .find(|e| e[key] == id)
+        .unwrap_or_else(|| panic!("no {id} in `{list}` of {v}"))
+}
+
+fn tunnel<'a>(v: &'a Value, id: &str) -> &'a Value {
+    entry(v, "tunnels", "id", id)
+}
+
+fn launcher<'a>(v: &'a Value, name: &str) -> &'a Value {
+    entry(v, "launchers", "name", name)
+}
+
+/// The names in an entry's `changed` array (empty when the key is absent).
+fn marks(e: &Value) -> Vec<String> {
+    e.get("changed")
+        .map(|c| {
+            c.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Nothing but closed facts: no account, host, role, bastion, URL or path.
+fn assert_frame_is_closed(fx: &Fx, v: &Value) {
+    let text = v.to_string();
+    let mut never: Vec<String> = SECRETS.iter().map(|s| (*s).to_owned()).collect();
+    never.push(fx.launcher.display().to_string());
+    never.push(fx.policy_path.display().to_string());
+    never.push(fx.dir.path().display().to_string());
+    never.push("awsapps".into());
+    for secret in never {
+        assert!(
+            !text.contains(&secret),
+            "the preview leaks {secret}:\n{text}"
+        );
+    }
+}
+
+fn assert_unchanged_but(v: &Value, changed_tunnels: &[&str], changed_launchers: &[&str]) {
+    for t in v["tunnels"].as_array().unwrap() {
+        let id = t["id"].as_str().unwrap();
+        if !changed_tunnels.contains(&id) {
+            assert_eq!(t["change"], "unchanged", "{id} in {v}");
+            assert!(t.get("changed").is_none(), "{id} in {v}");
+        }
+    }
+    for l in v["launchers"].as_array().unwrap() {
+        let name = l["name"].as_str().unwrap();
+        if !changed_launchers.contains(&name) {
+            assert_eq!(l["change"], "unchanged", "{name} in {v}");
+            assert!(l.get("changed").is_none(), "{name} in {v}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_preview_of_a_file_that_was_only_rewritten_marks_everything_unchanged() {
+    let fx = Fx::new("ok");
+    let text = fx.spec_text(&Spec::default());
+    // Comments and blank lines only.
+    fx.write_policy(&format!(
+        "# reviewed\n\n{}\n\n# end\n",
+        text.replace('\n', "\n\n")
+    ));
+    let v = preview_json(&fx);
+    assert_eq!(v["state"], "loaded");
+    assert_eq!(v["current"], "loaded", "the daemon holds a policy now");
+    assert_eq!(v["tunnels"].as_array().unwrap().len(), 6);
+    assert_unchanged_but(&v, &[], &[]);
+    for key in ["removed_tunnels", "removed_launchers", "settings_changed"] {
+        assert!(v.get(key).is_none(), "{key} is absent when empty: {v}");
+    }
+    assert_eq!(v["watcher"], "enforce");
+    // Every entry says whether it attests a read-only database user.
+    assert_eq!(tunnel(&v, "staging-portal-read")["read_only_db_user"], true);
+    assert_eq!(
+        tunnel(&v, "staging-portal-write")["read_only_db_user"],
+        false
+    );
+    assert_eq!(launcher(&v, "staging-db")["hash_changed"], false);
+    assert_frame_is_closed(&fx, &v);
+}
+
+#[tokio::test]
+async fn a_preview_shows_a_launcher_granted_another_tunnel_on_both_the_launcher_and_the_tunnel() {
+    let fx = Fx::new("ok");
+    fx.write_spec(&Spec {
+        grant: vec![RESTRICTED],
+        ..Spec::default()
+    });
+    let v = preview_json(&fx);
+    let l = launcher(&v, "staging-db");
+    assert_eq!(l["change"], "changed");
+    assert_eq!(marks(l), ["tunnels"]);
+    assert_eq!(l["hash_changed"], false, "the script is the same");
+    assert_eq!(
+        l["tunnels"].as_array().unwrap().len(),
+        6,
+        "the ids it can open are listed"
+    );
+    let t = tunnel(&v, RESTRICTED);
+    assert_eq!(t["change"], "changed");
+    assert_eq!(marks(t), ["launcher_set"]);
+    assert_unchanged_but(&v, &[RESTRICTED], &["staging-db"]);
+    assert!(v.get("settings_changed").is_none());
+    assert_frame_is_closed(&fx, &v);
+}
+
+#[tokio::test]
+async fn a_preview_shows_a_flipped_read_only_user_attestation_on_that_tunnel_only() {
+    let fx = Fx::new("ok");
+    fx.write_spec(&Spec {
+        flip_read_only: vec!["staging-portal-read"],
+        ..Spec::default()
+    });
+    let v = preview_json(&fx);
+    let t = tunnel(&v, "staging-portal-read");
+    assert_eq!(t["change"], "changed");
+    assert_eq!(marks(t), ["read_only_db_user"]);
+    assert_eq!(t["read_only_db_user"], false, "the candidate's value");
+    assert_unchanged_but(&v, &["staging-portal-read"], &[]);
+    assert!(v.get("settings_changed").is_none());
+}
+
+#[tokio::test]
+async fn a_preview_shows_a_repointed_tunnel_as_changed_without_saying_where_it_points() {
+    let fx = Fx::new("ok");
+    fx.write_spec(&Spec {
+        repoint: vec!["staging-portal-read"],
+        ..Spec::default()
+    });
+    let v = preview_json(&fx);
+    let t = tunnel(&v, "staging-portal-read");
+    assert_eq!(t["change"], "changed");
+    assert_eq!(marks(t), ["target"]);
+    assert_unchanged_but(&v, &["staging-portal-read"], &[]);
+    // The new account and host are exactly what must not be shown.
+    assert_frame_is_closed(&fx, &v);
+    let text = v.to_string();
+    assert!(!text.contains("000000000002") && !text.contains("db-new.example.internal"));
+}
+
+#[tokio::test]
+async fn a_preview_shows_a_watcher_set_to_observe_as_a_setting_change_with_the_new_mode() {
+    let fx = Fx::new("ok");
+    fx.write_spec(&Spec {
+        watcher: Some("observe"),
+        ..Spec::default()
+    });
+    let v = preview_json(&fx);
+    assert_eq!(v["watcher"], "observe");
+    assert_eq!(v["settings_changed"], json!(["watcher"]));
+    assert_unchanged_but(&v, &[], &[]);
+    for key in ["removed_tunnels", "removed_launchers"] {
+        assert!(v.get(key).is_none(), "{key}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn a_preview_lists_an_omitted_tunnel_as_removed_with_its_old_closed_facts() {
+    let fx = Fx::new("ok");
+    fx.write_spec(&Spec {
+        omit: vec!["staging-reports-read"],
+        ..Spec::default()
+    });
+    let v = preview_json(&fx);
+    assert_eq!(v["tunnels"].as_array().unwrap().len(), 5);
+    assert!(v["tunnels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["id"] != "staging-reports-read"));
+    let removed = v["removed_tunnels"].as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["id"], "staging-reports-read");
+    assert_eq!(removed[0]["change"], "removed");
+    assert_eq!(removed[0]["class"], "staging");
+    assert_eq!(removed[0]["access"], "read");
+    assert_eq!(removed[0]["host_class"], "reports database");
+    assert_eq!(removed[0]["ttl_secs"], 7200);
+    assert_eq!(removed[0]["read_only_db_user"], true);
+    assert!(removed[0].get("changed").is_none());
+    // The launcher lost a tunnel.
+    let l = launcher(&v, "staging-db");
+    assert_eq!(l["change"], "changed");
+    assert_eq!(marks(l), ["tunnels"]);
+    assert_unchanged_but(&v, &[], &["staging-db"]);
+    assert_frame_is_closed(&fx, &v);
+}
+
+#[tokio::test]
+async fn a_preview_lists_a_launcher_dropped_from_the_file_as_removed() {
+    let fx = Fx::new("ok");
+    let text = fx.spec_text(&Spec::default());
+    let (head, rest) = text
+        .split_once("\n[[launcher]]")
+        .expect("a launcher section");
+    let (_, ports) = rest.split_once("\n[ports]").expect("a ports section");
+    fx.write_policy(&format!("{head}\n[ports]{ports}"));
+    let v = preview_json(&fx);
+    assert_eq!(v["state"], "loaded");
+    assert_eq!(v["launchers"], json!([]));
+    let removed = v["removed_launchers"].as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["name"], "staging-db");
+    assert_eq!(removed[0]["change"], "removed");
+    assert_eq!(removed[0]["hash_changed"], false);
+    assert_eq!(removed[0]["tunnels"].as_array().unwrap().len(), 5);
+    // No launcher lists them any more.
+    assert_eq!(marks(tunnel(&v, "staging-portal-read")), ["launcher_set"]);
+    assert_frame_is_closed(&fx, &v);
+}
+
+#[tokio::test]
+async fn a_preview_when_no_policy_is_loaded_marks_everything_added() {
+    let fx = Fx::build("ok", Policy::Absent, false);
+    fx.write_spec(&Spec::default());
+    let v = preview_json(&fx);
+    assert_eq!(v["state"], "loaded");
+    assert_eq!(v["current"], "absent");
+    assert_eq!(v["tunnels"].as_array().unwrap().len(), 6);
+    for t in v["tunnels"].as_array().unwrap() {
+        assert_eq!(t["change"], "added", "{t}");
+        assert!(t.get("changed").is_none(), "{t}");
+    }
+    assert_eq!(launcher(&v, "staging-db")["change"], "added");
+    assert_eq!(v["watcher"], "enforce");
+    for key in ["removed_tunnels", "removed_launchers", "settings_changed"] {
+        assert!(v.get(key).is_none(), "{key}: {v}");
+    }
+    assert_frame_is_closed(&fx, &v);
+}
+
+#[tokio::test]
+async fn a_preview_when_the_held_policy_was_rejected_says_so_and_marks_everything_added() {
+    let fx = Fx::new("ok");
+    fx.write_policy("not toml [");
+    let p = preview_json(&fx);
+    fx.broker
+        .confirm_reload(
+            PeerTrust::OperatorApp,
+            "c1",
+            p["preview_id"].as_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fx.broker.policy_state().code(), "rejected");
+
+    fx.write_spec(&Spec::default());
+    let v = preview_json(&fx);
+    assert_eq!(v["current"], "rejected");
+    assert!(v["tunnels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["change"] == "added"));
+}
+
+#[tokio::test]
+async fn a_preview_of_a_file_that_would_not_load_lists_every_held_entry_as_removed() {
+    let fx = Fx::new("ok");
+    for (what, candidate_state) in [("unparseable", "rejected"), ("deleted", "absent")] {
+        if what == "deleted" {
+            std::fs::remove_file(&fx.policy_path).unwrap();
+        } else {
+            fx.write_policy("not toml [");
+        }
+        let v = preview_json(&fx);
+        assert_eq!(v["state"], candidate_state, "{what}");
+        assert_eq!(
+            v["current"], "loaded",
+            "{what}: the daemon still holds a policy"
+        );
+        assert_eq!(v["tunnels"], json!([]), "{what}");
+        assert_eq!(v["launchers"], json!([]), "{what}");
+        assert_eq!(
+            v["removed_tunnels"].as_array().unwrap().len(),
+            6,
+            "{what}: everything it holds would go"
+        );
+        assert!(v["removed_tunnels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["change"] == "removed"));
+        assert_eq!(
+            v["removed_launchers"].as_array().unwrap().len(),
+            1,
+            "{what}"
+        );
+        assert!(
+            v.get("watcher").is_none(),
+            "{what}: no candidate, no watcher"
+        );
+        assert!(v.get("settings_changed").is_none(), "{what}");
+        assert_frame_is_closed(&fx, &v);
+    }
+}
+
 #[tokio::test]
 async fn confirming_a_preview_from_the_same_connection_loads_what_it_showed() {
     let fx = Fx::build("ok", Policy::Absent, false);
@@ -2406,6 +2748,9 @@ const PREVIEW_ID: &str = "0c9d2f64-51b7-4e0a-b3a8-7d1e6f4a2c95";
 /// Every new frame, built from the typed message: file name (without
 /// `.json`) and what serde produces for it.
 fn typed_frames() -> Vec<(&'static str, Value)> {
+    use nostromo::env_access::policy::{
+        EntryChange, LauncherAspect, PolicySetting, TunnelAspect, WatcherMode,
+    };
     use nostromo::env_access::{Access, EnvClass};
     use nostromo::ipc::protocol::{
         EnvPolicyPreviewLauncher, EnvPolicyPreviewTunnel, EnvTunnelListEntry,
@@ -2518,6 +2863,19 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                         access: Access::Read,
                         host_class: "portal database".into(),
                         ttl_secs: 3600,
+                        read_only_db_user: true,
+                        change: Some(EntryChange::Unchanged),
+                        changed: vec![],
+                    },
+                    EnvPolicyPreviewTunnel {
+                        id: "staging-portal-write".into(),
+                        class: EnvClass::Staging,
+                        access: Access::Write,
+                        host_class: "portal database".into(),
+                        ttl_secs: 1800,
+                        read_only_db_user: false,
+                        change: Some(EntryChange::Changed),
+                        changed: vec![TunnelAspect::ReadOnlyDbUser, TunnelAspect::Target],
                     },
                     EnvPolicyPreviewTunnel {
                         id: "production-portal-read".into(),
@@ -2525,6 +2883,9 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                         access: Access::Read,
                         host_class: "portal database".into(),
                         ttl_secs: 900,
+                        read_only_db_user: true,
+                        change: Some(EntryChange::Added),
+                        changed: vec![],
                     },
                 ],
                 launchers: vec![EnvPolicyPreviewLauncher {
@@ -2534,7 +2895,65 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                         "production-portal-read".into(),
                     ],
                     hash_changed: true,
+                    change: Some(EntryChange::Changed),
+                    changed: vec![LauncherAspect::Tunnels],
                 }],
+                current: Some("loaded".into()),
+                removed_tunnels: vec![EnvPolicyPreviewTunnel {
+                    id: "staging-reports-read".into(),
+                    class: EnvClass::Staging,
+                    access: Access::Read,
+                    host_class: "reports database".into(),
+                    ttl_secs: 7200,
+                    read_only_db_user: true,
+                    change: Some(EntryChange::Removed),
+                    changed: vec![],
+                }],
+                removed_launchers: vec![],
+                watcher: Some(WatcherMode::Observe),
+                settings_changed: vec![PolicySetting::Watcher],
+            }),
+        ),
+        (
+            "server-env-policy-preview-first-load",
+            server(ServerMsg::EnvPolicyPreview {
+                preview_id: PREVIEW_ID.into(),
+                state: "loaded".into(),
+                reason: None,
+                tunnels: vec![
+                    EnvPolicyPreviewTunnel {
+                        id: "staging-portal-read".into(),
+                        class: EnvClass::Staging,
+                        access: Access::Read,
+                        host_class: "portal database".into(),
+                        ttl_secs: 3600,
+                        read_only_db_user: true,
+                        change: Some(EntryChange::Added),
+                        changed: vec![],
+                    },
+                    EnvPolicyPreviewTunnel {
+                        id: "production-portal-read".into(),
+                        class: EnvClass::Production,
+                        access: Access::Read,
+                        host_class: "portal database".into(),
+                        ttl_secs: 900,
+                        read_only_db_user: true,
+                        change: Some(EntryChange::Added),
+                        changed: vec![],
+                    },
+                ],
+                launchers: vec![EnvPolicyPreviewLauncher {
+                    name: "staging-db".into(),
+                    tunnels: vec!["staging-portal-read".into()],
+                    hash_changed: true,
+                    change: Some(EntryChange::Added),
+                    changed: vec![],
+                }],
+                current: Some("absent".into()),
+                removed_tunnels: vec![],
+                removed_launchers: vec![],
+                watcher: Some(WatcherMode::Enforce),
+                settings_changed: vec![],
             }),
         ),
         (
@@ -2686,6 +3105,49 @@ fn optional_fields_that_are_absent_are_left_out_of_the_frame() {
         no_focus["focus_tag"].is_null(),
         "an unknown focus is an explicit null"
     );
+}
+
+#[test]
+fn a_first_load_preview_frame_leaves_out_every_empty_change_key() {
+    let frames = typed_frames();
+    let (_, v) = frames
+        .iter()
+        .find(|(name, _)| *name == "server-env-policy-preview-first-load")
+        .expect("a first-load preview golden frame");
+    assert_eq!(v["current"], "absent");
+    assert_eq!(v["watcher"], "enforce");
+    for key in ["removed_tunnels", "removed_launchers", "settings_changed"] {
+        assert!(v.get(key).is_none(), "{key} is left out when empty: {v}");
+    }
+    for t in v["tunnels"].as_array().unwrap() {
+        assert_eq!(t["change"], "added");
+        assert!(t.get("changed").is_none(), "{t}");
+        assert!(t["read_only_db_user"].is_boolean(), "always sent: {t}");
+    }
+    assert!(v["launchers"][0].get("changed").is_none());
+}
+
+#[test]
+fn a_preview_frame_from_a_daemon_that_predates_change_marks_still_parses() {
+    let old = json!({
+        "type": "env_policy_preview",
+        "preview_id": PREVIEW_ID,
+        "state": "loaded",
+        "tunnels": [{
+            "id": "staging-portal-read", "class": "staging", "access": "read",
+            "host_class": "portal database", "ttl_secs": 3600
+        }],
+        "launchers": [{
+            "name": "staging-db", "tunnels": ["staging-portal-read"], "hash_changed": false
+        }]
+    });
+    let msg: ServerMsg = serde_json::from_value(old).expect("an old frame parses");
+    let back = serde_json::to_value(&msg).unwrap();
+    assert!(
+        back.get("current").is_none(),
+        "no state code was claimed: {back}"
+    );
+    assert!(back["tunnels"][0].get("change").is_none());
 }
 
 #[test]

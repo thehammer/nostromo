@@ -242,6 +242,7 @@ _FIXTURE_READERS = {
     "background-activity": frozenset(("kit",)),
     "command_offers": frozenset(("mac",)),
     "device-admin": frozenset(("mac",)),
+    "env_access": frozenset(("mac",)),
     "fred": frozenset(("mac", "kit")),
     "focus_activity": frozenset(("kit",)),
     "hosts": frozenset(("mac", "kit")),
@@ -264,7 +265,6 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
     (
         "auth_failure",
         "ecs",
-        "env_access",
         "fake-aws",
         "focus_layout_clamped.json",
         "focus_layout_split.json",

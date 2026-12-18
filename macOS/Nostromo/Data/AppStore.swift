@@ -307,6 +307,16 @@ class AppStore: ObservableObject {
     /// `RemoteShellStore`.
     let remoteShellRequests = PassthroughSubject<RemoteShellConfirmRequest, Never>()
     let remoteShellResolutions = PassthroughSubject<RemoteShellResolved, Never>()
+    /// Environment access (G3): one event per `env_tunnel_confirm_request`, `env_tunnel_resolved` and
+    /// watcher notice, and one per lost connection. `TunnelConfirmPresenter` is the only subscriber; the
+    /// state (the pending request, the policy, the recent notices) lives in `EnvAccessStore`.
+    let envTunnelConfirmFrames = PassthroughSubject<EnvTunnelConfirmFrame, Never>()
+    let envTunnelResolutions = PassthroughSubject<EnvTunnelResolved, Never>()
+    let envTunnelNotices = PassthroughSubject<EnvTunnelNotice, Never>()
+    let envTunnelConnectionLost = PassthroughSubject<Void, Never>()
+    /// One-line banners for those events ("Production database connection approved for 15 minutes"), shown
+    /// by the window that is key.
+    let envAccessBanners = PassthroughSubject<EnvAccessBanner, Never>()
     /// Permission requests (AP2a): one event per `approval_request`, `approvals_snapshot`,
     /// `approval_resolved` and `approval_answer_refused` frame. Deliberately not `@Published`,
     /// like decisions: a request is an event, and `ApprovalStore` owns what it means.
@@ -803,6 +813,7 @@ class AppStore: ObservableObject {
             CommandOfferStore.shared.resendEnabled()
         }
         RemoteShellStore.shared.transport = { [client] in client.sendRemoteShell($0) }
+        EnvAccessStore.shared.transport = { [client] in client.sendEnvAccess($0) }
         RunCommandStore.shared.transport = { [client] in client.sendRunCommand($0) }
         RunCommandStore.shared.connectionChanged(client.connected.value)  // not connected until the first welcome
         // Command cards for offered commands read the daemon's offers, and send the operator's switch.
@@ -859,6 +870,8 @@ class AppStore: ObservableObject {
                 RunCommandStore.shared.connectionChanged(connected)
                 // Offers are memory only too: dropped with the connection, sent again after the next Subscribe.
                 CommandOfferStore.shared.connectionChanged(connected)
+                // The daemon forgets a pending tunnel request with its connection: so does the sheet.
+                if !connected { self?.envTunnelConnectionLost.send() }
                 if connected {
                     // What the New Remote Shell picker offers (read from the user's ECS data per request).
                     RemoteShellStore.shared.requestTargets()
@@ -2232,6 +2245,18 @@ class AppStore: ObservableObject {
             remoteShellRequests.send(request)
         case .remoteShellResolved(let resolved):
             remoteShellResolutions.send(resolved)
+
+        // Environment access (G3): `EnvAccessStore` keeps the policy; `TunnelConfirmPresenter` shows the sheet.
+        case .envTunnelConfirm(let frame):
+            envTunnelConfirmFrames.send(frame)
+        case .envTunnelResolved(let resolved):
+            envTunnelResolutions.send(resolved)
+        case .envTunnelUnsanctioned(let unsanctioned):
+            envTunnelNotices.send(unsanctioned.notice)
+        case .envPolicyPreview(let preview):
+            EnvAccessStore.shared.receive(preview: preview)
+        case .envPolicyState(let state):
+            EnvAccessStore.shared.receive(policyState: state)
 
         case .pong, .unknown:
             break

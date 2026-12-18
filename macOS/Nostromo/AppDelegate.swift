@@ -122,6 +122,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         // (see DecisionPresenter's header comment for why that matters).
         DecisionPresenter.shared.start()
         RemoteShellPresenter.shared.start()
+        TunnelConfirmPresenter.shared.start()
         // Opt-in QA control socket (NOSTROMO_APP_CONTROL=1 or the AppControlEnabled default).
         AppControlServer.shared.startIfEnabled(appDelegate: self)
         TranscriptDiagnostics.startStreamingIfRequested()
@@ -306,6 +307,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     private static let realBundleIdentifier = "com.hammer.nostromo"
 
     private var isQAInstance: Bool { Bundle.main.bundleIdentifier != Self.realBundleIdentifier }
+
+    /// Retained while the Environment Policy sheet is on screen.
+    private var presentedEnvPolicySheet: EnvPolicySheet?
 
     /// Retained while the New Remote Shell picker is on screen.
     private var presentedNewRemoteShellSheet: NewRemoteShellSheet?
@@ -578,6 +582,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
 
     /// App menu ▸ Devices…: no shortcut.
     @objc func showDevices(_ sender: Any?) { devicesWindow.present() }
+
+    /// App menu ▸ Environment Policy…: the policy state, the reload preview and Load, as a sheet. No shortcut.
+    /// A new sheet each time: the state it shows is the store's, so nothing is lost by closing it.
+    @objc func showEnvironmentPolicy(_ sender: Any?) {
+        guard presentedEnvPolicySheet == nil else { return }
+        let sheet = EnvPolicySheet()
+        presentedEnvPolicySheet = sheet
+        sheet.present { [weak self] in self?.presentedEnvPolicySheet = nil }
+    }
 
     /// Window ▸ Approvals: open the read-only Approvals log (AP5). No shortcut.
     @objc func showApprovalsLog(_ sender: Any?) {
