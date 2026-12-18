@@ -1020,7 +1020,6 @@ final class DynamicFocusView: NSView {
         case .describedInterface: return "describedInterface"
         case .prList:         return "prList"
         case .curatedPrList:  return "prList"
-        case .curatedPrList:  return "prList"
         case .loading:        return "loading"
         case .error:          return "error"
         case .code:           return "code"

@@ -49,6 +49,57 @@ final class PerriQueueActionSheetTests: XCTestCase {
         XCTAssertEqual(d.reason, "zerowidth and bidi", "format characters are refused as the daemon refuses them")
     }
 
+    // The daemon's limits, from `src/data/perri_curation/validate.rs` (`MAX_REASON_SCALARS`) and the
+    // hidden-character rule it applies (`is_hidden_char`, `src/approvals/device.rs`).
+    private let daemonMaxReasonScalars = 140
+
+    private func sent(_ raw: String) -> (reason: String, cleaned: Bool) {
+        var d = draft(.hold)
+        d.setReason(raw)
+        let msg = d.request(requestId: "r", repo: "o/r", number: 1, calendar: calendar, now: now)
+        return (msg.reason ?? "", d.reasonWasCleaned)
+    }
+
+    func testEachClassOfCharacterTheDaemonRefusesIsRemovedAndSaid() {
+        let cases: [(String, String)] = [
+            ("check \u{2714}\u{FE0F} done", "check \u{2714} done"),    // VS16 emoji
+            ("a\u{00A0}b", "ab"),                                        // NBSP
+            ("a\u{2003}b", "ab"),                                        // em space
+            ("a\u{3000}b", "ab"),                                        // ideographic space
+            ("co\u{00AD}op", "coop"),                                    // soft hyphen
+            ("a\u{E0041}b", "ab"),                                       // tag character
+            ("a\u{3164}b", "ab"),                                        // Hangul filler
+            ("a\u{2800}b", "ab"),                                        // blank braille
+        ]
+        for (raw, expected) in cases {
+            let out = sent(raw)
+            XCTAssertEqual(out.reason, expected, "\(raw.unicodeScalars.map { $0.value })")
+            XCTAssertTrue(out.cleaned)
+        }
+        XCTAssertEqual(PerriQueueActionDraft.cleanedNotice, "Some invisible or unusual characters were removed")
+    }
+
+    func testPlainTextIsNotMarkedCleaned() {
+        let out = sent("plain note, with punctuation")
+        XCTAssertEqual(out.reason, "plain note, with punctuation")
+        XCTAssertFalse(out.cleaned)
+    }
+
+    func testTheNoteIsCappedByUnicodeScalarsNotGraphemes() {
+        let over = sent(String(repeating: "a", count: daemonMaxReasonScalars + 1))
+        XCTAssertEqual(over.reason.unicodeScalars.count, daemonMaxReasonScalars)
+        XCTAssertFalse(over.cleaned)
+
+        // 140 graphemes of "e" + combining acute: 280 scalars. The daemon refuses more than 140 scalars.
+        let combining = sent(String(repeating: "e\u{0301}", count: 140))
+        XCTAssertEqual(combining.reason.count, 70)
+        XCTAssertEqual(combining.reason.unicodeScalars.count, daemonMaxReasonScalars)
+        var d = draft(.hold)
+        d.setReason(String(repeating: "e\u{0301}", count: 140))
+        XCTAssertEqual(d.counter, "140/140")
+        XCTAssertTrue(d.canSubmit)
+    }
+
     func testAMultiLineOrOverlongNoteCannotBeSubmittedBecauseItNeverGetsIntoTheField() {
         var d = draft(.deferPR)
         d.setReason(String(repeating: "x\n", count: 200))

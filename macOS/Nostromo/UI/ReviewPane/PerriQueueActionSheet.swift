@@ -57,11 +57,16 @@ struct PerriQueueActionSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Note")
                 HStack {
+                    if draft.reasonWasCleaned {
+                        Text(PerriQueueActionDraft.cleanedNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
                     Text(draft.counter)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel("\(draft.reason.count) of \(PerriQueueActionDraft.reasonLimit) characters")
+                        .accessibilityLabel("\(draft.reason.unicodeScalars.count) of \(PerriQueueActionDraft.reasonLimit) characters")
                 }
             }
 
@@ -69,11 +74,11 @@ struct PerriQueueActionSheet: View {
             case .deferPR:
                 TextField("Deferred to (optional)", text: personBinding)
                     .textFieldStyle(.roundedBorder)
-                untilControls(toggleLabel: "Come back on a date")
+                untilControls(toggleLabel: "Until a date")
             case .ignore:
                 Toggle("Come back when the code changes", isOn: $draft.comesBackOnNewCode)
             case .hold:
-                untilControls(toggleLabel: "Come back on a date")
+                untilControls(toggleLabel: "Until a date")
             }
 
             if let error {

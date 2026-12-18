@@ -361,6 +361,8 @@ struct PerriQueueActionDraft: Equatable {
 
     let kind: Kind
     private(set) var reason = ""
+    /// True once `setReason` has dropped a hidden or unusual character.
+    private(set) var reasonWasCleaned = false
     private(set) var person = ""
     /// Defer and Hold: whether a date is set. Defer starts with one (7 days); Hold without.
     var hasUntil: Bool
@@ -376,19 +378,32 @@ struct PerriQueueActionDraft: Equatable {
 
     // MARK: Fields
 
-    /// Sets the note: line breaks and other control characters are refused, and a 141st character is
-    /// not accepted.
+    /// Sets the note as the daemon reads it (`src/data/perri_curation/validate.rs`): hidden characters are
+    /// dropped (see `isHidden`), and the note is capped at 140 Unicode scalars, not graphemes.
     mutating func setReason(_ raw: String) {
-        let clean = raw.unicodeScalars.filter { !Self.isHidden($0) }
-        reason = String(String(String.UnicodeScalarView(clean)).prefix(Self.reasonLimit))
+        let kept = raw.unicodeScalars.filter { !Self.isHidden($0) }
+        if kept.count != raw.unicodeScalars.count { reasonWasCleaned = true }
+        var scalars = String.UnicodeScalarView()
+        scalars.append(contentsOf: kept.prefix(Self.reasonLimit))
+        reason = String(scalars)
     }
 
-    /// A character a person cannot see for what it is, as the daemon refuses: control (line breaks and
-    /// tabs), format (bidi overrides, zero-width) and the line and paragraph separators.
-    private static func isHidden(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.properties.generalCategory {
-        case .control, .format, .lineSeparator, .paragraphSeparator: return true
-        default: return false
+    /// What the daemon refuses in a note: `c.is_control() || is_hidden_char(c)`. That is every control
+    /// character (line breaks and tabs), `is_invisible` (`src/data/work/untrusted.rs`: format characters,
+    /// soft hyphen, variation selectors, the tag block, blank fillers) and the unusual spaces
+    /// (`is_unusual_space`, `src/approvals/display.rs`).
+    static func isHidden(_ s: Unicode.Scalar) -> Bool {
+        switch s.value {
+        case 0x00AD, 0x034F, 0x0600...0x0605, 0x061C, 0x06DD, 0x070F, 0x0890...0x0891, 0x08E2, 0x115F, 0x1160,
+             0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F, 0x2028, 0x2029, 0x202A...0x202E,
+             0x2060...0x206F, 0x2800, 0x3164, 0xFE00...0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0...0xFFFB,
+             0x110BD, 0x110CD, 0x13430...0x1343F, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF:
+            return true
+        // Unusual spaces: no-break, Ogham, en/em/thin, narrow no-break, medium mathematical, ideographic.
+        case 0x00A0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000:
+            return true
+        default:
+            return s.properties.generalCategory == .control
         }
     }
 
@@ -403,11 +418,14 @@ struct PerriQueueActionDraft: Equatable {
     }
 
     /// "23/140".
-    var counter: String { "\(reason.count)/\(Self.reasonLimit)" }
+    var counter: String { "\(reason.unicodeScalars.count)/\(Self.reasonLimit)" }
+
+    /// Shown under the note when text was cleaned up.
+    static let cleanedNotice = "Some invisible or unusual characters were removed"
 
     /// The daemon needs a note, and 1 to 140 characters of it.
     var canSubmit: Bool {
-        !reason.trimmingCharacters(in: .whitespaces).isEmpty && reason.count <= Self.reasonLimit
+        !reason.trimmingCharacters(in: .whitespaces).isEmpty && reason.unicodeScalars.count <= Self.reasonLimit
     }
 
     /// Tomorrow through 30 days from `now`: the daemon refuses a date that is not in the future or is
