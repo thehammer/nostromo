@@ -65,9 +65,11 @@ calls during the block return `SlackError::RateLimited { until, retry_in }` with
 - read (required): `channels:history channels:read groups:history groups:read im:history im:read
   mpim:history mpim:read users:read usergroups:read team:read emoji:read`
 - write (optional, Mark read only): `channels:write groups:write im:write mpim:write`
+- implicit (accepted, never required): `identify`. Slack adds this read-only scope to a user token on its own;
+  the app's configured scopes never list it, so it cannot be removed.
 
 `ScopeCheck.missing` lists only read scopes. `mark_read_available` is true only when all four write
-scopes are granted: a read-only sign-in is accepted with it false. Any scope outside those sixteen
+scopes are granted: a read-only sign-in is accepted with it false. Any scope outside those seventeen
 (`chat:write`, and also legacy scopes that grant writes without the word, such as `client`, `post` or
 `admin`) is listed in `unexpected`; S1 refuses such a sign-in.
 

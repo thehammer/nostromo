@@ -2528,3 +2528,31 @@ async fn after_the_person_marks_it_unread_in_slack_a_mark_between_moves_slack_an
         .expect("3 is newer than Slack's 2, though older than Fred's old mark");
     assert_eq!(rig.fake.last_read("C1"), ts(3));
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Regression: Live mode must not busy-loop once the polling tick falls due
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// In `Reconcile` (Live) mode the polling tick never runs, so `next_tick` is
+/// never moved forward. `next_due` used to take it into account anyway: once a
+/// tick interval had passed it said "due now" forever, and the engine looped
+/// with no wait, publishing its view on every turn (2026-12-17: the daemon
+/// sent ~400 `fred_state` frames a second and the Mac app was cut off).
+#[tokio::test]
+async fn live_mode_waits_between_passes_after_a_tick_interval_has_passed() {
+    let fake = FakeSlack::start().await;
+    let mut rig = Rig::new(fake).await;
+    rig.settle().await;
+    rig.src
+        .handle(SlackCommand::SetMode(SlackMode::Reconcile))
+        .await;
+    assert_eq!(rig.state(), FredSourceState::Live);
+
+    // Past the polling tick (60 s on power), well short of the next reconcile.
+    rig.run_for(90, 5).await;
+
+    assert!(
+        rig.src.next_due() > Duration::ZERO,
+        "Live mode says work is due now with nothing to do; the engine would spin"
+    );
+}

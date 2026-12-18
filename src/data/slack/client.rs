@@ -274,13 +274,18 @@ const S1_READ_SCOPES: [&str; 12] = [
     "emoji:read",
 ];
 const S1_WRITE_SCOPES: [&str; 4] = ["channels:write", "groups:write", "im:write", "mpim:write"];
+/// Read-only scopes Slack attaches to a user token on its own: the app's configured scopes never list them, so
+/// the operator cannot remove them. `identify` lets the token say whose it is (no content, no write). They are
+/// accepted but neither required nor counted toward `mark_read_available`. Anything else outside the read and
+/// mark-read sets, including the legacy `client`, `post` and `admin`, is still refused.
+const S1_IMPLICIT_READ_SCOPES: [&str; 1] = ["identify"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeCheck {
     /// Read scopes the sign-in lacks. S1 refuses a sign-in with any missing.
     pub missing: Vec<&'static str>,
-    /// Scopes outside the S1 set (the read scopes and the four optional write
-    /// scopes). This includes legacy scopes that grant write access without
+    /// Scopes outside the S1 set (the read scopes, the four optional write
+    /// scopes and Slack's implicit read-only `identify`). This includes legacy scopes that grant write access without
     /// the word "write" (`client`, `post`, `admin`). S1 refuses such a sign-in.
     pub unexpected: Vec<String>,
     /// True only when all four write scopes are granted. The real app may be
@@ -299,7 +304,11 @@ pub fn check_s1_scopes(granted: &BTreeSet<String>) -> ScopeCheck {
         .collect();
     let unexpected = granted
         .iter()
-        .filter(|s| !S1_READ_SCOPES.contains(&s.as_str()) && !S1_WRITE_SCOPES.contains(&s.as_str()))
+        .filter(|s| {
+            !S1_READ_SCOPES.contains(&s.as_str())
+                && !S1_WRITE_SCOPES.contains(&s.as_str())
+                && !S1_IMPLICIT_READ_SCOPES.contains(&s.as_str())
+        })
         .cloned()
         .collect();
     let mark_read_available = S1_WRITE_SCOPES.iter().all(|s| granted.contains(*s));
@@ -606,6 +615,35 @@ mod tests {
         let mut g = full();
         g.remove("im:history");
         assert_eq!(check_s1_scopes(&g).missing, vec!["im:history"]);
+    }
+
+    #[test]
+    fn slacks_implicit_identify_scope_is_accepted_and_changes_nothing_else() {
+        // Slack adds `identify` to a user token whatever the app configures.
+        let mut g = read_only();
+        g.insert("identify".into());
+        let c = check_s1_scopes(&g);
+        assert!(c.unexpected.is_empty(), "{:?}", c.unexpected);
+        assert!(c.missing.is_empty());
+        assert!(!c.mark_read_available);
+        // With the four mark-read scopes too, Mark read is available as before.
+        let mut full_g = full();
+        full_g.insert("identify".into());
+        let c = check_s1_scopes(&full_g);
+        assert!(c.unexpected.is_empty());
+        assert!(c.mark_read_available);
+        // `identify` is never REQUIRED.
+        assert!(check_s1_scopes(&read_only()).missing.is_empty());
+    }
+
+    #[test]
+    fn identify_does_not_hide_a_write_scope_beside_it() {
+        let mut g = read_only();
+        g.insert("identify".into());
+        g.insert("chat:write".into());
+        g.insert("client".into());
+        let c = check_s1_scopes(&g);
+        assert_eq!(c.unexpected, vec!["chat:write", "client"]);
     }
 
     #[test]

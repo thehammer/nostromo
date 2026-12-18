@@ -62,6 +62,9 @@ final class TestBundleSetup: NSObject {
         // home every `NostromoHome` path resolves to under tests is removed when the run ends.
         RealNostromoGuard.recordBaseline()
         XCTestObservationCenter.shared.addTestObserver(TestHomeCleanup())
+        // Per-class coverage profiles for the nightly test class map; installs nothing unless
+        // NOSTROMO_TEST_COVERAGE_DIR is set (never on a PR run).
+        CoverageRecorder.install()
         return true
     }()
 

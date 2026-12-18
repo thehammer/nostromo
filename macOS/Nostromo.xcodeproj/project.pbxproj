@@ -733,6 +733,9 @@
 		ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */ = {isa = PBXBuildFile; fileRef = ZP0000000000000000000003 /* WindowPlacementLog.swift */; };
 		AU0000000000000000000011 /* ActivationAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
 		AU0000000000000000000012 /* ActivationAudit.swift in TestSources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
+		RM0000000000000000000002 /* RunMarker.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000003 /* RunMarker.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000012 /* RunMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000011 /* RunMarkerTests.swift */; };
 		AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000002 /* ActivationAuditTests.swift */; };
 		BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */; };
 		BP0000000000000000000024 /* PairQRTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000023 /* PairQRTests.swift */; };
@@ -857,6 +860,9 @@
 		ZZ0000000000000000NCH03 /* NoCodebaseSidebarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */; };
 		ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */; };
 		ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TBG01 /* TestBundleSetup.swift */; };
+		ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */; };
+		ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */; };
+		ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */; };
 		ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TIG01 /* TestIsolationTests.swift */; };
 		ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */; };
 		ZZ0000000000000000RNGH01 /* RealNostromoGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */; };
@@ -1635,6 +1641,8 @@
 		SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenuShortcutTests.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000002 /* PlacementMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacementMachine.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000003 /* WindowPlacementLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowPlacementLog.swift; sourceTree = "<group>"; };
+		RM0000000000000000000001 /* RunMarker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarker.swift; sourceTree = "<group>"; };
+		RM0000000000000000000011 /* RunMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarkerTests.swift; sourceTree = "<group>"; };
 		AU0000000000000000000001 /* ActivationAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAudit.swift; sourceTree = "<group>"; };
 		AU0000000000000000000002 /* ActivationAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAuditTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperatorPresenceReporterTests.swift; sourceTree = "<group>"; };
@@ -1733,6 +1741,9 @@
 		ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodebaseSidebarTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodebaseCreateTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TBG01 /* TestBundleSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestBundleSetup.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorder.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderProfileRuntime.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TIG01 /* TestIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestIsolationTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoStateIsolationTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealNostromoGuard.swift; sourceTree = "<group>"; };
@@ -2004,6 +2015,7 @@
 				ZP0000000000000000000002 /* PlacementMachine.swift */,
 				ZP0000000000000000000003 /* WindowPlacementLog.swift */,
 				AU0000000000000000000001 /* ActivationAudit.swift */,
+				RM0000000000000000000001 /* RunMarker.swift */,
 				QH0000000000000000000001 /* NostromoHome.swift */,
 				HH000000000000000000020 /* TurnPayloadStore.swift */,
 				HH000000000000000000030 /* ThumbnailLoader.swift */,
@@ -2649,6 +2661,7 @@
 				ZP0000000000000000000033 /* WindowPlacementControllerTests.swift */,
 				ZP0000000000000000000034 /* WindowPlacementLogTests.swift */,
 				AU0000000000000000000002 /* ActivationAuditTests.swift */,
+				RM0000000000000000000011 /* RunMarkerTests.swift */,
 				BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */,
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
@@ -2704,6 +2717,9 @@
 				ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */,
 				ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */,
 				ZZ0000000000000000TBG01 /* TestBundleSetup.swift */,
+				ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */,
+				ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */,
+				ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */,
 				ZZ0000000000000000TIG01 /* TestIsolationTests.swift */,
 				ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */,
 				ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */,
@@ -3169,6 +3185,7 @@
 				ZP0000000000000000000012 /* PlacementMachine.swift in Sources */,
 				ZP0000000000000000000013 /* WindowPlacementLog.swift in Sources */,
 				AU0000000000000000000011 /* ActivationAudit.swift in Sources */,
+				RM0000000000000000000002 /* RunMarker.swift in Sources */,
 				QH0000000000000000000002 /* NostromoHome.swift in Sources */,
 				ZP0000000000000000000014 /* WindowPlacementController.swift in Sources */,
 				AA0000020000000000000101 /* Models.swift in Sources */,
@@ -3490,6 +3507,7 @@
 				ZP0000000000000000000022 /* PlacementMachine.swift in TestSources */,
 				ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */,
 				AU0000000000000000000012 /* ActivationAudit.swift in TestSources */,
+				RM0000000000000000000003 /* RunMarker.swift in TestSources */,
 				QH0000000000000000000003 /* NostromoHome.swift in TestSources */,
 				ZP0000000000000000000024 /* WindowPlacementController.swift in TestSources */,
 				ZP0000000000000000000025 /* NostromoWindow.swift in TestSources */,
@@ -3504,6 +3522,7 @@
 				ZP0000000000000000000043 /* WindowPlacementControllerTests.swift in Sources */,
 				ZP0000000000000000000044 /* WindowPlacementLogTests.swift in Sources */,
 				AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */,
+				RM0000000000000000000012 /* RunMarkerTests.swift in Sources */,
 				BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */,
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
@@ -4061,6 +4080,9 @@
 				ZZ0000000000000000NCH03 /* NoCodebaseSidebarTests.swift in Sources */,
 				ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */,
 				ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */,
+				ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */,
+				ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */,
+				ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */,
 				ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */,
 				ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */,
 				ZZ0000000000000000RNGH01 /* RealNostromoGuard.swift in Sources */,
@@ -4278,6 +4300,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -4293,6 +4316,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;

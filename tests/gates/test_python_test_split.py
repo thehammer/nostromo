@@ -124,7 +124,10 @@ class PythonTestSplitTests(unittest.TestCase):
 # Empty today: a scan of tests/ and scripts/ found only the suites listed in the Makefile (the Rust
 # integration tests are tests/*.rs files, not directories with test*.py). Add an entry, with a reason, rather
 # than leaving a real suite unlisted.
-NOT_A_SUITE = {}
+NOT_A_SUITE = {
+    "scripts": "scripts/test_selection.py, test_selection_map.py and test_selection_outcomes.py are CI scripts "
+               "named after test selection, not tests; their tests are in tests/ci_policy",
+}
 
 SKIPPED_DIRS = {"__pycache__", ".git", "node_modules", "target"}
 

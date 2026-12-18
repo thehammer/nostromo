@@ -616,15 +616,17 @@ impl SlackSource {
                 if self.catching_up() {
                     self.catch_resume_at
                 } else {
-                    let mut due = self
-                        .next_tick
-                        .min(self.last_user_ok + ms(self.heartbeat_interval()))
+                    let due = (self.last_user_ok + ms(self.heartbeat_interval()))
                         .min(self.next_power)
                         .min(self.next_emoji);
+                    // Only the schedule `run_due` actually runs: in Reconcile no
+                    // tick runs, so `next_tick` is never moved and would read
+                    // "due now" forever (a busy loop).
                     if self.mode == SlackMode::Reconcile {
-                        due = due.min(self.next_reconcile).min(self.next_unread_check);
+                        due.min(self.next_reconcile).min(self.next_unread_check)
+                    } else {
+                        due.min(self.next_tick)
                     }
-                    due
                 }
             }
         };
