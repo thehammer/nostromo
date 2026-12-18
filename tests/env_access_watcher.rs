@@ -1512,6 +1512,23 @@ fn a_pid_that_left_the_table_and_came_back_is_judged_afresh() {
     assert_eq!(w.notes().len(), 2, "the window had passed: told again");
 }
 
+#[test]
+fn a_pid_taken_over_by_a_new_process_between_two_polls_is_judged_afresh() {
+    // The pid never leaves the table, but the process behind it does: its
+    // start time differs, so it is not the one already acted on.
+    let w = World::enforcing().with(vec![row(320, CLAUDE, 320, SSM).with_start(1)]);
+    assert_eq!(w.poll().len(), 1);
+    assert_eq!(w.poll(), vec![], "the same process is acted on once");
+
+    let mut table = base();
+    table.push(row(320, CLAUDE, 320, SSM).with_start(2));
+    w.set_table(Some(table));
+    let again = w.poll();
+
+    assert_eq!(again.len(), 1, "a new process behind the same pid");
+    assert_eq!(w.kills(), vec![Kill::Group(320), Kill::Group(320)]);
+}
+
 // ── one notice per session per window ────────────────────────────────────────
 //
 // The operator sees the first event for a session at once. Further ones inside
