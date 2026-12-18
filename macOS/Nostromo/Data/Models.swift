@@ -2066,6 +2066,8 @@ enum PaneContentWire {
     case describedInterface(DescribedInterfacePayload, value: JSONValue)
     /// Typed list of PR queue items; rendered by `PerriPRRow`.
     case prList([PrListItemModel])
+    /// A `pr_list` whose frame carries the curated queue's `curation`: the Perri pane's content.
+    case curatedPrList(PerriQueueContent)
     /// Transient loading state — agent signals it is refreshing this pane.
     case loading
     /// Agent encountered an error fetching this pane's data.
@@ -2189,7 +2191,7 @@ struct TerminalPlaceholder: Decodable, Equatable {
 
 extension PaneContentWire: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case kind, text, value, items, message, interface
+        case kind, text, value, items, message, interface, curation
     }
 
     init(from decoder: Decoder) throws {
@@ -2211,7 +2213,11 @@ extension PaneContentWire: Decodable {
             self = .jsonSnapshot(raw)
         case "pr_list":
             let items = (try? c.decode([PrListItemModel].self, forKey: .items)) ?? []
-            self = .prList(items)
+            if let info = try? c.decode(PerriCurationInfo.self, forKey: .curation) {
+                self = .curatedPrList(PerriQueueContent(items: items, info: info))
+            } else {
+                self = .prList(items)
+            }
         case "loading":
             self = .loading
         case "error":
@@ -2257,6 +2263,8 @@ extension PaneContentWire: Equatable {
         case (.error(let a), .error(let b)):
             return a == b
         case (.prList(let a), .prList(let b)):
+            return a == b
+        case (.curatedPrList(let a), .curatedPrList(let b)):
             return a == b
         case (.code(let a), .code(let b)):
             return a == b

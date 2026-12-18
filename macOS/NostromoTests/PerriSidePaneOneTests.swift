@@ -131,7 +131,7 @@ final class PerriStateJiraSiteDecodeTests: XCTestCase {
         func site(_ json: String) throws -> String? {
             let raw = Data(json.utf8)
             let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
-            guard case .perriState(_, _, _, let s) = client.decode(type_: "perri_state", json: obj, raw: raw)
+            guard case .perriState(_, _, _, let s, _) = client.decode(type_: "perri_state", json: obj, raw: raw)
             else { XCTFail("not a perri_state"); return nil }
             return s
         }

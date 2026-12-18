@@ -214,7 +214,11 @@ enum ServerMsg {
     /// Broadcast snapshot of one focus's PR review state (W7/W8). `queue` is
     /// fleet-wide (identical regardless of `tag`); `current` is per-focus —
     /// the PR `tag`'s focus has under review, or `nil` when it has none.
-    case perriState(tag: String, queue: [PRQueueItem], current: PRDetail?, jiraSite: String? = nil)
+    case perriState(tag: String, queue: [PRQueueItem], current: PRDetail?, jiraSite: String? = nil,
+                    curation: PerriCurationInfo? = nil)
+    /// The answer to a `perri_queue_act`, and to a `perri_queue_history` (matched by `request_id`).
+    case perriQueueActResult(PerriQueueActResult)
+    case perriQueueHistoryResp(PerriQueueHistoryResponse)
     /// Broadcast snapshot of Fred's mailbox + calendar state.
     case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
                    needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
@@ -2364,6 +2368,13 @@ class NostromodClient {
              type: "perri_action", tag: tag)
     }
 
+    /// The Perri queue's manual-state verbs. Returns whether the frame left the process.
+    @discardableResult
+    func sendPerriQueueAct(_ msg: ClientPerriQueueAct) -> Bool { send(msg, type: "perri_queue_act") }
+
+    @discardableResult
+    func sendPerriQueueHistory(_ msg: ClientPerriQueueHistory) -> Bool { send(msg, type: "perri_queue_history") }
+
     /// Encode and send `msg`. `type`/`tag` identify the frame for
     /// `IPCLatencyStats` correlation — they must match the wire `type` field
     /// (and, where present, the `tag` field) the `Encodable` struct itself
@@ -2636,8 +2647,17 @@ class NostromodClient {
 
         case "perri_state":
             if let m = try? decoder.decode(PerriStateResp.self, from: raw) {
-                return .perriState(tag: m.tag, queue: m.queue.map(\.asPRQueueItem), current: m.current, jiraSite: m.jiraSite)
+                return .perriState(tag: m.tag, queue: m.queue.map(\.asPRQueueItem), current: m.current, jiraSite: m.jiraSite,
+                                   curation: m.curation)
             }
+
+        case "perri_queue_act_result":
+            if let m = try? decoder.decode(PerriQueueActResult.self, from: raw) { return .perriQueueActResult(m) }
+            log.error("failed to decode perri_queue_act_result")
+
+        case "perri_queue_history_resp":
+            if let m = try? decoder.decode(PerriQueueHistoryResponse.self, from: raw) { return .perriQueueHistoryResp(m) }
+            log.error("failed to decode perri_queue_history_resp")
 
         case "fred_state":
             if let m = try? decoder.decode(FredStateResp.self, from: raw) {
@@ -3336,9 +3356,10 @@ private struct PerriStateResp: Decodable {
     let queue:   [PRQueueItemWire]
     let current: PRDetail?
     let jiraSite: String?
+    let curation: PerriCurationInfo?
 
     enum CodingKeys: String, CodingKey {
-        case tag, queue, current
+        case tag, queue, current, curation
         case jiraSite = "jira_site"
     }
 

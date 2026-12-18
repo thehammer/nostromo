@@ -219,15 +219,18 @@ enum BadgeProviders {
 
     // MARK: Perri
 
-    /// A stale, failed or still-loading queue never shows a count: the in-memory queue
-    /// may be out of date. Stale/failed shows "!" (queue unavailable); loading shows nothing.
+    /// `queueCount` is the rows in Needs you (never bumps ready, never hidden rows). A stale, failed or
+    /// still-loading queue never shows a count: the in-memory queue may be out of date. Stale/failed
+    /// shows "!" (queue unavailable); loading shows nothing.
     static func perri(queueCount: Int, stale: Bool = false, error: String? = nil, loading: Bool = false) -> FocusBadge? {
         if error != nil || stale {
             return FocusBadge(pill: "!", accessibilityLabel: "Perri, queue unavailable")
         }
         guard !loading, queueCount > 0 else { return nil }
         return FocusBadge(pill: "\(queueCount)",
-                          accessibilityLabel: "Perri, \(queueCount) \(queueCount == 1 ? "PR" : "PRs") to review")
+                          accessibilityLabel: queueCount == 1
+                              ? "Perri: 1 pull request needs your review"
+                              : "Perri: \(queueCount) pull requests need your review")
     }
 
     // MARK: Teri
