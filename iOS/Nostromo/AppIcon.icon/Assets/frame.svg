@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <path id="bracket" d="M 288 438 L 288 288 L 438 288" fill="none" stroke="#34E2C2" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" />
+    <path id="bracket" d="M 288 438 L 288 288 M 288 288 L 438 288" fill="none" stroke="#34E2C2" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" />
   </defs>
   <use href="#bracket" />
   <use href="#bracket" transform="rotate(90 512 512)" />

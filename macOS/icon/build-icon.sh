@@ -2,15 +2,18 @@
 # build-icon.sh — regenerate every icon file from the one source, nostromo-icon.svg.
 #
 # Writes (repo-relative):
-#   macOS/Nostromo/Assets.xcassets/AppIcon.appiconset/  icon_{16,32,64,128,256,512,1024}.png + Contents.json
-#   iOS/Nostromo/Assets.xcassets/AppIcon.appiconset/    icon_1024.png (opaque, full-bleed), _dark, _tinted + Contents.json
-#   macOS/icon/nostromo-glyph.svg                       one-colour glyph
-#   macOS/icon/preview/small-sizes-8x.png               small-size review sheet
-#   macOS/icon/icon-manifest.json                       source + output sha256 (checked by tests/ios_policy)
-#   macOS/icon/build/                                   variant SVGs and AppIcon.icns (gitignored)
+#   iOS/Nostromo/AppIcon.icon/                   layered Icon Composer package (icon.json + Assets/*.svg)
+#   macOS/Nostromo/AppIcon.icon/                 byte-identical copy (each app builds from its own directory)
+#   macOS/icon/nostromo-glyph.svg                one-colour glyph
+#   macOS/icon/preview/glass-appearances.png     review sheet: six renditions, small sizes, generation 26, real fallbacks
+#   macOS/icon/icon-manifest.json                source + output sha256 (checked by tests/ios_policy)
+#   macOS/icon/build/                            ictool exports, actool output, scratch (gitignored)
 #
-# Requires: rsvg-convert (brew install librsvg), iconutil (macOS), python3 (stdlib only).
-# Reproducible: a second run changes no byte.
+# It also compile-checks the package with actool (iOS 17.0, macOS 14.0) and fails on any error or warning, or
+# if the flattened fallbacks lose the mark. Never commit an Assets.car.
+#
+# Requires: python3 (stdlib only), xcrun actool and assetutil, iconutil, and ictool from Icon Composer
+# ($ICTOOL overrides the path). Reproducible: a second run changes no byte.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -18,116 +21,78 @@ REPO="$(cd "$HERE/../.." && pwd)"
 SVG="$HERE/nostromo-icon.svg"
 TOOLS="$HERE/icon_tools.py"
 BUILD="$HERE/build"
-ICONSET="$BUILD/AppIcon.iconset"
-MAC_SET="$REPO/macOS/Nostromo/Assets.xcassets/AppIcon.appiconset"
-IOS_SET="$REPO/iOS/Nostromo/Assets.xcassets/AppIcon.appiconset"
+IOS_PKG="$REPO/iOS/Nostromo/AppIcon.icon"
+MAC_PKG="$REPO/macOS/Nostromo/AppIcon.icon"
 GLYPH="$HERE/nostromo-glyph.svg"
-PREVIEW="$HERE/preview/small-sizes-8x.png"
+SHEET="$HERE/preview/glass-appearances.png"
 MANIFEST="$HERE/icon-manifest.json"
+ICTOOL="${ICTOOL:-/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool}"
+GENERATION=27
 
-for tool in rsvg-convert iconutil python3; do
-    command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool not found (rsvg-convert: brew install librsvg)" >&2; exit 1; }
-done
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found" >&2; exit 1; }
+command -v iconutil >/dev/null 2>&1 || { echo "error: iconutil not found (macOS)" >&2; exit 1; }
+xcrun --find actool >/dev/null 2>&1 || { echo "error: xcrun actool not found (install Xcode)" >&2; exit 1; }
+xcrun --find assetutil >/dev/null 2>&1 || { echo "error: xcrun assetutil not found (install Xcode)" >&2; exit 1; }
+[ -x "$ICTOOL" ] || { echo "error: ictool not found at $ICTOOL (install Xcode 26+ or set ICTOOL)" >&2; exit 1; }
 [ -f "$SVG" ] || { echo "error: missing $SVG" >&2; exit 1; }
 
 tools() { python3 -I "$TOOLS" "$@"; }
-render() { rsvg-convert -w "$2" -h "$2" "$BUILD/$1.svg" -o "$3"; }   # render <variant> <px> <out.png>
+# export <rendition> <px> <out.png> [generation-args...]
+export_png() {
+    local rendition="$1" px="$2" out="$3"
+    shift 3
+    "$ICTOOL" "$BUILD/AppIcon.icon" --export-image --output-file "$out" --platform iOS --rendition "$rendition" \
+        --width "$px" --height "$px" --scale 1 "$@" > /dev/null
+}
 
 rm -rf "$BUILD"
-mkdir -p "$BUILD" "$ICONSET" "$MAC_SET" "$IOS_SET" "$HERE/preview"
-tools variants "$SVG" "$BUILD"
+mkdir -p "$BUILD/exports" "$BUILD/actool-ios" "$BUILD/actool-mac" "$HERE/preview"
 
-# --- Mac: 824/1024 grid; 64 px drops glow+halo; 16 and 32 also use the heavier stroke ---
-rm -f "$MAC_SET"/icon_*.png
-for px in 1024 512 256 128; do render mac "$px" "$MAC_SET/icon_$px.png"; done
-render mac-small 64 "$MAC_SET/icon_64.png"
-for px in 32 16; do render mac-tiny "$px" "$MAC_SET/icon_$px.png"; done
-cat > "$MAC_SET/Contents.json" <<'JSON'
-{
-  "images" : [
-    { "size":"16x16",   "idiom":"mac", "scale":"1x", "filename":"icon_16.png"   },
-    { "size":"16x16",   "idiom":"mac", "scale":"2x", "filename":"icon_32.png"   },
-    { "size":"32x32",   "idiom":"mac", "scale":"1x", "filename":"icon_32.png"   },
-    { "size":"32x32",   "idiom":"mac", "scale":"2x", "filename":"icon_64.png"   },
-    { "size":"128x128", "idiom":"mac", "scale":"1x", "filename":"icon_128.png"  },
-    { "size":"128x128", "idiom":"mac", "scale":"2x", "filename":"icon_256.png"  },
-    { "size":"256x256", "idiom":"mac", "scale":"1x", "filename":"icon_256.png"  },
-    { "size":"256x256", "idiom":"mac", "scale":"2x", "filename":"icon_512.png"  },
-    { "size":"512x512", "idiom":"mac", "scale":"1x", "filename":"icon_512.png"  },
-    { "size":"512x512", "idiom":"mac", "scale":"2x", "filename":"icon_1024.png" }
-  ],
-  "info" : { "author":"xcode", "version":1 }
-}
-JSON
-
-# --- .icns (not committed) from the same renders ---
-cp "$MAC_SET/icon_16.png"   "$ICONSET/icon_16x16.png"
-cp "$MAC_SET/icon_32.png"   "$ICONSET/icon_16x16@2x.png"
-cp "$MAC_SET/icon_32.png"   "$ICONSET/icon_32x32.png"
-cp "$MAC_SET/icon_64.png"   "$ICONSET/icon_32x32@2x.png"
-cp "$MAC_SET/icon_128.png"  "$ICONSET/icon_128x128.png"
-cp "$MAC_SET/icon_256.png"  "$ICONSET/icon_128x128@2x.png"
-cp "$MAC_SET/icon_256.png"  "$ICONSET/icon_256x256.png"
-cp "$MAC_SET/icon_512.png"  "$ICONSET/icon_256x256@2x.png"
-cp "$MAC_SET/icon_512.png"  "$ICONSET/icon_512x512.png"
-cp "$MAC_SET/icon_1024.png" "$ICONSET/icon_512x512@2x.png"
-iconutil -c icns "$ICONSET" -o "$BUILD/AppIcon.icns"
-
-# --- iOS: light is opaque and full-bleed (alpha stripped); dark and tinted keep alpha ---
-rm -f "$IOS_SET"/icon_*.png
-render ios-light 1024 "$BUILD/ios-light-rgba.png"
-tools strip-alpha "$BUILD/ios-light-rgba.png" "$IOS_SET/icon_1024.png"
-render ios-dark   1024 "$IOS_SET/icon_1024_dark.png"
-render ios-tinted 1024 "$IOS_SET/icon_1024_tinted.png"
-cat > "$IOS_SET/Contents.json" <<'JSON'
-{
-  "images": [
-    {
-      "idiom": "universal",
-      "platform": "ios",
-      "size": "1024x1024",
-      "filename": "icon_1024.png"
-    },
-    {
-      "appearances": [
-        {
-          "appearance": "luminosity",
-          "value": "dark"
-        }
-      ],
-      "idiom": "universal",
-      "platform": "ios",
-      "size": "1024x1024",
-      "filename": "icon_1024_dark.png"
-    },
-    {
-      "appearances": [
-        {
-          "appearance": "luminosity",
-          "value": "tinted"
-        }
-      ],
-      "idiom": "universal",
-      "platform": "ios",
-      "size": "1024x1024",
-      "filename": "icon_1024_tinted.png"
-    }
-  ],
-  "info": {
-    "author": "xcode",
-    "version": 1
-  }
-}
-JSON
-
-# --- glyph, preview, manifest (last: it hashes everything above) ---
+# --- the package, and one identical copy per app ---
+tools glass-layers "$SVG" "$BUILD/AppIcon.icon"
+for dst in "$IOS_PKG" "$MAC_PKG"; do
+    rm -rf "$dst"
+    cp -R "$BUILD/AppIcon.icon" "$dst"
+done
 tools glyph "$SVG" "$GLYPH"
-render ios-light 58 "$BUILD/ios-light-58.png"
-render ios-light 87 "$BUILD/ios-light-87.png"
-tools preview "$PREVIEW" "$MAC_SET/icon_16.png" "$MAC_SET/icon_32.png" "$MAC_SET/icon_64.png" \
-    "$BUILD/ios-light-58.png" "$BUILD/ios-light-87.png"
-OUTPUTS=("$MAC_SET"/icon_*.png "$MAC_SET/Contents.json" "$IOS_SET"/icon_*.png "$IOS_SET/Contents.json" "$GLYPH" "$PREVIEW")
-tools manifest "$REPO" "$MANIFEST" "$SVG" "$(rsvg-convert --version)" "${OUTPUTS[@]}"
 
-for f in "${OUTPUTS[@]}" "$MANIFEST" "$BUILD/AppIcon.icns"; do echo "→ ${f#"$REPO"/}"; done
+# --- ictool exports ---
+for r in Default Dark ClearLight ClearDark TintedLight TintedDark; do
+    export_png "$r" 256 "$BUILD/exports/$r-256.png"
+done
+for px in 16 32 58 87; do export_png Default "$px" "$BUILD/exports/Default-$px.png"; done
+for r in Default TintedDark; do
+    export_png "$r" 256 "$BUILD/exports/$r-256-gen26.png" --design-generation 26
+done
+
+# --- compile check: what Xcode compiles (each app's catalog plus its package) ---
+mkdir -p "$BUILD/src-ios" "$BUILD/src-mac"
+cp -R "$REPO/iOS/Nostromo/Assets.xcassets" "$IOS_PKG" "$BUILD/src-ios/"
+cp -R "$REPO/macOS/Nostromo/Assets.xcassets" "$MAC_PKG" "$BUILD/src-mac/"
+check() { # check <log> <actool args...>
+    local log="$1"
+    shift
+    xcrun actool "$@" --warnings --notices --errors > "$log" 2>&1 || { cat "$log" >&2; echo "error: actool failed" >&2; exit 1; }
+    if grep -qiE 'error|warning|notice' "$log"; then cat "$log" >&2; echo "error: actool reported an error, warning or notice" >&2; exit 1; fi
+}
+check "$BUILD/actool-ios.log" --compile "$BUILD/actool-ios" --platform iphoneos --target-device iphone \
+    --target-device ipad --minimum-deployment-target 17.0 --app-icon AppIcon \
+    --output-partial-info-plist "$BUILD/actool-ios.plist" "$BUILD/src-ios/Assets.xcassets" "$BUILD/src-ios/AppIcon.icon"
+check "$BUILD/actool-mac.log" --compile "$BUILD/actool-mac" --platform macosx \
+    --minimum-deployment-target 14.0 --app-icon AppIcon \
+    --output-partial-info-plist "$BUILD/actool-mac.plist" "$BUILD/src-mac/Assets.xcassets" "$BUILD/src-mac/AppIcon.icon"
+xcrun assetutil -I "$BUILD/actool-ios/Assets.car" > "$BUILD/actool-ios-car.json"
+xcrun assetutil -I "$BUILD/actool-mac/Assets.car" > "$BUILD/actool-mac-car.json"
+iconutil -c iconset "$BUILD/actool-mac/AppIcon.icns" -o "$BUILD/fallback-mac.iconset"
+tools fallback-check "$BUILD"
+
+# --- sheet and manifest (last: it hashes everything above) ---
+tools glass-sheet "$SHEET" "$BUILD"
+files=("$IOS_PKG/icon.json" "$IOS_PKG"/Assets/* "$MAC_PKG/icon.json" "$MAC_PKG"/Assets/* "$GLYPH" "$SHEET")
+tools manifest "$REPO" "$MANIFEST" "$SVG" "$("$ICTOOL" --version)" "$(xcrun actool --version --output-format xml1 | python3 -I -c '
+import json, plistlib, sys
+print(json.dumps(plistlib.loads(sys.stdin.buffer.read())))')" "$GENERATION" "${files[@]}"
+
+for f in "${files[@]}" "$MANIFEST"; do echo "→ ${f#"$REPO"/}"; done
+echo "actool compile check passed (iOS 17.0, macOS 14.0)"
 echo "done."
