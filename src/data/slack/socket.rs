@@ -14,10 +14,11 @@
 //! * Every envelope with an `envelope_id` is acked before it is processed.
 //! * No frame (pings included) for the read deadline: the socket is dead.
 //! * Five failed reconnects in a row: one try every five minutes until Retry or
-//!   a wake, which reset the count. A drop after a session that stayed up
-//!   `stable_after` (30 s) and a wake are not failures; a connection that drops
-//!   sooner, `hello` or not, is one (a server that greets and drops at once
-//!   reaches the slow retry).
+//!   a wake, which reset the count. A drop after a session whose last frame
+//!   came `stable_after` (30 s) after its `hello`, and a wake, are not
+//!   failures; a connection that drops sooner, or that was silent since its
+//!   `hello`, is one (a server that greets and drops at once reaches the slow
+//!   retry).
 //! * The socket URL carries a ticket and is never logged, nor is any error that
 //!   might quote it. Log lines carry closed words and counts only. It is also
 //!   parsed and checked before anything connects: `wss`, no userinfo, no port,
@@ -302,6 +303,8 @@ impl SocketChannel {
             signals: Signals { wake, retry },
             seen: Seen::default(),
             sent_off: None,
+            last_frame: 0,
+            retried: false,
         };
         ctx.run().await;
     }
@@ -321,6 +324,12 @@ struct Ctx {
     /// The last `LiveOff` told to the engine, so a failing loop does not keep
     /// restarting its polling.
     sent_off: Option<Option<LiveOffReason>>,
+    /// Clock time of the last frame read on the connection being served (its
+    /// `hello` to begin with): how long it was seen alive, for `stable_after`.
+    last_frame: u64,
+    /// The operator asked for a retry while a connection was up: the failure
+    /// count starts over when it ends.
+    retried: bool,
 }
 
 struct Signals {
@@ -415,6 +424,8 @@ impl Ctx {
                     // at once must still reach the slow retry. The count resets
                     // only once a connection has stayed up (see `End::Dropped`).
                     let up_at = self.clock.now_ms();
+                    self.last_frame = up_at;
+                    self.retried = false;
                     self.sent_off = None;
                     if self.cmd.send(SlackCommand::GoLive).await.is_err() {
                         close(conn).await;
@@ -429,7 +440,14 @@ impl Ctx {
                         }
                         End::Dropped => {
                             self.tell_off(None).await;
-                            let up_ms = self.clock.now_ms().saturating_sub(up_at);
+                            if std::mem::take(&mut self.retried) {
+                                failures = 0;
+                            }
+                            // Alive until its last frame, not until the drop was
+                            // noticed: a connection silent since its `hello` is
+                            // given up only after `read_deadline` (longer than
+                            // `stable_after`) and was never healthy.
+                            let up_ms = self.last_frame.saturating_sub(up_at);
                             if up_ms >= self.timing.stable_after.as_millis() as u64 {
                                 // A healthy session ended: start the backoff over.
                                 failures = 0;
@@ -445,7 +463,8 @@ impl Ctx {
                             self.park().await;
                             failures = 0;
                         }
-                        End::SignedOut => {}
+                        // Not the socket's fault; a new sign-in starts afresh.
+                        End::SignedOut => failures = 0,
                         End::EngineGone => return,
                     }
                 }
@@ -563,7 +582,10 @@ impl Ctx {
                     close(conn).await;
                     return End::Wake;
                 }
-                Event::Signal(Signal::Retry) => continue,
+                Event::Signal(Signal::Retry) => {
+                    self.retried = true;
+                    continue;
+                }
                 Event::View(false) => {
                     close(conn).await;
                     return End::EngineGone;
@@ -579,6 +601,7 @@ impl Ctx {
                     dialing = None;
                     match *next {
                         Ok(next) => {
+                            self.last_frame = next.last_frame;
                             let old = std::mem::replace(&mut conn, next);
                             close(old).await;
                             debug!("slack live channel handed over to a new connection");
@@ -599,6 +622,7 @@ impl Ctx {
                 _ => return End::Dropped,
             };
             conn.last_frame = self.clock.now_ms();
+            self.last_frame = conn.last_frame;
             match msg {
                 WsMessage::Text(text) => match self.handle_text(&mut conn, &text).await {
                     Flow::Continue => {}

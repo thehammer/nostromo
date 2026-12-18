@@ -359,7 +359,9 @@ async fn not_set_up() {
     rig.step().await;
     assert_eq!(rig.state(), FredSourceState::NotSetUp);
     // measured: 10 turns, 0 publishes, 0 requests (it wakes once a minute).
-    pace("no-client/not-set-up", &mut rig, &caps(20, 20, 0)).await;
+    // Publishes: a step that changes nothing sends nothing (it was one per turn
+    // before J3), so 2 at most.
+    pace("no-client/not-set-up", &mut rig, &caps(20, 2, 0)).await;
 }
 
 #[tokio::test]
@@ -370,7 +372,7 @@ async fn signed_out() {
     rig.step().await;
     assert_eq!(rig.state(), FredSourceState::SignedOut);
     // measured: 10 turns, 0 publishes, 0 requests (it wakes once a minute).
-    pace("no-client/signed-out", &mut rig, &caps(20, 20, 0)).await;
+    pace("no-client/signed-out", &mut rig, &caps(20, 2, 0)).await;
 }
 
 #[tokio::test]
@@ -395,12 +397,7 @@ async fn a_retry_from_not_set_up_goes_back_to_starting_and_then_waits_a_minute_a
     assert_eq!(rig.state(), FredSourceState::CatchingUp);
     // measured: 10 turns, 1 publish (the view leaves CatchingUp), 0 requests;
     // it wakes once a minute. On the engine as of #780: 10 turns, 10 publishes.
-    pace(
-        "no-client/retry-from-not-set-up",
-        &mut rig,
-        &caps(20, 20, 0),
-    )
-    .await;
+    pace("no-client/retry-from-not-set-up", &mut rig, &caps(20, 2, 0)).await;
     assert_eq!(rig.state(), FredSourceState::NotSetUp);
 }
 

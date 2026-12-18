@@ -846,8 +846,9 @@ impl SlackSource {
     async fn reread_power(&mut self) {
         let now = self.clock.now_ms();
         if now >= self.next_power {
-            self.on_battery = self.power.read().await == Power::Battery;
+            // Advanced on attempt, like every deadline `next_due` counts.
             self.next_power = now + ms(self.timing.power_reread);
+            self.on_battery = self.power.read().await == Power::Battery;
         }
     }
 

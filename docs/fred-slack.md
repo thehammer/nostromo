@@ -478,13 +478,15 @@ revoked app token (`apps.connections.open` answers an auth error) is `live_off` 
 ("Live updates off · the Slack app token was revoked · Sign in again"); polling goes on with the user token. A
 revoked **user** token is the source's `signed_out`: the socket closes and stays closed.
 
-**Backoff.** After a drop of a healthy session (one that stayed up `stable_after`, 30 s) the first reconnect
-waits 2 s; each failed attempt then waits 4, 8, 16 and 32 s (± 20 % jitter); after five failures in a row one
-try every 5 minutes (no jitter) until Retry or a wake, which reset the count. A connection that drops before
-`stable_after`, `hello` or not, is a failure, so a server that greets and drops at once reaches the slow retry
-instead of reconnecting (and sending `GoLive`) every few seconds; the uplink has the same rule (`STABLE_AFTER`). A wake drops the socket and reconnects at once and is not a failure. Every
-open is also subject to the Tier 1 budget (1 per minute), so reconnects are in practice at least 60 s apart.
-While the channel is down the engine polls (`live_off`).
+**Backoff.** After a drop of a healthy session (its last frame came at least `stable_after`, 30 s, after its
+`hello`) the first reconnect waits 2 s; each failed attempt then waits 4, 8, 16 and 32 s (± 20 % jitter);
+after five failures in a row one try every 5 minutes (no jitter) until Retry or a wake, which reset the count
+(so do a Retry while connected and a sign-out). A connection that drops sooner, or was silent since its
+`hello` (given up only after the 60 s read deadline), is a failure, so a server that greets and drops at once
+reaches the slow retry instead of reconnecting (and sending `GoLive`) every few seconds; the uplink has the
+same rule (`STABLE_AFTER`). A wake drops the socket and reconnects at once and is not a failure. Every open is
+also subject to the Tier 1 budget (1 per minute), so reconnects are in practice at least 60 s apart. While the
+channel is down the engine polls (`live_off`).
 
 **Envelopes.** Every envelope with an `envelope_id` is acked before it is processed; the ack is exactly
 `{"envelope_id":"<id>"}` (a test pins it). `events_api` payloads are applied only when
