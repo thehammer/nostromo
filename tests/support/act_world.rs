@@ -1242,6 +1242,12 @@ impl App {
     }
 
     async fn set_gate_with(&mut self, tag: &str, open: bool, nonce: Option<String>) -> ServerMsg {
+        // Every switch (and every acceptance) re-sends the list as it stood
+        // before the change, to a connection that starts following it. One left
+        // unread from an earlier call already "shows" the state asked for here,
+        // and matching it would return before this switch took effect.
+        self.inbox
+            .retain(|m| !matches!(m, ServerMsg::FocusDeviceGates { .. }));
         let rid = request_id();
         self.send(&ClientMsg::FocusDeviceSendSet {
             request_id: rid.clone(),
