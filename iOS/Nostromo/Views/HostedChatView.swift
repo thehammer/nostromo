@@ -87,6 +87,8 @@ private struct HostedChatContent: View {
     /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
     /// it: while one is up the cards are handed an empty area, so their read gate does not run.
     @StateObject private var covers = ChatCovers()
+    /// The Focus / All activity popover is open (registered as a cover, like the attach popover).
+    @State private var showingModeMenu = false
     /// Whether the app presents something above this chat (a decision, the Act grant, a notification's
     /// sheet, the pairing cover, Settings, a banner's confirmation): it covers the cards just the same.
     @Environment(\.appCoverUp) private var appCoverUp
@@ -108,7 +110,7 @@ private struct HostedChatContent: View {
         var content = CGRect.null
         var place = ConversationScroll.Place.atEnd
         var corrections = 0
-        /// Set only by this chat's own mode menu: whether the chat was following (at the end or past it)
+        /// Set only by this chat's own mode popover: whether the chat was following (at the end or past it)
         /// the moment it made the switch. `nil` otherwise, so any other change to the mode (another open
         /// chat, a second window, a wipe) never scrolls this chat.
         var followedBeforeSwitch: Bool?
@@ -133,28 +135,50 @@ private struct HostedChatContent: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker(ChatReadingCopy.menuLabel, selection: Binding(
-                        get: { store.chatViewMode },
-                        set: { mode in
-                            if mode != store.chatViewMode {
-                                tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
-                            }
-                            store.selectChatViewMode(mode)
-                        })) {
-                        Text(ChatReadingCopy.focus).tag(TranscriptViewMode.focus)
-                        Text(ChatReadingCopy.allActivity).tag(TranscriptViewMode.allActivity)
-                    }
+                Button {
+                    showingModeMenu = true
                 } label: {
                     Image(systemName: store.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
                 }
                 .accessibilityLabel(ChatReadingCopy.menuLabel)
                 .accessibilityValue(ChatReadingCopy.accessibilityValue(store.chatViewMode))
+                // A popover (not a system `Menu`, which cannot report being open) so it registers as a
+                // cover like the attach popover: a card under it is not being read while it is up.
+                .popover(isPresented: $showingModeMenu) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach([TranscriptViewMode.focus, TranscriptViewMode.allActivity], id: \.self) { mode in
+                            Button {
+                                if mode != store.chatViewMode {
+                                    tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                                }
+                                store.selectChatViewMode(mode)
+                                showingModeMenu = false
+                            } label: {
+                                HStack {
+                                    Text(mode == .focus ? ChatReadingCopy.focus : ChatReadingCopy.allActivity)
+                                    Spacer(minLength: 16)
+                                    if mode == store.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(mode == store.chatViewMode ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .presentationCompactAdaptation(.popover)
+                }
+                .chatCover(showingModeMenu)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // The mode popover is registered here as well as on its toolbar button: toolbar content is hosted
+        // outside the chat's own hierarchy, and a reporter that could not see `chatCovers` would silently
+        // do nothing. This one is certainly inside the environment set on the next line.
+        .chatCover(showingModeMenu)
         // Every cover presented inside the chat (header, conversation, box) reports here.
         .environment(\.chatCovers, covers)
         // This chat's host is on screen, and nothing it presents (the approval reader, the attach popover)
