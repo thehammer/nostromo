@@ -328,8 +328,11 @@ async fn main() -> Result<()> {
     //
     // Once the policy is loaded the tunnel watcher (G2w) starts: every second
     // it kills SSM/ECS processes an agent session started outside the broker
-    // (or only reports them, under `watcher = "observe"`).
+    // (or only reports them: under `watcher = "observe"`, and whenever there
+    // is no valid policy). It logs the mode it starts in.
     let mut tunnel_watcher: Option<nostromo::env_access::WatcherHandle> = None;
+    let mut env_watcher_status: nostromo::mcp::state::EnvWatcherStatusSource =
+        Arc::new(|| nostromo::env_access::watcher::WatcherStatus::NOT_RUNNING);
     match nostromo::approvals::audit::AuditLog::open(
         nostromo::approvals::ApprovalsPaths::resolve().dir(),
     ) {
@@ -348,11 +351,13 @@ async fn main() -> Result<()> {
                 .unwrap()
                 .set_env_access(Arc::clone(&broker));
 
-            let (ledger, mode, notify) = (
+            let (ledger, mode, notify, status) = (
+                Arc::clone(&broker),
                 Arc::clone(&broker),
                 Arc::clone(&broker),
                 Arc::clone(&broker),
             );
+            env_watcher_status = Arc::new(move || status.watcher_status());
             let watcher = nostromo::env_access::WatcherConfig::new(
                 Arc::new(move || ledger.ledgered_pids()),
                 Arc::new(move || mode.policy_state().policy().map(|p| p.watcher)),
@@ -1230,6 +1235,7 @@ async fn main() -> Result<()> {
 
             state.keep_awake = Some(keep_awake.clone());
             state.device_hub = Some(server.hub_slot());
+            state.env_watcher = Some(Arc::clone(&env_watcher_status));
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".

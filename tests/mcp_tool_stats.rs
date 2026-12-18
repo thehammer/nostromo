@@ -176,3 +176,34 @@ async fn diagnostics_reports_the_withheld_card_count_as_a_number_only_where_ther
     let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
     assert_eq!(diag["device_approval_cards_withheld"], serde_json::json!(0));
 }
+
+#[tokio::test]
+async fn diagnostics_reports_what_the_tunnel_watcher_does_only_where_there_is_a_watcher() {
+    use nostromo::env_access::policy::WatcherMode;
+    use nostromo::env_access::watcher::watcher_status;
+    use std::sync::{Arc, Mutex};
+
+    let mut state = test_state();
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert!(diag.get("env_access_watcher").is_none(), "{diag}");
+
+    // No policy loaded: the watcher only observes, and says so.
+    let policy: Arc<Mutex<Option<WatcherMode>>> = Arc::default();
+    state.env_watcher = Some(Arc::new({
+        let policy = Arc::clone(&policy);
+        move || watcher_status(*policy.lock().unwrap())
+    }));
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert_eq!(
+        diag["env_access_watcher"],
+        serde_json::json!({"mode": "observe", "source": "no_policy"})
+    );
+
+    // Read afresh on every call.
+    *policy.lock().unwrap() = Some(WatcherMode::Enforce);
+    let diag = dispatch_json("nostromo.get_daemon_diagnostics", &state).await;
+    assert_eq!(
+        diag["env_access_watcher"],
+        serde_json::json!({"mode": "enforce", "source": "policy"})
+    );
+}

@@ -21,7 +21,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
@@ -343,12 +343,30 @@ fn resolved(p: &Path) -> PathBuf {
 // ── the schema ───────────────────────────────────────────────────────────────
 
 /// `watcher`: what G2w's process watcher does with an unsanctioned tunnel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// Absent from a valid policy: `enforce`. With no valid policy at all the
+/// watcher only observes (see [`crate::env_access::watcher::effective_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WatcherMode {
+    /// Report what it would kill, never kill.
     Observe,
+    /// Kill what an agent session started (and report it).
     #[default]
     Enforce,
+    /// Do nothing: no process table is read. Spelled `"none"`.
+    #[serde(rename = "none")]
+    Off,
+}
+
+impl WatcherMode {
+    /// The closed word: `observe`, `enforce` or `none`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Enforce => "enforce",
+            Self::Off => "none",
+        }
+    }
 }
 
 /// One tunnel the daemon may open.

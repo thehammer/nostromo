@@ -36,6 +36,10 @@
 //! }
 //! ```
 //!
+//! `env_access_watcher` is the tunnel watcher's effective mode and its source
+//! (`{"mode": "observe", "source": "no_policy"}`; see
+//! `docs/environment-access.md`).
+//!
 //! `perri_queue_review_rules` is the Perri queue's review-rules health fact:
 //! enums and counts only (see `perri.get_state`'s `review_rules`).
 //!
@@ -88,6 +92,14 @@ pub fn handle(state: &McpSharedState) -> Value {
     if let Some(keep_awake) = &state.keep_awake {
         if let Ok(value) = serde_json::to_value(keep_awake.state()) {
             obj.insert("keep_awake".to_string(), value);
+        }
+    }
+
+    // The tunnel watcher's effective mode and where it came from: closed
+    // words only. Absent where this server runs outside the daemon.
+    if let Some(status) = &state.env_watcher {
+        if let Ok(value) = serde_json::to_value(status()) {
+            obj.insert("env_access_watcher".to_string(), value);
         }
     }
 

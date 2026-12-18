@@ -381,6 +381,11 @@ impl EnvAccessBroker {
         self.lock().policy.clone()
     }
 
+    /// What the tunnel watcher does under the policy held now.
+    pub fn watcher_status(&self) -> super::watcher::WatcherStatus {
+        super::watcher::watcher_status(self.lock().policy.policy().map(|p| p.watcher))
+    }
+
     // ── operator connections ─────────────────────────────────────────────────
 
     /// A verified operator-app connection, or its capabilities changed. Any
@@ -1131,6 +1136,9 @@ impl EnvAccessBroker {
                 state: st.policy.code().into(),
                 reason: st.policy.reason_code().map(Into::into),
                 refused: Some(code.into()),
+                watcher: Some(super::watcher::watcher_status(
+                    st.policy.policy().map(|p| p.watcher),
+                )),
             })
         };
         let Some(preview) = preview else {
@@ -1166,6 +1174,7 @@ impl EnvAccessBroker {
             state: loaded.state.code().into(),
             reason: loaded.state.reason_code().map(Into::into),
             refused: None,
+            watcher: Some(self.watcher_status()),
         })
     }
 

@@ -2543,6 +2543,7 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 state: "rejected".into(),
                 reason: Some("parse_error".into()),
                 refused: Some("preview_stale".into()),
+                watcher: None,
             }),
         ),
         (
@@ -2551,6 +2552,7 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 state: "loaded".into(),
                 reason: None,
                 refused: None,
+                watcher: None,
             }),
         ),
         (
@@ -2559,6 +2561,7 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 kind: nostromo::env_access::watcher::TunnelKind::SsmStartSession,
                 focus_tag: Some("cody-fixture".into()),
                 action: nostromo::env_access::watcher::WatcherAction::Killed,
+                count: 1,
             }),
         ),
         (
@@ -2567,6 +2570,7 @@ fn typed_frames() -> Vec<(&'static str, Value)> {
                 kind: nostromo::env_access::watcher::TunnelKind::SessionManagerPlugin,
                 focus_tag: None,
                 action: nostromo::env_access::watcher::WatcherAction::Seen,
+                count: 1,
             }),
         ),
     ]
@@ -2670,6 +2674,7 @@ fn optional_fields_that_are_absent_are_left_out_of_the_frame() {
         state: "loaded".into(),
         reason: None,
         refused: None,
+        watcher: None,
     })
     .unwrap();
     assert_eq!(

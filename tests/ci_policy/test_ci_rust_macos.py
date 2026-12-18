@@ -80,8 +80,23 @@ class TodaysConstantsTests(unittest.TestCase):
              "ipc::task_output", "terminal::session"],
             ["cargo", "test", "--bin", "nostromd", "--no-fail-fast"],
             ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--", "--show-output"],
-            ["cargo", "test", "--no-fail-fast", "--test", "run_orphan_sweep"],
+            ["cargo", "test", "--no-fail-fast", "--test", "env_access_watcher", "--test", "run_orphan_sweep"],
         ])
+
+    def test_the_tunnel_watcher_integration_tests_run_on_macos(self):
+        # The real-process tests of tests/env_access_watcher.rs (real process table, real signals on their own
+        # children) are what proves the macOS snapshot, identity and kill paths, so the file must be in the plan,
+        # run as a whole (no filter), and not hidden behind a known-failure skip.
+        flat = [c for c in runner.plan() if "env_access_watcher" in c]
+        self.assertEqual(len(flat), 1, flat)
+        cmd = flat[0]
+        self.assertEqual(cmd[:3], ["cargo", "test", "--no-fail-fast"])
+        self.assertIn("--test", cmd)
+        self.assertEqual(cmd[cmd.index("env_access_watcher") - 1], "--test")
+        self.assertNotIn("--skip", cmd)
+        self.assertNotIn("--show-output", cmd)
+        self.assertIn("tests/env_access_watcher.rs", classifier._RUST_MACOS_RUN_EXTRA)
+        self.assertTrue(classifier._RUST_MACOS_RUN_EXTRA["tests/env_access_watcher.rs"].strip())
 
     def test_only_the_code_identity_command_shows_passing_output(self):
         for cmd in runner.plan():

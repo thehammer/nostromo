@@ -353,6 +353,7 @@ _RUST_PLATFORM_FILES = frozenset(
 
 # Tests with no platform cfg that are run on macOS for their behaviour.
 _RUST_MACOS_RUN_EXTRA = {
+    "tests/env_access_watcher.rs": "the tunnel watcher against real processes: the libproc snapshot, KERN_PROCARGS2 and kills of its own children",
     "tests/run_orphan_sweep.rs": "calls orphans::boot_id() on the host and kills process groups: the macOS boot-id path",
     "tests/support/run_rig.rs": "helper module of run_orphan_sweep.rs",
 }

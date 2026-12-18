@@ -376,18 +376,31 @@ pub enum Target {
 
 impl Target {
     pub fn signal(self, sig: libc::c_int) {
+        let _ = self.try_signal(sig);
+    }
+
+    /// [`Target::signal`], with its result. A target out of reach (pid 0 or
+    /// 1, or this process's own group) is never signalled and is an
+    /// [`std::io::ErrorKind::InvalidInput`] error with no OS error code.
+    pub fn try_signal(self, sig: libc::c_int) -> std::io::Result<()> {
         // SAFETY: plain syscalls; a stale id fails with ESRCH. `valid_id`
         // keeps pid 0 / 1 and our own group out of reach of a group signal.
-        unsafe {
+        let rc = unsafe {
             match self {
-                Target::Group(g) if valid_group(g) => {
-                    libc::killpg(g as libc::pid_t, sig);
+                Target::Group(g) if valid_group(g) => libc::killpg(g as libc::pid_t, sig),
+                Target::Pid(p) if p > 1 => libc::kill(p as libc::pid_t, sig),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "out of reach",
+                    ))
                 }
-                Target::Pid(p) if p > 1 => {
-                    libc::kill(p as libc::pid_t, sig);
-                }
-                _ => {}
             }
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
 

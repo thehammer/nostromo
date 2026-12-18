@@ -7220,6 +7220,7 @@ mod tests {
                 state: "absent".into(),
                 reason: None,
                 refused: None,
+                watcher: None,
             },
         ];
         let tags = SensitiveTags::in_memory();
