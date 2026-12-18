@@ -1095,7 +1095,10 @@ public final class DaemonStore: ObservableObject {
                 dropFocusContent(tag: tag)
                 transcriptStores[tag]?.focusLeftList()
             }
-            for tag in focuses.keys { transcriptStores[tag]?.focusListed() }
+            for tag in focuses.keys {
+                if previousTags.contains(tag) { transcriptStores[tag]?.focusListed() }
+                else { transcriptStores[tag]?.focusReturned() }
+            }
             // Per-focus PR pin dies with its focus (W8, D3): a tag no longer
             // in the registry can never be shown on screen again, so its
             // entry must not linger in perriCurrentPr forever.

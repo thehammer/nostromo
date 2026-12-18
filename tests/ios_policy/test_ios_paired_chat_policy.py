@@ -14,13 +14,17 @@ Source scans over the iOS views that draw the focus screen's conversation on the
   4. selection follows `selectable`, and there is no other site: every `.textSelection(` in
      `TranscriptBlocks.swift` and `ReplyMarkdownView.swift` is under `if selectable` or inside
      `HostedToolRow.codeBlock` (reachable only when expanded); `BlockView` hands `selectable` to
-     `ReplyMarkdownView(`;
+     `ReplyMarkdownView(`; and none of `contextMenu`, `UIPasteboard`, `ShareLink`, `draggable`, `onDrag`,
+     `.onCopyCommand` appears in code in `TranscriptBlocks.swift`, `ReplyMarkdownView.swift` or
+     `TranscriptView.swift`;
   5. no legacy control on the focus screen: none of the send box, Stop / Restart / New Session,
      dialogs, swipe actions or the PR queue's Approve / Load in `TranscriptView.swift`,
      `DynamicFocusView.swift` or `Panes/`;
   6. the paired conversation scrolls like the chat: every `scrollTo(` goes to the bottom marker inside
      `scrollToLatest` or `latestButton`, except one `anchor: .top` inside the one-shot restore; no
-     `LazyVStack`; `ConversationScroll.place(` is called;
+     `LazyVStack`; `ConversationScroll.place(` is called; the `onAppear` goes through
+     `scrollToLatestOnAppear`, which asks `AppearScroll.scrollsToEnd(`; no `onChange(of:` in
+     `TranscriptView.swift` is keyed on activity;
   7. it never draws a card or a box: no approval card, stall card, composer or question card, and the
      bottom says why there is no box;
   8. a question without answer rights has no button: every `Button` in `AskQuestionPrompt` is under
@@ -52,6 +56,9 @@ FOCUS = os.path.join(VIEWS, "DynamicFocusView.swift")
 PANE_SURFACE = os.path.join(PANES, "PaneSurfaceView.swift")
 
 FLAG = "pairedMachineReadsAreSafe"
+# Other ways to copy, share or drag text out of the conversation. Matched in code, never in comments.
+COPY_LEAK_PATTERNS = {w: re.compile(r"(?<![\w])" + re.escape(w) + r"(?![\w])")
+                      for w in ("contextMenu", "UIPasteboard", "ShareLink", "draggable", "onDrag", "onCopyCommand")}
 LEGACY_WORDS = ["canMutate", "InputBar", "TextField(", "confirmationDialog(", "swipeActions", ".send(",
                 ".stop()", ".restart()", ".newSession()", "perriApprove", "perriLoad"]
 # `.stop()` is Stop on the session; `seen.stop()` is the session-seen reporter's own teardown.
@@ -150,11 +157,16 @@ def expansion_violations(source):
     return out
 
 
-def selection_violations(blocks_source, reply_source):
+def selection_violations(blocks_source, reply_source, paired_source=""):
     """Rule 4. Every `.textSelection(` is under `if selectable` or in `HostedToolRow.codeBlock`; `BlockView`
     passes `selectable` to `ReplyMarkdownView(`."""
     out = []
     blocks, reply = code_of(blocks_source), code_of(reply_source)
+    for name, source in (("TranscriptBlocks.swift", blocks), ("ReplyMarkdownView.swift", reply),
+                         ("TranscriptView.swift", code_of(paired_source))):
+        for word, pattern in COPY_LEAK_PATTERNS.items():
+            if pattern.search(source):
+                out.append("%s uses %s: another way to copy, share or drag the text" % (name, word))
     code_block = []
     tool = re.search(r"struct\s+HostedToolRow\b[^{]*\{", blocks)
     if tool:
@@ -197,7 +209,7 @@ def scroll_violations(source):
         out.append("LazyVStack: the place rule needs real geometry")
     if "ConversationScroll.place(" not in code:
         out.append("ConversationScroll.place( is not called")
-    bottom = _block_spans(code, r"func\s+(?:scrollToLatest|latestButton)\([^)]*\)[^{]*\{")
+    bottom = _block_spans(code, r"func\s+(?:scrollToLatest|scrollToLatestOnAppear|latestButton)\([^)]*\)[^{]*\{")
     restore = _block_spans(code, r"func\s+restoreOnce\([^)]*\)[^{]*\{")
     tops = 0
     # `case .scrollTo(let target)` is the Kit's enum case (the restore decision), not a scroll.
@@ -212,6 +224,32 @@ def scroll_violations(source):
             out.append("a scrollTo outside scrollToLatest, latestButton and the one-shot restore")
     if tops != 1:
         out.append("%d `anchor: .top` scrollTo calls in the restore, not exactly one" % tops)
+    return out
+
+
+def appear_and_activity_violations(source):
+    """Rule 6b. The end-scroll on appear is decided by `AppearScroll` (never over a saved place, never under
+    a finger), and no `onChange(of:` is keyed on activity."""
+    code = code_of(source)
+    out = []
+    # The conversation's own handler is the one inside `ScrollViewReader` (it has the proxy).
+    appears = [m for m in re.finditer(r"\.onAppear\s*\{", code)
+               if "proxy" in code[m.end():balanced(code, m.end() - 1) - 1]]
+    if len(appears) != 1:
+        return ["%d .onAppear handlers take the scroll proxy, not exactly one" % len(appears)]
+    appear = appears[0]
+    body = code[appear.end():balanced(code, appear.end() - 1) - 1]
+    if "scrollToLatestOnAppear(" not in body:
+        out.append(".onAppear does not go through scrollToLatestOnAppear")
+    if re.search(r"scrollTo\s*\(|scrollToLatest\(", body):
+        out.append(".onAppear scrolls directly")
+    func = _block_spans(code, r"func\s+scrollToLatestOnAppear\([^)]*\)[^{]*\{")
+    if not func or not any("AppearScroll.scrollsToEnd(" in code[a:b] for a, b in func):
+        out.append("scrollToLatestOnAppear does not ask AppearScroll.scrollsToEnd(")
+    for m in re.finditer(r"\.onChange\s*\(\s*of:", code):
+        subject = call_args(code, code.index("(", m.start() + 1))
+        if re.search(r"activity", subject.split("{")[0], re.I):
+            out.append("an onChange(of:) is keyed on activity")
     return out
 
 
@@ -262,7 +300,7 @@ class RealTreeTests(unittest.TestCase):
         self.assertEqual(expansion_violations(_read(BLOCKS)), [])
 
     def test_selection_follows_selectable(self):
-        self.assertEqual(selection_violations(_read(BLOCKS), _read(REPLY_VIEW)), [])
+        self.assertEqual(selection_violations(_read(BLOCKS), _read(REPLY_VIEW), _read(PAIRED)), [])
 
     def test_no_legacy_control_on_the_focus_screen(self):
         files = _focus_screen_files()
@@ -271,6 +309,9 @@ class RealTreeTests(unittest.TestCase):
 
     def test_the_paired_chat_scrolls_like_the_chat(self):
         self.assertEqual(scroll_violations(_read(PAIRED)), [])
+
+    def test_the_appear_scroll_is_decided_by_the_rule_and_nothing_keys_on_activity(self):
+        self.assertEqual(appear_and_activity_violations(_read(PAIRED)), [])
 
     def test_the_paired_chat_draws_no_card_or_box(self):
         self.assertEqual(card_and_box_violations(_read(PAIRED)), [])
@@ -361,6 +402,48 @@ class SelectionBiteTests(unittest.TestCase):
 
     def test_the_guard_dropped_in_the_blocks_bites(self):
         self.assertTrue(selection_violations(_mutate(self.blocks, "} else if selectable {", "} else if true {"), self.reply))
+
+
+class CopyLeakBiteTests(unittest.TestCase):
+    def setUp(self):
+        self.blocks, self.reply, self.paired = _read(BLOCKS), _read(REPLY_VIEW), _read(PAIRED)
+
+    def test_each_word_bites_in_each_file(self):
+        for word in COPY_LEAK_PATTERNS:
+            extra = "\nlet x = Text(\"a\")." + word + "(nil)\n"
+            self.assertTrue(selection_violations(self.blocks + extra, self.reply, self.paired), word + " in blocks")
+            self.assertTrue(selection_violations(self.blocks, self.reply + extra, self.paired), word + " in reply")
+            self.assertTrue(selection_violations(self.blocks, self.reply, self.paired + extra), word + " in paired")
+
+    def test_a_comment_naming_one_does_not_count(self):
+        extra = "\n// no contextMenu, UIPasteboard, ShareLink, draggable, onDrag or .onCopyCommand here\n"
+        self.assertEqual(selection_violations(self.blocks + extra, self.reply + extra, self.paired + extra), [])
+
+
+class AppearAndActivityBiteTests(unittest.TestCase):
+    def setUp(self):
+        self.real = _read(PAIRED)
+
+    def test_the_appear_scrolling_directly_bites(self):
+        bad = _mutate(self.real, ".onAppear { scrollToLatestOnAppear(proxy) }", ".onAppear { scrollToLatest(proxy) }")
+        self.assertTrue(appear_and_activity_violations(bad))
+
+    def test_the_appear_with_an_extra_direct_scroll_bites(self):
+        bad = _mutate(self.real, ".onAppear { scrollToLatestOnAppear(proxy) }",
+                      ".onAppear { scrollToLatestOnAppear(proxy); proxy.scrollTo(Self.bottomID) }")
+        self.assertTrue(appear_and_activity_violations(bad))
+
+    def test_the_rule_dropped_from_the_helper_bites(self):
+        self.assertTrue(appear_and_activity_violations(
+            _mutate(self.real, "AppearScroll.scrollsToEnd(", "AppearScroll.other(")))
+
+    def test_an_on_change_keyed_on_activity_bites(self):
+        bad = _mutate(self.real, "            .onChange(of: transcriptTail) { old, new in",
+                      "            .onChange(of: daemon.activityModels[tag]) { _, _ in }\n            .onChange(of: transcriptTail) { old, new in")
+        self.assertTrue(appear_and_activity_violations(bad))
+
+    def test_an_activity_word_in_a_comment_does_not_count(self):
+        self.assertEqual(appear_and_activity_violations(self.real + "\n// .onChange(of: activity) is not used\n"), [])
 
 
 class LegacyControlBiteTests(unittest.TestCase):
