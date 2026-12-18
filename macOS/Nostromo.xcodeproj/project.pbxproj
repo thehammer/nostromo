@@ -154,8 +154,26 @@
 		NY0000000000000000000003 /* FredStateWording.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000001 /* FredStateWording.swift */; };
 		NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
 		NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000004 /* FredNeedsYouView.swift */; };
+		SL0000000000000000000005 /* FredSlackConnectSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000004 /* FredSlackConnectSheet.swift */; };
+		SL0000000000000000000006 /* FredSlackConnectSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000004 /* FredSlackConnectSheet.swift */; };
+		SL0000000000000000000026 /* FredSlackLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000025 /* FredSlackLinks.swift */; };
+		SL0000000000000000000027 /* FredSlackLinks.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000025 /* FredSlackLinks.swift */; };
+		SL0000000000000000000023 /* FredSlackSegments.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000022 /* FredSlackSegments.swift */; };
+		SL0000000000000000000024 /* FredSlackSegments.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000022 /* FredSlackSegments.swift */; };
+		SL0000000000000000000020 /* FredSlackConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000019 /* FredSlackConversationView.swift */; };
+		SL0000000000000000000021 /* FredSlackConversationView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000019 /* FredSlackConversationView.swift */; };
+		SL0000000000000000000002 /* FredSlackTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000001 /* FredSlackTabView.swift */; };
+		SL0000000000000000000003 /* FredSlackTabView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000001 /* FredSlackTabView.swift */; };
 		NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000007 /* FredStateWordingTests.swift */; };
 		NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */; };
+		SL0000000000000000000012 /* FredSlackWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000011 /* FredSlackWireTests.swift */; };
+		SL0000000000000000000010 /* FredSlackConnectSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */; };
+		SL0000000000000000000035 /* FredSlackMarkReadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000034 /* FredSlackMarkReadTests.swift */; };
+		SL0000000000000000000036 /* FredSlackConversationFixupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000037 /* FredSlackConversationFixupTests.swift */; };
+		SL0000000000000000000033 /* FredSlackLinksTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000032 /* FredSlackLinksTests.swift */; };
+		SL0000000000000000000031 /* FredSlackSegmentsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000030 /* FredSlackSegmentsTests.swift */; };
+		SL0000000000000000000029 /* FredSlackConversationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000028 /* FredSlackConversationTests.swift */; };
+		SL0000000000000000000008 /* FredSlackTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SL0000000000000000000007 /* FredSlackTabTests.swift */; };
 		WK0000000000000000000044 /* FredDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000045 /* FredDetailView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000043 /* FredDetailView.swift */; };
 		WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = WK0000000000000000000046 /* SendToAgentSheet.swift */; };
@@ -212,6 +230,7 @@
 		BP0000000000000000000003 /* DeviceWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000001 /* DeviceWire.swift */; };
 		JJ0000000000000000000011 /* IPCLatencyStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ0000000000000000000001 /* IPCLatencyStats.swift */; };
 		JJ0000000000000000000013 /* DaemonDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = JJ0000000000000000000002 /* DaemonDiagnostics.swift */; };
+		SP0000000000000000000002 /* SocketSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = SP0000000000000000000001 /* SocketSafety.swift */; };
 		AA0000020000000000000103 /* FileWatchers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000003 /* FileWatchers.swift */; };
 		AA0000020000000000000104 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000004 /* AppStore.swift */; };
 		AA0000020000000000000105 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000005 /* Theme.swift */; };
@@ -345,7 +364,9 @@
 		DD00000000000000000000A3 /* ChatModels.swift in TestSources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000030 /* ChatModels.swift */; };
 		DD00000000000000000000A4 /* ChatSession.swift in TestSources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000031 /* ChatSession.swift */; };
 		FF00000000000000000000A2 /* SidenavGrouping.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF00000000000000000000A1 /* SidenavGrouping.swift */; };
+		SAA2C0010002000000000000 /* SessionAutostartCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAA2C0010001000000000000 /* SessionAutostartCopy.swift */; };
 		FF00000000000000000000A3 /* SidenavGrouping.swift in TestSources */ = {isa = PBXBuildFile; fileRef = FF00000000000000000000A1 /* SidenavGrouping.swift */; };
+		SAA2C0010003000000000000 /* SessionAutostartCopy.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SAA2C0010001000000000000 /* SessionAutostartCopy.swift */; };
 		FF00000000000000000000B2 /* SidenavGroupingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF00000000000000000000B1 /* SidenavGroupingTests.swift */; };
 		HH00000000000000000000A1 /* PaneContentWireEqualityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH00000000000000000000A0 /* PaneContentWireEqualityTests.swift */; };
 		HH00000000000000A20003B0 /* DescribedInterfaceNoPaneFillSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = HH00000000000000A20003F0 /* DescribedInterfaceNoPaneFillSourceTests.swift */; };
@@ -605,6 +626,9 @@
 		MF000000000000000000B108 /* MotherOriginRowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MF000000000000000000B008 /* MotherOriginRowTests.swift */; };
 		MF000000000000000000B109 /* MotherRowLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MF000000000000000000B009 /* MotherRowLayoutTests.swift */; };
 		MF000000000000000000C103 /* MotherNoticeHeldBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MF000000000000000000C003 /* MotherNoticeHeldBarTests.swift */; };
+		SAA2T0030002000000000000 /* KeepSessionRunningMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAA2T0030001000000000000 /* KeepSessionRunningMenuTests.swift */; };
+		SAA2T0020002000000000000 /* FocusKeepRunningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAA2T0020001000000000000 /* FocusKeepRunningTests.swift */; };
+		SAA2T0010002000000000000 /* SessionAutostartCopyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SAA2T0010001000000000000 /* SessionAutostartCopyTests.swift */; };
 		MF000000000000000000C102 /* MotherNoticeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MF000000000000000000C002 /* MotherNoticeUITests.swift */; };
 		QG0000000000000000000B01 /* MotherQuotaGateControlTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = QG0000000000000000000B00 /* MotherQuotaGateControlTests.swift */; };
 		QG0000000000000000000B11 /* MotherQuotaStripTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = QG0000000000000000000B10 /* MotherQuotaStripTests.swift */; };
@@ -646,6 +670,7 @@
 		SBD12B000000000000000000 /* ShortcutListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD12F000000000000000000 /* ShortcutListTests.swift */; };
 		SBD13B000000000000000000 /* KeyboardShortcutsSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */; };
 		SBD14B000000000000000000 /* ShortcutSourceScanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */; };
+		SP0000000000000000000005 /* SigPipeGuardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SP0000000000000000000004 /* SigPipeGuardTests.swift */; };
 		SBC01T000000000000000000 /* ShortcutRules.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC01F000000000000000000 /* ShortcutRules.swift */; };
 		SBC02B000000000000000000 /* ShortcutSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC02F000000000000000000 /* ShortcutSettings.swift */; };
 		SBC02T000000000000000000 /* ShortcutSettings.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC02F000000000000000000 /* ShortcutSettings.swift */; };
@@ -679,8 +704,12 @@
 		APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = APA12F000000000000000000 /* AppearanceSettingsTests.swift */; };
 		KAW02B000000000000000000 /* KeepAwakeSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */; };
 		DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
+		DDS03B000000000000000000 /* DeviceDecisionsSettingsSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */; };
 		DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */; };
+		DDS03T000000000000000000 /* DeviceDecisionsSettingsSection.swift in TestSources */ = {isa = PBXBuildFile; fileRef = DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */; };
 		DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */; };
+		DDT02B000000000000000000 /* DecisionAnsweredFromDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */; };
+		DDT01B000000000000000000 /* DeviceDecisionsSwitchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */; };
 		SBC04T000000000000000000 /* KeyboardSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC04F000000000000000000 /* KeyboardSettingsViewController.swift */; };
 		SBC05B000000000000000000 /* ShortcutRecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
 		SBC05T000000000000000000 /* ShortcutRecorderView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBC05F000000000000000000 /* ShortcutRecorderView.swift */; };
@@ -706,6 +735,9 @@
 		ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */ = {isa = PBXBuildFile; fileRef = ZP0000000000000000000003 /* WindowPlacementLog.swift */; };
 		AU0000000000000000000011 /* ActivationAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
 		AU0000000000000000000012 /* ActivationAudit.swift in TestSources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000001 /* ActivationAudit.swift */; };
+		RM0000000000000000000002 /* RunMarker.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000003 /* RunMarker.swift in TestSources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000001 /* RunMarker.swift */; };
+		RM0000000000000000000012 /* RunMarkerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = RM0000000000000000000011 /* RunMarkerTests.swift */; };
 		AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AU0000000000000000000002 /* ActivationAuditTests.swift */; };
 		BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */; };
 		BP0000000000000000000024 /* PairQRTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BP0000000000000000000023 /* PairQRTests.swift */; };
@@ -830,6 +862,9 @@
 		ZZ0000000000000000NCH03 /* NoCodebaseSidebarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */; };
 		ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */; };
 		ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TBG01 /* TestBundleSetup.swift */; };
+		ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */; };
+		ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */; };
+		ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */; };
 		ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000TIG01 /* TestIsolationTests.swift */; };
 		ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */; };
 		ZZ0000000000000000RNGH01 /* RealNostromoGuard.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */; };
@@ -878,6 +913,7 @@
 		HY0000000000000000000202 /* DocumentContentView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = HY0000000000000000000002 /* DocumentContentView.swift */; };
 		WCO000000000000000000020 /* TranscriptDiagnostics.swift in TestSources */ = {isa = PBXBuildFile; fileRef = HH000000000000000000050 /* TranscriptDiagnostics.swift */; };
 		WCO000000000000000000021 /* DaemonDiagnostics.swift in TestSources */ = {isa = PBXBuildFile; fileRef = JJ0000000000000000000002 /* DaemonDiagnostics.swift */; };
+		SP0000000000000000000003 /* SocketSafety.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SP0000000000000000000001 /* SocketSafety.swift */; };
 		WCO000000000000000000022 /* DecisionPresenter.swift in TestSources */ = {isa = PBXBuildFile; fileRef = OO000000000000000000030 /* DecisionPresenter.swift */; };
 		MDW000000000000000000002 /* MotherDetailLabelWidthTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MDW000000000000000000001 /* MotherDetailLabelWidthTests.swift */; };
 		MVC000000000000000000002 /* MotherOverviewAndCrewOverflowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = MVC000000000000000000001 /* MotherOverviewAndCrewOverflowTests.swift */; };
@@ -1104,6 +1140,19 @@
 		SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */; };
 		SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
 		SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */; };
+		EA000000000000000000A001 /* EnvAccessWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F001 /* EnvAccessWire.swift */; };
+		EA000000000000000000A002 /* EnvAccessStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F002 /* EnvAccessStore.swift */; };
+		EA000000000000000000A003 /* TunnelConfirmPresenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F003 /* TunnelConfirmPresenter.swift */; };
+		EA000000000000000000A004 /* EnvPolicySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F004 /* EnvPolicySheet.swift */; };
+		EA000000000000000000T001 /* EnvAccessWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F001 /* EnvAccessWire.swift */; };
+		EA000000000000000000T002 /* EnvAccessStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F002 /* EnvAccessStore.swift */; };
+		EA000000000000000000A008 /* EnvTunnelConfirmSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */; };
+		EA000000000000000000A009 /* EnvPolicyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F009 /* EnvPolicyView.swift */; };
+		EA000000000000000000T008 /* EnvTunnelConfirmSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */; };
+		EA000000000000000000T009 /* EnvPolicyView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F009 /* EnvPolicyView.swift */; };
+		EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F005 /* EnvAccessWireTests.swift */; };
+		EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F006 /* EnvAccessWordingTests.swift */; };
+		EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -1225,8 +1274,21 @@
 		WK0000000000000000000077 /* FredSurfaceViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSurfaceViewTests.swift; sourceTree = "<group>"; };
 		NY0000000000000000000001 /* FredStateWording.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWording.swift; sourceTree = "<group>"; };
 		NY0000000000000000000004 /* FredNeedsYouView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouView.swift; sourceTree = "<group>"; };
+		SL0000000000000000000004 /* FredSlackConnectSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConnectSheet.swift; sourceTree = "<group>"; };
+		SL0000000000000000000025 /* FredSlackLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackLinks.swift; sourceTree = "<group>"; };
+		SL0000000000000000000022 /* FredSlackSegments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackSegments.swift; sourceTree = "<group>"; };
+		SL0000000000000000000019 /* FredSlackConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConversationView.swift; sourceTree = "<group>"; };
+		SL0000000000000000000001 /* FredSlackTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackTabView.swift; sourceTree = "<group>"; };
 		NY0000000000000000000007 /* FredStateWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredStateWordingTests.swift; sourceTree = "<group>"; };
 		NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredNeedsYouSurfaceTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000011 /* FredSlackWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackWireTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConnectSheetTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000034 /* FredSlackMarkReadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackMarkReadTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000037 /* FredSlackConversationFixupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConversationFixupTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000032 /* FredSlackLinksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackLinksTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000030 /* FredSlackSegmentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackSegmentsTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000028 /* FredSlackConversationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackConversationTests.swift; sourceTree = "<group>"; };
+		SL0000000000000000000007 /* FredSlackTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredSlackTabTests.swift; sourceTree = "<group>"; };
 		WK00000000000000000000B1 /* FredDetailHardeningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FredDetailHardeningTests.swift; sourceTree = "<group>"; };
 		WK0000000000000000000079 /* FocusBadgesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusBadgesTests.swift; sourceTree = "<group>"; };
 		TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolsOfflineBadgeTests.swift; sourceTree = "<group>"; };
@@ -1328,6 +1390,7 @@
 		LL0000000000000000000013 /* CodePaneRenderAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodePaneRenderAuditTests.swift; sourceTree = "<group>"; };
 		DD00000000000000000000A0 /* SessionHealthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionHealthTests.swift; sourceTree = "<group>"; };
 		FF00000000000000000000A1 /* SidenavGrouping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidenavGrouping.swift; sourceTree = "<group>"; };
+		SAA2C0010001000000000000 /* SessionAutostartCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionAutostartCopy.swift; sourceTree = "<group>"; };
 		FF00000000000000000000B1 /* SidenavGroupingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidenavGroupingTests.swift; sourceTree = "<group>"; };
 		HH00000000000000000000A0 /* PaneContentWireEqualityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneContentWireEqualityTests.swift; sourceTree = "<group>"; };
 		HH00000000000000A20003F0 /* DescribedInterfaceNoPaneFillSourceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DescribedInterfaceNoPaneFillSourceTests.swift; sourceTree = "<group>"; };
@@ -1361,6 +1424,7 @@
 		PP0000000000000000000001 /* TicketBlockDocumentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TicketBlockDocumentTests.swift; sourceTree = "<group>"; };
 		JJ0000000000000000000001 /* IPCLatencyStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPCLatencyStats.swift; sourceTree = "<group>"; };
 		JJ0000000000000000000002 /* DaemonDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DaemonDiagnostics.swift; sourceTree = "<group>"; };
+		SP0000000000000000000001 /* SocketSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SocketSafety.swift; sourceTree = "<group>"; };
 		JJ0000000000000000000003 /* IPCLatencyStatsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPCLatencyStatsTests.swift; sourceTree = "<group>"; };
 		BB00000000000000000000G1 /* NostromoTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NostromoTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		HH000000000000000000010 /* TurnReconciler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnReconciler.swift; sourceTree = "<group>"; };
@@ -1519,6 +1583,9 @@
 		MF000000000000000000B008 /* MotherOriginRowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherOriginRowTests.swift; sourceTree = "<group>"; };
 		MF000000000000000000B009 /* MotherRowLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherRowLayoutTests.swift; sourceTree = "<group>"; };
 		MF000000000000000000C003 /* MotherNoticeHeldBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherNoticeHeldBarTests.swift; sourceTree = "<group>"; };
+		SAA2T0030001000000000000 /* KeepSessionRunningMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepSessionRunningMenuTests.swift; sourceTree = "<group>"; };
+		SAA2T0020001000000000000 /* FocusKeepRunningTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusKeepRunningTests.swift; sourceTree = "<group>"; };
+		SAA2T0010001000000000000 /* SessionAutostartCopyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionAutostartCopyTests.swift; sourceTree = "<group>"; };
 		MF000000000000000000C002 /* MotherNoticeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherNoticeUITests.swift; sourceTree = "<group>"; };
 		QG0000000000000000000B00 /* MotherQuotaGateControlTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherQuotaGateControlTests.swift; sourceTree = "<group>"; };
 		QG0000000000000000000B10 /* MotherQuotaStripTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotherQuotaStripTests.swift; sourceTree = "<group>"; };
@@ -1572,7 +1639,10 @@
 		APA12F000000000000000000 /* AppearanceSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSettingsTests.swift; sourceTree = "<group>"; };
 		KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeepAwakeSettingsTests.swift; sourceTree = "<group>"; };
 		DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSettingsSection.swift; sourceTree = "<group>"; };
+		DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceDecisionsSettingsSection.swift; sourceTree = "<group>"; };
 		DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceApprovalsSwitchTests.swift; sourceTree = "<group>"; };
+		DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DecisionAnsweredFromDeviceTests.swift; sourceTree = "<group>"; };
+		DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceDecisionsSwitchTests.swift; sourceTree = "<group>"; };
 		SBC05F000000000000000000 /* ShortcutRecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRecorderView.swift; sourceTree = "<group>"; };
 		SBC20F000000000000000000 /* KeyShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyShortcutTests.swift; sourceTree = "<group>"; };
 		SBC21F000000000000000000 /* ShortcutRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutRulesTests.swift; sourceTree = "<group>"; };
@@ -1583,11 +1653,14 @@
 		SBD12F000000000000000000 /* ShortcutListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutListTests.swift; sourceTree = "<group>"; };
 		SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardShortcutsSheetTests.swift; sourceTree = "<group>"; };
 		SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSourceScanTests.swift; sourceTree = "<group>"; };
+		SP0000000000000000000004 /* SigPipeGuardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SigPipeGuardTests.swift; sourceTree = "<group>"; };
 		SBC22F000000000000000000 /* ShortcutSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShortcutSettingsTests.swift; sourceTree = "<group>"; };
 		SBC23F000000000000000000 /* SettingsWindowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsWindowTests.swift; sourceTree = "<group>"; };
 		SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarMenuShortcutTests.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000002 /* PlacementMachine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlacementMachine.swift; sourceTree = "<group>"; };
 		ZP0000000000000000000003 /* WindowPlacementLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowPlacementLog.swift; sourceTree = "<group>"; };
+		RM0000000000000000000001 /* RunMarker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarker.swift; sourceTree = "<group>"; };
+		RM0000000000000000000011 /* RunMarkerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunMarkerTests.swift; sourceTree = "<group>"; };
 		AU0000000000000000000001 /* ActivationAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAudit.swift; sourceTree = "<group>"; };
 		AU0000000000000000000002 /* ActivationAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivationAuditTests.swift; sourceTree = "<group>"; };
 		BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OperatorPresenceReporterTests.swift; sourceTree = "<group>"; };
@@ -1686,6 +1759,9 @@
 		ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodebaseSidebarTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodebaseCreateTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TBG01 /* TestBundleSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestBundleSetup.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorder.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderProfileRuntime.swift; sourceTree = "<group>"; };
+		ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverageRecorderTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000TIG01 /* TestIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestIsolationTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoStateIsolationTests.swift; sourceTree = "<group>"; };
 		ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RealNostromoGuard.swift; sourceTree = "<group>"; };
@@ -1868,6 +1944,15 @@
 		SAC5DBD98EC19712B5680D2E /* AccessChipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessChipTests.swift; sourceTree = "<group>"; };
 		SACC514B6470D64A07BCD88E /* DevicesSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsTests.swift; sourceTree = "<group>"; };
 		SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesSettingsViewController.swift; sourceTree = "<group>"; };
+		EA000000000000000000F001 /* EnvAccessWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWire.swift; sourceTree = "<group>"; };
+		EA000000000000000000F002 /* EnvAccessStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessStore.swift; sourceTree = "<group>"; };
+		EA000000000000000000F003 /* TunnelConfirmPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelConfirmPresenter.swift; sourceTree = "<group>"; };
+		EA000000000000000000F004 /* EnvPolicySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvPolicySheet.swift; sourceTree = "<group>"; };
+		EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvTunnelConfirmSheet.swift; sourceTree = "<group>"; };
+		EA000000000000000000F009 /* EnvPolicyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvPolicyView.swift; sourceTree = "<group>"; };
+		EA000000000000000000F005 /* EnvAccessWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWireTests.swift; sourceTree = "<group>"; };
+		EA000000000000000000F006 /* EnvAccessWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWordingTests.swift; sourceTree = "<group>"; };
+		EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessSheetLayoutTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1942,6 +2027,8 @@
 				TP000000000000000000F003 /* TerminalLatencyStats.swift */,
 				TP000000000000000000F012 /* RemoteShellWire.swift */,
 				TP000000000000000000F013 /* RemoteShellStore.swift */,
+				EA000000000000000000F001 /* EnvAccessWire.swift */,
+				EA000000000000000000F002 /* EnvAccessStore.swift */,
 				TP000000000000000000F019 /* TurnOrigin.swift */,
 				WK0000000000000000000001 /* WorkModels.swift */,
 				WK0000000000000000000004 /* WorkStore.swift */,
@@ -1957,6 +2044,7 @@
 				ZP0000000000000000000002 /* PlacementMachine.swift */,
 				ZP0000000000000000000003 /* WindowPlacementLog.swift */,
 				AU0000000000000000000001 /* ActivationAudit.swift */,
+				RM0000000000000000000001 /* RunMarker.swift */,
 				QH0000000000000000000001 /* NostromoHome.swift */,
 				HH000000000000000000020 /* TurnPayloadStore.swift */,
 				HH000000000000000000030 /* ThumbnailLoader.swift */,
@@ -1988,6 +2076,7 @@
 				AA0000020000000000000032 /* FocusStore.swift */,
 				JJ0000000000000000000001 /* IPCLatencyStats.swift */,
 				JJ0000000000000000000002 /* DaemonDiagnostics.swift */,
+				SP0000000000000000000001 /* SocketSafety.swift */,
 				ZZ0000000000000000TF0300 /* TranscriptFoldStore.swift */,
 				ZZ0000000000000000CH4A00 /* ComposerHistoryStore.swift */,
 				ZZ0000000000000000MQ2A00 /* SessionQueueModel.swift */,
@@ -2051,6 +2140,7 @@
 				KAW01F000000000000000000 /* DaemonSettingsViewController.swift */,
 				SACFEA5DDFF8083EBA18204F /* DevicesSettingsViewController.swift */,
 				DAP03F000000000000000000 /* DeviceApprovalsSettingsSection.swift */,
+				DDS03F000000000000000000 /* DeviceDecisionsSettingsSection.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -2149,6 +2239,7 @@
 				DP0000000000000000000004 /* DecisionCoordinator.swift */,
 				DP0000000000000000000007 /* AttentionRegistry.swift */,
 				FF00000000000000000000A1 /* SidenavGrouping.swift */,
+				SAA2C0010001000000000000 /* SessionAutostartCopy.swift */,
 				CC00000000000000000000B0 /* DiffColoring.swift */,
 				LL0000000000000000000001 /* CodeDocument.swift */,
 				LL0000000000000000000002 /* DiffDocument.swift */,
@@ -2175,6 +2266,7 @@
 				ZZ0000000000000000TK9000 /* Tracker */,
 				CL0000000000000000000030 /* Login */,
 				SACBBB24FCEE9077F9DDF864 /* Access */,
+				EA000000000000000000G001 /* EnvAccess */,
 			);
 			path = UI;
 			sourceTree = "<group>";
@@ -2213,6 +2305,11 @@
 				WK0000000000000000000043 /* FredDetailView.swift */,
 				NY0000000000000000000001 /* FredStateWording.swift */,
 				NY0000000000000000000004 /* FredNeedsYouView.swift */,
+				SL0000000000000000000004 /* FredSlackConnectSheet.swift */,
+				SL0000000000000000000025 /* FredSlackLinks.swift */,
+				SL0000000000000000000022 /* FredSlackSegments.swift */,
+				SL0000000000000000000019 /* FredSlackConversationView.swift */,
+				SL0000000000000000000001 /* FredSlackTabView.swift */,
 				WK0000000000000000000055 /* TeriBindings.swift */,
 				WK0000000000000000000057 /* FredBindings.swift */,
 				AA0000020000000000000020 /* MotherView.swift */,
@@ -2264,6 +2361,9 @@
 				TP000000000000000000F011 /* TerminalFitnessTests.swift */,
 				TP000000000000000000F027 /* RemoteShellStoreTests.swift */,
 				TP000000000000000000F028 /* RemoteShellWireTests.swift */,
+				EA000000000000000000F005 /* EnvAccessWireTests.swift */,
+				EA000000000000000000F006 /* EnvAccessWordingTests.swift */,
+				EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */,
 				TP000000000000000000F029 /* ProjectDetectionTests.swift */,
 				TP000000000000000000F030 /* TerminalChromeModelTests.swift */,
 				TP000000000000000000F031 /* IdleCountdownModelTests.swift */,
@@ -2328,6 +2428,14 @@
 				WK0000000000000000000077 /* FredSurfaceViewTests.swift */,
 				NY0000000000000000000007 /* FredStateWordingTests.swift */,
 				NY0000000000000000000009 /* FredNeedsYouSurfaceTests.swift */,
+				SL0000000000000000000011 /* FredSlackWireTests.swift */,
+				SL0000000000000000000009 /* FredSlackConnectSheetTests.swift */,
+				SL0000000000000000000034 /* FredSlackMarkReadTests.swift */,
+				SL0000000000000000000032 /* FredSlackLinksTests.swift */,
+				SL0000000000000000000030 /* FredSlackSegmentsTests.swift */,
+				SL0000000000000000000028 /* FredSlackConversationTests.swift */,
+				SL0000000000000000000037 /* FredSlackConversationFixupTests.swift */,
+				SL0000000000000000000007 /* FredSlackTabTests.swift */,
 				WK00000000000000000000B1 /* FredDetailHardeningTests.swift */,
 				WK0000000000000000000079 /* FocusBadgesTests.swift */,
 				TF000000000000000000A010 /* ToolsOfflineBadgeTests.swift */,
@@ -2463,6 +2571,8 @@
 				APA12F000000000000000000 /* AppearanceSettingsTests.swift */,
 				KAW02F000000000000000000 /* KeepAwakeSettingsTests.swift */,
 				DAP02F000000000000000000 /* DeviceApprovalsSwitchTests.swift */,
+				DDT02F000000000000000000 /* DecisionAnsweredFromDeviceTests.swift */,
+				DDT01F000000000000000000 /* DeviceDecisionsSwitchTests.swift */,
 				FIX02F000000000000000000 /* TerminalOpacityGateTests.swift */,
 				FIX03F000000000000000000 /* ColourPanelLifetimeTests.swift */,
 				SBA000000000000000000F13 /* SidebarGlassContrastTests.swift */,
@@ -2473,6 +2583,7 @@
 				SBD12F000000000000000000 /* ShortcutListTests.swift */,
 				SBD13F000000000000000000 /* KeyboardShortcutsSheetTests.swift */,
 				SBD14F000000000000000000 /* ShortcutSourceScanTests.swift */,
+				SP0000000000000000000004 /* SigPipeGuardTests.swift */,
 				SBC22F000000000000000000 /* ShortcutSettingsTests.swift */,
 				SBC23F000000000000000000 /* SettingsWindowTests.swift */,
 				SBC24F000000000000000000 /* SidebarMenuShortcutTests.swift */,
@@ -2537,6 +2648,9 @@
 				MF000000000000000000B008 /* MotherOriginRowTests.swift */,
 				MF000000000000000000B009 /* MotherRowLayoutTests.swift */,
 				MF000000000000000000C003 /* MotherNoticeHeldBarTests.swift */,
+				SAA2T0030001000000000000 /* KeepSessionRunningMenuTests.swift */,
+				SAA2T0020001000000000000 /* FocusKeepRunningTests.swift */,
+				SAA2T0010001000000000000 /* SessionAutostartCopyTests.swift */,
 				MF000000000000000000C002 /* MotherNoticeUITests.swift */,
 				QG0000000000000000000B00 /* MotherQuotaGateControlTests.swift */,
 				QG0000000000000000000B10 /* MotherQuotaStripTests.swift */,
@@ -2582,6 +2696,7 @@
 				ZP0000000000000000000033 /* WindowPlacementControllerTests.swift */,
 				ZP0000000000000000000034 /* WindowPlacementLogTests.swift */,
 				AU0000000000000000000002 /* ActivationAuditTests.swift */,
+				RM0000000000000000000011 /* RunMarkerTests.swift */,
 				BP0000000000000000000025 /* OperatorPresenceReporterTests.swift */,
 				BP0000000000000000000023 /* PairQRTests.swift */,
 				BP0000000000000000000021 /* DeviceWireDecodingTests.swift */,
@@ -2637,6 +2752,9 @@
 				ZZ0000000000000000NCG03 /* NoCodebaseSidebarTests.swift */,
 				ZZ0000000000000000NCG02 /* NoCodebaseCreateTests.swift */,
 				ZZ0000000000000000TBG01 /* TestBundleSetup.swift */,
+				ZZ0000000000000000CVRG01 /* CoverageRecorder.swift */,
+				ZZ0000000000000000CVPG01 /* CoverageRecorderProfileRuntime.swift */,
+				ZZ0000000000000000CVTG01 /* CoverageRecorderTests.swift */,
 				ZZ0000000000000000TIG01 /* TestIsolationTests.swift */,
 				ZZ0000000000000000NSIG01 /* NostromoStateIsolationTests.swift */,
 				ZZ0000000000000000RNGG01 /* RealNostromoGuard.swift */,
@@ -2833,6 +2951,17 @@
 			path = Access;
 			sourceTree = "<group>";
 		};
+		EA000000000000000000G001 /* EnvAccess */ = {
+			isa = PBXGroup;
+			children = (
+				EA000000000000000000F003 /* TunnelConfirmPresenter.swift */,
+				EA000000000000000000F004 /* EnvPolicySheet.swift */,
+				EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */,
+				EA000000000000000000F009 /* EnvPolicyView.swift */,
+			);
+			path = EnvAccess;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -2963,6 +3092,12 @@
 				FIX01B000000000000000000 /* TerminalOpacityGate.swift in Sources */,
 				TP000000000000000000A012 /* RemoteShellWire.swift in Sources */,
 				TP000000000000000000A013 /* RemoteShellStore.swift in Sources */,
+				EA000000000000000000A001 /* EnvAccessWire.swift in Sources */,
+				EA000000000000000000A002 /* EnvAccessStore.swift in Sources */,
+				EA000000000000000000A003 /* TunnelConfirmPresenter.swift in Sources */,
+				EA000000000000000000A004 /* EnvPolicySheet.swift in Sources */,
+				EA000000000000000000A008 /* EnvTunnelConfirmSheet.swift in Sources */,
+				EA000000000000000000A009 /* EnvPolicyView.swift in Sources */,
 				TP000000000000000000A014 /* ToastAction.swift in Sources */,
 				TP000000000000000000A015 /* TerminalChromeModel.swift in Sources */,
 				TP000000000000000000A016 /* IdleCountdownModel.swift in Sources */,
@@ -3028,6 +3163,11 @@
 				WK0000000000000000000044 /* FredDetailView.swift in Sources */,
 				NY0000000000000000000002 /* FredStateWording.swift in Sources */,
 				NY0000000000000000000005 /* FredNeedsYouView.swift in Sources */,
+				SL0000000000000000000005 /* FredSlackConnectSheet.swift in Sources */,
+				SL0000000000000000000026 /* FredSlackLinks.swift in Sources */,
+				SL0000000000000000000023 /* FredSlackSegments.swift in Sources */,
+				SL0000000000000000000020 /* FredSlackConversationView.swift in Sources */,
+				SL0000000000000000000002 /* FredSlackTabView.swift in Sources */,
 				WK0000000000000000000047 /* SendToAgentSheet.swift in Sources */,
 				WK0000000000000000000050 /* FocusBadges.swift in Sources */,
 				TF000000000000000000A001 /* ToolsOfflineBadge.swift in Sources */,
@@ -3097,6 +3237,7 @@
 				ZP0000000000000000000012 /* PlacementMachine.swift in Sources */,
 				ZP0000000000000000000013 /* WindowPlacementLog.swift in Sources */,
 				AU0000000000000000000011 /* ActivationAudit.swift in Sources */,
+				RM0000000000000000000002 /* RunMarker.swift in Sources */,
 				QH0000000000000000000002 /* NostromoHome.swift in Sources */,
 				ZP0000000000000000000014 /* WindowPlacementController.swift in Sources */,
 				AA0000020000000000000101 /* Models.swift in Sources */,
@@ -3181,6 +3322,7 @@
 				OO0000000000000000000102 /* TicketContentView.swift in Sources */,
 				HY0000000000000000000102 /* DocumentContentView.swift in Sources */,
 				FF00000000000000000000A2 /* SidenavGrouping.swift in Sources */,
+				SAA2C0010002000000000000 /* SessionAutostartCopy.swift in Sources */,
 				GG00000000000000000000A2 /* ProcessRunner.swift in Sources */,
 				RO00000000000000000000A2 /* RepoOrg.swift in Sources */,
 				ML0000000000000000000002 /* BranchProvider.swift in Sources */,
@@ -3208,6 +3350,7 @@
 				II000000000000000000041 /* LoadHarnessTargeting.swift in Sources */,
 				JJ0000000000000000000011 /* IPCLatencyStats.swift in Sources */,
 				JJ0000000000000000000013 /* DaemonDiagnostics.swift in Sources */,
+				SP0000000000000000000002 /* SocketSafety.swift in Sources */,
 				KK0000000000000000000021 /* TabRegionView.swift in Sources */,
 				RP0000000000000000000029 /* PerriRowControls.swift in Sources */,
 				RP0000000000000000000026 /* PerriFocusContainerView.swift in Sources */,
@@ -3281,6 +3424,7 @@
 				SAC3BB1BDEE6DA4DF307B58C /* AccessPopover.swift in Sources */,
 				SAC9FC77176B48664940FD4D /* DevicesSettingsViewController.swift in Sources */,
 				DAP03B000000000000000000 /* DeviceApprovalsSettingsSection.swift in Sources */,
+				DDS03B000000000000000000 /* DeviceDecisionsSettingsSection.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -3304,6 +3448,10 @@
 				TP000000000000000000T011 /* TerminalFitnessTests.swift in Sources */,
 				TP000000000000000000T012 /* RemoteShellWire.swift in TestSources */,
 				TP000000000000000000T013 /* RemoteShellStore.swift in TestSources */,
+				EA000000000000000000T001 /* EnvAccessWire.swift in TestSources */,
+				EA000000000000000000T002 /* EnvAccessStore.swift in TestSources */,
+				EA000000000000000000T008 /* EnvTunnelConfirmSheet.swift in TestSources */,
+				EA000000000000000000T009 /* EnvPolicyView.swift in TestSources */,
 				TP000000000000000000T014 /* ToastAction.swift in TestSources */,
 				TP000000000000000000T015 /* TerminalChromeModel.swift in TestSources */,
 				TP000000000000000000T016 /* IdleCountdownModel.swift in TestSources */,
@@ -3357,6 +3505,9 @@
 				SR0000000000000000000A02 /* ScreenshotRedaction.swift in TestSources */,
 				TP000000000000000000T027 /* RemoteShellStoreTests.swift in Sources */,
 				TP000000000000000000T028 /* RemoteShellWireTests.swift in Sources */,
+				EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */,
+				EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */,
+				EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */,
 				TP000000000000000000T029 /* ProjectDetectionTests.swift in Sources */,
 				TP000000000000000000T030 /* TerminalChromeModelTests.swift in Sources */,
 				TP000000000000000000T031 /* IdleCountdownModelTests.swift in Sources */,
@@ -3416,6 +3567,7 @@
 				ZP0000000000000000000022 /* PlacementMachine.swift in TestSources */,
 				ZP0000000000000000000023 /* WindowPlacementLog.swift in TestSources */,
 				AU0000000000000000000012 /* ActivationAudit.swift in TestSources */,
+				RM0000000000000000000003 /* RunMarker.swift in TestSources */,
 				QH0000000000000000000003 /* NostromoHome.swift in TestSources */,
 				ZP0000000000000000000024 /* WindowPlacementController.swift in TestSources */,
 				ZP0000000000000000000025 /* NostromoWindow.swift in TestSources */,
@@ -3430,6 +3582,7 @@
 				ZP0000000000000000000043 /* WindowPlacementControllerTests.swift in Sources */,
 				ZP0000000000000000000044 /* WindowPlacementLogTests.swift in Sources */,
 				AU0000000000000000000022 /* ActivationAuditTests.swift in Sources */,
+				RM0000000000000000000012 /* RunMarkerTests.swift in Sources */,
 				BP0000000000000000000026 /* OperatorPresenceReporterTests.swift in Sources */,
 				BP0000000000000000000024 /* PairQRTests.swift in Sources */,
 				BP0000000000000000000022 /* DeviceWireDecodingTests.swift in Sources */,
@@ -3468,6 +3621,11 @@
 				WK0000000000000000000045 /* FredDetailView.swift in TestSources */,
 				NY0000000000000000000003 /* FredStateWording.swift in TestSources */,
 				NY0000000000000000000006 /* FredNeedsYouView.swift in TestSources */,
+				SL0000000000000000000006 /* FredSlackConnectSheet.swift in TestSources */,
+				SL0000000000000000000027 /* FredSlackLinks.swift in TestSources */,
+				SL0000000000000000000024 /* FredSlackSegments.swift in TestSources */,
+				SL0000000000000000000021 /* FredSlackConversationView.swift in TestSources */,
+				SL0000000000000000000003 /* FredSlackTabView.swift in TestSources */,
 				WK0000000000000000000048 /* SendToAgentSheet.swift in TestSources */,
 				WK0000000000000000000051 /* FocusBadges.swift in TestSources */,
 				TF000000000000000000A002 /* ToolsOfflineBadge.swift in TestSources */,
@@ -3495,6 +3653,14 @@
 				WK0000000000000000000078 /* FredSurfaceViewTests.swift in Sources */,
 				NY0000000000000000000008 /* FredStateWordingTests.swift in Sources */,
 				NY0000000000000000000010 /* FredNeedsYouSurfaceTests.swift in Sources */,
+				SL0000000000000000000012 /* FredSlackWireTests.swift in Sources */,
+				SL0000000000000000000010 /* FredSlackConnectSheetTests.swift in Sources */,
+				SL0000000000000000000035 /* FredSlackMarkReadTests.swift in Sources */,
+				SL0000000000000000000033 /* FredSlackLinksTests.swift in Sources */,
+				SL0000000000000000000031 /* FredSlackSegmentsTests.swift in Sources */,
+				SL0000000000000000000029 /* FredSlackConversationTests.swift in Sources */,
+				SL0000000000000000000036 /* FredSlackConversationFixupTests.swift in Sources */,
+				SL0000000000000000000008 /* FredSlackTabTests.swift in Sources */,
 				WK00000000000000000000B2 /* FredDetailHardeningTests.swift in Sources */,
 				WK0000000000000000000080 /* FocusBadgesTests.swift in Sources */,
 				TF000000000000000000A011 /* ToolsOfflineBadgeTests.swift in Sources */,
@@ -3617,6 +3783,7 @@
 				DD00000000000000000000A3 /* ChatModels.swift in TestSources */,
 				DD00000000000000000000A4 /* ChatSession.swift in TestSources */,
 				FF00000000000000000000A3 /* SidenavGrouping.swift in TestSources */,
+				SAA2C0010003000000000000 /* SessionAutostartCopy.swift in TestSources */,
 				FF00000000000000000000B2 /* SidenavGroupingTests.swift in Sources */,
 				GG00000000000000000000A3 /* ProcessRunner.swift in TestSources */,
 				RO00000000000000000000A3 /* RepoOrg.swift in TestSources */,
@@ -3748,6 +3915,8 @@
 				APA12B000000000000000000 /* AppearanceSettingsTests.swift in Sources */,
 				KAW02B000000000000000000 /* KeepAwakeSettingsTests.swift in Sources */,
 				DAP02B000000000000000000 /* DeviceApprovalsSwitchTests.swift in Sources */,
+				DDT02B000000000000000000 /* DecisionAnsweredFromDeviceTests.swift in Sources */,
+				DDT01B000000000000000000 /* DeviceDecisionsSwitchTests.swift in Sources */,
 				FIX02B000000000000000000 /* TerminalOpacityGateTests.swift in Sources */,
 				FIX03B000000000000000000 /* ColourPanelLifetimeTests.swift in Sources */,
 				SBA000000000000000000B13 /* SidebarGlassContrastTests.swift in Sources */,
@@ -3758,6 +3927,7 @@
 				SBD12B000000000000000000 /* ShortcutListTests.swift in Sources */,
 				SBD13B000000000000000000 /* KeyboardShortcutsSheetTests.swift in Sources */,
 				SBD14B000000000000000000 /* ShortcutSourceScanTests.swift in Sources */,
+				SP0000000000000000000005 /* SigPipeGuardTests.swift in Sources */,
 				SBC22B000000000000000000 /* ShortcutSettingsTests.swift in Sources */,
 				SBC23B000000000000000000 /* SettingsWindowTests.swift in Sources */,
 				SBC24B000000000000000000 /* SidebarMenuShortcutTests.swift in Sources */,
@@ -3835,6 +4005,9 @@
 				MF000000000000000000B108 /* MotherOriginRowTests.swift in Sources */,
 				MF000000000000000000B109 /* MotherRowLayoutTests.swift in Sources */,
 				MF000000000000000000C103 /* MotherNoticeHeldBarTests.swift in Sources */,
+				SAA2T0030002000000000000 /* KeepSessionRunningMenuTests.swift in Sources */,
+				SAA2T0020002000000000000 /* FocusKeepRunningTests.swift in Sources */,
+				SAA2T0010002000000000000 /* SessionAutostartCopyTests.swift in Sources */,
 				MF000000000000000000C102 /* MotherNoticeUITests.swift in Sources */,
 				QG0000000000000000000B01 /* MotherQuotaGateControlTests.swift in Sources */,
 				QG0000000000000000000B11 /* MotherQuotaStripTests.swift in Sources */,
@@ -3931,6 +4104,7 @@
 				HY0000000000000000000202 /* DocumentContentView.swift in TestSources */,
 				WCO000000000000000000020 /* TranscriptDiagnostics.swift in TestSources */,
 				WCO000000000000000000021 /* DaemonDiagnostics.swift in TestSources */,
+				SP0000000000000000000003 /* SocketSafety.swift in TestSources */,
 				WCO000000000000000000022 /* DecisionPresenter.swift in TestSources */,
 				WCO000000000000000000023 /* TranscriptLoadHarness.swift in TestSources */,
 				ZZ0000000000000000BA2201 /* TranscriptAnchorProbeTests.swift in Sources */,
@@ -3968,6 +4142,9 @@
 				ZZ0000000000000000NCH03 /* NoCodebaseSidebarTests.swift in Sources */,
 				ZZ0000000000000000NCH02 /* NoCodebaseCreateTests.swift in Sources */,
 				ZZ0000000000000000TBH01 /* TestBundleSetup.swift in Sources */,
+				ZZ0000000000000000CVRH01 /* CoverageRecorder.swift in Sources */,
+				ZZ0000000000000000CVPH01 /* CoverageRecorderProfileRuntime.swift in Sources */,
+				ZZ0000000000000000CVTH01 /* CoverageRecorderTests.swift in Sources */,
 				ZZ0000000000000000TIH01 /* TestIsolationTests.swift in Sources */,
 				ZZ0000000000000000NSIH01 /* NostromoStateIsolationTests.swift in Sources */,
 				ZZ0000000000000000RNGH01 /* RealNostromoGuard.swift in Sources */,
@@ -4042,6 +4219,7 @@
 				SAC47FA387BB666AF94C6B46 /* DevicesSettingsTests.swift in Sources */,
 				SAC627E94D403BCDC7B4CCF9 /* DevicesSettingsViewController.swift in TestSources */,
 				DAP03T000000000000000000 /* DeviceApprovalsSettingsSection.swift in TestSources */,
+				DDS03T000000000000000000 /* DeviceDecisionsSettingsSection.swift in TestSources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -4184,6 +4362,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
 			};
@@ -4199,6 +4378,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.hammer.nostromo.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(NOSTROMO_COVERAGE_RECORDER_CONDITION)";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;

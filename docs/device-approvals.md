@@ -9,6 +9,9 @@ Daemon only (slice 1a). The Mac app's switch and "Allowed from <device>" text ar
 signing are slice 1c. The operator-facing parts of Act (grant, accept, activity) are in the
 [README](../README.md#act-tier-letting-a-phone-send-to-sessions-grant-only) and [device-activity.md](device-activity.md).
 
+Answering a decision a session asked (`nostromo.ask_decision`) from a device is the sibling feature, with its own
+switch: see [device-decisions.md](device-decisions.md).
+
 ## The rule
 
 * **Which prompts.** Only in a focus the device can already send to: Act tier, accepted on that Mac under its
@@ -299,9 +302,9 @@ Slice 2 (daemon part): the primary's push engine (`src/push/`, see [prds/push-re
   host's.
 * **The tag in `push_detail`.** `push_detail` for an approval item never carries text; it carries the session's
   `tag` only to a device that may answer it; to a device that may not be told about the item, it answers like a stale reference (not waiting), as `push_waiting` does; so the phone's app can open that chat after a tap. The tag never goes to
-  the relay or into a log line at INFO or above.
-* **What never leaves.** Request text, tool, command, path, cwd, card, stall, nonce, digest: none reaches a relay
-  body, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames
+  Apple or into a log line at INFO or above.
+* **What never leaves.** Request text, tool, command, path, cwd, card, stall, nonce, digest: none reaches an APNs
+  request, the sent log, the devices file, `push_waiting`, `push_detail` or a phone's frames
   (`tests/push_approval_privacy.rs`).
 
 ## Threat notes

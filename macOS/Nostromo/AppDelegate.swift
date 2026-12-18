@@ -65,6 +65,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     /// Set when screen loss closed the last window (lid closed, no externals).
     /// The app must survive that and re-open windows when a display returns.
     private var lastWindowClosedByScreenLoss = false
+    /// Set once this launch has written its run marker; removed again in `applicationWillTerminate`.
+    private var runMarker: RunMarker?
     private var didShowSeparateSpacesBanner = false
 
     private static let displayWaitTimeout: TimeInterval = 5
@@ -89,6 +91,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
             NSApp.terminate(nil)
             return
         }
+
+        // After the single-instance check, so a duplicate launch never touches the running app's marker.
+        beginRunMarker()
 
         // Set at launch, before anything can post: a notification delivered with no delegate
         // is shown by the system and its click goes nowhere (see `NeedsYouRouting`).
@@ -117,6 +122,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         // (see DecisionPresenter's header comment for why that matters).
         DecisionPresenter.shared.start()
         RemoteShellPresenter.shared.start()
+        TunnelConfirmPresenter.shared.start()
         // Opt-in QA control socket (NOSTROMO_APP_CONTROL=1 or the AppControlEnabled default).
         AppControlServer.shared.startIfEnabled(appDelegate: self)
         TranscriptDiagnostics.startStreamingIfRequested()
@@ -197,12 +203,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
         }
     }
 
+    /// Log (once, to the unified log only) when the previous run left its marker behind, then mark this run.
+    private func beginRunMarker() {
+        let marker = RunMarker.live()
+        runMarker = marker
+        if let previous = marker.begin(now: Date(), pid: ProcessInfo.processInfo.processIdentifier,
+                                       version: RunMarker.currentVersion()) {
+            appLog.error("\(RunMarker.logLine(for: previous), privacy: .public)")
+        }
+        RunMarker.installSignalHandlers()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         appLog.warning("applicationWillTerminate — saving state")
         ConversationHistoryStore.shared.appWillTerminate()
         ComposerHistoryStore.shared.flush()
         FocusStore.shared.save()
         TeriSentryTab.tracker.flush()
+        // Last, so a hang or crash while saving still leaves the marker. Every clean, intended quit reaches here
+        // (⌘Q, the menu, `windowShouldClose`). A launch that quit itself as a duplicate never began a marker, so
+        // `runMarker` is nil and the running app's marker is untouched.
+        runMarker?.end()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -286,6 +307,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     private static let realBundleIdentifier = "com.hammer.nostromo"
 
     private var isQAInstance: Bool { Bundle.main.bundleIdentifier != Self.realBundleIdentifier }
+
+    /// Retained while the Environment Policy sheet is on screen.
+    private var presentedEnvPolicySheet: EnvPolicySheet?
 
     /// Retained while the New Remote Shell picker is on screen.
     private var presentedNewRemoteShellSheet: NewRemoteShellSheet?
@@ -558,6 +582,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
 
     /// App menu ▸ Devices…: no shortcut.
     @objc func showDevices(_ sender: Any?) { devicesWindow.present() }
+
+    /// App menu ▸ Environment Policy…: the policy state, the reload preview and Load, as a sheet. No shortcut.
+    /// A new sheet each time: the state it shows is the store's, so nothing is lost by closing it.
+    @objc func showEnvironmentPolicy(_ sender: Any?) {
+        guard presentedEnvPolicySheet == nil else { return }
+        let sheet = EnvPolicySheet()
+        presentedEnvPolicySheet = sheet
+        sheet.present { [weak self] in self?.presentedEnvPolicySheet = nil }
+    }
 
     /// Window ▸ Approvals: open the read-only Approvals log (AP5). No shortcut.
     @objc func showApprovalsLog(_ sender: Any?) {

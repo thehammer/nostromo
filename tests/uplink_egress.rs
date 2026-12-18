@@ -43,6 +43,19 @@ fn mk(field: &str) -> String {
     format!("SECRET-MARKER-{field}")
 }
 
+/// A hidden row's manual-state facts, every free-text field planted.
+fn hidden_facts() -> Value {
+    json!({
+        "state": "deferred",
+        "reason": mk("hidden_reason"),
+        "deferred_to": mk("hidden_deferred_to"),
+        "set_by": {"kind": "operator", "label": mk("hidden_label")},
+        "set_at": "2026-12-15T08:00:00Z",
+        "until": "2026-12-22T08:00:00Z",
+        "resurface_on": ["new_head", "until"]
+    })
+}
+
 fn frame(v: Value) -> ServerMsg {
     serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("decode {v}: {e}"))
 }
@@ -236,7 +249,21 @@ fn allowed_frames() -> Vec<(&'static str, ServerMsg)> {
                            "author": mk("pr_author"), "bucket": mk("pr_bucket"),
                            "new_activity": true, "url": format!("https://example.com/{}", mk("pr_url")),
                            "head_sha": mk("pr_head_sha"), "is_bot": true,
-                           "tickets": [mk("pr_ticket")]}],
+                           "tickets": [mk("pr_ticket")],
+                           "my_last_reviewed_head": mk("pr_reviewed_head"),
+                           "dependabot": {"package": mk("dep_package"),
+                                          "from_version": mk("dep_from"),
+                                          "to_version": mk("dep_to")}}],
+                "queue_hidden": [{"repo": mk("hidden_repo"), "number": 43,
+                           "title": mk("hidden_title"), "author": mk("hidden_author"),
+                           "bucket": mk("hidden_bucket"), "url": mk("hidden_url"),
+                           "head_sha": mk("hidden_head"),
+                           "my_last_reviewed_head": mk("hidden_reviewed_head"),
+                           "group": "deferred", "reason": "manual_defer",
+                           "hidden": hidden_facts(),
+                           "dependabot": {"package": mk("hidden_package"),
+                                          "from_version": mk("hidden_from"),
+                                          "to_version": mk("hidden_to")}}],
                 "current": null}),
             ),
         ),
@@ -559,6 +586,145 @@ fn work_egress_refuses_a_decision_with_a_request_id_that_could_carry_text() {
     assert!(redact_for_uplink_metadata(m, &KEY).is_none());
 }
 
+#[test]
+fn work_egress_redaction_leaves_the_who_may_answer_facts_off_for_the_uplink_to_stamp() {
+    // D4-5: `redact_for_uplink_metadata` is unchanged. The two closed facts are
+    // stamped after it, by the uplink, once its gate has been asked.
+    let request = frame(json!({
+        "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+        "prompt": "MARKER-prompt", "choices": [{"id": "a", "label": "MARKER-label"}],
+        "devices_may_answer": true, "stays_on_host": "too_long", "you_may_answer": true
+    }));
+    let out = redact_for_uplink_metadata(request, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    for key in ["devices_may_answer", "stays_on_host", "you_may_answer"] {
+        assert!(v.get(key).is_none(), "{key} left a work host: {v}");
+    }
+    assert!(!json_of(&out).contains("MARKER"));
+    assert!(nostromo::ipc::peer::is_uplink_metadata_shape(&out));
+}
+
+#[test]
+fn the_work_metadata_shape_allows_exactly_the_two_closed_facts_on_a_decision_and_nothing_else() {
+    let shell = |extra: Value| {
+        let mut v = serde_json::to_value(
+            redact_for_uplink_metadata(
+                frame(json!({
+                    "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+                    "prompt": "MARKER-prompt",
+                    "choices": [{"id": "a", "label": "MARKER-label"}, {"id": "b", "label": "x"}]
+                })),
+                &KEY,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        frame(v)
+    };
+    let shape = |extra: Value| is_uplink_metadata_shape(&shell(extra));
+
+    // The two facts, each alone and together, in every value of the vocabulary.
+    assert!(shape(json!({})));
+    assert!(shape(json!({"devices_may_answer": true})));
+    assert!(shape(json!({"devices_may_answer": false})));
+    for stay in ["too_many_choices", "hidden_characters", "too_long"] {
+        assert!(shape(json!({"stays_on_host": stay})), "{stay}");
+    }
+    // The shape check does not judge consistency (the primary's ingest does).
+    assert!(shape(
+        json!({"devices_may_answer": true, "stays_on_host": "too_long"})
+    ));
+
+    // `you_may_answer` is the primary's alone.
+    assert!(!shape(json!({"you_may_answer": true})));
+    assert!(!shape(
+        json!({"devices_may_answer": true, "you_may_answer": true})
+    ));
+
+    // And no other field is let through: no text, no repository, no pane.
+    for (what, extra) in [
+        ("prompt", json!({"prompt": "MARKER-prompt"})),
+        ("detail", json!({"detail": "MARKER-detail"})),
+        ("repo", json!({"repo": "MARKER-repo"})),
+        ("repo_owner", json!({"repo_owner": "MARKER-owner"})),
+        ("context_pane_id", json!({"context_pane_id": "MARKER-pane"})),
+        (
+            "a choice label",
+            json!({"choices": [{"id": "c0", "label": "MARKER-label"}]}),
+        ),
+        (
+            "a real choice id",
+            json!({"choices": [{"id": "ship-it", "label": ""}]}),
+        ),
+        (
+            "a choice detail",
+            json!({"choices": [{"id": "c0", "label": "", "detail": "MARKER-d"}]}),
+        ),
+        ("a real tag", json!({"tag": "cody-1"})),
+        (
+            "a request id that could carry text",
+            json!({"request_id": "has spaces and text"}),
+        ),
+    ] {
+        assert!(
+            !shape(extra.clone()),
+            "{what} passes the work shape check: {extra}"
+        );
+        // Not even beside the two facts.
+        let mut with_facts = extra.clone();
+        with_facts["devices_may_answer"] = json!(true);
+        assert!(
+            !shape(with_facts),
+            "{what} passes the work shape check beside the facts"
+        );
+    }
+}
+
+#[test]
+fn a_work_hosts_resolved_decision_still_names_no_device_and_no_choice() {
+    let resolved = frame(json!({
+        "type": "decision_resolved", "tag": "cody-1", "request_id": "req-1",
+        "resolution": "answered", "choice_id": "a", "by_device": "MARKER-device"
+    }));
+    let out = redact_for_uplink_metadata(resolved, &KEY).unwrap();
+    assert!(
+        !json_of(&out).contains("MARKER"),
+        "by_device left a work host"
+    );
+    let mut v = serde_json::to_value(&out).unwrap();
+    assert!(is_uplink_metadata_shape(&frame(v.clone())));
+    v["by_device"] = json!("Sample iPhone");
+    assert!(!is_uplink_metadata_shape(&frame(v.clone())));
+    v["by_device"] = Value::Null;
+    v["choice_id"] = json!("a");
+    assert!(!is_uplink_metadata_shape(&frame(v)));
+}
+
+#[test]
+fn personal_egress_keeps_the_device_name_and_the_reason_but_never_who_may_answer() {
+    let tags = SensitiveTags::in_memory();
+    let request = frame(json!({
+        "type": "decision_request", "tag": "cody-1", "request_id": "req-1",
+        "prompt": "p", "choices": [],
+        "devices_may_answer": true, "stays_on_host": "too_many_choices", "you_may_answer": true
+    }));
+    for trust in [PeerTrust::Paired, PeerTrust::Tcp, PeerTrust::OperatorApp] {
+        let v = serde_json::to_value(outbound(trust, request.clone(), &tags).unwrap()).unwrap();
+        assert!(v.get("devices_may_answer").is_none(), "{trust:?}: {v}");
+        assert!(v.get("you_may_answer").is_none(), "{trust:?}: {v}");
+        assert_eq!(v["stays_on_host"], "too_many_choices", "{trust:?}");
+    }
+    let resolved = frame(json!({
+        "type": "decision_resolved", "tag": "cody-1", "request_id": "req-1",
+        "resolution": "answered", "choice_id": "a", "by_device": "Sample iPhone"
+    }));
+    let v = serde_json::to_value(outbound(PeerTrust::Paired, resolved, &tags).unwrap()).unwrap();
+    assert_eq!(v["by_device"], "Sample iPhone");
+}
+
 // ── frames that never leave a work host ──────────────────────────────────────
 
 fn source_status() -> SourceStatus {
@@ -638,6 +804,26 @@ fn pair_and_admin_frames() -> Vec<(&'static str, ServerMsg)> {
             frame(json!({"type": "device_admin_level", "level": "full", "pair_from": ["kobe"]})),
         ),
     ]
+}
+
+/// The auto-start state frame with a marker in every field that names
+/// something: the tags it lists. (`docs/session-autostart.md`: LocalOnly.)
+fn autostart_state_frame() -> ServerMsg {
+    frame(json!({
+        "type": "session_autostart_state",
+        "max": 30,
+        "stagger_secs": 3,
+        "waiting": {"count": 2, "reason": "low_memory"},
+        "entries": [
+            {"tag": mk("autostart_tag"), "eligible": true,
+             "last_attempt_at": "2026-12-10T14:55:00Z",
+             "last_started_at": "2026-12-10T14:55:00Z",
+             "last_trigger": "boot", "last_outcome": "started",
+             "failures": 0, "next_attempt_after": "2026-12-10T15:00:00Z"},
+            {"tag": mk("autostart_held_tag"), "eligible": true,
+             "last_outcome": "crash_loop", "held": "crash_loop", "failures": 3}
+        ]
+    }))
 }
 
 fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
@@ -764,6 +950,58 @@ fn dropped_frames() -> Vec<(&'static str, ServerMsg)> {
                 request_id: "r".into(),
                 result: WorkResult::err("x", "y"),
             },
+        ),
+        ("session_autostart_state", autostart_state_frame()),
+        // Slack (S1d): his Slack stays on the Mac that holds the sign-in, so
+        // none of these may leave a work host. Slack content in every new place
+        // it can appear: the workspace, who he is, a channel, a person, message
+        // text, a link, a mention, a file name, and a scope name.
+        (
+            "slack_state",
+            frame(json!({
+                "type": "slack_state",
+                "status": {"source": "slack", "state": "checked", "has_data": true,
+                           "checked_at": "2026-12-10T14:55:00Z",
+                           "failing_accounts": [mk("slack_status_account")]},
+                "workspace": {"name": mk("slack_workspace"), "domain": mk("slack_domain"),
+                              "team_id": mk("slack_team_id")},
+                "me": {"user_id": mk("slack_me_id"), "name": mk("slack_me")},
+                "elsewhere_host": mk("slack_host"),
+                "mark_read_available": true,
+                "conversations": [{
+                    "id": mk("slack_conversation_id"), "kind": "public",
+                    "name": mk("slack_channel"), "unread": 1, "mentions": 1,
+                    "latest_at": "1796914800.000100", "section": "unread"
+                }]
+            })),
+        ),
+        (
+            "slack_conversation",
+            frame(json!({
+                "type": "slack_conversation",
+                "request_id": "r",
+                "conversation": mk("slack_conversation_id"),
+                "thread_ts": "1796914800.000100",
+                "messages": [{
+                    "ts": "1796914800.000100", "user_name": mk("slack_user"),
+                    "at": "2026-12-10T15:00:00Z",
+                    "segments": [
+                        {"t": "text", "text": mk("slack_text")},
+                        {"t": "link", "url": mk("slack_url"), "label": mk("slack_label")},
+                        {"t": "mention", "name": mk("slack_mention")},
+                        {"t": "bold", "children": [{"t": "code", "text": mk("slack_code")}]}
+                    ],
+                    "files": [{"name": mk("slack_file"), "filetype": "pdf"}]
+                }],
+                "has_more": false
+            })),
+        ),
+        (
+            "slack_result",
+            frame(json!({
+                "type": "slack_result", "request_id": "r", "op": "sign_in", "ok": false,
+                "reason": "missing_scopes", "scopes": [mk("slack_scope")]
+            })),
         ),
     ]);
     v
@@ -1008,8 +1246,19 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // phone's own reply: never published), then `device_token_rotated`
         // (a connection's own new token: never published), then
         // `uplink_security_state` (a satellite's own link, to its own Mac:
-        // never published)
-        143,
+        // never published), then `session_autostart_state` (which focuses the
+        // daemon keeps a session for: LocalOnly, dropped too), then the two
+        // operator push replies (`push_admin`, `push_admin_test_result`: a
+        // local shell's, never published), then `device_decisions_state` (the
+        // decisions switch's state: never published), then
+        // `device_decision_card` (a work host's decision in full: its own
+        // carrier, never published), then the three Slack frames (S1d:
+        // `slack_state`, `slack_conversation`, `slack_result`: Sensitive,
+        // never published), then the seven environment-tunnel frames (G2:
+        // LocalOnly, dropped too), then the Perri queue's two manual-state
+        // answers (Q2m: LocalOnly, dropped too), then `env_tunnel_unsanctioned`
+        // (G2w: the tunnel watcher's notice, LocalOnly, dropped too)
+        161,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
@@ -1319,6 +1568,115 @@ fn the_fred_frame_carries_markers_in_needs_you_and_sources_and_none_leave() {
         redact_for_uplink_metadata(msg, &KEY).is_none(),
         "no Fred frame is published by a satellite"
     );
+}
+
+/// Slack (S1d): the three frames carry planted markers in every place Slack
+/// content can appear, and none of it reaches a network peer, a satellite's
+/// uplink, or any local process that is not the one it is for.
+#[test]
+fn personal_egress_slack_frames_are_withheld_from_every_network_peer_and_every_satellite() {
+    use nostromo::ipc::devices::SatelliteAdmin;
+    let tags = SensitiveTags::in_memory();
+    let planted = [
+        ("slack_state", 9usize),
+        ("slack_conversation", 8),
+        ("slack_result", 1),
+    ];
+    for (name, markers) in planted {
+        let (_, msg) = dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name} is in dropped_frames"));
+        // Not vacuous: the markers are really in the frame.
+        let json = json_of(&msg);
+        assert!(
+            leaked(&json).len() >= markers,
+            "{name}: expected at least {markers} planted markers: {json}"
+        );
+        assert!(
+            matches!(classify_server_msg(&msg), ServerClass::Sensitive),
+            "{name} is Sensitive"
+        );
+
+        let mut network = vec![PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed];
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            network.push(PeerTrust::Satellite { admin });
+        }
+        for trust in network {
+            assert!(!may_receive(trust, &msg, &tags), "{name} to {trust:?}");
+            assert!(
+                outbound(trust, msg.clone(), &tags).is_none(),
+                "{name} to {trust:?}"
+            );
+        }
+        assert!(
+            redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+            "{name}: a satellite never publishes it"
+        );
+        assert!(!is_uplink_metadata_shape(&msg), "{name}");
+        assert!(
+            outbound(PeerTrust::OperatorApp, msg, &tags).is_some(),
+            "{name}: the Mac app"
+        );
+    }
+}
+
+/// Among local processes the Mac app alone is sent Slack's state and
+/// conversations; a `slack_result` still reaches whoever asked, so another
+/// local client learns it is not the operator app.
+#[test]
+fn slack_state_and_conversations_go_to_the_mac_app_alone_among_local_peers() {
+    let tags = SensitiveTags::in_memory();
+    let get = |name: &str| {
+        dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1
+    };
+    for name in ["slack_state", "slack_conversation"] {
+        assert!(
+            outbound(PeerTrust::LocalOther, get(name), &tags).is_none(),
+            "{name} to another local process"
+        );
+        assert!(
+            outbound(PeerTrust::OperatorApp, get(name), &tags).is_some(),
+            "{name} to the Mac app"
+        );
+    }
+    assert!(outbound(PeerTrust::LocalOther, get("slack_result"), &tags).is_some());
+}
+
+/// The unit assertion on the uplink redaction itself, one frame at a time and
+/// at the work path's other doors: a metadata shape check, a personal-host
+/// relay and the pseudonymising redaction all say no.
+#[test]
+fn the_uplink_redaction_drops_each_slack_frame_and_none_has_a_published_shape() {
+    for name in ["slack_state", "slack_conversation", "slack_result"] {
+        let (_, msg) = dropped_frames()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        assert!(
+            redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+            "{name}"
+        );
+        assert!(
+            redact_with_tags(msg.clone(), &KEY, &sensitive_tags()).is_none(),
+            "{name}: with a sensitive tag list too"
+        );
+        assert!(!is_uplink_metadata_shape(&msg), "{name}");
+        assert!(
+            nostromo::ipc::peer::outbound_for_personal_host(msg, &SensitiveTags::in_memory())
+                .is_none(),
+            "{name}: a personal satellite relays nothing of Slack"
+        );
+    }
 }
 
 #[test]
@@ -1773,4 +2131,463 @@ fn work_egress_caps_every_free_number_in_a_job_and_the_shape_check_rejects_an_un
             "{pointer}: an uncapped number is rejected"
         );
     }
+}
+
+// ── session auto-start: the folder, the switch and the state frame ──────────
+//
+// `cwd` and `keep_running` are the operator's app's run facts
+// (`docs/session-autostart.md`): they leave the daemon for the app alone. The
+// state frame names tags and is LocalOnly.
+
+/// A focus as the operator's app pushes it at schema 2, markers in the folder
+/// and in the fields that already are text.
+fn run_facts_focus(tag: &str) -> Value {
+    let mut v = focus_meta(tag);
+    v["cwd"] = json!(mk("cwd"));
+    v["keep_running"] = json!(false);
+    v
+}
+
+fn focus_frames_with_run_facts() -> Vec<(&'static str, ServerMsg)> {
+    vec![
+        (
+            "focus_list_resp",
+            frame(json!({"type": "focus_list_resp", "host": HOST,
+                "focuses": [run_facts_focus("one"), run_facts_focus("two")]})),
+        ),
+        (
+            "focus_registry_updated",
+            frame(json!({"type": "focus_registry_updated", "host": HOST,
+                "focuses": [run_facts_focus("one")]})),
+        ),
+        (
+            "focus_created",
+            frame(json!({"type": "focus_created", "host": HOST,
+                "meta": run_facts_focus("one")})),
+        ),
+    ]
+}
+
+/// Every `FocusMeta` carried by a focus list frame.
+fn focuses_of(msg: &ServerMsg) -> Vec<&nostromo::ipc::protocol::FocusMeta> {
+    match msg {
+        ServerMsg::FocusListResp { focuses, .. }
+        | ServerMsg::FocusRegistryUpdated { focuses, .. } => focuses.iter().collect(),
+        ServerMsg::FocusCreated { meta, .. } => vec![meta],
+        other => panic!("not a focus frame: {other:?}"),
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_do_not_survive_the_network_peer_redaction() {
+    let tags = SensitiveTags::in_memory();
+    for (name, msg) in focus_frames_with_run_facts() {
+        let redacted = redact_for_network(msg, &tags);
+        for f in focuses_of(&redacted) {
+            assert_eq!(f.cwd, None, "{name}: cwd");
+            assert_eq!(f.keep_running, None, "{name}: keep_running");
+        }
+        assert!(
+            !json_of(&redacted).contains("\"cwd\"") && !json_of(&redacted).contains("keep_running"),
+            "{name}: the keys are gone from the wire: {}",
+            json_of(&redacted)
+        );
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_never_reach_a_tcp_or_paired_peer() {
+    let tags = SensitiveTags::in_memory();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired] {
+        for (name, msg) in focus_frames_with_run_facts() {
+            // A paired device may not be sent every focus frame at all; what
+            // matters is that nothing it is sent carries the planted folder.
+            if let Some(out) = outbound(trust, msg, &tags) {
+                assert!(
+                    leaked(&json_of(&out))
+                        .iter()
+                        .all(|m| m != "SECRET-MARKER-cwd"),
+                    "{name} to {trust:?}: the planted folder leaked: {}",
+                    json_of(&out)
+                );
+                assert!(
+                    !json_of(&out).contains("keep_running"),
+                    "{name} to {trust:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_folder_and_the_switch_are_not_told_to_another_local_process_but_are_to_the_operators_app() {
+    let tags = SensitiveTags::in_memory();
+    for (name, msg) in focus_frames_with_run_facts() {
+        let other = outbound(PeerTrust::LocalOther, msg.clone(), &tags)
+            .unwrap_or_else(|| panic!("{name}: a local process is told the focus list"));
+        for f in focuses_of(&other) {
+            assert_eq!(f.cwd, None, "{name}: LocalOther cwd");
+            assert_eq!(f.keep_running, None, "{name}: LocalOther keep_running");
+            assert!(
+                f.display_name.starts_with("SECRET-MARKER"),
+                "{name}: the rest is as before"
+            );
+        }
+        let app = outbound(PeerTrust::OperatorApp, msg, &tags)
+            .unwrap_or_else(|| panic!("{name}: the app is told the focus list"));
+        for f in focuses_of(&app) {
+            assert_eq!(
+                f.cwd.as_deref(),
+                Some("SECRET-MARKER-cwd"),
+                "{name}: app cwd"
+            );
+            assert_eq!(f.keep_running, Some(false), "{name}: app keep_running");
+        }
+    }
+}
+
+#[test]
+fn without_run_facts_strips_focus_frames_and_leaves_every_other_frame_alone() {
+    for (name, msg) in focus_frames_with_run_facts() {
+        let stripped = nostromo::ipc::peer::without_run_facts(msg);
+        for f in focuses_of(&stripped) {
+            assert_eq!((f.cwd.clone(), f.keep_running), (None, None), "{name}");
+        }
+    }
+    let other = frame(json!({"type": "pong"}));
+    assert_eq!(
+        json_of(&nostromo::ipc::peer::without_run_facts(other.clone())),
+        json_of(&other)
+    );
+}
+
+#[test]
+fn the_folder_and_the_switch_do_not_survive_the_work_host_metadata_redaction() {
+    for (name, msg) in focus_frames_with_run_facts() {
+        let out = redact_for_uplink_metadata(msg, &KEY)
+            .unwrap_or_else(|| panic!("{name}: focus metadata is published"));
+        for f in focuses_of(&out) {
+            assert_eq!(f.cwd, None, "{name}: cwd");
+            assert_eq!(f.keep_running, None, "{name}: keep_running");
+        }
+        assert_eq!(leaked(&json_of(&out)), Vec::<String>::new(), "{name}");
+        assert!(
+            is_uplink_metadata_shape(&out),
+            "{name}: what it makes passes the check"
+        );
+    }
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_a_focus_that_still_carries_the_folder_or_the_switch() {
+    // What a (misbehaving or hostile) satellite sends the primary.
+    for field in ["cwd", "keep_running"] {
+        let redacted = redact_for_uplink_metadata(
+            frame(json!({"type": "focus_registry_updated", "host": HOST,
+                "focuses": [run_facts_focus("one")]})),
+            &KEY,
+        )
+        .unwrap();
+        assert!(
+            is_uplink_metadata_shape(&redacted),
+            "the honest frame passes"
+        );
+
+        let mut v = serde_json::to_value(&redacted).unwrap();
+        v["focuses"][0][field] = if field == "cwd" {
+            json!("/x")
+        } else {
+            json!(true)
+        };
+        let tampered = frame(v);
+        assert!(
+            !is_uplink_metadata_shape(&tampered),
+            "a focus with {field} set must fail the shape check"
+        );
+    }
+}
+
+#[test]
+fn the_auto_start_state_frame_is_local_only_and_a_work_host_never_publishes_it() {
+    let msg = autostart_state_frame();
+    assert!(matches!(classify_server_msg(&msg), ServerClass::LocalOnly));
+    assert!(
+        redact_for_uplink_metadata(msg.clone(), &KEY).is_none(),
+        "the uplink drops it"
+    );
+    assert!(!is_uplink_metadata_shape(&msg));
+}
+
+#[test]
+fn the_auto_start_state_frame_never_reaches_a_tcp_or_paired_peer() {
+    let tags = SensitiveTags::in_memory();
+    let msg = autostart_state_frame();
+    for trust in [PeerTrust::Tcp, PeerTrust::Paired] {
+        assert!(!may_receive(trust, &msg, &tags), "{trust:?}");
+        assert!(outbound(trust, msg.clone(), &tags).is_none(), "{trust:?}");
+    }
+    // And the network redaction, were a frame ever to reach it, holds none of
+    // the planted tags that a peer could use.
+    assert!(!json_of(&msg).is_empty());
+}
+
+#[test]
+fn a_planted_marker_in_the_auto_start_state_frame_reaches_no_uplink_frame() {
+    // Whatever else the uplink publishes while a state frame is in flight, the
+    // state frame's own text is nowhere in it.
+    let published = redact_for_uplink_metadata(autostart_state_frame(), &KEY);
+    let text = published.as_ref().map(json_of).unwrap_or_default();
+    assert_eq!(leaked(&text), Vec::<String>::new());
+    assert!(published.is_none());
+}
+
+// ── what happened after the operator's review is not metadata ───────────────
+
+/// A queue row as a work host holds it, with both activity facts set.
+fn perri_frame_with_activity_facts() -> ServerMsg {
+    frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST, "current": null,
+        "queue": [{"repo": "example-org/app", "number": 42, "bucket": "changes_req",
+                   "title": "", "author": "example-author", "url": "", "head_sha": "",
+                   "new_activity": true, "author_responded": true, "others_reviewed": true}]
+    }))
+}
+
+#[test]
+fn work_egress_leaves_author_responded_and_others_reviewed_false() {
+    let out = redact_for_uplink_metadata(perri_frame_with_activity_facts(), &KEY).unwrap();
+
+    let v = serde_json::to_value(&out).unwrap();
+    let row = &v["queue"][0];
+    assert_eq!(row["number"], 42, "the row itself survives: {v}");
+    for field in ["new_activity", "author_responded", "others_reviewed"] {
+        assert_ne!(
+            row[field],
+            json!(true),
+            "{field} left a work host as true: {v}"
+        );
+    }
+    assert!(
+        is_uplink_metadata_shape(&out),
+        "what redaction makes passes the shape check: {v}"
+    );
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_a_perri_frame_with_an_activity_fact_set() {
+    let out = redact_for_uplink_metadata(perri_frame_with_activity_facts(), &KEY).unwrap();
+    assert!(is_uplink_metadata_shape(&out), "control");
+    let base = serde_json::to_value(&out).unwrap();
+
+    for field in ["author_responded", "others_reviewed", "new_activity"] {
+        let mut v = base.clone();
+        v["queue"][0][field] = json!(true);
+        assert!(
+            !is_uplink_metadata_shape(&frame(v)),
+            "{field}: true must fail the work shape check"
+        );
+    }
+}
+
+// ── the curated groups: closed words pass, text does not ─────────────────────
+
+fn curated_frame() -> ServerMsg {
+    curated_frame_with_reason("held_rule_major")
+}
+
+fn curated_frame_with_reason(reason: &str) -> ServerMsg {
+    let row = |n: u64| {
+        json!({"repo": "example-org/app", "number": n, "bucket": "dependabot",
+               "title": mk("title"), "author": mk("author"), "url": mk("url"),
+               "head_sha": mk("sha"), "group": "held", "reason": reason,
+               "also_reviewed": "reviewed", "my_last_verdict": "commented",
+               "my_last_reviewed_head": mk("reviewed_head"),
+               "dependabot": {"update_type": "major", "ecosystem": "npm",
+                              "package": mk("package"), "from_version": mk("from"),
+                              "to_version": mk("to"), "batch_ready": false,
+                              "has_foreign_commits": true}})
+    };
+    frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST, "current": null,
+        "queue": [row(1)], "queue_hidden": [row(2)],
+        "curation": {"revision": 9_000_000_000u64,
+                     "counts": {"needs_you": 4_000_000_000u64, "held": 1}}
+    }))
+}
+
+#[test]
+fn work_egress_keeps_the_closed_curation_words_and_strips_the_text() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(leaked(&json_of(&out)), Vec::<String>::new(), "{v}");
+
+    for list in ["queue", "queue_hidden"] {
+        let row = &v[list][0];
+        assert_eq!(row["group"], "held", "{list}");
+        assert_eq!(row["reason"], "held_rule_major", "{list}");
+        assert_eq!(row["also_reviewed"], "reviewed", "{list}");
+        assert_eq!(row["my_last_verdict"], "commented", "{list}");
+        let d = &row["dependabot"];
+        assert_eq!(d["update_type"], "major");
+        assert_eq!(d["ecosystem"], "npm");
+        assert_eq!(d["has_foreign_commits"], true);
+        assert_eq!(d["batch_ready"], false);
+        for gone in ["package", "from_version", "to_version"] {
+            assert!(d.get(gone).is_none(), "{list}: {gone} left the host");
+        }
+        assert!(row.get("my_last_reviewed_head").is_none(), "{list}");
+    }
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+}
+
+#[test]
+fn work_egress_keeps_the_new_target_version_reason_word() {
+    let out =
+        redact_for_uplink_metadata(curated_frame_with_reason("new_target_version"), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    for list in ["queue", "queue_hidden"] {
+        assert_eq!(v[list][0]["reason"], "new_target_version", "{list}: {v}");
+        assert_eq!(v[list][0]["group"], "held", "{list}");
+    }
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+}
+
+#[test]
+fn work_egress_caps_every_curation_count() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert!(v["curation"]["revision"].as_u64().unwrap() <= 100_000);
+    assert!(v["curation"]["counts"]["needs_you"].as_u64().unwrap() <= 100_000);
+    assert_eq!(v["curation"]["counts"]["held"], 1);
+}
+
+#[test]
+fn work_egress_caps_the_hidden_list_like_the_queue() {
+    let rows: Vec<Value> = (0..600)
+        .map(|n| {
+            json!({"repo": "example-org/app", "number": n, "bucket": "needs_review",
+                   "title": "", "author": "", "url": "", "group": "awaiting_author"})
+        })
+        .collect();
+    let msg = frame(json!({"type": "perri_state", "tag": "perri", "host": HOST,
+                           "current": null, "queue": [], "queue_hidden": rows}));
+    let out = redact_for_uplink_metadata(msg, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["queue_hidden"].as_array().unwrap().len(), 512);
+    assert!(is_uplink_metadata_shape(&out));
+}
+
+#[test]
+fn the_metadata_shape_check_rejects_curation_text_and_oversize_numbers() {
+    let out = redact_for_uplink_metadata(curated_frame(), &KEY).unwrap();
+    assert!(is_uplink_metadata_shape(&out), "control");
+    let base = serde_json::to_value(&out).unwrap();
+
+    for (list, key, value) in [
+        ("queue", "my_last_reviewed_head", json!("abc123")),
+        ("queue_hidden", "my_last_reviewed_head", json!("abc123")),
+    ] {
+        let mut v = base.clone();
+        v[list][0][key] = value;
+        assert!(!is_uplink_metadata_shape(&frame(v)), "{list}.{key}");
+    }
+    for field in ["package", "from_version", "to_version"] {
+        let mut v = base.clone();
+        v["queue_hidden"][0]["dependabot"][field] = json!("left-pad");
+        assert!(!is_uplink_metadata_shape(&frame(v)), "{field}");
+    }
+    let mut v = base.clone();
+    v["curation"]["counts"]["held"] = json!(4_000_000_000u64);
+    assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize count");
+    let mut v = base.clone();
+    v["curation"]["revision"] = json!(9_000_000_000u64);
+    assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize revision");
+}
+
+// ── Manual states on a work host's queue rows ────────────────────────────────
+
+fn perri_state_with_hidden() -> ServerMsg {
+    frame(json!({
+        "type": "perri_state", "tag": mk("perri_tag"), "host": HOST,
+        "queue": [],
+        "queue_hidden": [{"repo": mk("hidden_repo"), "number": 43,
+                          "title": mk("hidden_title"), "author": mk("hidden_author"),
+                          "bucket": "needs_review", "url": mk("hidden_url"),
+                          "group": "deferred", "reason": "manual_defer",
+                          "hidden": hidden_facts()}],
+        "current": null
+    }))
+}
+
+#[test]
+fn work_egress_a_hidden_row_keeps_its_state_and_who_kind_and_nothing_else() {
+    let input = perri_state_with_hidden();
+    assert!(
+        json_of(&input).contains("SECRET-MARKER-hidden_reason"),
+        "the fixture carries the reason"
+    );
+    let out = redact_for_uplink_metadata(input, &KEY).expect("published");
+    assert!(leaked(&json_of(&out)).is_empty(), "{}", json_of(&out));
+
+    let v = serde_json::to_value(&out).unwrap();
+    let hidden = &v["queue_hidden"][0]["hidden"];
+    assert_eq!(hidden["state"], "deferred");
+    assert_eq!(hidden["set_by"]["kind"], "operator");
+    // The reason, the person, the label and the times are gone.
+    assert!(hidden.get("deferred_to").is_none_or(|d| d.is_null()));
+    assert!(hidden["set_by"].get("label").is_none_or(|l| l == ""));
+    assert!(hidden.get("set_at").is_none_or(|d| d.is_null()));
+    assert!(hidden.get("until").is_none_or(|d| d.is_null()));
+    assert!(hidden.get("reason").is_none_or(|r| r == ""));
+    assert!(is_uplink_metadata_shape(&out));
+    // The row's own closed words stay.
+    assert_eq!(v["queue_hidden"][0]["group"], "deferred");
+    assert_eq!(v["queue_hidden"][0]["reason"], "manual_defer");
+}
+
+#[test]
+fn work_egress_a_frame_that_still_carries_a_manual_states_text_is_not_metadata_shaped() {
+    let redacted = redact_for_uplink_metadata(perri_state_with_hidden(), &KEY).unwrap();
+    let base = serde_json::to_value(&redacted).unwrap();
+    assert!(is_uplink_metadata_shape(&redacted));
+
+    for (what, patch) in [
+        ("a reason", json!({"reason": "still here"})),
+        ("a deferred_to", json!({"deferred_to": "dave"})),
+        (
+            "a label",
+            json!({"set_by": {"kind": "operator", "label": "my-mac"}}),
+        ),
+        ("a set_at", json!({"set_at": "2026-12-15T08:00:00Z"})),
+        ("an until", json!({"until": "2026-12-22T08:00:00Z"})),
+        ("a resurface_on", json!({"resurface_on": ["new_head"]})),
+    ] {
+        let mut v = base.clone();
+        for (k, val) in patch.as_object().unwrap() {
+            v["queue_hidden"][0]["hidden"][k] = val.clone();
+        }
+        assert!(
+            !is_uplink_metadata_shape(&frame(v)),
+            "a frame that still carries {what} passes the metadata shape check"
+        );
+    }
+}
+
+#[test]
+fn work_egress_a_rule_hold_keeps_its_state_and_its_rule_kind() {
+    let input = frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST,
+        "queue": [],
+        "queue_hidden": [{"repo": "example-org/app", "number": 121, "title": "t",
+                          "author": "dependabot[bot]", "bucket": "dependabot", "url": "u",
+                          "group": "held", "reason": "held_rule_major",
+                          "hidden": {"state": "held", "set_by": {"kind": "rule", "label": ""},
+                                     "resurface_on": ["target_version"]}}],
+        "current": null
+    }));
+    let out = redact_for_uplink_metadata(input, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["queue_hidden"][0]["hidden"]["state"], "held");
+    assert_eq!(v["queue_hidden"][0]["hidden"]["set_by"]["kind"], "rule");
+    assert!(is_uplink_metadata_shape(&out));
 }

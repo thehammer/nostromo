@@ -89,6 +89,38 @@ impl PushEnvironment {
     }
 }
 
+/// What came of one direct send to Apple. Local to the primary: it is never
+/// sent to a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushResultClass {
+    Delivered,
+    Rejected,
+    DeadToken,
+    Unreachable,
+    CoolingDown,
+    CredentialsRefused,
+    RateFused,
+    /// The device has no token (Apple dropped it): nothing was sent.
+    NoToken,
+}
+
+impl PushResultClass {
+    /// The word used on the wire and in `push status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Rejected => "rejected",
+            Self::DeadToken => "dead_token",
+            Self::Unreachable => "unreachable",
+            Self::CoolingDown => "cooling_down",
+            Self::CredentialsRefused => "credentials_refused",
+            Self::RateFused => "rate_fused",
+            Self::NoToken => "no_token",
+        }
+    }
+}
+
 /// What this build of the phone app can do. Every flag defaults to `false`,
 /// so a `RegisterPush` without the field (or a flag a daemon predates) reads
 /// as "cannot".
@@ -235,6 +267,56 @@ pub struct PushWaitingItem {
     /// `Job 3f9a1c2e`, `PR #4821`; absent for a decision.
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub ref_: Option<String>,
+    /// This device may answer the item itself (a decision under the D1/D2 rule,
+    /// an approval it is eligible for). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_answer: bool,
+    /// The asking agent, from the fixed set (a decision or an approval).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_class: Option<AgentClass>,
+    /// When the item started waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<DateTime<Utc>>,
+    /// When the asker stops waiting (a decision with a timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    /// A decision's request id: the handle a device answers by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// An approval's session tag, only to a device that may answer it (the
+    /// same rule as `push_detail`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// How an item that is no longer waiting ended, as `push_detail` tells a device
+/// for a short while afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushEndedHow {
+    Answered,
+    Dismissed,
+    TimedOut,
+    Cancelled,
+    /// It ended and nothing more is known (an approval).
+    Ended,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What `push_detail` says about an item that ended within the last ten minutes.
+/// Closed facts only: never a prompt, a label or a choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushEnded {
+    pub how: PushEndedHow,
+    /// The device that answered, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_device: Option<String>,
+    /// The host's label, when the host itself answered (or, for an approval,
+    /// where it ended).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_host: Option<String>,
+    pub at: DateTime<Utc>,
 }
 
 /// The reply to `RegisterPush` and `SetPushPrefs`.
@@ -260,6 +342,51 @@ pub struct PushStatusBody {
     /// the file is fine.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub registrations_refused: bool,
+}
+
+/// The reply to `PushAdminStatus`: the operator's view of the direct sender.
+/// Never a token, a `push_id`, a key or a JWT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminBody {
+    /// `apns` or `off`.
+    pub mode: String,
+    /// Why it is off: a key problem word (`missing`, `permissions`, ...),
+    /// `relay_removed`, `not_configured` or `disabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_reason: Option<String>,
+    /// `sha256:` and eight hex characters of the Key ID; never the id itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Minutes since the provider token was minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_age_min: Option<u32>,
+    pub cooldown: PushAdminCooldown,
+    pub credentials_refused: bool,
+    pub devices: Vec<PushAdminDevice>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminCooldown {
+    pub sandbox_secs: u32,
+    pub production_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushAdminDevice {
+    pub device_id: String,
+    pub reported_env: PushEnvironment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_env: Option<PushEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<PushResultClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_since: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {

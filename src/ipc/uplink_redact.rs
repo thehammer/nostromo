@@ -179,7 +179,7 @@ fn is_pseudonymous_repo(s: &str) -> bool {
     s.is_empty() || s.strip_prefix("r-").is_some_and(is_hex8)
 }
 
-fn is_focus_tag(s: &str) -> bool {
+pub(crate) fn is_focus_tag(s: &str) -> bool {
     s.strip_prefix("f-").is_some_and(is_hex8)
 }
 
@@ -239,7 +239,7 @@ fn cap64(n: Option<u64>) -> Option<u64> {
     n.map(|n| n.min(MAX_COUNT))
 }
 
-fn tag_ok_request_id(id: &str) -> bool {
+pub(crate) fn tag_ok_request_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -384,6 +384,8 @@ fn metadata_focus(m: &FocusMeta, key: &[u8; 32]) -> FocusMeta {
         initial_model: None,
         initial_effort: None,
         no_codebase: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -400,6 +402,8 @@ fn focus_shape_ok(m: &FocusMeta) -> bool {
         && m.initial_model.is_none()
         && m.initial_effort.is_none()
         && m.no_codebase.is_none()
+        && m.cwd.is_none()
+        && m.keep_running.is_none()
 }
 
 fn metadata_session(s: &SessionInfo, key: &[u8; 32]) -> SessionInfo {
@@ -491,26 +495,30 @@ pub fn redact_for_uplink_metadata(
             queue,
             host,
             queue_unfetched,
+            queue_hidden,
+            curation,
             ..
         } => Some(ServerMsg::PerriState {
             tag: pseudonymous_tag(host_key, &tag),
             queue: queue
                 .iter()
                 .take(MAX_LIST)
-                .map(|q| crate::data::perri_queue::PrQueueItem {
-                    number: q.number,
-                    bucket: vocab(&q.bucket, BUCKETS),
-                    // The repository is pseudonymous (so two PRs with one number
-                    // in two repositories stay two items), and the size is a number.
-                    repo: pseudonymous_repo(host_key, &q.repo),
-                    changed_lines: cap64(q.changed_lines),
-                    ..Default::default()
-                })
+                .map(|q| metadata_queue_item(q, host_key))
                 .collect(),
             current: None,
             jira_site: None,
             host,
             queue_unfetched,
+            queue_hidden: queue_hidden
+                .iter()
+                .take(MAX_LIST)
+                .map(|q| metadata_queue_item(q, host_key))
+                .collect(),
+            curation: curation.map(|c| crate::data::perri_curation::QueueCuration {
+                revision: c.revision.min(MAX_COUNT),
+                counts: cap_counts(c.counts),
+                import_notice: None,
+            }),
         }),
         ServerMsg::SessionState { tag, state, host } => Some(ServerMsg::SessionState {
             tag: pseudonymous_tag(host_key, &tag),
@@ -608,6 +616,12 @@ pub fn redact_for_uplink_metadata(
                 operator_presence,
                 repo: None,
                 repo_owner: None,
+                // The two closed facts about who may answer are stamped after
+                // this, by the uplink (`stamp_decision_request`), once its gate
+                // has been asked; this function leaves them off.
+                devices_may_answer: false,
+                stays_on_host: None,
+                you_may_answer: false,
             })
         }
         ServerMsg::DecisionResolved {
@@ -626,6 +640,7 @@ pub fn redact_for_uplink_metadata(
                 resolution,
                 choice_id: None,
                 host,
+                by_device: None,
             })
         }
         ServerMsg::TrackerSummary {
@@ -653,6 +668,11 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::TeriState { .. }
         | ServerMsg::MotherAwaitDetected(..)
         | ServerMsg::FredState { .. }
+        // Slack never leaves the Mac that holds the sign-in: not a satellite's
+        // uplink either.
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::SessionSpawned { .. }
@@ -679,6 +699,7 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::ApprovalsLogRefused { .. }
         | ServerMsg::ApprovalAnswerRefused { .. }
         | ServerMsg::ClaudeLoginState { .. }
+        | ServerMsg::SessionAutostartState { .. }
         | ServerMsg::PaneActionResult { .. }
         | ServerMsg::Notification { .. }
         | ServerMsg::ActivitySnapshot { .. }
@@ -731,6 +752,14 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
         | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. }
         | ServerMsg::DaemonReconnected
         | ServerMsg::MotherNoticeState { .. }
         | ServerMsg::AuthoredPrPreview { .. }
@@ -739,6 +768,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrLinkResult { .. }
         | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. }
+        | ServerMsg::PerriQueueActResult { .. }
+        | ServerMsg::PerriQueueHistoryResp { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
@@ -750,6 +781,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::PushWaiting { .. }
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
+        | ServerMsg::PushAdmin { .. }
+        | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::Devices { .. }
@@ -772,7 +805,11 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::SessionDeviceGate { .. }
         // A card and the approvals switch never go to the work path.
         | ServerMsg::SessionApprovalCard { .. }
+        // A work host's decision text has its own carrier and gate
+        // (`device_decision_card`); the metadata path never holds it.
+        | ServerMsg::DeviceDecisionCard { .. }
         | ServerMsg::DeviceApprovalsState { .. }
+        | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceSharingResult { .. }
@@ -786,6 +823,94 @@ pub fn redact_for_uplink_metadata(
         // A satellite's own link state: never leaves the Mac.
         | ServerMsg::UplinkSecurityState { .. } => None,
     }
+}
+
+/// One queue row for a work-satellite uplink: the closed words (`group`,
+/// `reason`, `also_reviewed`, `my_last_verdict`) and the dependabot flags pass;
+/// every text field, version, package name and the reviewed head is dropped.
+fn metadata_queue_item(
+    q: &crate::data::perri_queue::PrQueueItem,
+    host_key: &[u8; 32],
+) -> crate::data::perri_queue::PrQueueItem {
+    crate::data::perri_queue::PrQueueItem {
+        number: q.number,
+        bucket: vocab(&q.bucket, BUCKETS),
+        // The repository is pseudonymous (so two PRs with one number
+        // in two repositories stay two items), and the size is a number.
+        repo: pseudonymous_repo(host_key, &q.repo),
+        changed_lines: cap64(q.changed_lines),
+        group: q.group,
+        reason: q.reason,
+        also_reviewed: q.also_reviewed,
+        my_last_verdict: q.my_last_verdict,
+        dependabot: q
+            .dependabot
+            .as_ref()
+            .map(|d| crate::data::perri_curation::DependabotFacts {
+                update_type: d.update_type,
+                ecosystem: d.ecosystem,
+                batch_ready: d.batch_ready,
+                has_foreign_commits: d.has_foreign_commits,
+                ..Default::default()
+            }),
+        // A manual state's closed words only: no reason, person or label,
+        // and no times.
+        hidden: q
+            .hidden
+            .as_ref()
+            .map(|h| crate::data::perri_queue::HiddenFacts {
+                state: h.state,
+                set_by: crate::data::perri_curation::SetBy {
+                    kind: h.set_by.kind,
+                    label: String::new(),
+                },
+                ..Default::default()
+            }),
+        ..Default::default()
+    }
+}
+
+fn cap_counts(
+    c: crate::data::perri_curation::QueueCounts,
+) -> crate::data::perri_curation::QueueCounts {
+    let cap = |n: u32| n.min(MAX_COUNT as u32);
+    crate::data::perri_curation::QueueCounts {
+        needs_you: cap(c.needs_you),
+        bumps_ready: cap(c.bumps_ready),
+        awaiting_author: cap(c.awaiting_author),
+        held: cap(c.held),
+        deferred: cap(c.deferred),
+        ignored: cap(c.ignored),
+        ci_not_ready: cap(c.ci_not_ready),
+    }
+}
+
+/// Is a queue row what [`metadata_queue_item`] makes?
+fn queue_item_shape_ok(q: &crate::data::perri_queue::PrQueueItem) -> bool {
+    in_vocab(&q.bucket, BUCKETS)
+        && q.changed_lines.is_none_or(|n| n <= MAX_COUNT)
+        && is_pseudonymous_repo(&q.repo)
+        && q.title.is_empty()
+        && q.author.is_empty()
+        && q.url.is_empty()
+        && q.head_sha.is_empty()
+        && q.tickets.is_empty()
+        && !q.new_activity
+        && !q.author_responded
+        && !q.others_reviewed
+        && !q.is_bot
+        && q.my_last_reviewed_head.is_none()
+        && q.dependabot.as_ref().is_none_or(|d| {
+            d.from_version.is_none() && d.to_version.is_none() && d.package.is_none()
+        })
+        && q.hidden.as_ref().is_none_or(|h| {
+            h.reason.is_empty()
+                && h.deferred_to.is_none()
+                && h.set_by.label.is_empty()
+                && h.set_at.is_none()
+                && h.until.is_none()
+                && h.resurface_on.is_empty()
+        })
 }
 
 /// Does `msg` have the shape [`redact_for_uplink_metadata`] produces (host
@@ -808,23 +933,32 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             queue,
             current,
             jira_site,
+            queue_hidden,
+            curation,
             ..
         } => {
             is_focus_tag(tag)
                 && current.is_none()
                 && jira_site.is_none()
                 && queue.len() <= MAX_LIST
-                && queue.iter().all(|q| {
-                    in_vocab(&q.bucket, BUCKETS)
-                        && q.changed_lines.is_none_or(|n| n <= MAX_COUNT)
-                        && is_pseudonymous_repo(&q.repo)
-                        && q.title.is_empty()
-                        && q.author.is_empty()
-                        && q.url.is_empty()
-                        && q.head_sha.is_empty()
-                        && q.tickets.is_empty()
-                        && !q.new_activity
-                        && !q.is_bot
+                && queue.iter().all(queue_item_shape_ok)
+                && queue_hidden.len() <= MAX_LIST
+                && queue_hidden.iter().all(queue_item_shape_ok)
+                && curation.is_none_or(|c| {
+                    let k = c.counts;
+                    c.revision <= MAX_COUNT
+                        && c.import_notice.is_none()
+                        && [
+                            k.needs_you,
+                            k.bumps_ready,
+                            k.awaiting_author,
+                            k.held,
+                            k.deferred,
+                            k.ignored,
+                            k.ci_not_ready,
+                        ]
+                        .iter()
+                        .all(|n| u64::from(*n) <= MAX_COUNT)
                 })
         }
         ServerMsg::SessionState { tag, .. } | ServerMsg::SessionBridge { tag, .. } => {
@@ -863,10 +997,16 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             context_pane_id,
             repo,
             repo_owner,
+            you_may_answer,
             ..
         } => {
+            // `devices_may_answer` and `stays_on_host` are closed facts (a
+            // flag and an enum from a fixed set) and are the only ones a work
+            // host's metadata shell may carry; `you_may_answer` is the
+            // primary's alone.
             is_focus_tag(tag)
                 && tag_ok_request_id(request_id)
+                && !you_may_answer
                 && repo.is_none()
                 && repo_owner.is_none()
                 && prompt.is_empty()
@@ -884,8 +1024,14 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
             tag,
             request_id,
             choice_id,
+            by_device,
             ..
-        } => is_focus_tag(tag) && tag_ok_request_id(request_id) && choice_id.is_none(),
+        } => {
+            is_focus_tag(tag)
+                && tag_ok_request_id(request_id)
+                && choice_id.is_none()
+                && by_device.is_none()
+        }
         ServerMsg::TrackerSummary { tag, counts, .. } => {
             is_focus_tag(tag)
                 && [

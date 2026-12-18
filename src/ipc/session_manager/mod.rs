@@ -129,9 +129,10 @@ use control::ControlReply;
 pub use control::CONTROL_TIMEOUT;
 use inject::PendingOrigin;
 pub use inject::{
-    combine_injected, NoticeDelivery, SessionEndHook, TurnAuthor, TurnEvent, TurnHook,
-    INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX, PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX,
-    SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX, TERMINAL_FOLLOW_KEY_PREFIX,
+    combine_injected, LifecycleHook, NoticeDelivery, SessionEndHook, SessionLifecycle, StartOrigin,
+    TurnAuthor, TurnEvent, TurnHook, INJECT_MERGE_CAP, MOTHER_NOTICE_KEY_PREFIX,
+    PR_NOTICE_KEY_PREFIX, REVIEW_REQUEST_KEY_PREFIX, SELECTION_KEY_PREFIX, SUBSCRIPTION_KEY_PREFIX,
+    TERMINAL_FOLLOW_KEY_PREFIX,
 };
 pub use login::{ResendOutcome, ResendTrigger};
 use model_switch::{
@@ -153,6 +154,13 @@ pub use turn_note::{TurnNote, TurnNoteProvider};
 /// Env var overriding the resolved `claude` binary path (used by tests and by
 /// operators with a non-standard install).
 pub const CLAUDE_BIN_ENV: &str = "NOSTROMO_CLAUDE_BIN";
+
+/// The tests that point `CLAUDE_BIN_ENV` somewhere take this, in every module
+/// that does (this one, the autostart runner's, the MCP layout tool's): the
+/// variable is process-wide, and one test removing it while another is about
+/// to spawn made that spawn start the real `claude`, or none.
+#[cfg(test)]
+pub(crate) static CLAUDE_BIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Crash-loop guard: at most this many auto-restarts within the sliding window.
 const MAX_RESTARTS: u32 = 3;
@@ -397,6 +405,10 @@ struct Shared {
 }
 
 /// Where the manager keeps its [`TurnHook`] for every session's reader.
+/// What a reader of the focus registry that cannot take the manager's lock is
+/// told after every change.
+pub type RegistryObserver = Arc<dyn Fn(&[FocusMeta]) + Send + Sync>;
+
 type TurnHookCell = Arc<std::sync::RwLock<Option<TurnHook>>>;
 
 /// Lock `m`, taking the data even if a panicking holder poisoned it. For the
@@ -692,6 +704,9 @@ pub struct SessionManager {
     ledger: Arc<ChildLedger>,
     /// Mac-pushed focus registry; served to all clients and broadcast on change.
     focus_registry: Vec<FocusMeta>,
+    /// Told the registry after every change (see
+    /// [`SessionManager::configure_registry_observer`]).
+    registry_observer: Option<RegistryObserver>,
     /// Live MCP bridge connections per tag; `None` until the daemon wires the
     /// MCP server in (tests, or a daemon without one).
     bridges: Option<Arc<crate::mcp::BridgeRegistry>>,
@@ -834,6 +849,15 @@ pub struct SessionManager {
     mcp_panel: mcp_panel::McpPanelState,
     /// Told when a session ends (terminal follow ends with it).
     session_end_hook: Option<SessionEndHook>,
+    /// Told when a session starts, exits or is stopped (the daemon's
+    /// auto-start keeps its books by it).
+    lifecycle_hook: Option<LifecycleHook>,
+    /// Who is starting the session `spawn_session` is about to start; read and
+    /// reset by it. Only [`Self::autostart_session`] and
+    /// [`Self::spawn_session_requested`] set it.
+    start_origin: StartOrigin,
+    /// The daemon's auto-start, when wired in (see `session_autostart_runner`).
+    autostart: Option<Arc<crate::ipc::session_autostart_runner::AutostartHandle>>,
     /// Told when a turn starts (and who wrote its message) or ends.
     turn_hook: TurnHookCell,
     /// The pids of the CLIs this daemon runs (see [`peer_receipt::PeerBook`]).
@@ -848,6 +872,9 @@ pub struct SessionManager {
     authored_prs: Option<Arc<crate::data::authored_prs::DemandBoard>>,
     /// The hand-off verbs of that list (tell, start, link); `None` until wired.
     authored_pr_actions: Option<Arc<crate::data::authored_prs::AuthoredPrActions>>,
+    /// The Perri queue's manual states (defer, ignore, hold); `None` unless
+    /// Perri's queue runs here.
+    perri_queue_handle: Option<crate::data::perri_curation::handle::HiddenStoreHandle>,
     /// Every focus's activity counters, for the daemon's lifetime: a restart of
     /// the focus's process reuses its entry (see `focus_activity`).
     activity: ActivityBook,
@@ -910,6 +937,7 @@ impl SessionManager {
             jobs_feed: None,
             store_path,
             focus_registry: Vec::new(),
+            registry_observer: None,
             bridges: None,
             network_clients: HashSet::new(),
             merge_capable: HashSet::new(),
@@ -958,6 +986,9 @@ impl SessionManager {
             task_io: TaskIoConfig::default(),
             mcp_panel: mcp_panel::McpPanelState::default(),
             session_end_hook: None,
+            lifecycle_hook: None,
+            start_origin: StartOrigin::Other,
+            autostart: None,
             turn_hook: Arc::new(std::sync::RwLock::new(None)),
             peer_book: peer_receipt::PeerBook::default(),
             turn_note: Arc::new(std::sync::RwLock::new(None)),
@@ -965,6 +996,7 @@ impl SessionManager {
             keep_awake: None,
             authored_prs: None,
             authored_pr_actions: None,
+            perri_queue_handle: None,
             activity: ActivityBook::default(),
             commands: slash_commands::CommandBook::default(),
             queues: queue::QueueBook::default(),
@@ -1073,6 +1105,20 @@ impl SessionManager {
 
     /// The registry of sensitive tags/jobs (a shared handle: clones see the
     /// same registrations).
+    /// The agent session whose `claude` is one of `pids`: how the environment
+    /// tunnel broker names the session in a process ancestry (never from
+    /// anything the asker says).
+    pub fn agent_tag_lookup(&self) -> crate::env_access::broker::FocusLookup {
+        let book = self.peer_book.clone();
+        std::sync::Arc::new(move |pids: &[u32]| pids.iter().find_map(|p| book.tag_of(*p)))
+    }
+
+    /// The live agent sessions (their `claude` pids and tags), for the tunnel
+    /// watcher's attribution.
+    pub fn agent_sessions(&self) -> std::sync::Arc<dyn crate::env_access::watcher::AgentSessions> {
+        std::sync::Arc::new(self.peer_book.clone())
+    }
+
     pub fn sensitive_tags(&self) -> SensitiveTags {
         self.sensitive.clone()
     }
@@ -1362,7 +1408,45 @@ impl SessionManager {
         no_codebase: bool,
     ) -> Result<Option<String>> {
         self.refuse_no_codebase_without_folder(&tag, cwd.as_deref(), no_codebase)?;
-        self.spawn_session(tag, agent_name, view_name, cwd, session_id, remote_control)
+        self.start_origin = StartOrigin::Client;
+        let started =
+            self.spawn_session(tag, agent_name, view_name, cwd, session_id, remote_control);
+        self.start_origin = StartOrigin::Other;
+        started
+    }
+
+    /// The daemon's auto-start of a focus's session: resumes the stored id,
+    /// writes nothing to the session, and is told apart from a client's start.
+    pub fn autostart_session(
+        &mut self,
+        tag: String,
+        agent_name: String,
+        view_name: String,
+        cwd: PathBuf,
+    ) -> Result<Option<String>> {
+        self.start_origin = StartOrigin::Autostart;
+        let started = self.spawn_session(tag, agent_name, view_name, Some(cwd), None, false);
+        self.start_origin = StartOrigin::Other;
+        started
+    }
+
+    /// Whether the daemon's MCP bridge is still being set up (a start would be
+    /// refused).
+    pub fn awaiting_mcp_bridge(&self) -> bool {
+        self.awaiting_mcp_bridge
+    }
+
+    /// Wire the daemon's auto-start (see `session_autostart_runner`).
+    pub fn configure_autostart(
+        &mut self,
+        handle: Arc<crate::ipc::session_autostart_runner::AutostartHandle>,
+    ) {
+        self.autostart = Some(handle);
+    }
+
+    /// The daemon's auto-start, when wired in.
+    pub fn autostart(&self) -> Option<Arc<crate::ipc::session_autostart_runner::AutostartHandle>> {
+        self.autostart.clone()
     }
 
     /// Spawn (or resume) a focus's persistent session. Idempotent: if the tag
@@ -1554,6 +1638,17 @@ impl SessionManager {
         // against it, and it is exported as `MOTHER_ORIGIN_SESSION`. It is
         // never logged.
         info!(tag, resume, "session spawned");
+        // The process can take a message now: whatever was held because the
+        // session was not running is due. A hook that only queues (it runs
+        // under this lock); the notice engine delivers after the lock is gone.
+        if let Some(session) = self.sessions.get(&tag) {
+            session.shared.turn_event(&tag, TurnEvent::SessionStarted);
+        }
+        let origin = std::mem::take(&mut self.start_origin);
+        self.lifecycle(SessionLifecycle::Started {
+            tag: tag.clone(),
+            origin,
+        });
         Ok(Some(effective_id))
     }
 
@@ -1661,6 +1756,10 @@ impl SessionManager {
         augment_path(&mut cmd);
 
         cmd.env(MARKER_ENV, self.ledger.marker());
+        // Every agent session carries its focus tag, so the tunnel watcher can
+        // tie an SSM/ECS process it started to it after a re-parent (G2w).
+        // User terminals scrub it (`SCRUBBED_ENV`).
+        cmd.env(crate::env_access::watcher::AGENT_SESSION_ENV, &tag);
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {}: {e}", program.display()))?;
@@ -2373,6 +2472,11 @@ impl SessionManager {
         let lost = self.discard_queue_for_session_stop(tag);
         let watchers = self.attached_to(tag);
         self.stop_session(tag);
+        if self.sessions.contains_key(tag) {
+            self.lifecycle(SessionLifecycle::UserStopped {
+                tag: tag.to_owned(),
+            });
+        }
         self.queue_session_stopped(tag, &watchers, lost);
     }
 
@@ -2703,6 +2807,7 @@ impl SessionManager {
                 {
                     s.crash_times.pop_front();
                 }
+                self.lifecycle(SessionLifecycle::Exited { tag: tag.clone() });
             }
 
             // ── phase 3: decision ─────────────────────────────────────────────
@@ -2793,6 +2898,7 @@ impl SessionManager {
                     reg.lock().unwrap().cancel_tag(&tag);
                 }
                 self.session_ended(&tag);
+                self.lifecycle(SessionLifecycle::GuardTripped { tag: tag.clone() });
             } else if wants_recovery {
                 // Exit-code-aware restart policy:
                 //   exit 0 or signal (None) → restart immediately (clean shutdown).
@@ -3159,6 +3265,16 @@ impl SessionManager {
         self.session_history = history;
     }
 
+    /// Tell `observer` the focus registry now and after every change, so a
+    /// reader that must never take this manager's lock (the decision gate runs
+    /// under the decision registry's lock, which this manager takes while it
+    /// holds its own) keeps a snapshot instead. It runs under this manager's
+    /// lock: it must take no lock but its own leaf.
+    pub fn configure_registry_observer(&mut self, observer: RegistryObserver) {
+        observer(&self.focus_registry);
+        self.registry_observer = Some(observer);
+    }
+
     /// Hand the daemon's origin book the focus registry from now on (and now),
     /// and the registry of sensitive tags, which it asks when the poll decides
     /// a job's origin.
@@ -3211,6 +3327,21 @@ impl SessionManager {
     /// The hand-off verbs, when wired.
     pub fn authored_pr_actions(&self) -> Option<Arc<crate::data::authored_prs::AuthoredPrActions>> {
         self.authored_pr_actions.clone()
+    }
+
+    /// Route the Perri queue's manual-state verbs to the queue source.
+    pub fn configure_perri_queue_handle(
+        &mut self,
+        handle: crate::data::perri_curation::handle::HiddenStoreHandle,
+    ) {
+        self.perri_queue_handle = Some(handle);
+    }
+
+    /// The Perri queue's manual states, when Perri's queue runs here.
+    pub fn perri_queue_handle(
+        &self,
+    ) -> Option<crate::data::perri_curation::handle::HiddenStoreHandle> {
+        self.perri_queue_handle.clone()
     }
 
     /// The authored-PR demand board, when the feature is enabled.
@@ -3275,6 +3406,9 @@ impl SessionManager {
     /// Tell the origin book the registry changed; `pushed` when the Mac pushed
     /// it (the only evidence a missing tag is closed).
     fn note_origin_registry(&self, pushed: bool) {
+        if let Some(observer) = &self.registry_observer {
+            observer(&self.focus_registry);
+        }
         if let Some(book) = &self.origin_book {
             if pushed {
                 // A tag one push lacked is not closed until a second push
@@ -3336,7 +3470,7 @@ impl SessionManager {
             tag.to_owned(),
             meta.agent_name,
             meta.display_name,
-            meta.project_path.map(PathBuf::from),
+            meta.cwd.or(meta.project_path).map(PathBuf::from),
             sid,
             false,
         )?;
@@ -5417,10 +5551,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The tests that point `CLAUDE_BIN_ENV` somewhere take this: the
-    /// variable is process-wide, and one test removing it while another is
-    /// about to spawn made that spawn start the real `claude`.
-    pub(super) static CLAUDE_BIN_ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) use super::CLAUDE_BIN_ENV_LOCK;
 
     #[test]
     fn resolve_claude_honours_env_override() {
@@ -5918,6 +6049,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 
@@ -6323,6 +6456,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }]);
 
         let finalized = mgr.ingest_activity_event(raw_activity_event(Some("fred"), None));
@@ -9085,6 +9220,8 @@ mod work_send_scope_tests {
             label: Some("SECRET".into()),
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

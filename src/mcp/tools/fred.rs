@@ -4,6 +4,9 @@
 //! - `fred.list_unread_emails()` — unread items from `fred_mailbox_rx`
 //! - `fred.list_calendar_events({ date? })` — events from `fred_calendar_rx`
 //! - `fred.get_state()` — composite mailbox + calendar summary
+//! - `fred.list_slack()` / `fred.read_slack_conversation({ conversation, thread_ts?, limit? })`
+//!   — Slack, read only, and answered to Fred's own session alone (see
+//!   [`slack_caller_allowed`]). No tool marks read, signs in or out, or posts.
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{json, Value};
@@ -314,5 +317,133 @@ fn insert_reason_auth(out: &mut Value, view: &SourceView) {
     }
     if !view.accounts.is_empty() {
         obj.insert("accounts".into(), json!(view.accounts));
+    }
+}
+
+// ── Slack (read only; Fred's own session only) ────────────────────────────────
+
+/// The tag of Fred's own session.
+const FRED_TAG: &str = "fred";
+
+/// What a refused Slack tool call says.
+pub const SLACK_ONLY_FRED: &str = "Slack is only available to Fred";
+
+/// Is the caller Fred's own session? The tag is the caller's own `pty_id`;
+/// unlike the focus-scoped tools there is no `view_id` to name another one.
+pub fn slack_caller_allowed(pty_id: Option<&str>) -> bool {
+    pty_id == Some(FRED_TAG)
+}
+
+fn slack_refused() -> Value {
+    json!({ "error": SLACK_ONLY_FRED })
+}
+
+/// Handle `fred.list_slack()`: Slack's state, the conversations with their
+/// counts and the Slack rows of Needs you.
+pub fn list_slack(pty_id: Option<&str>) -> Value {
+    if !slack_caller_allowed(pty_id) {
+        return slack_refused();
+    }
+    let Some(service) = crate::data::slack::service::slack_service() else {
+        return json!({ "error": "unsupported_host" });
+    };
+    let body = service.state();
+    let input = service.needs_you_input();
+    json!({
+        "state": body.status.state,
+        "reason": body.status.reason,
+        "checked_at": body.status.checked_at,
+        "workspace": body.workspace.as_ref().map(|w| &w.name),
+        "elsewhere_host": body.elsewhere_host,
+        "conversations": body.conversations.iter().map(|c| json!({
+            "id": c.id,
+            "kind": c.kind,
+            "name": c.name,
+            "unread": c.unread,
+            "mentions": c.mentions,
+            "section": c.section,
+        })).collect::<Vec<_>>(),
+        "needs_you": ser(&input.rows),
+    })
+}
+
+/// Most characters of one message `fred.read_slack_conversation` returns: with
+/// the 50-message cap it bounds the tool's output.
+pub const SLACK_MESSAGE_CHAR_CAP: usize = 4000;
+
+/// `text` cut to [`SLACK_MESSAGE_CHAR_CAP`] characters, with an ellipsis when cut.
+fn capped_message_text(text: String) -> String {
+    match text.char_indices().nth(SLACK_MESSAGE_CHAR_CAP) {
+        None => text,
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+    }
+}
+
+/// Input for `fred.read_slack_conversation`.
+#[derive(serde::Deserialize)]
+pub struct SlackConversationInput {
+    pub conversation: String,
+    #[serde(default)]
+    pub thread_ts: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Handle `fred.read_slack_conversation`: the latest messages of a
+/// conversation (or thread), oldest first, as plain text.
+pub async fn read_slack_conversation(
+    input: &SlackConversationInput,
+    pty_id: Option<&str>,
+) -> Value {
+    use crate::data::slack::service::ConversationRead;
+    use crate::data::slack::wire::SegmentWire;
+    if !slack_caller_allowed(pty_id) {
+        return slack_refused();
+    }
+    let Some(service) = crate::data::slack::service::slack_service() else {
+        return json!({ "error": "unsupported_host" });
+    };
+    let limit = input.limit.unwrap_or(20).clamp(1, 50) as usize;
+    match service
+        .read_conversation(&input.conversation, input.thread_ts.as_deref(), None, limit)
+        .await
+    {
+        ConversationRead::Refused(reason) => json!({ "error": reason }),
+        ConversationRead::Messages {
+            messages, has_more, ..
+        } => json!({
+            "conversation": input.conversation,
+            "has_more": has_more,
+            "messages": messages.iter().map(|m| json!({
+                "ts": m.ts,
+                "from": m.user_name,
+                "at": m.at,
+                "text": capped_message_text(SegmentWire::plain(&m.segments)),
+                "edited": m.edited,
+                "thread_ts": m.thread_ts,
+                "reply_count": m.reply_count,
+                "files": m.files.iter().map(|f| json!({"name": f.name, "filetype": f.filetype})).collect::<Vec<_>>(),
+                "mentions_me": m.mentions_me,
+            })).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod slack_cap_tests {
+    use super::*;
+
+    #[test]
+    fn one_message_is_cut_to_the_character_cap_and_a_short_one_is_not() {
+        let short = "short ünïcode text".to_string();
+        assert_eq!(capped_message_text(short.clone()), short);
+
+        let exactly = "é".repeat(SLACK_MESSAGE_CHAR_CAP);
+        assert_eq!(capped_message_text(exactly.clone()), exactly);
+
+        let long = "é".repeat(SLACK_MESSAGE_CHAR_CAP * 5);
+        let cut = capped_message_text(long);
+        assert_eq!(cut.chars().count(), SLACK_MESSAGE_CHAR_CAP + 1);
+        assert!(cut.ends_with('…'));
     }
 }

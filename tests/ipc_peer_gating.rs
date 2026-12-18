@@ -2460,6 +2460,9 @@ fn focus_scoped_frames(tag: &str) -> Vec<ServerMsg> {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         },
         ServerMsg::DecisionResolved {
             tag: tag.into(),
@@ -2467,6 +2470,7 @@ fn focus_scoped_frames(tag: &str) -> Vec<ServerMsg> {
             resolution: DecisionResolution::Answered,
             choice_id: None,
             host: None,
+            by_device: None,
         },
         ServerMsg::Activity(activity_event(&format!("ACT-SUMMARY-{tag}"), Some(tag))),
         ServerMsg::ActivitySnapshot {
@@ -3375,6 +3379,8 @@ fn perri_state(tag: &str) -> ServerMsg {
         jira_site: None,
         host: None,
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 
@@ -3508,6 +3514,7 @@ async fn a_focus_pushed_with_the_fred_agent_under_a_custom_tag_is_sensitive_befo
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("my-mail", "My Mail", "fred", false)],
         },
     )
@@ -3545,6 +3552,7 @@ async fn a_tcp_client_cannot_grow_the_sensitive_registry_by_pushing_fred_focuses
     send(
         &mut tcp,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("tcp-pushed", "X", "fred", false)],
         },
     )
@@ -3605,6 +3613,8 @@ fn meta(tag: &str, display_name: &str, agent: &str, built_in: bool) -> FocusMeta
         label: Some(format!("LABEL-{tag}")),
         project_path: Some(format!("/Users/x/{tag}")),
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -3688,6 +3698,7 @@ async fn a_tcp_client_sees_redacted_focus_metadata_while_a_unix_client_sees_it_u
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: metas.clone(),
         },
     )
@@ -5301,6 +5312,8 @@ impl WorkService for AnnouncingWorkService {
             label: Some("SECRET-LABEL".into()),
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let updated = {
             let mut mgr = self.mgr.lock().unwrap();
@@ -5463,6 +5476,8 @@ fn junk_focus(i: usize) -> FocusMeta {
         label: None,
         project_path: None,
         select_for_client: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -5482,6 +5497,7 @@ async fn a_tcp_client_pushing_many_huge_fred_looking_tags_cannot_make_the_daemon
         let frames = attack(
             &mut tcp,
             ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![junk_focus(i)],
             },
         )
@@ -5501,6 +5517,7 @@ async fn a_tcp_client_pushing_many_huge_fred_looking_tags_cannot_make_the_daemon
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![junk_focus(10)],
         },
     )
@@ -6953,6 +6970,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("first", "First", "cody", false)],
         },
     )
@@ -6964,6 +6982,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     send(
         &mut unix,
         &ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("keep-me", "Keep", "cody", false)],
         },
     )
@@ -6979,6 +6998,7 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
     let frames = attack(
         &mut tcp,
         ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta("tcp-pushed", "Pushed", "cody", false)],
         },
     )
@@ -6990,7 +7010,14 @@ async fn a_tcp_client_cannot_replace_the_focus_registry_but_a_unix_client_can() 
             .any(|m| matches!(m, ServerMsg::FocusRegistryUpdated { .. })),
         "{frames:?}"
     );
-    let frames = attack(&mut tcp, ClientMsg::FocusRegistryPush { focuses: vec![] }).await;
+    let frames = attack(
+        &mut tcp,
+        ClientMsg::FocusRegistryPush {
+            schema: None,
+            focuses: vec![],
+        },
+    )
+    .await;
     assert_refused(&frames, "focus_registry_push wiping the registry");
 
     assert_eq!(
@@ -7838,6 +7865,7 @@ mod model_switching {
         send(
             &mut unix,
             &ClientMsg::FocusRegistryPush {
+                schema: None,
                 focuses: vec![pushed],
             },
         )
@@ -14586,6 +14614,82 @@ async fn a_paired_device_s_approval_verbs_are_refused() {
 }
 
 #[tokio::test]
+async fn the_decisions_switch_is_the_verified_operator_apps_alone() {
+    let h = spawn_paired_server().await;
+    let (mut ws, _) = h.paired(vec![]).await;
+    let (mut local, _) = h.unix(vec![]).await;
+    assert!(!h.server.device_decisions().enabled(), "off by default");
+
+    fn state_of(
+        frames: &[ServerMsg],
+    ) -> (
+        Option<bool>,
+        Option<nostromo::ipc::protocol::DeviceDecisionsError>,
+    ) {
+        frames
+            .iter()
+            .find_map(|m| match m {
+                ServerMsg::DeviceDecisionsState { enabled, error, .. } => Some((*enabled, *error)),
+                _ => None,
+            })
+            .expect("a verb is answered")
+    }
+
+    // A change without the connection's own nonce is refused and nothing changes;
+    // the refusal does not say whether the switch is on.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DeviceDecisionsSet {
+            request_id: "r-set".into(),
+            enabled: true,
+            operator_nonce: Some("guess".into()),
+        },
+    )
+    .await;
+    assert_eq!(
+        state_of(&frames),
+        (
+            None,
+            Some(nostromo::ipc::protocol::DeviceDecisionsError::NotOperatorApp)
+        ),
+        "a change without the nonce is refused and not told the switch"
+    );
+    assert!(!h.server.device_decisions().enabled());
+
+    // The verified operator app may read it.
+    let frames = attack(
+        &mut local,
+        ClientMsg::DeviceDecisionsGet {
+            request_id: "r-get".into(),
+        },
+    )
+    .await;
+    assert_eq!(state_of(&frames), (Some(false), None));
+
+    // A paired device's switch verbs are refused before any dispatch.
+    for frame in [
+        json!({"type": "device_decisions_set", "request_id": "r", "enabled": true,
+               "operator_nonce": "guess"}),
+        json!({"type": "device_decisions_get", "request_id": "r"}),
+    ] {
+        send_json(&mut ws, &frame).await;
+        let frames = raw_sync(&mut ws).await.expect("still served");
+        assert!(
+            frames.iter().any(|f| f["type"] == "error"
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("requires_secure_connection"))),
+            "{frame}: {frames:?}"
+        );
+        assert!(
+            !types(&frames).iter().any(|t| t == "device_decisions_state"),
+            "{frame}: the switch answered a device: {frames:?}"
+        );
+    }
+    assert!(!h.server.device_decisions().enabled());
+}
+
+#[tokio::test]
 async fn a_paired_device_s_queue_take_back_and_remove_are_refused_before_the_queue_hears_of_them() {
     let h = spawn_paired_server().await;
     let (mut ws, _) = h.paired(vec![]).await;
@@ -14977,4 +15081,912 @@ async fn a_label_in_the_apps_registry_push_is_forwarded_to_a_paired_device_but_n
         "paired device"
     );
     assert_eq!(label_of(&via_tcp), Some(None), "unauthenticated TCP peer");
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// `you_may_answer`: the primary's per-connection word on who may answer a decision
+// (`docs/device-decisions.md`). Only a paired device's connection is written it, and
+// only true for an Act iPhone or iPad the host accepts; the host's own fact,
+// `devices_may_answer`, is never sent to any peer.
+// ═════════════════════════════════════════════════════════════════════════════
+
+mod you_may_answer {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    use sha2::{Digest, Sha256};
+
+    const TAG: &str = "cody-x";
+
+    /// What one connection was sent of a decision request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Told {
+        devices_may_answer: bool,
+        you_may_answer: bool,
+        stays_on_host: bool,
+        host: Option<String>,
+    }
+
+    fn told(frames: &[ServerMsg]) -> Told {
+        match frames.last() {
+            Some(ServerMsg::DecisionRequest {
+                devices_may_answer,
+                you_may_answer,
+                stays_on_host,
+                host,
+                ..
+            }) => Told {
+                devices_may_answer: *devices_may_answer,
+                you_may_answer: *you_may_answer,
+                stays_on_host: stays_on_host.is_some(),
+                host: host.clone(),
+            },
+            other => panic!("expected a DecisionRequest, got {other:?}"),
+        }
+    }
+
+    fn is_request(m: &ServerMsg) -> bool {
+        matches!(m, ServerMsg::DecisionRequest { .. })
+    }
+
+    /// A device's Act key, written from the contract.
+    struct Key {
+        pair: EcdsaKeyPair,
+        rng: SystemRandom,
+    }
+
+    impl Key {
+        fn new() -> Self {
+            let rng = SystemRandom::new();
+            let pkcs8 =
+                EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+                    .unwrap();
+            Self { pair, rng }
+        }
+
+        fn public_b64(&self) -> String {
+            URL_SAFE_NO_PAD.encode(self.pair.public_key().as_ref())
+        }
+
+        fn key_id(&self) -> String {
+            URL_SAFE_NO_PAD.encode(Sha256::digest(self.pair.public_key().as_ref()))[..16]
+                .to_string()
+        }
+
+        fn grant_proof(&self, device_id: &str, grant_id: &str, challenge: &str) -> String {
+            let msg = format!(
+                "nostromo-act-grant/1\n{device_id}\n{grant_id}\n{challenge}\n{}",
+                self.key_id()
+            );
+            URL_SAFE_NO_PAD.encode(self.pair.sign(&self.rng, msg.as_bytes()).unwrap().as_ref())
+        }
+    }
+
+    /// A device of `kind` in the registry, its token and id; with Act when `act`.
+    fn device(h: &PairedHarness, name: &str, kind: DeviceKind, act: bool) -> (String, String) {
+        let minted = h
+            .registry
+            .redeem(name, kind, None, None)
+            .expect("a device record");
+        if act {
+            let key = Key::new();
+            let now = std::time::Instant::now();
+            let (id, raise) = h
+                .registry
+                .raise_act(&minted.device_id, now)
+                .expect("an Act raise");
+            h.registry
+                .confirm_act(
+                    &id,
+                    &raise.grant_id,
+                    &key.public_b64(),
+                    &key.grant_proof(&id, &raise.grant_id, &raise.challenge),
+                    now,
+                )
+                .expect("Act confirmed");
+        }
+        (minted.token, minted.device_id)
+    }
+
+    /// The daemon's own sessions are known (an unknown tag is closed to devices),
+    /// and the "Decisions from devices" switch is as given.
+    fn prepare(h: &PairedHarness, switch_on: bool) {
+        let meta: nostromo::ipc::protocol::FocusMeta = serde_json::from_value(json!({
+            "tag": TAG, "display_name": "x", "agent_name": "cody", "is_built_in": false,
+            "project_path": "/code/blog",
+        }))
+        .unwrap();
+        h.session_mgr.lock().unwrap().set_focus_registry(vec![meta]);
+        h.server.device_decisions().configure(switch_on, None);
+    }
+
+    async fn on_ws(h: &PairedHarness, token: &str) -> DuplexStream {
+        let mut s = ws_as_stream(h.ws_port, token).await;
+        handshake(&mut s, vec![Topic::Decision]).await;
+        s
+    }
+
+    fn five_choices() -> Value {
+        json!([
+            {"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"},
+            {"id": "d", "label": "D"}, {"id": "e", "label": "E"},
+        ])
+    }
+
+    /// A session on the daemon asks (`ask_decision`); the Mac app (a verified local
+    /// peer) is connected, so there is someone who can answer. Returns the asking
+    /// call, which the caller finishes with [`finish`].
+    fn ask(h: &PairedHarness, choices: Option<Value>) -> tokio::task::JoinHandle<Value> {
+        let state = mcp_state(h);
+        let mut args = decision_args(TAG);
+        if let Some(c) = choices {
+            args["choices"] = c;
+        }
+        tokio::spawn(async move { ask_decision::handle(&state, &args, Some(TAG)).await })
+    }
+
+    async fn finish(h: &PairedHarness, request_id: &str, pending: tokio::task::JoinHandle<Value>) {
+        h.decisions.lock().unwrap().answer(request_id, None);
+        let _ = tokio::time::timeout(Duration::from_secs(5), pending).await;
+    }
+
+    fn request_id_of(frames: &[ServerMsg]) -> String {
+        match frames.last() {
+            Some(ServerMsg::DecisionRequest { request_id, .. }) => request_id.clone(),
+            other => panic!("expected a DecisionRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_act_phone_or_ipad_on_a_paired_connection_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (phone_token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let (ipad_token, _) = device(&h, "Sample iPad", DeviceKind::Ipad, true);
+        let (plain_token, _) = device(&h, "View-only iPhone", DeviceKind::Iphone, false);
+        let (app, _) = h.unix(vec![Topic::Decision]).await;
+        let (mut tcp, _) = h.tcp(vec![Topic::Decision]).await;
+        let mut phone = on_ws(&h, &phone_token).await;
+        let mut ipad = on_ws(&h, &ipad_token).await;
+        let mut plain = on_ws(&h, &plain_token).await;
+
+        let pending = ask(&h, None);
+        let on_phone = recv_until(&mut phone, is_request).await;
+        let on_ipad = recv_until(&mut ipad, is_request).await;
+        let on_plain = recv_until(&mut plain, is_request).await;
+        let on_tcp = recv_until(&mut tcp, is_request).await;
+        let mut app = app;
+        let on_app = recv_until(&mut app, is_request).await;
+
+        let yes = |told: Told| told.you_may_answer && !told.devices_may_answer;
+        assert!(yes(told(&on_phone)), "an Act iPhone: {:?}", told(&on_phone));
+        assert!(yes(told(&on_ipad)), "an Act iPad: {:?}", told(&on_ipad));
+        for (who, frames) in [
+            ("a device without Act", &on_plain),
+            ("a TCP peer", &on_tcp),
+            ("the operator app", &on_app),
+        ] {
+            let t = told(frames);
+            assert!(!t.you_may_answer, "{who} was told it may answer: {t:?}");
+            assert!(
+                !t.devices_may_answer,
+                "{who} was sent the host's fact: {t:?}"
+            );
+        }
+        finish(&h, &request_id_of(&on_phone), pending).await;
+    }
+
+    #[tokio::test]
+    async fn with_the_switch_off_no_one_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, false);
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, None);
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+        finish(&h, &request_id_of(&frames), pending).await;
+    }
+
+    #[tokio::test]
+    async fn a_decision_that_stays_on_the_mac_says_so_and_no_one_is_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, Some(five_choices()));
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert!(
+            t.stays_on_host,
+            "the phone is told it stays on the Mac: {t:?}"
+        );
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+        finish(&h, &request_id_of(&frames), pending).await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_lost_act_is_no_longer_told_it_may_answer() {
+        let h = spawn_paired_server().await;
+        prepare(&h, true);
+        let (token, id) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        let (_app, _) = h.unix(vec![Topic::Decision]).await;
+        let pending = ask(&h, None);
+        let first = recv_until(&mut phone, is_request).await;
+        assert!(told(&first).you_may_answer, "control: it held Act");
+        finish(&h, &request_id_of(&first), pending).await;
+
+        h.registry.withdraw_act(&id).expect("Act withdrawn");
+        let pending = ask(&h, None);
+        let second = recv_until(&mut phone, is_request).await;
+        assert!(!told(&second).you_may_answer, "{:?}", told(&second));
+        finish(&h, &request_id_of(&second), pending).await;
+    }
+
+    /// A decision request as a host's registry stamps it, broadcast as it is.
+    fn stamped(host: Option<&str>, devices_may_answer: bool, you_may_answer: bool) -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: TAG.into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![
+                nostromo::ipc::protocol::DecisionChoice {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    detail: None,
+                    is_default: false,
+                },
+                nostromo::ipc::protocol::DecisionChoice {
+                    id: "no".into(),
+                    label: "No".into(),
+                    detail: None,
+                    is_default: false,
+                },
+            ],
+            context_pane_id: None,
+            host: host.map(str::to_string),
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer,
+            stays_on_host: None,
+            you_may_answer,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hosts_fact_is_the_only_thing_that_lets_the_primary_say_yes() {
+        let h = spawn_paired_server().await;
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+
+        // The host says its devices may answer: the Act phone is told so.
+        h.broadcast(stamped(None, true, false));
+        let yes = recv_until(&mut phone, is_request).await;
+        assert!(told(&yes).you_may_answer);
+        assert!(!told(&yes).devices_may_answer);
+
+        // The host says they may not: it is told no.
+        h.broadcast(stamped(None, false, false));
+        let no = recv_until(&mut phone, is_request).await;
+        assert!(!told(&no).you_may_answer);
+    }
+
+    #[tokio::test]
+    async fn a_satellite_host_that_does_not_accept_the_phone_is_not_offered_to_it() {
+        let h = spawn_paired_server().await;
+        let (token, _) = device(&h, "Sample iPhone", DeviceKind::Iphone, true);
+        let mut phone = on_ws(&h, &token).await;
+        // No satellite named `kobe` is connected and has reported accepting the phone.
+        h.broadcast(stamped(Some("kobe"), true, false));
+        let frames = recv_until(&mut phone, is_request).await;
+        let t = told(&frames);
+        assert_eq!(t.host.as_deref(), Some("kobe"));
+        assert!(!t.you_may_answer, "{t:?}");
+        assert!(!t.devices_may_answer, "{t:?}");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_claims_you_may_answer_is_never_believed_by_any_peer() {
+        // Something that is not the primary's own word on the matter: the frame
+        // says yes, and no peer that has not earned it is told so. (The primary
+        // stamps it per connection, for a paired Act phone alone.)
+        let h = spawn_paired_server().await;
+        let (plain_token, _) = device(&h, "View-only iPhone", DeviceKind::Iphone, false);
+        let mut plain = on_ws(&h, &plain_token).await;
+        let (mut tcp, _) = h.tcp(vec![Topic::Decision]).await;
+        let (mut app, _) = h.unix(vec![Topic::Decision]).await;
+
+        h.broadcast(stamped(None, true, true));
+        for (who, frames) in [
+            (
+                "a device without Act",
+                recv_until(&mut plain, is_request).await,
+            ),
+            ("a TCP peer", recv_until(&mut tcp, is_request).await),
+            ("the operator app", recv_until(&mut app, is_request).await),
+        ] {
+            let t = told(&frames);
+            assert!(!t.you_may_answer, "{who}: {t:?}");
+            assert!(!t.devices_may_answer, "{who}: {t:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_process_that_is_not_the_app_is_never_told_either_fact() {
+        // An ordinary local process: the verifier says it is a script.
+        let h = spawn_server_with_verifier(Arc::new(FakePeerVerifier::always_script())).await;
+        let (mut other, _) = h.unix(vec![Topic::Decision]).await;
+        h.broadcast(stamped(None, true, true));
+        let frames = recv_until(&mut other, is_request).await;
+        let t = told(&frames);
+        assert!(!t.you_may_answer && !t.devices_may_answer, "{t:?}");
+    }
+}
+
+/// A work satellite's decision in full (`device_decision_card`, D4) has one way
+/// out: a write to one paired Act iPhone or iPad, made by the primary after its own
+/// checks. It is `ServerClass::ActCard`, which no trust may receive, so no
+/// broadcast, subscription, replay or push path carries it.
+mod device_decision_card {
+    use super::*;
+    use nostromo::ipc::devices::SatelliteAdmin;
+    use nostromo::ipc::peer::{
+        classify_server_msg, may_receive, outbound, redact_for_network, redact_for_uplink_metadata,
+        PeerTrust, SensitiveTags, ServerClass,
+    };
+    use nostromo::ipc::protocol::DecisionChoice;
+
+    const PROMPT: &str = "Which datastore should the quarterly migration target?";
+
+    fn card(tag: &str) -> ServerMsg {
+        ServerMsg::DeviceDecisionCard {
+            tag: tag.into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: PROMPT.into(),
+            detail: Some("It cannot be undone.".into()),
+            choices: vec![DecisionChoice {
+                id: "a".into(),
+                label: "Alpha datastore".into(),
+                detail: None,
+                is_default: false,
+            }],
+            host: Some("tokyo-work".into()),
+            deadline: None,
+            agent_class: None,
+            stays_on_host: None,
+        }
+    }
+
+    fn every_trust() -> Vec<PeerTrust> {
+        vec![
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+            PeerTrust::Routed,
+            PeerTrust::Paired,
+            PeerTrust::Tcp,
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Off,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::ReadOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::RevokeOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Full,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_device_decision_card_is_an_act_card_that_no_trust_may_receive_or_be_sent() {
+        let tags = SensitiveTags::in_memory();
+        for tag in ["f-0a1b2c3d", "cody-1", ""] {
+            let msg = card(tag);
+            assert!(
+                matches!(classify_server_msg(&msg), ServerClass::ActCard(t) if t == tag),
+                "{tag:?}"
+            );
+            for trust in every_trust() {
+                assert!(!may_receive(trust, &msg, &tags), "{trust:?} {tag:?}");
+                assert!(
+                    outbound(trust, msg.clone(), &tags).is_none(),
+                    "{trust:?} {tag:?}: outbound"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_withheld_whatever_the_sensitive_tags_say() {
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("f-0a1b2c3d");
+        let open = SensitiveTags::in_memory();
+        for t in [&tags, &open] {
+            for trust in every_trust() {
+                assert!(!may_receive(trust, &card("f-0a1b2c3d"), t), "{trust:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_work_metadata_path_never_holds_a_card_and_a_network_redaction_does_not_pass_it() {
+        let tags = SensitiveTags::in_memory();
+        assert!(redact_for_uplink_metadata(card("f-0a1b2c3d"), &[7u8; 32], &tags).is_none());
+        assert!(!nostromo::ipc::peer::is_uplink_metadata_shape(&card(
+            "f-0a1b2c3d"
+        )));
+        let redacted = redact_for_network(card("f-0a1b2c3d"), &tags);
+        // Whatever a network redaction makes of it, no network peer is sent it.
+        for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+            assert!(!may_receive(trust, &redacted, &tags), "{trust:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_card_put_on_the_broadcast_channel_reaches_no_connection_not_even_the_app() {
+        let h = spawn_server().await;
+        let (mut tcp, mut seen_tcp) = h.tcp(vec![]).await;
+        let (mut app, mut seen_app) = h.unix(vec![]).await;
+        let (mut decisions, mut seen_decisions) = h.tcp(vec![Topic::Decision]).await;
+
+        h.broadcast(card("f-0a1b2c3d"));
+        h.broadcast(card("cody-1"));
+        h.broadcast(ServerMsg::Pong);
+        seen_tcp.extend(recv_until(&mut tcp, |m| matches!(m, ServerMsg::Pong)).await);
+        seen_app.extend(recv_until(&mut app, |m| matches!(m, ServerMsg::Pong)).await);
+        seen_decisions.extend(recv_until(&mut decisions, |m| matches!(m, ServerMsg::Pong)).await);
+
+        for (who, seen) in [
+            ("a TCP peer", &seen_tcp),
+            ("the operator app", &seen_app),
+            ("a decisions subscriber", &seen_decisions),
+        ] {
+            assert!(
+                !seen
+                    .iter()
+                    .any(|m| matches!(m, ServerMsg::DeviceDecisionCard { .. })),
+                "{who} was sent a card"
+            );
+            let wire = serde_json::to_string(seen).unwrap();
+            assert!(!wire.contains(PROMPT), "{who}: card text on the wire");
+        }
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Slack (S1d): the Mac app's alone. A network peer (TCP, a paired device, a
+// satellite) is refused every Slack verb with no call to Slack, is never sent
+// `slack_state`, `slack_conversation` or `slack_result`, and is replayed none
+// of them; the Mac app is replayed the latest `slack_state` (one, replaced, never
+// appended) and never a conversation or a result.
+//
+// The Mac app and the other local process are in `tests/slack_wire.rs`; log and
+// frame privacy is in `tests/slack_privacy.rs`.
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[path = "support/fake_slack.rs"]
+mod fake_slack;
+#[path = "support/slack_source_rig.rs"]
+mod rig;
+#[path = "support/slack_world.rs"]
+mod world;
+
+mod slack_gating {
+    use super::world::{seed_unread_pair, Setup, SlackWorld, FAKE_APP_TOKEN, FAKE_USER_TOKEN};
+    use super::*;
+
+    const MARKER: &str = "secret-marker";
+
+    fn planted_state(workspace: &str, conversations: usize) -> ServerMsg {
+        let rows: Vec<Value> = (0..conversations)
+            .map(|i| {
+                json!({
+                    "id": format!("C{i}"), "kind": "public",
+                    "name": format!("SECRET-MARKER-channel-{i}"),
+                    "unread": 1, "mentions": 0, "section": "unread"
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "type": "slack_state",
+            "status": {"source": "slack", "state": "checked", "has_data": true},
+            "workspace": {"name": workspace, "domain": "secret-marker-domain", "team_id": "T0FAKE"},
+            "me": {"user_id": "U0ME", "name": "SECRET-MARKER-me"},
+            "mark_read_available": true,
+            "conversations": rows
+        }))
+        .unwrap()
+    }
+
+    fn planted_conversation() -> ServerMsg {
+        serde_json::from_value(json!({
+            "type": "slack_conversation", "request_id": "stray", "conversation": "C0",
+            "messages": [{
+                "ts": "1796914800.000100", "user_name": "SECRET-MARKER-person",
+                "at": "2026-12-10T15:00:00Z",
+                "segments": [{"t": "text", "text": "SECRET-MARKER-text"}],
+                "files": [{"name": "SECRET-MARKER-file.pdf", "filetype": "pdf"}]
+            }],
+            "has_more": false
+        }))
+        .unwrap()
+    }
+
+    fn planted_result() -> ServerMsg {
+        serde_json::from_value(json!({
+            "type": "slack_result", "request_id": "stray", "op": "sign_in", "ok": false,
+            "reason": "missing_scopes", "scopes": ["SECRET-MARKER-scope"]
+        }))
+        .unwrap()
+    }
+
+    fn slack_broadcasts() -> Vec<ServerMsg> {
+        vec![
+            planted_state("SECRET-MARKER-workspace", 2),
+            planted_conversation(),
+            planted_result(),
+        ]
+    }
+
+    fn is_slack(m: &ServerMsg) -> bool {
+        matches!(
+            m,
+            ServerMsg::SlackState { .. }
+                | ServerMsg::SlackConversation { .. }
+                | ServerMsg::SlackResult { .. }
+        )
+    }
+
+    fn slack_states(frames: &[ServerMsg]) -> Vec<&ServerMsg> {
+        frames
+            .iter()
+            .filter(|m| matches!(m, ServerMsg::SlackState { .. }))
+            .collect()
+    }
+
+    fn assert_no_slack(who: &str, frames: &[ServerMsg]) {
+        let leaked: Vec<&ServerMsg> = frames.iter().filter(|m| is_slack(m)).collect();
+        assert!(leaked.is_empty(), "{who} was sent Slack frames: {leaked:?}");
+        assert!(
+            !json_of(frames).to_lowercase().contains(MARKER),
+            "{who}: Slack content on the wire: {}",
+            json_of(frames)
+        );
+    }
+
+    /// The four verbs, each with fake tokens and a planted conversation id.
+    fn verbs() -> Vec<(&'static str, ClientMsg)> {
+        use nostromo::data::slack::wire::SignInToken;
+        vec![
+            (
+                "slack_sign_in",
+                ClientMsg::SlackSignIn {
+                    request_id: "net-1".into(),
+                    user_token: SignInToken::new(FAKE_USER_TOKEN.into()),
+                    app_token: Some(SignInToken::new(FAKE_APP_TOKEN.into())),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_sign_out",
+                ClientMsg::SlackSignOut {
+                    request_id: "net-2".into(),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_mark_read",
+                ClientMsg::SlackMarkRead {
+                    request_id: "net-3".into(),
+                    conversation: "C1".into(),
+                    thread_ts: None,
+                    up_to_ts: super::rig::ts(2),
+                    operator_nonce: None,
+                },
+            ),
+            (
+                "slack_conversation_request",
+                ClientMsg::SlackConversationRequest {
+                    request_id: "net-4".into(),
+                    conversation: "C1".into(),
+                    thread_ts: None,
+                    before: None,
+                    limit: 20,
+                    operator_nonce: None,
+                },
+            ),
+        ]
+    }
+
+    async fn signed_in_world() -> SlackWorld {
+        let fake = super::fake_slack::FakeSlack::start().await;
+        seed_unread_pair(&fake);
+        let w = SlackWorld::build(fake, Setup::signed_in()).await;
+        w.settled().await;
+        w
+    }
+
+    fn assert_slack_untouched(w: &SlackWorld, before: usize, who: &str) {
+        assert_eq!(
+            w.requests_seen(),
+            before,
+            "{who}: a refused verb reached Slack"
+        );
+        assert!(
+            w.fake.marks().is_empty(),
+            "{who}: something was marked read"
+        );
+        assert_eq!(w.fake.requests("auth.revoke"), 0, "{who}: signed out");
+        assert!(w.store.saved().is_some(), "{who}: the sign-in was touched");
+        assert_eq!(
+            w.state(),
+            nostromo::data::fred_needs_you::FredSourceState::Checked,
+            "{who}"
+        );
+    }
+
+    // ── a network peer's verbs ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_tcp_peer_sending_any_slack_verb_is_refused_and_slack_is_never_called() {
+        let w = signed_in_world().await;
+        let h = spawn_server().await;
+        let (mut tcp, _) = h.tcp(vec![]).await;
+        let before = w.requests_seen();
+
+        for (what, verb) in verbs() {
+            let frames = attack(&mut tcp, verb).await;
+            assert_refused(&frames, what);
+            assert!(
+                !frames.iter().any(is_slack),
+                "{what}: a Slack frame answered a network peer: {frames:?}"
+            );
+            let text = json_of(&frames);
+            assert!(
+                !text.contains("xoxp-") && !text.contains("xapp-"),
+                "{what}: the refusal echoed a token: {text}"
+            );
+        }
+        assert_slack_untouched(&w, before, "a TCP peer");
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_sending_any_slack_verb_is_refused_and_slack_is_never_called() {
+        let w = signed_in_world().await;
+        let h = spawn_paired_server().await;
+        let (mut ws, _) = h.paired(vec![]).await;
+        let before = w.requests_seen();
+
+        for (what, verb) in verbs() {
+            let frames = attack(&mut ws, verb).await;
+            assert_refused(&frames, what);
+            assert!(!frames.iter().any(is_slack), "{what}: {frames:?}");
+        }
+        assert_slack_untouched(&w, before, "a paired device");
+    }
+
+    #[test]
+    fn a_satellite_may_send_no_slack_verb_and_the_network_policy_refuses_them_all() {
+        use nostromo::ipc::devices::SatelliteAdmin;
+        let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+        for (what, verb) in verbs() {
+            assert!(
+                !nostromo::ipc::peer::satellite_allowed(&verb),
+                "{what}: a satellite may send it"
+            );
+            assert_eq!(
+                nostromo::ipc::peer::network_policy(&verb),
+                nostromo::ipc::peer::NetworkPolicy::Refused,
+                "{what}"
+            );
+            assert!(refuse_for_network(&verb, &tags), "{what}");
+        }
+        // No admin level changes that.
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            assert!(PeerTrust::Satellite { admin }.is_network(), "{admin:?}");
+        }
+    }
+
+    // ── what a network peer is sent ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_tcp_peer_is_never_sent_slack_state_conversations_or_results() {
+        for topics in [vec![], vec![Topic::Fred]] {
+            let h = spawn_server().await;
+            let (mut tcp, mut seen) = h.tcp(topics.clone()).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            seen.extend(recv_until(&mut tcp, |m| matches!(m, ServerMsg::Pong)).await);
+            assert_no_slack(&format!("a TCP peer on {topics:?}"), &seen);
+
+            // Control: the Mac app is sent the very same broadcasts.
+            let (mut app, mut app_seen) = h.unix(topics).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            app_seen.extend(recv_until(&mut app, |m| matches!(m, ServerMsg::Pong)).await);
+            assert!(
+                app_seen
+                    .iter()
+                    .any(|m| matches!(m, ServerMsg::SlackConversation { .. })),
+                "control: the Mac app is sent the conversation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paired_device_is_never_sent_slack_state_conversations_or_results() {
+        for topics in [vec![], vec![Topic::Fred]] {
+            let h = spawn_paired_server().await;
+            let (mut ws, mut seen) = h.paired(topics.clone()).await;
+            for msg in slack_broadcasts() {
+                h.broadcast(msg);
+            }
+            h.broadcast(ServerMsg::Pong);
+            seen.extend(recv_until(&mut ws, |m| matches!(m, ServerMsg::Pong)).await);
+            assert_no_slack(&format!("a paired device on {topics:?}"), &seen);
+        }
+    }
+
+    #[test]
+    fn no_network_trust_may_receive_a_slack_frame_and_a_satellite_neither() {
+        use nostromo::ipc::devices::SatelliteAdmin;
+        let tags = nostromo::ipc::peer::SensitiveTags::in_memory();
+        let mut trusts = vec![PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed];
+        for admin in [
+            SatelliteAdmin::Off,
+            SatelliteAdmin::ReadOnly,
+            SatelliteAdmin::RevokeOnly,
+            SatelliteAdmin::Full,
+        ] {
+            trusts.push(PeerTrust::Satellite { admin });
+        }
+        for msg in slack_broadcasts() {
+            assert!(
+                matches!(classify_server_msg(&msg), ServerClass::Sensitive),
+                "{msg:?}"
+            );
+            for trust in &trusts {
+                assert!(
+                    !nostromo::ipc::peer::may_receive(*trust, &msg, &tags),
+                    "{trust:?} may receive {msg:?}"
+                );
+                assert!(outbound(*trust, msg.clone(), &tags).is_none(), "{trust:?}");
+            }
+        }
+    }
+
+    // ── retained replay ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_mac_app_is_replayed_the_latest_slack_state_only_replaced_never_appended() {
+        let h = spawn_server().await;
+        h.broadcast(fred_state(7));
+        h.broadcast(planted_state("SECRET-MARKER-first", 1));
+        h.broadcast(planted_state("SECRET-MARKER-second", 3));
+        let_retention_settle().await;
+
+        // No new broadcast from here on: whatever arrives is a replay.
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_app, replay) = h.unix(topics.clone()).await;
+            let states = slack_states(&replay);
+            assert_eq!(states.len(), 1, "{topics:?}: one slack_state: {replay:?}");
+            match states[0] {
+                ServerMsg::SlackState {
+                    conversations,
+                    workspace,
+                    ..
+                } => {
+                    assert_eq!(
+                        conversations.len(),
+                        3,
+                        "{topics:?}: the latest replaced the first"
+                    );
+                    assert_eq!(
+                        workspace.as_ref().map(|w| w.name.as_str()),
+                        Some("SECRET-MARKER-second")
+                    );
+                }
+                _ => unreachable!(),
+            }
+            // fred_state is its own retained key: still exactly one.
+            assert_eq!(fred_unread_counts(&replay), vec![7], "{topics:?}");
+            assert!(!json_of(&replay).contains("SECRET-MARKER-first"));
+        }
+
+        // A subscriber to another topic is not replayed it.
+        let (_teri, replay) = h.unix(vec![Topic::Teri]).await;
+        assert!(slack_states(&replay).is_empty(), "{replay:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slack_conversation_and_a_slack_result_are_never_retained_or_replayed() {
+        let h = spawn_server().await;
+        h.broadcast(planted_conversation());
+        h.broadcast(planted_result());
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 1));
+        let_retention_settle().await;
+
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_app, replay) = h.unix(topics.clone()).await;
+            assert_eq!(slack_states(&replay).len(), 1, "control: {topics:?}");
+            assert_eq!(
+                count(&replay, |m| matches!(
+                    m,
+                    ServerMsg::SlackConversation { .. } | ServerMsg::SlackResult { .. }
+                )),
+                0,
+                "{topics:?}: a targeted frame was replayed: {replay:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_network_peer_that_subscribes_late_is_replayed_no_slack_state() {
+        let h = spawn_paired_server().await;
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 2));
+        let_retention_settle().await;
+
+        // Control: the Mac app is replayed it.
+        let (_app, replay) = h.unix(vec![]).await;
+        assert_eq!(slack_states(&replay).len(), 1, "control: {replay:?}");
+
+        let (_tcp, replay) = h.tcp(vec![]).await;
+        assert_no_slack("a late TCP peer", &replay);
+        let (mut ws, replay) = h.paired(vec![]).await;
+        assert_no_slack("a late paired device", &replay);
+
+        // Adding the topic later replays what it would have held: still nothing.
+        send(
+            &mut ws,
+            &ClientMsg::Subscribe {
+                topics: vec![Topic::Fred],
+                renders_decisions: false,
+                renders_approvals: false,
+                capabilities: vec![],
+                operator_nonce: None,
+                resume: Default::default(),
+                seq_epoch: None,
+            },
+        )
+        .await;
+        assert_no_slack("a paired device that added the topic", &sync(&mut ws).await);
+    }
+
+    #[tokio::test]
+    async fn a_local_process_that_is_not_the_mac_app_is_replayed_no_slack_state() {
+        let h = spawn_server_with_verifier(Arc::new(FakePeerVerifier::always_script())).await;
+        h.broadcast(fred_state(7));
+        h.broadcast(planted_state("SECRET-MARKER-workspace", 2));
+        let_retention_settle().await;
+
+        for topics in [vec![Topic::Fred], vec![]] {
+            let (_other, replay) = h.unix(topics.clone()).await;
+            assert_no_slack(&format!("another local process on {topics:?}"), &replay);
+            // Control: it is still replayed Fred's own retained state.
+            assert_eq!(fred_unread_counts(&replay), vec![7], "{topics:?}");
+        }
+    }
 }

@@ -111,6 +111,7 @@ final class FakeDaemon {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw posix("socket") }
+        SocketSafety.disableSigPipe(fd)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -154,8 +155,7 @@ final class FakeDaemon {
             guard pollReadable(listenFd, millis: 100) else { continue }
             let conn = accept(listenFd, nil, nil)
             if conn < 0 { continue }
-            var on: Int32 = 1
-            setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+            SocketSafety.disableSigPipe(conn)
             handle(conn)
             Darwin.close(conn)
         }
@@ -707,6 +707,72 @@ final class NostromodClientHandshakeTests: XCTestCase {
         XCTAssertEqual(frame["choice_id"] as? String, "deny")
     }
 
+    // Fred's Slack verbs (`slack_sign_in`, `slack_sign_out`) are the only ones the Mac sends for Slack. The
+    // daemon answers them for the verified app alone, so each must carry the connection's nonce, and with
+    // no nonce nothing may be written (the sign-in carries the pasted tokens).
+
+    private func slackFrames(connection i: Int, _ type: String) -> [[String: Any]] {
+        daemon.frames(connection: i, ofType: type).map(\.json)
+    }
+
+    func testASlackSignInEchoesTheNonceFromTheWelcome() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-S1")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.slackSignIn(requestId: "req-in", userToken: "xoxp-FAKE-0000-user", appToken: "xapp-FAKE-0000-app"))
+        XCTAssertTrue(waitUntil(5) { !self.slackFrames(connection: 0, "slack_sign_in").isEmpty },
+                      "slack_sign_in never reached the daemon")
+
+        let frame = try XCTUnwrap(slackFrames(connection: 0, "slack_sign_in").first)
+        XCTAssertEqual(frame["request_id"] as? String, "req-in")
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-S1", "verb sent without sendOperatorNonceVerb: \(frame.keys.sorted())")
+        XCTAssertEqual(frame["user_token"] as? String, "xoxp-FAKE-0000-user")
+        XCTAssertEqual(frame["app_token"] as? String, "xapp-FAKE-0000-app")
+    }
+
+    func testASlackSignOutEchoesTheNonceFromTheWelcome() throws {
+        let c = try connectClient(to: [.init(features: nil, operatorNonce: "nonce-S2")])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertTrue(c.slackSignOut(requestId: "req-out"))
+        XCTAssertTrue(waitUntil(5) { !self.slackFrames(connection: 0, "slack_sign_out").isEmpty },
+                      "slack_sign_out never reached the daemon")
+
+        let frame = try XCTUnwrap(slackFrames(connection: 0, "slack_sign_out").first)
+        XCTAssertEqual(frame["request_id"] as? String, "req-out")
+        XCTAssertEqual(frame["operator_nonce"] as? String, "nonce-S2", "verb sent without sendOperatorNonceVerb: \(frame.keys.sorted())")
+    }
+
+    func testWithNoNonceNeitherSlackVerbIsSent() throws {
+        let c = try connectClient(to: [.init(features: nil)])
+        waitForWelcome(connection: 0, c)
+
+        XCTAssertFalse(c.slackSignIn(requestId: "req-in", userToken: "xoxp-FAKE-0000-user", appToken: nil))
+        XCTAssertFalse(c.slackSignOut(requestId: "req-out"))
+        // A frame written after them on the same socket arrives after them: if neither is here by then, neither was sent.
+        c.decisionAnswer(requestId: "req-probe", choiceId: "deny")
+        waitForDecisionAnswer(connection: 0)
+
+        XCTAssertEqual(slackFrames(connection: 0, "slack_sign_in").count, 0, "tokens were written with no nonce")
+        XCTAssertEqual(slackFrames(connection: 0, "slack_sign_out").count, 0)
+    }
+
+    func testASlackVerbNeverCarriesAPreviousConnectionsNonce() throws {
+        let c = try connectClient(to: [
+            .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
+            .init(features: nil),
+        ])
+        waitForWelcome(connection: 0, c)
+        c.decisionAnswer(requestId: "req-before", choiceId: "approve")
+        waitForDecisionAnswer(connection: 0)
+
+        waitForWelcome(connection: 1, c)
+        XCTAssertFalse(c.slackSignOut(requestId: "req-out"), "the old connection's nonce was reused")
+        c.decisionAnswer(requestId: "req-probe", choiceId: "deny")
+        waitForDecisionAnswer(connection: 1)
+        XCTAssertEqual(slackFrames(connection: 1, "slack_sign_out").count, 0)
+    }
+
     func testAfterAReconnectOnlyTheNewWelcomesNonceIsSent() throws {
         let c = try connectClient(to: [
             .init(features: nil, end: .afterFirstDecisionAnswer, operatorNonce: "nonce-old"),
@@ -805,7 +871,7 @@ final class NostromodClientHandshakeTests: XCTestCase {
 
         let later = subs[1]
         XCTAssertTrue(later.topics.contains("terminal"), "topics: \(later.topics)")
-        XCTAssertEqual(later.json["capabilities"] as? [String], ["terminal_ui", "remote_shell_confirm", "terminal_follow_ui", "terminal_staging_ui", "terminal_staging_only_ui", "run_command_ui", "command_offers_ui"], "\(later.json)")
+        XCTAssertEqual(later.json["capabilities"] as? [String], ["terminal_ui", "remote_shell_confirm", "terminal_follow_ui", "terminal_staging_ui", "terminal_staging_only_ui", "run_command_ui", "command_offers_ui", "env_tunnel_confirm"], "\(later.json)")
         XCTAssertEqual(later.json["operator_nonce"] as? String, "nonce-term-1", "\(later.json)")
         XCTAssertEqual(subs.count, 2, "exactly one follow-up subscribe")
     }

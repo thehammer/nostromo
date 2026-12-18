@@ -13,7 +13,8 @@
 //!   nowhere else;
 //! * `resolve_phi_repos` is called from `src/config.rs` and nowhere else;
 //! * the only non-test code that builds a `PhiScope` is the satellite's
-//!   forwarder and the primary's push detail, each handed a resolved list;
+//!   forwarder, the primary's push detail and the primary's own decision gate
+//!   (`Server::install_primary_decisions`), each handed a resolved list;
 //! * the only non-test code that builds a `Forwarder` feeds it the satellite
 //!   setup's resolved list.
 
@@ -163,10 +164,16 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
     let sources = non_test_sources();
     assert_eq!(
         files_containing(&sources, "PhiScope::new("),
-        ["ipc/uplink.rs", "mcp/tools/pane_scope.rs", "push/detail.rs"],
+        [
+            "ipc/server.rs",
+            "ipc/uplink.rs",
+            "mcp/tools/pane_scope.rs",
+            "push/detail.rs"
+        ],
         "a new place that builds a PhiScope must take its list from the config's resolution, \
          and be added here on purpose (`pane_scope.rs` judges an agent-authored pane's author \
-         with the satellite's resolved list, `PaneWritePolicy::phi_repos`)"
+         with the satellite's resolved list, `PaneWritePolicy::phi_repos`; `server.rs` judges \
+         the primary's own decisions with the primary's resolved `[push]` list)"
     );
     for (rel, code) in &sources {
         for arg in call_arguments(code, "PhiScope::new(") {

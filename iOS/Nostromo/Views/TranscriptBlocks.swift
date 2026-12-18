@@ -28,65 +28,91 @@ struct TurnCard: View {
     /// main agent's blocks draw as `BlockView` always has (summary, Result chip, nothing expandable);
     /// a subagent is a row with a title and a state, nothing of its input or output.
     var foldedItems: [HostedChatLayout.PlainItem]? = nil
+    /// Hosted chat only: the Focus reading of `hostedItems` (the Mac's Focus rule, from the Kit). Nil
+    /// draws every item as today (All activity).
+    var readingRows: [ChatReading.Row]? = nil
 
     /// Which tool rows are expanded (view-local, default collapsed; keyed by `tool_use_id`).
     @State private var expanded: Set<String> = []
+    /// The operator's explicit open/close of a fold in Focus (view-local; keyed by fold key). A fold
+    /// without a choice starts as the Kit says.
+    @State private var foldChoices: [String: Bool] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // A message the CLI injected (a peer's, a skill, context) is not the
-            // user's: a muted, labelled marker row, never a user bubble. The
-            // daemon's stand-in `userInput` for it is not drawn.
-            if let injected = WakeMarkerText.injectedTurnMarker(for: turn.origin) {
-                InjectedMarkerRow(marker: injected)
-            } else if turn.userParts.count >= 2 {
-                // Several messages the daemon merged into one turn: one bubble each, in the
-                // order typed, then a muted caption.
-                VStack(alignment: .trailing, spacing: 6) {
-                    ForEach(Array(turn.userParts.enumerated()), id: \.offset) { _, part in
-                        HStack {
-                            Spacer()
-                            Text(part)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.accentColor.opacity(0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
-                    Text("sent together")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if let other = sentFromName {
-                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+            // A turn the daemon says the user did not type (a Mother or PR notice, a subscription, a
+            // skill, a summary, other injected context, another session's message, a background-task
+            // wake, terminal output or a follow notice) is a muted, labelled marker row, never a user
+            // bubble. The rule keys on the daemon's origin only (`TurnUserSlot`); a message sent from a
+            // device is always a message.
+            switch TurnUserSlot.of(turn) {
+            case .marker(let marker, let leftover):
+                InjectedMarkerRow(marker: marker, isExpanded: expandedBinding("marker"))
+                if let leftover {
+                    // Text the agent received that the marker does not explain: shown, never hidden.
+                    HStack {
+                        Spacer()
+                        Text(verbatim: leftover)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(0.15))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
-            } else if !turn.userInput.isEmpty || turn.imageCount > 0 {
-                // User message
-                VStack(alignment: .trailing, spacing: 2) {
-                    // A message that is only pictures has no bubble, only the chip.
-                    if !(turn.userInput == ActCopy.imageOnlyText && turn.imageCount > 0) && !turn.userInput.isEmpty {
-                        HStack {
-                            Spacer()
-                            Text(turn.userInput)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.accentColor.opacity(0.15))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+            case .message:
+                if turn.userParts.count >= 2 {
+                    // Several messages the daemon merged into one turn: one bubble each, in the
+                    // order typed, then a muted caption.
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ForEach(Array(turn.userParts.enumerated()), id: \.offset) { _, part in
+                            HStack {
+                                Spacer()
+                                Text(part)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                        if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
+                        Text("sent together")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if let other = sentFromName {
+                            Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
-                    if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
-                    if let other = sentFromName {
-                        Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Sent together, \(turn.userParts.count) messages")
+                } else if !turn.userInput.isEmpty || turn.imageCount > 0 {
+                    // User message
+                    VStack(alignment: .trailing, spacing: 2) {
+                        // A message that is only pictures has no bubble, only the chip.
+                        if !(turn.userInput == ActCopy.imageOnlyText && turn.imageCount > 0) && !turn.userInput.isEmpty {
+                            HStack {
+                                Spacer()
+                                Text(turn.userInput)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
+                        if turn.imageCount > 0 { PictureChip(count: turn.imageCount) }
+                        if let other = sentFromName {
+                            Text("from \(other)").font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
 
             // Assistant blocks
             if let host = expandableTools {
-                hostedBlocks(host: host)
+                if let rows = readingRows {
+                    readingBlocks(host: host, rows: rows)
+                } else {
+                    hostedBlocks(host: host)
+                }
             } else if let items = foldedItems {
                 // The primary's transcript: a subagent is one plain row, where its Agent call is.
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
@@ -117,8 +143,9 @@ struct TurnCard: View {
     /// What `HostedChatLayout` made of the turn: one row per tool call, one collapsed row per subagent,
     /// everything else as usual.
     @ViewBuilder
-    private func hostedBlocks(host: String) -> some View {
-        ForEach(hostedItems, id: \.id) { item in
+    private func hostedBlocks(host: String, only shown: [String]? = nil) -> some View {
+        let shownIds = shown.map(Set.init)
+        ForEach(hostedItems.filter { shownIds?.contains($0.id) ?? true }, id: \.id) { item in
             switch item {
             case .tool(let key, let row):
                 HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
@@ -132,11 +159,72 @@ struct TurnCard: View {
         }
     }
 
+    /// Focus: the turn's rows, each either items drawn as themselves or a fold (activity, or a tool
+    /// group) that starts as the Kit says and opens to the items it holds.
+    @ViewBuilder
+    private func readingBlocks(host: String, rows: [ChatReading.Row]) -> some View {
+        ForEach(rows) { row in
+            switch row.kind {
+            case .items(let ids):
+                hostedBlocks(host: host, only: ids)
+            case .fold(let fold):
+                HostedFoldRow(fold: fold, isExpanded: foldBinding(fold))
+                if foldChoices[fold.key] ?? fold.startsOpen {
+                    hostedBlocks(host: host, only: fold.memberIds).padding(.leading, 12)
+                }
+            }
+        }
+    }
+
+    private func foldBinding(_ fold: ChatReading.Fold) -> Binding<Bool> {
+        Binding(
+            get: { foldChoices[fold.key] ?? fold.startsOpen },
+            set: { foldChoices[fold.key] = $0 }
+        )
+    }
+
     private func expandedBinding(_ key: String) -> Binding<Bool> {
         Binding(
             get: { expanded.contains(key) },
             set: { if $0 { expanded.insert(key) } else { expanded.remove(key) } }
         )
+    }
+}
+
+// MARK: - HostedFoldRow
+
+/// One Focus fold: the Kit's summary of the activity (or tool group) behind it, with a spinner while
+/// it is live and a tap to open or close. Inert apart from that one button.
+struct HostedFoldRow: View {
+    let fold: ChatReading.Fold
+    @Binding var isExpanded: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        Button { isExpanded.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: fold.source == .activity ? "list.bullet.indent" : "wrench").imageScale(.small)
+                Text(verbatim: fold.title)
+                    .font(.caption)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                if fold.isLive {
+                    ProgressView().controlSize(.mini)
+                }
+                Spacer(minLength: 0)
+                Text(verbatim: isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(fold.accessibilityLabel)
+        .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -279,25 +367,56 @@ struct HostedSubagentRowView: View {
 
 // MARK: - InjectedMarkerRow
 
-/// A peer message, loaded skill or injected context: left-aligned (the user's
-/// bubbles are right-aligned), muted, no bubble, with a leading glyph (in the
-/// kit's line) and a "Peer" / "Skill" / "Injected" label the sender cannot set.
+/// A turn the daemon says the user did not type (a Mother or PR notice, a subscription, a skill, a peer
+/// message, a background-task wake, terminal output, other injected context): left-aligned (the user's
+/// bubbles are right-aligned), muted, no bubble, with a leading glyph (in the kit's line) and a label
+/// ("Mother", "Peer", "Skill", ...) the sender cannot set. When the marker has detail lines, a tap shows
+/// them. Every string is drawn literally: no markdown, no link, nothing tappable but the expand toggle.
 struct InjectedMarkerRow: View {
     let marker: WakeMarkerText.InjectedTurnMarker
+    @Binding var isExpanded: Bool
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(marker.label.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(marker.content.line)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
+        if marker.isExpandable {
+            Button { isExpanded.toggle() } label: { content }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(marker.content.accessibilityLabel)
+                .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+        } else {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(marker.content.accessibilityLabel)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(marker.content.accessibilityLabel)
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(verbatim: marker.label.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text(verbatim: marker.content.line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                if marker.isExpandable {
+                    Text(verbatim: isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if marker.isExpandable && isExpanded {
+                ForEach(Array(marker.content.tooltipLines.enumerated()), id: \.offset) { _, line in
+                    Text(verbatim: line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .contentShape(Rectangle())
     }
 }
 

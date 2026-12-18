@@ -87,6 +87,8 @@ private struct HostedChatContent: View {
     /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
     /// it: while one is up the cards are handed an empty area, so their read gate does not run.
     @StateObject private var covers = ChatCovers()
+    /// The Focus / All activity popover is open (registered as a cover, like the attach popover).
+    @State private var showingModeMenu = false
     /// Whether the app presents something above this chat (a decision, the Act grant, a notification's
     /// sheet, the pairing cover, Settings, a banner's confirmation): it covers the cards just the same.
     @Environment(\.appCoverUp) private var appCoverUp
@@ -96,6 +98,11 @@ private struct HostedChatContent: View {
     /// re-attach) is not new, so it earns no tick. Only ids; no request text.
     @State private var seenCardIds: Set<String> = []
     @State private var marker = ConversationScroll.LatestMarker()
+    @EnvironmentObject private var store: DaemonStore
+    /// Tells the store when this session's end is on screen (the new-content marker clears then).
+    @State private var seen = SessionSeenReporter()
+    /// Whether anything covers the chat (the same fact the approval cards are handed).
+    private var seenCoverUp: Bool { ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp) }
     private static let bottomID = "hosted-chat-bottom"
 
     /// Plain storage for the scroll bookkeeping (see `tracker`).
@@ -103,6 +110,10 @@ private struct HostedChatContent: View {
         var content = CGRect.null
         var place = ConversationScroll.Place.atEnd
         var corrections = 0
+        /// Set only by this chat's own mode popover: whether the chat was following (at the end or past it)
+        /// the moment it made the switch. `nil` otherwise, so any other change to the mode (another open
+        /// chat, a second window, a wipe) never scrolls this chat.
+        var followedBeforeSwitch: Bool?
     }
 
     var body: some View {
@@ -122,15 +133,65 @@ private struct HostedChatContent: View {
         }
         .navigationTitle(label)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingModeMenu = true
+                } label: {
+                    Image(systemName: store.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
+                }
+                .accessibilityLabel(ChatReadingCopy.menuLabel)
+                .accessibilityValue(ChatReadingCopy.accessibilityValue(store.chatViewMode))
+                // A popover (not a system `Menu`, which cannot report being open) so it registers as a
+                // cover like the attach popover: a card under it is not being read while it is up.
+                .popover(isPresented: $showingModeMenu) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach([TranscriptViewMode.focus, TranscriptViewMode.allActivity], id: \.self) { mode in
+                            Button {
+                                if mode != store.chatViewMode {
+                                    tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                                }
+                                store.selectChatViewMode(mode)
+                                showingModeMenu = false
+                            } label: {
+                                HStack {
+                                    Text(mode == .focus ? ChatReadingCopy.focus : ChatReadingCopy.allActivity)
+                                    Spacer(minLength: 16)
+                                    if mode == store.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(mode == store.chatViewMode ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .presentationCompactAdaptation(.popover)
+                }
+                .chatCover(showingModeMenu)
+            }
+        }
         .safeAreaInset(edge: .top, spacing: 0) { header }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // The mode popover is registered here as well as on its toolbar button: toolbar content is hosted
+        // outside the chat's own hierarchy, and a reporter that could not see `chatCovers` would silently
+        // do nothing. This one is certainly inside the environment set on the next line.
+        .chatCover(showingModeMenu)
         // Every cover presented inside the chat (header, conversation, box) reports here.
         .environment(\.chatCovers, covers)
         // This chat's host is on screen, and nothing it presents (the approval reader, the attach popover)
         // may be photographed for the screenshot offer.
         .reportsScreen(.chat(host: host))
         .reportsPrompt(covers.anyUp)
+        .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
+                                                  coverUp: seenCoverUp,
+                                                  contentLive: chat.phase == .live), initial: true) { _, inputs in
+            seen.follow(store.sessionActivity, key: SessionKey(host: host, tag: tag))
+            seen.inputs = inputs
+        }
+        .onDisappear { seen.stop() }
     }
 
     // MARK: - Footer
@@ -352,6 +413,7 @@ private struct HostedChatContent: View {
         let place = ConversationScroll.place(content: tracker.content, visible: visibleArea)
         let previous = tracker.place
         tracker.place = place
+        seen.endOnScreen = SessionSeenRule.endOnScreen(place: place, content: tracker.content, visible: visibleArea)
         let follows = ConversationScroll.follows(place)
         if atBottom != follows { atBottom = follows }
         if place == .atEnd, previous != .atEnd { marker.reachedBottom() }
@@ -395,7 +457,8 @@ private struct HostedChatContent: View {
                     ForEach(chat.layout.turns, id: \.turn.id) { laidOut in
                         TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in }, expandableTools: host,
                                  hostedQuestions: questionContext, ownDeviceName: actStore.deviceName,
-                                 hostedItems: laidOut.items)
+                                 hostedItems: laidOut.items,
+                                 readingRows: store.chatViewMode == .focus ? laidOut.readingRows : nil)
                     }
                     ForEach(OutgoingRow.visible(actions.messages, turns: chat.turns,
                                                        deviceName: actStore.deviceName)) { message in
@@ -482,6 +545,13 @@ private struct HostedChatContent: View {
             .onAppear { if atBottom { scrollToLatest(proxy) } }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, atBottom { scrollToLatest(proxy) }
+            }
+            // The view mode was switched: the content height changes at once. Following: put the end back.
+            // Scrolled up: no programmatic scroll (the scroll view keeps its offset).
+            .onChange(of: store.chatViewMode) { _, _ in
+                let ownSwitchFollowed = tracker.followedBeforeSwitch == true
+                tracker.followedBeforeSwitch = nil
+                if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }
             }
             .onChange(of: transcriptTail) { old, new in
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {

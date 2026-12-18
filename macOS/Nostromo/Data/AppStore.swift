@@ -43,6 +43,9 @@ class AppStore: ObservableObject {
     /// `mother_notice_state` frame; published only when it changes. The UI reflects this alone: a
     /// switch is never shown as changed before the daemon says so.
     @Published private(set) var motherNoticeState: MotherNoticeStateWire?
+    /// The daemon's `session_autostart_state`: which focus sessions it keeps running and which are waiting.
+    /// Nil until its first frame and after a disconnect; published only when it changes.
+    @Published private(set) var autostart: SessionAutostartState?
     /// The daemon's keep-awake state; nil until its first `keep_awake_state` frame and after a disconnect.
     /// The Settings switch reflects this alone.
     @Published private(set) var keepAwakeState: KeepAwakeState?
@@ -205,6 +208,11 @@ class AppStore: ObservableObject {
     /// True only between a `fred_state` frame and the next disconnect. The list is kept across a drop
     /// (dimmed), but it is not a current read until a fresh frame arrives, so nothing shows it as clear.
     @Published private(set) var fredNeedsYouIsCurrent = false
+    /// Fred's Slack state and conversation list (the verified Mac app only). Replaced whole by each
+    /// `slack_state` frame: a signed-out or not-set-up frame carries no conversations, so none is kept.
+    @Published private(set) var slackState: SlackState? = nil
+    /// Answers to Slack sign-in and sign-out, by `request_id`.
+    let slackRequests = SlackRequestRouter()
 
     // Active focus agent tag — set by MainLayout on every focus switch.
     @Published private(set) var activeFocusAgentTag: String?      = nil
@@ -299,6 +307,16 @@ class AppStore: ObservableObject {
     /// `RemoteShellStore`.
     let remoteShellRequests = PassthroughSubject<RemoteShellConfirmRequest, Never>()
     let remoteShellResolutions = PassthroughSubject<RemoteShellResolved, Never>()
+    /// Environment access (G3): one event per `env_tunnel_confirm_request`, `env_tunnel_resolved` and
+    /// watcher notice, and one per lost connection. `TunnelConfirmPresenter` is the only subscriber; the
+    /// state (the pending request, the policy, the recent notices) lives in `EnvAccessStore`.
+    let envTunnelConfirmFrames = PassthroughSubject<EnvTunnelConfirmFrame, Never>()
+    let envTunnelResolutions = PassthroughSubject<EnvTunnelResolved, Never>()
+    let envTunnelNotices = PassthroughSubject<EnvTunnelNotice, Never>()
+    let envTunnelConnectionLost = PassthroughSubject<Void, Never>()
+    /// One-line banners for those events ("Production database connection approved for 15 minutes"), shown
+    /// by the window that is key.
+    let envAccessBanners = PassthroughSubject<EnvAccessBanner, Never>()
     /// Permission requests (AP2a): one event per `approval_request`, `approvals_snapshot`,
     /// `approval_resolved` and `approval_answer_refused` frame. Deliberately not `@Published`,
     /// like decisions: a request is an event, and `ApprovalStore` owns what it means.
@@ -724,11 +742,11 @@ class AppStore: ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
                         guard let self, !self.brokerConnected else { return }
                         log.warning("broker offline — attempting 'mother daemon start'")
-                        let proc = Process()
-                        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                        proc.arguments = ["mother", "daemon", "start"]
-                        proc.environment = ProcessInfo.processInfo.environment
-                        try? proc.run()
+                        // The runner this starts outlives the app's SIGPIPE ignore: give it the default back.
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = ProcessRunner.runCapturingStdoutRestoringSIGPIPE(
+                                URL(fileURLWithPath: "/usr/bin/env"), arguments: ["mother", "daemon", "start"])
+                        }
                     }
                 }
             }
@@ -795,6 +813,7 @@ class AppStore: ObservableObject {
             CommandOfferStore.shared.resendEnabled()
         }
         RemoteShellStore.shared.transport = { [client] in client.sendRemoteShell($0) }
+        EnvAccessStore.shared.transport = { [client] in client.sendEnvAccess($0) }
         RunCommandStore.shared.transport = { [client] in client.sendRunCommand($0) }
         RunCommandStore.shared.connectionChanged(client.connected.value)  // not connected until the first welcome
         // Command cards for offered commands read the daemon's offers, and send the operator's switch.
@@ -851,6 +870,8 @@ class AppStore: ObservableObject {
                 RunCommandStore.shared.connectionChanged(connected)
                 // Offers are memory only too: dropped with the connection, sent again after the next Subscribe.
                 CommandOfferStore.shared.connectionChanged(connected)
+                // The daemon forgets a pending tunnel request with its connection: so does the sheet.
+                if !connected { self?.envTunnelConnectionLost.send() }
                 if connected {
                     // What the New Remote Shell picker offers (read from the user's ECS data per request).
                     RemoteShellStore.shared.requestTargets()
@@ -1386,7 +1407,8 @@ class AppStore: ObservableObject {
         guard ProcessInfo.processInfo.environment["MOTHER_BROKER_SOCK"] == nil,
               let bin = AppStore.findBinary("mother") else { return }
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let r = ProcessRunner.runCapturingStdout(bin, arguments: ["daemon", "start"])
+            // The runner outlives the app's SIGPIPE ignore (`main.swift`): start it with the default restored.
+            let r = ProcessRunner.runCapturingStdoutRestoringSIGPIPE(bin, arguments: ["daemon", "start"])
             if let r, r.status != 0 {
                 DispatchQueue.main.async { self?.motherActionError = "mother daemon start failed (exit \(r.status))" }
             }
@@ -1748,11 +1770,13 @@ class AppStore: ObservableObject {
         authoredPrHandoffTransport.connectionLost()
         authoredPrsDemand.connectionLost()
         if fredNeedsYouIsCurrent { fredNeedsYouIsCurrent = false }
+        slackRequests.failAll(reason: .network)
         if keepAwakeState != nil { keepAwakeState = nil }
         if keepAwakeLink != .disconnected { keepAwakeLink = .disconnected }
         if keepAwakeSaveFailed { keepAwakeSaveFailed = false }
         keepAwakeFailedFrom = nil
         if motherNoticeState != nil { motherNoticeState = nil }
+        if autostart != nil { autostart = nil }
         if motherNoticeRefusal != nil { motherNoticeRefusal = nil }
     }
 
@@ -1792,6 +1816,9 @@ class AppStore: ObservableObject {
                 keepAwakeSaveFailed = false
                 keepAwakeFailedFrom = nil
             }
+
+        case .sessionAutostartState(let state):
+            if state != autostart { autostart = state }
 
         case .motherNoticeState(let state):
             if state != motherNoticeState { motherNoticeState = state }
@@ -1926,6 +1953,18 @@ class AppStore: ObservableObject {
 
         case .teriState(let snap):
             teriTodos = snap
+
+        case .slackState(let state):
+            slackState = state
+            // Signed out or not set up: nothing is kept for a conversation, and an answer still on its way is dropped.
+            if !FredSlackTabModel.isSignedIn(state.status) { slackRequests.dropConversations() }
+
+        case .slackResult(let result):
+            slackRequests.deliver(result)
+
+        case .slackConversation(let frame):
+            // Handed to the view that asked (by `request_id`); the store keeps no message.
+            slackRequests.deliver(frame)
 
         case .sessionExited(let tag, _):
             sessionStoppedRunning(tag: tag)
@@ -2207,6 +2246,18 @@ class AppStore: ObservableObject {
             remoteShellRequests.send(request)
         case .remoteShellResolved(let resolved):
             remoteShellResolutions.send(resolved)
+
+        // Environment access (G3): `EnvAccessStore` keeps the policy; `TunnelConfirmPresenter` shows the sheet.
+        case .envTunnelConfirm(let frame):
+            envTunnelConfirmFrames.send(frame)
+        case .envTunnelResolved(let resolved):
+            envTunnelResolutions.send(resolved)
+        case .envTunnelUnsanctioned(let unsanctioned):
+            envTunnelNotices.send(unsanctioned.notice)
+        case .envPolicyPreview(let preview):
+            EnvAccessStore.shared.receive(preview: preview)
+        case .envPolicyState(let state):
+            EnvAccessStore.shared.receive(policyState: state)
 
         case .pong, .unknown:
             break
@@ -2549,4 +2600,49 @@ struct MotherNoticeSwitches {
 enum AuthoredPrsConnection: Equatable {
     case connected
     case reconnecting
+}
+
+// MARK: - Fred's Slack verbs
+
+extension AppStore {
+    /// Send `slack_sign_in` with the pasted tokens; `completion` gets the daemon's answer (or a refusal when
+    /// the frame never left). The tokens are passed straight to the frame and kept nowhere else.
+    func slackSignIn(userToken: String, appToken: String?, completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackSignIn(requestId: requestId, userToken: userToken, appToken: appToken) {
+            slackRequests.fail(requestId: requestId, op: .signIn, reason: .other)
+        }
+    }
+
+    func slackSignOut(completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackSignOut(requestId: requestId) {
+            slackRequests.fail(requestId: requestId, op: .signOut, reason: .other)
+        }
+    }
+
+    /// Ask for a conversation's newest messages (or a thread's, or the page older than `before`). The answer
+    /// goes to `completion` only; the store keeps no message. Reads only: nothing is marked read.
+    func slackConversation(_ conversation: String, threadTs: String?, before: String?,
+                           completion: @escaping (SlackConversationOutcome) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.registerConversation(requestId: requestId, completion: completion)
+        if !client.slackConversationRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                            before: before) {
+            slackRequests.fail(requestId: requestId, op: .conversation, reason: .notSignedIn)
+        }
+    }
+
+    /// Send `slack_mark_read`; only a person's press reaches here (the view's gate decides).
+    func slackMarkRead(conversation: String, threadTs: String?, upToTs: String,
+                       completion: @escaping (SlackResult) -> Void) {
+        let requestId = UUID().uuidString
+        slackRequests.register(requestId: requestId, completion: completion)
+        if !client.slackMarkRead(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                 upToTs: upToTs) {
+            slackRequests.fail(requestId: requestId, op: .markRead, reason: .notSignedIn)
+        }
+    }
 }

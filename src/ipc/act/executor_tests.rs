@@ -516,8 +516,8 @@ impl Draft {
         let (kind, body) = match self.kind {
             ActKind::Send => ("send", self.text.clone()),
             ActKind::Stop => ("stop", self.turn_id.clone().unwrap_or_default()),
-            ActKind::Answer | ActKind::Approve => {
-                unreachable!("answers and approves are drafted in their own tests")
+            ActKind::Answer | ActKind::Approve | ActKind::Decide => {
+                unreachable!("answers, approves and decides are drafted in their own tests")
             }
         };
         let body = self.signed_body.clone().unwrap_or(body);
@@ -549,8 +549,8 @@ impl Draft {
                 turn_id: self.turn_id.clone(),
                 proof,
             },
-            ActKind::Answer | ActKind::Approve => {
-                unreachable!("answers and approves are drafted in their own tests")
+            ActKind::Answer | ActKind::Approve | ActKind::Decide => {
+                unreachable!("answers, approves and decides are drafted in their own tests")
             }
         }
     }
@@ -585,6 +585,19 @@ fn a_work_satellite_drops_an_action_without_answering_or_acting() {
 
     assert!(r.answers().is_empty(), "no reply at all");
     assert!(r.target.calls().is_empty());
+    assert_eq!(r.exec.work_drops(), 1);
+    assert!(r.lines_of_log().is_empty(), "nothing logged either");
+}
+
+#[test]
+fn a_work_satellite_drops_a_stop_without_answering_or_acting() {
+    let r = build(Egress::Work, false);
+    let d = r.stop(1, None);
+
+    r.go(&d);
+
+    assert!(r.answers().is_empty(), "no reply at all");
+    assert!(r.target.calls().is_empty(), "no session was stopped");
     assert_eq!(r.exec.work_drops(), 1);
     assert!(r.lines_of_log().is_empty(), "nothing logged either");
 }

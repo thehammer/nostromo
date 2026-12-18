@@ -71,14 +71,18 @@ def answerable_card_violations(chat_view, stall_card):
 
 
 def card_view_home_violations(files):
-    """Only the chat view builds an `ApprovalCardView`."""
+    """Only the chat view builds an `ApprovalCardView`; the Deny-only confirm may too, read-only (no buttons)."""
     out = []
     for path, name in files:
         if name in ("HostedChatView.swift", "ApprovalCardView.swift"):
             continue
         with open(path, encoding="utf-8") as f:
             code = av.code_of(f.read())
-        if av.calls(code, "ApprovalCardView"):
+        sites = av.calls(code, "ApprovalCardView")
+        if name == "DenyConfirmView.swift":
+            # EACH call site is read-only, not "some call site in the file is".
+            sites = [i for i in sites if not re.search(r"\breadOnly:\s*true\b", av.expression_at(code, i))]
+        if sites:
             out.append("%s builds an ApprovalCardView" % name)
     return out
 
@@ -132,6 +136,24 @@ class BitesTests(unittest.TestCase):
             f.write("ApprovalCardView(model: m, actions: a)")
         try:
             self.assertTrue(card_view_home_violations([(f.name, "Other.swift")]))
+        finally:
+            os.unlink(f.name)
+
+    def test_bites_when_the_deny_confirm_builds_one_card_that_is_not_read_only_beside_a_read_only_one(self):
+        # One `readOnly: true` anywhere in the file used to exempt the whole file.
+        import tempfile
+        source = ("ApprovalCardView(model: a, actions: x, readOnly: true)\n"
+                  "ApprovalCardView(model: b, actions: x)\n")
+        with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as f:
+            f.write(source)
+        try:
+            self.assertTrue(card_view_home_violations([(f.name, "DenyConfirmView.swift")]))
+        finally:
+            os.unlink(f.name)
+        with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as f:
+            f.write("ApprovalCardView(model: a, actions: x, readOnly: true)\n")
+        try:
+            self.assertEqual(card_view_home_violations([(f.name, "DenyConfirmView.swift")]), [])
         finally:
             os.unlink(f.name)
 

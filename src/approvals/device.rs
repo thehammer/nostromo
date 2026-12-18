@@ -637,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_mentions_a_marker_is_still_deny_only() {
+        // The guard lets the first through (one read-only command, the narrow exemption), but a
+        // paired device must not approve a command that mentions a production-shell marker.
+        for cmd in [
+            "command -v session-manager-plugin",
+            "echo ecs_connect; date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert_eq!(only(&bash(cmd)), Some(DenyOnly::RemoteCommand), "{cmd}");
+        }
+    }
+
+    #[test]
     fn remote_programs_are_deny_only_even_nested_or_continued() {
         for cmd in [
             "ssh host ls",

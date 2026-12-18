@@ -351,10 +351,15 @@ pub(crate) fn fetch(
 ) -> Result<PaneContentWire, ApplyLayoutError> {
     match source {
         SOURCE_PR_QUEUE => {
-            let items_json = crate::mcp::tools::perri::list_pr_queue(state);
+            // The pane keeps every row (the list Perri's session reads defaults
+            // to Needs you), and carries the counts and revision.
+            let rows = serde_json::Value::Array(crate::mcp::tools::perri::all_rows(state));
             let items: Vec<PrListItem> =
-                serde_json::from_value(items_json).map_err(|_| ApplyLayoutError::FetchFailed)?;
-            Ok(PaneContentWire::PrList { items })
+                serde_json::from_value(rows).map_err(|_| ApplyLayoutError::FetchFailed)?;
+            Ok(PaneContentWire::PrList {
+                items,
+                curation: crate::mcp::tools::perri::curation(state),
+            })
         }
         SOURCE_CURRENT_PR => {
             let snapshot = crate::mcp::tools::perri::get_current_pr(state, args.tag);
@@ -2205,6 +2210,9 @@ mod tests {
         // real `claude` binary (mirrors `session_manager.rs`'s own
         // `after_spawn_session_tag_for_session_id_resolves` fixture) — the
         // child's behavior is irrelevant here, only the recorded cwd matters.
+        let claude_env = crate::ipc::session_manager::CLAUDE_BIN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_var(crate::ipc::session_manager::CLAUDE_BIN_ENV, "/bin/sh");
         {
             let daemon = state.daemon.as_ref().unwrap();
@@ -2220,6 +2228,7 @@ mod tests {
             .expect("spawn stub session");
         }
         std::env::remove_var(crate::ipc::session_manager::CLAUDE_BIN_ENV);
+        drop(claude_env);
 
         // 2. Seed perri_pr_rx with a PrSnapshot pinned to a DIFFERENT repo, at
         // a plausible-but-nonexistent head sha (so a local git resolution

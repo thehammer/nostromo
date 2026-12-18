@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::push::schedule::{parse_hhmm, parse_tz};
-use crate::push::wire::{PushCapabilities, PushEnvironment, PushPrefs};
+use crate::push::wire::{PushCapabilities, PushEnvironment, PushPrefs, PushResultClass};
 
 /// An APNs token is at most 100 bytes: 200 hex characters.
 const MAX_TOKEN_LEN: usize = 200;
@@ -27,6 +27,12 @@ pub struct PushDevice {
     pub capabilities: PushCapabilities,
     #[serde(default)]
     pub prefs: PushPrefs,
+    /// The environment Apple accepted this token in, once a probe proved it.
+    #[serde(default)]
+    pub env_confirmed: Option<PushEnvironment>,
+    /// How the last direct send to Apple ended.
+    #[serde(default)]
+    pub last_result: Option<PushResultClass>,
 }
 
 // A token never prints.
@@ -175,7 +181,12 @@ impl DeviceStore {
                 push_id: new_push_id(),
                 capabilities,
                 prefs: PushPrefs::default(),
+                env_confirmed: None,
+                last_result: None,
             });
+        if record.apns_token != apns_token {
+            record.env_confirmed = None;
+        }
         record.apns_token = apns_token.to_string();
         record.environment = environment;
         record.capabilities = capabilities;
@@ -212,6 +223,65 @@ impl DeviceStore {
         if let Err(e) = self.save() {
             if let Some(record) = self.devices.get_mut(device_id) {
                 record.prefs = before;
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Record the environment a probe proved for `token`. Ignored (`false`) for
+    /// an unknown device or a token that has changed since.
+    pub fn set_env_confirmed(
+        &mut self,
+        push_id: &str,
+        token: &str,
+        env: PushEnvironment,
+    ) -> Result<bool> {
+        let Some(record) = self
+            .devices
+            .values_mut()
+            .find(|d| d.push_id == push_id && d.apns_token == token)
+        else {
+            return Ok(false);
+        };
+        if record.env_confirmed == Some(env) {
+            return Ok(false);
+        }
+        let before = record.env_confirmed.replace(env);
+        let id = record.device_id.clone();
+        if let Err(e) = self.save() {
+            if let Some(record) = self.devices.get_mut(&id) {
+                record.env_confirmed = before;
+            }
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Record how the last direct send for `push_id` ended. Ignored (`false`)
+    /// for an unknown device or a token that has changed since: a late result
+    /// for an old token says nothing about the device's current one.
+    pub fn set_last_result(
+        &mut self,
+        push_id: &str,
+        token: &str,
+        class: PushResultClass,
+    ) -> Result<bool> {
+        let Some(record) = self
+            .devices
+            .values_mut()
+            .find(|d| d.push_id == push_id && d.apns_token == token)
+        else {
+            return Ok(false);
+        };
+        if record.last_result == Some(class) {
+            return Ok(false);
+        }
+        let before = record.last_result.replace(class);
+        let id = record.device_id.clone();
+        if let Err(e) = self.save() {
+            if let Some(record) = self.devices.get_mut(&id) {
+                record.last_result = before;
             }
             return Err(e);
         }

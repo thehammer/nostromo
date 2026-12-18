@@ -40,16 +40,22 @@ fn seeded_queue_snapshot() -> PrQueueSnapshot {
             author: "alice".into(),
             bucket: "requested".into(),
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: "https://github.com/acme/web/pull/42".into(),
             ci_state: Default::default(),
             head_sha: "abc123".into(),
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         }],
         stale: false,
         error: None,
         review_rules: Default::default(),
+        hidden: vec![],
+        curation: None,
+        unlisted: Default::default(),
     }
 }
 
@@ -657,6 +663,8 @@ async fn attaching_client_gets_one_perri_state_per_focus_each_with_its_own_pr() 
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
     let prs: nostromo::data::perri_pr::PrSnapshots = Arc::new(

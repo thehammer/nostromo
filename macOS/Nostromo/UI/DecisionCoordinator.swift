@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import NostromoKit
 import os
 
 /// Why a `DecisionSheet` closed. Only the first two ever put anything on the
@@ -27,6 +28,49 @@ enum DecisionCloseReason {
 /// may ever do to one is close it WITHOUT answering.
 protocol DecisionSheetControlling: AnyObject {
     func closeWithoutAnswering(reason: DecisionCloseReason)
+    /// A device answered: show `text` in place of the buttons. The sheet is closed afterwards with
+    /// `closeWithoutAnswering`; this never answers.
+    func showAnsweredFromDevice(_ text: String)
+}
+
+extension DecisionSheetControlling {
+    func showAnsweredFromDevice(_ text: String) {}
+}
+
+/// Who answered a decision from a device, by request id. `decision_resolved` carries `by_device`;
+/// `NostromodClient` notes it here as the frame is decoded and the coordinator takes it when the request ends.
+/// Entries are taken once, and the table is bounded.
+final class DecisionDeviceAnswers {
+    static let shared = DecisionDeviceAnswers()
+    private let lock = NSLock()
+    private var names: [String: String] = [:]
+    private var order: [String] = []
+    private static let limit = 64
+
+    func record(_ requestId: String, device: String) {
+        lock.lock(); defer { lock.unlock() }
+        if names.updateValue(device, forKey: requestId) == nil { order.append(requestId) }
+        while order.count > Self.limit { names[order.removeFirst()] = nil }
+    }
+
+    func take(_ requestId: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        order.removeAll { $0 == requestId }
+        return names.removeValue(forKey: requestId)
+    }
+}
+
+/// The words a decision sheet shows when a device answered. The name is a device's own, so it is untrusted:
+/// control and format characters are stripped and it is drawn as plain text.
+enum DecisionDeviceText {
+    /// "Answered from Sample iPhone · 2:47 pm"; nil when the name is empty once cleaned.
+    static func answeredFrom(device: String, at date: Date = Date(), timeZone: TimeZone = .current,
+                             locale: Locale = .current) -> String? {
+        let name = FoldTextSanitizer.sanitizeInline(device).trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let ms = UInt64(max(0, date.timeIntervalSince1970) * 1000)
+        return "\(ApprovalDeviceText.answeredFrom(name)) · \(ApprovalDeviceText.clock(atMs: ms, timeZone: timeZone, locale: locale))"
+    }
 }
 
 /// A window a decision sheet can be shown on (`NostromoWindow` in the app).
@@ -74,6 +118,10 @@ final class DecisionCoordinator {
     private let windows: () -> [DecisionHostWindow]
     private let makeSheet: (PendingDecision, @escaping (String?) -> Void) -> DecisionSheetControlling
     private let sendAnswer: (String, String?) -> Void
+    /// Runs `work` after `seconds`. A seam for tests.
+    private let afterDelay: (TimeInterval, @escaping () -> Void) -> Void
+    /// How long "Answered from <device>" stays up before the sheet closes.
+    static let answeredFromDeviceSeconds: TimeInterval = 2
     private let log = Logger(subsystem: "com.hammer.nostromo", category: "decisions")
 
     /// One sheet, the window it is on, and a token so a stale completion
@@ -107,7 +155,11 @@ final class DecisionCoordinator {
          windows: @escaping () -> [DecisionHostWindow],
          makeSheet: @escaping (_ decision: PendingDecision,
                                _ onAnswer: @escaping (_ choiceId: String?) -> Void) -> DecisionSheetControlling,
-         sendAnswer: @escaping (_ requestId: String, _ choiceId: String?) -> Void) {
+         sendAnswer: @escaping (_ requestId: String, _ choiceId: String?) -> Void,
+         afterDelay: @escaping (TimeInterval, @escaping () -> Void) -> Void = { seconds, work in
+             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+         }) {
+        self.afterDelay = afterDelay
         self.store = store
         self.attention = attention
         self.windows = windows
@@ -152,7 +204,14 @@ final class DecisionCoordinator {
         _ = store.claimAnswer(requestId: requestId, record: record)
 
         let sheet = presented[requestId]?.sheet
+        let device = DecisionDeviceAnswers.shared.take(requestId)
         finish(requestId: requestId)
+        // A device answered: say so for a moment, then close. Either way nothing is ever sent from here.
+        if let sheet, let device, let text = DecisionDeviceText.answeredFrom(device: device) {
+            sheet.showAnsweredFromDevice(text)
+            afterDelay(Self.answeredFromDeviceSeconds) { sheet.closeWithoutAnswering(reason: .supersededElsewhere) }
+            return
+        }
         sheet?.closeWithoutAnswering(reason: .supersededElsewhere)
     }
 

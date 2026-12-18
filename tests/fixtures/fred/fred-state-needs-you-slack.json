@@ -1,0 +1,127 @@
+{
+  "type": "fred_state",
+  "mailbox": {
+    "generated_at": "2026-12-10T14:59:50Z",
+    "unread_count": 1,
+    "items": [
+      {
+        "id": "m1",
+        "from": "Pat Lee <pat@example.test>",
+        "subject": "Contract for review",
+        "received_at": "2026-12-10T14:56:00Z",
+        "vip": true,
+        "is_invite": false,
+        "is_read": false,
+        "web_link": "https://mail.example.test/item/m1"
+      }
+    ],
+    "stale": false,
+    "error": null,
+    "auth_prompt": null,
+    "state": "fresh",
+    "updated_at": "2026-12-10T14:59:50Z",
+    "retry_at": null
+  },
+  "calendar": {
+    "events": [
+      {
+        "id": "e1",
+        "start": "2026-12-10T15:05:00Z",
+        "end": "2026-12-10T15:35:00Z",
+        "title": "Team standup",
+        "status": "accepted",
+        "is_now": false,
+        "web_link": "https://calendar.example.test/event/e1",
+        "location": null,
+        "online_meeting_url": null,
+        "organizer": "Sam Organizer",
+        "is_cancelled": false,
+        "response_status": "accepted",
+        "is_all_day": false,
+        "is_organizer": false
+      }
+    ],
+    "next": null,
+    "sweater": "amber",
+    "stale": false,
+    "error": null,
+    "generated_at": "2026-12-10T14:59:50Z",
+    "state": "fresh",
+    "updated_at": "2026-12-10T14:59:50Z",
+    "auth_prompt": null,
+    "retry_at": null
+  },
+  "needs_you": {
+    "rows": [
+      {
+        "id": "meeting:e1",
+        "source": "calendar",
+        "kind": "meeting_soon",
+        "title": "Team standup",
+        "from": "Sam Organizer",
+        "at": "2026-12-10T15:05:00Z",
+        "web_link": "https://calendar.example.test/event/e1",
+        "dimmed": false
+      },
+      {
+        "id": "mail:m1",
+        "source": "mail",
+        "kind": "vip_mail",
+        "title": "Contract for review",
+        "from": "Pat Lee",
+        "at": "2026-12-10T14:56:00Z",
+        "web_link": "https://mail.example.test/item/m1",
+        "dimmed": false
+      },
+      {
+        "id": "slack:C0GENERAL:1796914740.000100",
+        "source": "slack",
+        "kind": "slack_mention",
+        "title": "hey @Sam Sample, can you look at this?",
+        "from": "Olive Other",
+        "at": "2026-12-10T14:59:00.000100Z",
+        "dimmed": false
+      },
+      {
+        "id": "slack:D0PAT",
+        "source": "slack",
+        "kind": "slack_dm",
+        "title": "Quick question about the release",
+        "from": "Pat Peer",
+        "at": "2026-12-10T14:58:00.000100Z",
+        "dimmed": false
+      },
+      {
+        "id": "slack:C0GENERAL:1796914500.000100:thread",
+        "source": "slack",
+        "kind": "slack_thread",
+        "title": "Anyone free to review?",
+        "from": "Olive Other",
+        "at": "2026-12-10T14:59:30.000100Z",
+        "dimmed": false
+      }
+    ],
+    "count": 5,
+    "summary": "has_items"
+  },
+  "sources": [
+    {
+      "source": "mail",
+      "state": "checked",
+      "checked_at": "2026-12-10T14:59:50Z",
+      "has_data": true
+    },
+    {
+      "source": "calendar",
+      "state": "checked",
+      "checked_at": "2026-12-10T14:59:50Z",
+      "has_data": true
+    },
+    {
+      "source": "slack",
+      "state": "checked",
+      "checked_at": "2026-12-10T14:59:50Z",
+      "has_data": true
+    }
+  ]
+}

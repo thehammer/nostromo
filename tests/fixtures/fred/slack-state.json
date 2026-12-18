@@ -1,0 +1,71 @@
+{
+  "type": "slack_state",
+  "status": {
+    "source": "slack",
+    "state": "checked",
+    "checked_at": "2026-12-10T14:59:50Z",
+    "has_data": true
+  },
+  "workspace": {
+    "name": "Sample Workspace",
+    "domain": "sample-workspace",
+    "team_id": "T0SAMPLE"
+  },
+  "me": {
+    "user_id": "U0SAMPLEME",
+    "name": "Sam Sample"
+  },
+  "mark_read_available": true,
+  "conversations": [
+    {
+      "id": "M0TRIO",
+      "kind": "mpim",
+      "name": "Pat, Olive, Sam",
+      "is_ext_shared": false,
+      "unread": 3,
+      "mentions": 0,
+      "latest_at": "1796914770.000100",
+      "section": "dms"
+    },
+    {
+      "id": "D0PAT",
+      "kind": "im",
+      "name": "Pat Peer",
+      "is_ext_shared": false,
+      "unread": 2,
+      "mentions": 0,
+      "latest_at": "1796914680.000100",
+      "section": "dms"
+    },
+    {
+      "id": "C0SHARED",
+      "kind": "public",
+      "name": "partners",
+      "is_ext_shared": true,
+      "unread": 1,
+      "mentions": 1,
+      "latest_at": "1796914740.000100",
+      "section": "unread"
+    },
+    {
+      "id": "G0ONCALL",
+      "kind": "private",
+      "name": "oncall-private",
+      "is_ext_shared": false,
+      "unread": 5,
+      "mentions": 1,
+      "latest_at": "1796914500.000100",
+      "section": "unread"
+    },
+    {
+      "id": "C0GENERAL",
+      "kind": "public",
+      "name": "general",
+      "is_ext_shared": false,
+      "unread": 0,
+      "mentions": 0,
+      "latest_at": "1796910800.000100",
+      "section": "channels"
+    }
+  ]
+}

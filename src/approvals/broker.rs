@@ -1939,6 +1939,17 @@ impl ApprovalBroker {
         self.inner.append(e);
     }
 
+    /// Record a change of the "Decisions from devices" switch.
+    pub fn record_device_decisions_switched(&self, enabled: bool, by: &str) {
+        self.inner.append(Entry::new(
+            Event::DeviceDecisionsSwitched {
+                enabled,
+                by: by.to_owned(),
+            },
+            Utc::now(),
+        ));
+    }
+
     /// Record a change of the "Approvals from devices" switch.
     pub fn record_device_approvals_switched(&self, enabled: bool, by: &str) {
         self.inner.append(Entry::new(
@@ -3469,9 +3480,11 @@ impl Inner {
         };
         let probe = (self.parts.probe)();
         match guard::evaluate(&payload, &*probe) {
-            Ok(GuardVerdict::Block { rule_id, detail }) => {
-                Some(Ending::guard(guard::GUARD_MESSAGE, rule_id, &detail))
-            }
+            Ok(GuardVerdict::Block { rule_id, detail }) => Some(Ending::guard(
+                guard::block_message(rule_id),
+                rule_id,
+                &detail,
+            )),
             Ok(GuardVerdict::Allow) => None,
             // The guard could not decide: fail closed, like the hook does.
             Err(e) => Some(Ending::guard(

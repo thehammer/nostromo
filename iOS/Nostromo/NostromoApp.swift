@@ -127,26 +127,20 @@ struct PushGate<Content: View>: View {
 struct ContentView: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
-    /// Decisions the operator closed on this phone. Over the WebSocket transport the phone answers
-    /// nothing (B10, Q4), so closing only hides the sheet here.
+    /// Decisions the operator closed on this phone: closing hides the card here and sends nothing.
     @State private var locallyClosedDecisions: Set<String> = []
 
     enum Tab: Hashable { case sessions, queue, perri, fred, teri }
     @State private var selection: Tab = .sessions
     /// The Queue tab's stack: an approval route pushes the session's chat onto it.
     @State private var queuePath = NavigationPath()
-    /// The `requestId` of the decision actually on screen right now, captured
-    /// at presentation time (see `.onAppear` below) — never re-derived from
-    /// the live queue head. `pendingDecisions.first` can change out from
-    /// under a presented sheet (e.g. a `decision_resolved` broadcast for
-    /// request A arrives and removes it while A's sheet is still mid-dismiss
-    /// on screen, promoting B to the head). If the swipe-to-dismiss setter
-    /// below re-read the live head instead of this captured id, an operator
-    /// swipe on A's sheet could fire `closeDecision` for B — a spurious
-    /// Dismissed on a decision the operator never even looked at. Capturing
-    /// identity at presentation time makes that race structurally
-    /// impossible.
-    @State private var presentedDecisionRequestId: String?
+    /// What the app icon's badge counts, for the Queue tab's badge and the banner on the other tabs.
+    @State private var waitingCount = 0
+    /// The decision actually on screen right now, captured at presentation time (see `.onAppear` below),
+    /// never re-derived from the live queue head. `pendingDecisions.first` can change out from under a
+    /// presented sheet (a `decision_resolved` for request A removes it while A's sheet is on screen,
+    /// promoting B to the head); the card must stay A, with its resolved line, until the operator closes it.
+    @State private var latchedDecision: DecisionRef?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     /// The screenshot offer: hears the iOS screenshot, draws this window, and offers to send it.
@@ -157,6 +151,9 @@ struct ContentView: View {
         VStack(spacing: 0) {
             ConnectionBanner()
             if let push = session.push { PushDeliveryBanner(push: push) }
+            if selection != .queue {
+                WaitingBanner(count: waitingCount) { selection = .queue }
+            }
             if session.approvalOpening {
                 Label("Opening…", systemImage: "hourglass").font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
             }
@@ -174,11 +171,25 @@ struct ContentView: View {
         // An Approval notification or link: the Queue tab, with the session's chat open when it is known.
         .onChange(of: session.approvalChat) { _, _ in deliverApprovalRoute() }
         .onChange(of: session.approvalQueueRequested) { _, _ in deliverApprovalRoute() }
-        // A route held for a Face ID prompt or an Act grant opens when that ends.
-        .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverApprovalRoute() }
-        .onChange(of: session.pendingLink) { _, _ in deliverApprovalRoute() }
+        // A route (or a Deny) held for a Face ID prompt or an Act grant opens when that ends.
+        .onReceive(store.actSession.$state.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onReceive(store.actSession.$allowPromptUp.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onReceive(store.deviceActStore.$pendingOffer.receive(on: DispatchQueue.main)) { _ in deliverPending() }
+        .onChange(of: session.pendingLink) { _, _ in deliverPending() }
+        // A notification's Deny action: shown by `deliverDeny` under the same rules, one at a time.
+        .onChange(of: session.denyPending) { _, _ in deliverDeny() }
+        .onChange(of: decisionSheetUp) { _, _ in deliverDeny() }
+        .onChange(of: session.push?.tapped) { _, _ in deliverDeny() }
+        // Waiting on you: the same count as the app icon's badge, and the list a notification can ask for.
+        .onReceive(session.push?.$waiting.eraseToAnyPublisher() ?? Just([]).eraseToAnyPublisher()) { items in
+            waitingCount = TabBadges.queue(waiting: items)
+        }
+        .onChange(of: session.waitingListTick) { _, _ in
+            session.push?.tapped = nil
+            session.dismissSheetsTick += 1
+            selection = .queue
+            queuePath = NavigationPath()
+        }
         // Settings lives on the Sessions tab.
         .onChange(of: session.connectionSettingsRequested) { _, requested in if requested { selection = .sessions } }
         .alert(SecurityCopy.securingDidNotFinish, isPresented: Binding(
@@ -190,7 +201,10 @@ struct ContentView: View {
         .appCover(session.securingNotice != nil)
         .modifier(ScreenshotOfferPresenter(center: offerCenter, offers: offerCenter.offers, windowBox: windowBox, selection: selection,
                                            promptUp: { screenshotPromptUp }, openChat: openSessionChat))
-        .onChange(of: scenePhase) { _, phase in if phase == .background { offerCenter.appBackgrounded() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { offerCenter.appBackgrounded() }
+            deliverDeny()
+        }
     }
 
     /// A prompt the screen must not be photographed under: Face ID, a grant, the pairing confirmation, or
@@ -199,7 +213,8 @@ struct ContentView: View {
         ScreenCaptureEligibility.promptUp(
             unlocking: store.actSession.state == .unlocking, faceIDPromptUp: store.actSession.allowPromptUp,
             grantOffered: store.deviceActStore.actionableOffer != nil, pairingConfirmation: session.pendingLink != nil,
-            decisionSheet: decisionSheetUp, pushItemTapped: session.push?.tapped != nil)
+            decisionSheet: decisionSheetUp, pushItemTapped: session.push?.tapped != nil,
+            denySheet: session.denyRequest != nil)
     }
 
     /// Face ID in progress, an Act grant on offer, or a pairing confirmation: never dismissed by a route.
@@ -209,13 +224,57 @@ struct ContentView: View {
             pairingConfirmation: session.pendingLink != nil, allowFaceIDUp: store.actSession.allowPromptUp)
     }
 
-    /// The decision the sheet presents: the first one not closed on this phone.
-    private var presentedDecision: PendingDecision? {
-        store.pendingDecisions.first { !locallyClosedDecisions.contains($0.requestId) }
+    /// The decision the sheet presents: the card on screen (until it is closed or gone), else one asked for
+    /// by `openDecision`, else the first of the primary's own not closed on this phone.
+    private var presentedDecision: DecisionRef? {
+        func open(_ ref: DecisionRef) -> Bool {
+            !locallyClosedDecisions.contains(ref.requestId)
+                && store.decisionCard(host: ref.host, requestId: ref.requestId) != nil
+        }
+        if let latched = latchedDecision, open(latched) { return latched }
+        if let asked = session.decisionRequested, open(asked) { return asked }
+        return store.pendingDecisions.first { !locallyClosedDecisions.contains($0.requestId) }
+            .map { DecisionRef(host: nil, requestId: $0.requestId) }
     }
 
     private var decisionSheetUp: Bool {
-        store.pendingDecisions.contains { !locallyClosedDecisions.contains($0.requestId) }
+        store.pendingDecisions.contains { !locallyClosedDecisions.contains($0.requestId) } || presentedDecision != nil
+    }
+
+    /// Over the WebSocket transport an answer is signed (`DecisionActions`); only the legacy transport answers unsigned.
+    private var readOnlyDecisions: Bool { !store.canMutate }
+
+    private func deliverPending() {
+        deliverApprovalRoute()
+        deliverDeny()
+    }
+
+    /// Puts a waiting Deny-only confirm on screen under the delivery rules (`DenyDelivery`): held while a Face ID
+    /// prompt, a grant or a pairing confirmation is up or the app is not in front; the app's other sheets
+    /// close first (and the check runs again once they are gone); dropped when it waited past its lifetime,
+    /// so it never lists a later state than the tap. Nothing here signs anything.
+    private func deliverDeny() {
+        guard let pending = session.denyPending else { return }
+        switch DenyDelivery.decide(since: pending.since, now: Date(), appActive: scenePhase == .active,
+                                   criticalPromptActive: criticalPromptActive,
+                                   otherSheetUp: decisionSheetUp || session.push?.tapped != nil) {
+        case .expired:
+            session.denyPending = nil
+        case .hold:
+            return
+        case .dismissSheetsFirst:
+            locallyClosedDecisions.formUnion(store.pendingDecisions.map(\.requestId))
+            session.push?.tapped = nil
+            session.dismissSheetsTick += 1
+            // The sheets take a moment to leave; look again after.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                deliverDeny()
+            }
+        case .present:
+            session.denyPending = nil
+            session.denyRequest = pending
+        }
     }
 
     /// Opens a waiting approval route: held while a critical prompt is up; otherwise the app's own
@@ -260,7 +319,7 @@ struct ContentView: View {
             QueueTab(path: $queuePath)
                 .tag(Tab.queue)
                 .tabItem { Label("Queue", systemImage: "tray.full") }
-                .badge(TabBadges.queue(rows: store.mergedQueue(primaryName: HostNames.primary)))
+                .badge(waitingCount)
 
             PerriTab()
                 .tag(Tab.perri)
@@ -283,89 +342,64 @@ struct ContentView: View {
         // on the Fred tab, and this surface is never inside a lazy
         // container (the recycle-and-re-arm shape that forced
         // TurnInteractionStore into existence on macOS for AskQuestionView).
-        .sheet(item: Binding<PendingDecision?>(
+        .sheet(item: Binding<DecisionRef?>(
             get: { presentedDecision },
             set: { newValue in
-                // SwiftUI calls this setter when the PRESENTATION wants to
-                // write the binding back to nil — i.e. the operator swiped
-                // the sheet away without tapping a choice or Dismiss. It is
-                // NOT called when `pendingDecisions` changes for some other
-                // reason (a tap-driven answer, or DaemonStore removing an
-                // entry the daemon reported resolved elsewhere) — those
-                // dismiss the sheet by changing the `get` side, with no
-                // wire traffic from here. That asymmetry is what makes a
-                // system-initiated close send nothing (D5): only a genuine
-                // operator swipe ever reaches this closure.
-                //
-                // Deliberately targets `presentedDecisionRequestId`, NOT
-                // `store.pendingDecisions.first` read fresh here — the live
-                // queue head can have already moved on to a different
-                // request by the time this fires (see the property's doc
-                // comment), and answering the wrong request is exactly the
-                // failure this surface exists to prevent.
-                if newValue == nil, let requestId = presentedDecisionRequestId {
-                    closeDecision(.operatorDismissed, for: requestId)
-                }
+                // The PRESENTATION writes nil back when the operator swipes the sheet away. That only
+                // hides the card on this phone: an answer is sent by Send after its confirm line and Face
+                // ID, never by closing. A change in `pendingDecisions` or in how the request ended moves
+                // the `get` side and sends nothing.
+                if newValue == nil, let presented = presentedDecision { closeDecisionSheet(presented) }
             }
-        )) { request in
+        )) { ref in
             DecisionSheetView(
-                request: request,
-                askingFocusName: store.focuses[request.tag]?.displayName,
-                resolution: store.decisionStore.resolution(for: request.requestId),
-                readOnly: readOnlyDecisions,
-                onClose: { reason in
-                    switch reason {
-                    case .operatorChose(let choiceId):
-                        closeDecision(.operatorChose(choiceId), for: request.requestId)
-                    case .operatorDismissed:
-                        closeDecision(.operatorDismissed, for: request.requestId)
-                    case .supersededByDaemon:
-                        // No code path in DecisionSheetView constructs this
-                        // case (see its doc comment) — kept here only so
-                        // the switch stays exhaustive if that ever changes.
-                        break
-                    }
-                }
+                ref: ref,
+                actions: store.decisionActions,
+                legacyAnswer: readOnlyDecisions ? nil : { selection in answerOnLegacy(selection, for: ref) },
+                onClose: { closeDecisionSheet(ref) }
             )
-            // Captures which request is actually on screen, at the moment
-            // it's presented — see `presentedDecisionRequestId`'s doc
-            // comment. `request` here is the value SwiftUI already
-            // committed to presenting, not a live re-read, so this is safe
-            // even if `pendingDecisions` mutates immediately afterward.
-            .onAppear { presentedDecisionRequestId = request.requestId }
+            // Latches the card on screen at presentation: it stays up with its resolved line after the
+            // request leaves the queue, and the queue head moving on cannot swap it for another request.
+            .onAppear { latchedDecision = ref }
+        }
+        // An approval notification's Deny action: the Deny-only confirm. Nothing is signed until its button.
+        .sheet(item: $session.denyRequest) { request in
+            DenyConfirmView(payload: request.payload).environmentObject(session).environmentObject(store)
+        }
+        // The Deny sheet shows approval commands and covers whatever is under it, a chat with a live approval card
+        // included: that card's read-to-the-end gate must not keep counting beneath it.
+        .appCover(session.denyRequest != nil)
+        .onChange(of: session.decisionRequested) { _, asked in
+            // `openDecision`: show it even if it was closed here before.
+            guard let asked else { return }
+            locallyClosedDecisions.remove(asked.requestId)
+            latchedDecision = nil
         }
         .appCover(presentedDecision != nil)
     }
 
-    /// The one place `DecisionStore.claimAnswer` and `DaemonStore.answerDecision`
-    /// are called from — claiming before sending is what makes a second,
-    /// contradictory answer for the same request structurally impossible on
-    /// this client. `.supersededByDaemon` never reaches here (see
-    /// `DecisionCloseReason`'s doc comment): a system-initiated close is
-    /// realized by `DaemonStore` removing the request from
-    /// `pendingDecisions` directly, which dismisses this sheet with no call
-    /// through this function at all.
-    private func closeDecision(_ reason: DecisionCloseReason, for requestId: String) {
-        // The phone answers a decision only on the legacy transport, never over the WebSocket one
-        // (it answers only through the five signed Act verbs, never approvals): "Answer it on your Mac".
-        if readOnlyDecisions {
-            locallyClosedDecisions.insert(requestId)
-            return
-        }
-        let choiceId: String?
-        switch reason {
-        case .operatorChose(let id): choiceId = id
-        case .operatorDismissed:     choiceId = nil
-        case .supersededByDaemon:    return
-        }
-
-        let record: DecisionResolutionRecord = choiceId.map { .choice($0) } ?? .dismissed
-        if store.decisionStore.claimAnswer(requestId: requestId, record: record) {
-            store.answerDecision(requestId: requestId, choiceId: choiceId)
-        }
+    /// Hides the card on this phone. Sends nothing: no answer is ever a side effect of closing.
+    private func closeDecisionSheet(_ ref: DecisionRef) {
+        locallyClosedDecisions.insert(ref.requestId)
+        if latchedDecision == ref { latchedDecision = nil }
+        if session.decisionRequested == ref { session.decisionRequested = nil }
     }
 
-    private var readOnlyDecisions: Bool { !store.canMutate }
+    /// The legacy transport's unsigned answer: the one place `DecisionStore.claimAnswer` and
+    /// `DaemonStore.answerDecision` are called from. Claiming before sending is what makes a second,
+    /// contradictory answer for the same request structurally impossible on this client. The WebSocket
+    /// transport never comes here: its answers are signed, by `DecisionActions`, after Face ID.
+    private func answerOnLegacy(_ selection: DecisionSelection, for ref: DecisionRef) {
+        let choiceId: String?
+        switch selection {
+        case .choice(let id): choiceId = id
+        case .dismiss:        choiceId = nil
+        }
+        let record: DecisionResolutionRecord = choiceId.map { .choice($0) } ?? .dismissed
+        if store.decisionStore.claimAnswer(requestId: ref.requestId, record: record) {
+            store.answerDecision(requestId: ref.requestId, choiceId: choiceId)
+        }
+    }
 }
 
 // MARK: - Screenshot offer
@@ -401,6 +435,7 @@ private struct ScreenshotOfferPresenter: ViewModifier {
             .background(ScreenshotOfferSheetHost(offers: offers, openChat: openChat))
             .background(ScreenshotHandoffWatcher(offers: offers))
             .onAppear {
+                offers.refreshLists = { [store] in store.refreshSessionListsNow() }
                 center.window = { windowBox.window }
                 bindRules()
             }
@@ -415,7 +450,8 @@ private struct ScreenshotOfferPresenter: ViewModifier {
                 hostEgress: store.screenshotHostEgress(primaryName: HostNames.primary),
                 actAvailable: store.screenshotActAvailable(primaryName: HostNames.primary),
                 // The Fred and Teri tabs are never offered, whatever their views reported.
-                promptUp: promptUp() || tab == .fred || tab == .teri)
+                promptUp: promptUp() || tab == .fred || tab == .teri,
+                openChat: store.openChatTarget)
         }
     }
 }
@@ -434,11 +470,8 @@ private struct ScreenshotOfferSheetHost: View {
                 set: { if !$0, offers.offer.isChoosing { offers.dismiss() } }
             )) {
                 if let picture = offers.offer.picture {
-                    let list = store.sendDestinations(primaryName: HostNames.primary)
                     SendScreenSheet(
-                        picture: picture, destinations: list,
-                        preselected: SendDestinations.defaultDestination(
-                            in: list, lastSent: store.lastSentTarget, openChat: store.openChatTarget),
+                        picture: picture, shownChat: offers.shownChat,
                         onContinue: { destination in
                             offers.continueInChat(destination.target)
                             openChat(destination.host, destination.tag, destination.label)

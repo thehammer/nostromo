@@ -1440,6 +1440,8 @@ fn secret_meta() -> FocusMeta {
         select_for_client: None,
         initial_model: None,
         initial_effort: None,
+        cwd: None,
+        keep_running: None,
     }
 }
 
@@ -2382,6 +2384,8 @@ fn perri_frame(site: &str, host: Option<&str>) -> ServerMsg {
         jira_site: Some(site.into()),
         host: host.map(str::to_string),
         queue_unfetched: false,
+        queue_hidden: vec![],
+        curation: None,
     }
 }
 

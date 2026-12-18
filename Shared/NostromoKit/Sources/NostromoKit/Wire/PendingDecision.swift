@@ -23,6 +23,12 @@ public struct PendingDecision: Equatable, Identifiable {
     public let detail: String?
     public let choices: [DecisionChoice]
     public let contextPaneId: String?
+    /// The host's own whole-millisecond deadline, nil when the request has none.
+    public let deadlineMs: UInt64?
+    /// The primary's per-connection stamp: this device may answer it.
+    public let youMayAnswer: Bool
+    /// Why it cannot be answered on a device, when it cannot.
+    public let staysOnHost: DecisionStaysOnHost?
 
     public init(
         tag: String,
@@ -30,8 +36,14 @@ public struct PendingDecision: Equatable, Identifiable {
         prompt: String,
         detail: String?,
         choices: [DecisionChoice],
-        contextPaneId: String?
+        contextPaneId: String?,
+        deadlineMs: UInt64? = nil,
+        youMayAnswer: Bool = false,
+        staysOnHost: DecisionStaysOnHost? = nil
     ) {
+        self.deadlineMs = deadlineMs
+        self.youMayAnswer = youMayAnswer
+        self.staysOnHost = staysOnHost
         self.tag = tag
         self.requestId = requestId
         self.prompt = prompt

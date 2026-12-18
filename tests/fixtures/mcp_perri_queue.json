@@ -8,7 +8,9 @@
       "author": "alice",
       "bucket": "requested",
       "new_activity": false,
-      "url": "https://github.com/acme/web-app/pull/42"
+      "url": "https://github.com/acme/web-app/pull/42",
+      "group": "needs_you",
+      "reason": "review_requested"
     },
     {
       "repo": "acme/api",
@@ -17,8 +19,12 @@
       "author": "bob",
       "bucket": "needs_review",
       "new_activity": false,
-      "url": "https://github.com/acme/api/pull/7"
-    },
+      "url": "https://github.com/acme/api/pull/7",
+      "group": "needs_you",
+      "reason": "new_pr"
+    }
+  ],
+  "hidden": [
     {
       "repo": "acme/mobile",
       "number": 99,
@@ -26,7 +32,9 @@
       "author": "carol",
       "bucket": "changes_req",
       "new_activity": true,
-      "url": "https://github.com/acme/mobile/pull/99"
+      "url": "https://github.com/acme/mobile/pull/99",
+      "group": "awaiting_author",
+      "reason": "waiting_changes_requested"
     }
   ],
   "stale": false,

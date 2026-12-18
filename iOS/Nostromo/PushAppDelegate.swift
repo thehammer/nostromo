@@ -11,7 +11,8 @@
 //   - tapping a notification records which one, and the root view opens a read-only screen for it; tapping an
 //     Approval opens the session's chat instead (`AppSession`).
 //
-// No code here answers anything: no notification has an action button (S7, and an approval is answered only on its card).
+// Two notifications have one action button each (`NotificationActions`): a decision's "Answer…" and an approval's
+// "Deny". Both open the app; nothing here signs or sends an answer (Deny lands on a Deny-only confirm, `DenyConfirmView`).
 
 import UIKit
 import UserNotifications
@@ -51,16 +52,25 @@ final class PushCoordinator {
         return .signed(provisioning: profile, simulator: simulator)
     }
 
-    /// The category ids the relay puts on every alert (`nostromo.<kind>`). Registered with NO actions:
-    /// nothing on a notification can answer anything (an approval is answered only on its card).
-    static let categoryIdentifiers = ["nostromo.mother", "nostromo.decision", "nostromo.review",
-                                      "nostromo.summary", "nostromo.approval"]
+    /// The category ids the primary puts on every alert (`nostromo.<kind>`), each with the actions the Kit table
+    /// gives it: "Answer…" on a decision, "Deny" on an approval, none elsewhere. Every action opens the app.
+    static let categoryIdentifiers = NotificationActions.categoryIdentifiers
 
     static func registerCategories() {
-        let categories = categoryIdentifiers.map {
-            UNNotificationCategory(identifier: $0, actions: [], intentIdentifiers: [], options: [])
+        let categories = categoryIdentifiers.map { identifier in
+            UNNotificationCategory(identifier: identifier,
+                                   actions: NotificationActions.actions(forCategory: identifier).map(Self.action),
+                                   intentIdentifiers: [], options: [])
         }
         UNUserNotificationCenter.current().setNotificationCategories(Set(categories))
+    }
+
+    private static func action(_ spec: NotificationActions.Spec) -> UNNotificationAction {
+        var options: UNNotificationActionOptions = []
+        if spec.foreground { options.insert(.foreground) }
+        if spec.destructive { options.insert(.destructive) }
+        if spec.authenticationRequired { options.insert(.authenticationRequired) }
+        return UNNotificationAction(identifier: spec.identifier, title: spec.title, options: options)
     }
 
     func didRegister(deviceToken: Data) {
@@ -160,9 +170,11 @@ final class PushAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
         [.banner, .list, .sound, .badge]
     }
 
-    /// A tap opens the screen for that item.
+    /// A tap opens the screen for that item. An action button is passed on as such: "Deny" only presents the
+    /// Deny-only confirm, and nothing is signed until its on-screen button and a fresh Face ID.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard let payload = PushPayload.parse(userInfo: response.notification.request.content.userInfo) else { return }
-        await MainActor.run { PushCoordinator.shared.model?.tap(payload) }
+        let action = NotificationActions.kind(forIdentifier: response.actionIdentifier)
+        await MainActor.run { PushCoordinator.shared.model?.tap(payload, action: action) }
     }
 }

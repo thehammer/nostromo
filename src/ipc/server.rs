@@ -35,8 +35,9 @@ use super::{
     device_hub::{DeviceHub, Dispatched, HubCell, HubSlot},
     devices::SatelliteInfo,
     peer::{
-        outbound, refuse_for_network, satellite_allowed, withheld_msg, withheld_msg_for,
-        within_work_send, PeerTrust, SensitiveTags, Transport,
+        may_receive, outbound, refuse_for_network, satellite_allowed, withheld_msg,
+        withheld_msg_for, within_work_send, without_slack_rows, PeerTrust, SensitiveTags,
+        Transport,
     },
     peer_verify::{
         claim_diagnostic, classify_peer, still_same_operator, PeerInfo, PeerVerifier,
@@ -177,6 +178,9 @@ pub struct Server {
     sensitive: SensitiveTags,
     /// `config.toml`, handed to the uplink (see [`Server::set_uplink_config_path`]).
     uplink_config_path: std::sync::OnceLock<PathBuf>,
+    /// The name and PHI list the primary answers its own sessions' decisions
+    /// under (see [`Server::set_primary_decisions_scope`]).
+    primary_decisions_scope: std::sync::OnceLock<(String, Vec<String>)>,
 }
 
 impl Server {
@@ -313,6 +317,7 @@ impl Server {
             hub,
             sensitive,
             uplink_config_path: std::sync::OnceLock::new(),
+            primary_decisions_scope: std::sync::OnceLock::new(),
         })
     }
 
@@ -407,6 +412,7 @@ impl Server {
         limits: super::ws::WsLimits,
     ) {
         hub.set_broadcast(self.tx.clone());
+        self.install_primary_decisions(&hub, &session_mgr, &decisions);
         let _ = self.hub.set(Arc::clone(&hub));
         let shared = super::ws::WsShared {
             tx: self.tx.clone(),
@@ -428,23 +434,139 @@ impl Server {
 }
 
 impl Server {
+    /// The name this primary answers to in a device's signed decision of its own
+    /// session (what `Welcome.host` says) and the PHI repositories its decisions
+    /// are held back for (`[push] phi_repos` after `phi_repos_exempt`). Call
+    /// before [`Server::bind_ws`]; unset, the machine's host label and the
+    /// built-in PHI list are used.
+    pub fn set_primary_decisions_scope(&self, host: String, phi_repos: Vec<String>) {
+        let _ = self.primary_decisions_scope.set((host, phi_repos));
+    }
+
+    /// Let the primary answer a decision its own sessions raised, for an
+    /// accepted Act device, behind its own "Decisions from devices" switch, its
+    /// sensitive tags and its PHI list. The same gate stamps the facts on the
+    /// decision the registry broadcasts.
+    fn install_primary_decisions(
+        &self,
+        hub: &Arc<DeviceHub>,
+        session_mgr: &Arc<Mutex<SessionManager>>,
+        decisions: &Arc<Mutex<DecisionRegistry>>,
+    ) {
+        use super::act::decide::DecisionsGate;
+        let (host, phi_repos) = self
+            .primary_decisions_scope
+            .get()
+            .cloned()
+            .unwrap_or_else(|| {
+                (
+                    super::chat_safe::local_host().to_string(),
+                    crate::config::PushConfig::default().resolved_phi_repos(),
+                )
+            });
+        let switch = Arc::clone(self.hub.decisions());
+        let sensitive = self.sensitive.clone();
+        // The gate runs under the decision registry's lock, and the session
+        // manager takes that lock while it holds its own: the gate must never
+        // take the manager's. It reads a snapshot the manager refreshes on
+        // every registry change (the satellite's gate reads its forwarder's).
+        let snapshot = Arc::new(Mutex::new(super::uplink::PhiScope::new(phi_repos)));
+        session_mgr
+            .lock()
+            .unwrap()
+            .configure_registry_observer(Arc::new({
+                let snapshot = Arc::clone(&snapshot);
+                move |focuses| snapshot.lock().unwrap().refresh(focuses)
+            }));
+        let gate: super::act::primary::FocusDecisionsGate = Arc::new(move |tag: &str| {
+            if !switch.enabled() {
+                return DecisionsGate::SwitchedOff;
+            }
+            // A tag the registry does not hold cannot be classified: closed.
+            if sensitive.tag_is_sensitive(tag) || !snapshot.lock().unwrap().tag_is_shareable(tag) {
+                return DecisionsGate::FocusClosed;
+            }
+            DecisionsGate::Open
+        });
+        let facts_gate = Arc::clone(&gate);
+        decisions
+            .lock()
+            .unwrap()
+            .configure_device_gate(Arc::new(move |tag: &str| {
+                facts_gate(tag) == DecisionsGate::Open
+            }));
+        hub.act_router()
+            .install_local_decisions(super::act::primary::LocalDecisions {
+                host,
+                registry: Arc::clone(decisions),
+                gate,
+            });
+    }
+
     /// Start the push engine (W13), on a primary that serves device pairing:
     /// it needs the device registry to tell a revoked phone from a live one.
-    /// `false` when there is no registry or `[push]` does not configure a relay.
-    /// Call after [`Server::bind_ws`].
+    /// `false` when there is no registry or the engine cannot start (`[push]`
+    /// disabled or without a usable `[push.apns]`); the reason is kept for
+    /// `nostromo push status`. Call after [`Server::bind_ws`].
     pub fn start_push(&self, config: crate::push::ConfigSource, local_host: String) -> bool {
         let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
         let registry = Arc::clone(hub.registry());
-        let Some(engine) = crate::push::PushEngine::new(config, local_host, Some(registry)) else {
+        let engine = match crate::push::PushEngine::start(config, local_host, Some(registry)) {
+            Ok(engine) => engine,
+            Err(off) => {
+                if let Some(line) = off.line() {
+                    warn!("{line}");
+                }
+                self.hub.set_push_off(off);
+                return false;
+            }
+        };
+        self.wire_push(&hub, engine)
+    }
+
+    /// [`Server::start_push`] over a given transport (tests): nothing reaches Apple.
+    #[cfg(feature = "test-support")]
+    pub fn start_push_with_sender(
+        &self,
+        config: crate::push::ConfigSource,
+        local_host: String,
+        transport: Arc<dyn crate::push::transport::PushTransport>,
+    ) -> bool {
+        let Some(hub) = self.hub.get().cloned() else {
             return false;
         };
+        let registry = Arc::clone(hub.registry());
+        let Some(engine) = crate::push::PushEngine::with_sender(
+            config,
+            local_host,
+            Some(registry),
+            transport,
+            crate::push::SenderInfo::default(),
+        ) else {
+            return false;
+        };
+        self.wire_push(&hub, engine)
+    }
+
+    fn wire_push(
+        &self,
+        hub: &Arc<super::device_hub::DeviceHub>,
+        engine: Arc<crate::push::PushEngine>,
+    ) -> bool {
         // An approval is pushed to exactly the devices the router would deliver
         // its card to (device approvals slice 2).
         engine.set_approval_eligibility(Arc::new(super::device_hub::HubApprovalEligibility(
-            Arc::downgrade(&hub),
+            Arc::downgrade(hub),
         )));
+        // A changed waiting list reaches the device's open connections at once.
+        let live = Arc::downgrade(hub);
+        engine.set_device_sink(Arc::new(move |device_id, msg| {
+            if let Some(hub) = live.upgrade() {
+                hub.send_to_device(device_id, msg);
+            }
+        }));
         let retained = Arc::clone(&self.retained);
         let source: crate::push::RetainedSource =
             Arc::new(move || retained.lock().unwrap().values().cloned().collect());
@@ -456,6 +578,11 @@ impl Server {
     /// The Mac's "Approvals from devices" switch (off until configured).
     pub fn device_approvals(&self) -> &Arc<super::device_approvals::DeviceApprovalsSwitch> {
         self.hub.approvals()
+    }
+
+    /// The Mac's "Decisions from devices" switch (off until configured).
+    pub fn device_decisions(&self) -> &Arc<super::device_decisions::DeviceDecisionsSwitch> {
+        self.hub.decisions()
     }
 
     /// The device-admin slot, so the daemon's diagnostics can read the relay's
@@ -542,8 +669,10 @@ impl Server {
         };
         let relay = super::uplink::UplinkRelay::new(setup.uplink.device_admin);
         relay.use_approvals_switch(Arc::clone(self.hub.approvals()));
-        // Only a personal satellite takes acceptances (a work one ignores the roster).
-        if setup.uplink.egress == super::devices::Egress::Personal {
+        relay.use_decisions_switch(Arc::clone(self.hub.decisions()));
+        // Every satellite takes acceptances: a work one only ever acts on a
+        // decide (`act::executor`), but a device must be accepted on it first.
+        {
             let path = super::act::acceptances::acceptances_path_beside(&tag_key_path);
             match super::act::acceptances::AcceptanceStore::load(&path) {
                 Ok(store) => relay.enable_acceptances(store),
@@ -723,6 +852,29 @@ impl LocalDispatch {
             Some(b) => b.answer_from_device(req),
             None => DeviceApproveResult::NotPending,
         }
+    }
+
+    /// A device's signed answer to an open decision
+    /// (`DecisionRegistry::answer_from_device`).
+    pub(super) fn decide_from_device(
+        &self,
+        req: &super::act::decide::DeviceDecide<'_>,
+        device_accepted: &dyn Fn() -> bool,
+    ) -> super::act::decide::DeviceDecideResult {
+        // The gate, and that the device is still accepted, are judged again
+        // under the registry's lock, with the gate the registry stamps its
+        // facts with (lock order: decisions, then the uplink's shared state or
+        // the acceptances, as when it stamps).
+        let mut registry = self.decisions.lock().unwrap();
+        let gate = registry.device_gate();
+        registry.answer_from_device_if(req, &|tag| {
+            device_accepted() && gate.as_ref().is_some_and(|g| g(tag))
+        })
+    }
+
+    /// Install the gate the decision registry stamps its facts with.
+    pub(super) fn install_decision_gate(&self, gate: super::decisions::DeviceGate) {
+        self.decisions.lock().unwrap().configure_device_gate(gate);
     }
 
     /// Record a refused approve in the approvals audit (closed facts only).
@@ -1210,6 +1362,7 @@ fn welcome_msg(mgr: &SessionManager, operator_nonce: Option<String>) -> ServerMs
         enabled_agents: Some(mgr.enabled_agents().wire_names()),
         disabled_agents: Some(mgr.enabled_agents().disabled_names()),
         seq_epoch: None,
+        host: None,
     }
 }
 
@@ -1355,11 +1508,19 @@ where
 
     let mut welcome = welcome_msg(&session_mgr.lock().unwrap(), operator_nonce.clone());
     // A daemon that serves device pairing is a primary: satellites may uplink.
-    if let (ServerMsg::Welcome { features, .. }, Some(h)) = (&mut welcome, hub.get()) {
+    if let (ServerMsg::Welcome { features, host, .. }, Some(h)) = (&mut welcome, hub.get()) {
         features.push(FEATURE_HOSTS.to_string());
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
         features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
+        // A primary that answers a decision of its own sessions says so, and
+        // names itself, to a network peer: the `host` the phone signs for.
+        if let Some(name) = h.act_router().local_host() {
+            features.push(super::protocol::FEATURE_ACT_DECIDE.to_string());
+            if trust.is_network() {
+                *host = Some(name.to_string());
+            }
+        }
         // TLS is served on the device listener (a hint: never a pin).
         if h.tls().is_some() {
             features.push(super::protocol::FEATURE_TLS.to_string());
@@ -1370,12 +1531,16 @@ where
     if let ServerMsg::Welcome { features, .. } = &mut welcome {
         if !trust.is_network() {
             features.push(FEATURE_DEVICE_APPROVALS.to_string());
+            features.push(super::protocol::FEATURE_DEVICE_DECISIONS.to_string());
         }
     }
     // The verified operator app is told it may manage device sharing.
     if trust == PeerTrust::OperatorApp {
         if let ServerMsg::Welcome { features, .. } = &mut welcome {
             features.push(super::protocol::FEATURE_DEVICE_SHARING.to_string());
+            if session_mgr.lock().unwrap().autostart().is_some() {
+                features.push(super::protocol::FEATURE_SESSION_AUTOSTART.to_string());
+            }
         }
     }
     // This daemon serves the keep-awake verbs to local peers (never a network peer).
@@ -1573,6 +1738,19 @@ where
         _ => None,
     };
 
+    // The daemon's auto-start state: told to the verified operator app only,
+    // now and on every change (the runner paces the changes).
+    let mut autostart = None;
+    if trust == PeerTrust::OperatorApp {
+        let handle = session_mgr.lock().unwrap().autostart();
+        if let Some(handle) = handle {
+            let mut rx = handle.subscribe();
+            rx.borrow_and_update();
+            let _ = targeted_tx.send(handle.state_msg());
+            autostart = Some((rx, handle));
+        }
+    }
+
     // ── Satellite admission ───────────────────────────────────────────────────
     // The uplink is entered in the host table under the *record's* name (never
     // what the `Hello` claimed), and told its level and where it may pair from:
@@ -1591,6 +1769,23 @@ where
     };
     if let (PeerTrust::Satellite { admin }, Some(h)) = (trust, hub.get()) {
         if let Some((info, req_tx)) = origin.take_uplink() {
+            // A satellite answering to the primary's own name could never be
+            // told apart from the primary in a signed decision's `host`: a
+            // decide meant for it would run here. Refused, closed.
+            if h.act_router().local_host() == Some(info.name.as_str()) {
+                if let PeerOrigin::Ws { role_refused, .. } = &origin {
+                    role_refused.store(true, Ordering::SeqCst);
+                }
+                let refusal = ServerMsg::Unauthorized {
+                    reason: "host_name_is_the_primarys".to_string(),
+                };
+                let _ = write_frame(&mut writer, &serde_json::to_vec(&refusal)?).await;
+                warn!(
+                    conn_key,
+                    "a satellite's record is named like this primary: refused"
+                );
+                return Ok(());
+            }
             let conn_id = h.router().register(&info.name, info.egress, req_tx);
             if let PeerOrigin::Ws { admitted, .. } = &origin {
                 admitted.admit();
@@ -1686,7 +1881,7 @@ where
             presents_approvals,
             trust,
             &sensitive,
-            origin.ws_device(),
+            Viewer::of(&origin, &hub),
         ) {
             if write_outbound(&mut writer, &bytes, &conn_key)
                 .await
@@ -1872,9 +2067,12 @@ where
             replay_messages(&mut writer, frames).await;
         }
         PeerTrust::OperatorApp | PeerTrust::LocalOther => {
+            // Slack's retained state is the Mac app's alone (`may_receive`).
             let frames = retained_matching(&retained, &topics, None)
                 .into_iter()
-                .filter(|m| !covered_by_resume(&resume_covered, m));
+                .filter(|m| !covered_by_resume(&resume_covered, m))
+                .filter(|m| may_receive(trust, m, &sensitive))
+                .map(|m| local_replay(trust, m));
             replay_messages(&mut writer, frames).await
         }
     }
@@ -1941,7 +2139,7 @@ where
                 presents_approvals,
                 trust,
                 &sensitive,
-                origin.ws_device(),
+                Viewer::of(&origin, &hub),
             ) {
                 if write_outbound(&mut writer, &bytes, &conn_key)
                     .await
@@ -2074,7 +2272,7 @@ where
                     &mut writer,
                     queued,
                     (&topics, presents_approvals),
-                    (trust, &sensitive, origin.ws_device()),
+                    (trust, &sensitive, Viewer::of(&origin, &hub)),
                     &conn_key,
                 )
                 .await
@@ -2158,7 +2356,7 @@ where
                         &mut writer,
                         queued,
                         (&topics, presents_approvals),
-                        (trust, &sensitive, origin.ws_device()),
+                        (trust, &sensitive, Viewer::of(&origin, &hub)),
                         &conn_key,
                     )
                     .await
@@ -2195,6 +2393,21 @@ where
                 };
                 if write_outbound(&mut writer, &bytes, &conn_key).await.is_err() {
                     break Ok(());
+                }
+            }
+
+            // The auto-start state changed (operator app only).
+            changed = async {
+                match autostart.as_mut() {
+                    Some((rx, _)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match (changed, &autostart) {
+                    (Ok(()), Some((_, handle))) => {
+                        let _ = targeted_tx.send(handle.state_msg());
+                    }
+                    _ => autostart = None,
                 }
             }
 
@@ -2297,6 +2510,10 @@ where
                                     .collect(),
                                 PeerTrust::OperatorApp | PeerTrust::LocalOther => {
                                     retained_matching(&retained, &new_topics, Some(&topics))
+                                        .into_iter()
+                                        .filter(|m| may_receive(trust, m, &sensitive))
+                                        .map(|m| local_replay(trust, m))
+                                        .collect()
                                 }
                             };
                             if wants_model(&new_topics) && !wants_model(&topics) {
@@ -2356,10 +2573,15 @@ where
                             | ClientMsg::DeviceActAcceptancesGet { operator_nonce: sent, .. }
                             | ClientMsg::FocusDeviceSendSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceApprovalsSet { operator_nonce: sent, .. }
+                            | ClientMsg::DeviceDecisionsSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceSharingGet { operator_nonce: sent }
                             | ClientMsg::DeviceSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::SessionSharingSet { operator_nonce: sent, .. }
                             | ClientMsg::DeviceActivityQuery { operator_nonce: sent, .. }
+                            | ClientMsg::SlackConversationRequest { operator_nonce: sent, .. }
+                            | ClientMsg::SlackMarkRead { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignIn { operator_nonce: sent, .. }
+                            | ClientMsg::SlackSignOut { operator_nonce: sent, .. }
                                 if trust == PeerTrust::OperatorApp =>
                             {
                                 Some(check_operator_answer(&origin, operator_nonce.as_deref(), sent.as_deref()).await)
@@ -2407,6 +2629,10 @@ where
                                 }
                             }
                         }
+                        // `nostromo push status` / `push test`: a local peer's.
+                        if crate::push::admin::handle(&hub, &msg, trust, &targeted_tx) {
+                            continue;
+                        }
                         // A paired phone's push verbs (W13), scoped to its own device
                         // record. Every other peer falls through to the refusal.
                         if let Some(push) = hub.push() {
@@ -2428,6 +2654,20 @@ where
                             answer_check.clone(),
                             &hub,
                             &session_mgr,
+                            &conn_key,
+                            &targeted_tx,
+                        ) {
+                            let _ = targeted_tx.send(reply);
+                            continue;
+                        }
+                        if let Some(reply) = decisions_switch_reply(
+                            &msg,
+                            trust,
+                            answer_check.clone(),
+                            &hub,
+                            &session_mgr,
+                            &decisions,
+                            &broadcast_tx,
                             &conn_key,
                             &targeted_tx,
                         ) {
@@ -2464,6 +2704,21 @@ where
                             ) = (&msg, &reply)
                             {
                                 session_mgr.lock().unwrap().drop_queued_device_messages(tag);
+                            }
+                            // An acceptance changed: the open decisions are
+                            // stamped and broadcast again, so a work host sends
+                            // (or stops sending) their cards to match.
+                            if matches!(
+                                (&msg, &reply),
+                                (
+                                    ClientMsg::DeviceActAccept { .. },
+                                    ServerMsg::DeviceActAcceptances { .. }
+                                )
+                            ) {
+                                let restamped = decisions.lock().unwrap().restamp_active();
+                                for frame in restamped {
+                                    let _ = broadcast_tx.send(frame);
+                                }
                             }
                             let _ = targeted_tx.send(reply);
                             continue;
@@ -2654,16 +2909,19 @@ fn broadcast_bytes(
     presents_approvals: bool,
     trust: PeerTrust,
     sensitive: &SensitiveTags,
-    device: Option<&str>,
+    viewer: Viewer<'_>,
 ) -> Option<Vec<u8>> {
     let Stamped { seq, msg } = stamped;
     if !deliver_broadcast(&msg, topics, presents_approvals) {
         return None;
     }
     let topic = msg.topic();
+    // The host's facts are read before the trust gate clears them.
+    let facts = decision_facts_of(&msg);
     let msg = outbound(trust, msg, sensitive)?;
-    let msg = for_satellite(msg, trust, device);
+    let msg = for_satellite(msg, trust, viewer.device);
     let msg = without_operator_presence(msg, trust);
+    let msg = with_you_may_answer(msg, facts, trust, viewer);
     // A frame the gate turned into something else is not the numbered one.
     let seq = seq.filter(|_| msg.topic() == topic);
     match encode_with_seq(&msg, seq) {
@@ -2681,7 +2939,7 @@ async fn write_queued<W>(
     writer: &mut W,
     queued: Queued,
     (topics, presents_approvals): (&[Topic], bool),
-    (trust, sensitive, device): (PeerTrust, &SensitiveTags, Option<&str>),
+    (trust, sensitive, viewer): (PeerTrust, &SensitiveTags, Viewer<'_>),
     conn: &str,
 ) -> Result<()>
 where
@@ -2696,7 +2954,7 @@ where
             presents_approvals,
             trust,
             sensitive,
-            device,
+            viewer,
         ),
         Queued::Gap(gap) => {
             outbound(trust, gap, sensitive).and_then(|gap| serde_json::to_vec(&gap).ok())
@@ -2993,6 +3251,17 @@ async fn forward_broadcasts(
     }
 }
 
+/// A retained frame as a local peer is replayed it: `may_receive` has already
+/// said yes, and only the verified Mac app is replayed Slack rows (the same
+/// rule as [`outbound`], which this replay path does not go through).
+fn local_replay(trust: PeerTrust, msg: ServerMsg) -> ServerMsg {
+    if trust == PeerTrust::OperatorApp {
+        msg
+    } else {
+        without_slack_rows(msg)
+    }
+}
+
 /// Serialize and write each message in order, best-effort: a message that
 /// fails to serialize (or serializes to nothing) is skipped rather than
 /// aborting the rest of the replay, and a write failure is swallowed — the
@@ -3124,8 +3393,11 @@ pub(super) fn targeted_outbound(
     msg: ServerMsg,
     sensitive: &SensitiveTags,
 ) -> Option<ServerMsg> {
-    let is_card_for_device =
-        trust == PeerTrust::Paired && matches!(msg, ServerMsg::SessionApprovalCard { .. });
+    let is_card_for_device = trust == PeerTrust::Paired
+        && matches!(
+            msg,
+            ServerMsg::SessionApprovalCard { .. } | ServerMsg::DeviceDecisionCard { .. }
+        );
     let is_watch_pair_outcome =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
     if is_card_for_device || is_watch_pair_outcome {
@@ -3331,6 +3603,18 @@ fn handle_client_msg(
         }
         msg @ (ClientMsg::RemoteShellOpen { .. } | ClientMsg::RemoteShellAnswer { .. }) => {
             handle_remote_shell_msg(msg, cap, peer, conn_key, terminals, targeted_tx);
+        }
+
+        // Environment tunnels (G2). Open, close and list from a local peer
+        // (the person's click, not the asker, is the authority); answers and
+        // policy reloads from the verified app alone.
+        msg @ (ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }) => {
+            handle_env_access_msg(msg, trust, cap, peer, conn_key, terminals, targeted_tx);
         }
 
         // Agent follow: invite, stop, resume. Operator app only.
@@ -4083,7 +4367,11 @@ fn handle_client_msg(
             let _ = targeted_tx.send(ServerMsg::SessionListResp { sessions, host: None });
         }
 
-        ClientMsg::FocusRegistryPush { focuses } => {
+        ClientMsg::FocusRegistryPush { focuses, schema } => {
+            // Only the verified app's schema-2 list is a complete picture with
+            // run facts: the one thing the auto-start book is written from.
+            let from_app_v2 = trust == PeerTrust::OperatorApp && schema == Some(2);
+            let pushed_for_book = if from_app_v2 { focuses.clone() } else { Vec::new() };
             let (updated, departed, reconcilable, pane_registry) = {
                 let mut mgr = session_mgr.lock().unwrap();
                 // Defence in depth: `refuse_for_network` already turns a network
@@ -4102,6 +4390,13 @@ fn handle_client_msg(
                     mgr.pane_registry(),
                 )
             };
+
+            // The auto-start book: the verified app's list is kept, and a focus
+            // gone for two pushes running leaves it (whoever pushed).
+            let autostart = session_mgr.lock().unwrap().autostart();
+            if let Some(autostart) = autostart {
+                autostart.on_registry_push(from_app_v2, &pushed_for_book, &departed);
+            }
 
             // W7 — D8: a focus that is gone takes its per-focus state with it.
             // This is the daemon's only signal that a focus was removed — the
@@ -4504,6 +4799,15 @@ fn handle_client_msg(
             });
         }
 
+        // Slack's verbs: the operator app's alone (checked inside, so the one
+        // gate is the one place); a network peer was refused above.
+        ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. } => {
+            crate::ipc::slack_verbs::handle(msg, trust, answer_check, targeted_tx.clone());
+        }
+
         ClientMsg::WorkRefresh {
             source,
             fred,
@@ -4884,6 +5188,85 @@ fn handle_client_msg(
             let _ = targeted_tx.send(authored_pr_refusal_reply(&msg, code));
         }
 
+        // ── The Perri queue's manual states: the verified app only. Anyone
+        // else is told `not_permitted`; it is logged by code alone.
+        msg @ (ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. })
+            if !crate::ipc::peer::perri_queue_verb_allowed(trust) =>
+        {
+            warn!(code = "not_permitted", "perri queue verb refused");
+            let _ = targeted_tx.send(perri_queue_refusal(&msg, "not_permitted"));
+        }
+
+        ClientMsg::PerriQueueAct {
+            request_id,
+            op,
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+            until_head_changes,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            let op = perri_queue_op(
+                op,
+                repo,
+                number,
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                until_head_changes,
+            );
+            tokio::spawn(async move {
+                use crate::data::perri_curation::{handle::QueueOpError, SetBy};
+                let result = match (handle, op) {
+                    (_, Err(e)) => Err(e),
+                    (None, Ok(_)) => Err(QueueOpError::PerriOff),
+                    (Some(h), Ok(op)) => {
+                        let actor = SetBy::operator(h.operator_label());
+                        h.apply(op, actor).await
+                    }
+                };
+                let reply = perri_queue_act_result(request_id, result);
+                if let ServerMsg::PerriQueueActResult { outcome, .. } = &reply {
+                    debug!(outcome = outcome.as_str(), "perri queue act answered");
+                }
+                let _ = tx.send(reply);
+            });
+        }
+
+        ClientMsg::PerriQueueHistory {
+            request_id,
+            repo,
+            number,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                use crate::data::perri_curation::handle::QueueOpError;
+                let result = match handle {
+                    None => Err(QueueOpError::PerriOff),
+                    Some(h) => h.history(&repo, number).await,
+                };
+                let reply = match result {
+                    Ok(entries) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries,
+                        outcome: "ok".to_owned(),
+                    },
+                    Err(e) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries: Vec::new(),
+                        outcome: e.code().to_owned(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+
         ClientMsg::AuthoredPrPreviewRequest {
             request_id,
             repo,
@@ -5234,6 +5617,8 @@ fn handle_client_msg(
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -5250,6 +5635,7 @@ fn handle_client_msg(
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::DeviceActStatus { .. } => {
             warn!(?trust, "a device action from a local or routed peer was refused");
@@ -5278,7 +5664,9 @@ fn handle_client_msg(
         | ClientMsg::SetPushPrefs { .. }
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
-        | ClientMsg::PushDetail { .. } => {
+        | ClientMsg::PushDetail { .. }
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. } => {
             debug!(?trust, "push verb ignored on this connection");
         }
 
@@ -5336,6 +5724,118 @@ fn lock_terminals(
     terminals: &Mutex<TerminalManager>,
 ) -> std::sync::MutexGuard<'_, TerminalManager> {
     terminals.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The environment tunnel verbs (see `crate::env_access::broker`). A network
+/// peer never gets here (`refuse_for_network`). The asker's pid comes from the
+/// socket, never from the frame.
+fn handle_env_access_msg(
+    msg: ClientMsg,
+    trust: PeerTrust,
+    cap: Option<&OperatorCap>,
+    peer: Option<&PeerInfo>,
+    conn_key: &str,
+    terminals: &Arc<Mutex<TerminalManager>>,
+    targeted_tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    use crate::env_access::{OpenRequest, TunnelRefusal};
+    let tunnels = lock_terminals(terminals).env_access();
+    let Some(tunnels) = tunnels else {
+        let reply = match msg {
+            ClientMsg::EnvTunnelOpen { .. } | ClientMsg::EnvTunnelClose { .. } => {
+                ServerMsg::EnvTunnelRefused {
+                    code: TunnelRefusal::PolicyAbsent.code().into(),
+                }
+            }
+            ClientMsg::EnvTunnelList => ServerMsg::EnvTunnelList { tunnels: vec![] },
+            _ => return,
+        };
+        let _ = targeted_tx.send(reply);
+        return;
+    };
+    // The verified app's answers, previews and reloads need its cap too.
+    let operator = trust == PeerTrust::OperatorApp && cap.is_some();
+    match msg {
+        ClientMsg::EnvTunnelOpen { tunnel_id } => {
+            let req = OpenRequest {
+                tunnel_id,
+                peer_pid: peer
+                    .and_then(|p| u32::try_from(p.pid).ok())
+                    .filter(|p| *p > 1),
+            };
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                let gone = {
+                    let tx = tx.clone();
+                    async move { tx.closed().await }
+                };
+                let reply = match tunnels.open_until(req, gone).await {
+                    Ok(opened) => ServerMsg::EnvTunnelOpened {
+                        tunnel_id: opened.tunnel_id.clone(),
+                        port: opened.port,
+                        expires_at: opened
+                            .expires_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    },
+                    Err(refusal) => ServerMsg::EnvTunnelRefused {
+                        code: refusal.code().into(),
+                    },
+                };
+                // The asker left while the tunnel opened: nobody holds its port.
+                if let (Err(_), ServerMsg::EnvTunnelOpened { tunnel_id, .. }) =
+                    (tx.send(reply.clone()), &reply)
+                {
+                    let _ = tunnels.close(tunnel_id).await;
+                }
+            });
+        }
+        ClientMsg::EnvTunnelClose { tunnel_id } => {
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                let reply = match tunnels.close(&tunnel_id).await {
+                    Ok(()) => ServerMsg::EnvTunnelList {
+                        tunnels: tunnels.list(),
+                    },
+                    Err(refusal) => ServerMsg::EnvTunnelRefused {
+                        code: refusal.code().into(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+        ClientMsg::EnvTunnelList => {
+            let _ = targeted_tx.send(ServerMsg::EnvTunnelList {
+                tunnels: tunnels.list(),
+            });
+        }
+        ClientMsg::EnvTunnelConfirmAnswer {
+            request_id,
+            approve,
+        } => {
+            if operator && !tunnels.answer(trust, conn_key, &request_id, approve) {
+                debug!(
+                    conn_key,
+                    "env tunnel answer for no pending request: ignored"
+                );
+            }
+        }
+        ClientMsg::EnvPolicyReloadPreview if operator => {
+            if let Some(reply) = tunnels.preview(trust, conn_key) {
+                let _ = targeted_tx.send(reply);
+            }
+        }
+        ClientMsg::EnvPolicyReloadConfirm { preview_id } if operator => {
+            let tx = targeted_tx.clone();
+            let conn_key = conn_key.to_owned();
+            tokio::spawn(async move {
+                if let Some(reply) = tunnels.confirm_reload(trust, &conn_key, &preview_id).await {
+                    let _ = tx.send(reply);
+                }
+            });
+        }
+        // A preview or reload from anyone but the verified app is ignored.
+        _ => {}
+    }
 }
 
 /// A terminal verb from a local peer. Without an [`OperatorCap`] it changes
@@ -6051,6 +6551,77 @@ fn approvals_switch_reply(
     Some(switch.state(Some(request_id.clone()), None))
 }
 
+/// The answer to `DeviceDecisionsGet` / `DeviceDecisionsSet`, or `None` for any
+/// other message: [`approvals_switch_reply`] for the "Decisions from devices"
+/// switch. A change is audited (`device_decisions_switched`), announced to the
+/// operator-app connections that follow the switch, and every active decision is
+/// stamped again and broadcast, so what is said of who may answer follows it.
+#[allow(clippy::too_many_arguments)]
+fn decisions_switch_reply(
+    msg: &ClientMsg,
+    trust: PeerTrust,
+    answer_check: Option<Result<(), String>>,
+    hub: &HubSlot,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    decisions: &Arc<Mutex<DecisionRegistry>>,
+    broadcast_tx: &broadcast::Sender<ServerMsg>,
+    conn_key: &str,
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+) -> Option<ServerMsg> {
+    use super::protocol::DeviceDecisionsError;
+    let (request_id, set) = match msg {
+        ClientMsg::DeviceDecisionsGet { request_id } => (request_id, None),
+        ClientMsg::DeviceDecisionsSet {
+            request_id,
+            enabled,
+            ..
+        } => (request_id, Some(*enabled)),
+        _ => return None,
+    };
+    if trust.is_network() {
+        return None;
+    }
+    let switch = hub.decisions();
+    let verified =
+        trust == PeerTrust::OperatorApp && (set.is_none() || matches!(answer_check, Some(Ok(()))));
+    if !verified {
+        warn!(
+            ?trust,
+            "a decisions switch verb was refused: not the verified operator app"
+        );
+        return Some(switch.state(
+            Some(request_id.clone()),
+            Some(DeviceDecisionsError::NotOperatorApp),
+        ));
+    }
+    let Some(enabled) = set else {
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), None));
+    };
+    let was = switch.enabled();
+    if let Err(e) = switch.set(enabled) {
+        warn!("the decisions switch could not be saved: nothing applied");
+        switch.follow(conn_key, tx);
+        return Some(switch.state(Some(request_id.clone()), Some(e)));
+    }
+    if was != enabled {
+        info!(
+            enabled,
+            "decisions from devices switched by the operator app"
+        );
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_decisions_switched(enabled, "operator_app");
+        }
+        switch.announce();
+        let restamped = decisions.lock().unwrap().restamp_active();
+        for frame in restamped {
+            let _ = broadcast_tx.send(frame);
+        }
+    }
+    switch.follow(conn_key, tx);
+    Some(switch.state(Some(request_id.clone()), None))
+}
+
 /// The answer to `DeviceActivityQuery`, or `None` for any other message (and
 /// for a network peer, which the normal refusal path handles). The verified
 /// operator app whose frame carried the connection's nonce gets this Mac's
@@ -6142,6 +6713,104 @@ fn for_satellite(msg: ServerMsg, trust: PeerTrust, device_id: Option<&str>) -> S
         }
         other => other,
     }
+}
+
+/// Who a connection's frames are written to: the paired device behind it (if
+/// any) and the hub that knows what it holds.
+#[derive(Clone, Copy)]
+struct Viewer<'a> {
+    device: Option<&'a str>,
+    hub: Option<&'a DeviceHub>,
+}
+
+impl<'a> Viewer<'a> {
+    fn of(origin: &'a PeerOrigin, hub: &'a HubSlot) -> Self {
+        Viewer {
+            device: origin.ws_device(),
+            hub: hub.get().map(|h| &**h),
+        }
+    }
+}
+
+/// The facts the host stamped on a `DecisionRequest`, read before the trust gate
+/// clears them (no peer is sent `devices_may_answer`).
+fn decision_facts_of(msg: &ServerMsg) -> Option<super::act::decide::DecisionFacts> {
+    match msg {
+        ServerMsg::DecisionRequest {
+            devices_may_answer,
+            stays_on_host,
+            ..
+        } => Some(super::act::decide::DecisionFacts {
+            may_answer: *devices_may_answer,
+            stays_on_host: *stays_on_host,
+        }),
+        _ => None,
+    }
+}
+
+/// Tell a **paired** device whether it may answer a `DecisionRequest`
+/// (`you_may_answer`): the one rule `device_may_answer_decision` over the host's
+/// facts, whether the device holds Act now, whether the host accepts it (for the
+/// primary's own session: holding Act is accepting; for a personal satellite's:
+/// that host's last acceptance report) and the device's kind. Every other trust
+/// gets neither fact.
+///
+/// A stamp is a hint for the card, made when the frame is written: acceptance
+/// can change while the request is open. A stale `true` only ever ends in a
+/// refusal with its reason when the device answers, never in an action; the
+/// gates are judged again on the answer.
+fn with_you_may_answer(
+    msg: ServerMsg,
+    facts: Option<super::act::decide::DecisionFacts>,
+    trust: PeerTrust,
+    viewer: Viewer<'_>,
+) -> ServerMsg {
+    use super::act::primary::ActHub;
+    let (Some(device_id), Some(hub)) = (viewer.device, viewer.hub) else {
+        return msg;
+    };
+    stamp_you_may_answer(msg, facts, trust, |host, request_id| {
+        let holds_act = hub.act_key(device_id).is_some();
+        let accepted = match host {
+            None => holds_act,
+            // A work host's decision is answerable from here only once its card
+            // was written to this device: the shell alone carries no text.
+            Some(h) if hub.router().host_egress(h) == Some(super::devices::Egress::Work) => {
+                hub.host_accepts_decisions(h, device_id)
+                    && hub.work_card_delivered(h, request_id, device_id)
+            }
+            Some(h) => hub.host_accepts(h, device_id),
+        };
+        hub.device_kind(device_id)
+            .map(|kind| (holds_act, accepted, kind))
+    })
+}
+
+/// [`with_you_may_answer`] once the device's standing is known: `standing` is
+/// asked for the frame's host and request id and answers (holds Act now, host accepts, kind).
+/// Only a `Paired` peer is ever stamped.
+fn stamp_you_may_answer(
+    mut msg: ServerMsg,
+    facts: Option<super::act::decide::DecisionFacts>,
+    trust: PeerTrust,
+    standing: impl FnOnce(Option<&str>, &str) -> Option<(bool, bool, super::devices::DeviceKind)>,
+) -> ServerMsg {
+    let (PeerTrust::Paired, Some(facts)) = (trust, facts) else {
+        return msg;
+    };
+    if let ServerMsg::DecisionRequest {
+        host,
+        request_id,
+        you_may_answer,
+        ..
+    } = &mut msg
+    {
+        *you_may_answer =
+            standing(host.as_deref(), request_id).is_some_and(|(holds, accepted, kind)| {
+                super::act::decide::device_may_answer_decision(facts, holds, accepted, kind)
+            });
+    }
+    msg
 }
 
 /// What a `Paired` or `Tcp` peer's connection is written of a `DecisionRequest`:
@@ -6853,8 +7522,123 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
             source: None,
             message: Some(format!("{}: {}", refusal.code, refusal.message)),
         },
+        ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. } => {
+            perri_queue_refusal(msg, &refusal.code)
+        }
         _ => ServerMsg::Error {
             message: format!("{}: {}", refusal.code, refusal.message),
+        },
+    }
+}
+
+/// The refusal frame for a Perri queue verb: a code, nothing else.
+fn perri_queue_refusal(msg: &ClientMsg, code: &str) -> ServerMsg {
+    match msg {
+        ClientMsg::PerriQueueHistory { request_id, .. } => ServerMsg::PerriQueueHistoryResp {
+            request_id: request_id.clone(),
+            entries: Vec::new(),
+            outcome: code.to_owned(),
+        },
+        ClientMsg::PerriQueueAct { request_id, .. } => ServerMsg::PerriQueueActResult {
+            request_id: request_id.clone(),
+            outcome: code.to_owned(),
+            revision: None,
+            group: None,
+        },
+        _ => ServerMsg::Error {
+            message: code.to_owned(),
+        },
+    }
+}
+
+/// The op a `PerriQueueAct` names.  An argument the verb does not take, or a
+/// verb this daemon does not know, is `invalid_args`; the values are checked
+/// when the op is applied.
+#[allow(clippy::too_many_arguments)]
+fn perri_queue_op(
+    verb: crate::ipc::protocol::PerriQueueVerb,
+    repo: String,
+    number: u64,
+    reason: Option<String>,
+    deferred_to: Option<String>,
+    until: Option<String>,
+    resurface_on_new_head: Option<bool>,
+    until_head_changes: Option<bool>,
+) -> Result<
+    crate::data::perri_curation::handle::QueueOp,
+    crate::data::perri_curation::handle::QueueOpError,
+> {
+    use crate::data::perri_curation::{handle::QueueOp, validate};
+    use crate::ipc::protocol::PerriQueueVerb;
+    let given: Vec<&str> = [
+        ("reason", reason.is_some()),
+        ("deferred_to", deferred_to.is_some()),
+        ("until", until.is_some()),
+        ("resurface_on_new_head", resurface_on_new_head.is_some()),
+        ("until_head_changes", until_head_changes.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(name, _)| name)
+    .collect();
+    let allowed: &[&str] = match verb {
+        PerriQueueVerb::Defer => &["reason", "deferred_to", "until", "resurface_on_new_head"],
+        PerriQueueVerb::Ignore => &["reason", "until", "until_head_changes"],
+        PerriQueueVerb::Hold => &["reason", "until"],
+        PerriQueueVerb::Unhide => &[],
+        PerriQueueVerb::Unknown => {
+            return Err(crate::data::perri_curation::handle::QueueOpError::InvalidArgs("op"))
+        }
+    };
+    validate::known_arguments(&given, allowed)?;
+    let reason = reason.unwrap_or_default();
+    Ok(match verb {
+        PerriQueueVerb::Defer => QueueOp::Defer {
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+        },
+        PerriQueueVerb::Ignore => QueueOp::Ignore {
+            repo,
+            number,
+            reason,
+            until,
+            until_head_changes,
+        },
+        PerriQueueVerb::Hold => QueueOp::Hold {
+            repo,
+            number,
+            reason,
+            until,
+        },
+        PerriQueueVerb::Unhide | PerriQueueVerb::Unknown => QueueOp::Unhide { repo, number },
+    })
+}
+
+/// The answer to a `PerriQueueAct`: `ok` with the revision and group, or the
+/// refusal's code.
+fn perri_queue_act_result(
+    request_id: String,
+    result: Result<
+        crate::data::perri_curation::handle::Applied,
+        crate::data::perri_curation::handle::QueueOpError,
+    >,
+) -> ServerMsg {
+    match result {
+        Ok(applied) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: "ok".to_owned(),
+            revision: Some(applied.revision),
+            group: Some(applied.row_group),
+        },
+        Err(e) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: e.code().to_owned(),
+            revision: None,
+            group: None,
         },
     }
 }
@@ -6891,6 +7675,9 @@ fn retain_key(msg: &ServerMsg) -> Option<String> {
     match msg {
         ServerMsg::Hosts { .. } => Some("hosts".to_string()),
         ServerMsg::FredState { .. } => Some("fred".to_string()),
+        // The latest Slack state is replayed to a late local subscriber; the
+        // targeted conversation and result frames are never retained.
+        ServerMsg::SlackState { .. } => Some("fred:slack".to_string()),
         ServerMsg::TeriState { .. } => Some("teri".to_string()),
         ServerMsg::WorkSourceStatus { status } => {
             Some(format!("status:{}", status.source.as_str()))
@@ -6997,6 +7784,12 @@ pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
 /// Retained frames kept for one satellite.
 const MAX_RETAINED_PER_HOST: usize = 512;
 
+/// Least time between two `republish` bumps from [`retain_broadcasts`]. Each
+/// bump makes every poller re-send its frames, so one per lag would feed the
+/// very overload that caused the lag. Two seconds lets a burst drain, and is the
+/// longest a cleared cache waits for its refill.
+const REPUBLISH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Remember the latest retained frame per key until the broadcast channel closes.
 ///
 /// If this task falls behind the channel it cannot know which retained frames
@@ -7009,22 +7802,42 @@ const MAX_RETAINED_PER_HOST: usize = 512;
 /// own the retained `fred`/`teri` frames (poked through `republish`).
 /// Lag-triggered refreshes are coalesced: at most one runs at a time, and a
 /// burst of lags during it costs one more run, not one per lag.
+///
+/// So are the `republish` bumps: the first lag bumps at once, and lags within
+/// [`REPUBLISH_MIN_GAP`] of the last bump share one more when the gap ends, so
+/// the cache is always refilled after the last lag. The clear never waits.
 async fn retain_broadcasts(
     mut rx: broadcast::Receiver<ServerMsg>,
     cache: RetainedCache,
     republish: tokio::sync::watch::Sender<u64>,
 ) {
     let resync = Arc::new(Mutex::new(Resync::Idle));
+    let bump = || republish.send_modify(|generation| *generation = generation.wrapping_add(1));
+    // The end of the gap after the last bump, and whether a bump waits for it.
+    let mut gap_ends = tokio::time::Instant::now();
+    let mut pending = false;
     loop {
-        match rx.recv().await {
-            Ok(msg) => apply_retention(&mut cache.lock().unwrap(), msg),
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!("retained-message cache lagged {n} broadcast messages; clearing it and refreshing the sources");
-                cache.lock().unwrap().clear();
-                republish.send_modify(|generation| *generation = generation.wrapping_add(1));
-                request_work_resync(&resync);
+        tokio::select! {
+            received = rx.recv() => match received {
+                Ok(msg) => apply_retention(&mut cache.lock().unwrap(), msg),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("retained-message cache lagged {n} broadcast messages; clearing it and refreshing the sources");
+                    cache.lock().unwrap().clear();
+                    let now = tokio::time::Instant::now();
+                    pending = now < gap_ends;
+                    if !pending {
+                        bump();
+                        gap_ends = now + REPUBLISH_MIN_GAP;
+                    }
+                    request_work_resync(&resync);
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tokio::time::sleep_until(gap_ends), if pending => {
+                bump();
+                pending = false;
+                gap_ends = tokio::time::Instant::now() + REPUBLISH_MIN_GAP;
             }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -7164,6 +7977,8 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         // Which sessions wait for a Claude sign-in: every local subscriber, whatever
         // its topics (like `Error`). A network peer never gets it (`LocalOnly`).
         ServerMsg::ClaudeLoginState { .. } => true,
+        // Sent to the operator app's connection directly, never broadcast.
+        ServerMsg::SessionAutostartState { .. } => false,
         // The keep-awake state: every local subscriber (a network peer never gets it).
         ServerMsg::KeepAwakeState { .. } => true,
         // Sent to `devices` followers directly, never broadcast.
@@ -7197,6 +8012,7 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::DeviceActAudit { .. }
         | ServerMsg::DeviceActivity { .. }
         | ServerMsg::DeviceApprovalsState { .. }
+        | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
         | ServerMsg::PairRefused { .. }
@@ -7223,7 +8039,9 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         | ServerMsg::TeriPicks { .. } => subscribed(topics, Topic::Work),
         ServerMsg::FocusRegistryUpdated { .. } => subscribed(topics, Topic::Focuses),
         ServerMsg::PerriState { .. } => subscribed(topics, Topic::Perri),
-        ServerMsg::FredState { .. } => subscribed(topics, Topic::Fred),
+        ServerMsg::FredState { .. } | ServerMsg::SlackState { .. } => {
+            subscribed(topics, Topic::Fred)
+        }
         // Agent-authored pane layout broadcasts (Phase 1). `Notification`
         // (W5 — current-pr-collision) reuses this topic rather than adding
         // a new one, deliberately: every client that already renders
@@ -7261,7 +8079,15 @@ pub(super) fn message_matches_topics(msg: &ServerMsg, topics: &[Topic]) -> bool 
         // each goes to chosen connections only, never to everyone.
         ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
-        | ServerMsg::RemoteShellResolved { .. } => false,
+        | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. } => false,
         // This variant is TUI-internal; the daemon never produces it and should
         // never forward it even if it somehow appears.
         ServerMsg::DaemonReconnected => false,
@@ -7500,7 +8326,40 @@ mod tests {
             operator_presence: Some(crate::push::wire::Presence::Away),
             repo: Some("admin-portal".into()),
             repo_owner: Some("Carefeed".into()),
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
+    }
+
+    #[test]
+    fn you_may_answer_is_stamped_for_a_paired_peer_and_no_other_trust() {
+        use crate::ipc::act::decide::DecisionFacts;
+        use crate::ipc::devices::DeviceKind;
+        let open = Some(DecisionFacts {
+            may_answer: true,
+            stays_on_host: None,
+        });
+        let yes = |_: Option<&str>, _: &str| Some((true, true, DeviceKind::Iphone));
+        let stamped = |trust, facts| match stamp_you_may_answer(
+            decision_with_push_facts(),
+            facts,
+            trust,
+            yes,
+        ) {
+            ServerMsg::DecisionRequest { you_may_answer, .. } => you_may_answer,
+            other => panic!("{other:?}"),
+        };
+        assert!(stamped(PeerTrust::Paired, open));
+        for trust in [
+            PeerTrust::Tcp,
+            PeerTrust::Routed,
+            PeerTrust::OperatorApp,
+            PeerTrust::LocalOther,
+        ] {
+            assert!(!stamped(trust, open), "{trust:?}");
+        }
+        assert!(!stamped(PeerTrust::Paired, None), "no facts, no stamp");
     }
 
     #[test]
@@ -7869,6 +8728,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
     }
 
@@ -7906,6 +8768,7 @@ mod tests {
             resolution: crate::ipc::protocol::DecisionResolution::Answered,
             choice_id: Some("approve".into()),
             host: None,
+            by_device: None,
         }
     }
 
@@ -8653,6 +9516,8 @@ mod satellite_retention_tests {
                 jira_site: None,
                 host: Some("kobe".into()),
                 queue_unfetched: false,
+                queue_hidden: vec![],
+                curation: None,
             },
         );
         apply_retention(&mut cache, jobs("kobe"));
@@ -8866,5 +9731,450 @@ mod forwarder_tests {
     #[tokio::test]
     async fn a_local_client_with_a_full_queue_is_told_the_same_and_not_closed() {
         the_gap_for_lost_frames_reaches_the_slow_client(true).await;
+    }
+}
+
+/// The satellite's answer to a decision is judged by the decision gate once
+/// more under the registry's own lock, just before it applies (D4): the gate
+/// the executor looked at may have closed since.
+#[cfg(test)]
+mod decide_gate_tests {
+    use super::*;
+    use crate::ipc::act::decide::{decision_card_digest, DeviceDecide, DeviceDecideResult};
+    use crate::ipc::protocol::{DecisionChoice, DeviceDecisionAnswer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const TAG: &str = "cody-a";
+
+    fn choices() -> Vec<DecisionChoice> {
+        ["yes", "no"]
+            .into_iter()
+            .map(|id| DecisionChoice {
+                id: id.into(),
+                label: format!("Label {id}"),
+                detail: None,
+                is_default: false,
+            })
+            .collect()
+    }
+
+    struct Open {
+        dispatch: LocalDispatch,
+        request_id: String,
+        digest: String,
+        rx: tokio::sync::oneshot::Receiver<crate::ipc::decisions::DecisionOutcome>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn open_decision() -> Open {
+        let dir = tempfile::tempdir().unwrap();
+        let dispatch = LocalDispatch::for_test(
+            Arc::new(Mutex::new(SessionManager::with_store_path(
+                dir.path().join("ids.json"),
+            ))),
+            dir.path().join("perri"),
+        );
+        let (request_id, rx, shown) = dispatch.decisions.lock().unwrap().submit(
+            TAG.into(),
+            "Ship it?".into(),
+            None,
+            choices(),
+            None,
+        );
+        assert!(shown.is_some());
+        let digest = decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+        Open {
+            dispatch,
+            request_id,
+            digest,
+            rx,
+            _dir: dir,
+        }
+    }
+
+    impl Open {
+        fn decide(&self, tag: &str) -> DeviceDecideResult {
+            self.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag,
+                    request_id: &self.request_id,
+                    card_digest: &self.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
+                },
+                &|| true,
+            )
+        }
+
+        fn is_open(&mut self) -> bool {
+            matches!(
+                self.rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        }
+    }
+
+    #[test]
+    fn an_answer_is_applied_while_the_installed_gate_is_open_and_is_focus_closed_after_it_closes() {
+        let mut open = open_decision();
+        let gate_open = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&gate_open);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| flag.load(Ordering::SeqCst)));
+
+        // The executor's own gate was open a moment ago; now it is closed.
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open(), "the request stays open");
+
+        gate_open.store(true, Ordering::SeqCst);
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert!(!open.is_open());
+    }
+
+    #[test]
+    fn an_answer_from_a_device_no_longer_accepted_is_not_applied() {
+        let mut open = open_decision();
+        open.dispatch.install_decision_gate(Arc::new(|_| true));
+        let req = |open: &Open, accepted: bool| {
+            open.dispatch.decide_from_device(
+                &DeviceDecide {
+                    tag: TAG,
+                    request_id: &open.request_id,
+                    card_digest: &open.digest,
+                    answer: &DeviceDecisionAnswer::Choice {
+                        choice_id: "yes".into(),
+                    },
+                    signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                    device_name: "Sample iPhone",
+                },
+                &|| accepted,
+            )
+        };
+        // Withdrawn between the executor's look and the apply: refused, open.
+        assert_eq!(req(&open, false), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+        assert_eq!(req(&open, true), DeviceDecideResult::Applied);
+    }
+
+    #[test]
+    fn an_answer_is_never_applied_where_no_gate_was_installed() {
+        let mut open = open_decision();
+        assert_eq!(open.decide(TAG), DeviceDecideResult::FocusClosed);
+        assert!(open.is_open());
+    }
+
+    #[test]
+    fn the_gate_is_asked_for_the_decisions_own_focus() {
+        let open = open_decision();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        open.dispatch.install_decision_gate(Arc::new(move |tag| {
+            log.lock().unwrap().push(tag.to_string());
+            true
+        }));
+        assert_eq!(open.decide(TAG), DeviceDecideResult::Applied);
+        assert_eq!(*asked.lock().unwrap(), vec![TAG.to_string()]);
+    }
+
+    /// The registry's lock is taken, then the gate runs (which may take other
+    /// locks); neither a decide racing the gate's own state changing nor a new
+    /// request being raised under the same registry can deadlock.
+    #[test]
+    fn a_decide_racing_the_gate_changing_and_new_requests_never_deadlocks() {
+        let open = open_decision();
+        let gate_state = Arc::new(Mutex::new(true));
+        let g = Arc::clone(&gate_state);
+        open.dispatch
+            .install_decision_gate(Arc::new(move |_| *g.lock().unwrap()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let flipper = {
+            let (g, stop, done) = (Arc::clone(&gate_state), Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut on = g.lock().unwrap();
+                    *on = !*on;
+                }
+                let _ = done.send(());
+            })
+        };
+        let raiser = {
+            let d = open.dispatch.clone();
+            let (stop, done) = (Arc::clone(&stop), done_tx.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut r = d.decisions.lock().unwrap();
+                    let _ = r.submit("cody-z".into(), "x".into(), None, choices(), None);
+                    r.cancel_tag("cody-z");
+                }
+                let _ = done.send(());
+            })
+        };
+        let decider = {
+            let d = open.dispatch.clone();
+            let done = done_tx.clone();
+            std::thread::spawn(move || {
+                d.decisions.lock().unwrap().cancel_tag(TAG);
+                for _ in 0..2_000 {
+                    // A fresh request each round, answered with a valid choice:
+                    // the gate is asked under the registry's lock whenever the
+                    // other checks pass.
+                    let (request_id, _rx, _shown) = d.decisions.lock().unwrap().submit(
+                        TAG.into(),
+                        "Ship it?".into(),
+                        None,
+                        choices(),
+                        None,
+                    );
+                    let digest =
+                        decision_card_digest(&request_id, None, "Ship it?", None, &choices());
+                    let got = d.decide_from_device(
+                        &DeviceDecide {
+                            tag: TAG,
+                            request_id: &request_id,
+                            card_digest: &digest,
+                            answer: &DeviceDecisionAnswer::Choice {
+                                choice_id: "yes".into(),
+                            },
+                            signed_at_ms: chrono::Utc::now().timestamp_millis() as u64,
+                            device_name: "Sample iPhone",
+                        },
+                        &|| true,
+                    );
+                    assert!(
+                        matches!(
+                            got,
+                            DeviceDecideResult::Applied | DeviceDecideResult::FocusClosed
+                        ),
+                        "{got:?}"
+                    );
+                    d.decisions.lock().unwrap().cancel_tag(TAG);
+                }
+                let _ = done.send(());
+            })
+        };
+        // The decider finishes its rounds; the others then stop. A deadlock is
+        // a failure here, not a hang.
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .is_ok(),
+            "a decide, the gate changing and a new request deadlocked"
+        );
+        stop.store(true, Ordering::SeqCst);
+        for t in [flipper, raiser, decider] {
+            t.join().unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod retain_republish_tests {
+    //! `retain_broadcasts` on its own: a lag clears the cache at once, but the
+    //! `republish` bump that refills it is rate limited, and the last lag is
+    //! always followed by a bump.
+    use super::*;
+    use std::time::Duration;
+
+    struct Rig {
+        tx: broadcast::Sender<ServerMsg>,
+        cache: RetainedCache,
+        generation: tokio::sync::watch::Receiver<u64>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Rig {
+        fn start() -> Rig {
+            let (tx, rx) = broadcast::channel::<ServerMsg>(2);
+            let cache: RetainedCache = Arc::new(Mutex::new(BTreeMap::new()));
+            let (republish, generation) = tokio::sync::watch::channel(0u64);
+            let task = tokio::spawn(retain_broadcasts(rx, Arc::clone(&cache), republish));
+            Rig {
+                tx,
+                cache,
+                generation,
+                task,
+            }
+        }
+
+        fn generation(&self) -> u64 {
+            *self.generation.borrow()
+        }
+
+        /// Make the task lag once and wait until it has handled that lag. The
+        /// probe is an entry only a clear removes.
+        async fn lag(&self) {
+            self.cache
+                .lock()
+                .unwrap()
+                .insert("probe".to_owned(), ServerMsg::Pong);
+            for _ in 0..3 {
+                let _ = self.tx.send(ServerMsg::Pong);
+            }
+            for _ in 0..100 {
+                if self.cache.lock().unwrap().is_empty() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("the lag was not handled: the cache was not cleared");
+        }
+
+        /// Move the clock on and let the task act on it.
+        async fn pass(&self, d: Duration) {
+            tokio::time::advance(d).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fifty_lags_in_a_second_bump_republish_at_most_twice_and_once_more_after_the_last() {
+        let rig = Rig::start();
+        for _ in 0..50 {
+            rig.lag().await;
+            assert!(
+                rig.generation() <= 2,
+                "republish was bumped {} times within the gap",
+                rig.generation()
+            );
+            rig.pass(Duration::from_millis(20)).await;
+        }
+        let at_the_last_lag = rig.generation();
+
+        rig.pass(REPUBLISH_MIN_GAP + Duration::from_secs(1)).await;
+        assert_eq!(
+            rig.generation(),
+            at_the_last_lag + 1,
+            "exactly one trailing bump follows the last lag"
+        );
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(
+            rig.generation(),
+            at_the_last_lag + 1,
+            "nothing is bumped once the trailing bump is done"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_lag_bumps_republish_at_once_and_no_bump_follows() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1, "the first lag bumps without waiting");
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 1, "no trailing bump after a lone lag");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cache_is_cleared_at_once_on_a_lag_whose_bump_is_held_back() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1);
+
+        // `lag` returns only once the cache is empty.
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        assert!(rig.cache.lock().unwrap().is_empty());
+        assert_eq!(
+            rig.generation(),
+            1,
+            "the second lag came inside the gap, so its bump waits"
+        );
+
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(rig.generation(), 2, "and arrives when the gap ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_after_a_quiet_gap_bumps_at_once_again() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1);
+
+        rig.pass(REPUBLISH_MIN_GAP + Duration::from_secs(1)).await;
+        rig.lag().await;
+        assert_eq!(
+            rig.generation(),
+            2,
+            "more than the gap since the last bump: no waiting"
+        );
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 2, "and no trailing bump follows");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_shortly_after_the_trailing_bump_is_held_back_too() {
+        let rig = Rig::start();
+        rig.lag().await;
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(rig.generation(), 2, "the trailing bump has fired");
+
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        assert_eq!(
+            rig.generation(),
+            2,
+            "the trailing bump started a new gap, so this lag waits"
+        );
+
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(
+            rig.generation(),
+            3,
+            "and its bump arrives when that gap ends"
+        );
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fred_state_sent_once_and_not_repeated_stays_replayable_to_a_later_client() {
+        use crate::data::fred_mailbox::MailboxSnapshot;
+        let rig = Rig::start();
+        let _ = rig.tx.send(ServerMsg::FredState {
+            mailbox: MailboxSnapshot {
+                unread_count: 7,
+                ..Default::default()
+            },
+            calendar: Default::default(),
+            needs_you: None,
+            sources: Vec::new(),
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Other traffic follows; the fred_state is not sent again.
+        for _ in 0..5 {
+            let _ = rig.tx.send(ServerMsg::Pong);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        rig.pass(Duration::from_secs(600)).await;
+
+        let replayed = retained_matching(&rig.cache, &[Topic::Fred], None);
+        assert!(
+            matches!(
+                replayed.as_slice(),
+                [ServerMsg::FredState { mailbox, .. }] if mailbox.unread_count == 7
+            ),
+            "a client subscribing now should be replayed the one fred_state, got {replayed:?}"
+        );
     }
 }

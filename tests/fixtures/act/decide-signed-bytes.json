@@ -1,0 +1,15 @@
+{
+  "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+  "answer": "choice:yes",
+  "body": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11\ntoh7hc_iOZEiQpF9fJFO4Via7yJalIouSnVXPUGSb9E\nchoice:yes",
+  "body_sha256": "Z_m24PsoFpbYi-Tkz0HEteN_80WaCSVWvwll5jB_y-4",
+  "bytes_b64": "bm9zdHJvbW8tYWN0LzEKZGVjaWRlCmRldi1nb2xkZW4Kc3R1ZGlvCmNvZHktMQo2ZjFjMmEzZS04YjRkLTRlNWYtOWE2Yi03YzhkOWUwZjFhMmIKMTczMzQwMDAwMTAwMApaX20yNFBzb0ZwYllpLVRrejBIRXRlTl84MFdhQ1NWV3Z3bGw1akJfeS00",
+  "card_digest": "toh7hc_iOZEiQpF9fJFO4Via7yJalIouSnVXPUGSb9E",
+  "created_at_ms": 1733400001000,
+  "device_id": "dev-golden",
+  "dismiss_body": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11\ntoh7hc_iOZEiQpF9fJFO4Via7yJalIouSnVXPUGSb9E\ndismiss",
+  "host": "studio",
+  "kind": "decide",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+  "tag": "cody-1"
+}

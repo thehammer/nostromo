@@ -1081,6 +1081,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Teri/Fred/work data itself.
         ServerMsg::TeriState { .. }
         | ServerMsg::FredState { .. }
+        // Slack's state, a conversation's messages and a verb's result: his
+        // Slack stays on the Mac that holds the sign-in.
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
         | ServerMsg::TeriPicks { .. }
@@ -1139,8 +1144,14 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // first). It moves only on the routed-attach reply path to the one
         // device that asked, which makes its own Act checks.
         ServerMsg::SessionApprovalCard { tag, .. } => ServerClass::ActCard(tag),
+        // A work satellite's decision in full: the same class, the same
+        // answer (`may_receive` is false for every trust). It moves only as a
+        // targeted write to one paired Act device, after the primary's checks.
+        ServerMsg::DeviceDecisionCard { tag, .. } => ServerClass::ActCard(tag),
         // The Mac's "Approvals from devices" switch: the operator app's alone.
-        ServerMsg::DeviceApprovalsState { .. } => ServerClass::LocalOnly,
+        ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
+            ServerClass::LocalOnly
+        }
         // How many permission requests a focus has held for a human: the count
         // and nothing else. A network peer gets it for a non-sensitive focus only.
         ServerMsg::ApprovalPending { tag, .. } => ServerClass::Focus(tag),
@@ -1165,6 +1176,9 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // Which sessions wait for a Claude sign-in: names tags and the claude
         // path; no content. A network peer has no use for it yet.
         ServerMsg::ClaudeLoginState { .. } => ServerClass::LocalOnly,
+        // Which focuses the daemon keeps a session for: tags, outcomes, times.
+        // For the verified operator app only.
+        ServerMsg::SessionAutostartState { .. } => ServerClass::LocalOnly,
         // The answer to a document action: a reason in plain English and maybe a
         // file URL on this machine. A network peer can never send the action.
         ServerMsg::PaneActionResult { .. } => ServerClass::LocalOnly,
@@ -1187,6 +1201,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::AuthoredPrLinkResult { .. }
         | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. } => ServerClass::LocalOnly,
+        // The Perri queue's manual-state answers (a reason, a person's name,
+        // who set it): the verified app asked; local peers only.
+        ServerMsg::PerriQueueActResult { .. } | ServerMsg::PerriQueueHistoryResp { .. } => {
+            ServerClass::LocalOnly
+        }
         // A session's queued messages (their text), the answer to a take-back
         // and what Stop dropped: the operator's own, never a network peer's.
         ServerMsg::SessionQueue { .. }
@@ -1260,7 +1279,15 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // the agent's stated reason. Local clients only.
         ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellConfirmRequest { .. }
-        | ServerMsg::RemoteShellResolved { .. } => ServerClass::LocalOnly,
+        | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. } => ServerClass::LocalOnly,
 
         ServerMsg::Activity(event) => ServerClass::Activity(event.focus_tag.as_deref()),
 
@@ -1314,6 +1341,10 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::PushWaiting { .. }
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_) => ServerClass::Open,
+
+        // The operator's push read-out and test result: written only to the
+        // local connection that asked; never to a network or paired peer.
+        ServerMsg::PushAdmin { .. } | ServerMsg::PushAdminTestResult { .. } => ServerClass::Admin,
 
         // Act tier replies: written only to the one paired device they are about
         // (never broadcast), and carrying its own tier, key id, accepting host
@@ -1435,6 +1466,9 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             result: AuthoredPrResult::Err(e),
             ..
         } => is_secure_refusal(&e.code),
+        // The manual-state verbs' refusals: a code, no text.
+        ServerMsg::PerriQueueActResult { outcome, .. }
+        | ServerMsg::PerriQueueHistoryResp { outcome, .. } => is_secure_refusal(outcome),
         ServerMsg::Error { message } => message.starts_with("requires_secure_connection"),
         ServerMsg::ModelRequestResult {
             code: Some(code), ..
@@ -1475,6 +1509,16 @@ pub fn may_receive(trust: PeerTrust, msg: &ServerMsg, tags: &SensitiveTags) -> b
     // A card is withheld from every trust, local included: it has exactly one
     // way out, the router's targeted reply to the device that asked.
     if matches!(classify_server_msg(msg), ServerClass::ActCard(_)) {
+        return false;
+    }
+    // Slack's state and conversations go to the installed, pinned Mac app and to
+    // no other process, local or not (a `slack_result` refusal still reaches
+    // whoever asked, so a local client learns it is not the operator app).
+    if matches!(
+        msg,
+        ServerMsg::SlackState { .. } | ServerMsg::SlackConversation { .. }
+    ) && trust != PeerTrust::OperatorApp
+    {
         return false;
     }
     if !trust.is_network() || is_refusal(msg) {
@@ -1530,13 +1574,70 @@ pub fn outbound(trust: PeerTrust, msg: ServerMsg, tags: &SensitiveTags) -> Optio
         // text, redacted and capped by the one trimming both paths use.
         PeerTrust::Paired => super::chat_safe::for_device(redact_for_network_as(trust, msg, tags)),
         _ if trust.is_network() => redact_for_network_as(trust, msg, tags),
-        _ => without_push_facts(msg),
+        PeerTrust::OperatorApp => without_push_facts(msg),
+        // Another local process is not the operator's app: it is not told the
+        // folders and switches the daemon's auto-start runs on.
+        _ => without_slack_rows(without_run_facts(without_push_facts(msg))),
     })
+}
+
+/// A `fred_state` without its Slack rows (and every other frame as it is).
+/// Slack rows carry message text and sender names, which only the verified Mac
+/// app is sent (like `slack_state`); another local process keeps the mail and
+/// calendar rows and the counts. Mail rows are not touched here.
+pub fn without_slack_rows(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::FredState {
+            mailbox,
+            calendar,
+            needs_you: Some(mut needs_you),
+            sources,
+        } => {
+            needs_you
+                .rows
+                .retain(|r| r.source != crate::data::fred_needs_you::FredSourceKind::Slack);
+            ServerMsg::FredState {
+                mailbox,
+                calendar,
+                needs_you: Some(needs_you),
+                sources,
+            }
+        }
+        other => other,
+    }
+}
+
+/// A focus list frame without `cwd` and `keep_running` (the operator's app's
+/// run facts, `docs/session-autostart.md`). Every other frame is returned as it
+/// is.
+pub fn without_run_facts(msg: ServerMsg) -> ServerMsg {
+    fn strip(metas: &mut [FocusMeta]) {
+        for m in metas {
+            m.cwd = None;
+            m.keep_running = None;
+        }
+    }
+    match msg {
+        ServerMsg::FocusListResp { mut focuses, host } => {
+            strip(&mut focuses);
+            ServerMsg::FocusListResp { focuses, host }
+        }
+        ServerMsg::FocusRegistryUpdated { mut focuses, host } => {
+            strip(&mut focuses);
+            ServerMsg::FocusRegistryUpdated { focuses, host }
+        }
+        ServerMsg::FocusCreated { mut meta, host } => {
+            strip(std::slice::from_mut(&mut meta));
+            ServerMsg::FocusCreated { meta, host }
+        }
+        other => other,
+    }
 }
 
 /// An `approval_pending` without the four facts a personal satellite stamps for
 /// the primary's push engine (device approvals slice 2): rebuilt with them
-/// `false`/`None`. Every other frame is returned as it is. Only the in-process
+/// `false`/`None`; a `decision_request` without `devices_may_answer` and
+/// `you_may_answer`. Every other frame is returned as it is. Only the in-process
 /// push engine, which reads the broadcast channel, ever sees the facts.
 pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
     match msg {
@@ -1550,6 +1651,40 @@ pub fn without_push_facts(msg: ServerMsg) -> ServerMsg {
             agent_class: None,
             repo: None,
             repo_owner: None,
+        },
+        // A decision's host-side facts: only the in-process push engine and the
+        // primary's own routing read them, never a peer.
+        ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            stays_on_host,
+            ..
+        } => ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            devices_may_answer: false,
+            stays_on_host,
+            you_may_answer: false,
         },
         other => other,
     }
@@ -1591,6 +1726,22 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
             // Its own token, over TLS (judged by `DeviceHub::dispatch`).
             | ClientMsg::DeviceRotateToken { .. }
     )
+}
+
+/// May a peer of this trust defer, ignore, hold or unhide a PR in the Perri
+/// queue, or read a PR's manual-state history (`PerriQueueAct`,
+/// `PerriQueueHistory`)?  The verified Mac app only: it is recorded as the
+/// operator on this Mac.  A paired device gets its own path later (the device
+/// Act), never this one.  Exhaustive, so a new trust kind is decided here.
+pub fn perri_queue_verb_allowed(trust: PeerTrust) -> bool {
+    match trust {
+        PeerTrust::OperatorApp => true,
+        PeerTrust::LocalOther
+        | PeerTrust::Tcp
+        | PeerTrust::Paired
+        | PeerTrust::Satellite { .. }
+        | PeerTrust::Routed => false,
+    }
 }
 
 /// What a network (TCP) peer may do with a client-to-daemon message.
@@ -1714,6 +1865,11 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        // Slack: the operator app's alone (the daemon checks the trust again).
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::SessionModelSet { .. }
         | ClientMsg::ModelDefaultSet { .. }
@@ -1752,6 +1908,12 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::RemoteShellTargetsRequest
         | ClientMsg::RemoteShellOpen { .. }
         | ClientMsg::RemoteShellAnswer { .. }
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }
         // Agent follow: invite, stop, resume. A network peer does none of them.
         | ClientMsg::TerminalFollowInvite { .. }
         | ClientMsg::TerminalFollowInviteStagingOnly { .. }
@@ -1792,6 +1954,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Merging a PR, irreversibly, with the operator's GitHub token: the
         // verified app only.
         | ClientMsg::AuthoredPrMerge { .. }
+        // Hiding a PR from the operator's queue, and reading who did: the
+        // verified app only (`perri_queue_verb_allowed`).
+        | ClientMsg::PerriQueueAct { .. }
+        | ClientMsg::PerriQueueHistory { .. }
         // Pairing verbs are accepted only on a token-less pairing socket (ws.rs
         // checks before dispatch); `DeviceUnpairSelf` and `DeviceRotateToken`
         // are allowed to a `Paired` peer (and the latter to a satellite, over
@@ -1832,6 +1998,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // An Allow once / Deny of a held tool-permission prompt is a signed
         // action too: checked on the primary, then by the satellite.
         | ClientMsg::DeviceActApprove { .. }
+        // A device's answer to an open decision: signed, checked on the primary
+        // and again by the satellite.
+        | ClientMsg::DeviceActDecide { .. }
         // A phone's signed request for a watch pairing code: the same hook, for
         // a `Paired` peer that holds Act only.
         | ClientMsg::DeviceActPairWatch { .. }
@@ -1840,6 +2009,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // The "Approvals from devices" switch: the same.
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        // The "Decisions from devices" switch: the same.
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         // Device sharing: the operator app's alone; no network peer may ask or change it.
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
@@ -1856,6 +2028,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
         | ClientMsg::PushDetail { .. }
+        // The operator's `push status` / `push test`: a shell on the primary's.
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. }
         | ClientMsg::OperatorPresence { .. }
         // A paired device's report of what it drew (A2UI Observe), handled by
         // `drawn_reports::dispatch` for `(Paired, Some(device_id))` only; the
@@ -1933,10 +2108,13 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceActStatus { .. }
         | ClientMsg::DeviceActAnswer { .. }
         | ClientMsg::DeviceActApprove { .. }
+        | ClientMsg::DeviceActDecide { .. }
         | ClientMsg::DeviceActPairWatch { .. }
         | ClientMsg::FocusDeviceSendSet { .. }
         | ClientMsg::DeviceApprovalsSet { .. }
         | ClientMsg::DeviceApprovalsGet { .. }
+        | ClientMsg::DeviceDecisionsSet { .. }
+        | ClientMsg::DeviceDecisionsGet { .. }
         | ClientMsg::DeviceSharingGet { .. }
         | ClientMsg::DeviceSharingSet { .. }
         | ClientMsg::SessionSharingSet { .. }
@@ -1946,6 +2124,8 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::PushSentLog
         | ClientMsg::PushWaiting
         | ClientMsg::PushDetail { .. }
+        | ClientMsg::PushAdminStatus { .. }
+        | ClientMsg::PushAdminTest { .. }
         | ClientMsg::OperatorPresence { .. }
         | ClientMsg::Hello { .. }
         | ClientMsg::Subscribe { .. }
@@ -1980,6 +2160,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::WorkSendPreviewRequest { .. }
         | ClientMsg::WorkSend { .. }
         | ClientMsg::FredSeed { .. }
+        | ClientMsg::SlackConversationRequest { .. }
+        | ClientMsg::SlackMarkRead { .. }
+        | ClientMsg::SlackSignIn { .. }
+        | ClientMsg::SlackSignOut { .. }
         | ClientMsg::ModelCatalogRequest {}
         | ClientMsg::ModelCatalogRefresh {}
         | ClientMsg::ModelDefaultsRequest {}
@@ -1999,6 +2183,12 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::RemoteShellTargetsRequest
         | ClientMsg::RemoteShellOpen { .. }
         | ClientMsg::RemoteShellAnswer { .. }
+        | ClientMsg::EnvTunnelConfirmAnswer { .. }
+        | ClientMsg::EnvTunnelOpen { .. }
+        | ClientMsg::EnvTunnelClose { .. }
+        | ClientMsg::EnvTunnelList
+        | ClientMsg::EnvPolicyReloadPreview
+        | ClientMsg::EnvPolicyReloadConfirm { .. }
         | ClientMsg::TerminalFollowInvite { .. }
         | ClientMsg::TerminalFollowInviteStagingOnly { .. }
         | ClientMsg::TerminalFollowStop { .. }
@@ -2035,7 +2225,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
         | ClientMsg::AuthoredPrMarkHandled { .. }
-        | ClientMsg::AuthoredPrMerge { .. } => false,
+        | ClientMsg::AuthoredPrMerge { .. }
+        // Name a PR, never a session or focus.
+        | ClientMsg::PerriQueueAct { .. }
+        | ClientMsg::PerriQueueHistory { .. } => false,
     }
 }
 
@@ -2106,6 +2299,10 @@ fn disclosable_pass(text: &str, max: usize) -> Option<String> {
 /// `fred`/`teri` tag is public.
 fn redact_meta(meta: &mut FocusMeta, tags: &SensitiveTags, disclose_text: bool) {
     meta.project_path = None;
+    // Run facts for the daemon's auto-start: a folder and a switch, for the
+    // operator's app only.
+    meta.cwd = None;
+    meta.keep_running = None;
     let sensitive = tags.focus_is_sensitive(&meta.tag, &meta.agent_name);
     if disclose_text && !sensitive {
         meta.label = meta
@@ -2185,7 +2382,9 @@ fn redact_frame(msg: ServerMsg, tags: &SensitiveTags, disclose_text: bool) -> Se
         // The approval count carries a tag and a number (only a non-sensitive
         // focus's reaches here; see `classify_server_msg`); the push facts a
         // satellite stamped for the primary's engine are removed.
-        ServerMsg::ApprovalPending { .. } => without_push_facts(msg),
+        ServerMsg::ApprovalPending { .. } | ServerMsg::DecisionRequest { .. } => {
+            without_push_facts(msg)
+        }
         // What a model state says beyond the model itself is not for the LAN:
         // Bishop's budget posture, and who asked for the last change.
         ServerMsg::SessionModelState(mut state) => {
@@ -2267,6 +2466,130 @@ pub fn withheld_msg_for(trust: PeerTrust) -> ServerMsg {
 mod tests {
     use super::*;
     use crate::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
+
+    fn perri_queue_messages() -> Vec<ClientMsg> {
+        vec![
+            ClientMsg::PerriQueueAct {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Defer,
+                repo: "example-org/app".into(),
+                number: 1,
+                reason: Some("later".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+            },
+            ClientMsg::PerriQueueHistory {
+                request_id: "r".into(),
+                repo: "example-org/app".into(),
+                number: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn only_the_verified_mac_app_may_change_or_read_a_prs_manual_state() {
+        use crate::ipc::devices::SatelliteAdmin;
+        assert!(perri_queue_verb_allowed(PeerTrust::OperatorApp));
+        let others = [
+            PeerTrust::LocalOther,
+            PeerTrust::Tcp,
+            PeerTrust::Paired,
+            PeerTrust::Routed,
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Full,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::RevokeOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::ReadOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Off,
+            },
+        ];
+        for trust in others {
+            assert!(
+                !perri_queue_verb_allowed(trust),
+                "{trust:?} must not reach the Perri queue verbs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_perri_queue_verbs_are_refused_to_the_network_and_to_satellites_and_name_no_session() {
+        let tags = SensitiveTags::in_memory();
+        for msg in perri_queue_messages() {
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+            assert!(refused_for_network(&msg));
+            assert!(!satellite_allowed(&msg));
+            assert!(!targets_sensitive_session(&msg, &tags));
+        }
+    }
+
+    #[test]
+    fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
+        use crate::data::fred_needs_you::{
+            FredSourceKind, NeedsYouKind, NeedsYouRow, NeedsYouSnapshot,
+        };
+        let row = |id: &str, source, kind| NeedsYouRow {
+            id: id.into(),
+            source,
+            kind,
+            title: "SECRET-MARKER-title".into(),
+            from: Some("SECRET-MARKER-sender".into()),
+            at: None,
+            account: None,
+            web_link: None,
+            join_url: None,
+            dimmed: false,
+        };
+        let frame = || ServerMsg::FredState {
+            mailbox: Default::default(),
+            calendar: Default::default(),
+            needs_you: Some(NeedsYouSnapshot {
+                rows: vec![
+                    row("mail:1", FredSourceKind::Mail, NeedsYouKind::UnreadMail),
+                    row("slack:1", FredSourceKind::Slack, NeedsYouKind::SlackDm),
+                    row(
+                        "meeting:1",
+                        FredSourceKind::Calendar,
+                        NeedsYouKind::MeetingSoon,
+                    ),
+                ],
+                count: 3,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+        };
+        let ids = |m: ServerMsg| -> Vec<String> {
+            match m {
+                ServerMsg::FredState { needs_you, .. } => {
+                    needs_you.unwrap().rows.into_iter().map(|r| r.id).collect()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let tags = SensitiveTags::default();
+        assert_eq!(
+            ids(outbound(PeerTrust::OperatorApp, frame(), &tags).unwrap()),
+            ["mail:1", "slack:1", "meeting:1"]
+        );
+        // Every other peer that is sent a `fred_state` at all: no Slack row.
+        for trust in [PeerTrust::LocalOther, PeerTrust::Routed] {
+            if let Some(sent) = outbound(trust, frame(), &tags) {
+                let json = serde_json::to_string(&sent).unwrap();
+                assert!(!json.contains("slack:1"), "{trust:?}: {json}");
+            }
+        }
+        assert_eq!(
+            ids(outbound(PeerTrust::LocalOther, frame(), &tags).unwrap()),
+            ["mail:1", "meeting:1"],
+            "mail rows keep today's behaviour"
+        );
+    }
 
     #[test]
     fn is_perri_agent_matches_the_bare_name_only() {
@@ -2401,6 +2724,31 @@ mod tests {
                 request_id: "r".into(),
                 text: "t".into(),
             },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
+                operator_nonce: None,
+            },
         ];
         for msg in &sensitive {
             assert!(refused_for_network(msg), "{msg:?}");
@@ -2447,6 +2795,8 @@ mod tests {
             label: label.map(String::from),
             project_path: Some("/Users/x/repo".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 
@@ -2534,6 +2884,85 @@ mod tests {
             Peer::OperatorApp => outbound(PeerTrust::OperatorApp, msg, tags),
             Peer::LocalOther => outbound(PeerTrust::LocalOther, msg, tags),
         }
+    }
+
+    fn decision_with_facts() -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: "cody-1".into(),
+            request_id: "r".into(),
+            prompt: "p".into(),
+            detail: None,
+            choices: vec![],
+            context_pane_id: None,
+            host: None,
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer: true,
+            stays_on_host: Some(crate::ipc::protocol::DecisionStay::TooLong),
+            you_may_answer: true,
+        }
+    }
+
+    #[test]
+    fn who_may_answer_a_decision_reaches_no_peer_at_any_trust() {
+        let tags = SensitiveTags::in_memory();
+        for peer in [
+            Peer::PairedDevice,
+            Peer::RoutedReadOnSatellite,
+            Peer::PersonalSatellitePublish,
+            Peer::WorkSatellitePublish,
+            Peer::SatelliteUplinkReceiver,
+            Peer::UnauthenticatedTcp,
+            Peer::OperatorApp,
+            Peer::LocalOther,
+        ] {
+            let Some(shown) = shown_to(peer, decision_with_facts(), &tags) else {
+                continue;
+            };
+            let ServerMsg::DecisionRequest {
+                devices_may_answer,
+                you_may_answer,
+                stays_on_host,
+                ..
+            } = shown
+            else {
+                panic!("{peer:?}: not a decision request");
+            };
+            assert!(!devices_may_answer, "{peer:?} was told devices_may_answer");
+            assert!(!you_may_answer, "{peer:?} was told you_may_answer");
+            // The reason the card stays on the Mac is for every peer that is shown the
+            // card (a work host's metadata frame has no card, so says nothing).
+            if !matches!(peer, Peer::WorkSatellitePublish) {
+                assert_eq!(
+                    stays_on_host,
+                    Some(crate::ipc::protocol::DecisionStay::TooLong),
+                    "{peer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_push_facts_clears_the_decision_facts_and_keeps_the_rest() {
+        let ServerMsg::DecisionRequest {
+            devices_may_answer,
+            you_may_answer,
+            stays_on_host,
+            prompt,
+            ..
+        } = without_push_facts(decision_with_facts())
+        else {
+            panic!("a decision request");
+        };
+        assert!(!devices_may_answer && !you_may_answer);
+        assert_eq!(
+            stays_on_host,
+            Some(crate::ipc::protocol::DecisionStay::TooLong)
+        );
+        assert_eq!(prompt, "p");
     }
 
     #[test]
@@ -3181,6 +3610,8 @@ mod tests {
             label: Some("LABEL".into()),
             project_path: Some("/Users/x".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let ServerMsg::FocusCreated { meta: derived, .. } = redact_for_network(
             ServerMsg::FocusCreated {
@@ -3298,6 +3729,8 @@ mod tests {
                     label: None,
                     project_path: None,
                     select_for_client: None,
+                    cwd: None,
+                    keep_running: None,
                 };
                 let ServerMsg::FocusCreated { meta, .. } =
                     redact_for_network(ServerMsg::FocusCreated { meta, host: None }, &tags)
@@ -3427,7 +3860,10 @@ mod tests {
                 decision: PermissionDecision::Allow,
             },
             ClientMsg::SessionList { host: None },
-            ClientMsg::FocusRegistryPush { focuses: vec![] },
+            ClientMsg::FocusRegistryPush {
+                schema: None,
+                focuses: vec![],
+            },
             ClientMsg::FocusList { host: None },
             ClientMsg::MotherAction {
                 job_id: "j".into(),
@@ -3499,6 +3935,31 @@ mod tests {
             ClientMsg::FredSeed {
                 request_id: "r".into(),
                 text: "t".into(),
+            },
+            ClientMsg::SlackConversationRequest {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                before: None,
+                limit: 20,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackMarkRead {
+                request_id: "r".into(),
+                conversation: "C1".into(),
+                thread_ts: None,
+                up_to_ts: "1700000000.000100".into(),
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignIn {
+                request_id: "r".into(),
+                user_token: crate::data::slack::wire::SignInToken::new("xoxp-FAKE".into()),
+                app_token: None,
+                operator_nonce: None,
+            },
+            ClientMsg::SlackSignOut {
+                request_id: "r".into(),
+                operator_nonce: None,
             },
             ClientMsg::ModelCatalogRequest {},
             ClientMsg::ModelCatalogRefresh {},
@@ -3747,6 +4208,26 @@ mod tests {
             ClientMsg::DeviceApprovalsGet {
                 request_id: "r".into(),
             },
+            ClientMsg::DeviceActDecide {
+                host: "h".into(),
+                tag: "t".into(),
+                request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+                card_digest: "d".repeat(43),
+                answer: crate::ipc::protocol::DeviceDecisionAnswer::Dismiss,
+                proof: crate::ipc::act::ActProof {
+                    action_id: "a".into(),
+                    created_at_ms: 0,
+                    sig: "s".into(),
+                },
+            },
+            ClientMsg::DeviceDecisionsSet {
+                request_id: "r".into(),
+                enabled: true,
+                operator_nonce: None,
+            },
+            ClientMsg::DeviceDecisionsGet {
+                request_id: "r".into(),
+            },
             ClientMsg::FocusDeviceSendSet {
                 request_id: "r".into(),
                 tag: "t".into(),
@@ -3772,6 +4253,13 @@ mod tests {
             ClientMsg::PushWaiting,
             ClientMsg::PushDetail {
                 item_ref: "0123456789abcdef".into(),
+            },
+            ClientMsg::PushAdminStatus {
+                request_id: "r".into(),
+            },
+            ClientMsg::PushAdminTest {
+                request_id: "r".into(),
+                device: "d".into(),
             },
             ClientMsg::OperatorPresence {
                 state: crate::push::wire::Presence::Away,
@@ -3826,6 +4314,22 @@ mod tests {
                 number: 1,
                 expected_head_sha_short: "abcdef12".into(),
                 expected_via: None,
+            },
+            ClientMsg::PerriQueueAct {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Hold,
+                repo: "o/r".into(),
+                number: 1,
+                reason: Some("r".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+            },
+            ClientMsg::PerriQueueHistory {
+                request_id: "r".into(),
+                repo: "o/r".into(),
+                number: 1,
             },
             ClientMsg::ConversationHistoryGet {
                 request_id: "r".into(),
@@ -3991,6 +4495,21 @@ mod tests {
                 channel: "app_control".into(),
             },
             ClientMsg::CommandOffersSetEnabled { enabled: false },
+            ClientMsg::EnvTunnelConfirmAnswer {
+                request_id: "r".into(),
+                approve: true,
+            },
+            ClientMsg::EnvTunnelOpen {
+                tunnel_id: "staging-portal-read".into(),
+            },
+            ClientMsg::EnvTunnelClose {
+                tunnel_id: "staging-portal-read".into(),
+            },
+            ClientMsg::EnvTunnelList,
+            ClientMsg::EnvPolicyReloadPreview,
+            ClientMsg::EnvPolicyReloadConfirm {
+                preview_id: "p".into(),
+            },
         ]
     }
 
@@ -4029,7 +4548,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 137;
+    const CLIENT_MSG_VARIANTS: usize = 154;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4170,10 +4689,27 @@ mod tests {
             ClientMsg::KeepAwakeGet { .. } => 130,
             ClientMsg::KeepAwakeSet { .. } => 131,
             ClientMsg::DeviceActApprove { .. } => 132,
+            ClientMsg::DeviceActDecide { .. } => 139,
+            ClientMsg::DeviceDecisionsSet { .. } => 140,
+            ClientMsg::DeviceDecisionsGet { .. } => 141,
             ClientMsg::DeviceApprovalsSet { .. } => 133,
             ClientMsg::DeviceApprovalsGet { .. } => 134,
             ClientMsg::DeviceActPairWatch { .. } => 135,
             ClientMsg::DeviceRotateToken { .. } => 136,
+            ClientMsg::PushAdminStatus { .. } => 137,
+            ClientMsg::PushAdminTest { .. } => 138,
+            ClientMsg::SlackConversationRequest { .. } => 142,
+            ClientMsg::SlackMarkRead { .. } => 143,
+            ClientMsg::SlackSignIn { .. } => 144,
+            ClientMsg::SlackSignOut { .. } => 145,
+            ClientMsg::EnvTunnelConfirmAnswer { .. } => 146,
+            ClientMsg::EnvTunnelOpen { .. } => 147,
+            ClientMsg::EnvTunnelClose { .. } => 148,
+            ClientMsg::EnvTunnelList => 149,
+            ClientMsg::EnvPolicyReloadPreview => 150,
+            ClientMsg::EnvPolicyReloadConfirm { .. } => 151,
+            ClientMsg::PerriQueueAct { .. } => 152,
+            ClientMsg::PerriQueueHistory { .. } => 153,
         }
     }
 
@@ -4234,8 +4770,13 @@ mod tests {
         // 135 with the device-approvals verbs.
         // 136 with `DeviceActPairWatch` (Apple Watch pairing through the phone).
         // 137 with `DeviceRotateToken` (TLS token rotation).
-        assert_eq!(CLIENT_MSG_VARIANTS, 137);
-        assert_eq!(every_client_msg().len(), 137);
+        // 139 with the operator's two push verbs (`PushAdminStatus`, `PushAdminTest`).
+        // 142 with `DeviceActDecide` and the decisions switch's two verbs.
+        // 146 with the four Slack verbs (S1d), all the operator app's alone.
+        // 152 with the six environment-tunnel verbs (G2), none for a network peer.
+        // 154 with the Perri queue's two manual-state verbs (Q2m), the verified app's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 154);
+        assert_eq!(every_client_msg().len(), 154);
     }
 
     #[test]
@@ -4319,6 +4860,7 @@ mod tests {
         "DeviceActAnswer",
         "DeviceActApprove",
         "DeviceActConfirm",
+        "DeviceActDecide",
         "DeviceActSend",
         "DeviceActStatus",
         "DeviceActStop",
@@ -6728,6 +7270,87 @@ mod tests {
         }
     }
 
+    /// Every environment-tunnel frame (G2): asked for, answered and reported
+    /// on local connections only. A network peer can do none of it and is told
+    /// none of it.
+    #[test]
+    fn every_env_access_frame_stays_off_the_network() {
+        use crate::env_access::{Access, EnvClass};
+        let client = [
+            ClientMsg::EnvTunnelConfirmAnswer {
+                request_id: "r".into(),
+                approve: true,
+            },
+            ClientMsg::EnvTunnelOpen {
+                tunnel_id: "t-1".into(),
+            },
+            ClientMsg::EnvTunnelClose {
+                tunnel_id: "t-1".into(),
+            },
+            ClientMsg::EnvTunnelList,
+            ClientMsg::EnvPolicyReloadPreview,
+            ClientMsg::EnvPolicyReloadConfirm {
+                preview_id: "p".into(),
+            },
+        ];
+        for msg in &client {
+            assert_eq!(network_policy(msg), NetworkPolicy::Refused, "{msg:?}");
+        }
+        let server = [
+            ServerMsg::EnvTunnelConfirmRequest {
+                request_id: "r".into(),
+                tunnel_id: "t-1".into(),
+                class: EnvClass::Production,
+                access: Access::Read,
+                host_class: "portal database".into(),
+                launcher: "prod-db".into(),
+                ttl_secs: 900,
+                focus_tag: Some("x1".into()),
+                expires_at: "2026-01-01T00:00:00Z".into(),
+            },
+            ServerMsg::EnvTunnelResolved {
+                request_id: "r".into(),
+                outcome: "approved".into(),
+            },
+            ServerMsg::EnvTunnelOpened {
+                tunnel_id: "t-1".into(),
+                port: 33100,
+                expires_at: "2026-01-01T00:00:00Z".into(),
+            },
+            ServerMsg::EnvTunnelRefused {
+                code: "denied".into(),
+            },
+            ServerMsg::EnvTunnelList { tunnels: vec![] },
+            ServerMsg::EnvPolicyPreview {
+                preview_id: "p".into(),
+                state: "loaded".into(),
+                reason: None,
+                tunnels: vec![],
+                launchers: vec![],
+                current: None,
+                removed_tunnels: vec![],
+                removed_launchers: vec![],
+                watcher: None,
+                settings_changed: vec![],
+            },
+            ServerMsg::EnvPolicyState {
+                state: "absent".into(),
+                reason: None,
+                refused: None,
+                watcher: None,
+            },
+        ];
+        let tags = SensitiveTags::in_memory();
+        for msg in server {
+            assert_eq!(classify_server_msg(&msg), ServerClass::LocalOnly, "{msg:?}");
+            assert!(
+                outbound(PeerTrust::Tcp, msg.clone(), &tags).is_none(),
+                "{msg:?}"
+            );
+            assert!(outbound(PeerTrust::LocalOther, msg, &tags).is_some());
+        }
+    }
+
     /// Every Run Command frame the daemon can send (R1-15).
     fn run_command_server_frames() -> Vec<(&'static str, ServerMsg)> {
         use crate::ipc::protocol::{RunGesture, RunInfoWire, RunOutcome, RunOutputWire, RunSource};
@@ -6985,6 +7608,8 @@ mod huey_surface_tests {
             label: Some("LABEL".into()),
             project_path: Some("/Users/x".into()),
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         }
     }
 

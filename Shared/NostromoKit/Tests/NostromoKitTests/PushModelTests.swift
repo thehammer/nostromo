@@ -42,9 +42,9 @@ private func letMainLoopTurn() async {
 @MainActor
 final class PushModelTests: XCTestCase {
 
-    private func make(timeout: TimeInterval = 5) async -> (PushModel, FakePushTransport) {
+    private func make(timeout: TimeInterval = 5, detailTimeout: TimeInterval = 4) async -> (PushModel, FakePushTransport) {
         let transport = FakePushTransport()
-        let model = PushModel(transport: transport, reconcileTimeout: timeout)
+        let model = PushModel(transport: transport, reconcileTimeout: timeout, detailTimeout: detailTimeout)
         await letMainLoopTurn()
         return (model, transport)
     }
@@ -177,19 +177,23 @@ final class PushModelTests: XCTestCase {
                        "the approval no longer waits: its delivered notification is removed, the summary stays")
     }
 
-    func testTappingAnApprovalIsRoutedToItsChatAndNeverOpensTheItemSheet() async {
-        let (model, _) = await make()
+    func testTappingAnApprovalWhenThePrimaryCannotBeAskedIsRoutedToItsChatAndNeverOpensTheItemSheet() async {
+        let (model, _) = await make(detailTimeout: 0.05)
         let approval = PushPayload(item: "0123456789abcdef", kind: .approval, host: "sendai")
         model.tap(approval)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        await letMainLoopTurn()
         XCTAssertEqual(model.approvalTapped, approval)
         XCTAssertNil(model.tapped)
     }
 
-    func testTappingAnythingElseStillOpensItsSheet() async {
-        let (model, _) = await make()
+    func testTappingAnythingElseWhenThePrimaryCannotBeAskedStillOpensItsSheet() async {
+        let (model, _) = await make(detailTimeout: 0.05)
         for kind in [PushPayload.Kind.mother, .decision, .review] {
             let payload = PushPayload(item: "item-\(kind)", kind: kind, host: "sendai")
             model.tap(payload)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await letMainLoopTurn()
             XCTAssertEqual(model.tapped, payload, "\(kind)")
             XCTAssertNil(model.approvalTapped, "\(kind)")
             model.tapped = nil

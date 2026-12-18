@@ -154,6 +154,10 @@ public final class DaemonStore: ObservableObject {
     /// host that is gone.
     @Published public private(set) var scopeSelection: HostScope = .all
 
+    /// How the hosted chat draws a turn: `.focus` folds the activity away (the Mac's Focus), `.allActivity`
+    /// draws every call. One choice per device, kept in `scopeDefaults`, reset on unpair.
+    @Published public private(set) var chatViewMode: TranscriptViewMode = .focus
+
     /// The last session this device sent a message to (reached Queued or Delivered): host and tag only,
     /// never text. Kept in `scopeDefaults`; the screenshot offer preselects it.
     @Published public private(set) var lastSentTarget: SendTarget?
@@ -170,7 +174,10 @@ public final class DaemonStore: ObservableObject {
     /// The merged list across Macs (Q8): "needs you" first, then recency; each row carries its
     /// Mac's name when the rows come from more than one Mac or the scope is a group of Macs.
     /// `primaryName` names the primary's rows.
-    public func mergedQueue(primaryName: String) -> [MergedQueueRow] {
+    ///
+    /// `includeSessions: false` is the Queue tab's: its host badges must depend only on the rows that
+    /// tab shows (jobs, approvals, decisions), not on which Macs happen to have sessions.
+    public func mergedQueue(primaryName: String, includeSessions: Bool = true) -> [MergedQueueRow] {
         MergedQueue.rows(primaryJobs: motherJobs, primarySessions: sessionList,
                          hostedJobs: hostedMotherJobs, hostedSessions: hostedSessions,
                          egress: hostEgress, primaryName: primaryName,
@@ -179,7 +186,8 @@ public final class DaemonStore: ObservableObject {
                          focusLabels: focusLabels(primaryName: primaryName),
                          answerHereFocuses: answerHereFocuses,
                          scope: displayScope(primaryName: primaryName),
-                         hosts: hostEntries(primaryName: primaryName))
+                         hosts: hostEntries(primaryName: primaryName),
+                         includeSessions: includeSessions)
     }
 
     /// The focuses (`"host|tag"`) whose waiting prompt this phone may answer itself: only while it
@@ -257,6 +265,27 @@ public final class DaemonStore: ObservableObject {
                                      lastSent: lastSentTarget)
     }
 
+    /// What the chooser shows now: `shown` is the chat that was on screen at the screenshot.
+    public func sendChooserState(primaryName: String, shown: SendTarget?, refreshing: Bool) -> SendChooserState {
+        let hosts = hostEntries(primaryName: primaryName)
+        let listed = sendDestinations(primaryName: primaryName)
+        var onScreen: SendDestination?
+        if let shown, let open = hostedChat, open.store.host == shown.host, open.store.tag == shown.tag {
+            let meta = hostedFocuses[shown.host]?.first { $0.tag == shown.tag }
+            onScreen = SendChooser.onScreenChat(
+                shown: shown, label: meta?.displayName, isBuiltIn: (meta?.isBuiltIn ?? false)
+                    || isBuiltInFocus(tag: shown.tag, agentName: meta?.agentName ?? ""),
+                host: hosts.first { $0.name == shown.host },
+                canAct: deviceActStore.canAct, primaryServesImages: deviceActClient.primaryServesImages,
+                attach: open.actions.attachAvailability)
+        }
+        return SendChooser.state(
+            listed: listed, onScreen: onScreen, lastSent: lastSentTarget, openChat: openChatTarget, refreshing: refreshing,
+            settling: SendChooser.isSettling(connection: connectionState, hostListReceived: !hostInfos.isEmpty),
+            reason: SendChooser.emptyReason(canAct: deviceActStore.canAct,
+                                            primaryServesImages: deviceActClient.primaryServesImages, hosts: hosts))
+    }
+
     /// The chat on screen (or last opened), as a destination target.
     public var openChatTarget: SendTarget? {
         hostedChat.map { SendTarget(host: $0.store.host, tag: $0.store.tag) }
@@ -265,6 +294,12 @@ public final class DaemonStore: ObservableObject {
     /// What the scope picker offers right now.
     public func scopeOptions(primaryName: String) -> [HostScope] {
         HostScopeOptions.options(for: hostEntries(primaryName: primaryName))
+    }
+
+    /// Choose how the hosted chat draws activity (Focus or All activity) and remember it.
+    public func selectChatViewMode(_ mode: TranscriptViewMode) {
+        chatViewMode = mode
+        scopeDefaults.set(mode.rawValue, forKey: Self.chatViewModeDefaultsKey)
     }
 
     /// Choose what to show everywhere (Focuses, Perri, queue) and remember it.
@@ -331,6 +366,35 @@ public final class DaemonStore: ObservableObject {
         connected && client.connected && client.features.contains(Self.deviceReadSafeFeature)
     }
 
+    /// `Welcome.features` entry (`focus_activity_v1`) of a primary that puts the activity counters in
+    /// `session_list_resp`.
+    public static let focusActivityFeature = "focus_activity_v1"
+
+    /// Whether the Sessions rows may show the new-content marker: the phone is connected to a daemon
+    /// that announced the counters. Follows `connected` like `pairedMachineReadsAreSafe`.
+    public var sessionMarkersAvailable: Bool {
+        connected && client.connected && client.features.contains(Self.focusActivityFeature)
+    }
+
+    /// What the phone has not yet seen of each session, per (host, tag). Read state stays on the phone.
+    public let sessionActivity: SessionActivityTracker
+
+    /// `sessionActivity.states`, republished so views redraw. Only non-`.none` entries.
+    @Published public private(set) var sessionActivityStates: [SessionKey: FocusActivityState] = [:]
+
+    /// `host` is `HostEntry.id` (`""` for the primary).
+    public func sessionActivityState(host: String, tag: String) -> FocusActivityState {
+        sessionActivityStates[SessionKey(host: host, tag: tag)] ?? .none
+    }
+
+    /// The Sessions list came on or off screen. While it is shown (and the app is active) the list is
+    /// asked for every 30 s; coming on screen asks now.
+    public func sessionListShown(_ shown: Bool) {
+        listShown = shown
+        updateSessionBackstop()
+        if shown { sessionListRefresher.requestNow() }
+    }
+
     /// Whether anything last-known is on screen. While it is, the tabs keep showing it under a banner
     /// instead of replacing it with "Disconnected".
     public var hasLastKnownContent: Bool {
@@ -391,6 +455,15 @@ public final class DaemonStore: ObservableObject {
     /// dismissed, or resolved elsewhere.
     @Published public private(set) var pendingDecisions: [PendingDecision] = []
 
+    /// How each decision ended as the host said it (`decision_resolved`), by request id, newest kept.
+    /// The card reads its resolved line from here; nothing in it holds prompt text.
+    @Published public private(set) var decisionEndings: [String: DecisionEndingRecord] = [:]
+    /// The decisions that ended while this phone knew them, so a card on screen stays on screen with
+    /// its resolved line after the request leaves the queue. Bounded (`maxEndedDecisionCards`).
+    private var endedDecisionCards: [String: DecisionCard] = [:]
+    private var endedDecisionOrder: [String] = []
+    static let maxEndedDecisionCards = 32
+
     // MARK: - Dependencies
 
     public let client: any DaemonTransport
@@ -401,6 +474,8 @@ public final class DaemonStore: ObservableObject {
     public let actSession: ActSession
     /// Where this device's Act grant stands, and the grant's confirmation.
     public let deviceActStore: DeviceActStore
+    /// What this device answers a decision with, and where each answer stands.
+    public let decisionActions: DecisionActions
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -409,6 +484,14 @@ public final class DaemonStore: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private let now: () -> Date
+    /// When to ask for the session lists again (the daemon sends the counters only in reply).
+    private var sessionListRefresher: SessionListRefresher!
+    /// Held strongly: the refresher keeps its requester weakly.
+    private var sessionListRequester: SessionListRequester!
+    private var listShown = false
+    /// Hosts (`""` for the primary) with a `session_list` request outstanding, and when it was sent.
+    private var listInFlight: [String: Date] = [:]
+    private var sceneActive = false
     /// The on-disk last-known content, or `nil` for the legacy transport (which keeps no content
     /// across a drop and clears the screen on disconnect, as it always has).
     private let cache: ContentCache?
@@ -432,6 +515,7 @@ public final class DaemonStore: ObservableObject {
     /// Where the scope selection is kept: `UserDefaults.standard` in the app, a throwaway suite in tests.
     private let scopeDefaults: UserDefaults
     static let scopeDefaultsKey = "nostromo.hostScope"
+    static let chatViewModeDefaultsKey = "nostromo.chatViewMode"
     /// Satellite decisions already resolved, so a late `decision_request` cannot bring one back.
     private var resolvedHostedDecisions: Set<String> = []
     private var needsYou: [String: NeedsYouAggregator] = [:]
@@ -454,7 +538,8 @@ public final class DaemonStore: ObservableObject {
                 actAuthenticator: any ActAuthenticator = LocalAuthenticationAuthenticator(),
                 actCredential: @escaping () -> DeviceCredential? = { nil },
                 actDrafts: ActDraftStore? = nil,
-                now: @escaping () -> Date = Date.init) {
+                now: @escaping () -> Date = Date.init,
+                refreshSchedule: @escaping SessionListRefresher.Schedule = DaemonStore.timerSchedule) {
         self.now = now
         self.client = client
         self.cache = cache
@@ -466,12 +551,23 @@ public final class DaemonStore: ObservableObject {
                                         deviceId: { actCredential()?.deviceId })
         self.actSession = session
         self.deviceActClient = actClient
-        self.deviceActStore = DeviceActStore(transport: client, client: actClient, session: session,
-                                             keyStore: actKeyStore, authenticator: actAuthenticator,
-                                             clock: clock, credential: actCredential)
+        let actStore = DeviceActStore(transport: client, client: actClient, session: session,
+                                      keyStore: actKeyStore, authenticator: actAuthenticator,
+                                      clock: clock, credential: actCredential)
+        self.deviceActStore = actStore
+        self.decisionActions = DecisionActions(transport: client, client: actClient, store: actStore,
+                                               session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
+        self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
+        self.chatViewMode = TranscriptViewMode(rawValue: scopeDefaults.string(forKey: Self.chatViewModeDefaultsKey) ?? "") ?? .focus
         self.lastSentTarget = LastSendStore.load(from: scopeDefaults)
+        let requester = SessionListRequester()
+        self.sessionListRequester = requester
+        self.sessionListRefresher = SessionListRefresher(requester: requester, schedule: refreshSchedule)
+        requester.owner = self
+        decisionActions.cardSource = { [weak self] host, requestId in self?.decisionCard(host: host, requestId: requestId) }
+        decisionActions.endingSource = { [weak self] _, requestId in self?.decisionEndings[requestId] }
         bind()
         hydrateFromCache()
     }
@@ -558,6 +654,17 @@ public final class DaemonStore: ObservableObject {
     // MARK: - Bindings
 
     private func bind() {
+        sessionActivity.changes
+            .sink { [weak self] in
+                guard let self else { return }
+                self.sessionActivityStates = self.sessionActivity.states
+            }
+            .store(in: &cancellables)
+        // Debounced: a chat's place flips between at-end and above while a reply streams, and one
+        // reply must not cause a round per flip.
+        sessionActivity.onBecameSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
+        sessionActivity.onStoppedBeingSeen = { [weak self] _ in self?.sessionListRefresher.requestSoon() }
+
         // Forward connection state.
         client.connectionStatePublisher
             .receive(on: RunLoop.main)
@@ -590,16 +697,16 @@ public final class DaemonStore: ObservableObject {
                     // frame says it is (still) there.
                     self?.hostedDecisions = [:]
                     self?.resolvedHostedDecisions = []
-                    // ...and the same on disk: one answered at the Mac while the phone was away
-                    // never sends its `decision_resolved`, so the cached copy would outlive it.
-                    self?.cache?.forgetHostedDecisions()
-                    // Request the current session list immediately after connecting.
-                    self?.client.send(ClientSessionList())
+                    // Request the current session lists (the primary's, and each connected personal satellite's).
+                    self?.listInFlight.removeAll()
+                    self?.sessionListRefresher.connectionChanged(true)
                     // Request the focus registry immediately after connecting.
                     self?.client.send(ClientFocusList())
                     // The daemon dropped this device's reports with the old connection.
                     if let self { for report in self.drawnReports.values { self.client.send(report) } }
                 } else {
+                    self?.listInFlight.removeAll()
+                    self?.sessionListRefresher.connectionChanged(false)
                     // With a cache, the cached collections are last-known content: keep them on
                     // screen, marked stale, until the next connection replaces them (PRD-AC22).
                     // Without one (legacy transport) clear them so the list doesn't show ghost
@@ -653,6 +760,7 @@ public final class DaemonStore: ObservableObject {
                 // A name the primary could not have admitted is no satellite's (see `HostName`).
                 if let host = frame.host, !HostName.isValid(host) { return }
                 if let raw = frame.raw { self?.cache?.record(host: frame.host, raw: raw) }
+                self?.noteRefusal(frame)
                 self?.handle(frame.msg, host: frame.host)
             }
             .store(in: &cancellables)
@@ -745,7 +853,11 @@ public final class DaemonStore: ObservableObject {
         }
         retainedActions = []
         chatCache?.wipe()
-        // Nothing of Act survives a wipe: the key, the session, the unsent drafts.
+        // Nothing of Act survives a wipe: the key, the session, the unsent drafts, the answers to decisions.
+        decisionActions.wipe()
+        decisionEndings = [:]
+        endedDecisionCards = [:]
+        endedDecisionOrder = []
         deviceActStore.unpaired()
         actDrafts?.wipe()
         clearLastKnownContent()
@@ -767,8 +879,15 @@ public final class DaemonStore: ObservableObject {
         motherJobsReceived = false
         isStale = false
         lastKnownAt = nil
+        // No read state survives an unpair. (There is no per-satellite "forget" on the phone: a
+        // satellite's marks go by the per-list prune, the 200-entry bound and this wipe.)
+        sessionActivity.wipe()
+        sessionActivityStates = [:]
+        listInFlight.removeAll()
         scopeSelection = .all
         scopeDefaults.removeObject(forKey: Self.scopeDefaultsKey)
+        chatViewMode = .focus
+        scopeDefaults.removeObject(forKey: Self.chatViewModeDefaultsKey)
         lastSentTarget = nil
         LastSendStore.clear(from: scopeDefaults)
     }
@@ -787,6 +906,13 @@ public final class DaemonStore: ObservableObject {
             refreshNeedsYouMother(host: host, jobs: jobs)
         case .sessionListResp(let list):
             hostedSessions[host] = list
+            listInFlight.removeValue(forKey: host)
+            ingestSessionActivity(host: host, list: list)
+        case .sessionState(let tag, let state):
+            // Only hosts that would be asked: a work satellite's state changes trigger no list request.
+            if connected, connectedPersonalSatellites().contains(host) {
+                sessionListRefresher.noteSessionState(tag: "\(host)|\(tag)", state: state.rawValue)
+            }
         case .focusListResp(let list), .focusRegistryUpdated(let list):
             hostedFocuses[host] = list
             // As for the primary: a PR pinned to a focus the host no longer lists is gone.
@@ -800,13 +926,19 @@ public final class DaemonStore: ObservableObject {
             state.queue = queue
             if let current { state.currents[tag] = current } else { state.currents.removeValue(forKey: tag) }
             hostedPerri[host] = state
-        case .decisionRequest(let tag, let requestId, let prompt, _, _, _):
+        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _,
+                              let deadlineMs, let youMayAnswer, let staysOnHost):
             let key = "\(host)|\(requestId)"
             guard !resolvedHostedDecisions.contains(key),
                   !(hostedDecisions[host] ?? []).contains(where: { $0.requestId == requestId }) else { return }
             hostedDecisions[host, default: []].append(
-                HostedDecision(host: host, tag: tag, requestId: requestId, prompt: prompt))
-        case .decisionResolved(_, let requestId, _, _):
+                HostedDecision(host: host, tag: tag, requestId: requestId, prompt: prompt, detail: detail,
+                               choices: choices, deadlineMs: deadlineMs, youMayAnswer: youMayAnswer,
+                               staysOnHost: staysOnHost))
+        case .decisionResolved(_, let requestId, let resolution, _, let byDevice):
+            if let held = hostedDecisions[host]?.first(where: { $0.requestId == requestId }) {
+                recordEnding(card: Self.card(of: held), resolution: resolution, byDevice: byDevice)
+            }
             resolvedHostedDecisions.insert("\(host)|\(requestId)")
             hostedDecisions[host]?.removeAll { $0.requestId == requestId }
             if hostedDecisions[host]?.isEmpty == true { hostedDecisions.removeValue(forKey: host) }
@@ -817,14 +949,24 @@ public final class DaemonStore: ObservableObject {
         }
     }
 
+    /// Only LIVE lists move the marks: frames replayed from the cache (`hydrateFromCache`) run before any
+    /// connection and must not.
+    private func ingestSessionActivity(host: String, list: [SessionInfo]) {
+        guard connected else { return }
+        sessionActivity.ingest(host: host, entries: list.map { SessionActivityEntry(tag: $0.tag, activity: $0.activity) })
+    }
+
     private func handle(_ msg: ServerMsg) {
         switch msg {
 
         case .sessionListResp(let list):
             // Replace the full sessions dict with the fresh snapshot.
             sessions = Dictionary(list.map { ($0.tag, $0) }, uniquingKeysWith: { _, last in last })
+            listInFlight.removeValue(forKey: "")
+            ingestSessionActivity(host: "", list: list)
 
         case .sessionState(let tag, let state):
+            if connected { sessionListRefresher.noteSessionState(tag: tag, state: state.rawValue) }
             guard var info = sessions[tag] else { return }
             info = SessionInfo(
                 tag:           info.tag,
@@ -952,7 +1094,14 @@ public final class DaemonStore: ObservableObject {
         case .hosts(let list):
             let valid = list.filter { HostName.isValid($0.name) }
             hostInfos = valid
+            let connectedBefore = connectedPersonalSatellites()
             hostRoster.apply(valid)
+            // A satellite that just became reachable is asked for its list now (live frames only).
+            if connected {
+                for name in connectedPersonalSatellites().subtracting(connectedBefore).sorted() {
+                    askForSessionList(host: name)
+                }
+            }
             for host in valid { hostEgress[host.name] = host.egress }
 
         case .motherPeek(let snap):
@@ -1124,7 +1273,8 @@ public final class DaemonStore: ObservableObject {
             activityHealth = ActivityHealthState(
                 ingesting: ingesting, reason: reason, lastEventAt: lastEventAt, hookInstalled: hookInstalled)
 
-        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, let contextPaneId):
+        case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, let contextPaneId,
+                              let deadlineMs, let youMayAnswer, let staysOnHost):
             // Drop a request whose id this client already has a resolution
             // for — a late `decision_request` replay following a
             // `decision_resolved` for the same id must never reconstruct an
@@ -1134,9 +1284,13 @@ public final class DaemonStore: ObservableObject {
             guard !pendingDecisions.contains(where: { $0.requestId == requestId }) else { return }
             pendingDecisions.append(PendingDecision(
                 tag: tag, requestId: requestId, prompt: prompt, detail: detail,
-                choices: choices, contextPaneId: contextPaneId))
+                choices: choices, contextPaneId: contextPaneId, deadlineMs: deadlineMs,
+                youMayAnswer: youMayAnswer, staysOnHost: staysOnHost))
 
-        case .decisionResolved(_, let requestId, let resolution, let choiceId):
+        case .decisionResolved(_, let requestId, let resolution, let choiceId, let byDevice):
+            if let held = pendingDecisions.first(where: { $0.requestId == requestId }) {
+                recordEnding(card: card(of: held), resolution: resolution, byDevice: byDevice)
+            }
             _ = decisionStore.claimAnswer(
                 requestId: requestId,
                 record: Self.decisionResolutionRecord(resolution: resolution, choiceId: choiceId)
@@ -1196,6 +1350,73 @@ public final class DaemonStore: ObservableObject {
     /// explicitly confirm before anything is posted to GitHub.
     public func perriApprove(number: Int, repo: String) {
         client.send(ClientPerriAction(action: "approve", prNumber: number, repo: repo))
+    }
+
+    // MARK: - The decision card
+
+    /// The decision `requestId` as the card draws it: one of the primary's own (`host` nil, empty or the
+    /// primary's name), a personal satellite's, or one that ended while this phone knew it. nil when
+    /// this phone knows none.
+    public func decisionCard(host: String?, requestId: String) -> DecisionCard? {
+        let primary = deviceActClient.primaryHostName
+        let isPrimary = host == nil || host == "" || host == primary
+        if isPrimary, let own = pendingDecisions.first(where: { $0.requestId == requestId }) { return card(of: own) }
+        if let host, !host.isEmpty, let held = hostedDecisions[host]?.first(where: { $0.requestId == requestId }) {
+            return Self.card(of: held)
+        }
+        return endedDecisionCards[requestId]
+    }
+
+    /// The card for `ref` as it is drawn now, with this phone's answer and how the host said it ended.
+    /// `legacyAnswers`: the link is the legacy transport, whose answer is unsigned and needs no Act, so the
+    /// card is answerable whatever the daemon's new facts say.
+    public func decisionCardModel(ref: DecisionRef, confirming: DecisionSelection?,
+                                  legacyAnswers: Bool = false, gateOpen: Bool = false) -> DecisionCardModel? {
+        guard var card = decisionCard(host: ref.host, requestId: ref.requestId) else { return nil }
+        if legacyAnswers {
+            card = DecisionCard(host: card.host ?? "", tag: card.tag, requestId: card.requestId, prompt: card.prompt,
+                                detail: card.detail, choices: card.choices, deadlineMs: card.deadlineMs,
+                                youMayAnswer: true, staysOnHost: nil)
+        }
+        return DecisionCardModel(
+            card: card, agent: decisionAgentName(host: ref.host, tag: card.tag), deviceName: decisionActions.deviceName,
+            canSendAnswers: legacyAnswers || decisionActions.canSendAnswers,
+            progress: decisionActions.progress(host: card.host, requestId: card.requestId),
+            ending: decisionEndings[card.requestId], confirming: confirming, nowMs: decisionActions.primaryNowMs)
+            .gated(gateOpen)
+    }
+
+    /// The agent class that asks, for the card's header.
+    public func decisionAgentName(host: String?, tag: String) -> String? {
+        if let host, !host.isEmpty, host != deviceActClient.primaryHostName {
+            return hostedFocuses[host]?.first { $0.tag == tag }?.agentName
+        }
+        return focuses[tag]?.agentName
+    }
+
+    private func card(of own: PendingDecision) -> DecisionCard {
+        DecisionCard(host: deviceActClient.primaryHostName, tag: own.tag, requestId: own.requestId,
+                     prompt: own.prompt, detail: own.detail, choices: own.choices, deadlineMs: own.deadlineMs,
+                     youMayAnswer: own.youMayAnswer, staysOnHost: own.staysOnHost)
+    }
+
+    private static func card(of held: HostedDecision) -> DecisionCard {
+        DecisionCard(host: held.host, tag: held.tag, requestId: held.requestId, prompt: held.prompt,
+                     detail: held.detail, choices: held.choices, deadlineMs: held.deadlineMs,
+                     youMayAnswer: held.youMayAnswer, staysOnHost: held.staysOnHost)
+    }
+
+    /// Keeps how `card` ended, and the card itself so a card on screen can still say so.
+    private func recordEnding(card: DecisionCard, resolution: String, byDevice: String?) {
+        let id = card.requestId
+        decisionEndings[id] = DecisionEndingRecord(resolution: resolution, byDevice: byDevice, at: now())
+        if endedDecisionCards[id] == nil { endedDecisionOrder.append(id) }
+        endedDecisionCards[id] = card
+        while endedDecisionOrder.count > Self.maxEndedDecisionCards {
+            let oldest = endedDecisionOrder.removeFirst()
+            endedDecisionCards[oldest] = nil
+            decisionEndings[oldest] = nil
+        }
     }
 
     // MARK: - Decision actions
@@ -1261,6 +1482,66 @@ extension DaemonStore {
         openHostedChat(host: host, tag: tag).actions
     }
 
+    /// A real-time `SessionListRefresher.Schedule`: a main-run-loop timer, `.common` so it also fires
+    /// while a menu is open.
+    public nonisolated static func timerSchedule(_ after: TimeInterval, _ repeating: Bool,
+                                                 _ fire: @escaping () -> Void) -> () -> Void {
+        let timer = Timer(timeInterval: after, repeats: repeating) { _ in fire() }
+        RunLoop.main.add(timer, forMode: .common)
+        return { timer.invalidate() }
+    }
+
+    /// Asks the primary for its session list and each connected personal satellite for its own (a
+    /// routed read the primary forwards). Nothing for a work satellite.
+    ///
+    /// A host that still owes an answer is not asked again (see `askForSessionList`).
+    func requestSessionLists() {
+        askForSessionList(host: "")
+        for name in connectedPersonalSatellites().sorted() {
+            askForSessionList(host: name)
+        }
+    }
+
+    /// Asks the primary and every connected personal satellite for its session list NOW, for another
+    /// feature that wants fresh counters (the "Send this screen" chooser). Goes through the refresher
+    /// and the in-flight guard, so a host that still owes an answer is skipped. It does NOT touch
+    /// `sessionListShown` or the 30 s backstop: those follow the Sessions list's own visibility.
+    public func refreshSessionListsNow() {
+        sessionListRefresher.requestNow()
+    }
+
+    /// How long a list request counts as outstanding: the router's own expiry for a routed request.
+    static let sessionListExpiry: TimeInterval = 10
+
+    /// The router allows few outstanding routed requests per connection, shared with an open chat's
+    /// attach, and a `host_unavailable` makes that chat show as not current. So a host with a list
+    /// request outstanding is not asked again until it answers, is refused, the connection drops, or
+    /// `sessionListExpiry` passes.
+    private func askForSessionList(host: String) {
+        let sentAt = now()
+        if let pending = listInFlight[host], sentAt.timeIntervalSince(pending) < Self.sessionListExpiry { return }
+        listInFlight[host] = sentAt
+        client.send(host.isEmpty ? ClientSessionList() : ClientSessionList(host: host))
+    }
+
+    /// A refusal ends the outstanding request: `host_unavailable` for a satellite, an error frame for the primary.
+    private func noteRefusal(_ frame: HostedServerMsg) {
+        switch frame.msg {
+        case .hostUnavailable(let host, _): listInFlight.removeValue(forKey: host)
+        case .error where frame.host == nil: listInFlight.removeValue(forKey: "")
+        default: break
+        }
+    }
+
+    private func connectedPersonalSatellites() -> Set<String> {
+        Set(hostRoster.records.filter { $0.value.egress == .personal && $0.value.connected }.keys)
+    }
+
+    /// The backstop runs exactly while the Sessions list is shown and the app is active.
+    private func updateSessionBackstop() {
+        sessionListRefresher.setWindowsVisible(listShown && sceneActive)
+    }
+
     /// The app's scene phase, as SwiftUI reports it: only `.background` ends the Act session, and
     /// coming back to `.active` settles what never went out.
     public func scenePhaseChanged(to phase: ScenePhase) {
@@ -1270,6 +1551,9 @@ extension DaemonStore {
             hostedChat?.actions.didBecomeActive()
             for kept in retainedActions { kept.didBecomeActive() }
         }
+        sceneActive = (phase == .active)
+        updateSessionBackstop()
+        if sceneActive, listShown { sessionListRefresher.requestNow() }
     }
 
     /// The system is short of memory: the chats kept off screen let go of their pictures (tray and
@@ -1478,5 +1762,15 @@ extension DaemonStore {
         layoutPlan(tree: tree, width: .regular, content: content).regions.forEach(add)
 
         return ordered.map { RegionMembership(path: $0, paneIds: panes[$0] ?? []) }
+    }
+}
+
+/// Lets `SessionListRefresher` (which holds its requester weakly) ask the store for the session lists.
+@MainActor
+private final class SessionListRequester: SessionListRequesting {
+    weak var owner: DaemonStore?
+
+    nonisolated func requestSessionList() {
+        MainActor.assumeIsolated { owner?.requestSessionLists() }
     }
 }

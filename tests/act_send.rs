@@ -2295,10 +2295,22 @@ async fn a_work_satellite_is_never_sent_an_action_in_any_layer() {
         w.primary.hub.act_router().drops.get(ActReplyDrop::WorkHost),
         0
     );
+    assert_eq!(
+        w.primary
+            .hub
+            .act_router()
+            .drops
+            .get(ActReplyDrop::WrongHostField),
+        0
+    );
+    // A work host's word counts only for a decide it was sent. One that names
+    // itself, about another host's stop, is dropped as a work host's; one that
+    // names the other host is dropped for the name it gives.
     work.send(&spoof("kobe")).await;
     work.send(&spoof("sat")).await;
     Rig::wait_until("both crafted replies to be dropped", || {
-        w.primary.hub.act_router().drops.get(ActReplyDrop::WorkHost) == 2
+        let drops = &w.primary.hub.act_router().drops;
+        drops.get(ActReplyDrop::WorkHost) == 1 && drops.get(ActReplyDrop::WrongHostField) == 1
     })
     .await;
     assert_eq!(

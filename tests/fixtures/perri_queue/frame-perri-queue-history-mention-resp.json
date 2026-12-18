@@ -1,0 +1,22 @@
+{
+  "type": "perri_queue_history_resp",
+  "request_id": "req-3",
+  "entries": [
+    {
+      "ts": "2026-12-17T09:00:00Z",
+      "repo": "example-org/app",
+      "number": 102,
+      "event": "resurfaced",
+      "state": null,
+      "reason_code": null,
+      "reason": null,
+      "deferred_to": null,
+      "set_by": null,
+      "head_sha": "sha-102",
+      "resurface_on": [],
+      "cause": "mentioned_you",
+      "count": null
+    }
+  ],
+  "outcome": "ok"
+}

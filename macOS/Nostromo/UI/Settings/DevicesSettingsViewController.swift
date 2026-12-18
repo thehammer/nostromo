@@ -46,6 +46,8 @@ final class DevicesSettingsViewController: NSViewController {
     let sharingSection: SessionSharingSettingsSection
     /// "Approvals from devices", below the sharing switch.
     let approvalsSection: DeviceApprovalsSettingsSection
+    /// "Decisions from devices", directly under the approvals switch.
+    let decisionsSection: DeviceDecisionsSettingsSection
     private(set) var sections: [DevicesSettingsSection] = []
     private let column = NSStackView()
 
@@ -53,6 +55,7 @@ final class DevicesSettingsViewController: NSViewController {
          approvals: DeviceAdminModel = AppStore.shared.deviceAdmin, gate: PersonGate = PersonGate()) {
         sharingSection = SessionSharingSettingsSection(sharing: sharing, gate: gate)
         approvalsSection = DeviceApprovalsSettingsSection(model: approvals, gate: gate)
+        decisionsSection = DeviceDecisionsSettingsSection(model: approvals, gate: gate)
         super.init(nibName: nil, bundle: nil)
         title = "Devices"
     }
@@ -76,6 +79,7 @@ final class DevicesSettingsViewController: NSViewController {
         view = container
         addSection(sharingSection)
         addSection(approvalsSection)
+        addSection(decisionsSection)
     }
 
     /// Add `section` under the ones already here.

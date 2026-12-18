@@ -361,6 +361,30 @@ fn remote_shell_starters_are_refused_and_an_inert_mention_is_not() {
 }
 
 #[test]
+fn a_marker_only_in_the_words_of_a_lookup_is_not_a_remote_shell_command() {
+    // G1 pin (c): `command -v` prints where a program is; it runs nothing.
+    for text in [
+        "command -v session-manager-plugin mysql",
+        "type -a session-manager-plugin",
+        "which -a session-manager-plugin",
+    ] {
+        assert_eq!(code_of(validate_command(text)), "ok", "{text}");
+    }
+    // `command` without `-v` runs its argument, and a decoder feeding a shell runs the decoded text.
+    for text in [
+        ["command -p ecs_", "connect ap production scheduler"].concat(),
+        ["command ecs_", "connect ap production scheduler"].concat(),
+        "echo x | base64 -d | sh".to_owned(),
+    ] {
+        assert_eq!(
+            code_of(validate_command(&text)),
+            "remote_shell_command",
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn the_agent_name_is_one_clean_line_of_at_most_40_scalars_and_never_empty() {
     assert_eq!(sanitize_agent_name(Some("Cody"), "tag"), "Cody");
     assert_eq!(

@@ -44,7 +44,7 @@ use jonesy_core::{
 };
 use jonesy_github::{PullOutcome, Pulls};
 
-use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome};
+use super::calendar_source::{self, CalendarRead, CalendarSource, ReadOutcome, SeriesActivityRead};
 use super::detect::JobEvent;
 use super::element::{self, job_id_of};
 use super::peer_traffic::{self, PeerLedger, TurnKind};
@@ -60,6 +60,7 @@ use super::subscription::{
     self, Subscription, SubscriptionSet, SUBJECT_PREFIX as SUBSCRIPTION_SUBJECT_PREFIX,
     SUBSCRIPTION_LANE,
 };
+use super::subscription_quiet::{self, QuietCase};
 use super::terminal_lane::{self, TERMINAL_LANE};
 use super::{
     gen_of, FocusNoticeState, HeldSummary, NoticeHistoryEntry, NoticeReason, NoticeScope,
@@ -158,7 +159,7 @@ fn turn_of(event: &TurnEvent) -> Turn {
         // Handled before the delivery engine (`State::on_turn`), which never
         // sees it; were it ever reordered, a receipt is a harmless "other"
         // start rather than a panic on the notices worker.
-        TurnEvent::Peer(_) => Turn::Started {
+        TurnEvent::Peer(_) | TurnEvent::SessionStarted => Turn::Started {
             author: Author::Other,
         },
     }
@@ -512,6 +513,9 @@ pub(super) struct State {
     /// Subscriptions (by definition) already warned about and audited this
     /// run, and why: a changed subscription is a new one.
     faults_reported: BTreeSet<(SubscriptionFault, String)>,
+    /// Subscriptions (by definition) already warned about as quiet this run;
+    /// re-armed when a later read shows one that is no longer quiet.
+    quiet_warned: BTreeSet<String>,
     /// Every tag any focus registry push has named since the daemon started;
     /// `None` until the first push (before it nothing says which focuses
     /// exist). Kept only while `focus_subscriptions` is on.
@@ -758,6 +762,7 @@ impl State {
             calendar_dirty: false,
             subscriptions: subscriptions.then(Vec::new),
             faults_reported: BTreeSet::new(),
+            quiet_warned: BTreeSet::new(),
             seen_focuses: None,
             unconfirmed,
             extra_audits,
@@ -1256,7 +1261,9 @@ impl State {
     /// (tests only)?
     #[cfg(test)]
     pub(super) fn subscription_bookkeeping_held(&self) -> bool {
-        self.seen_focuses.is_some() || !self.faults_reported.is_empty()
+        self.seen_focuses.is_some()
+            || !self.faults_reported.is_empty()
+            || !self.quiet_warned.is_empty()
     }
 
     /// Route `item` to `tag` in the PR lane as it is (tests only).
@@ -1342,6 +1349,9 @@ impl State {
         if matches!(event, TurnEvent::Peer(_)) {
             return Vec::new();
         }
+        if matches!(event, TurnEvent::SessionStarted) {
+            return self.session_started(tag, now);
+        }
         if let Some(ledger) = self.peers.as_mut() {
             let hint = match event {
                 TurnEvent::Started {
@@ -1365,7 +1375,7 @@ impl State {
                 }
                 // A discarded turn did not run: it opens no self-echo window.
                 TurnEvent::Discarded => mark.in_turn = false,
-                TurnEvent::Peer(_) => {}
+                TurnEvent::Peer(_) | TurnEvent::SessionStarted => {}
             }
         }
         let effects = self.hub.on_turn(
@@ -1381,6 +1391,16 @@ impl State {
             self.terminal_forget(tag, now);
         }
         effects
+    }
+
+    /// `tag`'s session started: what was held because it was not running is
+    /// delivered (Quiet still waits for a turn).
+    pub(super) fn session_started(&mut self, tag: &str, now: i64) -> Vec<LaneEffect> {
+        self.hub.session_started(
+            &mut Jobs(&mut self.mother.jobs, &mut self.prs, &mut self.told),
+            tag,
+            now,
+        )
     }
 
     pub(super) fn on_registry(&mut self, present: &[String], departed: &[String], now: i64) {
@@ -1898,9 +1918,12 @@ fn calendar_account_of(subject: &str) -> Option<&str> {
 impl State {
     /// The set of subscriptions the user configured is `set` (`rejected` entries
     /// of the file were refused): a removed or changed subscription (by name and
-    /// definition) has its claim released and what waits for it taken back (a
+    /// definition) has its claims released and what waits for it taken back (a
     /// message already handed to a busy session is withdrawn); a new or changed
-    /// one is claimed. A no-op while `focus_subscriptions` is off.
+    /// one is claimed. A change that only moves the series ids (same name,
+    /// focus, action and series form) releases and takes back only what was
+    /// under a removed id, and claims only the added ones: what waits under a
+    /// kept id stays. A no-op while `focus_subscriptions` is off.
     pub(super) fn set_subscriptions(
         &mut self,
         set: &SubscriptionSet,
@@ -1918,38 +1941,125 @@ impl State {
             .iter()
             .filter(|o| !new.iter().any(|n| unchanged(o, n)))
         {
-            let released = Signal::Release {
-                actor: old.focus.clone(),
-                subject: subscription::claim_of(old),
-                about: None,
-            };
-            effects.extend(self.apply(vec![released], now));
-            effects.extend(self.retract_subscription_items(&old.focus, &old.name, now));
+            let id_only = new
+                .iter()
+                .find(|n| n.name == old.name && n.same_but_series(old));
+            let released: Vec<Signal> = old
+                .patterns
+                .iter()
+                .filter(|p| id_only.is_none_or(|n| !n.patterns.contains(p)))
+                .map(|p| Signal::Release {
+                    actor: old.focus.clone(),
+                    subject: subscription::derived_subject(&old.name, p),
+                    about: None,
+                })
+                .collect();
+            effects.extend(self.apply(released, now));
+            effects.extend(self.retract_subscription_items(
+                &old.focus,
+                &old.name,
+                |source| id_only.is_none_or(|n| !n.matches(source)),
+                now,
+            ));
         }
         let claims: Vec<Signal> = new
             .iter()
             .filter(|n| !current.iter().any(|o| unchanged(o, n)))
-            .map(|n| Signal::Claim(Claim::new(&n.focus, subscription::claim_of(n))))
+            .flat_map(|n| {
+                let kept = current
+                    .iter()
+                    .find(|o| o.name == n.name && n.same_but_series(o));
+                n.patterns
+                    .iter()
+                    .filter(move |p| kept.is_none_or(|o| !o.patterns.contains(p)))
+                    .map(|p| {
+                        Signal::Claim(Claim::new(
+                            &n.focus,
+                            subscription::derived_subject(&n.name, p),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
             .collect();
         effects.extend(self.apply(claims, now));
         self.subscriptions = Some(new.to_vec());
         self.faults_reported
             .retain(|(_, definition)| new.iter().any(|n| &n.definition == definition));
+        self.quiet_warned
+            .retain(|definition| new.iter().any(|n| &n.definition == definition));
         self.extra_audits
             .push(MotherAuditEvent::SubscriptionsLoaded {
                 count: new.len(),
                 rejected,
             });
         // What waited through a restart under a subscription that is gone, or
-        // that changed, is never going to be confirmed.
+        // that changed (an id-only change included), is never going to be
+        // confirmed: it carries the old definition.
         self.drop_unconfirmed();
         effects
     }
 
-    /// Take back everything that waits (or was handed to a session and not
-    /// yet written) in the subscription lane for `focus` under subscription
-    /// `name`.
-    fn retract_subscription_items(&mut self, focus: &str, name: &str, now: i64) -> Vec<LaneEffect> {
+    /// What the calendar monitor's series read of one pass showed: warn, once
+    /// per subscription per run, that a subscribed series has gone quiet (a log
+    /// line and an audit event: tags, indices, cases and counts only). A
+    /// subscription that is not quiet is re-armed. Nothing is sent to any
+    /// session and the store is not touched. A no-op while
+    /// `focus_subscriptions` is off.
+    pub(super) fn series_activity(&mut self, read: &SeriesActivityRead) {
+        let Some(subs) = self.subscriptions.as_ref() else {
+            return;
+        };
+        for sub in subs {
+            match subscription_quiet::assess(sub, read) {
+                subscription_quiet::Verdict::Quiet { case, series, past } => {
+                    if !self.quiet_warned.insert(sub.definition.clone()) {
+                        continue;
+                    }
+                    match case {
+                        QuietCase::PastOnly => tracing::warn!(
+                            config_index = sub.index,
+                            focus = %sub.focus,
+                            case = case.as_str(),
+                            series,
+                            past,
+                            "subscription quiet: its series had instances in the last 31 days and has none in the next 35 days (re-created? add the new series id)"
+                        ),
+                        QuietCase::None => tracing::warn!(
+                            config_index = sub.index,
+                            focus = %sub.focus,
+                            case = case.as_str(),
+                            series,
+                            past,
+                            "subscription quiet: its series has no instance in the last 31 days or the next 35 days (check the series id)"
+                        ),
+                    }
+                    self.extra_audits.push(MotherAuditEvent::SubscriptionQuiet {
+                        focus: sub.focus.clone(),
+                        index: sub.index,
+                        case: case.as_str(),
+                        series,
+                        past,
+                    });
+                }
+                subscription_quiet::Verdict::NotQuiet => {
+                    self.quiet_warned.remove(&sub.definition);
+                }
+                subscription_quiet::Verdict::Unknown => {}
+            }
+        }
+    }
+
+    /// Take back what waits (or was handed to a session and not yet written)
+    /// in the subscription lane for `focus` under subscription `name`, for each
+    /// item whose source subject (the derived subject without the name's
+    /// prefix) `take(source)` says to take.
+    fn retract_subscription_items(
+        &mut self,
+        focus: &str,
+        name: &str,
+        take: impl Fn(&str) -> bool,
+        now: i64,
+    ) -> Vec<LaneEffect> {
         let prefix = subscription::derived_subject(name, "");
         let subjects: Vec<String> = self
             .hub
@@ -1961,7 +2071,7 @@ impl State {
                 waiting
                     .chain(bucket.inflight.iter().map(|f| &f.item))
                     .map(|item| item.subject.clone())
-                    .filter(|subject| subject.starts_with(&prefix))
+                    .filter(|subject| subject.strip_prefix(&prefix).is_some_and(&take))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect()

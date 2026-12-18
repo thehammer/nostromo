@@ -99,4 +99,58 @@ enum ProcessRunner {
         lock.lock(); defer { lock.unlock() }
         return (data, proc.terminationStatus, timedOut)
     }
+
+    /// Runs `url` with SIGPIPE back at its default action in the child, capturing stdout fully.
+    ///
+    /// The app ignores SIGPIPE process-wide (`main.swift`) and an ignored disposition survives `exec`,
+    /// so a plain `Process` child, and everything it spawns, inherits it. Use this for a child that
+    /// starts a long-lived process tree (`mother daemon start`), whose shell pipelines expect the default.
+    static func runCapturingStdoutRestoringSIGPIPE(
+        _ url: URL,
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> (data: Data, status: Int32)? {
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        let (readEnd, writeEnd) = (fds[0], fds[1])
+
+        var attr: posix_spawnattr_t?
+        var actions: posix_spawn_file_actions_t?
+        posix_spawnattr_init(&attr)
+        posix_spawn_file_actions_init(&actions)
+        defer {
+            posix_spawnattr_destroy(&attr)
+            posix_spawn_file_actions_destroy(&actions)
+        }
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        sigaddset(&defaults, SIGPIPE)
+        posix_spawnattr_setsigdefault(&attr, &defaults)
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF))
+        posix_spawn_file_actions_adddup2(&actions, writeEnd, STDOUT_FILENO)
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addclose(&actions, readEnd)
+        posix_spawn_file_actions_addclose(&actions, writeEnd)
+
+        let argv = ([url.path] + arguments).map { strdup($0) } + [nil]
+        let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, url.path, &actions, &attr, argv, envp)
+        Darwin.close(writeEnd)
+        guard rc == 0 else { Darwin.close(readEnd); return nil }
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(readEnd, &chunk, chunk.count)
+            if n > 0 { data.append(chunk, count: n) } else if n < 0 && errno == EINTR { continue } else { break }
+        }
+        Darwin.close(readEnd)
+        var raw: Int32 = 0
+        while waitpid(pid, &raw, 0) < 0 && errno == EINTR {}
+        let status: Int32 = (raw & 0x7f) == 0 ? (raw >> 8) & 0xff : 128 + (raw & 0x7f)
+        return (data, status)
+    }
 }

@@ -1,0 +1,19 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoxNzMzNDAwOTAwMDAwCjI0OlJlzIFzdW1lzIEg4p2k77iPIHJlYWR5PwozOmXMgQoyCjM6b3VpCTc6T3VpIGXMgQk2OuKclO-4jwozOm5vbgkzOk5vbgkwOgo",
+  "choices": [
+    {
+      "detail": "✔️",
+      "id": "oui",
+      "label": "Oui é"
+    },
+    {
+      "id": "non",
+      "label": "Non"
+    }
+  ],
+  "deadline_ms": 1733400900000,
+  "detail": "é",
+  "digest": "YP638vsTW6wBq71CiPQWg3jzBbqioXRNdArYD1lO5d0",
+  "prompt": "Résumé ❤️ ready?",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

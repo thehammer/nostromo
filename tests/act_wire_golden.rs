@@ -953,6 +953,26 @@ const APPROVAL_FIXTURES: &[&str] = &[
     "approve-signed-bytes-watch.json",
 ];
 
+/// The device-decisions fixtures `tests/act_decide_golden.rs` commits here.
+const DECIDE_FIXTURES: &[&str] = &[
+    "client-device-act-decide.json",
+    "client-device-act-decide-dismiss.json",
+    "decide-signed-bytes.json",
+    "decision-card-digest-basic.json",
+    "decision-card-digest-detail-and-choice-detail.json",
+    "decision-card-digest-unicode.json",
+    "decision-card-digest-combining-marks.json",
+    "decision-card-digest-no-deadline.json",
+    "decision-card-digest-subsecond-deadline.json",
+    "server-decision-request-device-facts.json",
+    "server-decision-request-you-may-answer.json",
+    "server-decision-resolved-by-device.json",
+    "server-device-decision-card.json",
+    "server-device-decisions-state.json",
+    "client-device-decisions-set.json",
+    "server-device-act-result-decide.json",
+];
+
 #[tokio::test]
 async fn the_fixture_directory_holds_exactly_the_files_built_here() {
     let f = fixtures().await;
@@ -969,6 +989,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(["pair_watch_signed_bytes.json".to_string()])
         // Built by `tests/act_approvals_golden.rs`.
         .chain(APPROVAL_FIXTURES.iter().map(|s| s.to_string()))
+        // Built by `tests/act_decide_golden.rs`.
+        .chain(DECIDE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
         .collect();
@@ -2491,6 +2513,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::MayHaveReached,
         ActRefusal::Malformed,
         ActRefusal::ApprovalsOff,
+        ActRefusal::DecisionsOff,
         ActRefusal::RequestChanged,
         ActRefusal::TimedOut,
         ActRefusal::DenyOnly,
@@ -2513,6 +2536,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::AnsweredQuestion,
         nostromo::ipc::act::ActivityKind::ApprovedRequest,
         nostromo::ipc::act::ActivityKind::DeniedRequest,
+        nostromo::ipc::act::ActivityKind::AnsweredDecision,
         nostromo::ipc::act::ActivityKind::RefusedAction,
         nostromo::ipc::act::ActivityKind::Status,
         nostromo::ipc::act::ActivityKind::AddedWatch,

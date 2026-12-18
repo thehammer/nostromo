@@ -99,6 +99,8 @@ struct Sat {
     session_mgr: Arc<Mutex<SessionManager>>,
     /// The satellite's approval broker: what a held request is, as the Mac sees it.
     broker: ApprovalBroker,
+    /// The satellite's open decisions (`nostromo.ask_decision`).
+    decisions: Arc<Mutex<DecisionRegistry>>,
     tmp: TempDir,
 }
 
@@ -201,13 +203,14 @@ fn start_with(
         tmp.path().join("tag-key"),
         Arc::clone(&session_mgr),
         perri,
-        decisions,
+        Arc::clone(&decisions),
     );
     Sat {
         server,
         socket,
         session_mgr,
         broker,
+        decisions,
         tmp,
     }
 }
@@ -1071,7 +1074,8 @@ fn action_id_of(msg: &ClientMsg) -> String {
         ClientMsg::DeviceActSend { proof, .. }
         | ClientMsg::DeviceActStop { proof, .. }
         | ClientMsg::DeviceActAnswer { proof, .. }
-        | ClientMsg::DeviceActApprove { proof, .. } => proof.action_id.clone(),
+        | ClientMsg::DeviceActApprove { proof, .. }
+        | ClientMsg::DeviceActDecide { proof, .. } => proof.action_id.clone(),
         other => panic!("not an action: {other:?}"),
     }
 }
@@ -1238,6 +1242,12 @@ impl App {
     }
 
     async fn set_gate_with(&mut self, tag: &str, open: bool, nonce: Option<String>) -> ServerMsg {
+        // Every switch (and every acceptance) re-sends the list as it stood
+        // before the change, to a connection that starts following it. One left
+        // unread from an earlier call already "shows" the state asked for here,
+        // and matching it would return before this switch took effect.
+        self.inbox
+            .retain(|m| !matches!(m, ServerMsg::FocusDeviceGates { .. }));
         let rid = request_id();
         self.send(&ClientMsg::FocusDeviceSendSet {
             request_id: rid.clone(),

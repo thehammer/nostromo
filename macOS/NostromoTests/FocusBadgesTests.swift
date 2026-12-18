@@ -364,6 +364,15 @@ final class FocusBadgesTests: XCTestCase {
         XCTAssertNil(BadgeProviders.perri(queueCount: 0))
     }
 
+    func testPerriSpokenLabelSaysThePRsAreToReviewAndThePillStaysTheNumber() throws {
+        let one = try XCTUnwrap(BadgeProviders.perri(queueCount: 1))
+        XCTAssertEqual(one.accessibilityLabel, "Perri, 1 PR to review")
+        XCTAssertEqual(one.pill, "1")
+        let four = try XCTUnwrap(BadgeProviders.perri(queueCount: 4))
+        XCTAssertEqual(four.accessibilityLabel, "Perri, 4 PRs to review")
+        XCTAssertEqual(four.pill, "4")
+    }
+
     func testPerriFreshQueueShowsTheCountAndZeroShowsNothing() throws {
         XCTAssertEqual(try XCTUnwrap(BadgeProviders.perri(queueCount: 4, stale: false, error: nil, loading: false)).pill, "4")
         XCTAssertNil(BadgeProviders.perri(queueCount: 0, stale: false, error: nil, loading: false))

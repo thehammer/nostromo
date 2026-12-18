@@ -35,6 +35,8 @@ struct FocusListView: View {
         .reportsScreen(.list(hosts: Set(sections.filter { !$0.host.isPrimary }.map(\.host.name)),
                              includesPrimary: sections.contains { $0.host.isPrimary }))
         .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
+        .onAppear { store.sessionListShown(true) }
+        .onDisappear { store.sessionListShown(false) }
         .sheet(item: $hostedSelection) { selection in
             HostedFocusSheet(selection: selection)
         }
@@ -95,16 +97,23 @@ struct FocusListView: View {
 
         case .focus(let meta, let label, let secondary, let indented):
             let session = section.sessions[meta.tag]
+            let approvals = store.approvalCount(host: section.host.isPrimary ? nil : section.host.name, tag: meta.tag)
+            // Keyed by the host's identity ("" for the primary), never by a display label.
+            let marker = SessionRowMarker.make(
+                state: store.sessionActivityState(host: section.host.id, tag: meta.tag),
+                waitingForApproval: approvals,
+                available: store.sessionMarkersAvailable && !section.isLastKnown)
             let content = FocusRow(
                 label: label,
                 secondary: secondary,
                 state: session?.state,
                 alive: session?.alive,
-                waitingForApproval: store.approvalCount(host: section.host.isPrimary ? nil : section.host.name,
-                                                        tag: meta.tag)
+                waitingForApproval: approvals,
+                marker: marker
             )
+            // The row's own 8 pt marker slot makes up the difference, so the badge and text stay put.
             .listRowInsets(EdgeInsets(
-                top: 6, leading: indented ? 32 : 16, bottom: 6, trailing: 16
+                top: 6, leading: indented ? 24 : 8, bottom: 6, trailing: 16
             ))
             if section.host.isPrimary {
                 NavigationLink {
@@ -206,8 +215,41 @@ private struct FocusRow: View {
     let alive:     Bool?
     /// Held permission requests (the Mac's count, not the session state); 0 = none.
     var waitingForApproval: Int = 0
+    /// The new-content bar and the problem line (`.none` when there is nothing to say).
+    var marker: SessionRowMarker = .none
 
     var body: some View {
+        HStack(spacing: 0) {
+            markerSlot
+            rowContent
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel([label,
+                             waitingForApproval > 0 ? ReasonPhrases.waitingForApproval(count: waitingForApproval) : nil,
+                             marker.accessibilityPhrase,
+                             secondary].compactMap { $0 }.joined(separator: ". "))
+    }
+
+    /// A fixed 8 pt slot that follows the row's height: a full-height bar is a new reply, a half-height
+    /// one is activity. The colour is the primary label colour (white in dark mode, black in light);
+    /// the height carries the meaning.
+    private var markerSlot: some View {
+        ZStack(alignment: .leading) {
+            if case .bar(let extent, _) = marker {
+                Capsule()
+                    .fill(Color.primary)
+                    .frame(width: 4)
+                    .frame(maxHeight: .infinity)
+                    .scaleEffect(x: 1, y: extent == .full ? 1 : 0.5, anchor: .center)
+            }
+        }
+        .frame(width: 8)
+        .frame(maxHeight: .infinity)
+        .accessibilityHidden(true)
+    }
+
+    private var rowContent: some View {
         HStack(spacing: 12) {
             stateBadge
 
@@ -218,6 +260,12 @@ private struct FocusRow: View {
                     Text(ReasonPhrases.waitingForApproval(count: waitingForApproval))
                         .font(.caption)
                         .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+                if let line = marker.problemLine {
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(.red)
                         .lineLimit(1)
                 }
                 if let secondary {
@@ -236,10 +284,6 @@ private struct FocusRow: View {
                     .imageScale(.small)
             }
         }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel([label, waitingForApproval > 0 ? ReasonPhrases.waitingForApproval(count: waitingForApproval) : nil,
-                             secondary].compactMap { $0 }.joined(separator: ". "))
     }
 
     @ViewBuilder

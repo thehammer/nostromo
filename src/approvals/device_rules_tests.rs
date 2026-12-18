@@ -897,6 +897,25 @@ fn the_cheap_dodges_of_the_remote_command_rule_are_remote_commands() {
 }
 
 #[test]
+fn a_command_that_only_mentions_a_marker_is_still_a_remote_command_for_a_paired_device() {
+    // The guard allows the first two (one pipeline of read-only programs, the narrow
+    // exemption) and blocks the rest; a paired device must not approve any of them.
+    for command in [
+        "command -v session-manager-plugin mysql",
+        "echo ecs_connect | cut -c1-20",
+        "echo ecs_connect; date",
+        r#"git commit -m "ecs_connect" && git push"#,
+        "grep -rn ecs_connect docs; make test",
+    ] {
+        assert_eq!(
+            only(&bash(command)),
+            Some(DenyOnly::RemoteCommand),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn a_cloud_credential_assignment_is_never_allowable() {
     // The chat redactor reads `AWS_ACCESS_KEY_ID=x` as a secret, which wins
     // over `remote_command`; either way Allow is not offered.

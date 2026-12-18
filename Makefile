@@ -385,6 +385,12 @@ MAC_TEST_MAX_ALLOWANCE ?= 300
 ## SHARD=1|2|3 runs one third of the classes (CI runs the three in parallel jobs; the
 ## assignment is macOS/ci/mac-shards.json, see docs/ci.md). Without SHARD it runs everything.
 ## The selection args are computed first so a bad config fails the target.
+## MAC_TEST_EXTRA_FLAGS is empty everywhere except the nightly class-map workflow
+## (.github/workflows/test-class-map-nightly.yml), which passes `-enableCodeCoverage YES` and
+## NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER (compiles the coverage recorder's
+## profile-runtime bindings into NostromoTests; a build without coverage could not link them).
+## Empty, the command is exactly the one every PR check runs.
+MAC_TEST_EXTRA_FLAGS ?=
 mac-test:
 	set -o pipefail; mkdir -p macOS/build; \
 	shard_args=""; \
@@ -392,7 +398,7 @@ mac-test:
 	cd macOS && xcodebuild -project Nostromo.xcodeproj -scheme NostromoTests \
 	  -destination 'platform=macOS' -derivedDataPath build $$shard_args \
 	  -test-timeouts-enabled YES -default-test-execution-time-allowance $(MAC_TEST_ALLOWANCE) \
-	  -maximum-test-execution-time-allowance $(MAC_TEST_MAX_ALLOWANCE) test \
+	  -maximum-test-execution-time-allowance $(MAC_TEST_MAX_ALLOWANCE) $(MAC_TEST_EXTRA_FLAGS) test \
 	  2>&1 | tee build/mac-test-full.log \
 	  | grep --line-buffered -E "error:|Executed [0-9]+ tests|Test Case .* failed|\*\* TEST|MEMORY-CAPTURE-COST|exceeded its execution time"
 
@@ -495,6 +501,16 @@ ios-test:
 	  CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES 2>&1 | tee iOS/build/ios-test-full.log \
 	  | grep --line-buffered -E "error:|Executed [0-9]+ tests|Test Case .* failed|\*\* TEST|exceeded its execution time"
 	@grep -Eq "Executed [1-9][0-9]* tests?" iOS/build/ios-test-full.log || { echo "ios-test: no tests executed (see iOS/build/ios-test-full.log)"; exit 1; }
+
+## TestFlight (docs/testflight.md): the `testflight-check` target says whether a release can go now (runs
+## no archive or upload); `testflight` archives, verifies, exports and uploads. Pass ARGS=--dry-run,
+## ARGS=--no-upload or ARGS=--allow-branch through to the script. Never run by CI.
+.PHONY: testflight testflight-check
+testflight:
+	scripts/testflight.sh $(ARGS)
+
+testflight-check:
+	scripts/testflight.sh --check $(ARGS)
 
 ## Build and install to the paired iPhone.
 ios-install: ios-build

@@ -67,6 +67,10 @@ final class MotherNoticeHeldBarTests: XCTestCase {
         #"{"tag":"\#(tag)","mode":"wake","held":{"count":2,"reason":"cap"},"chain_held":false,"wakes_by_day":[]}"#
     }
 
+    private func notRunning(_ tag: String = "cody-1", count: Int) -> String {
+        #"{"tag":"\#(tag)","mode":"wake","held":{"count":\#(count),"reason":"session_not_running"},"chain_held":false,"wakes_by_day":[]}"#
+    }
+
     private func free(_ tag: String = "cody-1") -> String {
         #"{"tag":"\#(tag)","mode":"wake","chain_held":false,"wakes_by_day":[]}"#
     }
@@ -94,6 +98,59 @@ final class MotherNoticeHeldBarTests: XCTestCase {
         let p = pane(following: true)
         p.states.send(state([capHeld()]))
         XCTAssertEqual(try XCTUnwrap(p.host.heldBar).textLabel.stringValue, MotherNoticeText.heldBarText(.cap))
+    }
+
+    func testASessionNotRunningHoldShowsHowManyNoticesWait() throws {
+        let p = pane(following: true)
+        p.states.send(state([notRunning(count: 3)]))
+        let bar = try XCTUnwrap(p.host.heldBar)
+        XCTAssertEqual(bar.textLabel.stringValue, "3 notices waiting \u{00B7} session not running")
+        XCTAssertEqual(bar.accessibilityLabel(), "3 notices waiting \u{00B7} session not running")
+    }
+
+    func testOneWaitingNoticeIsSingular() throws {
+        let p = pane(following: true)
+        p.states.send(state([notRunning(count: 1)]))
+        XCTAssertEqual(try XCTUnwrap(p.host.heldBar).textLabel.stringValue, "1 notice waiting \u{00B7} session not running")
+    }
+
+    func testTheCountFollowsTheDaemonInPlaceAndTheBarGoesWhenTheSessionStarts() throws {
+        let p = pane(following: true)
+        p.states.send(state([notRunning(count: 2)]))
+        let bar = try XCTUnwrap(p.host.heldBar)
+        p.states.send(state([notRunning(count: 5)]))
+        XCTAssertTrue(p.host.heldBar === bar, "the bar is kept, not rebuilt")
+        XCTAssertEqual(bar.textLabel.stringValue, "5 notices waiting \u{00B7} session not running")
+        p.states.send(state([free()]))
+        XCTAssertNil(p.host.heldBar, "the session started and the notices were delivered")
+    }
+
+    func testASessionNotRunningHoldWithNothingWaitingShowsNoBar() {
+        let p = pane(following: true)
+        p.states.send(state([notRunning(count: 0)]))
+        XCTAssertNil(p.host.heldBar)
+    }
+
+    func testALoopGuardStillWinsOverSessionNotRunning() throws {
+        let p = pane(following: true)
+        p.states.send(state([
+            #"{"tag":"cody-1","mode":"wake","held":{"count":2,"reason":"session_not_running"},"chain_held":true,"wakes_by_day":[]}"#]))
+        XCTAssertEqual(try XCTUnwrap(p.host.heldBar).textLabel.stringValue, MotherNoticeText.heldBarText(.loopGuard))
+    }
+
+    func testASessionNotRunningBarMovesNothingAndTakesNoFocus() {
+        for following in [true, false] {
+            let p = pane(following: following)
+            p.rig.assertNoMove("appears (following: \(following))", following: following) {
+                p.states.send(state([notRunning(count: 2)]))
+            }
+            XCTAssertNotNil(p.host.heldBar)
+            assertComposerUntouched(p, "session not running (following: \(following))")
+            p.rig.assertNoMove("goes (following: \(following))", following: following) {
+                p.states.send(state([free()]))
+            }
+            XCTAssertNil(p.host.heldBar)
+        }
     }
 
     func testTheTwoTextsDiffer() {

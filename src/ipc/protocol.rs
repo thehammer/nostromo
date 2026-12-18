@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent_bus::ActivityEvent,
     data::{
+        perri_curation::{
+            AlsoReviewed, Ecosystem, MyVerdict, QueueCuration, QueueGroup, QueueReason, Resurface,
+            SetBy, UpdateType,
+        },
         perri_pr::PrSnapshot,
         perri_queue::{CiState, PrQueueItem},
     },
@@ -164,6 +168,16 @@ where
 {
     let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(raw.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Decode a flag leniently: anything that is not a boolean (a newer peer's
+/// different type) reads as `false`, closed, instead of failing the whole frame.
+fn lenient_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| v.as_bool()).unwrap_or(false))
 }
 
 /// Decode `Subscribe.resume` leniently: a topic this build does not know (a
@@ -555,6 +569,102 @@ pub struct FocusMeta {
     /// and `project_path` stays `None`. Absent (an older app): false.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub no_codebase: Option<bool>,
+    /// The absolute folder the focus's session runs in: the project folder, or a
+    /// no-codebase focus's private folder. From the operator's app only, to
+    /// keep the focus's session running (`docs/session-autostart.md`). Local
+    /// only: stripped for every network peer and the uplink.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cwd: Option<String>,
+    /// `Some(false)`: the operator opted this focus out of keeping a session
+    /// running. `None` or `Some(true)`: eligible. Local only, like `cwd`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub keep_running: Option<bool>,
+}
+
+// ── session autostart ──────────────────────────────────────────────────────────
+
+/// Why queued auto-starts are waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartWaitReason {
+    LowMemory,
+    Limit,
+    Staggering,
+    NotReady,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Starts that are queued, and why they wait.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartWaiting {
+    pub count: u32,
+    pub reason: AutostartWaitReason,
+}
+
+/// What caused an auto-start attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartTrigger {
+    Boot,
+    Notice,
+    /// The periodic sweep found a focus with no session and no recent attempt.
+    Sweep,
+    #[serde(other)]
+    Unknown,
+}
+
+/// How the last auto-start attempt for a focus ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartOutcome {
+    Started,
+    AlreadyRunning,
+    DeferredNotReady,
+    DeferredLowMemory,
+    Floor,
+    Limit,
+    CrashLoop,
+    Failed,
+    NotEligible,
+    OptedOut,
+    StoppedByUser,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why the daemon holds a focus back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartHold {
+    CrashLoop,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One focus's auto-start facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartEntryState {
+    pub tag: String,
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trigger: Option<AutostartTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<AutostartOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<AutostartHold>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attempt_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Set while this focus is queued to start, and why it has not yet. Absent
+    /// from an older daemon, which only said how many were waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<AutostartWaitReason>,
 }
 
 // ── agent-authored pane layout (Phase 1: agent-driven-pane-layout) ───────────
@@ -603,7 +713,7 @@ impl ReplLeaf for PaneTree {
 ///
 /// Carries the fields `PerriPRRowModel` needs plus the `repo`/`number`
 /// identity the action path (`load_pr`, `approve`) keys on.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PrListItem {
     /// Repository in `owner/name` form.
     pub repo: String,
@@ -620,6 +730,12 @@ pub struct PrListItem {
     /// `true` when the PR has new activity since last review.
     #[serde(default)]
     pub new_activity: bool,
+    /// The PR author responded after the operator's last review.
+    #[serde(default)]
+    pub author_responded: bool,
+    /// Another human reviewed after the operator's last review.
+    #[serde(default)]
+    pub others_reviewed: bool,
     /// HTML URL for the PR.
     #[serde(default)]
     pub url: String,
@@ -633,6 +749,43 @@ pub struct PrListItem {
         deserialize_with = "deserialize_ticket_keys"
     )]
     pub tickets: Vec<String>,
+    /// Where the curated queue puts the row.  Absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<QueueGroup>,
+    /// The one reason chip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<QueueReason>,
+    /// A hidden row's group word (`awaiting_author`, `held`, `deferred`,
+    /// `ignored`, `ci_not_ready`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<QueueGroup>,
+    /// A hidden row's note: what a person or Perri typed, else the chip in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<SetBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resurface_on: Vec<Resurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_reviewed: Option<AlsoReviewed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_verdict: Option<MyVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_reviewed_head: Option<String>,
+    /// Dependabot rows: the bump's size and ecosystem, and whether it is in
+    /// the batch-ready group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_type: Option<UpdateType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<Ecosystem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_ready: bool,
 }
 
 /// Decode `tickets` keeping only well-formed keys, at most five: an agent can
@@ -666,7 +819,12 @@ pub enum PaneContentWire {
         interface: Option<DescribedInterfaceWire>,
     },
     /// A typed list of PR queue items, rendered by `PerriPRRow`.
-    PrList { items: Vec<PrListItem> },
+    PrList {
+        items: Vec<PrListItem>,
+        /// The queue's counts and revision, when the source has them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curation: Option<QueueCuration>,
+    },
     /// Transient loading state — agent signals "I'm refreshing this pane"
     /// before a slow fetch. The client shows a subtle spinner/indicator.
     Loading,
@@ -1199,6 +1357,18 @@ pub const FEATURE_RUN_COMMAND: &str = "run_command_v1";
 /// this is present; an older daemon would not know the frames.
 pub const FEATURE_DEVICE_APPROVALS: &str = "device_approvals_v1";
 
+/// The daemon takes `device_decisions_get` / `device_decisions_set` and sends
+/// `device_decisions_state`: the Mac's "Decisions from devices" switch (verified
+/// Mac app only; `docs/device-decisions.md`). Advertised to local peers only.
+pub const FEATURE_DEVICE_DECISIONS: &str = "device_decisions_v1";
+
+/// The primary answers a decision of its own sessions for an accepted Act
+/// iPhone or iPad (`device_act_decide` with `host` = `Welcome.host`) and tells
+/// each device whether it may (`decision_request.you_may_answer`). The phone
+/// offers answering only against a primary that lists this
+/// (`docs/device-decisions.md`, "On the primary").
+pub const FEATURE_ACT_DECIDE: &str = "act_decide_v1";
+
 /// The primary relays a paired Act device's pictures (`device_act_send.images`).
 /// The phone offers picture controls only against a primary that lists this AND
 /// a chat whose `session_device_gate` carries `images`.
@@ -1227,6 +1397,10 @@ pub const FEATURE_DEVICE_SHARING: &str = "device_sharing_v1";
 /// both installed; a Mac shows "Send to agent…" on report items only when it
 /// is present (an older daemon would answer `unknown_item`).
 pub const FEATURE_STANDUP_SEND: &str = "standup_send_v1";
+
+/// The daemon keeps every open focus's session running and sends
+/// `session_autostart_state` to the verified operator app (`docs/session-autostart.md`).
+pub const FEATURE_SESSION_AUTOSTART: &str = "session_autostart_v1";
 
 /// The optional capability advertised in `Welcome.features`: this daemon fills
 /// `SessionInfo`'s per-session activity counters (`agent_turns`,
@@ -1959,6 +2133,53 @@ impl DeviceApproveAnswer {
     }
 }
 
+/// What a device answers an open decision: one of its offered choices, or
+/// Dismiss. Anything else decodes `unknown`, which every check refuses
+/// `malformed` before the signature is looked at.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeviceDecisionAnswer {
+    Choice {
+        choice_id: String,
+    },
+    Dismiss,
+    #[serde(other)]
+    Unknown,
+}
+
+impl DeviceDecisionAnswer {
+    /// The answer as it is in the signed body: `choice:{choice_id}` or `dismiss`.
+    pub fn signed_form(&self) -> Option<String> {
+        match self {
+            Self::Choice { choice_id } => Some(format!("choice:{choice_id}")),
+            Self::Dismiss => Some("dismiss".to_string()),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Why a decision stays on the Mac that raised it, whatever the switch says:
+/// the card cannot be shown whole and checked on a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionStay {
+    TooManyChoices,
+    TooLong,
+    HiddenCharacters,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why `device_decisions_state` carries no new state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceDecisionsError {
+    NotOperatorApp,
+    SaveFailed,
+    #[serde(other)]
+    Unknown,
+}
+
 /// Why `device_approvals_state` carries no new state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1967,6 +2188,23 @@ pub enum DeviceApprovalsError {
     SaveFailed,
     #[serde(other)]
     Unknown,
+}
+
+/// The manual-state verbs of `ClientMsg::PerriQueueAct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerriQueueVerb {
+    Defer,
+    Ignore,
+    Hold,
+    Unhide,
+    /// A verb this daemon does not know: refused with `invalid_args`.
+    #[serde(other)]
+    Unknown,
+}
+
+fn ok_outcome() -> String {
+    "ok".to_owned()
 }
 
 /// Messages sent from a TUI client to the daemon.
@@ -2243,6 +2481,10 @@ pub enum ClientMsg {
     /// daemon's in-memory registry wholesale.
     FocusRegistryPush {
         focuses: Vec<FocusMeta>,
+        /// `Some(2)`: a complete list from the operator's app with run facts
+        /// (`FocusMeta.cwd`, `keep_running`). Absent: an older app.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<u32>,
     },
     /// Request a snapshot of the current focus registry.
     FocusList {
@@ -2589,6 +2831,57 @@ pub enum ClientMsg {
     FredSeed {
         request_id: String,
         text: String,
+    },
+
+    // ── Slack (the operator app's alone; see `docs/fred-slack.md`) ───────────
+    /// Read a conversation (or a thread). Answered with `ServerMsg::SlackConversation`,
+    /// or `SlackResult { ok: false }`.
+    SlackConversationRequest {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// At most 50.
+        limit: u32,
+        /// The `operator_nonce` from this connection's `Welcome`; the verb is
+        /// refused without it (and the answer-time peer re-check).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Mark a conversation (or thread) read up to `up_to_ts`. Only a person
+    /// asks: answered with `SlackResult`.
+    SlackMarkRead {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        up_to_ts: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Sign in with a user token (and an optional app token). The tokens are
+    /// secrets: `Debug` prints `<redacted>`, and they are never logged, echoed
+    /// or retained.
+    SlackSignIn {
+        request_id: String,
+        user_token: crate::data::slack::wire::SignInToken,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_token: Option<crate::data::slack::wire::SignInToken>,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// `auth.revoke`, delete the Keychain item, forget everything (and delete
+    /// the local marks file: an explicit sign-out is the person asking for it
+    /// all to go).
+    SlackSignOut {
+        request_id: String,
+        /// As on `slack_conversation_request`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
     },
 
     // ── model switching ───────────────────────────────────────────────────────
@@ -3069,6 +3362,37 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_via: Option<crate::data::authored_prs::snapshot::MergeVia>,
     },
+    /// Defer, ignore, hold or unhide a PR in the Perri queue (a manual state;
+    /// see `docs/perri-queue.md`). Answered with
+    /// `ServerMsg::PerriQueueActResult`. Verified app only: recorded as set by
+    /// the operator on this Mac. Nothing is written to GitHub. An argument the
+    /// verb does not take is refused (`invalid_args`).
+    PerriQueueAct {
+        request_id: String,
+        op: PerriQueueVerb,
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_to: Option<String>,
+        /// RFC 3339, or `YYYY-MM-DD` (midnight in the daemon's zone).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        /// Defer only; default true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resurface_on_new_head: Option<bool>,
+        /// Ignore only; default true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_head_changes: Option<bool>,
+    },
+    /// A PR's manual-state history, newest first, at most 50. Answered with
+    /// `ServerMsg::PerriQueueHistoryResp`. Verified app only.
+    PerriQueueHistory {
+        request_id: String,
+        repo: String,
+        number: u64,
+    },
 
     // ── device pairing (device side) ──────────────────────────────────────────
     /// A device asks whether a code is live (and, with `proof`, whether this
@@ -3242,6 +3566,21 @@ pub enum ClientMsg {
         answer: DeviceApproveAnswer,
         proof: crate::ipc::act::ActProof,
     },
+    /// An Act device's answer to an open decision on `host` (kind `decide`;
+    /// body = `"{request_id}\n{card_digest}\n{answer}"`, where the answer is
+    /// `choice:{choice_id}` or `dismiss`). Handled by the act pre-dispatch hook
+    /// for a `Paired` peer only; checked on the primary, then again by the
+    /// satellite (`docs/device-decisions.md`).
+    DeviceActDecide {
+        host: String,
+        tag: String,
+        /// The decision's request id (a UUID).
+        request_id: String,
+        /// The card digest (43 characters), as the device computed it.
+        card_digest: String,
+        answer: DeviceDecisionAnswer,
+        proof: crate::ipc::act::ActProof,
+    },
     /// An Act phone asks for a code to pair its Apple Watch (kind `pair_watch`;
     /// body = `nonce`, 16 or more random bytes, base64url). Signed with the
     /// phone's Act key. Handled by the act pre-dispatch hook for a `Paired`
@@ -3261,6 +3600,18 @@ pub enum ClientMsg {
     },
     /// Ask for the switch's state (operator app only). Answered `DeviceApprovalsState`.
     DeviceApprovalsGet {
+        request_id: String,
+    },
+    /// The Mac's "Decisions from devices" switch (operator app only, with the
+    /// connection's nonce). Answered `DeviceDecisionsState`.
+    DeviceDecisionsSet {
+        request_id: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operator_nonce: Option<String>,
+    },
+    /// Ask for the decisions switch's state (operator app only). Answered `DeviceDecisionsState`.
+    DeviceDecisionsGet {
         request_id: String,
     },
     /// The Mac switches device messages on or off for focus `tag` (operator
@@ -3350,6 +3701,47 @@ pub enum ClientMsg {
     /// (W15's reporter sends it when the daemon advertises `presence`). No reply.
     OperatorPresence {
         state: crate::push::wire::Presence,
+    },
+    /// The direct sender's state for `nostromo push status` (reply:
+    /// `PushAdmin`). A shell on the primary's (the operator app or another
+    /// local peer); refused for every network, paired and satellite peer.
+    PushAdminStatus {
+        request_id: String,
+    },
+    /// Send one fixed test notification to `device` (reply:
+    /// `PushAdminTestResult`). Same trust as `PushAdminStatus`.
+    PushAdminTest {
+        request_id: String,
+        device: String,
+    },
+
+    // ── environment access (G2; never from a network peer) ───────────────────
+    /// The person's answer to an `EnvTunnelConfirmRequest`. Operator app only;
+    /// from anyone else it is ignored.
+    EnvTunnelConfirmAnswer {
+        request_id: String,
+        approve: bool,
+    },
+    /// Open the policy tunnel `tunnel_id` (`nostromo tunnel open`). A local
+    /// peer; the daemon checks the asker's ancestry for a pinned launcher.
+    /// Replies `EnvTunnelOpened` or `EnvTunnelRefused`.
+    EnvTunnelOpen {
+        tunnel_id: String,
+    },
+    /// Close an open tunnel. Replies `EnvTunnelList` or `EnvTunnelRefused`.
+    EnvTunnelClose {
+        tunnel_id: String,
+    },
+    /// The tunnels open now. Replies `EnvTunnelList`.
+    EnvTunnelList,
+    /// Read and validate the policy file now, without loading it. Operator
+    /// app only. Replies `EnvPolicyPreview`.
+    EnvPolicyReloadPreview,
+    /// Load the policy shown in the preview `preview_id`: the same connection,
+    /// within 120 s, and the file unchanged since. Operator app only. Replies
+    /// `EnvPolicyState`.
+    EnvPolicyReloadConfirm {
+        preview_id: String,
     },
 }
 
@@ -3847,6 +4239,12 @@ pub enum ServerMsg {
         /// absent from a daemon without `"seq"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seq_epoch: Option<u64>,
+        /// The name this primary answers to in a device's signed action (the
+        /// `host` a phone signs a decision of one of this Mac's own sessions
+        /// for). Sent to network peers by a primary that answers such decisions
+        /// (`act_decide_v1`); absent otherwise. Additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Activity(ActivityEvent),
     MotherJobs {
@@ -3904,6 +4302,16 @@ pub enum ServerMsg {
         /// would otherwise push every requested review once the fetch lands).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         queue_unfetched: bool,
+        /// Rows the curated queue keeps out of sight (waiting on the author,
+        /// held, checks not ready), each with its `group` and `reason`.
+        /// Additive: absent from an older daemon (read as none) and omitted
+        /// when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queue_hidden: Vec<PrQueueItem>,
+        /// Counts per group and the queue revision. Additive: absent from an
+        /// older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curation: Option<crate::data::perri_curation::QueueCuration>,
     },
 
     /// Broadcast snapshot of Fred's mailbox + calendar state. Re-sent whenever
@@ -4172,6 +4580,30 @@ pub enum ServerMsg {
         repo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_owner: Option<String>,
+        /// A device this Mac accepts could answer this decision now: the
+        /// switch is on, the focus is not sensitive or protected, and the card
+        /// can be shown whole. Host-side fact: never on a frame to any peer.
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "lenient_flag"
+        )]
+        devices_may_answer: bool,
+        /// Why this decision stays on the Mac, from its content alone.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        stays_on_host: Option<DecisionStay>,
+        /// Whether the connection this frame goes to may answer it. Declared
+        /// here, stamped by the primary only; never sent by a host.
+        #[serde(
+            default,
+            skip_serializing_if = "std::ops::Not::not",
+            deserialize_with = "lenient_flag"
+        )]
+        you_may_answer: bool,
     },
 
     /// A `DecisionRequest` has been resolved — answered, dismissed, timed
@@ -4191,6 +4623,10 @@ pub enum ServerMsg {
         /// The satellite this frame came from; `None` is the daemon's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The device that answered, by name; absent when the Mac itself did
+        /// (or the request timed out or was cancelled).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_device: Option<String>,
     },
 
     // ── permission approvals (AP0b) ──────────────────────────────────────────
@@ -4319,6 +4755,21 @@ pub enum ServerMsg {
         reason: Option<String>,
     },
 
+    /// Which focuses the daemon keeps a session for, and what it last did about
+    /// each (REPLACE semantics): sent only to the verified operator app, after
+    /// the welcome and on change (at most once a second). `LocalOnly`: it names
+    /// tags and is never sent to a network peer, the uplink or a paired device.
+    SessionAutostartState {
+        /// The most sessions the daemon keeps started on its own.
+        max: u32,
+        /// Seconds between two starts.
+        stagger_secs: u32,
+        /// Present while starts are waiting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<AutostartWaiting>,
+        entries: Vec<AutostartEntryState>,
+    },
+
     /// Which sessions are waiting for a Claude sign-in, as a whole picture
     /// (REPLACE semantics): broadcast on every change and replayed to a local
     /// peer after Subscribe. `needs_login` is false exactly when `sessions` is
@@ -4437,6 +4888,48 @@ pub enum ServerMsg {
     WorkSendResult {
         request_id: String,
         result: crate::data::work::WorkResult<crate::data::work::SendOutcome>,
+    },
+    /// Slack's state: the source's status, the workspace, who he is and the
+    /// conversation list. Broadcast on change and retained (replaced, never
+    /// appended); never leaves this Mac.
+    SlackState {
+        status: crate::data::fred_needs_you::FredSourceStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<crate::data::slack::wire::SlackWorkspace>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        me: Option<crate::data::slack::wire::SlackMe>,
+        /// The host the operator named as holding Slack, from this host's own
+        /// config; never learned from a peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elsewhere_host: Option<String>,
+        /// Mark read reaches Slack (the sign-in has write permission).
+        #[serde(default)]
+        mark_read_available: bool,
+        #[serde(default)]
+        conversations: Vec<crate::data::slack::wire::SlackConversationRow>,
+    },
+    /// Targeted answer to `SlackConversationRequest`; never broadcast, never retained.
+    SlackConversation {
+        request_id: String,
+        conversation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<String>,
+        messages: Vec<crate::data::slack::wire::SlackMessageWire>,
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newest_shown_ts: Option<crate::data::slack::model::Ts>,
+    },
+    /// Targeted answer to a Slack verb; never broadcast, never retained.
+    SlackResult {
+        request_id: String,
+        op: crate::data::slack::wire::SlackOp,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::data::slack::wire::SlackRefusal>,
+        /// For `missing_scopes` / `unexpected_write_scopes`: the scope names
+        /// (not secret).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scopes: Vec<String>,
     },
     /// Sent once to a network (TCP) peer after it subscribes: these topics are
     /// deliberately not delivered over this transport.
@@ -4953,6 +5446,27 @@ pub enum ServerMsg {
     AuthoredPrs {
         snapshot: crate::data::authored_prs::AuthoredPrsSnapshot,
     },
+    /// Targeted answer to `PerriQueueAct`: `ok` or a code (`invalid_args`,
+    /// `not_found`, `no_effect_on_checks`, `head_unknown`, `not_saved`,
+    /// `perri_off`, `not_permitted`, `requires_secure_connection`, …). On
+    /// `ok`, the queue's revision after
+    /// the op and the group the row now shows in.
+    PerriQueueActResult {
+        request_id: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<crate::data::perri_curation::QueueGroup>,
+    },
+    /// Targeted answer to `PerriQueueHistory`: the entries, newest first.
+    /// `outcome` is `ok` or a refusal code (then `entries` is empty).
+    PerriQueueHistoryResp {
+        request_id: String,
+        entries: Vec<crate::data::perri_curation::audit::AuditEntry>,
+        #[serde(default = "ok_outcome")]
+        outcome: String,
+    },
 
     // ── device pairing (daemon → device) ──────────────────────────────────────
     PairOffer {
@@ -5011,10 +5525,43 @@ pub enum ServerMsg {
         /// it (holds Act and is accepted by the host). Never sent to the relay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tag: Option<String>,
+        /// This device may answer the item itself. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_answer: bool,
+        /// A decision's request id, to a device the item may be told to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// How an item that is no longer waiting ended, for ten minutes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<crate::push::wire::PushEnded>,
     },
     /// This device's settings, the read-only host classes and work owners, and
     /// whether notifications are getting through.
     PushStatus(crate::push::wire::PushStatusBody),
+    /// The reply to `PushAdminStatus`; written only to the connection that asked.
+    PushAdmin {
+        request_id: String,
+        body: crate::push::wire::PushAdminBody,
+    },
+    /// The reply to `PushAdminTest`: the class of what came of the one send, and
+    /// Apple's status and closed reason word when it answered. Never a token.
+    PushAdminTestResult {
+        request_id: String,
+        /// Absent when no request was made (see `refused`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<crate::push::wire::PushResultClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The environment Apple answered for; absent when it did not answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<crate::push::wire::PushEnvironment>,
+        /// Set when push is off or the test was refused without a request:
+        /// `off:<reason>`, `rate_limited` or `unknown_device`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
 
     // ── device administration (daemon → local admin client) ───────────────────
     DevicePairing {
@@ -5187,6 +5734,41 @@ pub enum ServerMsg {
         host: Option<String>,
         card: crate::approvals::device::DeviceApprovalCardWire,
     },
+    /// A work satellite's open decision in full, for the accepted Act devices
+    /// of that host to answer with a signed `device_act_decide`. The one way
+    /// decision text leaves a work host (`docs/device-decisions.md`, "Work
+    /// hosts"): `tag` is the pseudonymous tag the host publishes, and the card
+    /// is held in memory by the primary and written only to a paired Act
+    /// iPhone or iPad. Never broadcast, subscribed to, replayed, published or
+    /// logged (`ServerClass::ActCard`).
+    DeviceDecisionCard {
+        tag: String,
+        request_id: String,
+        prompt: String,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        detail: Option<String>,
+        choices: Vec<DecisionChoice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        deadline: Option<chrono::DateTime<chrono::Utc>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        agent_class: Option<crate::push::wire::AgentClass>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient_option"
+        )]
+        stays_on_host: Option<DecisionStay>,
+    },
     /// The Mac's "Approvals from devices" switch, to the operator app: in reply
     /// to `device_approvals_get` / `_set` (with its `request_id`) and
     /// broadcast to the operator app's connections on a change. `LocalOnly`.
@@ -5199,6 +5781,17 @@ pub enum ServerMsg {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<DeviceApprovalsError>,
+    },
+    /// The Mac's "Decisions from devices" switch, to the operator app: in reply
+    /// to `device_decisions_get` / `_set` and broadcast on a change. `LocalOnly`.
+    DeviceDecisionsState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// The switch. Omitted on a refusal (`not_operator_app`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<DeviceDecisionsError>,
     },
     /// A satellite to its local operator app: the devices (by name) that
     /// are attached to focus `tag` and accepted here. `LocalOnly`; display only.
@@ -5298,6 +5891,164 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seen_fingerprint: Option<String>,
     },
+
+    // ── environment access (G2; local peers only, never a network peer) ──────
+    /// A pinned launcher asked for a tunnel the policy says needs a person's
+    /// click. Targeted to operator-app connections that declared
+    /// `env_tunnel_confirm`, and to no one else. Closed facts only: no
+    /// account, host, path or command.
+    EnvTunnelConfirmRequest {
+        request_id: String,
+        tunnel_id: String,
+        class: crate::env_access::EnvClass,
+        access: crate::env_access::Access,
+        /// The policy's label for what the tunnel reaches (`portal database`).
+        host_class: String,
+        /// The launcher's name from the policy.
+        launcher: String,
+        ttl_secs: u64,
+        /// The agent session whose `claude` is an ancestor of the asker, as the
+        /// daemon worked it out; `null` when none is.
+        focus_tag: Option<String>,
+        /// RFC 3339 UTC: when the daemon gives up waiting.
+        expires_at: String,
+    },
+    /// How a tunnel confirm request ended (the sheet closes): `approved`,
+    /// `denied`, `timed_out`, `operator_gone` or `requester_gone`. Targeted to
+    /// the same connections as the request.
+    EnvTunnelResolved {
+        request_id: String,
+        outcome: String,
+    },
+    /// The tunnel is open on `127.0.0.1:port` until `expires_at` (RFC 3339 UTC).
+    /// The reply to `env_tunnel_open`, to the asker alone.
+    EnvTunnelOpened {
+        tunnel_id: String,
+        port: u16,
+        expires_at: String,
+    },
+    /// An `env_tunnel_open` or `env_tunnel_close` was refused; `code` is one of
+    /// a closed set (see `docs/environment-access.md`).
+    EnvTunnelRefused {
+        code: String,
+    },
+    /// The tunnels open now (the reply to `env_tunnel_list` and to a close).
+    EnvTunnelList {
+        tunnels: Vec<EnvTunnelListEntry>,
+    },
+    /// What a policy reload would load, for the operator app to confirm.
+    /// Closed facts only: ids, classes, access, labels, TTLs, launcher names,
+    /// whether each launcher's pin differs from the loaded policy's, and what
+    /// changed against the loaded policy in closed words. Never an account id,
+    /// role, host, path or URL.
+    EnvPolicyPreview {
+        preview_id: String,
+        /// `loaded`, `absent` or `rejected`: what the file on disk is now.
+        state: String,
+        /// The rejection reason when `state` is `rejected`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        tunnels: Vec<EnvPolicyPreviewTunnel>,
+        launchers: Vec<EnvPolicyPreviewLauncher>,
+        /// What the daemon holds now (`loaded`, `absent` or `rejected`): what
+        /// the change marks compare against. Present whenever this daemon
+        /// sends change marks; an older daemon sends neither.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<String>,
+        /// Loaded tunnels the file no longer has (`change: removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_tunnels: Vec<EnvPolicyPreviewTunnel>,
+        /// Loaded launchers the file no longer has (`change: removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_launchers: Vec<EnvPolicyPreviewLauncher>,
+        /// The file's `watcher` setting, when it can be loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watcher: Option<crate::env_access::policy::WatcherMode>,
+        /// Policy-wide settings that differ from the loaded policy's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings_changed: Vec<crate::env_access::policy::PolicySetting>,
+    },
+    /// The policy the daemon holds (`loaded`, `absent` or `rejected` with its
+    /// `reason`). The reply to `env_policy_reload_confirm`; `refused` says why a
+    /// confirm changed nothing (`preview_unknown`, `preview_expired`,
+    /// `preview_stale`).
+    EnvPolicyState {
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+        /// What the tunnel watcher does now (`mode`: `enforce`, `observe` or
+        /// `none`; `source`: `policy` or `no_policy`). Additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watcher: Option<crate::env_access::watcher::WatcherStatus>,
+    },
+    /// The tunnel watcher (G2w) found an SSM/ECS process the broker did not
+    /// start: it `killed` it (an agent session's, under `watcher = "enforce"`),
+    /// tried and failed (`kill_failed`), found it gone or changed just before
+    /// the signal (`vanished`), or only `seen` it. `focus_tag` is the agent
+    /// session it was tied to, `null` when none. `count`: how many such
+    /// events this notice stands for (notices are coalesced to one per focus
+    /// per 30 s; absent means 1). Targeted to operator-app connections that
+    /// declared `env_tunnel_confirm`. Closed facts only: no pid, argv, path or
+    /// host.
+    EnvTunnelUnsanctioned {
+        kind: crate::env_access::watcher::TunnelKind,
+        focus_tag: Option<String>,
+        action: crate::env_access::watcher::WatcherAction,
+        #[serde(
+            default = "crate::env_access::watcher::one",
+            skip_serializing_if = "crate::env_access::watcher::is_one"
+        )]
+        count: u32,
+    },
+}
+
+/// One open tunnel in `EnvTunnelList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvTunnelListEntry {
+    pub tunnel_id: String,
+    pub class: crate::env_access::EnvClass,
+    pub access: crate::env_access::Access,
+    pub host_class: String,
+    pub port: u16,
+    /// RFC 3339 UTC.
+    pub expires_at: String,
+}
+
+/// One tunnel in an `EnvPolicyPreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPolicyPreviewTunnel {
+    pub id: String,
+    pub class: crate::env_access::EnvClass,
+    pub access: crate::env_access::Access,
+    pub host_class: String,
+    pub ttl_secs: u64,
+    /// The operator attests its database user can only SELECT (a staging read
+    /// tunnel with one opens without asking).
+    #[serde(default)]
+    pub read_only_db_user: bool,
+    /// Against the loaded policy; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::env_access::policy::EntryChange>,
+    /// What changed, when `change` is `changed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<crate::env_access::policy::TunnelAspect>,
+}
+
+/// One launcher in an `EnvPolicyPreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPolicyPreviewLauncher {
+    pub name: String,
+    pub tunnels: Vec<String>,
+    /// Its pin differs from the loaded policy's (or it is new).
+    pub hash_changed: bool,
+    /// Against the loaded policy; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::env_access::policy::EntryChange>,
+    /// What changed, when `change` is `changed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<crate::env_access::policy::LauncherAspect>,
 }
 
 /// How a satellite's uplink to its primary is secured, or why it is not up
@@ -5359,6 +6110,8 @@ impl ServerMsg {
             ServerMsg::FocusRegistryUpdated { .. } => Some(Topic::Focuses),
             ServerMsg::PerriState { .. } => Some(Topic::Perri),
             ServerMsg::FredState { .. } => Some(Topic::Fred),
+            // Slack's frames are numbered by no ring: `slack_state` is the
+            // retained latest (replayed on subscribe), the rest are targeted.
             ServerMsg::FocusLayout { .. }
             | ServerMsg::PaneContent { .. }
             | ServerMsg::FocusCreated { .. }
@@ -6172,6 +6925,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let json = serde_json::to_string(&full).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -6192,6 +6947,8 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
         let json = serde_json::to_string(&minimal).unwrap();
         let back: FocusMeta = serde_json::from_str(&json).unwrap();
@@ -6314,9 +7071,12 @@ mod tests {
             label: None,
             project_path: None,
             select_for_client: None,
+            cwd: None,
+            keep_running: None,
         };
 
         round_trip_client(ClientMsg::FocusRegistryPush {
+            schema: None,
             focuses: vec![meta.clone()],
         });
         round_trip_client(ClientMsg::FocusList { host: None });
@@ -6396,6 +7156,8 @@ mod tests {
                 label: None,
                 project_path: None,
                 select_for_client: None,
+                cwd: None,
+                keep_running: None,
             },
             host: None,
         });
@@ -6884,6 +7646,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
     }
 
@@ -6901,12 +7665,15 @@ mod tests {
             author: "alice".into(),
             bucket: "requested".into(),
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: "https://github.com/acme/web/pull/42".into(),
             ci_state: CiState::Success,
             head_sha: "abc123".into(),
             is_bot: false,
             tickets: vec![],
             changed_lines: None,
+            ..Default::default()
         };
         let snap = PrSnapshot {
             pr_number: Some(42),
@@ -6938,7 +7705,55 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         });
+    }
+
+    #[test]
+    fn perri_state_round_trips_hidden_rows_and_curation() {
+        use crate::data::perri_curation::{QueueCounts, QueueCuration, QueueGroup, QueueReason};
+        use crate::data::perri_queue::PrQueueItem;
+        let hidden = PrQueueItem {
+            repo: "acme/web".into(),
+            number: 7,
+            group: Some(QueueGroup::AwaitingAuthor),
+            reason: Some(QueueReason::WaitingCommented),
+            ..Default::default()
+        };
+        round_trip_server(ServerMsg::PerriState {
+            tag: "perri".into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: None,
+            queue_unfetched: false,
+            queue_hidden: vec![hidden],
+            curation: Some(QueueCuration {
+                revision: 3,
+                counts: QueueCounts {
+                    awaiting_author: 1,
+                    ..Default::default()
+                },
+                import_notice: None,
+            }),
+        });
+    }
+
+    #[test]
+    fn perri_state_without_hidden_rows_or_curation_decodes_and_omits_them() {
+        let frame = r#"{"type":"perri_state","tag":"perri","queue":[],"current":null}"#;
+        match serde_json::from_str::<ServerMsg>(frame).unwrap() {
+            ServerMsg::PerriState {
+                queue_hidden,
+                curation,
+                ..
+            } => {
+                assert!(queue_hidden.is_empty());
+                assert_eq!(curation, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -6950,6 +7765,8 @@ mod tests {
             jira_site: None,
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["type"], "perri_state");
@@ -6974,6 +7791,8 @@ mod tests {
             jira_site: Some("carefeed.atlassian.net".into()),
             host: None,
             queue_unfetched: false,
+            queue_hidden: vec![],
+            curation: None,
         })
         .unwrap();
         assert_eq!(v["jira_site"], "carefeed.atlassian.net");
@@ -7085,10 +7904,14 @@ mod tests {
                     bucket: "requested".into(),
                     ci_state: CiState::Success,
                     new_activity: false,
+                    author_responded: false,
+                    others_reviewed: false,
                     url: "https://github.com/acme/web/pull/42".into(),
                     head_sha: "abc123".into(),
                     tickets: vec![],
+                    ..Default::default()
                 }],
+                curation: None,
             },
             freshness: None,
             address: None,
@@ -7107,9 +7930,12 @@ mod tests {
             bucket: "requested".into(),
             ci_state: crate::data::perri_queue::CiState::Success,
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: String::new(),
             head_sha: String::new(),
             tickets: vec![],
+            ..Default::default()
         })
         .unwrap();
         raw["tickets"] = serde_json::json!([
@@ -7132,9 +7958,12 @@ mod tests {
             bucket: "requested".into(),
             ci_state: crate::data::perri_queue::CiState::Success,
             new_activity: false,
+            author_responded: false,
+            others_reviewed: false,
             url: String::new(),
             head_sha: String::new(),
             tickets,
+            ..Default::default()
         };
         let v = serde_json::to_value(mk(vec!["CORE-1".into()])).unwrap();
         assert_eq!(v["tickets"], serde_json::json!(["CORE-1"]));
@@ -7151,7 +7980,11 @@ mod tests {
     #[test]
     fn pane_content_pr_list_wire_kind() {
         let json: serde_json::Value = serde_json::from_str(
-            &serde_json::to_string(&PaneContentWire::PrList { items: vec![] }).unwrap(),
+            &serde_json::to_string(&PaneContentWire::PrList {
+                items: vec![],
+                curation: None,
+            })
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json["kind"], "pr_list");
@@ -7438,6 +8271,7 @@ mod tests {
             enabled_agents: None,
             disabled_agents: None,
             seq_epoch: None,
+            host: None,
         };
         let v = serde_json::to_value(&plain).unwrap();
         assert!(
@@ -7453,6 +8287,7 @@ mod tests {
             enabled_agents: None,
             disabled_agents: None,
             seq_epoch: None,
+            host: None,
         };
         round_trip_server(operator.clone());
         assert_eq!(
@@ -7476,6 +8311,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         });
     }
 
@@ -7494,6 +8332,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         })
         .unwrap();
         let obj = v.as_object().unwrap();
@@ -7520,6 +8361,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         });
     }
 
@@ -7598,6 +8442,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         })
         .unwrap();
         assert_eq!(v["type"], "decision_request");
@@ -7722,6 +8569,7 @@ mod tests {
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
             host: None,
+            by_device: None,
         });
     }
 
@@ -7733,6 +8581,7 @@ mod tests {
             resolution: DecisionResolution::Dismissed,
             choice_id: None,
             host: None,
+            by_device: None,
         });
     }
 
@@ -7747,6 +8596,7 @@ mod tests {
             resolution: DecisionResolution::Timeout,
             choice_id: None,
             host: None,
+            by_device: None,
         })
         .unwrap();
         let obj = v.as_object().unwrap();
@@ -7762,6 +8612,7 @@ mod tests {
             resolution: DecisionResolution::Timeout,
             choice_id: None,
             host: None,
+            by_device: None,
         });
     }
 
@@ -7773,6 +8624,7 @@ mod tests {
             resolution: DecisionResolution::Answered,
             choice_id: Some("approve".into()),
             host: None,
+            by_device: None,
         })
         .unwrap();
         assert_eq!(v["choice_id"], "approve");
@@ -7786,6 +8638,7 @@ mod tests {
             resolution: DecisionResolution::Cancelled,
             choice_id: None,
             host: None,
+            by_device: None,
         })
         .unwrap();
         assert_eq!(v["type"], "decision_resolved");
@@ -10393,6 +11246,7 @@ mod work_wire_tests {
                 enabled_agents: None,
                 disabled_agents: None,
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"features":["work","approvals_v1"],"operator_nonce":"cd34"}"#,
         );
@@ -10409,6 +11263,7 @@ mod work_wire_tests {
                 enabled_agents: Some(vec!["mother".into(), "teri".into()]),
                 disabled_agents: Some(vec!["fred".into(), "perri".into()]),
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"enabled_agents":["mother","teri"],"disabled_agents":["fred","perri"]}"#,
         );
@@ -10425,6 +11280,7 @@ mod work_wire_tests {
                 enabled_agents: None,
                 disabled_agents: Some(vec![]),
                 seq_epoch: None,
+                host: None,
             },
             r#"{"type":"welcome","protocol_version":4,"daemon_pid":9,"disabled_agents":[]}"#,
         );
@@ -12680,6 +13536,180 @@ mod act_send_wire_tests {
     }
 
     #[test]
+    fn the_decide_verb_and_the_decisions_switch_frames_round_trip_under_their_wire_names() {
+        let decide = round_trip_client(ClientMsg::DeviceActDecide {
+            host: "studio".into(),
+            tag: "cody-1".into(),
+            request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+            card_digest: "d".repeat(43),
+            answer: DeviceDecisionAnswer::Choice {
+                choice_id: "yes".into(),
+            },
+            proof: proof(),
+        });
+        assert_eq!(decide["type"], "device_act_decide");
+        assert_eq!(
+            decide["answer"],
+            serde_json::json!({"kind": "choice", "choice_id": "yes"})
+        );
+        let dismiss = round_trip_client(ClientMsg::DeviceActDecide {
+            host: "studio".into(),
+            tag: "cody-1".into(),
+            request_id: "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11".into(),
+            card_digest: "d".repeat(43),
+            answer: DeviceDecisionAnswer::Dismiss,
+            proof: proof(),
+        });
+        assert_eq!(dismiss["answer"], serde_json::json!({"kind": "dismiss"}));
+        // An answer from the future (or one that must not exist) decodes `unknown`.
+        for wire in [
+            serde_json::json!({"kind": "free_text", "text": "x"}),
+            serde_json::json!({"kind": "other"}),
+        ] {
+            let mut v = decide.clone();
+            v["answer"] = wire;
+            let msg: ClientMsg = serde_json::from_value(v).unwrap();
+            assert!(matches!(
+                msg,
+                ClientMsg::DeviceActDecide {
+                    answer: DeviceDecisionAnswer::Unknown,
+                    ..
+                }
+            ));
+        }
+        let set = round_trip_client(ClientMsg::DeviceDecisionsSet {
+            request_id: "r".into(),
+            enabled: true,
+            operator_nonce: Some("n".into()),
+        });
+        assert_eq!(set["type"], "device_decisions_set");
+        let get = round_trip_client(ClientMsg::DeviceDecisionsGet {
+            request_id: "r".into(),
+        });
+        assert_eq!(get["type"], "device_decisions_get");
+        let state = round_trip_server(ServerMsg::DeviceDecisionsState {
+            request_id: None,
+            enabled: None,
+            error: Some(DeviceDecisionsError::NotOperatorApp),
+        });
+        assert_eq!(state["type"], "device_decisions_state");
+        assert_eq!(state["error"], "not_operator_app");
+        assert!(state.get("enabled").is_none(), "hidden from a refused peer");
+        assert!(state.get("request_id").is_none());
+    }
+
+    #[test]
+    fn a_decision_flag_of_the_wrong_type_reads_closed_and_the_frame_still_decodes() {
+        for bad in ["\"yes\"", "1", "null", "[true]", "{\"a\":1}"] {
+            let text = format!(
+                r#"{{"type":"decision_request","tag":"t","request_id":"r","prompt":"p","choices":[],"devices_may_answer":{bad},"you_may_answer":{bad}}}"#
+            );
+            match serde_json::from_str::<ServerMsg>(&text) {
+                Ok(ServerMsg::DecisionRequest {
+                    devices_may_answer,
+                    you_may_answer,
+                    ..
+                }) => assert!(!devices_may_answer && !you_may_answer, "{bad}"),
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        let on = r#"{"type":"decision_request","tag":"t","request_id":"r","prompt":"p","choices":[],"devices_may_answer":true,"you_may_answer":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<ServerMsg>(on),
+            Ok(ServerMsg::DecisionRequest {
+                devices_may_answer: true,
+                you_may_answer: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_new_decision_facts_are_omitted_when_unset_and_named_when_set() {
+        let frame = |devices_may_answer, stays_on_host, you_may_answer| {
+            serde_json::to_value(ServerMsg::DecisionRequest {
+                tag: "t".into(),
+                request_id: "r".into(),
+                prompt: "p".into(),
+                detail: None,
+                choices: vec![],
+                context_pane_id: None,
+                host: None,
+                deadline: None,
+                agent_class: None,
+                operator_presence: None,
+                repo: None,
+                repo_owner: None,
+                devices_may_answer,
+                stays_on_host,
+                you_may_answer,
+            })
+            .unwrap()
+        };
+        let plain = frame(false, None, false);
+        for key in ["devices_may_answer", "stays_on_host", "you_may_answer"] {
+            assert!(plain.get(key).is_none(), "{key} is omitted when unset");
+        }
+        let set = frame(true, Some(DecisionStay::TooManyChoices), true);
+        assert_eq!(set["devices_may_answer"], true);
+        assert_eq!(set["stays_on_host"], "too_many_choices");
+        assert_eq!(set["you_may_answer"], true);
+        for (stay, name) in [
+            (DecisionStay::TooLong, "too_long"),
+            (DecisionStay::HiddenCharacters, "hidden_characters"),
+        ] {
+            assert_eq!(frame(false, Some(stay), false)["stays_on_host"], name);
+        }
+        let resolved = |by: Option<&str>| {
+            serde_json::to_value(ServerMsg::DecisionResolved {
+                tag: "t".into(),
+                request_id: "r".into(),
+                resolution: DecisionResolution::Answered,
+                choice_id: Some("a".into()),
+                host: None,
+                by_device: by.map(str::to_string),
+            })
+            .unwrap()
+        };
+        assert!(resolved(None).get("by_device").is_none());
+        assert_eq!(
+            resolved(Some("Sample iPhone"))["by_device"],
+            "Sample iPhone"
+        );
+    }
+
+    #[test]
+    fn an_older_frame_without_the_facts_decodes_with_them_unset() {
+        let old: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "decision_request", "tag": "t", "request_id": "r", "prompt": "p",
+            "choices": [{"id": "a", "label": "A"}]
+        }))
+        .unwrap();
+        assert!(matches!(
+            old,
+            ServerMsg::DecisionRequest {
+                devices_may_answer: false,
+                stays_on_host: None,
+                you_may_answer: false,
+                ..
+            }
+        ));
+        // A reason a newer daemon adds reads `unknown`, and does not fail the frame.
+        let newer: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "decision_request", "tag": "t", "request_id": "r", "prompt": "p",
+            "choices": [], "stays_on_host": "a_reason_from_the_future"
+        }))
+        .unwrap();
+        assert!(matches!(
+            newer,
+            ServerMsg::DecisionRequest {
+                stays_on_host: Some(DecisionStay::Unknown),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn an_attach_without_the_flag_is_the_attach_it_always_was() {
         let plain = round_trip_client(ClientMsg::SessionAttach {
             tag: "t".into(),
@@ -12948,3 +13978,7 @@ mod act_unknown_state_wire_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "protocol_autostart_tests.rs"]
+mod autostart_wire_tests;

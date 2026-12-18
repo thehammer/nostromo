@@ -1,0 +1,323 @@
+//! The curated Perri queue: which PRs need the operator, and which wait.
+//!
+//! One computation, in the daemon, that every surface reads (PRD
+//! `curated-review-queue`).  This module holds the closed vocabulary that
+//! travels on the wire; [`rules`] is the pure decision, [`dependabot`] reads a
+//! dependabot PR's title and branch, and [`revision`] numbers the result.
+//!
+//! The manual states (defer, ignore, hold, and "show in Needs you") live in
+//! [`store`], are checked by [`validate`], changed through [`handle`], logged
+//! in [`audit`] and timed by [`clock`]; [`import`] reads Perri's old ignore
+//! file once.
+//!
+//! Every enum is closed, `snake_case` on the wire, and decodes a word it does
+//! not know to `Unknown`, so an older client never fails on a newer daemon's
+//! frame.  Unknown is **shown**: a client treats a row it cannot place as one
+//! that needs the operator.
+
+pub mod audit;
+pub mod clock;
+pub mod dependabot;
+pub mod handle;
+pub mod import;
+pub mod revision;
+pub mod rules;
+pub mod store;
+pub mod validate;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Where a queue row sits.  `Deferred` and `Ignored` are produced only by the
+/// manual states, not by the automatic rules in [`rules`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueGroup {
+    NeedsYou,
+    BumpsReady,
+    AwaitingAuthor,
+    Held,
+    Deferred,
+    Ignored,
+    CiNotReady,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The one reason chip a row carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueReason {
+    ReviewRequested,
+    ReviewRequestedAgain,
+    NewPr,
+    AuthorReplied,
+    NewCommits,
+    ReviewDismissed,
+    MentionedYou,
+    ReadyAgain,
+    BumpReady,
+    WaitingChangesRequested,
+    WaitingCommented,
+    HeldRuleMajor,
+    HeldRuleActions,
+    HeldRuleOurCommits,
+    HeldRuleUnknownUpdate,
+    /// A held PR's target version differs from the one it was held at.
+    NewTargetVersion,
+    ChecksFailing,
+    ChecksRunning,
+    /// A fact the rules need could not be read: shown, never held or offered.
+    FactsMissing,
+    /// Held by a person or Perri (the row's `hidden` says who and why).
+    ManualHold,
+    /// Deferred by a person or Perri.
+    ManualDefer,
+    /// Ignored by a person or Perri.
+    ManualIgnore,
+    /// Waiting on the author, but shown in Needs you by hand for this head.
+    ShownByHand,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether another human reviewed after the operator's last review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlsoReviewed {
+    None,
+    Reviewed,
+    ChangesRequested,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The operator's newest verdict on the PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MyVerdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    None,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateType {
+    Patch,
+    Minor,
+    Major,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ecosystem {
+    Npm,
+    Actions,
+    Composer,
+    Other,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the daemon read about a dependabot PR.  `update_type` is absent for a
+/// group update or a title it could not read; the rule treats that as major.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DependabotFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_type: Option<UpdateType>,
+    #[serde(default)]
+    pub ecosystem: Ecosystem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Safe to approve in one sweep: the row is in `bumps_ready`.
+    #[serde(default)]
+    pub batch_ready: bool,
+    /// A commit by someone other than dependabot is on the branch.  Absent
+    /// when unknown (not read, or more than 100 commits): the rule treats
+    /// anything but a known `false` as "yes".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_foreign_commits: Option<bool>,
+}
+
+/// Rows per group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueueCounts {
+    #[serde(default)]
+    pub needs_you: u32,
+    #[serde(default)]
+    pub bumps_ready: u32,
+    #[serde(default)]
+    pub awaiting_author: u32,
+    #[serde(default)]
+    pub held: u32,
+    #[serde(default)]
+    pub deferred: u32,
+    #[serde(default)]
+    pub ignored: u32,
+    #[serde(default)]
+    pub ci_not_ready: u32,
+}
+
+impl QueueCounts {
+    pub fn add(&mut self, group: QueueGroup) {
+        let slot = match group {
+            QueueGroup::NeedsYou | QueueGroup::Unknown => &mut self.needs_you,
+            QueueGroup::BumpsReady => &mut self.bumps_ready,
+            QueueGroup::AwaitingAuthor => &mut self.awaiting_author,
+            QueueGroup::Held => &mut self.held,
+            QueueGroup::Deferred => &mut self.deferred,
+            QueueGroup::Ignored => &mut self.ignored,
+            QueueGroup::CiNotReady => &mut self.ci_not_ready,
+        };
+        *slot += 1;
+    }
+}
+
+/// The queue's counts and a revision that moves only when the curated result
+/// does, so a surface can tell "same queue" from "changed" without diffing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueueCuration {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub counts: QueueCounts,
+    /// "Imported n holds from Perri's notes", for 24 hours after the one-time
+    /// import of the ignore file.  Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_notice: Option<ImportNotice>,
+}
+
+/// How many lines of Perri's ignore file became live states, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportNotice {
+    pub imported: u32,
+    pub at: DateTime<Utc>,
+}
+
+/// A manual state on one PR.  One PR has at most one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualState {
+    /// Someone else has it, or later.
+    Deferred,
+    /// Not the operator's to review.
+    Ignored,
+    /// Parked on purpose; survives rebases.
+    Held,
+    /// "Show in Needs you" on a row waiting on its author: the automatic
+    /// `awaiting_author` is suppressed until the head changes.
+    ShownByHand,
+    /// A word this build does not know (a newer daemon's store or frame).
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ManualState {
+    /// The wire word.
+    pub fn word(self) -> &'static str {
+        match self {
+            ManualState::Deferred => "deferred",
+            ManualState::Ignored => "ignored",
+            ManualState::Held => "held",
+            ManualState::ShownByHand => "shown_by_hand",
+            ManualState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Who set a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetByKind {
+    /// The operator, from the Mac app (or, later, a device).
+    Operator,
+    /// Perri's session, over MCP.
+    Perri,
+    /// The daemon's own rule (the dependabot hold).
+    Rule,
+    /// The one-time import of Perri's ignore file.
+    Import,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who set a state: the kind, and a label (the Mac's or device's name for the
+/// operator, the focus tag for Perri, empty for a rule and the import).  It
+/// records who, it does not prove who.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct SetBy {
+    pub kind: SetByKind,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl SetBy {
+    pub fn operator(label: &str) -> Self {
+        SetBy {
+            kind: SetByKind::Operator,
+            label: label.to_owned(),
+        }
+    }
+
+    pub fn perri(tag: &str) -> Self {
+        SetBy {
+            kind: SetByKind::Perri,
+            label: tag.to_owned(),
+        }
+    }
+
+    pub fn rule() -> Self {
+        SetBy {
+            kind: SetByKind::Rule,
+            label: String::new(),
+        }
+    }
+
+    pub fn import() -> Self {
+        SetBy {
+            kind: SetByKind::Import,
+            label: String::new(),
+        }
+    }
+}
+
+/// What brings a hidden row back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resurface {
+    NewHead,
+    Until,
+    Rerequested,
+    TargetVersion,
+    AuthorActivity,
+    ChecksGreen,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// What [`rules::curate`] decided for one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Curated {
+    pub group: QueueGroup,
+    pub reason: QueueReason,
+    pub also_reviewed: AlsoReviewed,
+}

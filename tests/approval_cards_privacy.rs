@@ -108,9 +108,18 @@ fn json_of(frames: Vec<ServerMsg>) -> Vec<String> {
         .collect()
 }
 
+/// List the host's focuses, then attach, as a phone does. The primary routes an
+/// attach only for a focus the host has published to it, which it learns from
+/// the host's registry frames and from the answers to a focus list: sent back
+/// to back, the attach can reach the primary before that answer and be refused
+/// there (`stays_on_host`), and then no transcript and no card follow.
 async fn attach(conn: &mut Conn, cards: bool) {
     conn.send(&ClientMsg::FocusList {
         host: Some(HOST.into()),
+    })
+    .await;
+    conn.next_matching("the focus list", |m| {
+        matches!(m, ServerMsg::FocusListResp { .. })
     })
     .await;
     conn.send(&ClientMsg::SessionAttach {
@@ -181,6 +190,20 @@ async fn scenario(switch_on: bool) -> Observed {
         &mut tcp,
     ] {
         c.sync().await;
+    }
+    // Every paired device's attach took: a refused one is sent no transcript and
+    // no card, and "it was sent no canary" would hold for no reason.
+    for c in [
+        &mut w.phone.conn,
+        &mut no_flag.conn,
+        &mut watch.conn,
+        &mut unaccepted.conn,
+    ] {
+        c.next_matching(
+            "the attach's transcript snapshot",
+            |m| matches!(m, ServerMsg::SessionTurns { tag, .. } if tag == TAG),
+        )
+        .await;
     }
     // Let every attach settle before the prompt arrives.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -580,13 +603,17 @@ fn no_device_approval_frame_is_ingested_or_dispatched_by_the_push_engine() {
     use nostromo::push::{Dispatched, PushEngine};
     let dir = tempfile::tempdir().unwrap();
     let cfg = nostromo::config::PushConfig {
-        relay_url: Some("http://127.0.0.1:9".into()),
-        relay_token_path: Some(dir.path().join("token")),
         state_dir: Some(dir.path().join("push")),
         ..Default::default()
     };
-    let engine =
-        PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+    let engine = PushEngine::with_sender(
+        Arc::new(move || cfg.clone()),
+        "local".into(),
+        None,
+        Arc::new(nostromo::push::transport::RecordingTransport::new()),
+        nostromo::push::SenderInfo::default(),
+    )
+    .expect("engine");
     let card: DeviceApprovalCardWire = serde_json::from_value(json!({
         "card_id": "c".repeat(43), "stall_id": "s".repeat(16), "nonce": "n".repeat(22),
         "card_digest": "d".repeat(43), "agent": {"name": "Cody"}, "tool_name": "Bash",

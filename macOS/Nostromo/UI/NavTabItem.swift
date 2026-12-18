@@ -99,6 +99,38 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private(set) var blocking = 0
     /// "iPhone can send here", in the tooltip only (the row draws nothing for it).
     private var devicePresenceText: String?
+    /// The one-line start-problem text drawn beside a regular row's name (opted out, deferred, failing, held).
+    /// Nil, and nothing drawn, in the normal case. The same words as the head of `autostartNote`.
+    var autostartLine: String? {
+        didSet {
+            guard autostartLine != oldValue else { return }
+            autostartLabel.stringValue = autostartLine ?? ""
+            autostartLabel.setAccessibilityValue(autostartLine)
+            autostartLabel.isHidden = autostartLine == nil
+            needsLayout = true
+        }
+    }
+    /// What the status label shows. Exposed for tests.
+    var autostartVisibleText: String? { autostartLabel.isHidden ? nil : autostartLabel.stringValue }
+    var autostartLabelForTesting: NSTextField { autostartLabel }
+    private let autostartLabel: NSTextField = {
+        let l = NSTextField(labelWithString: "")
+        l.isHidden = true   // built-in rows never show it
+        return l
+    }()
+    private var autostartClearsPill: NSLayoutConstraint?
+    private var autostartClearsAttentionDot: NSLayoutConstraint?
+    /// The quiet start-problem line (opted out, deferred, failing, held), in the tooltip and help. Nil in the normal case.
+    var autostartNote: String? {
+        didSet {
+            guard autostartNote != oldValue else { return }
+            updateToolTip()
+            if !focus.isBuiltIn {
+                setAccessibilityHelp([baseSecondary.flatMap { $0.isEmpty ? nil : $0 }, autostartNote]
+                    .compactMap { $0 }.joined(separator: "\n"))
+            }
+        }
+    }
     private(set) var waiting = 0
     var blockingPillText: String? { blocking > 0 ? Self.countText(blocking) : nil }
     var waitingPillText: String? { waiting > 0 ? Self.countText(waiting) : nil }
@@ -169,6 +201,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         didSet {
             attentionDot.isHidden = !needsAttention
             labelClearsAttentionDot?.isActive = needsAttention
+            autostartClearsAttentionDot?.isActive = needsAttention
             pillClearsAttentionDot?.isActive = needsAttention
             pillAtEdge?.isActive = !needsAttention
             updateBadgeReserve()
@@ -400,6 +433,32 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             ])
         }
 
+        // A regular row's start-problem text: one muted line after the name, same line, so the row's height
+        // never changes. It gives way first (low compression resistance) and truncates with an ellipsis.
+        if !focus.isBuiltIn {
+            autostartLabel.font = Theme.navSubFont
+            autostartLabel.textColor = Theme.fgMuted
+            autostartLabel.lineBreakMode = .byTruncatingTail
+            autostartLabel.maximumNumberOfLines = 1
+            autostartLabel.translatesAutoresizingMaskIntoConstraints = false
+            // Lower than the name's (250), so the line shrinks and truncates before the name does.
+            autostartLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .horizontal)
+            autostartLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            addSubview(autostartLabel)
+            // Pinned 6 pt after the name's trailing edge (the name's own line, not the secondary-text slot). The
+            // pin is soft so a name that fills the row squeezes the line to nothing instead of breaking layout.
+            let pin = autostartLabel.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 6)
+            pin.priority = NSLayoutConstraint.Priority(750)
+            autostartClearsAttentionDot = autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: attentionDot.leadingAnchor, constant: -4)
+            autostartClearsAttentionDot?.isActive = needsAttention
+            NSLayoutConstraint.activate([
+                pin,
+                autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: dot.leadingAnchor, constant: -4),
+                autostartLabel.centerYAnchor.constraint(equalTo: label.centerYAnchor),
+                autostartLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0),
+            ])
+        }
+
         labelClearsAttentionDot = label.trailingAnchor.constraint(lessThanOrEqualTo: attentionDot.leadingAnchor, constant: -4)
         labelClearsAttentionDot?.isActive = needsAttention
 
@@ -442,6 +501,9 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         pillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         labelClearsPill = label.trailingAnchor.constraint(lessThanOrEqualTo: pillBox.leadingAnchor, constant: -4)
+        if !focus.isBuiltIn {
+            autostartClearsPill = autostartLabel.trailingAnchor.constraint(lessThanOrEqualTo: pillBox.leadingAnchor, constant: -4)
+        }
 
         // Environment badges (hazard red) just after the label: see `badgeClip`. These two constraints are
         // soft (800 and 900) and active only while badges show; the required ones above are untouched.
@@ -550,6 +612,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             pillBox.isHidden = true
         }
         labelClearsPill?.isActive = !pillBox.isHidden
+        autostartClearsPill?.isActive = !pillBox.isHidden
         updateBadgeReserve()
         applyNeedsYou(blocking: badge?.blocking ?? 0, waiting: badge?.waiting ?? 0)
 
@@ -615,7 +678,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     private func updateToolTip() {
         let counts = FocusBadge.needsYouPhrase(blocking: blocking, waiting: waiting)
         let secondary = focus.isBuiltIn ? nil : baseSecondary.flatMap { $0.isEmpty ? nil : $0 }
-        let text = [counts, activityState.toolTip, devicePresenceText, secondary].compactMap { $0 }.joined(separator: "\n")
+        let text = [counts, activityState.toolTip, devicePresenceText, autostartNote, secondary].compactMap { $0 }.joined(separator: "\n")
         toolTip = text.isEmpty ? nil : text
     }
 

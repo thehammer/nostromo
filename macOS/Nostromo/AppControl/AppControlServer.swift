@@ -57,6 +57,7 @@ final class AppControlServer {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { ctlLog.error("socket() failed errno=\(errno)"); return }
+        SocketSafety.disableSigPipe(fd)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let cap = MemoryLayout.size(ofValue: addr.sun_path)
@@ -92,6 +93,8 @@ final class AppControlServer {
         while listenFD >= 0 {
             let client = accept(listenFD, nil, nil)
             if client < 0 { if errno == EINTR { continue } else { return } }
+            // A client that disconnects before the reply must not kill the app with SIGPIPE.
+            SocketSafety.disableSigPipe(client)
             queue.async { [weak self] in self?.serve(client) }
         }
     }

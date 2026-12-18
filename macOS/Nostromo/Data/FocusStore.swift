@@ -104,6 +104,14 @@ final class FocusStore {
         save()
     }
 
+    /// "Keep Session Running": saves (which pushes the registry) like `setLabel`.
+    func setKeepRunning(_ keep: Bool, for id: String) {
+        guard let idx = focuses.firstIndex(where: { $0.id == id }), !focuses[idx].isBuiltIn,
+              focuses[idx].keepRunning != keep else { return }
+        focuses[idx].keepRunning = keep
+        save()
+    }
+
     func remove(_ focus: Focus) {
         guard !focus.isBuiltIn else { return }
         // Guard on membership so a double-remove (e.g. two windows racing a
@@ -153,7 +161,9 @@ final class FocusStore {
                 initial_model:   f.initialModel,
                 initial_effort:  f.initialEffort,
                 no_codebase:     f.noCodebase ? true : nil,
-                label:           Focus.normalizedLabel(f.label)
+                label:           Focus.normalizedLabel(f.label),
+                cwd:             f.isBuiltIn ? nil : f.sessionWorkingDirectory,
+                keep_running:    (f.isBuiltIn || f.keepRunning) ? nil : false
             )
         }
     }

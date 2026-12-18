@@ -61,7 +61,7 @@ final class HostedFrameGoldenTests: XCTestCase {
     private func request(_ kind: String) throws
         -> (host: String?, tag: String, requestId: String, prompt: String, detail: String?, choices: [DecisionChoice]) {
         let frame = try hosted("decision_request", kind)
-        guard case let .decisionRequest(tag, requestId, prompt, detail, choices, _) = frame.msg else {
+        guard case let .decisionRequest(tag, requestId, prompt, detail, choices, _, _, _, _) = frame.msg else {
             XCTFail("decision_request.\(kind).json decoded as \(frame.msg)")
             throw FixtureProblem.wrongShape
         }
@@ -71,7 +71,7 @@ final class HostedFrameGoldenTests: XCTestCase {
     private func resolved(_ kind: String) throws
         -> (host: String?, tag: String, requestId: String, resolution: String, choiceId: String?) {
         let frame = try hosted("decision_resolved", kind)
-        guard case let .decisionResolved(tag, requestId, resolution, choiceId) = frame.msg else {
+        guard case let .decisionResolved(tag, requestId, resolution, choiceId, _) = frame.msg else {
             XCTFail("decision_resolved.\(kind).json decoded as \(frame.msg)")
             throw FixtureProblem.wrongShape
         }

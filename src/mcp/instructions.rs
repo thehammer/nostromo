@@ -69,9 +69,11 @@ const DEVICE_NOTE_LINE: &str = "- A line at the start of your turn's <nostromo-n
 
 const PR_CLAIM_LINE: &str = "- Opened a PR by hand (gh pr create) from outside your working copy? Call nostromo.claim_pr so its notices and overview row come to this focus.";
 
-const PERRI_PART: &str = "- perri.record_verdict: you can record your verdict on one of the user's own PRs \
-(load it with ToolSearch `select:mcp__nostromo__perri_record_verdict`). It records only, for the PR's \
-current head, and needs the full 40-hex head sha. Reviews of other people's PRs are never recorded.";
+const PERRI_PART: &str =
+    "- perri.record_verdict: record your verdict on one of the user's own PRs \
+(load it with ToolSearch `select:mcp__nostromo__perri_record_verdict`). Records only, for the \
+current head; needs the full 40-hex head sha. Not for others' PRs. \
+list_pr_queue = Needs you; defer_pr, ignore_pr, hold_pr park PRs.";
 
 const CLAUDIA_PART: &str = "- The Mother overview lists the user's open PRs with a Perri badge and a Merge button. \
 The button is enabled only when a human approved, checks are green and Perri approved the CURRENT head. \

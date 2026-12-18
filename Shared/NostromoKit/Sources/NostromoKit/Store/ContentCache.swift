@@ -19,17 +19,19 @@ public final class ContentCache: @unchecked Sendable {
         "mother_jobs", "perri_state", "focus_list_resp", "focus_registry_updated", "session_list_resp", "hosts",
     ]
 
-    /// Wire `type`s the cache accepts ONLY when they name a satellite host: its held decisions and
-    /// approval counts, shown read-only as "Answer it on your Mac". The primary's own are never kept
-    /// (a decision's question is the operator's own to answer at the Mac). A `decision_resolved` for
-    /// a host is not kept either: it removes the decision it resolved.
-    public static let hostedOnlyTypes: Set<String> = ["decision_request", "approval_pending"]
+    /// Wire `type`s the cache accepts ONLY when they name a satellite host: its approval counts. The
+    /// primary's own are never kept.
+    public static let hostedOnlyTypes: Set<String> = ["approval_pending"]
+
+    /// Wire `type`s that are NEVER written to disk, whichever host sent them: a decision's prompt, detail
+    /// and choice labels are held in memory only (a work host's text must not be persisted). Judged by the
+    /// message type, not by the kind of host. `load()` also drops any such frame an older build wrote.
+    public static let neverCachedTypes: Set<String> = ["decision_request", "decision_resolved"]
 
     public struct Frame: Codable, Equatable {
         public let type: String
         public let host: String?
-        /// `tag` for `perri_state` and `approval_pending` (one per focus), `request_id` for
-        /// `decision_request`; `nil` for the single-instance frames.
+        /// `tag` for `perri_state` and `approval_pending` (one per focus), `nil` for the single-instance frames.
         public let key: String?
         public let json: String
     }
@@ -76,7 +78,16 @@ public final class ContentCache: @unchecked Sendable {
     public func load() -> Snapshot? {
         queue.sync {
             guard let data = try? Data(contentsOf: url),
-                  let snapshot = try? Self.decoder.decode(Snapshot.self, from: data) else { return nil }
+                  var snapshot = try? Self.decoder.decode(Snapshot.self, from: data) else { return nil }
+            // A decision frame an older build wrote: gone from what is returned and from disk.
+            let kept = snapshot.frames.filter { !Self.neverCachedTypes.contains($0.type) }
+            if kept.count != snapshot.frames.count {
+                snapshot.frames = kept
+                frames = Dictionary(kept.map { (Self.slot($0), $0) }, uniquingKeysWith: { _, last in last })
+                persistRemoval()
+                if kept.isEmpty { return nil }
+                return snapshot
+            }
             // Take the saved frames as the live set, so a later write extends them.
             frames = Dictionary(snapshot.frames.map { (Self.slot($0), $0) }, uniquingKeysWith: { _, last in last })
             return snapshot
@@ -91,10 +102,7 @@ public final class ContentCache: @unchecked Sendable {
         guard let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               let type = json["type"] as? String,
               let text = String(data: raw, encoding: .utf8) else { return }
-        if host != nil, type == "decision_resolved" {
-            forgetDecision(host: host, requestId: json["request_id"] as? String)
-            return
-        }
+        if Self.neverCachedTypes.contains(type) { return }
         guard Self.cachedTypes.contains(type) || (host != nil && Self.hostedOnlyTypes.contains(type)) else { return }
         // A registry update replaces the list, so they share a slot.
         let canonical = type == "focus_registry_updated" ? "focus_list_resp" : type
@@ -102,19 +110,6 @@ public final class ContentCache: @unchecked Sendable {
         queue.async { [self] in
             frames[Self.slot(frame)] = frame
             scheduleWrite()
-        }
-    }
-
-    /// Forgets every held satellite `decision_request`, in memory and on disk (waits for it). The
-    /// primary does not retain a satellite's decisions, so once the phone is connected again a held
-    /// one cannot be vouched for, and one answered at the Mac meanwhile never sends its
-    /// `decision_resolved`: without this it would sit in the file (and reappear on a cold launch).
-    public func forgetHostedDecisions() {
-        queue.sync {
-            let held = frames.filter { $0.value.type == "decision_request" && $0.value.host != nil }.keys
-            guard !held.isEmpty else { return }
-            for slot in held { frames.removeValue(forKey: slot) }
-            persistRemoval()
         }
     }
 
@@ -141,16 +136,6 @@ public final class ContentCache: @unchecked Sendable {
 
     // MARK: - Private
 
-    /// A resolved decision is no longer there to answer: drop it from what is held and from disk.
-    private func forgetDecision(host: String?, requestId: String?) {
-        guard let requestId else { return }
-        let probe = Frame(type: "decision_request", host: host, key: requestId, json: "")
-        queue.async { [self] in
-            guard frames.removeValue(forKey: Self.slot(probe)) != nil else { return }
-            persistRemoval()
-        }
-    }
-
     /// Called after `frames` lost something: the file must not outlive it, so rewrite it now (or
     /// delete it when nothing remains, since `write()` keeps the file when there is nothing to write).
     /// Must run on `queue`.
@@ -167,7 +152,6 @@ public final class ContentCache: @unchecked Sendable {
     private static func key(type: String, json: [String: Any]) -> String? {
         switch type {
         case "perri_state", "approval_pending": return json["tag"] as? String
-        case "decision_request":                return json["request_id"] as? String
         default:                                return nil
         }
     }

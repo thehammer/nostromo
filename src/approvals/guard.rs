@@ -4,6 +4,12 @@
 //! runs one. [`evaluate`] decides from the PreToolUse hook payload and a
 //! [`PaneProbe`] alone: no config file, env switch, permission mode or rule
 //! list can turn a block into an allow.
+//!
+//! Database tunnels are not the guard's to allow: the daemon alone opens a
+//! port-forward, for a launcher pinned in the root-owned environment policy
+//! ([`crate::env_access`]). The guard still blocks every typed SSM/ECS session
+//! in every environment, whatever the profile. The full contract, rewritten
+//! for sanctioned tunnels, is in `docs/production-shell-guard.md`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -18,11 +24,16 @@ use serde_json::Value;
 use super::expand;
 use super::inert;
 use super::keys::{self, Buffers, Key};
+use super::narrow;
 use super::shell::{self, SimpleCommand, Word};
 use super::tmux_bin;
 
 /// What the agent is told when the guard blocks a call (verbatim, contract §5).
 pub const GUARD_MESSAGE: &str = "Blocked by Nostromo's production-shell guard: agents may not open or type into production shells. Give the user the command to run themselves.";
+
+/// What the agent is told when it tries to write the environment policy
+/// ([`RULE_POLICY_WRITE`]).
+pub const POLICY_WRITE_MESSAGE: &str = "Blocked by Nostromo's production-shell guard: agents may not change the environment policy. Ask the user.";
 
 /// What the agent is told when the guard itself could not run (fail closed).
 pub const FAIL_CLOSED_MESSAGE: &str =
@@ -79,6 +90,18 @@ pub const RULE_TOOL_NAME: &str = "tool_name";
 pub const RULE_COMMAND: &str = "command";
 /// Rule id: tmux input aimed at (or possibly at) a remote pane.
 pub const RULE_TMUX_INPUT: &str = "tmux_input";
+/// Rule id: a file tool writes inside the environment policy's directory.
+pub const RULE_POLICY_WRITE: &str = "env_policy_write";
+
+/// What the agent is told for a block by `rule_id`: [`POLICY_WRITE_MESSAGE`]
+/// for [`RULE_POLICY_WRITE`], [`GUARD_MESSAGE`] for every other rule.
+pub fn block_message(rule_id: &str) -> &'static str {
+    if rule_id == RULE_POLICY_WRITE {
+        POLICY_WRITE_MESSAGE
+    } else {
+        GUARD_MESSAGE
+    }
+}
 
 /// The guard could not decide (a probe failed where the answer mattered).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -144,7 +167,7 @@ pub struct SystemPaneProbe {
 }
 
 /// `(pid, ppid, args)` for every process.
-type ProcessTable = Vec<(u32, u32, String)>;
+pub type ProcessTable = Vec<(u32, u32, String)>;
 
 /// How long one `tmux` or `ps` run may take.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -211,30 +234,49 @@ impl SystemPaneProbe {
 
     fn processes(&self) -> Result<&ProcessTable, ProbeError> {
         self.processes
-            .get_or_init(|| {
-                let mut cmd = Command::new("/bin/ps");
-                cmd.env_clear();
-                cmd.args(["-axo", "pid=,ppid=,args="]);
-                let out = run_with_timeout(&mut cmd, "ps")?;
-                if !out.status.success() {
-                    return Err(ProbeError::Failed {
-                        command: "ps".into(),
-                        message: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-                    });
-                }
-                Ok(String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        let mut it = line.split_whitespace();
-                        let pid = it.next()?.parse().ok()?;
-                        let ppid = it.next()?.parse().ok()?;
-                        Some((pid, ppid, it.collect::<Vec<_>>().join(" ")))
-                    })
-                    .collect())
-            })
+            .get_or_init(process_snapshot)
             .as_ref()
             .map_err(Clone::clone)
     }
+}
+
+/// `(pid, ppid, args)` for every process: [`process_snapshot_grouped`] without
+/// the group. Shared by the pane probe and the environment-access launcher
+/// check.
+pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
+    Ok(process_snapshot_grouped()?
+        .into_iter()
+        .map(|(pid, ppid, _, args)| (pid, ppid, args))
+        .collect())
+}
+
+/// `(pid, ppid, pgid, args)` for every process.
+pub type GroupedProcessTable = Vec<(u32, u32, u32, String)>;
+
+/// One `ps -axo pid=,ppid=,pgid=,args=` snapshot of every process, bounded by
+/// [`PROBE_TIMEOUT`] and run with an empty environment. Used by the tunnel
+/// watcher, and by [`process_snapshot`] for everyone else.
+pub fn process_snapshot_grouped() -> Result<GroupedProcessTable, ProbeError> {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.env_clear();
+    cmd.args(["-axo", "pid=,ppid=,pgid=,args="]);
+    let out = run_with_timeout(&mut cmd, "ps")?;
+    if !out.status.success() {
+        return Err(ProbeError::Failed {
+            command: "ps".into(),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let ppid = it.next()?.parse().ok()?;
+            let pgid = it.next()?.parse().ok()?;
+            Some((pid, ppid, pgid, it.collect::<Vec<_>>().join(" ")))
+        })
+        .collect())
 }
 
 /// tmux at a fixed install location, so a `tmux` an agent puts earlier on
@@ -769,7 +811,10 @@ fn relative_target(target: &str) -> bool {
 
 /// Decide whether this tool call may run.
 ///
-/// 1. The tool name ([`RULE_TOOL_NAME`]).
+/// 1. The tool name ([`RULE_TOOL_NAME`]). A `Write`, `Edit`, `MultiEdit` or
+///    `NotebookEdit` whose `file_path` / `notebook_path` is inside the
+///    environment policy's directory ([`RULE_POLICY_WRITE`], see
+///    [`in_policy_dir`]).
 /// 2. Every `command` / `cmd` / `script` string, unless it only mentions a
 ///    marker as data ([`inert`]: `git commit -m "… ecs_connect …"`), with quotes and backslashes
 ///    deleted (so `bash -c`, `eval`, here-doc bodies and `e"c"s_connect` are
@@ -801,6 +846,9 @@ pub fn evaluate(payload: &HookPayload, probe: &dyn PaneProbe) -> Result<GuardVer
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"));
+    if let Some(verdict) = policy_write(payload, &cwd) {
+        return Ok(verdict);
+    }
     for raw in command_strings(&payload.tool_input) {
         if let Some(verdict) = evaluate_command(raw, &cwd, probe)? {
             return Ok(verdict);
@@ -816,6 +864,70 @@ struct Analysis {
     normalized: String,
     decoded: Vec<String>,
     texts: Vec<String>,
+}
+
+/// The file tools that write a file ([`RULE_POLICY_WRITE`]).
+const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// [`RULE_POLICY_WRITE`]: a file tool writing inside the environment policy's
+/// directory, on either platform.
+fn policy_write(payload: &HookPayload, cwd: &Path) -> Option<GuardVerdict> {
+    if !WRITE_TOOLS.contains(&payload.tool_name.as_str()) {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    ["file_path", "notebook_path"]
+        .iter()
+        .filter_map(|key| payload.tool_input.get(key).and_then(Value::as_str))
+        .any(|path| in_policy_dir(path, cwd, home.as_deref()))
+        .then(|| {
+            block(
+                RULE_POLICY_WRITE,
+                format!(
+                    "{} into the environment policy directory",
+                    payload.tool_name
+                ),
+            )
+        })
+}
+
+/// Is `path` inside the policy directory of either platform, after `~`
+/// expansion (with `home`), joining a relative path onto `cwd`, and resolving
+/// `.` and `..` lexically? Compared without case everywhere (macOS file
+/// systems usually ignore it; on Linux this only blocks more).
+pub fn in_policy_dir(path: &str, cwd: &Path, home: Option<&Path>) -> bool {
+    let expanded = match (path.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    };
+    let parts = lexical_parts(&cwd.join(expanded));
+    [
+        crate::env_access::policy::MACOS_POLICY_PATH,
+        crate::env_access::policy::LINUX_POLICY_PATH,
+    ]
+    .iter()
+    .filter_map(|file| Path::new(file).parent())
+    .any(|dir| parts.starts_with(&lexical_parts(dir)))
+}
+
+/// The components of an absolute `path`, lower-cased, with `.` dropped and
+/// `..` taking one off (never above the root).
+fn lexical_parts(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut out: Vec<String> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(n.to_string_lossy().to_lowercase()),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// What [`Analysis::marker`] found.
@@ -869,13 +981,48 @@ impl Analysis {
 
     /// Rule 2 (and the rule 3 words that need no tmux): is `raw` a production
     /// shell, whatever tmux does with it?
-    fn marker(&self, raw: &str) -> Marker {
-        let (parsed, normalized, decoded, texts) =
-            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
-        // A command that only mentions a marker, as data, is not a remote shell.
-        if inert::is_inert_mention(raw, parsed) {
+    fn marker(&self, raw: &str, narrow: bool) -> Marker {
+        if let Some(detail) = self.tightened(raw) {
+            return Marker::Blocked(detail);
+        }
+        // A command that only mentions a marker, as data, is not a remote shell
+        // ([`inert`]: every command is a data program; [`narrow`], when `narrow`:
+        // one pipeline of read-only programs, or one note). Text with look-alike
+        // characters (`；` for `;`, a zero-width space) is read differently by
+        // people and by the shell: no exemption.
+        if !inert::has_disguising_char(raw)
+            && (inert::is_inert_mention(raw, &self.parsed)
+                || (narrow && narrow::is_allowed_mention(raw)))
+        {
             return Marker::Inert;
         }
+        match self.scan() {
+            Marker::Blocked(detail) => Marker::Blocked(detail),
+            _ => Marker::Clear,
+        }
+    }
+
+    /// Text that runs what it decodes, or a marker in an assigned value: blocked
+    /// before any exemption, whether or not a marker shows.
+    fn tightened(&self, raw: &str) -> Option<String> {
+        if let Some(m) = inert::assigned_marker(&self.parsed, word_markers()) {
+            return Some(format!("`{m}` is assigned to a variable"));
+        }
+        let joined = join_continuations(raw);
+        let reparsed;
+        let parsed = if joined == raw {
+            &self.parsed
+        } else {
+            reparsed = shell::parse(&joined);
+            &reparsed
+        };
+        inert::runs_decoded_text(&joined, parsed).then(|| "decoded text is run".to_owned())
+    }
+
+    /// The text scans: a production shell in any form the text can be read in.
+    fn scan(&self) -> Marker {
+        let (parsed, normalized, decoded, texts) =
+            (&self.parsed, &self.normalized, &self.decoded, &self.texts);
         if let Some(m) = texts.iter().find_map(|t| marker_find(t)) {
             return Marker::Blocked(format!("command matches `{m}`"));
         }
@@ -885,6 +1032,29 @@ impl Analysis {
             .find_map(|c| aws_remote_shell(&c.words))
         {
             return Marker::Blocked(format!("command runs `{op}`"));
+        }
+        // A glob as the command word (`ecs_conne?t ap`, `* ap`) runs whatever file it
+        // matches; the shell tools are scripts on the path.
+        if let Some(w) = parsed.commands.iter().find_map(|c| {
+            let at = shell::command_word_index(&c.words)?;
+            let w = &c.words[at];
+            (w.text.contains(['*', '?', '['])
+                && shell::basename(&w.text)
+                    .chars()
+                    .filter(|c| !"*?[]".contains(*c))
+                    .count()
+                    >= 4
+                && !w.text.contains(['(', ')', ';'])
+                && word_markers()
+                    .iter()
+                    .chain(&["ecs_build_command"])
+                    .any(|m| expand::glob_match(shell::basename(&w.pattern), m)))
+            .then_some(w)
+        }) {
+            return Marker::Blocked(format!(
+                "command word `{}` is a glob that can match a production-shell command",
+                snippet(&w.text)
+            ));
         }
         if let Some(w) = parsed
             .commands
@@ -921,31 +1091,47 @@ impl Analysis {
 /// (no tmux, no I/O), for callers that must not let a command text become a
 /// production shell.
 pub(crate) fn remote_shell_marker(text: &str) -> Option<String> {
+    marker_of(text, true)
+}
+
+/// [`remote_shell_marker`] without the narrow exemption ([`narrow`]): only a command
+/// made wholly of data programs ([`inert::is_inert_mention`]) is clear of a marker
+/// it mentions. For the callers that *learn* an approval rule from a command or let
+/// a paired device approve one.
+pub(crate) fn remote_shell_marker_strict(text: &str) -> Option<String> {
+    marker_of(text, false)
+}
+
+fn marker_of(text: &str, narrow: bool) -> Option<String> {
     match Analysis::of(text) {
         Err(TooLarge) => Some(TOO_LARGE_DETAIL.to_owned()),
-        Ok(analysis) => match analysis.marker(text) {
+        Ok(analysis) => match analysis.marker(text, narrow) {
             Marker::Blocked(detail) => Some(detail),
             Marker::Inert => None,
-            // `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a
-            // command word built from expansions is not run blind (the same
-            // rule `evaluate_command` applies per command, which needs no tmux).
-            Marker::Clear => analysis
-                .parsed
-                .commands
-                .iter()
-                .find_map(|c| {
-                    shell::command_word_index(&c.words)
-                        .map(|i| &c.words[i])
-                        .filter(|w| built_from_expansions(w))
-                })
-                .map(|w| {
-                    format!(
-                        "command word `{}` is built from expansions the guard can't evaluate",
-                        snippet(&w.text)
-                    )
-                }),
+            Marker::Clear => built_command_word(&analysis),
         },
     }
+}
+
+/// `a=ecs_; b=connect; $a$b`: assigned values are not tracked, so a command
+/// word built from expansions is not run blind (the same rule `evaluate_command`
+/// applies per command, which needs no tmux).
+fn built_command_word(analysis: &Analysis) -> Option<String> {
+    analysis
+        .parsed
+        .commands
+        .iter()
+        .find_map(|c| {
+            shell::command_word_index(&c.words)
+                .map(|i| &c.words[i])
+                .filter(|w| built_from_expansions(w))
+        })
+        .map(|w| {
+            format!(
+                "command word `{}` is built from expansions the guard can't evaluate",
+                snippet(&w.text)
+            )
+        })
 }
 
 /// Does `text` mention tmux together with a verb that types or pipes into a
@@ -965,7 +1151,7 @@ fn evaluate_command(
     let Ok(analysis) = Analysis::of(raw) else {
         return Ok(Some(block(RULE_COMMAND, TOO_LARGE_DETAIL.to_owned())));
     };
-    match analysis.marker(raw) {
+    match analysis.marker(raw, true) {
         Marker::Inert => return Ok(None),
         Marker::Blocked(detail) => return Ok(Some(block(RULE_COMMAND, detail))),
         Marker::Clear => {}
@@ -1217,20 +1403,122 @@ fn aws_remote_shell(words: &[Word]) -> Option<String> {
     if BLOCK_RUN_TASK {
         ops.push(("ecs", "run-task"));
     }
-    ops.into_iter().find_map(|(service, op)| {
-        let service_before = |op_at: usize| {
-            lower[..op_at].iter().zip(words).any(|(w, word)| {
-                w == service
-                    || (word.pattern.contains(shell::WILDCARD)
-                        && expand::wild_match(&word.pattern, service))
-            })
-        };
-        let found = lower
-            .iter()
-            .enumerate()
-            .any(|(at, w)| w == op && service_before(at));
-        found.then(|| format!("{service} {op}"))
-    })
+    ops.into_iter()
+        .find_map(|(service, op)| {
+            let service_before = |op_at: usize| {
+                lower[..op_at].iter().zip(words).any(|(w, word)| {
+                    w == service
+                        || (word.pattern.contains(shell::WILDCARD)
+                            && expand::wild_match(&word.pattern, service))
+                })
+            };
+            let found = lower
+                .iter()
+                .enumerate()
+                .any(|(at, w)| w == op && service_before(at));
+            found.then(|| format!("{service} {op}"))
+        })
+        .or_else(|| aws_operation_from_expansion(words))
+}
+
+/// The `aws` flags that take a value, so the word after one is no operation
+/// (`--cluster $C`). Any other flag may be a switch (`--no-paginate "$_"`), and
+/// the word after a switch is a positional.
+const AWS_VALUE_FLAGS: &[&str] = &[
+    "--cluster",
+    "--region",
+    "--profile",
+    "--task",
+    "--tasks",
+    "--service",
+    "--services",
+    "--target",
+    "--instance-id",
+    "--instance-ids",
+    "--query",
+    "--output",
+    "--filter",
+    "--filters",
+    "--max-items",
+    "--page-size",
+    "--endpoint-url",
+    "--document-name",
+    "--parameters",
+    "--name",
+    "--names",
+    "--container",
+    "--task-definition",
+    "--family",
+    "--launch-type",
+    "--desired-status",
+    "--started-by",
+    "--resource-id",
+    "--resource-ids",
+];
+
+/// `aws ssm "$_" --target i-0`, `aws ecs "$(cat f)"`, `aws $SVC $OP`: the service
+/// or the operation of `aws` comes from an expansion the guard can't evaluate,
+/// and it may be `ssm start-session` / `ecs execute-command`. A flag's value
+/// (`--cluster "$C"`, `--cluster="$C"`) is no operation, unless it is unquoted
+/// (`$C`, `$( )`, a backtick, `$@`): that splits into several words in bash and zsh
+/// and can supply the operation. In the service and operation position even a quoted
+/// expansion is refused.
+fn aws_operation_from_expansion(words: &[Word]) -> Option<String> {
+    let aws = words
+        .iter()
+        .position(|w| shell::basename(&w.text) == "aws")?;
+    // An unquoted expansion splits into words in bash and zsh, a plain `$R` too (`$=R`
+    // and `${R}` as well); a quoted `"$R"` is one word.
+    // zsh's `$=R` is a splitting expansion the tokenizer reads as literal text.
+    let splits =
+        |text: &str, split: bool| split || text.contains(['@', '*']) || text.contains("$=");
+    // A split value is only a risk beside `ssm` / `ecs`: it could supply `start-session`.
+    let has_service = words
+        .iter()
+        .any(|w| !w.dynamic && matches!(w.text.to_ascii_lowercase().as_str(), "ssm" | "ecs"));
+    let mut positional = 0;
+    let mut service_seen = false;
+    let mut i = aws + 1;
+    while i < words.len() {
+        let w = &words[i];
+        let text = w.text.as_str();
+        let name = text.split_once('=').map_or(text, |(name, _)| name);
+        // A flag whose name is built by an expansion (`--$F`) may be the operation.
+        if name.contains(['$', '`']) && w.dynamic && (text.starts_with('-') || service_seen) {
+            return Some("`aws` takes a flag or operation name from an expansion".to_owned());
+        }
+        if text.starts_with('-') {
+            if let Some((_, value)) = text.split_once('=') {
+                if has_service && (w.dynamic || value.contains("$=")) && splits(value, w.split) {
+                    return Some(
+                        "`aws` takes a flag value that splits from an expansion".to_owned(),
+                    );
+                }
+            } else if AWS_VALUE_FLAGS.contains(&text) {
+                i += 1;
+                if let Some(v) = words.get(i) {
+                    if has_service
+                        && (v.dynamic || v.text.contains("$="))
+                        && splits(&v.text, v.split)
+                    {
+                        return Some(
+                            "`aws` takes a flag value that splits from an expansion".to_owned(),
+                        );
+                    }
+                }
+            }
+        } else {
+            positional += 1;
+            // After `ssm` / `ecs`, a flag the guard does not know may or may not take a
+            // value: any later word from an expansion could be the operation.
+            if (positional <= 2 || service_seen) && w.dynamic {
+                return Some("`aws` takes its service or operation from an expansion".to_owned());
+            }
+            service_seen |= matches!(text.to_ascii_lowercase().as_str(), "ssm" | "ecs");
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Commands that only show their input; piping the built command into one is fine.
@@ -1779,11 +2067,16 @@ fn split_tmux_commands(words: &[Word]) -> Vec<Vec<Word>> {
 
 /// The hook's stdout on a block (contract §5).
 pub fn deny_output_json() -> String {
+    deny_output_json_for(RULE_COMMAND)
+}
+
+/// The hook's stdout on a block by `rule_id`, with [`block_message`]'s text.
+pub fn deny_output_json_for(rule_id: &str) -> String {
     serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": GUARD_MESSAGE,
+            "permissionDecisionReason": block_message(rule_id),
         }
     })
     .to_string()
@@ -1891,5 +2184,79 @@ mod tests {
             verdict("tmux -S /tmp/other.sock send-keys -t %0 x"),
             GuardVerdict::Allow
         );
+    }
+
+    #[test]
+    fn the_strict_marker_has_no_narrow_exemption() {
+        // One pipeline of read-only programs that mentions a marker: the guard lets it
+        // through ([`narrow`]), but a rule must not be learned from, or approved for, it.
+        for command in [
+            "command -v session-manager-plugin mysql",
+            "echo ecs_connect | cut -c1-20",
+        ] {
+            assert_eq!(remote_shell_marker(command), None, "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // A second command beside the mention: blocked either way.
+        for command in [
+            "echo ecs_connect; date",
+            r#"git commit -m "ecs_connect" && git push"#,
+        ] {
+            assert!(remote_shell_marker(command).is_some(), "{command}");
+            assert!(remote_shell_marker_strict(command).is_some(), "{command}");
+        }
+        // Made wholly of data programs: no marker either way.
+        assert_eq!(remote_shell_marker("echo ecs_connect"), None);
+        assert_eq!(remote_shell_marker_strict("echo ecs_connect"), None);
+        // A marker that runs: a marker either way.
+        assert!(remote_shell_marker("echo ecs_connect | sh").is_some());
+        assert!(remote_shell_marker_strict("echo ecs_connect | sh").is_some());
+        // No marker at all: the same answer either way.
+        assert_eq!(remote_shell_marker("ls -la; date"), None);
+        assert_eq!(remote_shell_marker_strict("ls -la; date"), None);
+    }
+
+    fn aws_expansion(raw: &str) -> bool {
+        let parsed = shell::parse(raw);
+        parsed
+            .commands
+            .iter()
+            .any(|c| aws_operation_from_expansion(&c.words).is_some())
+    }
+
+    #[test]
+    fn an_unquoted_split_flag_value_may_supply_the_operation() {
+        assert!(aws_expansion("aws ssm --region $(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --region=$(cat r) --target i-0"));
+        assert!(aws_expansion("aws ssm --target $(cat t)"));
+        assert!(aws_expansion("aws ecs --cluster $(cat c)"));
+        assert!(aws_expansion("aws ecs --cluster `cat c`"));
+        assert!(aws_expansion("aws $SVC $OP --target i-0"));
+    }
+
+    #[test]
+    fn a_quoted_flag_value_supplies_no_operation_and_an_unquoted_one_splits() {
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$(cat c)""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster "$C""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ecs describe-services --cluster="$(cat c)""#
+        ));
+        assert!(!aws_expansion(
+            r#"aws ssm describe-instance-information --region "$R""#
+        ));
+        // Unquoted, a plain variable splits in bash and zsh (so do `${C}` and `$=C`).
+        for text in [
+            "aws ecs describe-services --cluster $C",
+            "aws ecs describe-services --cluster ${C}",
+            "aws ecs describe-services --cluster=$C",
+            "aws ssm describe-instance-information --region $R",
+            "aws ssm describe-sessions --region $=R",
+        ] {
+            assert!(aws_expansion(text), "{text}");
+        }
     }
 }

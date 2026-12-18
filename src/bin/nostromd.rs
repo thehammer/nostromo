@@ -321,6 +321,59 @@ async fn main() -> Result<()> {
         terminals.lock().unwrap().set_remote_launcher(launcher);
     }
 
+    // ── Environment tunnels (G2) ──────────────────────────────────────────────
+    // The root-owned policy is read now (and again only on a reload the
+    // operator app confirms); tunnels an earlier run left are swept. Without an
+    // audit log there is no broker, and every tunnel request is refused.
+    //
+    // Once the policy is loaded the tunnel watcher (G2w) starts: every second
+    // it kills SSM/ECS processes an agent session started outside the broker
+    // (or only reports them: under `watcher = "observe"`, and whenever there
+    // is no valid policy). It logs the mode it starts in.
+    let mut tunnel_watcher: Option<nostromo::env_access::WatcherHandle> = None;
+    let mut env_watcher_status: nostromo::mcp::state::EnvWatcherStatusSource = Arc::new(|| {
+        serde_json::to_value(nostromo::env_access::watcher::WatcherStatus::NOT_RUNNING)
+            .unwrap_or_default()
+    });
+    match nostromo::approvals::audit::AuditLog::open(
+        nostromo::approvals::ApprovalsPaths::resolve().dir(),
+    ) {
+        Ok(audit) => {
+            let audit: Arc<dyn nostromo::env_access::broker::AuditSink> = Arc::new(audit);
+            let mut cfg = nostromo::env_access::BrokerConfig::new(
+                nostromo::env_access::PolicyLocation::from_env(),
+                nostromo::terminal::ecs::aws::AwsCliSource::from_config(&config.terminal),
+                nostromo::env_access::aws_profile::default_dir(),
+                Arc::clone(&audit),
+            );
+            cfg.focus = session_mgr.lock().unwrap().agent_tag_lookup();
+            let broker = nostromo::env_access::EnvAccessBroker::start(cfg);
+            terminals
+                .lock()
+                .unwrap()
+                .set_env_access(Arc::clone(&broker));
+
+            let (ledger, mode, notify, status) = (
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+            );
+            env_watcher_status =
+                Arc::new(move || serde_json::to_value(status.watcher_status()).unwrap_or_default());
+            let watcher = nostromo::env_access::WatcherConfig::new(
+                Arc::new(move || ledger.ledgered_pids()),
+                Arc::new(move || mode.policy_state().policy().map(|p| p.watcher)),
+                session_mgr.lock().unwrap().agent_sessions(),
+                audit,
+                Arc::new(move |msg| notify.notify_operators(&msg)),
+            );
+            tunnel_watcher =
+                Some(Arc::new(nostromo::env_access::TunnelWatcher::new(watcher)).start());
+        }
+        Err(e) => warn!("env access: no audit log, so no tunnels: {e}"),
+    }
+
     // ── Decision registry (W6 decision modals) ─────────────────────────────────
     // Shared between the IPC server (routes ClientMsg::DecisionAnswer, tracks
     // Topic::Decision subscribers) and the daemon-hosted MCP backend
@@ -335,7 +388,17 @@ async fn main() -> Result<()> {
     let socket_path = nostromo::ipc::default_socket_path();
     // Only the verified Mac app may answer decisions. In QA mode the isolated
     // QA instance's bundle id is accepted too; the user's daemon never sets it.
-    let qa_mode = std::env::var("NOSTROMO_QA_DAEMON").is_ok_and(|v| v == "1");
+    // The flag alone comes from the (user-writable) launchd plist, so it counts
+    // only for an isolated QA instance: its own HOME and socket, never the
+    // operator's (see `InstanceFacts`).
+    let instance = nostromo::env_access::InstanceFacts::from_process();
+    let qa_mode = instance.qa_flag && instance.is_qa_instance();
+    if instance.qa_flag && !qa_mode {
+        warn!(
+            "NOSTROMO_QA_DAEMON=1 refused for the operator-app check: this daemon runs on the default \
+             HOME or socket, not as an isolated QA instance; only the installed app is accepted"
+        );
+    }
     if qa_mode {
         warn!(
             "NOSTROMO_QA_DAEMON=1: QA MODE. The QA app bundle ({}) is accepted as the operator app. \
@@ -601,6 +664,18 @@ async fn main() -> Result<()> {
                         Some((nostromo::config::StartupLevel::Error, line)) => error!("{line}"),
                         None => {}
                     }
+                    // What the primary answers to, and holds back for PHI, when a
+                    // device answers a decision of one of its own sessions.
+                    server.set_primary_decisions_scope(
+                        nostromo::push::local_host_label(config.host_name.as_deref()),
+                        config
+                            .push
+                            .as_ref()
+                            .map(nostromo::config::PushConfig::resolved_phi_repos)
+                            .unwrap_or_else(|| {
+                                nostromo::config::PushConfig::default().resolved_phi_repos()
+                            }),
+                    );
                     server.bind_ws(
                         setup.listener,
                         setup.hub,
@@ -618,15 +693,16 @@ async fn main() -> Result<()> {
     }
 
     // ── Push notifications (W13) ──────────────────────────────────────────────
-    // Primary only, and only with a `[push]` table naming a relay. Satellites
-    // send nothing to the relay: they stamp facts on frames they already publish.
+    // Primary only, and only with a `[push]` table. The engine sends straight
+    // to Apple (APNs). Satellites send nothing: they stamp facts on frames they
+    // already publish.
     if satellite.is_none() {
         if let Some(push) = config.push.clone() {
             let local_host = nostromo::push::local_host_label(config.host_name.as_deref());
             if server.start_push(nostromo::push::config_from_file(push), local_host) {
                 info!("push engine started");
             } else {
-                info!("push engine not started (no relay configured, disabled, or no device registry)");
+                info!("push engine not started (disabled, not configured for APNs, or no device registry)");
             }
         }
     }
@@ -666,6 +742,20 @@ async fn main() -> Result<()> {
         info!("approvals from devices are ON (config.toml)");
         if let Some(broker) = session_mgr.lock().unwrap().approvals() {
             broker.record_device_approvals_switched(true, "config");
+        }
+    }
+
+    // ── Decisions from devices ────────────────────────────────────────────────
+    // Off unless `[devices] decisions_from_devices = true`; only the Mac app's
+    // switch (with the operator nonce) changes it while the daemon runs.
+    server.device_decisions().configure(
+        config.devices.decisions_from_devices,
+        nostromo::config::default_config_path().ok(),
+    );
+    if config.devices.decisions_from_devices {
+        info!("decisions from devices are ON (config.toml)");
+        if let Some(broker) = session_mgr.lock().unwrap().approvals() {
+            broker.record_device_decisions_switched(true, "config");
         }
     }
 
@@ -806,6 +896,32 @@ async fn main() -> Result<()> {
             peer_messages: config.observe_peer_messages,
         });
     nostromo::mother::notices::attach(&notice_engine, &session_mgr);
+    // Every open focus keeps a session: the book of focuses the verified app
+    // pushed (`~/.nostromo/session-autostart.json`), started staggered once the
+    // MCP bridge is configured (above), and woken by a held notice.
+    {
+        let book_path = nostromo::ipc::session_manager::default_store_path()
+            .with_file_name(nostromo::ipc::session_autostart::BOOK_FILE);
+        let (autostart, input) = nostromo::ipc::session_autostart_runner::AutostartHandle::new(
+            book_path,
+            nostromo::ipc::session_autostart::Validator::system(),
+            config.session_autostart.resolve(),
+        );
+        {
+            let mut mgr = session_mgr.lock().unwrap();
+            mgr.set_lifecycle_hook(autostart.lifecycle_hook());
+            mgr.configure_autostart(Arc::clone(&autostart));
+        }
+        notice_engine.set_not_running_hook(autostart.not_running_hook());
+        nostromo::ipc::session_autostart_runner::spawn_runner(
+            &autostart,
+            input,
+            &session_mgr,
+            Arc::new(nostromo::mother::notices::SystemClock),
+            nostromo::ipc::session_autostart_runner::system_memory(),
+        );
+        autostart.boot();
+    }
     // The subscriptions the user configured: applied now, then followed while
     // the daemon runs. Everything that needs to know which series matter reads
     // this one channel.
@@ -1122,6 +1238,7 @@ async fn main() -> Result<()> {
 
             state.keep_awake = Some(keep_awake.clone());
             state.device_hub = Some(server.hub_slot());
+            state.env_watcher = Some(Arc::clone(&env_watcher_status));
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".
@@ -1304,6 +1421,19 @@ async fn main() -> Result<()> {
 
     // Release the power assertion first (the OS drops it at process exit anyway).
     keep_awake.release_now().await;
+
+    // The tunnel watcher stops first, then every environment tunnel closes
+    // with the daemon (SIGTERM, then SIGKILL).
+    if let Some(watcher) = tunnel_watcher.take() {
+        watcher.stop();
+    }
+    let env_access = terminals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .env_access();
+    if let Some(broker) = env_access {
+        broker.shutdown().await;
+    }
 
     // Kill all child processes cleanly before exiting.
     {
@@ -1602,6 +1732,60 @@ struct RealAgentSpawner {
     jobs_feed: nostromo::mother::JobsFeed,
 }
 
+impl RealAgentSpawner {
+    /// Slack for Fred: the source runs only on a Mac that may hold it (the
+    /// whole of Slack's content stays on that Mac); every other host installs
+    /// a service that says why, from its own config alone.
+    fn start_slack(&self) {
+        use nostromo::data::slack::{
+            client::{SlackClient, SlackOptions},
+            service::{install_slack_service, LiveSettings, SlackService},
+            source::{ClientFactory, SlackConfig, SlackSource},
+            wire::SlackHosting,
+        };
+        let (host, warnings) = self.config.resolve_slack_host();
+        for w in &warnings {
+            tracing::warn!("{w}");
+        }
+        let local = nostromo::push::local_host_label(self.config.host_name.as_deref());
+        let hosting = if !cfg!(target_os = "macos") {
+            SlackHosting::Unsupported
+        } else {
+            match host {
+                Some(h) if h != local => SlackHosting::Elsewhere(h),
+                _ => SlackHosting::Here,
+            }
+        };
+        let store: Arc<dyn nostromo::data::slack::credentials::SlackCredentialStore> =
+            Arc::from(nostromo::data::slack::default_store());
+        let factory: ClientFactory =
+            Arc::new(|creds| SlackClient::new(SlackOptions::default(), creds));
+        let handle = (hosting == SlackHosting::Here).then(|| {
+            let mut cfg = SlackConfig::new(nostromo::data::slack::limiter::Clock::system());
+            cfg.state_path = dirs_next::home_dir()
+                .map(|h| h.join(".nostromo").join("fred").join("slack-local.json"));
+            cfg.wake = Some(fred_wake::subscribe());
+            SlackSource::spawn(Arc::clone(&store), Arc::clone(&factory), cfg)
+        });
+        nostromo::data::fred_refresh::install_slack(handle.as_ref().map(|h| h.cmd.clone()));
+        // The live channel (Socket Mode) belongs to the service: started here
+        // when signed in with an app token, restarted on a sign-in, stopped on
+        // a sign-out, and never outliving the source.
+        let here = handle.is_some();
+        let live = here.then(|| {
+            LiveSettings::new(
+                nostromo::data::slack::limiter::Clock::system(),
+                Some(fred_wake::subscribe()),
+            )
+        });
+        let service = SlackService::with_live(hosting, store, factory, handle, live);
+        install_slack_service(Some(service.clone()));
+        if here {
+            tokio::spawn(async move { service.restart_live().await });
+        }
+    }
+}
+
 impl nostromo::agents::AgentSpawner for RealAgentSpawner {
     fn start_huey(&mut self) -> nostromo::agents::HueySources {
         let mut deps = nostromo::huey::HueyDeps::production(
@@ -1623,8 +1807,27 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
     }
 
     fn start_perri(&mut self) -> nostromo::agents::PerriSources {
-        let (queue_rx, queue_refresh_tx, queue_relay_tx) =
-            PerriQueueNativeSource::spawn(self.config.clone());
+        // The manual states (defer, ignore, hold): their store and audit live
+        // beside the queue revision, on this Mac's clock and zone. The Mac
+        // app's verbs reach them through the handle.
+        let manual = nostromo::data::perri_curation::handle::ManualStates::load(
+            &self.state_root,
+            Arc::new(nostromo::data::perri_curation::clock::SystemClock::new()),
+        );
+        let (queue_handle, queue_commands) =
+            nostromo::data::perri_curation::handle::HiddenStoreHandle::channel(
+                &nostromo::push::local_host_label(self.config.host_name.as_deref()),
+            );
+        self.session_mgr
+            .lock()
+            .unwrap()
+            .configure_perri_queue_handle(queue_handle);
+        let (queue_rx, queue_refresh_tx, queue_relay_tx) = PerriQueueNativeSource::spawn(
+            self.config.clone(),
+            Some(self.state_root.clone()),
+            manual,
+            queue_commands,
+        );
         // W7 — D8 backstop. The PR source serves a pin only while its focus still
         // exists, so a missed eviction cannot resurrect one. `None` until a client
         // has actually pushed a registry: an empty registry means "nobody has told
@@ -1668,6 +1871,7 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         // A wake (the Mac slept) marks both sources "catching up" and reads
         // them at once.
         fred_wake::start();
+        self.start_slack();
         let (accounts, warnings) = self.config.resolve_fred_accounts();
         for w in &warnings {
             tracing::warn!("{w}");
@@ -1749,10 +1953,15 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         mailbox_rx: nostromo::agents::MailboxRx,
         calendar_rx: nostromo::agents::CalendarRx,
     ) {
+        let slack = nostromo::data::slack::service::slack_service().map(|svc| SlackFeed {
+            rx: svc.view_rx(),
+            hosting: svc.hosting().clone(),
+        });
         tokio::spawn(run_fred_broadcaster(
             self.broadcast_tx.clone(),
             mailbox_rx,
             calendar_rx,
+            slack,
             self.republish_rx.clone(),
             fred_wake::subscribe(),
             Freshness::daemon(),
@@ -1841,20 +2050,56 @@ async fn run_perri_broadcaster(
 
 // ── Fred broadcaster ─────────────────────────────────────────────────────────
 
+/// Slack's view and where this host stands on holding it, for the broadcaster.
+struct SlackFeed {
+    rx: tokio::sync::watch::Receiver<nostromo::data::slack::source::SlackView>,
+    hosting: nostromo::data::slack::wire::SlackHosting,
+}
+
 /// How often `FredState` is re-sent with nothing new from a source: rows age
 /// out (a meeting passes its 10-minute mark) and freshness windows lapse.
 const FRED_REBROADCAST: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Broadcast `FredState` on startup, whenever either Fred source changes, on a
-/// wake, every [`FRED_REBROADCAST`], and whenever `republish_rx` changes (the
-/// retained-frame cache lagged and lost the last `FredState`, so it is sent
-/// again now rather than at the next poll).
+/// Sends a frame unless it is byte for byte the one it sent last. `ServerMsg`
+/// has no `PartialEq`, so the serialized bytes are what is compared.
+#[derive(Default)]
+struct LastFrame(Option<Vec<u8>>);
+
+impl LastFrame {
+    /// `forced` sends an identical frame too.
+    fn send(&mut self, tx: &broadcast::Sender<ServerMsg>, frame: ServerMsg, forced: bool) {
+        // A frame that cannot be serialized is never taken for a repeat.
+        let bytes = serde_json::to_vec(&frame).ok();
+        if !forced && bytes.is_some() && bytes == self.0 {
+            return;
+        }
+        self.0 = bytes;
+        let _ = tx.send(frame);
+    }
+}
+
+/// Broadcast `FredState` (and `slack_state`) when they change.
+///
+/// A source that notifies without changing anything sends nothing: a spinning
+/// source must not flood the clients. These turns are **forced**, and send
+/// even an identical frame: the first one, a wake, every [`FRED_REBROADCAST`]
+/// (`FredState` only), and a change of `republish_rx` (the retained-frame cache
+/// lagged and was cleared, so it must be refilled now).
+///
+/// Skipping starves no new client: one that connects is replayed the server's
+/// retained frames, not a send from here, and a skipped frame is identical to
+/// the retained one. When that cache is cleared, the republish refills it.
+///
+/// No field is stamped when the frame is built (the times in it are the
+/// sources' own read times), so an unchanged state compares equal.
 ///
 /// After a wake a source reports `catching_up` until it next publishes.
+#[allow(clippy::too_many_arguments)]
 async fn run_fred_broadcaster(
     tx: broadcast::Sender<ServerMsg>,
     mut mailbox_rx: tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     mut calendar_rx: tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
+    mut slack: Option<SlackFeed>,
     mut republish_rx: tokio::sync::watch::Receiver<u64>,
     mut wake_rx: tokio::sync::watch::Receiver<u64>,
     windows: Freshness,
@@ -1868,16 +2113,47 @@ async fn run_fred_broadcaster(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first frame is sent at once, so a client that connects after the
     // first fetch still gets state.
+    // `slack_state` is sent at the start, on a Slack change, a republish and a
+    // wake; not on the 30 s tick (nothing in it ages).
+    let mut slack_due = true;
+    let mut forced = true;
+    let mut last_fred = LastFrame::default();
+    let mut last_slack = LastFrame::default();
+    // The Slack view's sender is gone (the source stopped): keep its last view,
+    // stop waiting for changes.
+    let mut slack_live = slack.is_some();
     loop {
         *shared_waking.lock().unwrap_or_else(|e| e.into_inner()) = waking;
-        let _ = tx.send(build_fred_state(
+        let slack_input = slack.as_ref().map(|f| {
+            let view = f.rx.borrow();
+            nostromo::data::slack::wire::needs_you_input(&view, &f.hosting)
+        });
+        let fred = build_fred_state(
             &mailbox_rx,
             &calendar_rx,
+            slack_input.as_ref(),
             &waking,
             &windows,
             chrono::Utc::now(),
-        ));
+        );
+        last_fred.send(&tx, fred, forced);
+        if let (true, Some(f)) = (slack_due, slack.as_ref()) {
+            let body = nostromo::data::slack::wire::state_body(&f.rx.borrow(), &f.hosting);
+            let frame = nostromo::ipc::slack_verbs::state_frame(body);
+            last_slack.send(&tx, frame, forced);
+        }
+        slack_due = false;
+        forced = false;
         tokio::select! {
+            r = async {
+                match slack.as_mut() {
+                    Some(f) if slack_live => f.rx.changed().await,
+                    _ => std::future::pending().await,
+                }
+            } => {
+                slack_live = r.is_ok();
+                slack_due = true;
+            }
             r = mailbox_rx.changed() => {
                 if r.is_err() { break; }
                 waking.mail = false;
@@ -1887,12 +2163,18 @@ async fn run_fred_broadcaster(
                 waking.calendar = false;
             }
             // The server (the sender) going away means the daemon is shutting down.
-            r = republish_rx.changed() => { if r.is_err() { break; } }
+            r = republish_rx.changed() => {
+                if r.is_err() { break; }
+                slack_due = true;
+                forced = true;
+            }
             r = wake_rx.changed() => {
                 if r.is_err() { break; }
                 waking = WakeFlags::all();
+                slack_due = true;
+                forced = true;
             }
-            _ = tick.tick() => {}
+            _ = tick.tick() => forced = true,
         }
     }
 }
@@ -1903,17 +2185,19 @@ async fn run_fred_broadcaster(
 fn build_fred_state(
     mailbox_rx: &tokio::sync::watch::Receiver<Option<MailboxSnapshot>>,
     calendar_rx: &tokio::sync::watch::Receiver<Option<CalendarSnapshot>>,
+    slack: Option<&nostromo::data::fred_needs_you::SlackInput>,
     waking: &WakeFlags,
     windows: &Freshness,
     now: chrono::DateTime<chrono::Utc>,
 ) -> ServerMsg {
     let mailbox = mailbox_rx.borrow().clone();
     let calendar = calendar_rx.borrow().clone();
-    let (needs_you, sources) = fred_needs_you::needs_you(
+    let (needs_you, sources) = fred_needs_you::needs_you_with_slack(
         &SourceInputs {
             mailbox: mailbox.as_ref(),
             calendar: calendar.as_ref(),
         },
+        slack,
         now,
         waking,
         windows,
@@ -2171,6 +2455,79 @@ mod tests {
         );
     }
 
+    /// A broadcaster with a Slack feed that does not run Slack here: Fred's
+    /// state lists a `slack` source that says why, and `slack_state` is sent once
+    /// at the start and again only on a Slack change, never on the quiet tick.
+    #[tokio::test]
+    async fn the_fred_broadcaster_says_slack_is_elsewhere_from_this_hosts_own_config() {
+        use nostromo::data::fred_needs_you::{FredSourceKind, FredSourceState, FredStateReason};
+        use nostromo::data::slack::wire::SlackHosting;
+        let (tx, mut rx) = broadcast::channel(16);
+        let (_mailbox_tx, mailbox_rx) = watch::channel(None::<MailboxSnapshot>);
+        let (_calendar_tx, calendar_rx) = watch::channel(None::<CalendarSnapshot>);
+        let (_republish_tx, republish_rx) = watch::channel(0u64);
+        let (_wake_tx, wake_rx) = watch::channel(0u64);
+        // The view of a host that does not run the source: its status is the
+        // default "not set up", and the hosting decides what the frames say.
+        let svc = nostromo::data::slack::service::SlackService::new(
+            SlackHosting::Elsewhere("kobe".into()),
+            Arc::new(nostromo::data::slack::credentials::MemoryStore::new()),
+            Arc::new(|creds| {
+                nostromo::data::slack::client::SlackClient::new(
+                    nostromo::data::slack::client::SlackOptions::default(),
+                    creds,
+                )
+            }),
+            None,
+        );
+        let feed = SlackFeed {
+            rx: svc.view_rx(),
+            hosting: svc.hosting().clone(),
+        };
+        tokio::spawn(run_fred_broadcaster(
+            tx,
+            mailbox_rx,
+            calendar_rx,
+            Some(feed),
+            republish_rx,
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
+        ));
+
+        let ServerMsg::FredState {
+            sources, needs_you, ..
+        } = next_frame(&mut rx).await
+        else {
+            panic!("expected FredState first");
+        };
+        let slack = sources
+            .iter()
+            .find(|s| s.source == FredSourceKind::Slack)
+            .expect("a slack source entry");
+        assert_eq!(slack.state, FredSourceState::NotSetUp);
+        assert_eq!(slack.reason, Some(FredStateReason::Elsewhere));
+        assert!(needs_you
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| !format!("{:?}", r.kind).contains("Slack")));
+        match next_frame(&mut rx).await {
+            ServerMsg::SlackState {
+                status,
+                elsewhere_host,
+                conversations,
+                ..
+            } => {
+                assert_eq!(status.reason, Some(FredStateReason::Elsewhere));
+                assert_eq!(elsewhere_host.as_deref(), Some("kobe"));
+                assert!(conversations.is_empty());
+            }
+            other => panic!("expected SlackState, got {other:?}"),
+        }
+        nothing_for_a_moment(&mut rx).await;
+    }
+
     #[tokio::test]
     async fn the_fred_broadcaster_publishes_its_current_state_again_when_asked_to_republish() {
         let (tx, mut rx) = broadcast::channel(16);
@@ -2185,6 +2542,7 @@ mod tests {
             tx,
             mailbox_rx,
             calendar_rx,
+            None,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -2214,6 +2572,7 @@ mod tests {
             tx.clone(),
             mailbox_rx,
             calendar_rx,
+            None,
             republish_rx,
             wake_rx,
             Freshness::daemon(),
@@ -2331,20 +2690,42 @@ mod tests {
         mailbox_tx: watch::Sender<Option<MailboxSnapshot>>,
         calendar_tx: watch::Sender<Option<CalendarSnapshot>>,
         wake_tx: watch::Sender<u64>,
-        // Held so the broadcaster does not see its republish channel close.
-        _republish_tx: watch::Sender<u64>,
+        republish_tx: watch::Sender<u64>,
+        /// The Slack view's sender, when the rig has a Slack feed.
+        slack_tx: Option<watch::Sender<nostromo::data::slack::source::SlackView>>,
     }
 
     fn fred_rig(mailbox: Option<MailboxSnapshot>, calendar: Option<CalendarSnapshot>) -> FredRig {
+        fred_rig_with_slack(mailbox, calendar, None)
+    }
+
+    /// As [`fred_rig`], with a Slack feed that this host runs (`Here`).
+    fn fred_rig_with_slack(
+        mailbox: Option<MailboxSnapshot>,
+        calendar: Option<CalendarSnapshot>,
+        slack: Option<nostromo::data::slack::source::SlackView>,
+    ) -> FredRig {
         let (tx, rx) = broadcast::channel(16);
         let (mailbox_tx, mailbox_rx) = watch::channel(mailbox);
         let (calendar_tx, calendar_rx) = watch::channel(calendar);
         let (republish_tx, republish_rx) = watch::channel(0u64);
         let (wake_tx, wake_rx) = watch::channel(0u64);
+        let (slack_tx, feed) = match slack {
+            Some(view) => {
+                let (slack_tx, slack_rx) = watch::channel(view);
+                let feed = SlackFeed {
+                    rx: slack_rx,
+                    hosting: nostromo::data::slack::wire::SlackHosting::Here,
+                };
+                (Some(slack_tx), Some(feed))
+            }
+            None => (None, None),
+        };
         tokio::spawn(run_fred_broadcaster(
             tx,
             mailbox_rx,
             calendar_rx,
+            feed,
             republish_rx,
             wake_rx,
             Freshness::default(),
@@ -2355,7 +2736,8 @@ mod tests {
             mailbox_tx,
             calendar_tx,
             wake_tx,
-            _republish_tx: republish_tx,
+            republish_tx,
+            slack_tx,
         }
     }
 
@@ -2510,6 +2892,520 @@ mod tests {
         assert_eq!(ids, vec!["invite:i1", "mail:m1"]);
         assert_eq!(needs_you.count, 2);
         assert_eq!(needs_you.summary, fred_needs_you::NeedsYouSummary::HasItems);
+    }
+
+    // ── Fred broadcaster: a frame identical to the last one sent is not sent again ──
+
+    fn slack_view(unread: u32) -> nostromo::data::slack::source::SlackView {
+        use nostromo::data::slack::{
+            model::ConvKind,
+            source::{ConversationSummary, SlackView},
+        };
+        SlackView {
+            input: fred_needs_you::SlackInput {
+                status: fred_needs_you::FredSourceStatus {
+                    source: fred_needs_you::FredSourceKind::Slack,
+                    state: fred_needs_you::FredSourceState::Live,
+                    checked_at: None,
+                    retry_at: None,
+                    failing_accounts: Vec::new(),
+                    has_data: true,
+                    reason: None,
+                },
+                rows: Vec::new(),
+            },
+            reason: None,
+            mark_read_available: false,
+            live_reason: None,
+            team: None,
+            me: None,
+            me_user_id: None,
+            conversations: vec![ConversationSummary {
+                id: "C1".to_owned(),
+                kind: ConvKind::Public,
+                name: "general".to_owned(),
+                is_ext_shared: false,
+                unread,
+                mentions: 0,
+                latest: None,
+            }],
+        }
+    }
+
+    /// Everything the receiver has waiting, in order. A receiver that lagged
+    /// fails the test here: these tests give it no reason to.
+    fn drain(rx: &mut broadcast::Receiver<ServerMsg>) -> Vec<ServerMsg> {
+        let mut got = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(m) => got.push(m),
+                Err(broadcast::error::TryRecvError::Empty) => return got,
+                Err(e) => panic!("the 16-slot receiver must not lag or close, got {e:?}"),
+            }
+        }
+    }
+
+    fn kinds(frames: &[ServerMsg]) -> Vec<&'static str> {
+        frames
+            .iter()
+            .map(|m| match m {
+                ServerMsg::FredState { .. } => "fred_state",
+                ServerMsg::SlackState { .. } => "slack_state",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    fn unread_in_fred(frame: &ServerMsg) -> usize {
+        match frame {
+            ServerMsg::FredState { mailbox, .. } => mailbox.unread_count,
+            other => panic!("expected a FredState, got {other:?}"),
+        }
+    }
+
+    fn unread_in_slack(frame: &ServerMsg) -> u32 {
+        match frame {
+            ServerMsg::SlackState { conversations, .. } => conversations[0].unread,
+            other => panic!("expected a SlackState, got {other:?}"),
+        }
+    }
+
+    /// A rig with a Slack feed whose first two frames (fred, slack) are already read.
+    async fn rig_after_its_first_frames(
+        slack_unread: u32,
+    ) -> (FredRig, MailboxSnapshot, CalendarSnapshot) {
+        let (mailbox, calendar) = (healthy_mailbox(), healthy_calendar());
+        let mut rig = fred_rig_with_slack(
+            Some(mailbox.clone()),
+            Some(calendar.clone()),
+            Some(slack_view(slack_unread)),
+        );
+        let_the_broadcaster_run().await;
+        assert_eq!(
+            kinds(&drain(&mut rig.rx)),
+            ["fred_state", "slack_state"],
+            "the first turn sends both frames"
+        );
+        (rig, mailbox, calendar)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_identical_mailbox_notifications_send_at_most_one_more_fred_state() {
+        let snapshot = healthy_mailbox();
+        let mut rig = fred_rig(Some(snapshot.clone()), Some(healthy_calendar()));
+        assert!(matches!(
+            next_frame(&mut rig.rx).await,
+            ServerMsg::FredState { .. }
+        ));
+        let mut fred_states = 1;
+        for _ in 0..1000 {
+            rig.mailbox_tx.send_replace(Some(snapshot.clone()));
+            let_the_broadcaster_run().await;
+            fred_states += kinds(&drain(&mut rig.rx))
+                .iter()
+                .filter(|k| **k == "fred_state")
+                .count();
+        }
+        // measured: 1 (first frame only)
+        assert!(
+            fred_states <= 2,
+            "{fred_states} fred_state frames were sent for the first turn and 1000 identical notifications"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_identical_slack_notifications_send_no_more_slack_state_and_no_more_fred_state(
+    ) {
+        let view = slack_view(2);
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+        let (mut fred_states, mut slack_states) = (0, 0);
+        for _ in 0..1000 {
+            rig.slack_tx.as_ref().unwrap().send_replace(view.clone());
+            let_the_broadcaster_run().await;
+            for kind in kinds(&drain(&mut rig.rx)) {
+                match kind {
+                    "fred_state" => fred_states += 1,
+                    "slack_state" => slack_states += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            (fred_states, slack_states),
+            (0, 0),
+            "extra (fred_state, slack_state) frames after 1000 identical Slack notifications"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_different_mailbox_snapshot_sends_exactly_one_new_fred_state() {
+        let mut rig = fred_rig(Some(healthy_mailbox()), Some(healthy_calendar()));
+        next_frame(&mut rig.rx).await;
+
+        rig.mailbox_tx.send_replace(Some(MailboxSnapshot {
+            unread_count: 3,
+            ..healthy_mailbox()
+        }));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["fred_state"]);
+        assert_eq!(unread_in_fred(&frames[0]), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_slack_view_sends_exactly_one_new_slack_state() {
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+
+        rig.slack_tx.as_ref().unwrap().send_replace(slack_view(5));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(
+            kinds(&frames),
+            ["slack_state"],
+            "Fred's own state did not change, so only slack_state goes out"
+        );
+        assert_eq!(unread_in_slack(&frames[0]), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mailbox_that_changes_and_changes_back_sends_a_fred_state_each_time() {
+        let a = healthy_mailbox();
+        let b = MailboxSnapshot {
+            unread_count: 3,
+            ..a.clone()
+        };
+        let mut rig = fred_rig(Some(a.clone()), Some(healthy_calendar()));
+        assert_eq!(unread_in_fred(&next_frame(&mut rig.rx).await), 0);
+
+        rig.mailbox_tx.send_replace(Some(b));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["fred_state"]);
+        assert_eq!(unread_in_fred(&frames[0]), 3);
+
+        // Back to what the first frame said: still different from the last one sent.
+        rig.mailbox_tx.send_replace(Some(a));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["fred_state"]);
+        assert_eq!(unread_in_fred(&frames[0]), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slack_view_that_changes_and_changes_back_sends_a_slack_state_each_time() {
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+        let slack_tx = rig.slack_tx.take().unwrap();
+
+        slack_tx.send_replace(slack_view(5));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["slack_state"]);
+        assert_eq!(unread_in_slack(&frames[0]), 5);
+
+        slack_tx.send_replace(slack_view(2));
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["slack_state"]);
+        assert_eq!(unread_in_slack(&frames[0]), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_is_not_lagged_by_identical_notifications_and_gets_every_forced_frame_in_order(
+    ) {
+        use fred_needs_you::{FredSourceKind::*, FredSourceState::CatchingUp};
+        let mailbox = healthy_mailbox();
+        let view = slack_view(2);
+        let mut rig = fred_rig_with_slack(
+            Some(mailbox.clone()),
+            Some(healthy_calendar()),
+            Some(view.clone()),
+        );
+        let_the_broadcaster_run().await;
+
+        // This client reads nothing while 1000 identical notifications come in.
+        for _ in 0..1000 {
+            rig.mailbox_tx.send_replace(Some(mailbox.clone()));
+            let_the_broadcaster_run().await;
+            rig.slack_tx.as_ref().unwrap().send_replace(view.clone());
+            let_the_broadcaster_run().await;
+        }
+        // Then three forced turns, each given time to run on its own.
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        rig.republish_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        tokio::time::advance(FRED_REBROADCAST).await;
+        let_the_broadcaster_run().await;
+
+        let frames = drain(&mut rig.rx);
+        assert_eq!(
+            kinds(&frames),
+            [
+                "fred_state",  // the first turn
+                "slack_state", //
+                "fred_state",  // the wake
+                "slack_state", //
+                "fred_state",  // the republish
+                "slack_state", //
+                "fred_state",  // the 30 s tick
+            ]
+        );
+        let (_, states) = needs_you_of(frames[2].clone());
+        assert_eq!(states.get(&Mail), Some(&CatchingUp));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_republish_with_nothing_changed_sends_both_frames_again() {
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+
+        rig.republish_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        assert_eq!(
+            kinds(&drain(&mut rig.rx)),
+            ["fred_state", "slack_state"],
+            "a republish refills a cache that lost both frames"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_sends_both_frames_with_the_sources_catching_up() {
+        use fred_needs_you::{FredSourceKind::*, FredSourceState::CatchingUp};
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        let frames = drain(&mut rig.rx);
+        assert_eq!(kinds(&frames), ["fred_state", "slack_state"]);
+        let (_, states) = needs_you_of(frames[0].clone());
+        assert_eq!(states.get(&Mail), Some(&CatchingUp));
+        assert_eq!(states.get(&Calendar), Some(&CatchingUp));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_wake_with_nothing_changed_still_sends_both_frames() {
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        let first = drain(&mut rig.rx);
+        assert_eq!(kinds(&first), ["fred_state", "slack_state"]);
+
+        rig.wake_tx.send_modify(|n| *n += 1);
+        let_the_broadcaster_run().await;
+        let second = drain(&mut rig.rx);
+        assert_eq!(
+            serde_json::to_vec(&first[0]).unwrap(),
+            serde_json::to_vec(&second[0]).unwrap(),
+            "premise: the two wakes send byte-identical fred_state frames"
+        );
+        assert_eq!(
+            kinds(&second),
+            ["fred_state", "slack_state"],
+            "a wake is always sent, even when it repeats the last frame"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_thirty_second_tick_sends_fred_state_and_no_slack_state() {
+        let (mut rig, _, _) = rig_after_its_first_frames(2).await;
+
+        for _ in 0..2 {
+            tokio::time::advance(FRED_REBROADCAST).await;
+            let_the_broadcaster_run().await;
+            assert_eq!(
+                kinds(&drain(&mut rig.rx)),
+                ["fred_state"],
+                "the tick repeats fred_state (rows age out) and never slack_state"
+            );
+        }
+    }
+
+    // ── a client that connects after frames were skipped ──────────────────────
+
+    /// A daemon socket in a temp dir, as the integration tests bind one.
+    fn bound_server() -> (Server, PathBuf, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let socket_path = tmp.path().join("test.sock");
+        let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
+            tmp.path().join("sessions.json"),
+        )));
+        let server = Server::bind(
+            &socket_path,
+            session_mgr,
+            tmp.path().join("perri-state"),
+            Arc::new(Mutex::new(DecisionRegistry::new())),
+            Arc::new(nostromo::ipc::peer_verify::testing::FakePeerVerifier::always_app()),
+            false,
+            nostromo::terminal::TerminalManager::in_memory(),
+        )
+        .expect("bind unix socket");
+        (server, socket_path, tmp)
+    }
+
+    async fn client_send(s: &mut tokio::net::UnixStream, msg: &nostromo::ipc::protocol::ClientMsg) {
+        nostromo::ipc::codec::write_frame(s, &serde_json::to_vec(msg).unwrap())
+            .await
+            .expect("write");
+    }
+
+    async fn client_recv(s: &mut tokio::net::UnixStream) -> ServerMsg {
+        let bytes =
+            tokio::time::timeout(Duration::from_secs(5), nostromo::ipc::codec::read_frame(s))
+                .await
+                .expect("timed out waiting for a frame")
+                .expect("read frame");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Connect, subscribe to `fred`, and read everything up to a Pong: what a
+    /// client that arrives now is told at once.
+    async fn what_a_new_fred_client_is_told(socket: &std::path::Path) -> Vec<ServerMsg> {
+        use nostromo::ipc::protocol::{ClientMsg, Topic, PROTOCOL_VERSION};
+        let mut s = tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("unix connect");
+        client_send(
+            &mut s,
+            &ClientMsg::Hello {
+                capabilities: Vec::new(),
+                client_id: "fred-dedup-it".into(),
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: None,
+                client_build: None,
+                role: None,
+            },
+        )
+        .await;
+        match client_recv(&mut s).await {
+            ServerMsg::Welcome { .. } => {}
+            other => panic!("expected a Welcome, got {other:?}"),
+        }
+        client_send(
+            &mut s,
+            &ClientMsg::Subscribe {
+                topics: vec![Topic::Fred],
+                renders_decisions: false,
+                renders_approvals: false,
+                capabilities: vec![],
+                operator_nonce: None,
+                resume: Default::default(),
+                seq_epoch: None,
+            },
+        )
+        .await;
+        client_send(&mut s, &ClientMsg::Ping).await;
+        let mut frames = Vec::new();
+        loop {
+            match client_recv(&mut s).await {
+                ServerMsg::Pong => return frames,
+                other => frames.push(other),
+            }
+        }
+    }
+
+    fn has_fred_state_with_unread(frames: &[ServerMsg], unread: usize) -> bool {
+        frames.iter().any(
+            |m| matches!(m, ServerMsg::FredState { mailbox, .. } if mailbox.unread_count == unread),
+        )
+    }
+
+    /// The broadcaster on a real server's channels, its mailbox saying 7 unread.
+    struct LiveBroadcaster {
+        mailbox_tx: watch::Sender<Option<MailboxSnapshot>>,
+        snapshot: MailboxSnapshot,
+        // Held so the broadcaster does not see its other inputs close.
+        _calendar_tx: watch::Sender<Option<CalendarSnapshot>>,
+        _wake_tx: watch::Sender<u64>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for LiveBroadcaster {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn broadcaster_on(server: &Server) -> LiveBroadcaster {
+        let snapshot = MailboxSnapshot {
+            unread_count: 7,
+            ..healthy_mailbox()
+        };
+        let (mailbox_tx, mailbox_rx) = watch::channel(Some(snapshot.clone()));
+        let (calendar_tx, calendar_rx) = watch::channel(Some(healthy_calendar()));
+        let (wake_tx, wake_rx) = watch::channel(0u64);
+        let task = tokio::spawn(run_fred_broadcaster(
+            server.tx.clone(),
+            mailbox_rx,
+            calendar_rx,
+            None,
+            server.subscribe_republish(),
+            wake_rx,
+            Freshness::default(),
+            Default::default(),
+        ));
+        LiveBroadcaster {
+            mailbox_tx,
+            snapshot,
+            _calendar_tx: calendar_tx,
+            _wake_tx: wake_tx,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_connects_after_identical_notifications_were_skipped_is_replayed_the_current_fred_state(
+    ) {
+        let (server, socket, _tmp) = bound_server();
+        let live = broadcaster_on(&server);
+        let_the_broadcaster_run().await;
+        for _ in 0..1000 {
+            live.mailbox_tx.send_replace(Some(live.snapshot.clone()));
+            let_the_broadcaster_run().await;
+        }
+
+        let frames = what_a_new_fred_client_is_told(&socket).await;
+        assert!(
+            has_fred_state_with_unread(&frames, 7),
+            "a new client was not replayed the current fred_state, got {frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_connects_after_the_cache_lagged_is_replayed_fred_state_again_promptly() {
+        let (server, socket, _tmp) = bound_server();
+        let live = broadcaster_on(&server);
+        let_the_broadcaster_run().await;
+        for _ in 0..50 {
+            live.mailbox_tx.send_replace(Some(live.snapshot.clone()));
+            let_the_broadcaster_run().await;
+        }
+
+        // More frames than the channel holds, sent without a pause: the
+        // retained-frame cache lags and loses the fred_state it held.
+        for _ in 0..600 {
+            server.broadcast(ServerMsg::Pong);
+        }
+        // The refill: a fred_state must follow on the channel.
+        let mut after = server.tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match after.recv().await {
+                    Ok(ServerMsg::FredState { .. }) => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the server channel closed: {e:?}"),
+                }
+            }
+        })
+        .await
+        .expect("no fred_state was sent after the cache lagged");
+        let_the_broadcaster_run().await;
+
+        let frames = what_a_new_fred_client_is_told(&socket).await;
+        assert!(
+            has_fred_state_with_unread(&frames, 7),
+            "a new client was not replayed fred_state after the lag, got {frames:?}"
+        );
     }
 
     #[tokio::test]

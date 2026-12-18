@@ -24,6 +24,7 @@ pub mod offer_command;
 pub mod pane_scope;
 pub mod perri;
 pub mod perri_mutators;
+pub mod perri_queue_ops;
 pub mod perri_verdict;
 pub mod refresh_pane;
 pub mod remote_shell;
@@ -99,8 +100,15 @@ pub fn tool_descriptors() -> Vec<Value> {
         // pins both exclusions for exactly that reason.
         json!({
             "name": "perri.list_pr_queue",
-            "description": "Returns Perri's live PR review queue (all three buckets: requested, needs_review, changes_req). Fleet-wide: the queue is the same for every focus, so this takes no `view_id`.",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+            "description": "Returns Perri's curated PR review queue. By default only the rows in Needs you (the list to work from), in the pane's order; pass include_hidden: true for every row, in the order needs_you, bumps_ready, awaiting_author, held, deferred, ignored, ci_not_ready. Each row carries `group`, `chip` (why it is there), my_last_verdict, my_last_reviewed_head, author_responded and others_reviewed; a row in a hidden group also carries reason_code, reason, set_by, set_at, deferred_to, until and resurface_on; a dependabot row carries update_type, ecosystem, ci_state and batch_ready. `new_activity` is deprecated: it equals `author_responded`. Fleet-wide: the queue is the same for every focus, so this takes no `view_id`. Errors: invalid_args (an unknown argument).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_hidden": { "type": "boolean", "description": "Return every row, not only Needs you (default false)" }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
         }),
         json!({
             "name": "perri.get_current_pr",
@@ -115,7 +123,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": "perri.get_state",
-            "description": "Returns a composite Perri state: { queue, current_pr, other_focuses, stale, current_pin }. `queue` and `stale` are fleet-wide; `current_pr` and `current_pin` are this focus's (see perri.get_current_pr for how the focus is resolved); `other_focuses` lists every *other* focus's PR as { tag, repo, number }. `current_pin` is a present-and-explicit-null key when nothing is pinned, so a caller can tell \"checked, nothing pinned\" from \"this daemon predates the field\".",
+            "description": "Returns a composite Perri state: { queue, queue_revision, counts, current_pr, other_focuses, stale, current_pin }. `queue` is the Needs you list (as perri.list_pr_queue returns by default), `counts` the seven group counts and `queue_revision` the queue's revision (counts all zero and revision null until the queue has published). `queue` and `stale` are fleet-wide; `current_pr` and `current_pin` are this focus's (see perri.get_current_pr for how the focus is resolved); `other_focuses` lists every *other* focus's PR as { tag, repo, number }. `current_pin` is a present-and-explicit-null key when nothing is pinned, so a caller can tell \"checked, nothing pinned\" from \"this daemon predates the field\".",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -145,6 +153,24 @@ pub fn tool_descriptors() -> Vec<Value> {
             "name": "fred.get_state",
             "description": "Returns Fred's composite state: { unread_count, today_event_count, mailbox, calendar }.",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "fred.list_slack",
+            "description": "Fred's own session only: Slack's state, the conversations with their unread and mention counts, and the Slack rows of Needs you. Read only.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "fred.read_slack_conversation",
+            "description": "Fred's own session only: the latest messages of a Slack conversation (or one thread), oldest first, as plain text. Read only: it cannot mark read or post.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "conversation": { "type": "string", "description": "A conversation id from fred.list_slack" },
+                    "thread_ts": { "type": "string", "description": "Read this thread instead of the channel" },
+                    "limit": { "type": "integer", "description": "Messages to return (default 20, at most 50)" }
+                },
+                "required": ["conversation"]
+            }
         }),
         // ── Phase 2: Mother ───────────────────────────────────────────────
         json!({
@@ -640,6 +666,72 @@ pub fn tool_descriptors() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "perri.defer_pr",
+            "description": "Defer a PR in Perri's queue: someone else has it, or it can wait. It leaves Needs you and comes back when `until` passes (default 7 days), on a new commit (unless resurface_on_new_head is false), when review is requested again, or when you are mentioned. Returns { ok, row, revision }. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_found, no_effect_on_checks, primary_unreachable, not_on_this_mac, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" },
+                    "reason": { "type": "string", "description": "Why, 1-140 characters on one line: a short note about the PR (no patient or customer details). Never sent to GitHub." },
+                    "deferred_to": { "type": "string", "description": "Who has it: a GitHub login, at most 39 characters" },
+                    "until": { "type": "string", "description": "RFC 3339 time or YYYY-MM-DD, at most 30 days ahead" },
+                    "resurface_on_new_head": { "type": "boolean", "description": "Come back on a new commit (default true)" }
+                },
+                "required": ["repo", "pr", "reason"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "perri.ignore_pr",
+            "description": "Ignore a PR in Perri's queue: not the operator's to review. It comes back on a new commit (unless until_head_changes is false), at `until`, or when review is requested again. Returns { ok, row, revision }. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_found, no_effect_on_checks, primary_unreachable, not_on_this_mac, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" },
+                    "reason": { "type": "string", "description": "Why, 1-140 characters on one line: a short note about the PR (no patient or customer details). Never sent to GitHub." },
+                    "until": { "type": "string", "description": "RFC 3339 time or YYYY-MM-DD, at most 30 days ahead" },
+                    "until_head_changes": { "type": "boolean", "description": "Come back on a new commit (default true)" }
+                },
+                "required": ["repo", "pr", "reason"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "perri.hold_pr",
+            "description": "Hold a PR in Perri's queue on purpose; it stays held across new commits and comes back at `until`, when review is requested again, or when you are mentioned. Returns { ok, row, revision }. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_found, no_effect_on_checks, primary_unreachable, not_on_this_mac, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" },
+                    "reason": { "type": "string", "description": "Why, 1-140 characters on one line: a short note about the PR (no patient or customer details). Never sent to GitHub." },
+                    "until": { "type": "string", "description": "RFC 3339 time or YYYY-MM-DD, at most 30 days ahead" }
+                },
+                "required": ["repo", "pr", "reason"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "perri.unhide_pr",
+            "description": "Bring a PR back to Needs you: clear its deferred, ignored or held note, or show a PR that is waiting on its author for its current commit. A row whose checks are failing or running with no note to clear is refused (no_effect_on_checks). Returns { ok, row, revision }. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_found, no_effect_on_checks, primary_unreachable, not_on_this_mac, not_supported.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository in 'owner/repo' format" },
+                    "pr": { "type": "integer", "description": "PR number (> 0)" },
+                },
+                "required": ["repo", "pr"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "perri.list_hidden",
+            "description": "List the PRs Perri's queue keeps out of Needs you (waiting on the author, held, deferred, ignored, checks failing or pending), in the pane's order: [{ repo, number, title, state, reason_code, reason, deferred_to, set_by, set_at, head_sha, resurface_on }]. A short note about the PR (no patient or customer details). Never sent to GitHub. Only Perri's own session may call it. Errors: invalid_args, not_permitted, unidentified_caller, not_supported.",
+            "inputSchema": { "type": "object", "properties": {}, "required": [], "additionalProperties": false }
+        }),
+        json!({
             "name": "perri.get_selected_index",
             "description": "Returns the selected PR index in Perri's queue list (see perri.set_selected_index for what \"selected\" means on each host).",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
@@ -844,6 +936,8 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == OFFER_COMMAND_TOOL
         // Perri's verdict gates a merge: never recorded on a network peer's say.
         || name == RECORD_VERDICT_TOOL
+        // What Perri's queue keeps out of sight is the operator's business: never on a network peer's say.
+        || perri_queue_ops::is_queue_ops_tool(name)
         // Where notices go is the operator's business: never on a network peer's say.
         || name == CLAIM_PR_TOOL
         // Whether the operator's list says a PR is handled is never on a network peer's say.
@@ -988,6 +1082,13 @@ fn is_denied_to_network_driven(
     if name == "nostromo.create_focus" {
         return args.get("destination").and_then(Value::as_str) == Some("mother_job")
             || args.get("source_item_id").is_some_and(|v| !v.is_null());
+    }
+    // The hidden rows carry the notes Perri and the operator wrote: the
+    // default list (Needs you) is open, the full one is not.
+    if name == "perri.list_pr_queue" {
+        return args
+            .get("include_hidden")
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
     }
     if !FOCUS_SCOPED_TOOLS.contains(&name) {
         return false;
@@ -1165,7 +1266,7 @@ async fn dispatch_inner(
         "nostromo.get_budget_posture" => nostromo_meta::get_budget_posture(state),
 
         // ── Phase 2: Perri ────────────────────────────────────────────────
-        "perri.list_pr_queue" => perri::list_pr_queue(state),
+        "perri.list_pr_queue" => perri::list_pr_queue(state, arguments.unwrap_or(&Value::Null)),
         // W7 — D3: both resolve the *caller's* focus (or an explicit
         // `view_id`), like every other focus-scoped tool. `perri.get_selected_index`
         // below is the precedent for the shape.
@@ -1186,6 +1287,13 @@ async fn dispatch_inner(
             fred::list_calendar_events(state, &input)
         }
         "fred.get_state" => fred::get_state(state),
+        "fred.list_slack" => fred::list_slack(pty_id),
+        "fred.read_slack_conversation" => {
+            match parse_args::<fred::SlackConversationInput>(arguments) {
+                Ok(inp) => fred::read_slack_conversation(&inp, pty_id).await,
+                Err(e) => e,
+            }
+        }
 
         // ── Huey ──────────────────────────────────────────────────────────
         "huey.get_state" => huey::get_state(state),
@@ -1288,6 +1396,14 @@ async fn dispatch_inner(
         "perri.record_verdict" => {
             let args = arguments.cloned().unwrap_or_default();
             perri_verdict::record_verdict(state, &args, pty_id).await
+        }
+        t @ ("perri.defer_pr" | "perri.ignore_pr" | "perri.hold_pr" | "perri.unhide_pr") => {
+            let args = arguments.cloned().unwrap_or_default();
+            perri_queue_ops::apply(t, state, &args, pty_id).await
+        }
+        "perri.list_hidden" => {
+            let args = arguments.cloned().unwrap_or_default();
+            perri_queue_ops::list_hidden(state, &args, pty_id).await
         }
         "nostromo.claim_pr" => {
             let args = arguments.cloned().unwrap_or_default();

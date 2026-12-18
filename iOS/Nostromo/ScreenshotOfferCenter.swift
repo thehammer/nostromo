@@ -21,6 +21,8 @@ final class ScreenshotOfferCenter: ObservableObject {
         var actAvailable: Bool
         /// Face ID / unlock, an Act grant or a pairing confirmation, a decision sheet.
         var promptUp: Bool
+        /// The chat the store has open (it counts as on screen only if a chat screen reports it).
+        var openChat: SendTarget? = nil
     }
 
     let offers: ScreenshotOfferStore
@@ -97,12 +99,15 @@ final class ScreenshotOfferCenter: ObservableObject {
         guard let image = ScreenCapture.capture(window: window, afterScreenUpdates: false) else { return }
         // What the screens showed at this instant: the picture is said to show those hosts' content.
         let shown = ScreenCaptureEligibility.shownHosts(of: screens.current)
+        let shownChat = rules().openChat.flatMap { open in
+            screens.current.contains(.chat(host: open.host)) ? open : nil
+        }
         Task { @MainActor [weak self] in
             let prepared = try? await Task.detached(priority: .userInitiated) {
                 try DeviceImagePipeline.prepare(image: image, source: .appScreen)
             }.value
             guard let self, let prepared, mine == self.generation else { return }
-            self.offers.screenshotTaken(prepared.withShownHosts(shown))
+            self.offers.screenshotTaken(prepared.withShownHosts(shown), shownChat: shownChat)
         }
     }
 }

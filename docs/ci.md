@@ -30,6 +30,11 @@ instead; see "Skipping jobs by path" below.
 Every runner is pinned to an explicit image (`ubuntu-24.04`, `macos-26`), never `*-latest`; see
 "Runner and action pins" below.
 
+The macOS jobs wait for `Rust format` and, when it failed, fail on Linux without taking a macOS runner
+(see "macOS jobs wait for `Rust format`"). A run whose only failures are lost or timed-out macOS runners is
+re-run once automatically by `.github/workflows/ci-rerun-lost-runners.yml`, which is not a PR check (see
+"Automatic re-run of a lost macOS runner"; "When a Mac check is red" tells infrastructure from a test).
+
 The Linux Rust jobs are also the primary-host smoke: `tests/linux_startup.rs` starts the
 real `nostromd` with a tempdir `HOME`, an empty `PATH` and the documented primary
 `config.toml`, and asserts a clean startup (see README "Install (Linux)"). The unit check
@@ -37,6 +42,10 @@ lives in `Rust clippy`, so the required `Build & Lint` check needs no change.
 
 Every job except the advisory launch smoke can also be dispatched by hand on a
 branch, alone or in groups; see "Running CI on a branch (dispatch)" below.
+
+`Test selection (advisory)` (its own workflow, Linux, never required, never fails) reports on every
+pull request which Mac test classes a coverage map says the change touches; see "Test selection
+(advisory)" below.
 
 `make mac-test` and `make kit-test` remain the local commands; the Swift jobs
 run exactly those Makefile targets (the shards add `SHARD=<n>`), so a local
@@ -85,18 +94,23 @@ the aggregate reads no artifact in that case (its download step is gated on
 `swift == 'true'` too).
 
 **Rebalancing.** Each shard uploads `shard-<n>.json` (report) for 14 days, and on
-`main` pushes also `mac-test-log-shard-<n>` (the full log). To rebalance after
-many new tests (shards more than ~15% apart in the job times): download the three
-logs, concatenate them and run
+`main` pushes also `mac-test-log-shard-<n>` (the full log). Rebalance when shard 3's `make mac-test (shard)`
+step passes about 28 minutes or the shards drift more than 20% apart (the rule and the last rebalance are in
+"Mac shard assignment rule" below). Download the three logs of one or more green `main` runs, concatenate
+each run's three into one file and run
 
 ```
-cat shard-*-logs/mac-test-full.log > /tmp/all.log
-python3 scripts/mac_shards.py regenerate --log /tmp/all.log --balanced-from <run id> --shard1-handicap 90 --floor <n> --write
+gh run download <run id> -p 'mac-test-log-shard-*' -D /tmp/<run id>
+cat /tmp/<run id>/mac-test-log-shard-*/mac-test-full.log > /tmp/<run id>.log
+python3 scripts/mac_shards.py rebalance --log /tmp/<run id>.log [--log /tmp/<other run id>.log] \
+  --balanced-from "<run ids>" --shard1-handicap 100 --write
 ```
 
-`regenerate` balances by per-class duration (greedy, deterministic). A concatenated
-log has three grand totals, so pass `--floor <97% of the sum of the three shards' executed counts>`
-(from the `shard-<n>.json` reports); without `--floor` it uses 97% of the last total only. `--from-source` estimates from
+`rebalance` keeps every listed class where it is and moves catch-all classes into shards 1 and 2 (per-class
+durations averaged across the logs given); the floor (`expected_min_executed`) is unchanged.
+`regenerate` (same flags plus `--floor`) is the full greedy reshuffle, for a new shard layout only: it
+moves every class, and a concatenated log has three grand totals, so it needs
+`--floor <97% of the sum of the three shards' executed counts>`. `--from-source` estimates from
 test-method counts (how the first assignment was made, before any timing log
 existed). The floor only guards against an accidental large drop; raise it when
 you add many tests.
@@ -124,6 +138,214 @@ contended, as in the second run.
 If it needs trimming later, the first lever is dropping the generic compile step, since
 `make ios-test` already compiles the app for a simulator; it is kept for now because it also
 covers every simulator architecture.
+
+### macOS runner starvation: measured 2026-12-16
+
+Hosted `macos-26` runners are the scarce resource (5 concurrent macOS jobs on this account). The last 60
+completed `CI` runs on pull requests and `main` (50 PR, 10 push; 2026-12-15 00:46 to 2026-12-16 18:02 UTC;
+every attempt counted, from `gh api .../actions/runs/<id>/jobs?filter=all` and each non-green job's
+annotations) measured, per job that took a macOS runner:
+
+| Job | macOS jobs | Queue wait p50 / p90 (min) | Run time p50 / p90, green (min) | Runner minutes | Green | Test or build failure | Step timeout | Lost, no test failed | Cancelled by a newer push |
+|---|---|---|---|---|---|---|---|---|---|
+| `Mac tests shard 3/3` | 73 | 0.6 / 26.6 | 32.5 / 34.4 | 1,927 | 45 | 6 | 5 | 9 | 8 |
+| `Mac tests shard 2/3` | 73 | 0.9 / 17.7 | 24.1 / 26.0 | 1,512 | 62 | 0 | 0 | 5 | 6 |
+| `Mac tests shard 1/3` | 73 | 0.2 / 19.8 | 23.6 / 25.0 | 1,432 | 60 | 0 | 0 | 5 | 8 |
+| `iOS simulator build` | 56 | 4.7 / 17.0 | 17.1 / 20.1 | 861 | 48 | 0 | 0 | 7 | 1 |
+| `Rust macOS (platform code)` | 52 | 3.9 / 13.5 | 18.9 / 22.7 | 676 | 35 | 3 | 0 | 10 | 4 |
+| `Swift tests (NostromoKit)` | 76 | 0.1 / 13.1 | 9.3 / 10.6 | 561 | 60 | 2 | 0 | 10 | 4 |
+| `Python tooling tests (macOS-only set)` | 37 | 0.1 / 24.9 | 0.6 / 0.8 | 22 | 34 | 0 | 0 | 1 | 2 |
+| `Launch smoke (advisory)` (its own workflow, its last 60 runs) | 60 | 4.4 / 15.9 | 4.7 / 5.8 | 232 | 49 | 0 | 0 | 11 (cancelled) | n/a |
+
+"Lost, no test failed": all 47 in `CI` carried `The job was not acquired by Runner of type hosted even
+after multiple attempts`. The job never got a runner, waited 15-62 minutes, ended `cancelled` with no step,
+and the aggregate then failed ("shard N uploaded no report"). Such jobs use no runner minutes, and their
+wait is not in the queue column. "Step timeout": `make mac-test (shard)` hit its 35-minute step limit,
+always on shard 3 (the catch-all), whose green p90 was 34.4 minutes.
+
+How often each gate was `true` on the 50 pull-request runs (all are `true` on a push to `main`): `mac` 36,
+`kit` 36, `ios` 23 of the 46 runs that reached it, `rsmac` 23, `pymac` 14. In the other 4 runs Kit had been
+cancelled, so `iOS simulator build` was skipped at job level and posted its check under the raw `name:`
+expression, as "Skipping jobs by path" describes.
+
+What dominates:
+
+- **Minutes:** the three Mac shards are 70% of the 6,991 macOS runner minutes (4,871), shard 3 alone 28%.
+  iOS, Rust macOS and Kit are the other 30%.
+- **Failures:** 20 of the 60 runs were re-run by hand at least once (10 of them two or more times, one
+  four times). Of the 96 non-green macOS jobs, 47 never got a runner, 33 were superseded by a newer push
+  (correct, not a failure), 5 were shard-3 step timeouts and 11 were test or build failures. Linux jobs
+  failed on their own less often: `Rust tests` 29 times, `Rust clippy` 4, `Python tooling tests (Linux)` 2,
+  `Rust format` once in 95 attempts.
+- **Replaying the re-run rule** below over attempt 1 of the 60 runs: 12 would have been re-run
+  automatically (a lost runner in 9, a shard-3 timeout in 3). Eight of those 12 were re-run by hand, and
+  in 7 of the 8 the second attempt lost a runner again.
+
+### Mac shard assignment rule
+
+The catch-all (shard 3) runs every class that shards 1 and 2 do not list, so every new test class makes it
+longer until someone rebalances; it is the shard that hit the 35-minute step limit. The rule:
+
+- Rebalance by **moving whole classes out of the catch-all** into the listed shards, longest first, each
+  into the lighter listed shard, only while the move leaves that shard no heavier than the catch-all
+  (`scripts/mac_shards.py rebalance`). Listed classes stay where they are, so the set of classes each
+  shard runs together changes as little as possible. `regenerate` (a full reshuffle) is for a new layout.
+- Weigh classes by their per-class durations from the `mac-test-log-shard-<n>` artifacts of green `main`
+  runs (averaged across the runs given). Shard 1 carries the compile gate (`--shard1-handicap 100`: the
+  step took 1.7 minutes p50).
+- `ZRealNostromoGuardShard<n>Tests` never move (`tests/ci_policy/test_mac_shard_coverage.py` holds each
+  in its shard), the `Review*` pins stay, and classes are never split.
+- Target: the three `make mac-test (shard)` steps within about 20% of each other, each at least 5 minutes
+  under the 35-minute step limit. Do not add a fourth shard: more runners per run is more starvation.
+- `expected_min_executed` does not change: a rebalance runs the same tests.
+
+The rebalance of 2026-12-16 (weights: the mean of green `main` runs 49780342373 and 49692563902). Test
+seconds per shard; shard 1 also runs the 100 s compile gate:
+
+| | Shard 1 | Shard 2 | Shard 3 (catch-all) |
+|---|---|---|---|
+| Before, test seconds | 916 | 1,014 | 1,604 (75% over shard 1) |
+| After, test seconds | 1,122 | 1,206 | 1,206 (within 8%) |
+| Job time p50, measured before / predicted after (min) | 23.6 / about 26.4 | 24.1 / about 27.3 | 32.5 / about 26.3 |
+
+Moved out of the catch-all: `TrackerStructureEditingTests` (79 s), `GitHubSignedOut404HintTests` (66 s)
+and `RunCommandSheetTests` (61 s) to shard 1; `MotherDetailScrollTests` (158 s), `SidebarKeyboardFlowTests`
+(34 s) and `FollowModelTests` (under 1 s) to shard 2. The longest shard of a run drops from about 32.5 to
+about 27.3 minutes and shard 3's step from 32 to about 26, 9 minutes under its limit. macOS minutes per
+run are unchanged.
+
+### Automatic re-run of a lost macOS runner
+
+`.github/workflows/ci-rerun-lost-runners.yml` (`CI rerun lost macOS runners`) runs when a `CI` run
+completes (`workflow_run`) and calls `scripts/ci_rerun_lost_runners.py`, which calls
+`POST /actions/runs/{id}/rerun-failed-jobs` **at most once**. Its log prints the decision and the reasons.
+
+It re-runs only when all of these hold:
+
+- the run is attempt 1 of a `pull_request` or `push` run, concluded `failure` or `cancelled`, and is not
+  from a fork; for a pull request, no newer run of `CI` exists for a different head commit;
+- every job that did not pass ran on a macOS runner and shows infrastructure, not a test: it timed
+  out; or it was cancelled and carries a lost-runner or timeout annotation (`not acquired by Runner`,
+  `has timed out`, `exceeded the maximum execution time`, `received a shutdown signal`, `lost
+  communication with the server`); or it failed with no failed step (a lost runner); or a step failed and
+  the job carries one of those annotations. The Linux aggregates `Build & Lint`, `Swift tests (Mac app)`
+  and `Python tooling tests` are ignored: their verdict follows their parts, and the re-run re-runs them.
+
+It never re-runs:
+
+- when any Linux job failed (`Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)`,
+  `Detect changed paths`, or a macOS job that ran on Linux), so a real failure stays red and visible;
+- a macOS job that failed a test or build step without such an annotation (the "Due to capacity
+  constraints" warning appears on healthy jobs too and is not evidence);
+- a job cancelled by a newer push (`Canceling since a higher priority waiting request`), by a person
+  (`The run was canceled by @...`, which GitHub also puts on jobs that were still queued), or with no
+  lost-runner or timeout annotation at all;
+- the advisory `Launch smoke (advisory)` (it is a separate workflow anyway);
+- attempt 2 or later, including a run someone has already re-run by hand.
+
+Why only once: each attempt takes macOS runners from every other PR, and in the measured window 7 of the 8
+hand re-runs after a lost runner lost a runner again. A second infrastructure failure is left for a person.
+A shard-3 timeout is re-run once too; a hang that repeats is red on the second attempt. Accepted: a
+shard that failed a test and then also hit the step timeout counts as a timeout and is re-run once; the
+failing test is red again on attempt 2.
+
+Security: the workflow runs from `main` with `actions: write`, `checks: read` (for the annotations) and
+`contents: read`. It checks out only `scripts/ci_rerun_lost_runners.py` of `main`, by explicit ref,
+without persisting credentials, passes only the numeric run id from the event, and never runs pull request
+code; the script reads the rest from the API. `tests/ci_policy/test_ci_rerun_lost_runners.py` fails if the
+workflow gains `pull_request_target` or another trigger, a checkout of any other ref, an expression inside
+`run:` or another permission. GitHub runs a `workflow_run` workflow only from the default branch, so it
+starts working once merged.
+
+### macOS jobs wait for `Rust format`
+
+`Mac tests shard N/3`, `Swift tests (NostromoKit)`, `iOS simulator build`, `Python tooling tests
+(macOS-only set)` and `Rust macOS (platform code)` `need` `rust-fmt` as well as `changes`. When `Rust
+format` failed they take no macOS runner: `runs-on` falls back to `ubuntu-24.04` and their first step,
+`Stop when Rust format failed`, fails the job ("Rust format failed on this commit"). They fail; they are
+never skipped, because a skipped required check counts as passing and a job skipped at job level posts
+its check under the raw `name:` expression. Every check keeps its name and the aggregates see `failure`.
+The four jobs' job-level `if:` is `!cancelled() && needs.changes.result == 'success' && <dispatch
+selector>`: a dispatch with `only=swift` (where `Rust format` is skipped) still runs them on macOS, and a
+failed `Detect changed paths` still skips them as before. `iOS simulator build` keeps its `if:` (it already
+uses `!cancelled()`). No job-level `if:` may read `needs.rust-fmt` (`tests/ci_policy/test_ci_dispatch.py`).
+On the Linux fallback the `failure()` upload steps still run and warn that they found no files.
+
+Measured cost and benefit: `Rust format` ends 27 s (p50; 32 s p90) after it is queued, which is now the
+delay before the macOS jobs ask for a runner. In the window it failed once in 95 attempts, and that attempt
+spent 109 macOS minutes on a head that was already red. `Rust clippy` (about 2.5 minutes) and `Rust tests`
+(about 17) are not waited for: they would delay every run far more than they would save.
+
+### When a Mac check is red
+
+1. **No steps at all**, annotation `The job was not acquired by Runner of type hosted even after multiple
+   attempts`: a lost runner. Infrastructure.
+2. **`Canceling since a higher priority waiting request`**: superseded by a newer push. Read the newer run.
+3. `make mac-test (shard)` failed with **`The action ... has timed out after 35 minutes`**: a step timeout.
+   Infrastructure when the shard was just slow (compare with the table above); a hang when `Last tests
+   started (diagnosis)` names the same test on a second attempt.
+4. A test or build step failed with **`Process completed with exit code N`** and no timeout: a test or
+   build failure. Read the step log and the xcresult artifact. Never re-run it to green.
+5. **`Stop when Rust format failed`**: run `cargo fmt` (in the RWX sandbox) and push.
+6. `Swift tests (Mac app)` says **"shard N uploaded no report"**: look at shard N; it is one of the above.
+
+Cases 1 and 3 on attempt 1 are re-run once automatically (see the `CI rerun lost macOS runners` run for the
+reasons). If attempt 2 fails the same way with no test failure it is still capacity: re-run by hand once
+more at most (`gh run rerun <id> --failed`), and if that fails too, report it instead of spending more
+macOS runners.
+
+### Known flakes in `Rust tests`
+
+`Rust tests` has no retries (`.config/nextest.toml`), and that stays: a retried pass hides the race.
+When a test passes on a re-run, find the race. Panics at `tests/support/ws_rig.rs` (`timed out
+waiting for …` in `Conn::pull`) come from the 5 s per-frame `READ_TIMEOUT`. The wait is usually for
+a frame that was never going to come, not for a slow one. Read the `unread so far` list first.
+
+**The 2026-12-17 cluster (fixed).** Three races, all in the tests, none in the daemon. Measured in
+the RWX sandbox (4 vCPU, like the runner), with the binaries looped while the whole suite ran
+alongside as load:
+
+- `act_images::switching_device_messages_off_or_ending_the_session_deletes_a_queued_picture`:
+  `Refused(FocusClosed)` where `Queued` was expected. The cause was the rig's `App::set_gate`, copied
+  in `act_world.rs`, `act_images_world.rs` and `act_questions.rs`. The daemon re-sends the operator app
+  the current gates on every switch, as they stood *before* the switch. The helper left that frame
+  unread, and the next `set_gate(true)` matched it at once and returned before the satellite had
+  reopened. The device message sent next raced the reopen. The helpers now drop old gate frames
+  before switching. Under load (12 nextest threads plus 4 busy loops) this failed in 4 of 6
+  iterations before the fix and 0 of 15 after.
+  `act_images::the_rigs_switch_returns_only_once_the_satellite_has_switched` is the guard. It fails
+  every time against the old helper.
+- `approval_cards_privacy` (any test that runs `scenario`): `timed out waiting for an approval card`,
+  with only two `ApprovalPending` frames unread. (Their `devices_may_answer: false` means nothing:
+  every device copy has its push facts stripped.) The cause was the test's `attach()`. It sent
+  `FocusList` and `SessionAttach` back to back, but the primary routes an attach only for a focus
+  the host has already published to it. It learns that from the host's published registry and from
+  the `FocusList` answer. When the attach got there first, the primary refused it (`stays_on_host`). `phone_record()` swallowed the
+  refusal, so the phone had no attach, no transcript and no card. Sending the attach first
+  reproduces the CI failure exactly (fails at ~6 s with the same unread list). `attach()` now waits
+  for the list's answer, and `scenario` checks that every paired device's attach took, so a refused
+  attach can't pass the "was sent no canary" tests by default.
+- `session_sharing_privacy::a_session_kept_on_the_mac_between_two_requests…` and
+  `…_marked_restricted_between_two_requests…`: a `focus_registry_updated` that still named the kept
+  session reached the phone after the keep. This is privacy-shaped, and it is not a leak. A
+  satellite's published frames leave in order but paced, 40 a second (`PUBLISH_SPACING`), and its
+  routed replies are not paced. So a registry filtered *before* the keep can reach the phone after
+  the second reply. With the pacing slowed to 300 ms, the frames that named the session were all
+  filtered before the keep started, and the one filtered after it listed the session under an opaque
+  id. Load turned this up 1 time in 25 iterations. The test counted every frame read after the keep
+  as sent after it. It now starts its "after" window at the satellite's first registry that no
+  longer names the session but still lists the rest (filtered after the keep: every frame
+  published before it has arrived by then). Before that frame, routed replies are still held to the
+  rule, and no frame may name a kind that is never shared. Two mutations prove it still catches a
+  leak: with a daemon that replays the registry as it was filtered before the keep, it fails 6 of 6
+  runs, and with the old window and slowed pacing it fails every run.
+
+Neither a longer `READ_TIMEOUT` nor a nextest `test-group` would have fixed any of these: each wait
+was for a frame that was never sent, or the frame was in the window by design. The guards are the
+self-test above, the attach check in `scenario` and the publish barrier in
+`a_change_between_two_requests`. When writing a test against the rig, wait for the frame that
+proves the step happened (the reply to *this* request, the snapshot of *this* attach, a frame
+published after the change), never for one that only looks like it.
 
 ### The Swift jobs
 
@@ -553,25 +775,6 @@ names above: `Swift tests (Mac app)` (the aggregate; do **not** add the
 are not already required). Keep `Launch smoke (advisory)` out of the
 required set; see its promotion criteria below.
 
-**Push relay.** `.github/workflows/push-relay.yml` (the standalone `infra/push-relay` crate:
-fmt, clippy `-D warnings`, tests) has no `paths:` filter, so it always starts and always reports.
-A `changes` job skips the relay job on a pull request that touches nothing under
-`infra/push-relay/` (or the workflow file); a job skipped by its `if:` counts as passed for a
-required check, and its name is the plain literal `Push relay (fmt, clippy, tests)` for that
-reason. If `changes` itself fails the relay job runs. To make it required (an admin action; do it
-after the workflow has merged and run green once on `main`, because GitHub only offers a context
-it has seen):
-
-```
-gh api -X POST repos/thehammer/nostromo/branches/main/protection/required_status_checks/contexts \
-  --input - <<< '["Push relay (fmt, clippy, tests)"]'
-```
-
-(`POST .../contexts` adds to the existing list; it does not replace it. Read the list back with
-`gh api repos/thehammer/nostromo/branches/main/protection/required_status_checks --jq .contexts`.)
-`Launch smoke (advisory)` stays path-filtered and non-required on purpose, and `mac-scroll-loop`
-is manual only.
-
 **The required check did not change.** Today the only required context on
 `main` is `Build & Lint`. After the Rust job was split into `Rust format`,
 `Rust clippy` and `Rust tests`, `Build & Lint` is an aggregate job with the
@@ -595,7 +798,7 @@ real name, and skips the rest.
 
 | Output | Gates | `false` (skip) only when EVERY changed path is |
 |---|---|---|
-| `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift` |
+| `mac` | `Mac tests shard 1/3`, `2/3`, `3/3` and the `Swift tests (Mac app)` aggregate | in the base list below, or under `iOS/` except `iOS/Nostromo/Views/PerriView.swift`, or under `macOS/icon/` |
 | `kit` | `Swift tests (NostromoKit)` | in the base list below, or under `macOS/` or `iOS/` except `macOS/Nostromo/UI/MotherJobGrouping.swift` |
 | `ios` | `iOS simulator build` | in the base list below, or under `macOS/` |
 | `code` | `Rust format`, `Rust clippy`, `Rust tests`, `Python tooling tests (Linux)` | under `docs/` or `.claude/`, except `docs/terminal.md` and `docs/mcp/tools.md` |
@@ -605,9 +808,54 @@ real name, and skips the rest.
 The base list, skippable for all three Swift groups: `docs/**`, `.claude/**`, `src/**`, `build.rs`,
 `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `tests/**/*.rs` outside `tests/fixtures/`, and the
 Python test suites (the suite rule below). Prefix matching is case-sensitive and needs the slash:
-`ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `Shared/**`,
-`.github/**`, `scripts/**`, `bin/**`, `Makefile`, `README.md` and any unknown path are not skippable for any
-group. `tests/fixtures/**` is decided per fixture directory (next section).
+`ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown paths, so every group runs. `tests/fixtures/**` is
+decided per fixture directory (next section). The base list also holds the exact root file `.gitignore`
+(no Swift build or test step reads it; `macOS/.gitignore` and `.gitignore.bak` are NOT carved out) and the scripts
+below. Not skippable for any group: `Shared/**`, `.github/**`, `bin/**`, `Makefile`, `README.md`, every
+`scripts/` path that is not on the explicit list below, and any unknown path.
+
+`README.md` stays non-skippable on purpose. Its name appears as string data in
+`TranscriptLinkPolicyTests` (`mismatch("README.md", ...)`), a file that uses `#filePath` (an XCTest `file:`
+default). The drift scanner treats a root-hinting file's `README.md` literal as a repo read, the scanner is
+deliberately not weakened and there is no per-file exemption, so the guard fails if `README.md` is carved out
+(`SwiftScriptAndRootFileReadScannerTests.test_readme_is_not_carved_out_because_...`). Fixing it means changing
+that Swift test to not look like it reads the repo root, not a change to the classifier.
+
+**`macOS/icon/`** (`build-icon.sh`, `icon_tools.py`, `icon-manifest.json`, the two SVGs, `preview/`) is skippable
+for `mac` only (`kit` and `ios` already skip all of `macOS/`). Only `make mac-icon` (a developer command) and the
+Python test `tests/ios_policy/test_app_icon_assets.py` (covered by `code`) read it; neither Xcode project
+references it, and the generated catalogs the apps build from live under `macOS/Nostromo/` and `iOS/`, which stay
+non-skippable. The prefix needs the slash: a bare `macOS/icon` and `macOS/iconx/a` are unknown.
+
+**Scripts.** A script is skippable for all three Swift groups only if it is on the EXPLICIT list
+`_SCRIPTS_NOT_READ_BY_SWIFT` in `scripts/ci_changes.py`: exact files (`scripts/ci_remote.py`,
+`scripts/testflight.sh`, `scripts/vendor-a2ui.sh`, ...) and `scripts/<dir>/` prefixes (`debug`, `gates`, `lib`,
+`qa`, `tracker`; the slash is required). It is deliberately not "`scripts/**` minus a keep-list": **a new script,
+a new directory under `scripts/`, `scripts/__pycache__/...`, a case or suffix lookalike and a bare `scripts/qa`
+run every Swift job** until someone adds the script to the list. `_SWIFT_JOB_SCRIPTS` documents the scripts the
+Swift jobs run or read, which must never be on the list: `scripts/ci_changes.py` (the gate itself),
+`scripts/mac_shards.py` (`make mac-test SHARD=n`, the shard report), `scripts/ci_mac_aggregate.py` (the
+`Swift tests (Mac app)` aggregate, which runs even when `mac` is `false`), `scripts/build-identity.sh` (the run-script
+phase of both Xcode projects), `scripts/ci_watchos_sdk.sh` (Kit and iOS) and `scripts/ios_archive_check.py` (iOS).
+`code`, `pymac` and `rsmac` do not change: a script still runs the Python jobs, and the Rust macOS job where it
+already did.
+
+`tests/ci_policy/test_ci_changes.py` keeps both lists honest. `SwiftJobScriptDerivationTests` derives, from the
+files, every `scripts/` path a Swift job runs or reads (the `run:` text of `changes`, `swift-tests-mac-shard`,
+`swift-tests-mac`, `swift-tests-kit` and `ios-simulator-build`; the recipes of `mac-test`, `kit-test`,
+`kit-build-watchos`, `ios-test` and of every make target they depend on or call; both Xcode projects and schemes,
+`.xcconfig` files and both `Package.swift`, plus the Makefile's `$(shell ...)` / `!=` lines that run on every
+invocation; and, transitively, any script-looking file name in those scripts' code or strings that matches a
+tracked script, however the path is spelled, plus their sibling imports; comments and docstrings do not count) and
+**fails if that set differs from `_SWIFT_JOB_SCRIPTS` or if any of it is skippable**; the message names the script
+and the fix (remove it from `_SCRIPTS_NOT_READ_BY_SWIFT`). It refuses, loudly, what it cannot see inside: a local
+`uses: ./` action in one of those jobs and a Makefile `include`. The name match over-approximates on purpose (a
+false alarm asks for an entry in `_SWIFT_JOB_SCRIPTS`; a miss would be a silent skip), and
+`scripts/ci_changes.py` is not followed (it holds paths as data and opens nothing under `scripts/`). `ScriptAllowListTests` fails on an entry that matches no
+tracked file (so the list cannot rot into covering a future file of the same name) and on an entry that is a
+prefix of a Swift job script. The Swift read scanner counts a `scripts/...`, `.gitignore` or `README.md` literal as
+a repo read, like `src/...`, so a Swift test that starts reading a listed script fails
+`test_no_swift_source_reads_a_path_the_classifier_would_skip`. Each guard has a bites test on a snippet.
 
 **The `rsmac` gate (`Rust macOS (platform code)`).** The Linux jobs cannot compile or run a `target_os = "macos"`
 branch, and the daemon's hosts are Macs. `rsmac` is `true` when ANY changed path is relevant:
@@ -694,7 +942,8 @@ read by `bin/nostromo-launch-smoke`, which belongs to the separate `macOS launch
 `fixtures` (`tests/ios_policy/test_x.py`, `tests/ci_remote/fixtures/run.json`, `tests/launch_smoke/x.sh`) and
 every `tests/<name>.py` is skippable for all three Swift groups: no Swift file and no script a Swift job runs
 reads a `tests/<suite>/` path. Other files directly in `tests/` (`tests/cases.json`, `tests/README.md`) and the
-bare `tests` stay non-skippable. `scripts/**`, `.github/**`, `Makefile` and `bin/**` still run everything.
+bare `tests` stay non-skippable. `.github/**`, `Makefile`, `bin/**` and every script not on the list above still
+run everything.
 
 **Drift guard for both rules** (`tests/ci_policy/test_ci_changes.py`, `FixtureReadMapTests`,
 `FixtureReadScannerBitesTests`): the guard derives `{key: reading groups}` from the Swift sources (read shapes
@@ -741,7 +990,7 @@ what the same change ran before this split.
 | 10 | `macOS/Nostromo/UI/MotherJobGrouping.swift` | T | T | F | T | 4 | 6 (7) |
 | 11 | `iOS/Nostromo/X.swift`, `tests/fixtures/a.json` | T | T | T | T | 5 | 6 (6) |
 | 12 | `iOS/Nostromo/X.swift`, `tests/ios_policy/test_y.py` | T | T | T | T | 5 | 6 (6) |
-| 13 | `macOS/X.swift` plus `.github/**`, `scripts/**`, `Makefile`, `README.md` or `bin/**` | T | T | T | T | 5 | 6-7 |
+| 13 | `macOS/X.swift` plus `.github/**`, an unlisted or Swift-job `scripts/` path, `Makefile`, `README.md` or `bin/**` | T | T | T | T | 5 | 6-7 |
 | 14 | rename `macOS/A.swift` to `iOS/A.swift` (both sides listed) | T | F | T | T | 4 | n/a |
 | 15 | empty list | T | T | T | T | 5 | n/a |
 | 16 | malformed or look-alike paths (`macOS/../src/x`, `/abs`, `./macOS/x`, `macOS//x`, `ios/x`, `iOSX/y`) | T | T | T | T | 5 | n/a |
@@ -775,6 +1024,22 @@ Fixture and suite rows (`GroupGateTableTests` rows 19-36 are N1-N18). "Swift" co
 | N17 | `tests/foo.py` | F | F | F | T | 0 | 1 |
 | N18 | `tests/ios_policy/test_x.py`, `scripts/x.py` | T | T | T | T | 5 | 6 |
 
+Script, icon and root-file rows (`GroupGateTableTests` rows 37-41; `SwiftGateCarveOutTests` also pins the `pymac` and
+`rsmac` columns, which did not change):
+
+| # | Changed paths | mac | kit | ios | code |
+|---|---|---|---|---|---|
+| 37 | `scripts/ci_remote.py`; `scripts/qa/lib/x.sh`; `scripts/tracker/tests/test_x.py` (each alone) | F | F | F | T |
+| 38 | any script a Swift job runs (`scripts/mac_shards.py`, `scripts/ci_changes.py`, ...); a new `scripts/brand_new_script.py`; `scripts/newdir/x.sh`; bare `scripts`; `scripts/qa`; `Scripts/ci_remote.py` | T | T | T | T |
+| 39 | `macOS/icon/nostromo-icon.svg` | F | F | F | T |
+| 39 | bare `macOS/icon`; `macOS/iconx/a` | T | F | F | T |
+| 40 | `.gitignore` | F | F | F | T |
+| 40 | `macOS/.gitignore` | T | F | F | T |
+| 40 | `README.md`; `README.md.bak`; `readme.md` | T | T | T | T |
+| 41 | `scripts/ci_remote.py`, `macOS/Nostromo/X.swift` | T | F | F | T |
+| 41 | `README.md`, `Shared/NostromoKit/Sources/X.swift` | T | T | T | T |
+| 41 | `macOS/icon/x.svg`, `iOS/Nostromo/X.swift` | F | F | T | T |
+
 `Python tooling tests` and the Python policy suites that scan Swift (`tests/ios_policy`,
 `tests/hit_test_policy`, `tests/state_path_policy`, `tests/mac_shards`, `tests/ci_policy`) are gated by `code`,
 not by the Swift gates. They run on macos-26 whenever any non-docs path changes, so this split does not
@@ -791,7 +1056,8 @@ What each PR shape runs:
 | `src/**`, `tests/*.rs`, `Cargo.*`, `rust-toolchain.toml`, `build.rs` (with or without docs) | skipped | runs | runs | Rust (~17 min) |
 | the same plus `tests/fixtures/<key>/**` | only the groups that read `<key>` (a new, unclassified key: all three) | runs | runs | Mac shards (~22 min) |
 | only `tests/<suite>/**` Python tests | skipped | runs | runs | Python (~6 min) |
-| anything under `Shared/`, `.github/`, `scripts/`, `bin/`, `Makefile`, `README.md`, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
+| only scripts no Swift job reads (`scripts/ci_remote.py`, `scripts/qa/**`, ...), `macOS/icon/**`, `.gitignore` (with or without docs and Rust) | skipped | runs | runs | Rust (~17 min) |
+| anything under `Shared/`, `.github/`, `bin/`, `Makefile`, `README.md`, a script a Swift job runs or one not on the list, an unknown path, or a mix of Rust and any of those | runs | runs | runs | Mac shards (~22 min) |
 | a push to `main`, or a dispatch | runs | runs | runs | n/a |
 
 Not skipped by anything, ever: `Detect changed paths` itself, the `Build & Lint` and
@@ -817,6 +1083,8 @@ nothing. Measured 2026-11-23, during a GitHub macOS capacity shortage: docs-only
 minutes on those jobs ("The job was not acquired by Runner of type hosted even after multiple attempts") and
 failed. Pushes to `main`, dispatches and any PR touching a path that is not on the lists still get `macos-26`.
 The Rust parts were already on `ubuntu-24.04`. There is no job-level `if:` (the PR #370 problem below).
+Since 2026-12-16 each of these expressions also requires `needs.rust-fmt.result != 'failure'` (see
+"macOS jobs wait for `Rust format`"), so a format failure keeps them on Linux too.
 
 It is default-run, not default-skip. A gate skips its jobs **only if every changed path** is on its allow-list.
 Everything else runs them: any unknown or new path, an empty or unreadable diff, a path with `..`, an empty
@@ -1129,6 +1397,205 @@ actually caught. Do not flip it on just because the streak is met.
   multi-pane split for the observation window," not "the GUI is correct."**
 - No retry logic exists anywhere in the workflow. A flaky INCONCLUSIVE is
   re-run by a human, on purpose, one job at a time — never automatically.
+
+## Test selection (advisory)
+
+The Mac shards are the CI bottleneck (three ~25-minute jobs on hosted `macos-26` runners for most
+pull requests). A static type-reference map cannot select Mac tests safely (the app is
+hub-connected), but a dynamic per-class coverage map can: record nightly on `main` which source files
+each test class executes, and on a pull request select the classes whose files changed. This section
+describes the **advisory** phase only: three workflows that record the map, report what selection
+*would* have run on every pull request, and measure what it would have missed. They change no gate,
+no required check and no job of `ci.yml`; every pull request still runs every shard.
+
+| Workflow | When | Runner | What it does |
+|---|---|---|---|
+| `Test class map (nightly)` (`test-class-map-nightly.yml`) | 08:17 UTC daily, or dispatch; `main` only | macos-26 x3, then ubuntu-24.04 | records the map, publishes the `mac-test-class-map` artifact (30 days) |
+| `Test selection (advisory)` (`test-selection-advisory.yml`) | every pull request to `main` | ubuntu-24.04 | writes the one-line report and uploads the advice (`test-selection-advice`, 30 days) |
+| `Test selection outcomes` (`test-selection-outcomes.yml`) | 12:41 UTC daily, or dispatch; `main` only | ubuntu-24.04 | joins advice with Mac shard results, keeps the ledger (`test-selection-ledger`, 90 days) |
+
+### The map
+
+Each nightly shard runs the normal `make mac-test SHARD=<n>` (the same split as the PR shards) with
+`MAC_TEST_EXTRA_FLAGS="-enableCodeCoverage YES NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER"`
+and `NOSTROMO_TEST_COVERAGE_DIR` set (also as `TEST_RUNNER_NOSTROMO_TEST_COVERAGE_DIR`, which xcodebuild
+forwards to the test process without the prefix). `MAC_TEST_EXTRA_FLAGS` is empty everywhere else, so
+`make mac-test` and every PR job run exactly the command they ran before; a policy test asserts that
+`ci.yml` never sets it and never mentions `NOSTROMO_COVERAGE_RECORDER`.
+
+`CoverageRecorder` (`macOS/NostromoTests/CoverageRecorder.swift`), installed by the bundle's principal
+class only when the variable is set, resets the LLVM profile counters when a test class's suite starts
+and writes `<dir>/<Class>.profraw` when it finishes. The three profile-runtime functions
+(`__llvm_profile_reset_counters`, `__llvm_profile_set_filename`, `__llvm_profile_write_file`) are
+hidden-visibility symbols in compiler-rt: once linked they are local to the image, so `dlsym` cannot find
+them. `CoverageRecorderProfileRuntime.swift` binds them at link time (`@_silgen_name`), and the whole
+file is inside `#if NOSTROMO_COVERAGE_RECORDER`. That compilation condition is on only when the build
+passes `NOSTROMO_COVERAGE_RECORDER_CONDITION=NOSTROMO_COVERAGE_RECORDER` (the NostromoTests target maps it
+into `SWIFT_ACTIVE_COMPILATION_CONDITIONS`; no other target does), which only the nightly does, beside
+`-enableCodeCoverage YES`: an uninstrumented build that referenced the symbols would not link. So there
+are two switches: the compilation condition (is the binding compiled in) and the environment variable
+(is the recorder installed). It prints `coverage-recorder: active dir=<dir>` once; with the variable set
+in a build without the condition it prints `coverage-recorder: ERROR profile runtime not compiled in
+(NOSTROMO_COVERAGE_RECORDER unset)` and writes `<dir>/RECORDER-ERROR`. The shard fails unless the log
+has the active line, at least one per-class profile exists (`_tail.profraw` does not count) and there is
+no error marker. Granularity is the class, never finer; bundle setup is attributed
+to no class.
+
+`scripts/test_selection_map.py shard` turns each profile into the repo files that class covered
+(`llvm-profdata merge -sparse`, `llvm-cov export -summary-only` against the test bundle's binary,
+which links NostromoKit statically; files outside the repo or under `macOS/build` are dropped) plus its
+test count and seconds from the log. `merge` joins the three shards into the published map:
+
+```
+{"schema": 1, "commit", "run_id", "generated_at", "full_suite_passed",
+ "files": [sorted repo paths],
+ "classes": {"<Class>": {"files": [indices into files], "tests", "seconds", "shard"}},
+ "empty_classes": [...], "uncovered_files": [tracked app and package sources no class covers]}
+```
+
+`merge` publishes nothing when a shard map is missing or malformed, a class is in two shards, no
+covered file is under `macOS/Nostromo/` or none under `Shared/NostromoKit/Sources/` (instrumentation or
+package coverage missing), under 90% of the classes the logs ran have an entry, or the map is over
+20 MB. Test failures do not stop it: the map is published with `"full_suite_passed": false` and the
+workflow is red (it doubles as a full-suite run on `main`). The test step's limit is 55 minutes
+(coverage costs an estimated 10-30% on top of the ~22-minute PR step), inside a 100-minute job.
+
+**Cost.** About 135 hosted macOS runner-minutes a day (~4,000 a month): three shard jobs of about 45
+minutes each. The estimate: a PR Mac shard job on `main` takes 23-34 minutes (median ~26; about 22 of
+them in the test step); coverage adds 10-30% to the test step (~25-29 minutes); turning ~260 per-class
+profiles per shard into a map (`llvm-profdata` and `llvm-cov export` per class, in parallel) is
+estimated at ~10 minutes; checkout, Xcode selection and the font ~3 minutes. The first nightly's
+timings replace this estimate. The repository is public, so the minutes are not billed, but they use
+the same hosted macOS capacity as the PR shards; the 08:17 UTC schedule is night in US Central, when
+few PRs run. **To turn it off:** `gh workflow disable test-class-map-nightly.yml` (or Actions, `Test
+class map (nightly)`, "Disable workflow"); `gh workflow enable` turns it back on. While it is off the
+newest map ages: the advisory reports `run all: map stale (<h>h)` after 48 hours and `run all: no map`
+once the last map's artifact expires (30 days). Nothing else depends on it.
+
+### The report
+
+On every pull request, `scripts/test_selection.py find-map` picks the newest map, `advise` compares
+it with `git diff --no-renames --name-status HEAD^1 HEAD` of the merge commit, and the job summary
+says, in this order:
+
+```
+Test selection (advisory): would run N of M classes (X% of tests); skipped K.
+run all: <reasons>            or   selected by: <up to 10 changed paths>
+map: <age>h old, commit <sha>, run <id>      or   map: none
+```
+
+`X%` is the share of the map's tests (not classes) that would run. The rules, in order:
+
+1. no map, an unreadable map, an unknown schema, or a map older than 48 hours: run all;
+2. no changed files: run all;
+3. paths `ci_changes.py` already skips for the Mac shards are dropped; if nothing is left, `mac gate
+   off` (the shards would not run at all; nothing is selected);
+4. an added or deleted file (a rename is a delete plus an add): run all;
+5. any path that is not a `.swift` file under `macOS/Nostromo/` or `macOS/NostromoTests/` (all of
+   `Shared/**`, the Xcode project, package manifests, `macOS/ci/**`, `Makefile`, `scripts/**`,
+   `.github/**`, assets, plists, entitlements, fixtures): run all;
+6. a changed file no class covers: run all;
+7. otherwise select the classes whose covered files changed, plus the always-run set: the three
+   `ZRealNostromoGuardShard<n>Tests`, `mac_shards.PINNED_TO_LISTED_SHARDS`, and every class declared
+   in a test file that reads repo files by path (coverage cannot see a file read as text; a policy
+   test derives this list with the read scanner of `test_ci_changes.py` and fails when a name is
+   missing from `_SOURCE_SCANNING_CLASSES`).
+
+Any error answers `run all: selector error`. The check never fails: every script path exits 0 and the
+job has `continue-on-error: true`. Until the first nightly after merge, every report says
+`run all: no map`.
+
+### The ledger
+
+`Test selection outcomes` keeps one row per pull request head in `test-selection-ledger`
+(`ledger.jsonl`). For each advisory run of the last 14 days it reads the advice, then every attempt of
+the `CI` pull_request runs of that head: the failed `Mac tests shard n/3` jobs' logs give the failing
+classes (`Test Case '-[NostromoTests.<Class> <test>]' failed`). A class that failed in one attempt and
+whose shard passed in a later one is **flaky**. If the pull request merged with that head, the `CI`
+push run of the merge commit is read the same way. A **false negative** is a failing, non-flaky class
+that the advice did not select (`select` or `mac gate off`; `run all` cannot have one), whether or not
+the map knew the class. A class the map did not know (one added since the map's commit, the
+new-class case of "Gating later" below, or one of the up to 10% the map may leave out) counts too and
+is flagged `"unmapped": true` (summary column "in map": `no`). Each row keeps the advice's `selected` and
+`skipped` classes to judge this (a `run all` row stores `selected: []`: everything ran). It is a `::warning::` and a row of the
+summary table; the workflow still succeeds.
+
+Rows whose CI is still running or missing are `pending` and recomputed on the next run; final rows
+are kept as they are; rows are replaced by `(pr, head_sha)`, so re-runs are idempotent; rows older than
+60 days are dropped. Advice produced by a fork's pull request is kept with `"trusted": false` and never
+counted. `"trusted": true` means only that the advisory run's head repository is this repository (a
+same-repository branch): it does **not** mean the advice came from `main`'s code. The advisory job runs
+the pull request's merge commit, so a same-repository pull request's advice comes from that pull
+request's own copy of `test_selection.py`; a reviewer of a change to the selector reads its rows with
+that in mind.
+
+The job's API calls share the `GITHUB_TOKEN` hourly limit (1,000 requests per repository) with every
+other workflow, including `CI rerun lost macOS runners` and the advisory's `find-map`. So an advisory
+run whose id is already in the previous ledger (final or pending) is never read again; at most 150
+pending rows (`--max-evaluations`) are evaluated per run, oldest first, the rest noted as `backlog: <n>
+rows not evaluated`; and before every advice read and row evaluation the script checks the last
+`X-RateLimit-Remaining` it saw and stops below 300 (`--rate-floor`), noting `stopped early: API rate
+limit ...` and writing the partial ledger (unread runs are read next time while they are inside the
+14-day window). Read the summary as: rows (final, pending, untrusted), how many would have selected and the
+median share of tests, failing Mac classes seen, false negatives (with PR, class and whether PR-time
+or post-merge), flaky classes.
+
+### Security model
+
+- No secrets: only `GITHUB_TOKEN`, read-only everywhere (`contents: read`; plus `actions: read` for the
+  advisory and outcomes; plus `pull-requests: read` for outcomes). No `pull_request_target`, no
+  `workflow_run`, no write permission of any kind. The advisory's token cannot comment on a pull
+  request.
+- The advisory runs the pull request's merge commit with a read-only token, exactly as `CI` does: the
+  existing trust model for `pull_request`, nothing new for a fork.
+- Maps are accepted only from `test-class-map-nightly.yml` runs on `main` of this repository triggered
+  by `schedule` or `workflow_dispatch`, and the nightly's jobs refuse to run on any other ref. The
+  nightly and outcomes workflows run only `main`'s code and check out nothing from a pull request.
+- Everything downloaded (the map, advice artifacts, job logs, the previous ledger) is data: size-capped,
+  schema-checked, never executed, never interpolated into a shell. Class names are validated as
+  identifiers and paths escaped before they reach a job summary. Workflow expressions reach `run:`
+  only through `env:`.
+- Artifact and log downloads redirect to blob storage; the client drops the `Authorization` header on
+  every redirect, so the token never leaves `api.github.com`.
+
+`tests/ci_policy/test_test_selection_workflows.py` pins these properties of the three workflow files.
+
+### Failure modes
+
+- No map yet, map expired, download failed, map unreadable or older than 48 hours: the report says
+  `run all: no map` (or `map unreadable`, `map stale (<h>h)`), the advice is uploaded, the job succeeds.
+- Selector or API error in `find-map` or `advise`: `run all: selector error`, exit 0 (`find-map` writes
+  `lookup=error`, which `advise --map-lookup` turns into that reason). A 404 from the runs listing (the
+  nightly workflow is not on `main` yet) is `no map`. A runner or checkout failure is covered by the
+  job's `continue-on-error`.
+- Nightly: a shard that loses its runner or times out leaves no map that night (the report shows the
+  older map's age, then `stale`); an inactive or broken recorder fails its shard and publishes no map,
+  never a partial one; test failures publish the map with `full_suite_passed: false` and a red run.
+- Outcomes: a missing advice artifact, CI run or log leaves the row `pending`; an error on one row does
+  not stop the others; failing to list the advisory runs or read the previous ledger fails only this
+  scheduled workflow (and uploads no ledger, so the previous one stays the newest).
+
+### Gating later (design notes, not implemented)
+
+Gating is a separate decision, taken only on the ledger's evidence:
+
+- **Shape: a dynamic shard count.** In `changes`, if the selected classes' test-seconds fit one shard's
+  budget, shard 1 runs `-only-testing` the selected classes and shards 2 and 3 run on Linux and report
+  success explicitly (the pattern of `mac == 'false'`); otherwise all three run as today. Check names
+  do not change; `ci_mac_aggregate.py` still requires every scheduled shard and lowers its
+  executed-tests floor to the selected count. Classes are never split, the always-run set always runs,
+  and pushes to `main` and the nightly always run everything.
+- **New classes:** the map only knows classes that existed at its commit. The gate must also run every
+  class the pull request's test files declare that the map does not list (a new class added to an
+  existing file is otherwise in neither `selected` nor `skipped`). The ledger already counts such a
+  class as an (`unmapped`) false negative when it fails, so the advisory evidence includes this case.
+- **Kill switch:** the repository variable `TEST_SELECTION_GATE`; unset or anything but `on` means full
+  runs. The advisory keeps running either way.
+- **Auto-disable:** flipping a repository variable needs a write credential, which this design does not
+  allow. Instead the gate reads the newest `test-selection-ledger` and falls back to full runs while
+  any unreviewed false negative from the last N days is in it.
+- **Entry criteria:** 4-6 weeks or ~100 pull requests of ledger with zero trusted false negatives, and
+  a measured saving worth the complexity.
 
 ## Local build scratch volume (`/Volumes/Scratch`, optional)
 

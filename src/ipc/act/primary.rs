@@ -18,16 +18,27 @@
 //! A refusal that names a connected personal host is also sent to that host
 //! (`DeviceActAudit`) for its Device activity log, and the primary logs it in
 //! its own.
+//!
+//! **A decide for the primary's own session** is the one action the primary
+//! runs itself (`docs/device-decisions.md`, "On the primary"): the same
+//! [`ActExecutor`] a satellite runs, over a target whose standing is "holds Act
+//! now" and whose gate is the primary's own (its switch, its sensitive tags,
+//! its PHI list). The gate order and the refusal words are the satellite's by
+//! construction. Every other verb for the primary's own sessions stays
+//! `host_unreachable`: the primary has no host record for itself.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
+use super::acceptances::Standing;
 use super::activity_log::ActivityLog;
 use super::clock::ActClock;
+use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
+use super::executor::{ActExecutor, ActTarget, CardView, HeldQuestion, StopResult};
 use super::images;
 use super::proof;
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
@@ -35,10 +46,14 @@ use super::{
     ActKind, ActRefusal, ActState, ActivityEntry, ActivityKind, ACT_DEDUPE_TTL, ACT_MAX_RESENDS,
     ACT_MAX_STATUS_IDS, ACT_OUTSTANDING_TTL,
 };
+use crate::approvals::broker::DeviceAnswerResult;
+use crate::approvals::wire::QuestionAnswer;
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
+use crate::ipc::decisions::DecisionRegistry;
 use crate::ipc::devices::{DeviceKind, Egress};
 use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, HostUnavailableReason, ServerMsg};
 use crate::ipc::router::{new_request_id, Bucket, Router, SatelliteRecord, Verdict};
+use crate::ipc::session_manager::{DeviceSender, OutcomeHook};
 
 /// How long a status read waits for the satellite's answers.
 const STATUS_TTL: Duration = Duration::from_secs(30);
@@ -174,7 +189,126 @@ pub struct ActRouter {
     clock: Arc<ActClock>,
     log: Arc<ActivityLog>,
     state: Mutex<RouterState>,
+    /// The primary's own decisions, once installed (`install_local_decisions`).
+    local: OnceLock<LocalDecide>,
     pub drops: ActReplyDrops,
+}
+
+/// Where the primary's focuses stand for decisions from devices, in the one
+/// gate order of `docs/device-decisions.md`: the switch (`SwitchedOff`), then
+/// sensitive and PHI-protected (`FocusClosed`). The device's standing is the
+/// caller's step.
+pub type FocusDecisionsGate = Arc<dyn Fn(&str) -> DecisionsGate + Send + Sync>;
+
+/// What the primary needs to answer a decision of its own sessions: its host
+/// name (what `Welcome.host` tells a network peer), the registry the sessions'
+/// MCP tool raises decisions in, and its own gate.
+#[derive(Clone)]
+pub struct LocalDecisions {
+    pub host: String,
+    pub registry: Arc<Mutex<DecisionRegistry>>,
+    pub gate: FocusDecisionsGate,
+}
+
+/// Who the executor's target answers for while one frame runs.
+type LocalWho = (proof::PublicKey, String, DeviceKind);
+
+/// The executor's target on the primary: a device "holds Act now" (the
+/// router's own check, set for the frame being run) is accepted; the gate and
+/// the registry are the primary's. Everything but a decide is refused by the
+/// router before it gets here, so the rest of the target does nothing.
+struct LocalTarget {
+    registry: Arc<Mutex<DecisionRegistry>>,
+    gate: FocusDecisionsGate,
+    who: Mutex<Option<LocalWho>>,
+}
+
+impl ActTarget for LocalTarget {
+    fn standing(&self, _device_id: &str) -> Standing {
+        match self.who.lock().unwrap().clone() {
+            Some((key, name, kind)) => Standing::Accepted { key, name, kind },
+            None => Standing::NotAccepted,
+        }
+    }
+    fn device_name(&self, _device_id: &str) -> Option<String> {
+        self.who.lock().unwrap().as_ref().map(|(_, n, _)| n.clone())
+    }
+    fn focus_open(&self, _tag: &str) -> bool {
+        false
+    }
+    fn device_gate(&self, _tag: &str) -> bool {
+        false
+    }
+    fn held_question(&self, _tag: &str, _tool_use_id: &str) -> Option<HeldQuestion> {
+        None
+    }
+    fn answer_held(
+        &self,
+        _tag: &str,
+        _tool_use_id: &str,
+        _answers: Vec<QuestionAnswer>,
+        _device_name: &str,
+    ) -> DeviceAnswerResult {
+        DeviceAnswerResult::NotFound
+    }
+    fn card(&self, _tag: &str, _turn_id: &str, _block_index: u32) -> Option<CardView> {
+        None
+    }
+    fn focus_label(&self, _tag: &str) -> Option<String> {
+        None
+    }
+    fn decision_gate(&self, tag: &str, _device_id: &str) -> DecisionsGate {
+        (self.gate)(tag)
+    }
+    fn decide(&self, req: &DeviceDecide<'_>, _device_id: &str) -> DeviceDecideResult {
+        // The gate is judged again under the registry's lock, just before the
+        // answer applies (it reads a registry snapshot, never the session
+        // manager's lock).
+        self.registry
+            .lock()
+            .unwrap()
+            .answer_from_device_if(req, &|tag| (self.gate)(tag) == DecisionsGate::Open)
+    }
+    fn send(
+        &self,
+        _tag: &str,
+        _text: &str,
+        _images: &[super::images::CheckedImage],
+        _sender: DeviceSender,
+        _on_outcome: OutcomeHook,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("the primary runs no device send")
+    }
+    fn stop(
+        &self,
+        _tag: &str,
+        _device_name: &str,
+        _turn_id: Option<&str>,
+    ) -> anyhow::Result<StopResult> {
+        anyhow::bail!("the primary runs no device stop")
+    }
+}
+
+/// The primary's executor of its own decisions and the replies it gave.
+struct LocalDecide {
+    host: String,
+    executor: Arc<ActExecutor>,
+    target: Arc<LocalTarget>,
+    replies: Arc<Mutex<Vec<ServerMsg>>>,
+    /// Held for the whole of one run, so the standing and the replies are one
+    /// frame's.
+    one: Mutex<()>,
+}
+
+impl LocalDecide {
+    /// Run one frame as `device_id`, standing as `who`; the replies it gave.
+    fn run(&self, device_id: &str, who: LocalWho, msg: &ClientMsg) -> Vec<ServerMsg> {
+        let _one = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        *self.target.who.lock().unwrap() = Some(who);
+        self.executor.run(device_id, msg);
+        *self.target.who.lock().unwrap() = None;
+        std::mem::take(&mut *self.replies.lock().unwrap())
+    }
 }
 
 impl ActRouter {
@@ -183,8 +317,42 @@ impl ActRouter {
             clock,
             log,
             state: Mutex::new(RouterState::default()),
+            local: OnceLock::new(),
             drops: ActReplyDrops::default(),
         }
+    }
+
+    /// Let the primary answer decisions its own sessions raised (once; a second
+    /// call changes nothing). Without it a decide for the primary is refused
+    /// `host_unreachable` like every other verb.
+    pub fn install_local_decisions(&self, d: LocalDecisions) {
+        let target = Arc::new(LocalTarget {
+            registry: d.registry,
+            gate: d.gate,
+            who: Mutex::new(None),
+        });
+        let (executor, _outcomes) = ActExecutor::new(
+            d.host.clone(),
+            Egress::Personal,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.log),
+            Arc::clone(&target) as Arc<dyn ActTarget>,
+        );
+        let replies: Arc<Mutex<Vec<ServerMsg>>> = Arc::default();
+        let sink = Arc::clone(&replies);
+        executor.set_reply(Some(Arc::new(move |m| sink.lock().unwrap().push(m))));
+        let _ = self.local.set(LocalDecide {
+            host: d.host,
+            executor,
+            target,
+            replies,
+            one: Mutex::new(()),
+        });
+    }
+
+    /// The name the primary answers decisions under (`Welcome.host`), if it does.
+    pub fn local_host(&self) -> Option<&str> {
+        self.local.get().map(|l| l.host.as_str())
     }
 
     pub fn clock(&self) -> &Arc<ActClock> {
@@ -209,8 +377,17 @@ impl ActRouter {
         let Some(action) = Action::of(msg) else {
             return;
         };
-        // An approve refused before is refused again, whatever has changed
-        // since: a refusal is for good.
+        // A decide for the primary's own session runs here; any other verb for
+        // it falls through to `host_unreachable`.
+        if let Some(local) = self
+            .local
+            .get()
+            .filter(|l| action.kind == ActKind::Decide && action.host == l.host)
+        {
+            return self.run_local(hub, local, device_id, &action, msg);
+        }
+        // An approve or a decide refused before is refused again, whatever has
+        // changed since: a refusal is for good.
         if let Some(reason) = self.refused_approve(device_id, &action) {
             return self.refuse(hub, device_id, &action, reason);
         }
@@ -220,9 +397,50 @@ impl ActRouter {
         }
     }
 
-    /// The reason this approve was refused here before, if it was.
+    /// A decide for the primary's own session: the device holds Act now (else
+    /// `not_act`), then the executor's gate order. A refusal made before the
+    /// executor is final, as for any approve; the executor's own are written to
+    /// the same Device activity log and answered to the device.
+    fn run_local(
+        &self,
+        hub: &dyn ActHub,
+        local: &LocalDecide,
+        device_id: &str,
+        action: &Action<'_>,
+        msg: &ClientMsg,
+    ) {
+        if let Some(reason) = self.refused_approve(device_id, action) {
+            return self.refuse(hub, device_id, action, reason);
+        }
+        let Some(key) = hub.act_key(device_id) else {
+            self.remember_refused_approve(device_id, action, ActRefusal::NotAct);
+            return self.refuse(hub, device_id, action, ActRefusal::NotAct);
+        };
+        self.run_local_frame(hub, local, device_id, key, msg);
+    }
+
+    /// Run `msg` in the primary's executor as the device holding `key`, and
+    /// send the device what it answered.
+    fn run_local_frame(
+        &self,
+        hub: &dyn ActHub,
+        local: &LocalDecide,
+        device_id: &str,
+        key: proof::PublicKey,
+        msg: &ClientMsg,
+    ) {
+        let name = hub
+            .device_name(device_id)
+            .unwrap_or_else(|| device_id.to_string());
+        let kind = hub.device_kind(device_id).unwrap_or(DeviceKind::Unknown);
+        for reply in local.run(device_id, (key, name, kind), msg) {
+            hub.send_to_device(device_id, reply);
+        }
+    }
+
+    /// The reason this approve or decide was refused here before, if it was.
     fn refused_approve(&self, device_id: &str, action: &Action<'_>) -> Option<ActRefusal> {
-        if action.kind != ActKind::Approve {
+        if !is_final_on_refusal(action.kind) {
             return None;
         }
         let now = self.clock.mono();
@@ -233,12 +451,12 @@ impl ActRouter {
             .map(|(reason, _)| *reason)
     }
 
-    /// Make a refusal of an approve final. Not a refusal of a signature that
+    /// Make a refusal of an approve or a decide final. Not a refusal of a signature that
     /// did not verify (it settles nothing about the id), and not one of an
     /// action that is already out with a satellite (that one has its own last
     /// word, which the satellite gives).
     fn remember_refused_approve(&self, device_id: &str, action: &Action<'_>, reason: ActRefusal) {
-        if action.kind != ActKind::Approve || reason == ActRefusal::BadProof {
+        if !is_final_on_refusal(action.kind) || reason == ActRefusal::BadProof {
             return;
         }
         let now = self.clock.mono();
@@ -278,8 +496,11 @@ impl ActRouter {
         let key = hub.act_key(device_id).ok_or(ActRefusal::NotAct)?;
         match hub.router().host_egress(action.host) {
             None => return Err(ActRefusal::HostUnreachable),
-            Some(Egress::Work) => return Err(ActRefusal::EgressMetadata),
-            Some(Egress::Personal) => {}
+            // A work host takes a decision's answer and nothing else.
+            Some(Egress::Work) if action.kind != ActKind::Decide => {
+                return Err(ActRefusal::EgressMetadata)
+            }
+            Some(Egress::Work | Egress::Personal) => {}
         }
         if !hub.host_accepts(action.host, device_id) {
             return Err(ActRefusal::NotAccepted);
@@ -519,8 +740,13 @@ impl ActRouter {
         action_ids: &[String],
         msg: &ClientMsg,
     ) {
-        if hub.act_key(device_id).is_none() {
+        let Some(key) = hub.act_key(device_id) else {
             return;
+        };
+        // A read of the decides the primary ran itself is the executor's own
+        // record of them (it counts and limits status reads as a satellite does).
+        if let Some(local) = self.local.get().filter(|l| l.host == host) {
+            return self.run_local_frame(hub, local, device_id, key, msg);
         }
         // A status read is a read of a personal host's records: a work host
         // is never asked, and a host that is not connected cannot answer.
@@ -584,8 +810,9 @@ impl ActRouter {
 
     /// A satellite's `act_reply`. Delivered to every live connection of the
     /// device only when it is a `DeviceActResult` for an action outstanding
-    /// (or asked about) for **that** host, from a personal record, naming the
-    /// record's own host; otherwise dropped and counted.
+    /// (or asked about) for **that** host, naming the record's own host, and from a
+    /// work record only when it is for an outstanding `decide`; otherwise dropped
+    /// and counted.
     pub fn accept_act_reply(
         &self,
         hub: &dyn ActHub,
@@ -610,7 +837,9 @@ impl ActRouter {
         record: &SatelliteRecord,
         msg: ServerMsg,
     ) -> Result<(String, ServerMsg), ActReplyDrop> {
-        if record.egress != Egress::Personal {
+        // A work host's reply counts only as a decide's result, below.
+        let work = record.egress != Egress::Personal;
+        if work && !matches!(msg, ServerMsg::DeviceActResult { .. }) {
             return Err(ActReplyDrop::WorkHost);
         }
         let ServerMsg::DeviceActResult {
@@ -634,7 +863,11 @@ impl ActRouter {
         st.out.retain(|_, o| o.is_open(now));
         st.status.retain(|_, (_, due)| *due > now);
         let device_id = match st.out.get_mut(&action_id) {
-            Some(o) if o.host == record.name && state != ActState::Unknown => {
+            Some(o)
+                if o.host == record.name
+                    && state != ActState::Unknown
+                    && (!work || o.kind == ActKind::Decide) =>
+            {
                 // Not forwarded again after its last word: kept 10 minutes to
                 // answer a re-send.
                 o.last = Some(state);
@@ -643,6 +876,9 @@ impl ActRouter {
                 }
                 o.device_id.clone()
             }
+            // A work host is never asked where an action stands, and its word
+            // on anything but an outstanding decide is dropped.
+            _ if work => return Err(ActReplyDrop::WorkHost),
             found => {
                 // Another host's id; an `unknown` from the right host for an
                 // id nobody asked about is just unknown.
@@ -687,6 +923,11 @@ fn bounded(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(128).collect()
 }
 
+/// A refused signed answer to an approval or a decision stays refused.
+fn is_final_on_refusal(kind: ActKind) -> bool {
+    matches!(kind, ActKind::Approve | ActKind::Decide)
+}
+
 #[cfg(test)]
 mod refused_cap_tests {
     use super::*;
@@ -722,6 +963,7 @@ mod refused_cap_tests {
                 nonce: "n",
                 answer: DeviceApproveAnswer::AllowOnce,
             }),
+            decide: None,
             images: &[],
             checked: None,
             proof,
@@ -796,6 +1038,53 @@ mod refused_cap_tests {
         );
     }
 
+    /// The router never forwards anything but a decide to a work host, so an
+    /// outstanding action of another kind for one cannot arise; but the reply
+    /// judge holds that line itself, whatever the table says.
+    #[test]
+    fn a_work_hosts_result_counts_only_for_an_outstanding_decide() {
+        let (r, _dir) = router();
+        let open = |kind, id: &str| {
+            r.state.lock().unwrap().out.insert(
+                id.to_string(),
+                ActOutstanding {
+                    device_id: "d".into(),
+                    host: "w".into(),
+                    kind,
+                    expires: r.clock.mono() + std::time::Duration::from_secs(60),
+                    last: None,
+                    resends: 0,
+                },
+            );
+        };
+        let result = |id: &str| ServerMsg::DeviceActResult {
+            action_id: id.into(),
+            host: "w".into(),
+            state: ActState::Delivered,
+            reason: None,
+            at_ms: 1,
+            server_time_ms: 2,
+            by: None,
+            choice: None,
+        };
+        let work = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Work,
+        };
+        let personal = SatelliteRecord {
+            name: "w".into(),
+            egress: Egress::Personal,
+        };
+        open(ActKind::Send, "send-1");
+        open(ActKind::Decide, "decide-1");
+        assert_eq!(
+            r.judge_reply(&work, result("send-1")).unwrap_err(),
+            ActReplyDrop::WorkHost
+        );
+        assert!(r.judge_reply(&personal, result("send-1")).is_ok());
+        assert!(r.judge_reply(&work, result("decide-1")).is_ok());
+    }
+
     /// A send with pictures is never remembered as a refused approve, whatever
     /// it was refused for.
     #[test]
@@ -816,6 +1105,7 @@ mod refused_cap_tests {
             turn_id: None,
             answer: None,
             approve: None,
+            decide: None,
             images: &images,
             checked: None,
             proof: &p,

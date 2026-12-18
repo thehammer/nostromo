@@ -221,7 +221,7 @@ public struct ClientPushWaiting: Encodable, Equatable {
 public enum PushOutcomeWire: String, Equatable, Sendable {
     case deliveredToApple = "delivered_to_apple"
     case rejectedByApple = "rejected_by_apple"
-    case relayUnreachable = "relay_unreachable"
+    case relayUnreachable = "relay_unreachable"  // the primary sends this when Apple's push service could not be reached
     case heldQuietHours = "held_quiet_hours"
     case coalesced
     case withdrawn
@@ -234,7 +234,7 @@ public enum PushOutcomeWire: String, Equatable, Sendable {
         switch self {
         case .deliveredToApple: return "Delivered to Apple"
         case .rejectedByApple: return "Rejected by Apple"
-        case .relayUnreachable: return "Relay unreachable"
+        case .relayUnreachable: return "Apple unreachable"
         case .heldQuietHours: return "Held for quiet hours"
         case .coalesced: return "Coalesced into a summary"
         case .withdrawn: return "Withdrawn"
@@ -270,14 +270,37 @@ public struct PushWaitingItemWire: Equatable, Identifiable, Sendable {
     public let host: String
     /// `Job 3f9a1c2e`, `PR #4821`; absent for a decision.
     public let ref: String?
+    /// This device may answer the item here (a decision or an approval); absent on the wire means no.
+    public let mayAnswer: Bool
+    /// The agent class that asks (`claudia`); absent for a Mother job or a review.
+    public let agentClass: String?
+    /// When the item began to wait, and when it times out.
+    public let since: Date?
+    public let deadline: Date?
+    /// A decision's request id, and an approval's focus tag.
+    public let requestId: String?
+    public let tag: String?
+    /// The primary named a kind this build does not know: the item still counts (the badge counts it), and
+    /// shows as a generic "Needs your Mac" row. `kind` is only a placeholder then.
+    public let isGeneric: Bool
 
-    public var id: String { itemRef }
+    /// `item_ref` alone is not unique across kinds in every fixture, so the row key adds the item's own id.
+    public var id: String { "\(itemRef)|\(requestId ?? tag ?? "")" }
 
-    public init(itemRef: String, kind: PushKindWire, host: String, ref: String?) {
+    public init(itemRef: String, kind: PushKindWire, host: String, ref: String?, mayAnswer: Bool = false,
+                agentClass: String? = nil, since: Date? = nil, deadline: Date? = nil,
+                requestId: String? = nil, tag: String? = nil, isGeneric: Bool = false) {
+        self.isGeneric = isGeneric
         self.itemRef = itemRef
         self.kind = kind
         self.host = host
         self.ref = ref
+        self.mayAnswer = mayAnswer
+        self.agentClass = agentClass
+        self.since = since
+        self.deadline = deadline
+        self.requestId = requestId
+        self.tag = tag
     }
 }
 
@@ -330,10 +353,19 @@ extension ServerMsg {
             let rows = json["items"] as? [[String: Any]] ?? []
             let items: [PushWaitingItemWire] = rows.compactMap { row in
                 guard let ref = row["item_ref"] as? String,
-                      let kind = (row["kind"] as? String).flatMap(PushKindWire.init(rawValue:)),
+                      let kindWord = row["kind"] as? String,
                       let host = row["host"] as? String
                 else { return nil }
-                return PushWaitingItemWire(itemRef: ref, kind: kind, host: host, ref: row["ref"] as? String)
+                // An unknown kind is kept: the primary's badge counts it, so the list must too.
+                let known = PushKindWire(rawValue: kindWord)
+                func date(_ key: String) -> Date? { (row[key] as? String).flatMap(PushWireDates.parse) }
+                return PushWaitingItemWire(
+                    itemRef: ref, kind: known ?? .mother, host: host, ref: row["ref"] as? String,
+                    mayAnswer: row["may_answer"] as? Bool ?? false,
+                    agentClass: row["agent_class"] as? String,
+                    since: date("since"), deadline: date("deadline"),
+                    requestId: row["request_id"] as? String, tag: row["tag"] as? String,
+                    isGeneric: known == nil)
             }
             return .pushWaiting(items: items, badge: (json["badge"] as? NSNumber)?.intValue ?? items.count)
         default:

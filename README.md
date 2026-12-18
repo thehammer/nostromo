@@ -295,9 +295,11 @@ them too. Each layer reads its own config file, so set it where each applies
 
 ### Push notifications
 
-A primary with a `[push]` table (`relay_url`, plus `hosts`, `work_owners`, `phi_repos`, and the explicit, logged `phi_repos_exempt` for operators whose repositories hold no PHI) sends the paired phone
-fixed-vocabulary notifications through a relay you deploy: setup in
-[`infra/push-relay/README.md`](infra/push-relay/README.md). Classifying a host `personal`
+A primary with a `[push.apns]` table (your APNs key, team and the app's bundle id; plus `hosts`, `work_owners`,
+`phi_repos`, and the explicit, logged `phi_repos_exempt` for operators whose repositories hold no PHI under `[push]`)
+sends the paired phone fixed-vocabulary notifications straight to Apple's push service. There is no relay and no
+cloud account: setup, `nostromo push status` / `nostromo push test` and troubleshooting are in
+[`docs/push.md`](docs/push.md). Classifying a host `personal`
 (`nostromo push host sendai personal`) also lets the phone show the first line of its items; what that needs,
 what it can expose and how to turn it off: [`docs/push-enrichment.md`](docs/push-enrichment.md).
 

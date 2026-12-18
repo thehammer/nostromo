@@ -1,0 +1,18 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoxNzMzNDAwOTAwMDAwCjg6U2hpcCBpdD8KMDoKMgozOnllcwkzOlllcwkwOgoyOm5vCTI6Tm8JMDoK",
+  "choices": [
+    {
+      "id": "yes",
+      "label": "Yes"
+    },
+    {
+      "id": "no",
+      "label": "No"
+    }
+  ],
+  "deadline_ms": 1733400900000,
+  "detail": null,
+  "digest": "toh7hc_iOZEiQpF9fJFO4Via7yJalIouSnVXPUGSb9E",
+  "prompt": "Ship it?",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

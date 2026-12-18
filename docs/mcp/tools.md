@@ -135,18 +135,54 @@ Source: `src/mcp/tools/nostromo_meta.rs`
 
 ### `perri.list_pr_queue`
 
-Returns Perri's live PR review queue (all three buckets).
+Returns Perri's curated PR review queue (see [`docs/perri-queue.md`](../perri-queue.md)).
 
-**Input**: *(none)*
+**Input**: `{ "include_hidden"?: bool }`. An unknown argument is `invalid_args`.
 
-**Output**:
-```json
-{
-  "requested":   [ { "number", "title", "repo", "author", "url" }, ... ],
-  "needs_review": [...],
-  "changes_req": [...]
-}
-```
+- **Default**: only the rows in **Needs you** (`group: "needs_you"`), in the pane's order: the list to
+  work from. This is what the operator sees under "Needs you".
+- `include_hidden: true`: every row, in the fixed group order `needs_you`, `bumps_ready`,
+  `awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready` (within a group, the queue's own
+  order). A session a network peer is steering is refused `include_hidden` (the hidden rows carry
+  notes); the default list stays open to it.
+
+The Mac pane's `pr_list` source is this same tool, but it always keeps **every** row (as if
+`include_hidden: true`) and also carries the queue's `curation` (counts and revision).
+
+**Output**: an array of rows. Each row carries `repo`, `number`, `title`, `author`, `bucket`, `url`,
+`head_sha`, `ci_state` and:
+
+- `group`, and `chip`: the one reason chip (`review_requested`, `new_pr`, `author_replied`,
+  `held_rule_major`, ... the daemon's closed `QueueReason` set);
+- `my_last_verdict` (`approved` | `changes_requested` | `commented` | `none`),
+  `my_last_reviewed_head`, `author_responded`, `others_reviewed` and `also_reviewed`;
+- on a row in a **hidden group** (`awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready`):
+  `reason_code` (the group word), `reason` (the note a person or Perri typed; for an automatic row
+  the chip in words, so it is never empty), `state` (the manual state, when one is set), `set_by`
+  (`{ kind: operator | perri | rule | import, label }`), `set_at`, `deferred_to`, `until` and
+  `resurface_on` (what brings it back). A rule hold has no `set_at`;
+- on a dependabot row: `update_type`, `ecosystem`, and `batch_ready` (true in `bumps_ready`).
+
+A row from a daemon with no curated queue has no `group` and counts as `needs_you`.
+
+Each row also carries two booleans about what happened after the operator's last review on the PR:
+
+- `author_responded`: the PR author pushed new commits (a force-push included), commented, or
+  replied in a review thread. The operator's own comments, other reviewers and bots that are not the
+  author do not count.
+- `others_reviewed`: another human (not a bot, not the author) submitted a review. Bots do not
+  count, for reviews as for comments (the operator's noise rule).
+
+Comparisons are strict: an author comment in the same second as the operator's review does not
+count (a push in that second still does, through the head check). Editing an old comment does not
+count: only creation times are read.
+
+`new_activity` is **deprecated** and equals `author_responded`; use `author_responded`. Under the old
+buckets a `changes_req` row appeared only when the author responded. If the activity read fails, is over the per-poll budget (20 reads), or does not
+find the operator's review in the last 100 reviews, the older "the PR was updated after the review"
+rule applies, so the row shows. Facts are trusted only while they were read at the PR's current
+`updated_at`. On a github-relay event the head commit is the push signal (no timeline read), and a
+new review by the operator drops the cached facts. Outside `changes_req` both fields are false.
 
 `needs_review` (and `dependabot`, for bot-authored PRs) also includes PRs the repo's own review
 rules say are still waiting on this user: a PR with a required-reviewers team rule that is unmet,
@@ -183,7 +219,7 @@ Source: `src/mcp/tools/perri.rs`
 
 ### `perri.get_state`
 
-Returns `{ queue, current_pr, other_focuses, stale, current_pin, review_rules }`.
+Returns `{ queue, queue_revision, counts, current_pr, other_focuses, stale, current_pin, review_rules }`.
 
 `current_pin` (W5 — current-pr-collision) is `{ repo, number }` when this
 focus has a PR loaded, else an explicit `null` — always a present key, never
@@ -198,8 +234,12 @@ predates the field." It is exposed through the same request-scoped accessor
 - `other_focuses` — `[{ "tag", "repo", "number" }]` for every *other* focus
   that has one, so an agent can see what the rest of the fleet is reviewing
   without being able to mistake it for its own. Never includes the caller.
-- `queue` — the PR review queue, which is **fleet-wide**: every focus sees the
-  same queue. Only `current_pr` is per-focus.
+- `queue` — the **Needs you** list (what `perri.list_pr_queue` returns by default), which is
+  **fleet-wide**: every focus sees the same queue. Only `current_pr` is per-focus.
+- `queue_revision` — the queue's revision (it moves only when the curated result does), or `null`
+  until the queue has published; `counts` — rows per group, the seven keys `needs_you`,
+  `bumps_ready`, `awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready` (all zero until the
+  queue has published). They are the same numbers the app's header shows.
 
 - `review_rules` — the queue's review-rules path health, enums and counts only
   (always present; the default when the queue has not published yet):
@@ -663,8 +703,14 @@ It writes `<perri_state_dir>/current-pr/<tag>.json` +
   field retried forever.
 
   Also moves the daemon's agent-scoped selected index (see
-  `perri.set_selected_index`) to this PR's position in the current queue,
-  if it's there.
+  `perri.set_selected_index`) to this PR's position in the current queue (every row, in the fixed
+  group order), if it's there.
+
+  When the queue's ledger knows the PR the result also carries `queue_status`: `{ group, my_last_verdict,
+  my_last_reviewed_head }` for a PR in a group, or `{ absent: "approved_at_head" | "not_listed",
+  my_last_verdict, my_last_reviewed_head }` for one that is in none (approved at its current head, or
+  closed, a draft or the operator's own). It is how Perri tells "approved, nothing since" from "not on my
+  list".
 
   Before any of the above, closes every curated tab whose review context
   just went stale (R8 — the same teardown described under
@@ -873,6 +919,43 @@ recorded; retry), `not_supported` (no daemon, or
 the authored-PR list is off).
 
 Source: `src/mcp/tools/perri_verdict.rs`
+
+---
+
+### `perri.defer_pr`, `perri.ignore_pr`, `perri.hold_pr`, `perri.unhide_pr`, `perri.list_hidden`
+
+Perri's session parks a PR in its own queue, or brings it back. They change a note in the daemon's
+queue store and **nothing else**: no GitHub write, no review, no check, no merge. Each description
+says: "A short note about the PR (no patient or customer details). Never sent to GitHub."
+
+| Tool | Input | Effect |
+|---|---|---|
+| `perri.defer_pr` | `{ repo, pr, reason, deferred_to?, until?, resurface_on_new_head? }` | Someone else has it, or it can wait. Returns after `until` (default 7 days), on a new commit unless `resurface_on_new_head: false`, when review is requested again, or when the operator is mentioned. |
+| `perri.ignore_pr` | `{ repo, pr, reason, until?, until_head_changes? }` | Not the operator's to review. Comes back on a new commit unless `until_head_changes: false`, at `until`, or on a re-request or mention. |
+| `perri.hold_pr` | `{ repo, pr, reason, until? }` | Parked on purpose; survives new commits. |
+| `perri.unhide_pr` | `{ repo, pr }` | Clears the note, or shows a PR waiting on its author for its current commit. |
+| `perri.list_hidden` | *(none)* | `[{ repo, number, title, state, reason_code, reason, deferred_to, set_by, set_at, head_sha, resurface_on }]`: the rows in a hidden group, in the pane's order. |
+
+**Bounds** (the Mac verb's, from one validator): `reason` is required, 1-140 characters after trimming,
+on one line, with no control or invisible character; `deferred_to` is a GitHub login of at most 39
+characters; `until` is an RFC 3339 time or `YYYY-MM-DD` in the future and at most 30 days ahead. No other
+argument is accepted.
+
+**Output** (the four that change something): `{ "ok": true, "row": <the PR's row as it now stands, or null
+if it is in no group>, "revision": <the queue's revision> }`. `set_by` is `{ kind: "perri", label: <the
+focus tag> }`; it records who, it does not prove who.
+
+**Who may call them**: a **registered Perri focus**: the registered agent is Perri, or it is the built-in
+`perri` focus. A caller with no registered focus is `unidentified_caller`; a registered focus of another
+agent (Cody, say) is `not_permitted` and nothing changes. A session a network peer is steering does not
+see the tools and is refused at dispatch (`Forbidden`).
+
+**Errors** (a closed set): `invalid_args` (with a fixed `detail`), `not_permitted`, `unidentified_caller`,
+`not_found` (no such open PR in the queue, or its head cannot be read yet), `no_effect_on_checks` (unhide on
+a row waiting on its checks with no note to clear), `primary_unreachable` and `not_on_this_mac` (a shared
+queue; reserved), `not_supported` (no daemon, the Perri queue is off, or the note could not be saved).
+
+Source: `src/mcp/tools/perri_queue_ops.rs`
 
 ---
 

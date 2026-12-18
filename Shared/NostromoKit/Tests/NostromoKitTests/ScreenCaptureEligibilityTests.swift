@@ -107,6 +107,12 @@ final class ScreenCaptureEligibilityTests: XCTestCase {
         XCTAssertTrue(promptUp(decisionSheet: true))
     }
 
+    func testTheDenySheetAloneIsAPromptBecauseItShowsApprovalCommands() {
+        XCTAssertTrue(ScreenCaptureEligibility.promptUp(unlocking: false, faceIDPromptUp: false, grantOffered: false,
+                                                        pairingConfirmation: false, decisionSheet: false,
+                                                        pushItemTapped: false, denySheet: true))
+    }
+
     func testATappedPushItemAloneIsAPrompt() {
         XCTAssertTrue(promptUp(pushItemTapped: true))
     }

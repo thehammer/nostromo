@@ -183,6 +183,8 @@ enum ServerMsg {
     case motherAnnotations([String: MotherJobAnnotation])
     /// The notice switches and each focus's notice state (`mother_notice_state`).
     case motherNoticeState(MotherNoticeStateWire)
+    /// Which focus sessions the daemon is keeping running, and which are waiting (`session_autostart_state`).
+    case sessionAutostartState(SessionAutostartState)
     /// This Mac's keep-awake state (`keep_awake_state`), local only.
     case keepAwakeState(KeepAwakeState)
     case motherStatusline(MotherStatus)
@@ -218,6 +220,10 @@ enum ServerMsg {
                    needsYou: FredNeedsYouSnapshot?, sources: [FredSourceStatus]?)
     /// Broadcast snapshot of Teri's active todos.
     case teriState(TeriTodosSnapshot)
+    /// Fred's Slack state, conversation list and answers (verified Mac app only).
+    case slackState(SlackState)
+    case slackConversation(SlackConversationFrame)
+    case slackResult(SlackResult)
     // ── agent-authored pane layout (Phase 1) ───────────────────────────────
     /// Structural layout broadcast — the full pane tree for a focus, sent
     /// whenever the tree changes and replayed on `session_attach` so a
@@ -418,6 +424,20 @@ enum ServerMsg {
     case remoteShellConfirmRequest(RemoteShellConfirmRequest)
     /// How a confirm request ended: the sheet closes, and a failed connection says why.
     case remoteShellResolved(RemoteShellResolved)
+
+    // ── environment access (G3) ───────────────────────────────────────────────
+    /// A database tunnel waiting for a person's click. Sent only to a verified app that declared
+    /// `env_tunnel_confirm`. A frame that is damaged but names its request is `.malformed`, so it is
+    /// still answered (Deny).
+    case envTunnelConfirm(EnvTunnelConfirmFrame)
+    /// How a tunnel confirm request ended: the sheet closes.
+    case envTunnelResolved(EnvTunnelResolved)
+    /// The process watcher found an AWS session started outside Nostromo (G2w).
+    case envTunnelUnsanctioned(EnvTunnelUnsanctioned)
+    /// What a policy reload would load.
+    case envPolicyPreview(EnvPolicyPreview)
+    /// The policy the daemon holds (the reply to a reload confirm).
+    case envPolicyState(EnvPolicyState)
 
     case unknown
 }
@@ -1005,6 +1025,8 @@ class NostromodClient {
             log.warning("socket() failed errno=\(errno, privacy: .public)")
             scheduleReconnect(); return
         }
+        // A write to a socket the daemon has closed must fail with EPIPE, not raise SIGPIPE.
+        SocketSafety.disableSigPipe(sock)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -1219,9 +1241,13 @@ class NostromodClient {
     /// The client capability that says this app shows command cards for offered commands. The daemon sends
     /// `command_offers` only to a connection that declared it (running an offer also needs `run_command_ui`).
     static let commandOffersUICapability = "command_offers_ui"
+    /// The client capability that says this app shows the database-tunnel confirm sheet and the environment
+    /// policy reload preview. The daemon sends `env_tunnel_confirm_request` only to a verified app that
+    /// declared it, and ends every request that needs a click `no_operator` when none has.
+    static let envTunnelConfirmCapability = "env_tunnel_confirm"
     static let operatorCapabilities = [terminalUICapability, remoteShellConfirmCapability, terminalFollowUICapability,
                                        terminalStagingUICapability, terminalStagingOnlyUICapability,
-                                       runCommandUICapability, commandOffersUICapability]
+                                       runCommandUICapability, commandOffersUICapability, envTunnelConfirmCapability]
 
     /// Clean, unambiguous round-trip probe: no side effects, no fan-out
     /// ambiguity (unlike `session_send`, which is answered by a broadcast
@@ -1503,6 +1529,29 @@ class NostromodClient {
         return sendOperatorNonceVerb("device_approvals_get") { _ in ClientDeviceApprovalsGet(requestId: requestId) }
     }
 
+    /// "Decisions from devices" (`device_decisions_v1`): same rule as approvals.
+    @discardableResult
+    func deviceDecisionsSet(requestId: String, enabled: Bool) -> Bool {
+        guard supportsDeviceDecisions else { return false }
+        return sendOperatorNonceVerb("device_decisions_set") {
+            ClientDeviceDecisionsSet(requestId: requestId, enabled: enabled, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func deviceDecisionsGet(requestId: String) -> Bool {
+        guard supportsDeviceDecisions else { return false }
+        return sendOperatorNonceVerb("device_decisions_get") { _ in ClientDeviceDecisionsGet(requestId: requestId) }
+    }
+
+    static let deviceDecisionsFeature = "device_decisions_v1"
+
+    /// Whether the current connection's daemon advertised `device_decisions_v1`.
+    var supportsDeviceDecisions: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(NostromodClient.deviceDecisionsFeature)
+    }
+
     /// The `welcome.features` entry that says the daemon lets an accepted device answer a held request.
     static let deviceApprovalsFeature = "device_approvals_v1"
 
@@ -1549,12 +1598,12 @@ class NostromodClient {
         }
     }
 
-    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, requiring feature: String = NostromodClient.devicesFeature,
+    private func sendOperatorNonceVerb<T: Encodable>(_ type: String, requiring feature: String? = NostromodClient.devicesFeature,
                                                      build: (String) -> T) -> Bool {
         sendLock.lock(); defer { sendLock.unlock() }
         let curFd = fd
         guard curFd >= 0 else { log.debug("\(type, privacy: .public) dropped — not connected"); return false }
-        guard advertisedFeatures.contains(feature) else { return false }
+        if let feature, !advertisedFeatures.contains(feature) { return false }
         guard let nonce = operatorNonce.flatMap({ $0.sock == curFd ? $0.value : nil }) else {
             log.debug("\(type, privacy: .public) dropped — no operator nonce for this connection")
             return false
@@ -1562,6 +1611,42 @@ class NostromodClient {
         guard let body = try? encoder.encode(build(nonce)) else { return false }
         writeFrameLocked(body, to: curFd, type: type, tag: nil)
         return true
+    }
+
+    /// Fred's Slack verbs. The daemon answers them for the verified app alone (`operator_nonce`), and
+    /// advertises no feature for them, so only the nonce gates the send. False = nothing was sent.
+    /// Nothing here logs the request: `slack_sign_in` carries the pasted tokens.
+    @discardableResult
+    func slackSignIn(requestId: String, userToken: String, appToken: String?) -> Bool {
+        sendOperatorNonceVerb("slack_sign_in", requiring: nil) {
+            SlackSignInRequest(requestId: requestId, userToken: userToken, appToken: appToken, operatorNonce: $0)
+        }
+    }
+
+    @discardableResult
+    func slackSignOut(requestId: String) -> Bool {
+        sendOperatorNonceVerb("slack_sign_out", requiring: nil) {
+            SlackSignOutRequest(requestId: requestId, operatorNonce: $0)
+        }
+    }
+
+    /// Read a conversation or thread (newest page, or the page older than `before`). Reading only.
+    @discardableResult
+    func slackConversationRequest(requestId: String, conversation: String, threadTs: String?, before: String?,
+                                  limit: Int = SlackConversationRequest.maxLimit) -> Bool {
+        sendOperatorNonceVerb("slack_conversation_request", requiring: nil) {
+            SlackConversationRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                     before: before, limit: limit, operatorNonce: $0)
+        }
+    }
+
+    /// Mark a conversation (Slack's own read cursor) or a thread (kept in Fred only) read up to `upToTs`.
+    @discardableResult
+    func slackMarkRead(requestId: String, conversation: String, threadTs: String?, upToTs: String) -> Bool {
+        sendOperatorNonceVerb("slack_mark_read", requiring: nil) {
+            SlackMarkReadRequest(requestId: requestId, conversation: conversation, threadTs: threadTs,
+                                 upToTs: upToTs, operatorNonce: $0)
+        }
     }
 
     /// Whether the operator is at this Mac. Written only to a daemon that advertised `presence`.
@@ -1937,6 +2022,12 @@ class NostromodClient {
         return advertisedFeatures.contains(sessionQueueFeature)
     }
 
+    /// Whether the connection's last `welcome` advertised `session_autostart_v1`.
+    var daemonAdvertisesSessionAutostart: Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        return advertisedFeatures.contains(sessionAutostartFeature)
+    }
+
     /// Send the held message again, or drop it (CL2). Carries the connection's operator nonce, like
     /// `approvalAnswer`. Nothing is written unless the daemon advertised `claude_login_v1`.
     func sendClaudeLoginAction(action: ClaudeLoginActionKind, tag: String, holdID: String) {
@@ -2091,6 +2182,18 @@ class NostromodClient {
         writeFrameLocked(body, to: curFd, type: msg.wireType, tag: nil)
     }
 
+    // MARK: - Environment access (G3)
+
+    /// Send one environment-access frame (the answer to a tunnel confirm sheet, the policy preview or
+    /// the reload confirm). Dropped when not connected.
+    func sendEnvAccess(_ msg: EnvAccessClientMessage) {
+        guard let body = msg.encoded() else { return }
+        sendLock.lock(); defer { sendLock.unlock() }
+        let curFd = fd
+        guard curFd >= 0 else { return }
+        writeFrameLocked(body, to: curFd, type: msg.wireType, tag: nil)
+    }
+
     /// Record (or clear) the operator nonce from the `welcome` on `sock`.
     private func noteWelcome(operatorNonce nonce: String?, on sock: Int32) {
         sendLock.lock()
@@ -2122,12 +2225,18 @@ class NostromodClient {
         /// The operator's label for the focus (the sidebar name; may be a Jira key). Nil when
         /// unset or blank, and then omitted from the JSON.
         var label: String? = nil
+        /// The absolute folder the focus's session runs in. Omitted when nil (and for a built-in).
+        var cwd: String? = nil
+        /// `false` when the operator opted this focus out of Keep Session Running. Omitted when kept running.
+        var keep_running: Bool? = nil
     }
 
     private struct FocusRegistryPushMsg: Encodable {
         let type_ = "focus_registry_push"
         let focuses: [FocusMetaWire]
-        enum CodingKeys: String, CodingKey { case type_ = "type", focuses }
+        /// Registry schema 2 carries each focus's folder and opt-out. Always sent: an old daemon ignores it.
+        var schema: Int? = 2
+        enum CodingKeys: String, CodingKey { case type_ = "type", focuses, schema }
     }
 
     /// Publish the full focus registry to the daemon, replacing its in-memory registry.
@@ -2432,6 +2541,12 @@ class NostromodClient {
             if let state = MotherNoticeStateWire.decode(from: json) { return .motherNoticeState(state) }
             log.error("failed to decode mother_notice_state")
 
+        case "session_autostart_state":
+            if let state = try? decoder.decode(SessionAutostartState.self, from: raw) {
+                return .sessionAutostartState(state)
+            }
+            log.error("failed to decode session_autostart_state")
+
         case "mother_statusline":
             return .motherStatusline(MotherStatus(
                 running:  json["running"]  as? Int ?? 0,
@@ -2529,6 +2644,15 @@ class NostromodClient {
                 return .fredState(mailbox: m.mailbox, calendar: m.calendar, needsYou: m.needs_you, sources: m.sources)
             }
 
+        case "slack_state":
+            if let m = try? decoder.decode(SlackState.self, from: raw) { return .slackState(m) }
+
+        case "slack_conversation":
+            if let m = try? decoder.decode(SlackConversationFrame.self, from: raw) { return .slackConversation(m) }
+
+        case "slack_result":
+            if let m = try? decoder.decode(SlackResult.self, from: raw) { return .slackResult(m) }
+
         case "teri_state":
             if let m = try? decoder.decode(TeriStateResp.self, from: raw) {
                 return .teriState(m.todos)
@@ -2569,6 +2693,8 @@ class NostromodClient {
 
         case "decision_resolved":
             if let m = try? decoder.decode(DecisionResolvedResp.self, from: raw) {
+                // `by_device` (absent from an older daemon): note who answered, for the decision coordinator.
+                if let device = m.by_device, !device.isEmpty { DecisionDeviceAnswers.shared.record(m.request_id, device: device) }
                 return .decisionResolved(tag: m.tag, requestId: m.request_id,
                                          resolution: m.resolution, choiceId: m.choice_id)
             }
@@ -2909,6 +3035,14 @@ class NostromodClient {
             if let m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) { return .deviceApprovalsState(m) }
             log.error("failed to decode device_approvals_state")
 
+        case "device_decisions_state":
+            // Rides the approvals case: `AppStore` routes that one to the device model, which splits on the flag.
+            if var m = try? decoder.decode(DeviceApprovalsStateWire.self, from: raw) {
+                m.forDecisions = true
+                return .deviceApprovalsState(m)
+            }
+            log.error("failed to decode device_decisions_state")
+
         case "authored_prs":
             if let m = try? decoder.decode(AuthoredPrsFrame.self, from: raw) {
                 return .authoredPrs(m.snapshot)
@@ -3042,6 +3176,38 @@ class NostromodClient {
                 log.error("failed to decode remote_shell_resolved")
             }
 
+        // Environment access (G3). Never logged beyond the frame type: closed facts, but a hostile one
+        // must not reach the log either.
+        case "env_tunnel_confirm_request":
+            if let frame = EnvTunnelConfirmFrame.decode(raw: raw, using: decoder) {
+                return .envTunnelConfirm(frame)
+            }
+            log.error("an env_tunnel_confirm_request frame named no request")
+
+        case "env_tunnel_resolved":
+            if let m = try? decoder.decode(EnvTunnelResolved.self, from: raw) {
+                return .envTunnelResolved(m)
+            }
+            log.error("failed to decode env_tunnel_resolved")
+
+        case "env_tunnel_unsanctioned":
+            if let m = try? decoder.decode(EnvTunnelUnsanctioned.self, from: raw) {
+                return .envTunnelUnsanctioned(m)
+            }
+            log.error("failed to decode env_tunnel_unsanctioned")
+
+        case "env_policy_preview":
+            if let m = try? decoder.decode(EnvPolicyPreview.self, from: raw) {
+                return .envPolicyPreview(m)
+            }
+            log.error("failed to decode env_policy_preview")
+
+        case "env_policy_state":
+            if let m = try? decoder.decode(EnvPolicyState.self, from: raw) {
+                return .envPolicyState(m)
+            }
+            log.error("failed to decode env_policy_state")
+
         default:
             break
         }
@@ -3130,6 +3296,7 @@ private struct DecisionResolvedResp: Decodable {
     let request_id: String
     let resolution: String
     let choice_id: String?
+    let by_device: String?
 }
 
 /// Mirrors `ServerMsg::Notification` in `src/ipc/protocol.rs` (W5 —

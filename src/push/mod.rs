@@ -3,12 +3,16 @@
 //! The engine watches everything the primary sees (its own frames and every
 //! satellite's), derives what is waiting on the operator ([`items`]), decides
 //! when each device is told ([`schedule`], a pure state machine), renders the
-//! text from a closed vocabulary ([`vocab`]) and hands it to a stateless relay
-//! ([`publisher`]) that talks to Apple. Satellites send nothing to the relay.
+//! text from a closed vocabulary ([`vocab`]) and sends it straight to Apple
+//! ([`apns`], through [`transport`]). Satellites send nothing to Apple.
 //!
-//! No text a worker, an agent, a person or GitHub wrote ever reaches a relay
-//! request: see [`vocab`] and [`items`].
+//! No text a worker, an agent, a person or GitHub wrote ever reaches a
+//! notification: see [`vocab`] and [`items`].
 
+pub mod admin;
+pub mod apns;
+pub mod apns_jwt;
+pub mod apns_key;
 pub mod cli;
 pub mod detail;
 pub mod devices;
@@ -17,6 +21,7 @@ pub mod owner;
 pub mod publisher;
 pub mod schedule;
 pub mod sent_log;
+pub mod transport;
 pub mod vocab;
 pub mod wire;
 
@@ -31,9 +36,10 @@ use tracing::{debug, info, warn};
 
 use crate::config::PushConfig;
 use crate::data::perri_queue::PrQueueItem;
-use crate::ipc::devices::{DeviceRegistry, DeviceStanding};
+use crate::ipc::act::decide::{device_may_answer_decision, DecisionFacts as AnswerFacts};
+use crate::ipc::devices::{DeviceKind, DeviceRegistry, DeviceStanding};
 use crate::ipc::peer::{PeerTrust, SensitiveTags};
-use crate::ipc::protocol::{ClientMsg, ServerMsg};
+use crate::ipc::protocol::{ClientMsg, DecisionResolution, ServerMsg};
 use crate::mother::MotherJob;
 use detail::{Capture, ItemText};
 use devices::{sanitize_prefs, valid_apns_token, DeviceStore, PushDevice};
@@ -41,13 +47,14 @@ use items::{
     approval_item, decision_item, job_waits, mother_items, review_items, ApprovalFacts,
     DecisionFacts, Detail, ItemKey, Waiting,
 };
-use publisher::{Delivery, InterruptionLevel, Publisher, PushType, RelayData, RelayRequest};
+use publisher::{Delivery, InterruptionLevel, PushType, RelayData, RelayRequest};
 use schedule::{enabled_waiting, DeviceSchedule, Effect, ScheduleCfg};
 use sent_log::{SentLine, SentLog};
+use transport::PushTransport;
 use vocab::{render_alert, render_summary, render_withdrawal, RenderContext, Rendered};
 use wire::{
-    HostClass, PushCapabilities, PushEnvironment, PushKind, PushOutcome, PushPrefs, PushStatusBody,
-    PushWaitingItem,
+    HostClass, PushCapabilities, PushEnded, PushEndedHow, PushEnvironment, PushKind, PushOutcome,
+    PushPrefs, PushResultClass, PushStatusBody, PushWaitingItem,
 };
 
 /// Advertised in `Welcome.features` by a primary that runs the engine.
@@ -77,7 +84,16 @@ pub const APPROVAL_SEED_WINDOW: ChronoDuration = ChronoDuration::seconds(10);
 /// An approval session keeps its collapse id this long after its item ended, so
 /// a re-ask replaces its own notification in place instead of stacking.
 const APPROVAL_REF_KEEP: ChronoDuration = ChronoDuration::minutes(10);
+/// How long `push_detail` still says how an item ended.
+const ENDING_KEEP: ChronoDuration = ChronoDuration::minutes(10);
+/// A ceiling on remembered endings; past it the oldest is dropped.
+const MAX_ENDINGS: usize = 256;
+/// A device's open connections are sent a changed `push_waiting` at most this often.
+const LIVE_MIN_GAP: ChronoDuration = ChronoDuration::seconds(1);
 
+/// Where the engine sends a frame to every open connection of one device
+/// (the device hub's `send_to_device`). Unset: no live updates.
+pub type DeviceSink = Arc<dyn Fn(&str, ServerMsg) + Send + Sync>;
 /// Who may be told about a satellite session's held approval requests (device
 /// approvals slice 2): the router's own card rule, asked by the engine.
 pub trait ApprovalEligibility: Send + Sync {
@@ -114,6 +130,9 @@ struct Eligible {
     /// Hosts of held sessions that are not settled (see
     /// [`ApprovalEligibility::host_settled`]).
     unsettled: BTreeSet<String>,
+    /// Devices that hold Act now, and what each is (from the registry).
+    acts: BTreeSet<String>,
+    kinds: BTreeMap<String, DeviceKind>,
 }
 
 impl Eligible {
@@ -142,6 +161,23 @@ impl Eligible {
     fn may_see_tag(&self, host: &str, tag: &str, device_id: &str) -> bool {
         self.may_answer(host, device_id)
             && self.shared.contains(&(host.to_string(), tag.to_string()))
+    }
+
+    /// May `device_id` answer the open decision `d` itself: the one D1 rule over
+    /// the host's facts. On the primary holding Act is being accepted; on a
+    /// satellite, `may` already says Act held and the host accepts.
+    fn may_answer_decision(&self, d: &DecisionEntry, device_id: &str) -> bool {
+        let Some(kind) = self.kinds.get(device_id).copied() else {
+            return false;
+        };
+        let (holds, accepted) = if d.local {
+            let holds = self.acts.contains(device_id);
+            (holds, holds)
+        } else {
+            let may = self.may_answer(&d.host, device_id);
+            (may, may)
+        };
+        device_may_answer_decision(d.answer, holds, accepted, kind)
     }
 
     /// May `device_id`, with `caps`, be told about `w` at all? Every item but an
@@ -208,6 +244,16 @@ struct DecisionEntry {
     host: String,
     facts: DecisionFacts,
     raised: DateTime<Utc>,
+    /// The frame came from the daemon itself (the primary's own session).
+    local: bool,
+    /// The host's facts on whether devices may answer it.
+    answer: AnswerFacts,
+}
+
+/// What a device was last given as its waiting list, and when.
+struct Live {
+    last: String,
+    at: DateTime<Utc>,
 }
 
 struct ApprovalEntry {
@@ -224,6 +270,10 @@ struct State {
     mother: BTreeMap<String, Vec<Waiting>>,
     reviews: BTreeMap<String, Vec<Waiting>>,
     decisions: BTreeMap<(String, String), DecisionEntry>,
+    /// How items ended, by `item_ref`: the endings ring.
+    endings: BTreeMap<String, PushEnded>,
+    /// What each device was last given as its waiting list.
+    live: BTreeMap<String, Live>,
     /// Satellite sessions with approval requests a device may answer, by
     /// `(host, tag)`. Never any text of a request.
     approvals: BTreeMap<(String, String), ApprovalEntry>,
@@ -263,48 +313,179 @@ struct Outgoing {
 
 pub struct PushEngine {
     config: ConfigSource,
-    publisher: Publisher,
+    transport: Arc<dyn PushTransport>,
+    /// What `push status` names about the sender: never the key itself.
+    info: SenderInfo,
     registry: Option<Arc<DeviceRegistry>>,
     local_host: String,
     /// The daemon's sensitive-tag registry, for `PushDetail` (W16). Empty until set.
     sensitive: Mutex<SensitiveTags>,
     /// Who may answer an approval (device approvals slice 2). Unset: nobody.
     eligibility: Mutex<Option<Arc<dyn ApprovalEligibility>>>,
+    /// Where a changed `push_waiting` is sent to a device's open connections.
+    sink: Mutex<Option<DeviceSink>>,
     state: Mutex<State>,
-    /// Serialises sends, so a notification and its replacement reach the relay
+    /// Serialises sends, so a notification and its replacement reach Apple
     /// in the order they were decided.
     gate: tokio::sync::Mutex<()>,
+    /// When each device was last sent a test (`nostromo push test`).
+    last_test: Mutex<BTreeMap<String, DateTime<Utc>>>,
 }
 
+/// What the sender is signed in as, for `push status`: the Key ID only as its
+/// fingerprint.
+#[derive(Debug, Clone, Default)]
+pub struct SenderInfo {
+    pub key_id_fp: String,
+    pub team_id: String,
+    pub topic: String,
+}
+
+/// Why the engine is not running. The words are what `push status` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushOff {
+    /// `[push] enabled = false`.
+    Disabled,
+    /// No `[push.apns]` (and no `relay_url`).
+    NotConfigured,
+    /// No `[push.apns]`, but the removed `relay_url` is set.
+    RelayRemoved,
+    Key(apns_key::KeyProblem),
+}
+
+impl PushOff {
+    /// The word on the wire and in `push status`.
+    pub fn word(self) -> String {
+        match self {
+            Self::Disabled => "disabled".to_string(),
+            Self::NotConfigured => "not_configured".to_string(),
+            Self::RelayRemoved => "relay_removed".to_string(),
+            Self::Key(p) => serde_json::to_value(p)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The one fixed line logged at start; none for a plain off switch or an
+    /// unconfigured table, which are not problems.
+    pub fn line(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled | Self::NotConfigured => None,
+            Self::RelayRemoved => Some("push: relay mode was removed; configure [push.apns]"),
+            Self::Key(p) => Some(p.line()),
+        }
+    }
+}
+
+/// Logged once when both the removed `relay_url` and `[push.apns]` are set.
+pub const RELAY_URL_IGNORED_LINE: &str = "push: relay_url is ignored; sending direct to Apple";
+
 impl PushEngine {
-    /// The engine, or `None` when `[push]` is absent, disabled, or names no relay.
+    /// The engine, or `None` (with its one line logged) when it cannot run.
     pub fn new(
         config: ConfigSource,
         local_host: String,
         registry: Option<Arc<DeviceRegistry>>,
     ) -> Option<Arc<Self>> {
+        match Self::start(config, local_host, registry) {
+            Ok(engine) => Some(engine),
+            Err(off) => {
+                if let Some(line) = off.line() {
+                    warn!("{line}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Build the engine from `[push]` and `[push.apns]`: validate the config,
+    /// load the key and make the sender for Apple's two hosts.
+    pub fn start(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+    ) -> Result<Arc<Self>, PushOff> {
         let cfg = config();
-        let relay_url = cfg.relay_url.clone().filter(|u| !u.trim().is_empty())?;
         if !cfg.enabled {
+            return Err(PushOff::Disabled);
+        }
+        let has_relay = cfg
+            .relay_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let resolved = match cfg.resolved_apns() {
+            None if has_relay => return Err(PushOff::RelayRemoved),
+            None => return Err(PushOff::NotConfigured),
+            Some(r) => r.map_err(PushOff::Key)?,
+        };
+        let key = apns_key::load_key(&resolved.key_path, apns_key::current_euid())
+            .map_err(PushOff::Key)?
+            .with_ids(&resolved.key_id, &resolved.team_id);
+        let sender = apns::ApnsSender::new(
+            key,
+            resolved.topic.clone(),
+            apns::ApnsEndpoints::apple(),
+            Arc::new(apns_jwt::SystemClock),
+            Arc::new(apns::RandomJitter),
+        )
+        .map_err(|_| PushOff::Key(apns_key::KeyProblem::ConfigIncomplete))?;
+        if has_relay {
+            warn!("{RELAY_URL_IGNORED_LINE}");
+        }
+        let info = SenderInfo {
+            key_id_fp: apns_key::key_id_fingerprint(&resolved.key_id),
+            team_id: resolved.team_id,
+            topic: resolved.topic,
+        };
+        Ok(Self::build(
+            config,
+            local_host,
+            registry,
+            Arc::new(sender),
+            info,
+        ))
+    }
+
+    /// An engine over any transport: the loopback fake or a recording one. `None`
+    /// when `[push]` is disabled.
+    #[cfg(feature = "test-support")]
+    pub fn with_sender(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+        transport: Arc<dyn PushTransport>,
+        info: SenderInfo,
+    ) -> Option<Arc<Self>> {
+        if !config().enabled {
             return None;
         }
+        Some(Self::build(config, local_host, registry, transport, info))
+    }
+
+    fn build(
+        config: ConfigSource,
+        local_host: String,
+        registry: Option<Arc<DeviceRegistry>>,
+        transport: Arc<dyn PushTransport>,
+        info: SenderInfo,
+    ) -> Arc<Self> {
+        let cfg = config();
         let home = dirs_next::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let state_dir = cfg
             .state_dir
             .clone()
             .unwrap_or_else(|| home.join(".nostromo").join("push"));
-        let token_path = cfg
-            .relay_token_path
-            .clone()
-            .unwrap_or_else(|| home.join(".nostromo").join("push-relay-token"));
         let now = Utc::now();
-        Some(Arc::new(Self {
-            publisher: Publisher::new(&relay_url, token_path),
+        Arc::new(Self {
+            transport,
+            info,
             config,
             registry,
             local_host,
             sensitive: Mutex::new(SensitiveTags::in_memory()),
             eligibility: Mutex::new(None),
+            sink: Mutex::new(None),
             state: Mutex::new(State {
                 devices: DeviceStore::load(state_dir.join("devices.json")),
                 sent: SentLog::load(state_dir.join("sent.jsonl"), now),
@@ -312,6 +493,8 @@ impl PushEngine {
                 mother: BTreeMap::new(),
                 reviews: BTreeMap::new(),
                 decisions: BTreeMap::new(),
+                endings: BTreeMap::new(),
+                live: BTreeMap::new(),
                 approvals: BTreeMap::new(),
                 withheld: BTreeMap::new(),
                 texts: BTreeMap::new(),
@@ -330,7 +513,8 @@ impl PushEngine {
                 last_prune: now,
             }),
             gate: tokio::sync::Mutex::new(()),
-        }))
+            last_test: Mutex::new(BTreeMap::new()),
+        })
     }
 
     /// Use the daemon's sensitive-tag registry when deciding whether an item's
@@ -348,17 +532,37 @@ impl PushEngine {
     /// Ask the eligibility about every registered device and every held
     /// approval session, with no engine lock held while it answers.
     fn eligible_now(&self) -> Eligible {
-        let Some(eligibility) = self.eligibility.lock().unwrap().clone() else {
-            return Eligible::default();
-        };
-        let (devices, sessions) = {
+        let (devices, sessions, decision_hosts) = {
             let st = self.state.lock().unwrap();
             let sessions: Vec<(String, String)> = st.approvals.keys().cloned().collect();
-            (st.devices.ids(), sessions)
+            let decision_hosts: BTreeSet<String> = st
+                .decisions
+                .values()
+                .filter(|d| !d.local)
+                .map(|d| d.host.clone())
+                .collect();
+            (st.devices.ids(), sessions, decision_hosts)
         };
         let mut out = Eligible::default();
-        let hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
-        for host in &hosts {
+        if let Some(registry) = &self.registry {
+            for device in &devices {
+                if let Some(kind) = registry.kind_of(device) {
+                    out.kinds.insert(device.clone(), kind);
+                }
+                if registry.act_key(device).is_some() {
+                    out.acts.insert(device.clone());
+                }
+            }
+        }
+        let Some(eligibility) = self.eligibility.lock().unwrap().clone() else {
+            return out;
+        };
+        let approval_hosts: BTreeSet<&String> = sessions.iter().map(|(h, _)| h).collect();
+        // Decision hosts are deliberately not in the unsettled-host loop below: a
+        // decision is never held back while its host is away (only an approval is).
+        let mut hosts = approval_hosts.clone();
+        hosts.extend(decision_hosts.iter());
+        for host in &approval_hosts {
             if !eligibility.host_settled(host) {
                 out.unsettled.insert((*host).clone());
             }
@@ -532,92 +736,142 @@ impl PushEngine {
             .collect()
     }
 
+    /// What `PushWaiting` answers `device_id` at `now`.
+    pub fn waiting_at(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
+        self.waiting_for(device_id, now)
+    }
+
+    /// What `PushDetail` answers `device_id` at `now`.
+    pub fn detail_at(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
+        self.detail_for(device_id, item_ref, now)
+    }
+
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
         let eligible = self.eligible_now();
         let mut st = self.state.lock().unwrap();
-        let (prefs, caps) = st
-            .devices
-            .get(device_id)
-            .map(|d| (d.prefs.clone(), d.capabilities))
-            .unwrap_or_default();
         let waiting = self.waiting(&mut st, now);
-        let reachable = device_waiting(
-            &waiting,
-            caps,
-            device_id,
-            &eligible,
-            st.schedules.get(device_id),
-        );
-        let enabled = enabled_waiting(&reachable, &prefs, now);
-        let items = enabled
-            .iter()
-            .map(|w| PushWaitingItem {
-                item_ref: w.item_ref.clone(),
-                kind: w.kind(),
-                host: vocab::host_label(&w.host).to_string(),
-                ref_: ref_of(w),
-            })
-            .collect();
-        ServerMsg::PushWaiting {
-            items,
-            badge: enabled.len() as u32,
+        let msg = waiting_msg(&st, &waiting, device_id, &eligible, now);
+        // What the device was just given is what a later change is measured from.
+        if let Some(last) = live_key(&msg) {
+            st.live
+                .insert(device_id.to_string(), Live { last, at: now });
         }
+        msg
     }
 
     /// The answer to `PushDetail` from `device_id`: whether the item still waits
     /// and, only when [`detail::text_for`] allows it, its first line. For an
     /// approval item, never text, and its session's tag only to a device that
-    /// may answer it. The config is read, and the eligibility asked, with no
-    /// state lock held.
+    /// may answer it. An item that ended within [`ENDING_KEEP`] says how. The
+    /// config is read, and the eligibility asked, with no state lock held.
     fn detail_for(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
         let cfg = (self.config)();
         let sensitive = self.sensitive.lock().unwrap().clone();
         let eligible = self.eligible_now();
-        let found = {
-            let mut st = self.state.lock().unwrap();
-            let caps = st
-                .devices
-                .get(device_id)
-                .map(|d| d.capabilities)
-                .unwrap_or_default();
-            let waiting = self.waiting(&mut st, now);
-            let schedule = st.schedules.get(device_id);
-            // The same per-device filter as `push_waiting`: an item this device
-            // may not be told about answers like a stale reference.
-            let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
-            reachable.iter().find(|w| w.item_ref == item_ref).map(|w| {
-                let session = match &w.key {
-                    ItemKey::Approval { host, tag } => Some((host.clone(), tag.clone())),
-                    _ => None,
-                };
-                (
-                    w.item_ref.clone(),
-                    vocab::host_label(&w.host).to_string(),
-                    detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
-                    session,
-                )
-            })
-        };
-        match found {
-            Some((item_ref, host, text, session)) => ServerMsg::PushDetail {
-                item_ref,
+        let mut st = self.state.lock().unwrap();
+        let caps = st
+            .devices
+            .get(device_id)
+            .map(|d| d.capabilities)
+            .unwrap_or_default();
+        let waiting = self.waiting(&mut st, now);
+        let schedule = st.schedules.get(device_id);
+        // The same per-device filter as `push_waiting`: an item this device
+        // may not be told about answers like a stale reference.
+        let reachable = device_waiting(&waiting, caps, device_id, &eligible, schedule);
+        if let Some(w) = reachable.iter().find(|w| w.item_ref == item_ref) {
+            let facts = item_facts(&st, w, device_id, &eligible);
+            return ServerMsg::PushDetail {
+                item_ref: w.item_ref.clone(),
                 waiting: true,
-                text,
-                host: Some(host),
-                tag: session
-                    .filter(|(host, tag)| eligible.may_see_tag(host, tag, device_id))
-                    .map(|(_, tag)| tag),
-            },
-            None => ServerMsg::PushDetail {
-                item_ref: item_ref
-                    .chars()
-                    .take(detail::MAX_ITEM_REF_CHARS)
-                    .collect::<String>(),
-                waiting: false,
-                text: None,
-                host: None,
-                tag: None,
-            },
+                text: detail::text_for(w, st.texts.get(&w.key), &cfg, &sensitive),
+                host: Some(vocab::host_label(&w.host).to_string()),
+                tag: facts.tag,
+                may_answer: facts.may_answer,
+                request_id: facts.request_id,
+                ended: None,
+            };
+        }
+        prune_endings(&mut st, now);
+        let mut ended = st.endings.get(item_ref).cloned();
+        // An approval that ended is told only to a device that could still answer
+        // on its host, like the waiting branch above: who closed it, and where, is
+        // the same fact it would not be given while the item waited.
+        let approval_host = ended.as_ref().and_then(|_| {
+            st.refs.iter().find_map(|(key, r)| match key {
+                ItemKey::Approval { host, .. } if r == item_ref => Some(host.clone()),
+                _ => None,
+            })
+        });
+        drop(st);
+        if let Some(host) = approval_host {
+            let eligibility = self.eligibility.lock().unwrap().clone();
+            if !(caps.approvals && eligibility.is_some_and(|e| e.may_answer(&host, device_id))) {
+                ended = None;
+            }
+        }
+        ServerMsg::PushDetail {
+            item_ref: item_ref
+                .chars()
+                .take(detail::MAX_ITEM_REF_CHARS)
+                .collect::<String>(),
+            waiting: false,
+            text: None,
+            host: None,
+            tag: None,
+            may_answer: false,
+            request_id: None,
+            ended,
+        }
+    }
+
+    // ── live updates ─────────────────────────────────────────────────────────
+
+    /// Where to send a device's open connections a changed `PushWaiting`.
+    pub fn set_device_sink(&self, sink: DeviceSink) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+
+    /// The waiting list of every device whose list or badge changed since it was
+    /// last given one, at most one a second per device. A device with no list
+    /// yet is only baselined: the phone asks on connect.
+    fn live_updates(
+        &self,
+        st: &mut State,
+        now: DateTime<Utc>,
+        eligible: &Eligible,
+    ) -> Vec<(String, ServerMsg)> {
+        let waiting = self.waiting(st, now);
+        let mut out = Vec::new();
+        for id in st.devices.ids() {
+            let msg = waiting_msg(st, &waiting, &id, eligible, now);
+            let Some(key) = live_key(&msg) else { continue };
+            match st.live.get(&id) {
+                None => {
+                    st.live.insert(id, Live { last: key, at: now });
+                }
+                Some(live) if live.last == key => {}
+                Some(live) if now - live.at < LIVE_MIN_GAP => {}
+                Some(_) => {
+                    st.live.insert(id.clone(), Live { last: key, at: now });
+                    out.push((id, msg));
+                }
+            }
+        }
+        let known: BTreeSet<String> = st.devices.ids().into_iter().collect();
+        st.live.retain(|id, _| known.contains(id));
+        out
+    }
+
+    fn send_live(&self, updates: Vec<(String, ServerMsg)>) {
+        if updates.is_empty() {
+            return;
+        }
+        let Some(sink) = self.sink.lock().unwrap().clone() else {
+            return;
+        };
+        for (id, msg) in updates {
+            sink(&id, msg);
         }
     }
 
@@ -656,10 +910,18 @@ impl PushEngine {
                 queue_unfetched: true,
                 ..
             } => false,
-            ServerMsg::PerriState { queue, host, .. } => {
+            ServerMsg::PerriState {
+                queue,
+                queue_hidden,
+                host,
+                ..
+            } => {
                 let host = self.label(host);
-                self.put_reviews(&mut st, &host, review_items(&host, &queue), now);
-                put_review_texts(&mut st, &host, &queue);
+                // Visible and hidden rows together: a row moving between
+                // groups never creates or withdraws a push.
+                let rows = review_rows(&queue, &queue_hidden);
+                self.put_reviews(&mut st, &host, review_items(&host, &rows), now);
+                put_review_texts(&mut st, &host, &rows);
                 true
             }
             ServerMsg::DecisionRequest {
@@ -673,8 +935,11 @@ impl PushEngine {
                 operator_presence,
                 repo,
                 repo_owner,
+                devices_may_answer,
+                stays_on_host,
                 ..
             } => {
+                let local = host.is_none();
                 let host = self.label(host);
                 let key = (host.clone(), request_id.clone());
                 if !st.decisions.contains_key(&key) {
@@ -719,18 +984,48 @@ impl PushEngine {
                             owner: repo_owner,
                         },
                         raised,
+                        local,
+                        answer: AnswerFacts {
+                            may_answer: devices_may_answer,
+                            stays_on_host,
+                        },
                     },
                 );
                 true
             }
             ServerMsg::DecisionResolved {
-                request_id, host, ..
+                request_id,
+                host,
+                resolution,
+                by_device,
+                ..
             } => {
                 let host = self.label(host);
-                st.texts.remove(&ItemKey::Decision {
+                let item = ItemKey::Decision {
                     host: host.clone(),
                     request_id: request_id.clone(),
-                });
+                };
+                st.texts.remove(&item);
+                let (how, by_host) = match resolution {
+                    DecisionResolution::Answered => (PushEndedHow::Answered, true),
+                    DecisionResolution::Dismissed => (PushEndedHow::Dismissed, true),
+                    DecisionResolution::Timeout => (PushEndedHow::TimedOut, false),
+                    DecisionResolution::Cancelled => (PushEndedHow::Cancelled, false),
+                };
+                // The one free-text field of an ending: the primary's own decisions
+                // reach here unchecked, so cap it the way a satellite's is.
+                let by_device = by_device
+                    .as_deref()
+                    .and_then(crate::ipc::router::redact_by_device);
+                let by_host =
+                    (by_host && by_device.is_none()).then(|| vocab::host_label(&host).to_string());
+                let ended = PushEnded {
+                    how,
+                    by_device,
+                    by_host,
+                    at: now,
+                };
+                record_ending(&mut st, &item, ended);
                 st.decisions.remove(&(host, request_id)).is_some()
             }
             ServerMsg::ApprovalPending { .. } => put_approval(&mut st, msg, now),
@@ -785,12 +1080,14 @@ impl PushEngine {
                     }
                     ServerMsg::PerriState {
                         queue,
+                        queue_hidden,
                         host: Some(host),
                         queue_unfetched: false,
                         ..
                     } if overwrite || !st.reviews.contains_key(&host) => {
-                        self.put_reviews(&mut st, &host, review_items(&host, &queue), now);
-                        put_review_texts(&mut st, &host, &queue);
+                        let rows = review_rows(&queue, &queue_hidden);
+                        self.put_reviews(&mut st, &host, review_items(&host, &rows), now);
+                        put_review_texts(&mut st, &host, &rows);
                     }
                     // What a lagged receiver may have missed of a session's
                     // approvals is what the retained frame says now.
@@ -826,8 +1123,23 @@ impl PushEngine {
         st.withheld
             .retain(|_, (_, since)| now - *since < schedule::APPROVAL_AWAY_LIMIT);
         // A decision past its deadline is no longer waiting (its asker gave up).
-        st.decisions
-            .retain(|_, d| d.facts.deadline.is_none_or(|deadline| deadline > now));
+        let timed_out: Vec<(String, String)> = st
+            .decisions
+            .iter()
+            .filter(|(_, d)| d.facts.deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for (host, request_id) in timed_out {
+            st.decisions.remove(&(host.clone(), request_id.clone()));
+            let item = ItemKey::Decision { host, request_id };
+            let already_ended = st
+                .refs
+                .get(&item)
+                .is_some_and(|item_ref| st.endings.contains_key(item_ref));
+            if !already_ended {
+                record_ending(&mut st, &item, bare_ending(PushEndedHow::TimedOut, now));
+            }
+        }
         if now - st.last_prune >= ChronoDuration::hours(1) {
             st.last_prune = now;
             st.sent.prune(now);
@@ -912,10 +1224,13 @@ impl PushEngine {
         // The eligibility is asked before it too: it takes the hub's locks.
         let cfg = (self.config)();
         let eligible = self.eligible_now();
-        let sends = {
+        let (sends, live) = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg, &eligible)
+            let sends = self.plan(&mut st, now, &cfg, &eligible);
+            let live = self.live_if_enabled(&mut st, now, &cfg, &eligible);
+            (sends, live)
         };
+        self.send_live(live);
         self.deliver(sends, now).await;
     }
 
@@ -923,15 +1238,33 @@ impl PushEngine {
     fn run(self: &Arc<Self>, now: DateTime<Utc>) {
         let cfg = (self.config)();
         let eligible = self.eligible_now();
-        let sends = {
+        let (sends, live) = {
             let mut st = self.state.lock().unwrap();
-            self.plan(&mut st, now, &cfg, &eligible)
+            let sends = self.plan(&mut st, now, &cfg, &eligible);
+            let live = self.live_if_enabled(&mut st, now, &cfg, &eligible);
+            (sends, live)
         };
+        self.send_live(live);
         if sends.is_empty() {
             return;
         }
         let engine = Arc::clone(self);
         tokio::spawn(async move { engine.deliver(sends, now).await });
+    }
+
+    /// The live updates due now; none while `[push]` is disabled.
+    fn live_if_enabled(
+        &self,
+        st: &mut State,
+        now: DateTime<Utc>,
+        cfg: &PushConfig,
+        eligible: &Eligible,
+    ) -> Vec<(String, ServerMsg)> {
+        if cfg.enabled {
+            self.live_updates(st, now, eligible)
+        } else {
+            Vec::new()
+        }
     }
 
     fn plan(
@@ -1074,55 +1407,97 @@ impl PushEngine {
     async fn deliver(&self, sends: Vec<Outgoing>, now: DateTime<Utc>) {
         let _gate = self.gate.lock().await;
         for send in sends {
-            let delivery = self.publisher.send(&send.request).await;
-            let mut st = self.state.lock().unwrap();
-            if let Delivery::Rejected { status, reason } = &delivery {
-                if token_is_dead(*status, reason.as_deref()) {
-                    match st
-                        .devices
-                        .forget_dead_token(&send.push_id, &send.request.apns_token)
-                    {
-                        Ok(Some(id)) => {
-                            warn!(device = %id, "apns refused a token as dead; waiting for a new one");
-                            st.schedules.remove(&id);
-                        }
-                        Ok(None) => {}
-                        Err(e) => warn!("dead token not cleared: {e:#}"),
-                    }
-                }
-            }
-            let outcome = |ok: PushOutcome| match &delivery {
-                Delivery::Delivered => ok,
-                Delivery::Rejected { .. } => PushOutcome::RejectedByApple,
-                Delivery::Unreachable => PushOutcome::RelayUnreachable,
-            };
-            match send.log {
-                Some((kind, host, title, body, ok)) => st.sent.append(
-                    SentLine {
-                        ts: now,
-                        push_id: send.push_id,
-                        kind,
-                        host,
-                        title,
-                        body,
-                        outcome: outcome(ok),
-                    },
-                    now,
-                ),
-                None => {
-                    st.sent
-                        .note_status(&send.push_id, outcome(PushOutcome::DeliveredToApple), now)
-                }
-            }
+            self.deliver_one(send, now).await;
         }
+    }
+
+    /// One send and its log line, with the gate held by the caller. `None` when
+    /// the device was removed first.
+    async fn deliver_one(&self, send: Outgoing, now: DateTime<Utc>) -> Option<apns::SendResult> {
+        let device = {
+            let st = self.state.lock().unwrap();
+            let found = st
+                .devices
+                .iter()
+                .find(|d| d.push_id == send.push_id)
+                .cloned();
+            found
+        };
+        let Some(device) = device else {
+            debug!("push: a device was removed before its notification was sent");
+            return None;
+        };
+        if device.apns_token.is_empty() {
+            // Apple dropped the token: no request is made and nothing is logged
+            // as sent; the device's last result says why.
+            let result = apns::SendResult {
+                class: PushResultClass::NoToken,
+                status: None,
+                reason: None,
+                env_used: device.environment,
+                env_confirmed: None,
+            };
+            let mut st = self.state.lock().unwrap();
+            record_result(&mut st, &send, &result);
+            return Some(result);
+        }
+        let result = self.transport.send(&send.request, &device).await;
+        let mut st = self.state.lock().unwrap();
+        record_result(&mut st, &send, &result);
+        let delivery = Delivery::from(result.clone());
+        // `RelayUnreachable` keeps its wire word; it now means "Apple not reached".
+        let outcome = |ok: PushOutcome| match &delivery {
+            Delivery::Delivered => ok,
+            Delivery::Rejected { .. } => PushOutcome::RejectedByApple,
+            Delivery::Unreachable => PushOutcome::RelayUnreachable,
+        };
+        match send.log {
+            Some((kind, host, title, body, ok)) => st.sent.append(
+                SentLine {
+                    ts: now,
+                    push_id: send.push_id,
+                    kind,
+                    host,
+                    title,
+                    body,
+                    outcome: outcome(ok),
+                },
+                now,
+            ),
+            None => st
+                .sent
+                .note_status(&send.push_id, outcome(PushOutcome::DeliveredToApple), now),
+        }
+        Some(result)
     }
 }
 
-/// Whether Apple's answer means the token will never work again: `410` (the app
-/// was uninstalled, `Unregistered`) or `400 BadDeviceToken`. Anything else
-/// (payload, topic, throttling) is not the token's fault.
-fn token_is_dead(status: u16, reason: Option<&str>) -> bool {
-    status == 410 || (status == 400 && reason == Some("BadDeviceToken"))
+/// What a send's result does to the device record: the environment a probe
+/// proved, how the send ended, and a dead token forgotten (with its schedule).
+fn record_result(st: &mut State, send: &Outgoing, result: &apns::SendResult) {
+    let token = &send.request.apns_token;
+    if let Some(env) = result.env_confirmed {
+        if let Err(e) = st.devices.set_env_confirmed(&send.push_id, token, env) {
+            warn!("push environment not saved: {e:#}");
+        }
+    }
+    // Before a dead token is forgotten, while it is still the current one.
+    if let Err(e) = st
+        .devices
+        .set_last_result(&send.push_id, token, result.class)
+    {
+        warn!("push result not saved: {e:#}");
+    }
+    if result.class == PushResultClass::DeadToken {
+        match st.devices.forget_dead_token(&send.push_id, token) {
+            Ok(Some(id)) => {
+                warn!(device = %id, "apns refused a token as dead; waiting for a new one");
+                st.schedules.remove(&id);
+            }
+            Ok(None) => {}
+            Err(e) => warn!("dead token not cleared: {e:#}"),
+        }
+    }
 }
 
 /// How long Apple holds an approval alert: the broker's own timeout.
@@ -1159,7 +1534,19 @@ fn put_approval(st: &mut State, msg: ServerMsg, now: DateTime<Utc>) -> bool {
     let key = (host.clone(), tag.clone());
     if count == 0 {
         st.withheld.remove(&key);
-        return st.approvals.remove(&key).is_some();
+        let removed = st.approvals.remove(&key).is_some();
+        if removed {
+            let item = ItemKey::Approval {
+                host: host.clone(),
+                tag: tag.clone(),
+            };
+            let ended = PushEnded {
+                by_host: Some(vocab::host_label(&host).to_string()),
+                ..bare_ending(PushEndedHow::Ended, now)
+            };
+            record_ending(st, &item, ended);
+        }
+        return removed;
     }
     if !devices_may_answer {
         // Still held, but no device may answer: the item leaves the waiting set,
@@ -1236,6 +1623,12 @@ fn put_mother_texts(st: &mut State, host: &str, jobs: &[MotherJob]) {
     }
 }
 
+/// Every row of the queue, visible or hidden: review pushes are keyed by the
+/// PR, not by the group it sits in.
+fn review_rows(queue: &[PrQueueItem], hidden: &[PrQueueItem]) -> Vec<PrQueueItem> {
+    queue.iter().chain(hidden).cloned().collect()
+}
+
 /// Replace the texts kept for `host`'s requested reviews.
 fn put_review_texts(st: &mut State, host: &str, queue: &[PrQueueItem]) {
     st.texts
@@ -1250,6 +1643,133 @@ fn put_review_texts(st: &mut State, host: &str, queue: &[PrQueueItem]) {
             Capture::review(pr),
         );
     }
+}
+
+/// What a device may do with one item it is told about.
+#[derive(Default)]
+struct ItemFacts {
+    may_answer: bool,
+    agent: Option<wire::AgentClass>,
+    request_id: Option<String>,
+    deadline: Option<DateTime<Utc>>,
+    tag: Option<String>,
+}
+
+/// The closed facts the app is told about `w`, for `device_id`. Never text.
+fn item_facts(st: &State, w: &Waiting, device_id: &str, eligible: &Eligible) -> ItemFacts {
+    match &w.key {
+        ItemKey::Decision { host, request_id } => {
+            let Some(d) = st.decisions.get(&(host.clone(), request_id.clone())) else {
+                return ItemFacts::default();
+            };
+            ItemFacts {
+                may_answer: eligible.may_answer_decision(d, device_id),
+                agent: d.facts.agent,
+                request_id: Some(request_id.clone()),
+                deadline: d.facts.deadline,
+                tag: None,
+            }
+        }
+        ItemKey::Approval { host, tag } => {
+            let may = eligible.may_see_tag(host, tag, device_id);
+            ItemFacts {
+                may_answer: may,
+                agent: st
+                    .approvals
+                    .get(&(host.clone(), tag.clone()))
+                    .and_then(|a| a.facts.agent),
+                tag: may.then(|| tag.clone()),
+                ..ItemFacts::default()
+            }
+        }
+        _ => ItemFacts::default(),
+    }
+}
+
+/// `push_waiting` for one device. The single filter ([`device_waiting`] then
+/// [`enabled_waiting`]) feeds the list and the badge, as it feeds the pushes.
+fn waiting_msg(
+    st: &State,
+    waiting: &[Waiting],
+    device_id: &str,
+    eligible: &Eligible,
+    now: DateTime<Utc>,
+) -> ServerMsg {
+    let (prefs, caps) = st
+        .devices
+        .get(device_id)
+        .map(|d| (d.prefs.clone(), d.capabilities))
+        .unwrap_or_default();
+    let reachable = device_waiting(
+        waiting,
+        caps,
+        device_id,
+        eligible,
+        st.schedules.get(device_id),
+    );
+    let enabled = enabled_waiting(&reachable, &prefs, now);
+    let items = enabled
+        .iter()
+        .map(|w| {
+            let facts = item_facts(st, w, device_id, eligible);
+            PushWaitingItem {
+                item_ref: w.item_ref.clone(),
+                kind: w.kind(),
+                host: vocab::host_label(&w.host).to_string(),
+                ref_: ref_of(w),
+                may_answer: facts.may_answer,
+                agent_class: facts.agent,
+                since: w.start,
+                deadline: facts.deadline,
+                request_id: facts.request_id,
+                tag: facts.tag,
+            }
+        })
+        .collect();
+    ServerMsg::PushWaiting {
+        items,
+        badge: enabled.len() as u32,
+    }
+}
+
+/// A comparable form of a `PushWaiting`, to tell whether a device's list changed.
+fn live_key(msg: &ServerMsg) -> Option<String> {
+    serde_json::to_string(msg).ok()
+}
+
+/// Forget endings older than [`ENDING_KEEP`].
+fn prune_endings(st: &mut State, now: DateTime<Utc>) {
+    st.endings.retain(|_, e| now - e.at < ENDING_KEEP);
+}
+
+/// An ending nobody is credited with.
+fn bare_ending(how: PushEndedHow, at: DateTime<Utc>) -> PushEnded {
+    PushEnded {
+        how,
+        by_device: None,
+        by_host: None,
+        at,
+    }
+}
+
+/// Remember how `item` ended, if it has a reference; the oldest ending goes
+/// past [`MAX_ENDINGS`].
+fn record_ending(st: &mut State, item: &ItemKey, ended: PushEnded) {
+    let Some(item_ref) = st.refs.get(item).cloned() else {
+        return;
+    };
+    prune_endings(st, ended.at);
+    if st.endings.len() >= MAX_ENDINGS && !st.endings.contains_key(&item_ref) {
+        let oldest = st
+            .endings
+            .iter()
+            .min_by_key(|(_, e)| e.at)
+            .map(|(r, _)| r.clone());
+        if let Some(r) = oldest {
+            st.endings.remove(&r);
+        }
+    }
+    st.endings.insert(item_ref, ended);
 }
 
 // ── building a request ───────────────────────────────────────────────────────
@@ -1542,13 +2062,22 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::OnceLock;
 
-    fn pc(url: &str, dir: &Path) -> PushConfig {
+    fn pc(dir: &Path) -> PushConfig {
         PushConfig {
-            relay_url: Some(url.to_string()),
-            relay_token_path: Some(dir.join("token")),
             state_dir: Some(dir.join("push")),
             ..Default::default()
         }
+    }
+
+    /// An engine that sends nowhere: the recording transport.
+    fn test_engine(source: ConfigSource) -> Option<Arc<PushEngine>> {
+        PushEngine::with_sender(
+            source,
+            "local".into(),
+            None,
+            Arc::new(transport::RecordingTransport::new()),
+            SenderInfo::default(),
+        )
     }
 
     fn decision_frame(request_id: &str) -> ServerMsg {
@@ -1565,6 +2094,9 @@ mod tests {
             operator_presence: None,
             repo: None,
             repo_owner: None,
+            devices_may_answer: false,
+            stays_on_host: None,
+            you_may_answer: false,
         }
     }
 
@@ -1573,9 +2105,8 @@ mod tests {
     #[test]
     fn a_flood_of_decisions_never_holds_more_texts_than_the_per_host_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = pc("http://127.0.0.1:9", dir.path());
-        let engine =
-            PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
         for i in 0..MAX_DECISIONS_PER_HOST * 3 {
             engine.ingest(decision_frame(&format!("r{i}")), Utc::now());
         }
@@ -1584,12 +2115,69 @@ mod tests {
         assert_eq!(st.texts.len(), MAX_DECISIONS_PER_HOST);
     }
 
+    /// Slack (and Fred's `fred_state`, which carries Slack rows) never reaches
+    /// the push engine: `ingest` takes a fixed list of frames, and none of
+    /// these is on it. Nothing is folded in, kept or planned.
+    #[test]
+    fn the_push_engine_never_ingests_slack_or_fred_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        let frames: Vec<ServerMsg> = [
+            serde_json::json!({
+                "type": "slack_state",
+                "status": {"source": "slack", "state": "checked", "has_data": true},
+                "mark_read_available": true,
+                "conversations": [{"id": "C1", "kind": "public", "name": "n",
+                                   "unread": 1, "mentions": 1, "section": "unread"}]
+            }),
+            serde_json::json!({
+                "type": "slack_conversation", "request_id": "r", "conversation": "C1",
+                "messages": [{"ts": "1.000001", "user_name": "u",
+                              "at": "2030-01-01T00:00:01Z",
+                              "segments": [{"t": "text", "text": "x"}]}],
+                "has_more": false
+            }),
+        ]
+        .into_iter()
+        .map(|v| serde_json::from_value(v).expect("a frame"))
+        .collect();
+        let mut frames = frames;
+        frames.push(ServerMsg::FredState {
+            mailbox: Default::default(),
+            calendar: Default::default(),
+            needs_you: Some(crate::data::fred_needs_you::NeedsYouSnapshot {
+                rows: vec![crate::data::fred_needs_you::NeedsYouRow {
+                    id: "slack:C1:1".into(),
+                    source: crate::data::fred_needs_you::FredSourceKind::Slack,
+                    kind: crate::data::fred_needs_you::NeedsYouKind::SlackDm,
+                    title: "t".into(),
+                    from: None,
+                    at: None,
+                    account: None,
+                    web_link: None,
+                    join_url: None,
+                    dimmed: false,
+                }],
+                count: 1,
+                ..Default::default()
+            }),
+            sources: Vec::new(),
+        });
+        for frame in frames {
+            let what = format!("{:?}", std::mem::discriminant(&frame));
+            assert!(!engine.ingest(frame, Utc::now()), "{what} was ingested");
+        }
+        let st = engine.state.lock().unwrap();
+        assert!(st.decisions.is_empty());
+        assert!(st.texts.is_empty());
+    }
+
     #[test]
     fn a_resolved_decision_loses_its_text_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = pc("http://127.0.0.1:9", dir.path());
-        let engine =
-            PushEngine::new(Arc::new(move || cfg.clone()), "local".into(), None).expect("engine");
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
         engine.ingest(decision_frame("r1"), Utc::now());
         assert_eq!(engine.state.lock().unwrap().texts.len(), 1);
         engine.ingest(
@@ -1599,6 +2187,7 @@ mod tests {
                 resolution: crate::ipc::protocol::DecisionResolution::Answered,
                 choice_id: None,
                 host: None,
+                by_device: None,
             },
             Utc::now(),
         );
@@ -1608,7 +2197,7 @@ mod tests {
     #[tokio::test]
     async fn the_config_is_never_read_while_the_state_lock_is_held() {
         let dir = tempfile::tempdir().unwrap();
-        let base = pc("http://127.0.0.1:9", dir.path());
+        let base = pc(dir.path());
         let engine_cell: Arc<OnceLock<std::sync::Weak<PushEngine>>> = Arc::new(OnceLock::new());
         let held = Arc::new(AtomicBool::new(false));
         let reads = Arc::new(AtomicUsize::new(0));
@@ -1629,7 +2218,7 @@ mod tests {
                 base.clone()
             })
         };
-        let engine = PushEngine::new(source, "local".into(), None).expect("an enabled engine");
+        let engine = test_engine(source).expect("an enabled engine");
         engine_cell.set(Arc::downgrade(&engine)).unwrap();
 
         engine.step_at(Utc::now()).await;
@@ -1645,7 +2234,7 @@ mod tests {
     #[test]
     fn a_config_that_stops_parsing_keeps_the_last_good_table_and_a_fixed_one_is_picked_up() {
         let dir = tempfile::tempdir().unwrap();
-        let startup = pc("http://relay.example", dir.path());
+        let startup = pc(dir.path());
         let answers: Arc<Mutex<Vec<anyhow::Result<Option<PushConfig>>>>> =
             Arc::new(Mutex::new(vec![
                 Err(anyhow::anyhow!("expected `=` at line 3")),
@@ -1680,14 +2269,10 @@ mod tests {
         let loads = Arc::new(AtomicUsize::new(0));
         let source = {
             let loads = Arc::clone(&loads);
-            config_reloading(
-                pc("http://relay.example", dir.path()),
-                Duration::from_secs(3600),
-                move || {
-                    loads.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                },
-            )
+            config_reloading(pc(dir.path()), Duration::from_secs(3600), move || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
         };
         for _ in 0..5 {
             source();

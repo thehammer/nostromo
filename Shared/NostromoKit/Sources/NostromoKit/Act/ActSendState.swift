@@ -47,7 +47,7 @@ public enum NotSentReason: Equatable {
         case .imageTooLarge:               self = .imageTooLarge
         case .imageUnreadable:             self = .imageUnreadable
         case .sessionEnded, .notAnswerable, .malformed, .unknown, nil,
-             .approvalsOff, .requestChanged, .timedOut, .denyOnly, .notPending:
+             .approvalsOff, .requestChanged, .timedOut, .denyOnly, .notPending, .decisionsOff:
             self = .couldNotDeliver
         }
     }

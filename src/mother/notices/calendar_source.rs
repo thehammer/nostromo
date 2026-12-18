@@ -67,6 +67,13 @@ pub const FRESH_READ_MS: i64 = 150_000;
 pub const ANNOUNCED_MAX: usize = 512;
 /// At most this many series are watched (and read) per account.
 pub const MAX_WATCHED_SERIES: usize = 32;
+/// The series read looks back this many days from the read.
+pub const SERIES_LOOK_BACK_DAYS: i64 = 31;
+/// The series read looks ahead this many days: far enough that a daily, weekly,
+/// biweekly, four-weekly or monthly series always shows its next occurrence
+/// (the quiet warning reads it; a series sparser than monthly may warn between
+/// occurrences).
+pub const SERIES_LOOK_AHEAD_DAYS: i64 = 35;
 /// An announced entry whose start is further in the past than this is pruned.
 pub const ANNOUNCED_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -170,6 +177,26 @@ pub struct CalendarRead {
     /// How many items of the read were left out because they could not be
     /// understood. 0: the read is complete.
     pub skipped: usize,
+}
+
+/// What one complete series read showed about one series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesActivity {
+    /// A fresh, complete read: instances in the last [`SERIES_LOOK_BACK_DAYS`]
+    /// days (`past`, cancelled or not) and those ahead the source would
+    /// announce (`ahead`: not cancelled, declined or all-day).
+    Known { past: usize, ahead: usize },
+    /// Graph said the id names no event (deleted, or mistyped).
+    NotFound,
+}
+
+/// What the series read of one pass showed, per raw series id. A series that
+/// could not be read completely (incomplete, failing, throttled, over the
+/// limit) is absent: no answer. In-process only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesActivityRead {
+    pub account: String,
+    pub series: BTreeMap<String, SeriesActivity>,
 }
 
 /// What a read took back: subjects of announced, not yet started instances.

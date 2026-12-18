@@ -1,0 +1,9 @@
+// The one place the app's version lives. The project level reads it, so the app, the notification
+// extension and the test bundle all get the same MARKETING_VERSION (App Store validation rejects an
+// extension whose version differs from its host). Do not set either key in a target.
+//
+// CURRENT_PROJECT_VERSION is the development default only. A TestFlight build gets its number from
+// scripts/testflight.sh (the commit count on main), passed as a build-setting override for every
+// target at archive time; it must increase on every upload, so a changing number is never committed.
+MARKETING_VERSION = 0.1
+CURRENT_PROJECT_VERSION = 1

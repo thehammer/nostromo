@@ -1,0 +1,13 @@
+{
+  "type": "env_tunnel_list",
+  "tunnels": [
+    {
+      "tunnel_id": "staging-portal-read",
+      "class": "staging",
+      "access": "read",
+      "host_class": "portal database",
+      "port": 33101,
+      "expires_at": "2026-12-16T16:00:00Z"
+    }
+  ]
+}

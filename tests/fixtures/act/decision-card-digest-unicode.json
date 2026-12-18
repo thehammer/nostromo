@@ -1,0 +1,19 @@
+{
+  "bytes_b64": "bm9zdHJvbW8tZGVjaXNpb24tY2FyZC8xCjdiMmY1ZjNlLTNhNTgtNGMxZS05ZTUzLTBmNmMxZDJhOWIxMQoxNzMzNDAwOTAwMDAwCjE2OkTDqXBsb3llciA_IPCfmoAKMTg65pel5pys6Kqe44Gu6Kqs5piOCjIKMzpvdWkJNzpPdWkg4pyFCTI6w6kKMzpub24JMzpOb24JMDoK",
+  "choices": [
+    {
+      "detail": "é",
+      "id": "oui",
+      "label": "Oui ✅"
+    },
+    {
+      "id": "non",
+      "label": "Non"
+    }
+  ],
+  "deadline_ms": 1733400900000,
+  "detail": "日本語の説明",
+  "digest": "cGGXCqpBvEVfX7NTkrYbk5alf8DnT0HyMLNQTqCtlUs",
+  "prompt": "Déployer ? 🚀",
+  "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11"
+}

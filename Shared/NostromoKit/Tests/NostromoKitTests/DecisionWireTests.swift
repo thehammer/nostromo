@@ -50,7 +50,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionRequest(tag, requestId, prompt, detail, choices, contextPaneId) = msg else {
+        guard case let .decisionRequest(tag, requestId, prompt, detail, choices, contextPaneId, _, _, _) = msg else {
             XCTFail("expected .decisionRequest, got \(msg)")
             return
         }
@@ -80,7 +80,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionRequest(_, _, _, detail, choices, contextPaneId) = msg else {
+        guard case let .decisionRequest(_, _, _, detail, choices, contextPaneId, _, _, _) = msg else {
             XCTFail("expected .decisionRequest, got \(msg)")
             return
         }
@@ -101,7 +101,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionResolved(tag, requestId, resolution, choiceId) = msg else {
+        guard case let .decisionResolved(tag, requestId, resolution, choiceId, _) = msg else {
             XCTFail("expected .decisionResolved, got \(msg)")
             return
         }
@@ -123,7 +123,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionResolved(_, _, resolution, choiceId) = msg else {
+        guard case let .decisionResolved(_, _, resolution, choiceId, _) = msg else {
             XCTFail("expected .decisionResolved, got \(msg)")
             return
         }
@@ -140,7 +140,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionResolved(_, _, resolution, choiceId) = msg else {
+        guard case let .decisionResolved(_, _, resolution, choiceId, _) = msg else {
             XCTFail("expected .decisionResolved, got \(msg)")
             return
         }
@@ -157,7 +157,7 @@ final class DecisionWireTests: XCTestCase {
         ]
         let msg = ServerMsg.decode(from: try jsonData(json))
 
-        guard case let .decisionResolved(_, _, resolution, choiceId) = msg else {
+        guard case let .decisionResolved(_, _, resolution, choiceId, _) = msg else {
             XCTFail("expected .decisionResolved, got \(msg)")
             return
         }

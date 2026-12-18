@@ -75,6 +75,10 @@ struct DynamicFocusView: View {
     /// survives a tab switch or rotation without disappearing underneath
     /// the operator.
     @State private var showActivitySheet = false
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.appCoverUp) private var appCoverUp
+    /// Tells the store when this focus's conversation end is on screen (the new-content marker clears then).
+    @State private var seen = SessionSeenReporter()
 
     /// THE width read — the only one in the app (D1). Read here, mapped once
     /// through `WidthClass`, and passed downward as a value; never re-read
@@ -110,6 +114,14 @@ struct DynamicFocusView: View {
                 regionContent(node: node, layout: layout)
             }
         }
+        .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
+                                                  coverUp: appCoverUp || showActivitySheet,
+                                                  contentLive: store.connected && replIsShown(plan)),
+                  initial: true) { _, inputs in
+            seen.follow(store.sessionActivity, key: SessionKey(host: "", tag: tag))
+            seen.inputs = inputs
+        }
+        .onDisappear { seen.stop() }
         // Per-focus PR under review (W8) — a fixed-height top bar, present
         // for every layout kind (single pane, tabbed strip, or regular-width
         // regions) rather than threaded through each branch individually, so
@@ -133,6 +145,20 @@ struct DynamicFocusView: View {
         // region layout. Nothing else may read it — the L2 policy suite
         // holds an explicit allowlist.
         .environment(\.nostromoWidthClass, width)
+    }
+
+    /// Whether the repl surface (the transcript) is what the operator is looking at. A regular-width
+    /// split is conservative: a hidden repl surface may still report geometry there, so it is not.
+    private func replIsShown(_ plan: LayoutPlan) -> Bool {
+        switch plan {
+        case .singleRegion(let entries):
+            if entries.count <= 1 { return true }
+            let region = store.focusRegionStates[tag] ?? FocusRegionState()
+            return region.frontmostPane(for: Self.regionPath, available: entries.map(\.paneId),
+                                        fallback: "repl") == "repl"
+        case .regions:
+            return false
+        }
     }
 
     // MARK: - Regular width: real regions (W6)
@@ -280,6 +306,7 @@ struct DynamicFocusView: View {
             restoreScroll: { range in
                 store.scrollRestore(tag: tag, paneId: "repl", visibleRange: range)
             },
+            onEndVisible: { seen.endOnScreen = $0 },
             bottomAccessory: { activityTicker }
         )
     }

@@ -57,6 +57,9 @@ pub struct ShellParse {
     /// unquoted delimiter and a body with `$(` or a backtick: the shell runs
     /// that text, and the tokenizer does not parse it.
     pub expanding_heredoc: bool,
+    /// A bare `(` anywhere in the input (nested text and payloads too): a
+    /// subshell, a `name()` function definition, an extglob. Not `$(`, `<(` or `>(`.
+    pub subshell: bool,
     /// Steps the parse took (never more than [`work_limit`] of the input, plus one
     /// step's overrun).
     pub work: usize,
@@ -73,6 +76,13 @@ pub struct SimpleCommand {
     /// 0 for the input itself; +1 for each enclosing `-c` / `eval` payload or
     /// here-doc fed to a shell.
     pub depth: u32,
+    /// `$( )` / backtick / parenthesis nesting inside its input (0 at the top level).
+    pub nest: u32,
+    /// The targets of its output redirections that write a file (`>`, `>>`, `>|`,
+    /// `<>`, `&>`, `&>>`, `>&file`), not the descriptor copies (`2>&1`).
+    pub file_writes: Vec<Word>,
+    /// The operands of its here-strings (`<<< word`).
+    pub herestrings: Vec<Word>,
 }
 
 impl SimpleCommand {
@@ -93,6 +103,10 @@ pub struct Word {
     /// True if the word contains an expansion the tokenizer can't evaluate
     /// (`$VAR`, `${…}`, `$( )`, backticks, `$(( ))`) outside single quotes.
     pub dynamic: bool,
+    /// True if an expansion sits outside double quotes (`$x`, `$(…)`, a backtick):
+    /// the shell splits its result into words, so it can supply several. Always
+    /// true for a process substitution.
+    pub split: bool,
     /// [`Word::text`] with each unexpanded expansion (`$VAR`, `${…}`, `$( )`,
     /// backticks, `$(( ))`) replaced by [`WILDCARD`], so a quote boundary
     /// survives (`"ecs_"$U"connect"` is `ecs_␀connect`, not `ecs_$Uconnect`).
@@ -138,6 +152,9 @@ pub struct HereDoc {
     pub quoted: bool,
     /// `<<-`: leading tabs are stripped.
     pub strip_tabs: bool,
+    /// Index in [`ShellParse::commands`] of the command it feeds; `None` when no
+    /// command word came with it (`<<EOF` alone).
+    pub command: Option<usize>,
 }
 
 /// Tokenize `cmd`.
@@ -237,8 +254,8 @@ struct PendingHereDoc {
     strip_tabs: bool,
     /// The command it feeds is a shell reading a script from stdin.
     feeds_shell: bool,
-    /// Index in `ShellParse::commands` of the command it feeds (meaningful
-    /// only when `feeds_shell`); its span is reported for the body's commands.
+    /// Index in `ShellParse::commands` of the command it feeds (`usize::MAX`
+    /// when there is none); its span is reported for the body's commands.
     owner: usize,
 }
 
@@ -249,7 +266,9 @@ struct Builder {
     end: usize,
     /// Indexes into `Parser::pending` of here-docs this command opened.
     heredocs: Vec<usize>,
-    herestrings: Vec<String>,
+    herestrings: Vec<Word>,
+    /// Targets of the redirections that write a file.
+    file_writes: Vec<Word>,
     /// Every word so far is a keyword that may precede a command (`then`, `{`, …).
     keywords_only: bool,
 }
@@ -262,6 +281,7 @@ impl Default for Builder {
             end: 0,
             heredocs: Vec::new(),
             herestrings: Vec::new(),
+            file_writes: Vec::new(),
             keywords_only: true,
         }
     }
@@ -412,7 +432,7 @@ impl<'a> Parser<'a> {
                     let start = self.pos;
                     self.pos += if self.peek_at(2) == Some(b'>') { 3 } else { 2 };
                     cmd.touch(&(start..self.pos));
-                    self.redirect_target(&mut cmd)?;
+                    self.redirect_target(&mut cmd, true)?;
                 }
                 b'&' => {
                     self.finish(&mut cmd);
@@ -428,6 +448,7 @@ impl<'a> Parser<'a> {
                     self.sep(SepKind::Pipe, len);
                 }
                 b'(' => {
+                    self.out.subshell = true;
                     if !cmd.words.is_empty() && self.peek_at(1) == Some(b')') {
                         // `name()`: a function definition; its body follows.
                         self.pos += 2;
@@ -506,6 +527,7 @@ impl<'a> Parser<'a> {
                 text,
                 span,
                 dynamic: true,
+                split: true,
             });
             return Ok(());
         }
@@ -513,7 +535,7 @@ impl<'a> Parser<'a> {
             self.pos += 3;
             cmd.touch(&(start..self.pos));
             if let Some(word) = self.optional_word(cmd)? {
-                cmd.herestrings.push(word.text);
+                cmd.herestrings.push(word);
             }
             return Ok(());
         }
@@ -534,7 +556,7 @@ impl<'a> Parser<'a> {
                 quoted,
                 strip_tabs,
                 feeds_shell: false,
-                owner: 0,
+                owner: usize::MAX,
             });
             return Ok(());
         }
@@ -557,12 +579,18 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
-        self.redirect_target(cmd)
+        let write = self.b[start] == b'>' || self.b[start..self.pos] == *b"<>";
+        self.redirect_target(cmd, write)
     }
 
-    /// The word after a redirection operator: parsed (it may hold `$( )`) and dropped.
-    fn redirect_target(&mut self, cmd: &mut Builder) -> Step<()> {
-        self.optional_word(cmd)?;
+    /// The word after a redirection operator: parsed (it may hold `$( )`) and
+    /// dropped, but kept in [`SimpleCommand::file_writes`] when it names a file written.
+    fn redirect_target(&mut self, cmd: &mut Builder, write: bool) -> Step<()> {
+        if let Some(word) = self.optional_word(cmd)? {
+            if write {
+                cmd.file_writes.push(word);
+            }
+        }
         Ok(())
     }
 
@@ -571,9 +599,10 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let mut text: Vec<u8> = Vec::new();
         let mut dynamic = false;
+        let mut split = false;
         // A nested word (inside `$( )`) must not see this word's ranges.
         let outer_wild = std::mem::take(&mut self.wild);
-        let word = self.read_word_parts(&mut text, &mut dynamic);
+        let word = self.read_word_parts(&mut text, &mut dynamic, &mut split);
         let wild = std::mem::replace(&mut self.wild, outer_wild);
         word?;
         let pattern = pattern_of(&text, &wild);
@@ -581,11 +610,17 @@ impl<'a> Parser<'a> {
             text: String::from_utf8_lossy(&text).into_owned(),
             span: start..self.pos,
             dynamic,
+            split,
             pattern,
         })
     }
 
-    fn read_word_parts(&mut self, text: &mut Vec<u8>, dynamic: &mut bool) -> Step<()> {
+    fn read_word_parts(
+        &mut self,
+        text: &mut Vec<u8>,
+        dynamic: &mut bool,
+        split: &mut bool,
+    ) -> Step<()> {
         while let Some(c) = self.peek() {
             self.tick()?;
             match c {
@@ -620,7 +655,11 @@ impl<'a> Parser<'a> {
                     self.pos += 2;
                     *dynamic |= self.read_double_quoted(text)?;
                 }
-                b'$' | b'`' => *dynamic |= self.read_dollar_or_backtick(text)?,
+                b'$' | b'`' => {
+                    let expands = self.read_dollar_or_backtick(text)?;
+                    *dynamic |= expands;
+                    *split |= expands;
+                }
                 _ => self.copy_char(text),
             }
         }
@@ -735,6 +774,7 @@ impl<'a> Parser<'a> {
         };
         let ok = sub.parse_list(false).is_ok();
         self.out.expanding_heredoc |= sub.out.expanding_heredoc;
+        self.out.subshell |= sub.out.subshell;
         // Map spans back onto this input when the text was copied verbatim.
         let close = self.pos;
         let shift = move |r: &Range<usize>| {
@@ -955,6 +995,7 @@ impl<'a> Parser<'a> {
                     delimiter: hd.delimiter,
                     quoted: hd.quoted,
                     strip_tabs: hd.strip_tabs,
+                    command: (hd.owner != usize::MAX).then_some(hd.owner),
                 });
             }
         }
@@ -981,16 +1022,21 @@ impl<'a> Parser<'a> {
             words: cmd.words,
             span: span.clone(),
             depth: self.depth,
+            nest: self.nest,
+            file_writes: cmd.file_writes,
+            herestrings: cmd.herestrings.clone(),
         });
+        for &i in &cmd.heredocs {
+            self.pending[i].owner = index;
+        }
         match payloads {
             Payload::Text(text, at) => self.payload(&text, at),
             Payload::Stdin => {
-                for i in cmd.heredocs {
+                for &i in &cmd.heredocs {
                     self.pending[i].feeds_shell = true;
-                    self.pending[i].owner = index;
                 }
-                for text in cmd.herestrings {
-                    self.payload(&text, span.clone());
+                for word in &cmd.herestrings {
+                    self.payload(&word.text, span.clone());
                 }
             }
             Payload::None => {}
@@ -1011,6 +1057,7 @@ impl<'a> Parser<'a> {
         let sub = parse_at_depth(text, self.depth + 1, self.work);
         self.out.unparsed |= sub.unparsed;
         self.out.expanding_heredoc |= sub.expanding_heredoc;
+        self.out.subshell |= sub.subshell;
         self.out
             .commands
             .extend(sub.commands.into_iter().map(|c| SimpleCommand {
@@ -1133,6 +1180,22 @@ fn command_payloads(words: &[Word]) -> Payload {
         (false, None) => Payload::Stdin,
         _ => Payload::None,
     }
+}
+
+/// The scripts a command takes as text: the payload of `sh -c <text>` or
+/// `eval <text>`, and the here-strings fed to a shell reading its script from
+/// stdin. (A here-doc's body is in [`ShellParse::heredocs`].)
+pub(crate) fn script_texts(words: &[Word], herestrings: &[Word]) -> Vec<String> {
+    match command_payloads(words) {
+        Payload::Text(text, _) => vec![text],
+        Payload::Stdin => herestrings.iter().map(|w| w.text.clone()).collect(),
+        Payload::None => Vec::new(),
+    }
+}
+
+/// Does the command read a script from stdin (`sh`, `bash -s`, …)?
+pub(crate) fn reads_script_from_stdin(words: &[Word]) -> bool {
+    matches!(command_payloads(words), Payload::Stdin)
 }
 
 pub(crate) fn is_assignment(w: &str) -> bool {

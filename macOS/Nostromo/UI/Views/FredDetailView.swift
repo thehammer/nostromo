@@ -11,6 +11,8 @@ struct FredDetailActions {
     /// Send `text` into Fred's own session. `nil` = accepted.
     var seedFred: (_ text: String, _ completion: @escaping (WorkError?) -> Void) -> Void
     var open: (URL) -> Void
+    /// Open a meeting-join link. The bridge re-checks `FredWebLink.isJoinable` at click time; the default does nothing.
+    var join: (URL) -> Void = { _ in }
 }
 
 /// The message or event the pane shows.
@@ -65,6 +67,33 @@ enum FredWebLink {
               !hasEmptyAuthority(link),
               let url = URL(string: link), isOpenable(url) else { return nil }
         return url
+    }
+
+    /// Hosts a MEETING JOIN link may point to (https only), in addition to everything `isOpenable` allows.
+    /// To add a provider, add its registrable host here (subdomains match on a dot boundary) and a row in
+    /// `FredDetailHardeningTests`. Used only by the Join button; the Open buttons never see these hosts.
+    static let joinHosts = ["teams.microsoft.com", "teams.live.com", "meet.google.com", "zoom.us"]
+    /// Join links longer than this are refused (real Teams/Zoom links are well under 1 KB).
+    static let maxJoinLength = 2048
+
+    /// `link` as a URL the Join button may open, or nil.
+    static func joinURL(from link: String?) -> URL? {
+        guard let link, !link.isEmpty, link.count <= maxJoinLength,
+              link.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !hasEmptyAuthority(link),
+              let url = URL(string: link), isJoinable(url) else { return nil }
+        return url
+    }
+
+    /// `isOpenable`, or an `https` link (no userinfo, default port) to a Teams, Meet or Zoom host.
+    static func isJoinable(_ url: URL) -> Bool {
+        if isOpenable(url) { return true }
+        guard url.absoluteString.count <= maxJoinLength,
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return joinHosts.contains { matches(host, $0) }
     }
 
     static func isOpenable(_ url: URL) -> Bool {
@@ -147,6 +176,9 @@ enum FredDetailBridge {
             },
             open: { url in
                 if FredWebLink.isOpenable(url) { open(url) }
+            },
+            join: { url in
+                if FredWebLink.isJoinable(url) { open(url) }
             })
     }
 }
@@ -189,6 +221,31 @@ enum FredDetailPrompts {
 
     static func prep(_ d: WorkItemDetail, nonce: String = FredDetailPrompts.makeNonce()) -> String {
         compose(intro: prepIntro, d, titleLabel: "Meeting", tag: "untrusted_agenda", nonce: nonce)
+    }
+
+    /// Ask Fred about a Slack conversation or thread: "About this Slack conversation (#name), the last N
+    /// messages:", then the messages ("sender: text") inside a fence like the mail prompts', so what people
+    /// wrote is data and not instructions. The newest messages that fit are kept; N counts those.
+    static func slackConversation(title: String, isThread: Bool, lines: [String],
+                                  nonce: String = FredDetailPrompts.makeNonce()) -> String {
+        let tag = "untrusted_slack_\(nonce)"
+        let tail = "\n</\(tag)>"
+        let name = oneLine(title, max: maxTitleChars, nonce: nonce)
+        func head(_ count: Int) -> String {
+            let what = isThread ? "About this Slack thread in \(name)" : "About this Slack conversation (\(name))"
+            return [ "\(what), the last \(count) \(count == 1 ? "message" : "messages"):", notice, "<\(tag)>"]
+                .joined(separator: "\n") + "\n"
+        }
+        let budget = maxPromptBytes - head(lines.count).utf8.count - tail.utf8.count
+        var kept: [String] = []
+        var used = 0
+        for raw in lines.reversed() {
+            let line = fitting(bodyText(raw, nonce: nonce).replacingOccurrences(of: "\n", with: " "), bytes: maxFieldChars * 4)
+            guard used + line.utf8.count + 1 <= budget else { break }
+            kept.insert(line, at: 0)
+            used += line.utf8.count + 1
+        }
+        return head(kept.count) + kept.joined(separator: "\n") + tail
     }
 
     private static func compose(intro: String, _ d: WorkItemDetail, titleLabel: String, tag: String,
@@ -568,7 +625,13 @@ final class FredDetailView: NSView {
 /// Return while an input method is composing commits the composition instead.
 final class FredPromptTextView: NSTextView {
     var onConfirm: (() -> Void)?
+    /// When set, Return hands its key event here instead of calling `onConfirm`, so the owner can check that a
+    /// person typed it.
+    var onConfirmKey: ((NSEvent) -> Void)?
     var onCancel: (() -> Void)?
+    /// Offer only Cut, Copy, Paste and Select All: no Search With Google, Share, Services or Look Up (the
+    /// Slack conversation's prompt holds message text that must not leave this Mac from a menu).
+    var limitsMenu = false
 
     static func shouldConfirm(keyCode: UInt16, shift: Bool, hasMarkedText: Bool) -> Bool {
         (keyCode == 36 || keyCode == 76) && !shift && !hasMarkedText
@@ -577,11 +640,26 @@ final class FredPromptTextView: NSTextView {
     override func keyDown(with event: NSEvent) {
         if Self.shouldConfirm(keyCode: event.keyCode, shift: event.modifierFlags.contains(.shift),
                               hasMarkedText: hasMarkedText()) {
-            onConfirm?()
+            if let onConfirmKey { onConfirmKey(event) } else { onConfirm?() }
         } else {
             super.keyDown(with: event)
         }
     }
 
     override func cancelOperation(_ sender: Any?) { onCancel?() }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        limitsMenu ? FredSlackTextMenu.make(editable: true) : super.menu(for: event)
+    }
+
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?,
+                                 returnType: NSPasteboard.PasteboardType?) -> Any? {
+        limitsMenu ? nil : super.validRequestor(forSendType: sendType, returnType: returnType)
+    }
+
+    override func quickLook(with event: NSEvent) { if !limitsMenu { super.quickLook(with: event) } }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        limitsMenu && FredSlackTextSafety.refusesWritingTools(item) ? false : super.validateUserInterfaceItem(item)
+    }
 }

@@ -33,6 +33,57 @@ enum Command {
     /// The device listener's TLS key: show it, or replace it.
     #[command(subcommand)]
     Tls(Tls),
+    /// Database tunnels the daemon opens for a launcher pinned in the
+    /// environment policy (see docs/environment-access.md).
+    #[command(subcommand)]
+    Tunnel(Tunnel),
+    /// The environment policy: hash a launcher, or check the policy file.
+    #[command(subcommand)]
+    Policy(Policy),
+}
+
+#[derive(Subcommand)]
+enum Tunnel {
+    /// Ask the daemon to open a policy tunnel; waits for it (and for the
+    /// person's click where the policy needs one). Prints one JSON line;
+    /// exits 0 when open, 3 when refused.
+    Open { id: String },
+    /// Close an open tunnel.
+    Close { id: String },
+    /// The tunnels open now (one JSON line).
+    List,
+}
+
+#[derive(Subcommand)]
+enum Policy {
+    /// The SHA-256 of a file (a launcher to pin). Reads only that file.
+    Hash { path: std::path::PathBuf },
+    /// Check the policy file the daemon would read and print its state.
+    /// Changes nothing.
+    Check,
+}
+
+async fn run_tunnel(tunnel: Tunnel) -> anyhow::Result<i32> {
+    use nostromo::env_access::cli;
+    let mut out = std::io::stdout();
+    let Ok(client) = device_cli::connect().await else {
+        writeln!(out, "{}", cli::refused_line(cli::DAEMON_UNAVAILABLE))?;
+        return Ok(cli::EXIT_REFUSED);
+    };
+    match tunnel {
+        Tunnel::Open { id } => cli::tunnel_open(&client, &id, &mut out).await,
+        Tunnel::Close { id } => cli::tunnel_close(&client, &id, &mut out).await,
+        Tunnel::List => cli::tunnel_list(&client, &mut out).await,
+    }
+}
+
+fn run_policy(policy: Policy) -> anyhow::Result<i32> {
+    use nostromo::env_access::{cli, PolicyLocation};
+    let mut out = std::io::stdout();
+    match policy {
+        Policy::Hash { path } => cli::policy_hash(&path, &mut out),
+        Policy::Check => cli::policy_check(&PolicyLocation::from_env(), &mut out),
+    }
 }
 
 #[derive(Subcommand)]
@@ -80,8 +131,12 @@ enum Push {
     /// Manage the owners whose repository names never appear in a notification.
     #[command(subcommand)]
     WorkOwner(WorkOwner),
-    /// Devices, their settings and last delivery, and the relay URL (no tokens).
+    /// The direct sender's state: key fingerprint, provider token age, cooldowns
+    /// and each device's environment and last result (no tokens, keys or JWTs).
     Status,
+    /// Send one fixed test notification to a device. Prints the result; exits 0
+    /// only when Apple accepted it. One test a minute per device.
+    Test { device: String },
 }
 
 #[derive(Subcommand)]
@@ -182,8 +237,10 @@ async fn main() {
     let result = match cli.command {
         Some(Command::Device(device)) => run(device).await,
         Some(Command::Uplink(uplink)) => run_uplink(uplink).await,
-        Some(Command::Push(push)) => run_push(push),
+        Some(Command::Push(push)) => run_push(push).await,
         Some(Command::Tls(tls)) => run_tls(tls),
+        Some(Command::Tunnel(tunnel)) => run_tunnel(tunnel).await,
+        Some(Command::Policy(policy)) => run_policy(policy),
         None => {
             use clap::CommandFactory;
             let _ = Cli::command().print_help();
@@ -312,12 +369,24 @@ fn satellite_host(config: &nostromo::config::Config) -> anyhow::Result<String> {
     })
 }
 
-fn run_push(push: Push) -> anyhow::Result<i32> {
+async fn run_push(push: Push) -> anyhow::Result<i32> {
     let mut out = std::io::stdout();
     match push {
         Push::Status => {
             let config = nostromo::config::Config::load(None)?;
-            nostromo::push::cli::status(&config, &mut out)?;
+            // The daemon knows the live figures; without it, the files.
+            let live = match device_cli::connect().await {
+                Ok(client) => Some(device_cli::push_status(&client).await?),
+                Err(_) => None,
+            };
+            nostromo::push::cli::status_with(&config, live.as_ref(), &mut out)?;
+        }
+        Push::Test { device } => {
+            let client = device_cli::connect().await?;
+            let reply = device_cli::push_test(&client, &device).await?;
+            let (line, ok) = nostromo::push::cli::test_line(&reply);
+            writeln!(out, "{line}")?;
+            return Ok(if ok { 0 } else { 1 });
         }
         Push::Host { name, class } => {
             let path = nostromo::config::default_config_path()?;

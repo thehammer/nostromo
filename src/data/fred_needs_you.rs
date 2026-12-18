@@ -17,7 +17,8 @@
 //! * **R4 count**: the rows, plus the unread mail beyond the snapshot's item
 //!   window, so the badge equals the real number.
 //! * **R5 order**: `meeting_soon` (soonest first), `vip_mail` (newest first),
-//!   `invite` (soonest first), `unread_mail` (newest first).
+//!   `slack_mention` and `slack_dm` (newest first, together), `slack_thread`
+//!   (newest first), `invite` (soonest first), `unread_mail` (newest first).
 //! * **R6 states**: one of eight words per source, from its snapshot's state
 //!   and the wake flag.
 //! * **R7 summary**: `clear` only when there are no rows and every source was
@@ -114,6 +115,23 @@ impl FredSourceState {
     }
 }
 
+/// Why a source is in its state, when the state alone does not say (a closed
+/// list; `Unknown` is a newer sender's word).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FredStateReason {
+    SignInEnded,
+    KeychainDenied,
+    SocketModeOff,
+    AppTokenInvalid,
+    /// Slack is held by another Mac (named from this host's own config).
+    Elsewhere,
+    /// This host cannot hold the source (no Keychain).
+    Unsupported,
+    #[serde(other)]
+    Unknown,
+}
+
 /// One source's state in the closed vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FredSourceStatus {
@@ -132,6 +150,9 @@ pub struct FredSourceStatus {
     /// Rows from a past success are present.
     #[serde(default)]
     pub has_data: bool,
+    /// Why, for the states that need a word (Slack's; absent for mail and calendar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FredStateReason>,
 }
 
 /// What a row asks of the operator. `Unknown` is a newer sender's kind.
@@ -142,12 +163,19 @@ pub enum NeedsYouKind {
     Invite,
     UnreadMail,
     VipMail,
+    /// A direct or group message with unread messages.
+    SlackDm,
+    /// A channel message that mentions the operator (or one of his groups).
+    SlackMention,
+    /// A reply, not his, in a thread he is in.
+    SlackThread,
     #[serde(other)]
     Unknown,
 }
 
-/// One row of the list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One row of the list. `Debug` prints the source and kind only: a row carries
+/// a subject or message text and a sender's name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeedsYouRow {
     /// Stable: `mail:<item id>`, `invite:<event id>`, `meeting:<event id>`.
     pub id: String,
@@ -171,6 +199,16 @@ pub struct NeedsYouRow {
     /// The row's data is old: its source (or its account) is not current.
     #[serde(default)]
     pub dimmed: bool,
+}
+
+impl std::fmt::Debug for NeedsYouRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeedsYouRow")
+            .field("source", &self.source)
+            .field("kind", &self.kind)
+            .field("dimmed", &self.dimmed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Whether anything needs the operator.
@@ -209,6 +247,28 @@ pub struct SourceInputs<'a> {
     pub mailbox: Option<&'a MailboxSnapshot>,
     pub calendar: Option<&'a CalendarSnapshot>,
 }
+
+/// What the Slack source hands in: its state and its rows (already built by the
+/// Slack rules; this module only orders and dims them).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SlackInput {
+    pub status: FredSourceStatus,
+    pub rows: Vec<NeedsYouRow>,
+}
+
+/// `Debug` shows the status and the row count: row titles are message text.
+impl std::fmt::Debug for SlackInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackInput")
+            .field("status", &self.status)
+            .field("rows", &self.rows.len())
+            .finish()
+    }
+}
+
+/// How old Slack's last good tick may be before "nothing needs you" can no
+/// longer be said (a few polls of the slowest mode).
+pub const SLACK_FRESH_WINDOW_MINUTES: i64 = 5;
 
 /// Sources that were woken (the machine slept) and have not completed a read
 /// since: they report `catching_up`.
@@ -295,6 +355,30 @@ pub fn needs_you_in<Tz: TimeZone>(
     windows: &Freshness,
     tz: &Tz,
 ) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
+    needs_you_in_with_slack(inputs, None, now, waking, windows, tz)
+}
+
+/// [`needs_you`] with Slack's input, when the daemon has one. `None` is exactly
+/// [`needs_you`]: the mail and calendar rules do not change.
+pub fn needs_you_with_slack(
+    inputs: &SourceInputs<'_>,
+    slack: Option<&SlackInput>,
+    now: DateTime<Utc>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
+    needs_you_in_with_slack(inputs, slack, now, waking, windows, &chrono::Local)
+}
+
+/// [`needs_you_in`] with Slack's input.
+pub fn needs_you_in_with_slack<Tz: TimeZone>(
+    inputs: &SourceInputs<'_>,
+    slack: Option<&SlackInput>,
+    now: DateTime<Utc>,
+    waking: &WakeFlags,
+    windows: &Freshness,
+    tz: &Tz,
+) -> (NeedsYouSnapshot, Vec<FredSourceStatus>) {
     let mut ranked: Vec<(Rank, NeedsYouRow)> = Vec::new();
     let mut remainder = 0usize;
     let mut statuses = Vec::new();
@@ -321,6 +405,16 @@ pub fn needs_you_in<Tz: TimeZone>(
     }
     fresh_enough.push(is_fresh(&calendar, now, windows.calendar));
     statuses.push(calendar);
+
+    if let Some(slack) = slack {
+        slack_rows(slack, &mut ranked);
+        fresh_enough.push(is_fresh(
+            &slack.status,
+            now,
+            Duration::minutes(SLACK_FRESH_WINDOW_MINUTES),
+        ));
+        statuses.push(slack.status.clone());
+    }
 
     ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
     let count = ranked.len() + remainder;
@@ -369,6 +463,7 @@ fn source_status(
             retry_at: None,
             failing_accounts: Vec::new(),
             has_data: false,
+            reason: None,
         };
     };
     // A wake does not end a rate-limit pause: the loop is waiting, and says so.
@@ -388,6 +483,7 @@ fn source_status(
             .filter(|_| view.state() == SourceState::RateLimited),
         failing_accounts: failing_accounts(view.accounts()),
         has_data: view.updated_at().is_some(),
+        reason: None,
     }
 }
 
@@ -466,14 +562,41 @@ struct Rank {
 
 const GROUP_MEETING: u8 = 0;
 const GROUP_VIP: u8 = 1;
-const GROUP_INVITE: u8 = 2;
-const GROUP_MAIL: u8 = 3;
+const GROUP_SLACK_MESSAGE: u8 = 2;
+const GROUP_SLACK_THREAD: u8 = 3;
+const GROUP_INVITE: u8 = 4;
+const GROUP_MAIL: u8 = 5;
 
 fn time_key(at: Option<DateTime<Utc>>) -> i64 {
     at.map_or(i64::MAX, |t| t.timestamp())
 }
 
 /// R3 and the R4 remainder. Returns the unread mail beyond the item window.
+/// Slack's rows: mentions and DMs together, then thread replies, each newest
+/// first. Rows of a source whose data is old are dimmed.
+fn slack_rows(slack: &SlackInput, out: &mut Vec<(Rank, NeedsYouRow)>) {
+    let old = matches!(
+        slack.status.state,
+        FredSourceState::Stale | FredSourceState::RateLimited
+    );
+    for row in &slack.rows {
+        let group = match row.kind {
+            NeedsYouKind::SlackThread => GROUP_SLACK_THREAD,
+            _ => GROUP_SLACK_MESSAGE,
+        };
+        let mut row = row.clone();
+        row.dimmed = old;
+        out.push((
+            Rank {
+                group,
+                time: row.at.map_or(i64::MAX, |t| -t.timestamp()),
+                id: row.id.clone(),
+            },
+            row,
+        ));
+    }
+}
+
 fn mail_rows(snap: &MailboxSnapshot, dim: &Dimming, out: &mut Vec<(Rank, NeedsYouRow)>) -> usize {
     let mut unread_in_window = 0usize;
     for (index, item) in snap.items.iter().enumerate().filter(|(_, i)| !i.is_read) {
@@ -875,6 +998,28 @@ mod tests {
     }
 
     // ── R1 meeting_soon ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_rows_debug_names_no_subject_sender_or_link() {
+        let row = NeedsYouRow {
+            id: "slack:CANARY-id".into(),
+            source: FredSourceKind::Slack,
+            kind: NeedsYouKind::SlackDm,
+            title: "CANARY-title".into(),
+            from: Some("CANARY-sender".into()),
+            at: None,
+            account: Some("CANARY-account".into()),
+            web_link: Some("https://example.test/CANARY-link".into()),
+            join_url: Some("https://example.test/CANARY-join".into()),
+            dimmed: false,
+        };
+        let shown = format!("{row:?} {:?}", vec![row.clone()]);
+        assert!(!shown.contains("CANARY"), "{shown}");
+        assert!(
+            shown.contains("Slack") && shown.contains("SlackDm"),
+            "{shown}"
+        );
+    }
 
     #[test]
     fn a_meeting_starting_in_ten_minutes_exactly_is_listed_as_meeting_soon() {

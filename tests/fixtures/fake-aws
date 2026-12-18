@@ -1,5 +1,4 @@
-#!/bin/sh
-"exec" "python3" "-I" "$0" "$@"
+#!/usr/bin/env -S python3 -I
 """A fake `aws` for the terminal pane's ECS tests (and the QA instance, which
 passes NOSTROMO_AWS_CLI through to its daemon). It talks to nothing: Python
 standard library only, no network, no credentials.
@@ -12,10 +11,26 @@ It emulates exactly what the daemon runs:
     aws ecs describe-tasks --profile P --region R --cluster C --tasks ARN... --output json
     aws ecs execute-command --profile P --region R --cluster C --task T
                           --container K --interactive --command SHELLCMD
+    aws ssm start-session --target I --document-name D
+                          --parameters host=H,portNumber=N,localPortNumber=L
+                          --profile P --region R
+
+`ssm start-session` is the sanctioned database port-forward (environment
+access). In `ok` mode it prints what the real CLI prints, listens on
+127.0.0.1:L, accepts and closes connections, and exits 0 on SIGTERM. It ends by
+itself after FAKE_AWS_MAX_SECS (default 120), so a test that failed before it
+cleaned up leaves nothing behind. Modes for it:
+    expired      the SSO error text on stderr, exit 255, never listens
+    hang         never listens, never exits (until a signal)
+    ignore_term  listens, ignores SIGTERM (only SIGKILL ends it)
+    silent       listens but never says it opened the port (as if another
+                 process held it)
+    slow         waits FAKE_AWS_START_DELAY seconds (default 2), then as `ok`
 
 Environment:
     FAKE_AWS_MODE  ok (default) | expired | no_tasks | exec_disabled |
-                   plugin_missing | drop_after_connect | hang | spam
+                   plugin_missing | drop_after_connect | hang | spam |
+                   ignore_term | silent | slow
     FAKE_AWS_LOG   a file; each invocation appends its argv as one JSON line
                    (the whole sys.argv, a JSON list).
     FAKE_AWS_ENV_LOG  optional file; each invocation appends one JSON line with
@@ -28,7 +43,9 @@ Any `sso` subcommand is logged and refused: the daemon must never run one.
 
 import json
 import os
+import re
 import signal
+import socket
 import sys
 import time
 
@@ -86,6 +103,42 @@ def execute_command():
         out("you said: %s\n" % line)
 
 
+def start_session(argv):
+    """`aws ssm start-session`: a local port-forward on localPortNumber."""
+    match = re.search(r"localPortNumber=(\d+)", " ".join(argv))
+    if not match:
+        fail("fake aws: start-session without localPortNumber", 252)
+    port = int(match.group(1))
+    if MODE == "expired":
+        fail(
+            "\nAn error occurred (ExpiredToken) when calling the StartSession operation: "
+            "The SSO session associated with this profile has expired or is otherwise invalid. "
+            "To refresh this SSO session run aws sso login with the corresponding profile.",
+            255,
+        )
+    signal.alarm(int(os.environ.get("FAKE_AWS_MAX_SECS", "120")))
+    if MODE == "hang":
+        signal.pause()
+        sys.exit(1)
+    if MODE == "slow":
+        time.sleep(float(os.environ.get("FAKE_AWS_START_DELAY", "2")))
+    out("\nStarting session with SessionId: fake-0123\n")
+    if MODE != "silent":
+        out("Port %d opened for sessionId fake-0123.\n" % port)
+        out("Waiting for connections...\n")
+    if MODE == "ignore_term":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    listener.listen(16)
+    while True:
+        conn, _ = listener.accept()
+        conn.close()
+
+
 def main(argv):
     append(os.environ.get("FAKE_AWS_LOG"), json.dumps(argv))
     append(
@@ -118,6 +171,8 @@ def main(argv):
         }], "failures": []}))
     elif words[:2] == ["ecs", "execute-command"]:
         execute_command()
+    elif words[:2] == ["ssm", "start-session"]:
+        start_session(argv)
     else:
         fail("fake aws: unsupported command: %s" % " ".join(argv[1:]), 252)
 

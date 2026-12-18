@@ -18,12 +18,15 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::data::fred_needs_you::FredSourceKind;
+use crate::data::slack::source::{RefreshReason, SlackCommand};
 
 /// Fewest seconds between two accepted refresh requests of one source.
 pub const REQUEST_DEBOUNCE: Duration = Duration::from_secs(2);
 
 static STATE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 static DEBOUNCE: Mutex<Option<Debounce>> = Mutex::new(None);
+/// The Slack source's command channel, once the daemon has started it.
+static SLACK: RwLock<Option<tokio::sync::mpsc::Sender<SlackCommand>>> = RwLock::new(None);
 
 /// Accepts at most one request per key every `every`: a request within `every`
 /// of that key's last ACCEPTED request is dropped. Keys are independent. The
@@ -66,6 +69,12 @@ pub fn install(state_dir: PathBuf) {
     *DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Register the Slack source's command channel (`None` when it stops), so a
+/// refresh request for Slack reaches it. Process-wide, like [`install`].
+pub fn install_slack(sender: Option<tokio::sync::mpsc::Sender<SlackCommand>>) {
+    *SLACK.write().unwrap_or_else(|e| e.into_inner()) = sender;
+}
+
 /// Why a client asks for a read. `Unknown` is a newer client's reason; it is
 /// treated like `Retry`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +87,7 @@ pub enum FredRefreshReason {
 }
 
 /// The dirty file one source wakes on, and its debounce key. `None` for a
-/// source this daemon does not read (Slack has none yet).
+/// source with no dirty file (Slack takes commands instead, see `request_slack`).
 fn signal_of(kind: FredSourceKind) -> Option<(&'static str, &'static str)> {
     match kind {
         FredSourceKind::Mail => Some(("mailbox", "mailbox.dirty")),
@@ -99,9 +108,34 @@ pub fn request() -> bool {
 /// (false). `now` is the caller's clock, so tests need no sleep. False too for a
 /// source this daemon does not read.
 pub fn request_source(kind: FredSourceKind, reason: FredRefreshReason, now: Instant) -> bool {
-    let written = signal(kind, now, Debounced::Yes);
+    let written = if kind == FredSourceKind::Slack {
+        request_slack(reason, now)
+    } else {
+        signal(kind, now, Debounced::Yes)
+    };
     debug!(source = ?kind, ?reason, written, "fred refresh requested");
     written
+}
+
+/// Send Slack a `Refresh`, debounced like the other sources. False when no
+/// Slack source is registered, the request is within the debounce, or its queue
+/// is full.
+fn request_slack(reason: FredRefreshReason, now: Instant) -> bool {
+    let Some(tx) = SLACK.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return false;
+    };
+    let accepted = {
+        let mut guard = DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(|| Debounce::new(REQUEST_DEBOUNCE))
+            .allow("slack", now)
+    };
+    if !accepted {
+        debug!("fred refresh: slack debounced");
+        return false;
+    }
+    tx.try_send(SlackCommand::Refresh(RefreshReason::from(reason)))
+        .is_ok()
 }
 
 /// Ask every Fred source to fetch now, whatever was asked a moment ago: the
@@ -319,6 +353,7 @@ mod tests {
     #[test]
     fn a_source_this_daemon_does_not_read_is_never_signalled() {
         let _globals = lock();
+        install_slack(None);
         let dir = tempfile::tempdir().unwrap();
         let state = fresh(&dir);
         let t0 = Instant::now();
@@ -335,6 +370,43 @@ mod tests {
         ));
         assert!(!state.join("mailbox.dirty").exists());
         assert!(!state.join("calendar.dirty").exists());
+    }
+
+    #[tokio::test]
+    async fn slack_refresh_reaches_the_registered_source_debounced() {
+        let _globals = lock();
+        let dir = tempfile::tempdir().unwrap();
+        let state = fresh(&dir);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        install_slack(Some(tx));
+        let t0 = Instant::now();
+
+        assert!(request_source(
+            FredSourceKind::Slack,
+            FredRefreshReason::Retry,
+            t0
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SlackCommand::Refresh(RefreshReason::Retry))
+        ));
+        assert!(!request_source(
+            FredSourceKind::Slack,
+            FredRefreshReason::Retry,
+            t0 + ms(500)
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(request_source(
+            FredSourceKind::Slack,
+            FredRefreshReason::Opened,
+            t0 + REQUEST_DEBOUNCE
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SlackCommand::Refresh(RefreshReason::Opened))
+        ));
+        install_slack(None);
+        assert!(!state.join("mailbox.dirty").exists());
     }
 
     #[test]

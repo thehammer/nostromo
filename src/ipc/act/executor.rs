@@ -54,6 +54,7 @@ use tracing::{info, warn};
 use super::acceptances::Standing;
 use super::activity_log::{is_outcome_reason, ActivityLog, GateClass, RefusalGate};
 use super::clock::ActClock;
+use super::decide::{DecisionsGate, DeviceDecide, DeviceDecideResult};
 use super::images::{self, CheckedImage};
 use super::proof::{self, PublicKey};
 use super::rules::{check_fresh_for, check_text, Action, DeviceLimits};
@@ -69,7 +70,7 @@ use crate::approvals::wire::QuestionAnswer;
 use crate::ipc::chat_safe::{self, QUESTION_TEXT_CAP};
 use crate::ipc::client_build::ClientBuild;
 use crate::ipc::devices::{DeviceKind, Egress};
-use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, ServerMsg};
+use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer, ServerMsg};
 use crate::ipc::session_manager::{DeviceOutcome, DeviceSender, OutcomeHook};
 
 /// What a Stop did.
@@ -164,6 +165,20 @@ pub trait ActTarget: Send + Sync {
     fn audit_refusal(&self, tag: &str, card_id: &str, device_id: &str, reason: ActRefusal) {
         let _ = (tag, card_id, device_id, reason);
     }
+    /// Where `tag`'s open decisions stand for `device_id` (the one
+    /// `decision_gate`, shared with the facts stamped on the decision).
+    fn decision_gate(&self, tag: &str, device_id: &str) -> DecisionsGate {
+        let _ = (tag, device_id);
+        DecisionsGate::FocusClosed
+    }
+    /// The registry's decision on a device's signed answer
+    /// (`DecisionRegistry::answer_from_device`).
+    /// `device_id` is the device answering: it is still accepted when the
+    /// answer applies, judged again under the registry's lock.
+    fn decide(&self, req: &DeviceDecide<'_>, device_id: &str) -> DeviceDecideResult {
+        let _ = (req, device_id);
+        DeviceDecideResult::NotPending
+    }
     /// Queue or write `text` to `tag`'s session as `sender`'s.
     ///
     /// `images` are the checked pictures of a send (empty for a text-only
@@ -239,7 +254,8 @@ pub struct ActExecutor {
     run_lock: Mutex<()>,
     reply: Mutex<Option<ReplyFn>>,
     outcomes: mpsc::UnboundedSender<OutcomeMsg>,
-    /// `act` frames dropped because this satellite is a `work` one.
+    /// `act` frames dropped because this satellite is a `work` one and they
+    /// were not a decide.
     work_drops: AtomicU64,
     /// The build the primary named for the device whose frame is being run
     /// (set and cleared inside `run_with_build`, under `run_lock`).
@@ -353,12 +369,14 @@ impl ActExecutor {
             } else if state == ActState::Refused
                 && matches!(
                     e.kind,
-                    ActivityKind::ApprovedRequest | ActivityKind::DeniedRequest
+                    ActivityKind::ApprovedRequest
+                        | ActivityKind::DeniedRequest
+                        | ActivityKind::AnsweredDecision
                 )
                 && !st.seen.contains_key(&key)
             {
-                // An approve refused before it was ever received: its last word
-                // (a received one has its own `received` line above).
+                // An approve or a decide refused before it was ever received: its
+                // last word (a received one has its own `received` line above).
                 st.seen.insert(
                     key,
                     Seen {
@@ -366,7 +384,7 @@ impl ActExecutor {
                         reason: e.reason,
                         at_ms,
                         changed: mono,
-                        kind: ActKind::Approve,
+                        kind: kind_of(e.kind).unwrap_or(ActKind::Approve),
                         tag: e.tag.clone(),
                         device_name: e.device_name.clone(),
                         by: None,
@@ -441,8 +459,10 @@ impl ActExecutor {
     }
 
     fn run_locked(&self, device_id: &str, msg: &ClientMsg) {
-        // 1. A work satellite is never sent one; if it is, it does nothing.
-        if self.egress != Egress::Personal {
+        // 1. A work satellite takes a decision's answer (`device_act_decide`) and
+        // nothing else: any other act (a status read included) is dropped and
+        // counted, as it always was.
+        if self.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
             self.work_drops.fetch_add(1, Ordering::Relaxed);
             warn!("a work satellite dropped a device action");
             return;
@@ -484,8 +504,10 @@ impl ActExecutor {
         let image_count = checked.len() as u32;
         let image_bytes: u64 = checked.iter().map(|i| i.bytes.len() as u64).sum();
         let action = action.with_checked(&checked);
-        // An approve's fields are shaped before anything else looks at them.
-        if action.kind == ActKind::Approve {
+        // An approve's or a decide's fields are shaped before anything else
+        // looks at them (an answer that is not one is `malformed` before the
+        // signature is looked at).
+        if matches!(action.kind, ActKind::Approve | ActKind::Decide) {
             if let Err(reason) = action.check_shape() {
                 return refuse(reason);
             }
@@ -522,6 +544,16 @@ impl ActExecutor {
         let refuse = |reason: ActRefusal| {
             self.refuse(device_id, &name, &action, reason);
         };
+        // A watch never answers a decision: its card cannot be shown whole.
+        if action.kind == ActKind::Decide && kind == DeviceKind::Watch {
+            return self.refuse_approve(
+                device_id,
+                &name,
+                &action,
+                ActRefusal::NotAnswerable,
+                false,
+            );
+        }
         // 4. Signed by the pinned key, for this host.
         if !action.verify(&key, device_id, &self.host) {
             return refuse(ActRefusal::BadProof);
@@ -624,6 +656,16 @@ impl ActExecutor {
                     }
                 }
             }
+        } else if action.kind == ActKind::Decide {
+            let gate_refusal = match self.target.decision_gate(action.tag, device_id) {
+                DecisionsGate::Open => None,
+                DecisionsGate::SwitchedOff => Some(ActRefusal::DecisionsOff),
+                DecisionsGate::NotAccepted => Some(ActRefusal::NotAccepted),
+                DecisionsGate::FocusClosed => Some(ActRefusal::FocusClosed),
+            };
+            if let Some(reason) = gate_refusal {
+                return self.refuse_approve(device_id, &name, &action, reason, true);
+            }
         } else {
             if !self.target.focus_open(action.tag) || !self.target.device_gate(action.tag) {
                 return refuse(ActRefusal::FocusClosed);
@@ -715,6 +757,64 @@ impl ActExecutor {
             }
             ActKind::Answer => self.do_answer(device_id, &name, kind, &action),
             ActKind::Approve => self.do_approve(device_id, &name, kind, &action, not_before_ms),
+            ActKind::Decide => self.do_decide(device_id, &name, &action),
+        }
+    }
+
+    /// A decide: the registry decides, atomically, from the open request
+    /// itself; this only maps its answer to what the device is told. What the
+    /// device is told of its own pick is its own choice id, never the card.
+    fn do_decide(&self, device_id: &str, name: &str, action: &Action<'_>) {
+        let action_id = action.proof.action_id.as_str();
+        let Some(d) = action.decide else {
+            return self.settle(
+                device_id,
+                action_id,
+                ActState::Refused,
+                Some(ActRefusal::Malformed),
+            );
+        };
+        let result = self.target.decide(
+            &DeviceDecide {
+                tag: action.tag,
+                request_id: d.request_id,
+                card_digest: d.card_digest,
+                answer: d.answer,
+                signed_at_ms: action.proof.created_at_ms,
+                device_name: name,
+            },
+            device_id,
+        );
+        let refused = |reason| self.settle(device_id, action_id, ActState::Refused, Some(reason));
+        match result {
+            DeviceDecideResult::Applied => self.settle_with(
+                device_id,
+                action_id,
+                ActState::Answered,
+                None,
+                Some(name.to_string()),
+                match d.answer {
+                    DeviceDecisionAnswer::Choice { choice_id } => Some(choice_id.clone()),
+                    _ => None,
+                },
+            ),
+            DeviceDecideResult::AnsweredElsewhere { by, choice } => self.settle_with(
+                device_id,
+                action_id,
+                ActState::AnsweredElsewhere,
+                None,
+                Some(by.unwrap_or_else(|| self.host.clone())),
+                choice,
+            ),
+            DeviceDecideResult::TimedOut => refused(ActRefusal::TimedOut),
+            DeviceDecideResult::NotPending => refused(ActRefusal::NotPending),
+            DeviceDecideResult::RequestChanged => refused(ActRefusal::RequestChanged),
+            DeviceDecideResult::NotAnswerable => refused(ActRefusal::NotAnswerable),
+            DeviceDecideResult::Malformed => refused(ActRefusal::Malformed),
+            DeviceDecideResult::ClockSkew => refused(ActRefusal::ClockSkew),
+            DeviceDecideResult::WrongTag | DeviceDecideResult::FocusClosed => {
+                refused(ActRefusal::FocusClosed)
+            }
         }
     }
 
@@ -1175,17 +1275,28 @@ impl ActExecutor {
         reason: ActRefusal,
         verified: bool,
     ) {
-        let Some(approve) = action.approve.filter(|_| action.kind == ActKind::Approve) else {
+        let approve = action.approve.filter(|_| action.kind == ActKind::Approve);
+        let decided = action.decide.is_some() && action.kind == ActKind::Decide;
+        if approve.is_none() && !decided {
             return self.refuse(device_id, name, action, reason);
-        };
+        }
         let action_id = action.proof.action_id.as_str();
         warn!(
             action_id = %loggable(action_id, LOG_ACTION_ID_MAX),
             reason = reason.as_str(),
-            "a device approve was refused"
+            "a device approve or decide was refused"
         );
-        self.target
-            .audit_refusal(action.tag, approve.card_id, device_id, reason);
+        if let Some(approve) = approve {
+            self.target
+                .audit_refusal(action.tag, approve.card_id, device_id, reason);
+        }
+        // The kind of the line says what the action was: that is what tells a
+        // restart this line is its last word (see `reload`).
+        let kept_kind = match approve.map(|a| a.answer) {
+            Some(DeviceApproveAnswer::Deny) => ActivityKind::DeniedRequest,
+            Some(_) => ActivityKind::ApprovedRequest,
+            None => ActivityKind::AnsweredDecision,
+        };
         let at_ms = self.clock.wall_ms();
         let keep = verified;
         if keep {
@@ -1200,12 +1311,12 @@ impl ActExecutor {
                     reason: Some(reason),
                     at_ms,
                     changed: mono,
-                    kind: ActKind::Approve,
+                    kind: action.kind,
                     tag: action.tag.to_string(),
                     device_name: name.to_string(),
                     by: None,
                     choice: None,
-                    own: Some(approve.answer),
+                    own: approve.map(|a| a.answer),
                     images: (0, 0),
                 });
         }
@@ -1221,17 +1332,12 @@ impl ActExecutor {
             )
         };
         if keep && verified && reason != ActRefusal::RateLimited {
-            // The kind says what the device answered: that is what tells a
-            // restart this line is an approve's last word (see `reload`).
-            self.log.append(&line(match approve.answer {
-                DeviceApproveAnswer::Deny => ActivityKind::DeniedRequest,
-                _ => ActivityKind::ApprovedRequest,
-            }));
+            self.log.append(&line(kept_kind));
         } else if self.admit(GateClass::Refusal, device_id) {
-            self.log.append(&line(match (keep, approve.answer) {
-                (true, DeviceApproveAnswer::Deny) => ActivityKind::DeniedRequest,
-                (true, _) => ActivityKind::ApprovedRequest,
-                (false, _) => ActivityKind::RefusedAction,
+            self.log.append(&line(if keep {
+                kept_kind
+            } else {
+                ActivityKind::RefusedAction
             }));
         }
         self.answer(action_id, ActState::Refused, Some(reason), at_ms);
@@ -1456,6 +1562,7 @@ fn activity_kind(kind: ActKind, state: ActState) -> ActivityKind {
         (ActKind::Stop, _) => ActivityKind::StoppedTurn,
         (ActKind::Answer, _) => ActivityKind::AnsweredQuestion,
         (ActKind::Approve, _) => ActivityKind::ApprovedRequest,
+        (ActKind::Decide, _) => ActivityKind::AnsweredDecision,
     }
 }
 
@@ -1484,6 +1591,7 @@ fn kind_of(kind: ActivityKind) -> Option<ActKind> {
         ActivityKind::StoppedTurn => Some(ActKind::Stop),
         ActivityKind::AnsweredQuestion => Some(ActKind::Answer),
         ActivityKind::ApprovedRequest | ActivityKind::DeniedRequest => Some(ActKind::Approve),
+        ActivityKind::AnsweredDecision => Some(ActKind::Decide),
         ActivityKind::RefusedAction | ActivityKind::Status | ActivityKind::AddedWatch => None,
     }
 }

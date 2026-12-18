@@ -1040,6 +1040,46 @@ fn an_ordinary_command_that_merely_mentions_aws_is_not_a_remote_shell() {
 }
 
 #[test]
+fn a_script_that_only_searches_for_the_marker_words_is_started() {
+    // G1 pin (b): one pipeline of read-only programs with literal words.
+    let mut rig = Rig::new();
+    let script = r#"grep -n 'ssm\|session-manager\|bastion\|start-session\|execute-command' /tmp/none 2>/dev/null | head -12 | cut -c1-200"#;
+    let fin = rig.run(script);
+    assert_eq!(fin.outcome, RunOutcome::Exit);
+}
+
+#[test]
+fn a_script_that_mentions_the_marker_words_beside_a_second_command_is_refused() {
+    // To mention a trigger word, run one command at a time.
+    let rig = Rig::new();
+    let script = [
+        "cd /tmp; ls /tmp 2>/dev/null | head",
+        r#"grep -n 'ssm\|start-session' /tmp/none 2>/dev/null | head -12; date"#,
+    ]
+    .join("\n");
+    let refusal = rig
+        .start(TAG, &script)
+        .expect_err("a second command beside a marker is refused");
+    assert_eq!(refusal.code(), "remote_shell_command");
+    assert_eq!(rig.invocation_count(), 0, "nothing started");
+}
+
+#[test]
+fn a_decoder_feeding_a_shell_is_refused_even_without_a_visible_marker() {
+    let rig = Rig::new();
+    for script in [
+        "echo ZWNobyBoaQ== | base64 -d | sh",
+        "echo hi\necho ZWNobyBoaQ== | base64 -d | bash",
+    ] {
+        let refusal = rig
+            .start(TAG, script)
+            .expect_err(&format!("{script:?} must be refused"));
+        assert_eq!(refusal.code(), "remote_shell_command", "{script:?}");
+    }
+    assert_eq!(rig.invocation_count(), 0, "nothing started");
+}
+
+#[test]
 fn a_start_is_checked_in_the_documented_order() {
     let rig = Rig::new();
     let long_remote = format!("aws ssm start-session --target i-1\n{}", "#".repeat(70_000));

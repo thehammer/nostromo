@@ -1,0 +1,11 @@
+{
+  "type": "slack_state",
+  "status": {
+    "source": "slack",
+    "state": "signed_out",
+    "has_data": false,
+    "reason": "sign_in_ended"
+  },
+  "mark_read_available": false,
+  "conversations": []
+}

@@ -507,6 +507,34 @@ lets `bin/nostromo-launch-smoke` (see below) point a launch at its own
 per-run temp file instead of appending to the operator's real
 `diagnostics.jsonl`. Unset, behaviour is unchanged.
 
+## Was the last run clean?
+
+The app writes a run marker at launch (`RunMarker`, `macOS/Nostromo/Data/RunMarker.swift`) and removes it on every
+clean quit. When the next launch finds one left behind, it logs one line to the unified log and shows nothing to
+the user:
+
+```
+log show --predicate 'subsystem == "com.hammer.nostromo.mac"' --last 1d | grep "did not exit cleanly"
+```
+
+```
+previous run did not exit cleanly (started 2026-12-17T12:00:00Z, version 1.0 (42), pid 4242, signal SIGTERM)
+```
+
+`signal` is the last signal the previous run received that the app records:
+
+| Value | Meaning |
+|-------|---------|
+| `SIGTERM` | Something asked it to stop (`kill`, a launcher, a supervisor). |
+| `SIGHUP` | Its terminal or session went away. |
+| `SIGINT` | Ctrl-C. |
+| `SIGQUIT` | Ctrl-\\ or `kill -QUIT`. |
+| `none recorded` | `SIGKILL`, a crash, a power loss, or a corrupt marker. None of these can be caught. For a crash, look in Crash Reporter (`~/Library/Logs/DiagnosticReports`). A silent exit with no crash report is usually a signal this table cannot see, for example SIGPIPE (exit 141). |
+
+Only those four signals are recorded, by a handler that stores the number and re-raises the signal with its default
+action, so the app dies exactly as it would have without it. The marker is per bundle id, so the QA clone
+(`com.hammer.nostromo.qa`) and the real app never read each other's. Started time is UTC.
+
 ## Window placement log (`~/.nostromo/logs/window-placement.log`)
 
 Always on, capped at 256 KiB (oldest half dropped on overflow), no secrets. Also
@@ -645,3 +673,14 @@ before they rebuild (`MotherJobDetail.update`, `StatusBarView`, `ActivityTickerV
 docs/pane-blank-capture.md): rebuild counts for the sidebar, turn views and the Perri queue list, by fixed
 name. With `app.uptime` that is a rate per site; after this change `sidebarSkipped` should grow every minute
 and `sidebarRebuilt` should not.
+
+## The app exits with status 141 and no crash report (SIGPIPE)
+
+A `write()` to a socket whose peer has closed raises SIGPIPE, and SIGPIPE's default action ends the app at once: exit
+141, no crash report. Every raw socket the Mac app creates or accepts (`NostromodClient`, `MotherBrokerClient`,
+`DaemonDiagnostics`, and the listener and every accepted connection in `AppControlServer`) sets `SO_NOSIGPIPE`
+through `SocketSafety.disableSigPipe`, so that write returns `EPIPE`, which the write loops already treat as an
+error. `main.swift` also ignores SIGPIPE process-wide as a backstop. `SigPipePolicyTests` fails on any
+`socket(`/`accept(` in the app without the helper and on a `main.swift` that does not start with the ignore. A child
+that starts a long-lived process tree (`mother daemon start`) is spawned with SIGPIPE back at its default
+(`ProcessRunner.runCapturingStdoutRestoringSIGPIPE`), because an ignored disposition survives `exec`.

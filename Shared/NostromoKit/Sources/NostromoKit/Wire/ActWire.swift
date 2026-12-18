@@ -105,6 +105,8 @@ public enum ActRefusalReason: String, Equatable {
     case requestChanged = "request_changed"
     case timedOut = "timed_out"
     case denyOnly = "deny_only"
+    // Decision answers (`device_act_decide`).
+    case decisionsOff = "decisions_off"
     case notPending = "not_pending"
     case unknown
 

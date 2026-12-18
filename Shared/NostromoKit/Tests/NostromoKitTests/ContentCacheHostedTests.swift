@@ -1,13 +1,12 @@
 // NostromoKit — ContentCacheHostedTests.swift
 //
 // What the content cache keeps of a satellite host's frames (W11 slice 2): its Focuses and Perri
-// state, and the decisions and approval counts it holds for the operator. What these guard:
-//   * a decision or approval frame is kept ONLY when it names a host, keyed per (host, request id)
-//     or (host, tag), so two hosts never overwrite one another; the same frame with no host (the
-//     primary's own) never reaches disk;
-//   * `decision_resolved` for a host removes that host's decision, from memory and from disk (the
-//     file goes when nothing else is held); with no host, or for another host, it changes nothing;
-//   * a work-shaped frame is stored as its own JSON and nothing else is added;
+// state and its approval counts. What these guard:
+//   * an approval frame is kept ONLY when it names a host, keyed per (host, tag), so two hosts never
+//     overwrite one another; the same frame with no host (the primary's own) never reaches disk;
+//   * a decision frame (`decision_request`, `decision_resolved`) is NEVER written, for any host: its
+//     prompt, detail and choice labels are held in memory only. A file an older build wrote with
+//     decision frames in it loses them on load, in memory and on disk;
 //   * nothing else the primary does not cache (mail, calendar, todos) becomes cacheable because a
 //     host name is attached;
 //   * `wipe()` still deletes everything once hosted frames have been recorded.
@@ -86,8 +85,11 @@ final class ContentCacheHostedTests: XCTestCase {
 
     // MARK: - The allow-lists
 
-    func testTheHostedOnlyTypesAreExactlyDecisionRequestAndApprovalPending() {
-        XCTAssertEqual(ContentCache.hostedOnlyTypes, ["decision_request", "approval_pending"])
+    func testTheHostedOnlyTypeIsApprovalPendingAndDecisionFramesAreNeverCached() {
+        XCTAssertEqual(ContentCache.hostedOnlyTypes, ["approval_pending"])
+        XCTAssertEqual(ContentCache.neverCachedTypes, ["decision_request", "decision_resolved"])
+        XCTAssertTrue(ContentCache.neverCachedTypes.isDisjoint(with: ContentCache.cachedTypes))
+        XCTAssertTrue(ContentCache.neverCachedTypes.isDisjoint(with: ContentCache.hostedOnlyTypes))
     }
 
     func testNothingHostedOnlyOrResolvedIsOnTheAllowListForFramesWithoutAHost() {
@@ -101,20 +103,14 @@ final class ContentCacheHostedTests: XCTestCase {
 
     // MARK: - Hosted decisions and approvals are kept per host
 
-    func testAHostsDecisionsAndApprovalsAreKeptPerHostAndRequestIdOrTag() throws {
+    func testAHostsApprovalsAreKeptPerHostAndTag() throws {
         let cache = makeCache()
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1", tag: "f-1")))
-        cache.record(host: "kobe", raw: data(decisionRequest("req-2", tag: "f-2")))
-        cache.record(host: "studio", raw: data(decisionRequest("req-1", tag: "cody-1")))
         cache.record(host: "kobe", raw: data(approval("f-1")))
         cache.record(host: "kobe", raw: data(approval("f-2")))
         cache.record(host: "studio", raw: data(approval("f-1")))
         cache.flush()
 
         XCTAssertEqual(try slots(), [
-            Slot(type: "decision_request", host: "kobe", key: "req-1"),
-            Slot(type: "decision_request", host: "kobe", key: "req-2"),
-            Slot(type: "decision_request", host: "studio", key: "req-1"),
             Slot(type: "approval_pending", host: "kobe", key: "f-1"),
             Slot(type: "approval_pending", host: "kobe", key: "f-2"),
             Slot(type: "approval_pending", host: "studio", key: "f-1"),
@@ -125,16 +121,11 @@ final class ContentCacheHostedTests: XCTestCase {
         let cache = makeCache()
         cache.record(host: "kobe", raw: data(approval("f-1", count: 1)))
         cache.record(host: "kobe", raw: data(approval("f-1", count: 4)))
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1", marker: "OLD")))
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1", marker: "NEW")))
         cache.flush()
 
         let snapshot = try XCTUnwrap(makeCache().load())
-        XCTAssertEqual(snapshot.frames.count, 2)
-        XCTAssertTrue(try XCTUnwrap(snapshot.frames.first { $0.type == "approval_pending" }).json.contains(#""count":4"#))
-        let decision = try XCTUnwrap(snapshot.frames.first { $0.type == "decision_request" })
-        XCTAssertTrue(decision.json.contains("NEW"))
-        XCTAssertFalse(decision.json.contains("OLD"))
+        XCTAssertEqual(snapshot.frames.count, 1)
+        XCTAssertTrue(try XCTUnwrap(snapshot.frames.first).json.contains(#""count":4"#))
     }
 
     func testTheSameFramesWithNoHostAreNeverWritten() throws {
@@ -158,74 +149,35 @@ final class ContentCacheHostedTests: XCTestCase {
         XCTAssertFalse(fileExists)
     }
 
-    // MARK: - decision_resolved
+    // MARK: - Decision frames are never written
 
-    func testAResolvedDecisionForAHostIsRemovedAndTheFileGoesWhenNothingElseIsHeld() throws {
+    func testADecisionRequestIsNeverWrittenForAnyHost() throws {
         let cache = makeCache()
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1")))
-        cache.flush()
-        XCTAssertTrue(fileExists, "the decision must reach disk first")
-
-        cache.record(host: "kobe", raw: data(decisionResolved("req-1")))
+        cache.record(host: "kobe", raw: data(decisionRequest("req-1", marker: "WORK-DECISION-MARKER")))
+        cache.record(host: "studio", raw: data(decisionRequest("req-2", marker: "PERSONAL-DECISION-MARKER")))
+        cache.record(host: nil, raw: data(decisionRequest("req-3", marker: "PRIMARY-DECISION-MARKER")))
         cache.flush()
 
-        XCTAssertFalse(fileExists, "A resolved decision must not outlive its resolution on disk")
-        XCTAssertNil(makeCache().load())
+        XCTAssertFalse(fileExists, "Nothing but decision frames was recorded, so nothing is written")
+
+        cache.record(host: "kobe", raw: data(perri("f-1")))   // proves the file is written at all
+        cache.flush()
+        XCTAssertEqual(try slots(), [Slot(type: "perri_state", host: "kobe", key: "f-1")])
+        let text = fileText()
+        for marker in ["WORK-DECISION-MARKER", "PERSONAL-DECISION-MARKER", "PRIMARY-DECISION-MARKER", "decision_request"] {
+            XCTAssertFalse(text.contains(marker), "\(marker) must not reach disk")
+        }
     }
 
-    func testAResolvedDecisionIsRemovedFromAFileThatHoldsOtherFrames() throws {
+    func testARealDecisionFrameWithItsPromptDetailAndChoicesLeavesNothingInTheDirectory() throws {
         let cache = makeCache()
-        cache.record(host: nil, raw: data(perri("perri")))
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1", marker: "RESOLVED-MARKER")))
-        cache.record(host: "kobe", raw: data(decisionRequest("req-2")))
-        cache.record(host: "kobe", raw: data(approval("cody-1")))
+        let frame = #"{"type":"decision_request","host":"kobe","tag":"cody-1","request_id":"req-9","prompt":"PROMPT-TEXT","detail":"DETAIL-TEXT","choices":[{"id":"a","label":"LABEL-TEXT","detail":"CHOICE-DETAIL"}],"deadline":"2024-12-05T12:15:00.035Z","you_may_answer":true}"#
+        cache.record(host: "kobe", raw: data(frame))
+        cache.record(host: "kobe", raw: data(decisionResolved("req-9")))
         cache.flush()
 
-        cache.record(host: "kobe", raw: data(decisionResolved("req-1")))
-        cache.flush()
-
-        XCTAssertEqual(try slots(), [
-            Slot(type: "perri_state", host: nil, key: "perri"),
-            Slot(type: "decision_request", host: "kobe", key: "req-2"),
-            Slot(type: "approval_pending", host: "kobe", key: "cody-1"),
-        ], "Only the resolved request goes, not its host's other decision or approvals")
-        XCTAssertFalse(fileText().contains("RESOLVED-MARKER"))
-    }
-
-    func testAResolvedDecisionWithNoHostChangesNothing() throws {
-        let cache = makeCache()
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1")))
-        cache.flush()
-
-        cache.record(host: nil, raw: data(decisionResolved("req-1")))
-        cache.flush()
-
-        XCTAssertEqual(try slots(), [Slot(type: "decision_request", host: "kobe", key: "req-1")],
-                       "The primary resolving its own request says nothing about a satellite's")
-    }
-
-    func testAResolvedIdForOneHostDoesNotRemoveAnotherHostsDecisionWithTheSameId() throws {
-        let cache = makeCache()
-        cache.record(host: "kobe", raw: data(decisionRequest("req-0a1b2c3d", tag: "f-48a0007a")))
-        cache.record(host: "studio", raw: data(decisionRequest("req-0a1b2c3d", tag: "cody-1a2b3c4d")))
-        cache.flush()
-
-        cache.record(host: "kobe", raw: data(decisionResolved("req-0a1b2c3d", tag: "f-48a0007a")))
-        cache.flush()
-
-        XCTAssertEqual(try slots(), [Slot(type: "decision_request", host: "studio", key: "req-0a1b2c3d")])
-    }
-
-    func testAResolutionForAnIdNothingHoldsChangesNothingAndLeavesTheFile() throws {
-        let cache = makeCache()
-        cache.record(host: "kobe", raw: data(decisionRequest("req-1")))
-        cache.flush()
-
-        cache.record(host: "kobe", raw: data(decisionResolved("req-unknown")))
-        cache.record(host: "studio", raw: data(decisionResolved("req-1")))
-        cache.flush()
-
-        XCTAssertEqual(try slots(), [Slot(type: "decision_request", host: "kobe", key: "req-1")])
+        let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(entries, [], "Not a file, not a temporary one")
     }
 
     func testAResolutionIsNeverStoredAsAFrame() throws {
@@ -238,19 +190,29 @@ final class ContentCacheHostedTests: XCTestCase {
         XCTAssertFalse(fileText().contains("decision_resolved"))
     }
 
-    func testAResolvedDecisionIsAbsentAfterARelaunchThatThenSeesItsResolution() throws {
-        let first = makeCache()
-        first.record(host: "kobe", raw: data(decisionRequest("req-1")))
-        first.record(host: "studio", raw: data(decisionRequest("req-2")))
-        first.flush()
+    func testDecisionFramesAnOlderBuildWroteAreDroppedOnLoadFromMemoryAndFromDisk() throws {
+        let legacy = #"""
+        {"savedAt":"2027-01-15T08:00:00Z","frames":[
+         {"type":"decision_request","host":"kobe","key":"req-1","json":"{\"type\":\"decision_request\",\"prompt\":\"LEGACY-MARKER\"}"},
+         {"type":"perri_state","host":"kobe","key":"f-1","json":"{\"type\":\"perri_state\",\"tag\":\"f-1\"}"}]}
+        """#
+        try Data(legacy.utf8).write(to: url)
 
-        // The app relaunches (reads the file), then the host reports req-1 resolved.
-        let relaunched = makeCache()
-        XCTAssertEqual(try XCTUnwrap(relaunched.load()).frames.count, 2)
-        relaunched.record(host: "kobe", raw: data(decisionResolved("req-1")))
-        relaunched.flush()
+        let snapshot = try XCTUnwrap(makeCache().load())
+        XCTAssertEqual(snapshot.frames.map(\.type), ["perri_state"])
+        XCTAssertFalse(fileText().contains("LEGACY-MARKER"), "The file is rewritten without it")
+        XCTAssertTrue(fileText().contains("perri_state"), "The rest of the last-known content stays")
+    }
 
-        XCTAssertEqual(try slots(), [Slot(type: "decision_request", host: "studio", key: "req-2")])
+    func testAFileOfOnlyDecisionFramesIsDeletedOnLoad() throws {
+        let legacy = #"""
+        {"savedAt":"2027-01-15T08:00:00Z","frames":[
+         {"type":"decision_request","host":"kobe","key":"req-1","json":"{\"prompt\":\"LEGACY-MARKER\"}"}]}
+        """#
+        try Data(legacy.utf8).write(to: url)
+
+        XCTAssertNil(makeCache().load())
+        XCTAssertFalse(fileExists)
     }
 
     // MARK: - Perri and focus frames of a host
@@ -308,7 +270,7 @@ final class ContentCacheHostedTests: XCTestCase {
         }
     }
 
-    func testAWorkShapedFrameIsStoredAsItsOwnJsonAndNothingIsAddedToIt() throws {
+    func testAWorkShapedDecisionFixtureIsNotWritten() throws {
         let raw = try repoRootFixture("decision_request.work.json")
         let hosted = ServerMsg.decodeHosted(from: raw)
         XCTAssertEqual(hosted.host, "kobe")
@@ -317,17 +279,10 @@ final class ContentCacheHostedTests: XCTestCase {
         cache.record(host: hosted.host, raw: raw)
         cache.flush()
 
-        let snapshot = try XCTUnwrap(makeCache().load())
-        XCTAssertEqual(snapshot.frames.count, 1)
-        let frame = try XCTUnwrap(snapshot.frames.first)
-        XCTAssertEqual(frame.json, String(data: raw, encoding: .utf8), "Exactly the JSON the host sent")
-        XCTAssertEqual(frame.type, "decision_request")
-        XCTAssertEqual(frame.host, "kobe")
-        XCTAssertEqual(frame.key, "req-0a1b2c3d")
-        XCTAssertEqual(snapshot.savedAt, savedAt)
+        XCTAssertFalse(fileExists)
     }
 
-    func testTheRealHostedFixturesAreAllKeptUnderTheirHostAndNothingOfThePersonalOnesLeaksIntoTheWorkOnes() throws {
+    func testTheRealHostedFixturesAreKeptUnderTheirHostExceptDecisionsAndNothingOfThePersonalOnesLeaksIntoTheWorkOnes() throws {
         let cache = makeCache()
         for kind in ["work", "personal"] {
             for name in ["perri_state", "focus_registry_updated", "decision_request", "approval_pending"] {
@@ -340,11 +295,9 @@ final class ContentCacheHostedTests: XCTestCase {
         XCTAssertEqual(try slots(), [
             Slot(type: "perri_state", host: "kobe", key: "f-33acb7de"),
             Slot(type: "focus_list_resp", host: "kobe", key: nil),
-            Slot(type: "decision_request", host: "kobe", key: "req-0a1b2c3d"),
             Slot(type: "approval_pending", host: "kobe", key: "f-48a0007a"),
             Slot(type: "perri_state", host: "studio", key: "perri"),
             Slot(type: "focus_list_resp", host: "studio", key: nil),
-            Slot(type: "decision_request", host: "studio", key: "req-0a1b2c3d"),
             Slot(type: "approval_pending", host: "studio", key: "cody-1a2b3c4d"),
         ])
         let snapshot = try XCTUnwrap(makeCache().load())

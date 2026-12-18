@@ -304,14 +304,16 @@ fn nostromo_dir() -> PathBuf {
     home_dir().join(".nostromo")
 }
 
-/// The `[push]` table (W13). The key is `push.relay_url`, not the top-level
+/// The `[push]` table (W13). `push.relay_url` is not the top-level
 /// `relay_url`, which is the GitHub relay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PushConfig {
-    /// The push relay's function URL. Absent: the engine does not start.
+    /// Deprecated and ignored: relay mode was removed (push goes straight to
+    /// Apple, see `[push.apns]`). Still parsed so an old `config.toml` loads;
+    /// alone it turns push off with one fixed log line.
     pub relay_url: Option<String>,
-    /// Where the relay's bearer token lives (default `~/.nostromo/push-relay-token`).
+    /// Deprecated and ignored with `relay_url`; nothing reads this path.
     pub relay_token_path: Option<PathBuf>,
     /// Kill switch (default `true`).
     pub enabled: bool,
@@ -336,6 +338,81 @@ pub struct PushConfig {
     pub grace_secs: Option<u64>,
     /// Where the device records and the sent log live (default `~/.nostromo/push`).
     pub state_dir: Option<PathBuf>,
+    /// The direct APNs sender's credentials (`[push.apns]`). Absent: no direct sender.
+    pub apns: Option<ApnsConfig>,
+}
+
+/// `[push.apns]`: the operator's APNs auth key (`.p8`) and the app it signs for.
+/// Fields are validated by [`ApnsConfig::resolve`], never at load, so a typo
+/// here turns push off and nothing else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApnsConfig {
+    /// The key's 10-character id (the `AuthKey_<id>.p8` in Apple's portal).
+    pub key_id: String,
+    /// The Apple developer team id: 10 characters.
+    pub team_id: String,
+    /// The app's bundle id, sent as `apns-topic`.
+    pub topic: String,
+    /// Where the key lives (absolute after `~`); default `<state_dir>/AuthKey_<key_id>.p8`.
+    pub key_path: Option<PathBuf>,
+}
+
+/// An [`ApnsConfig`] that passed validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedApns {
+    pub key_id: String,
+    pub team_id: String,
+    pub topic: String,
+    pub key_path: PathBuf,
+}
+
+fn apple_id10(s: &str) -> bool {
+    s.len() == 10
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn bundle_id(s: &str) -> bool {
+    let mut parts = 0;
+    for part in s.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2 && s.len() <= 155
+}
+
+impl ApnsConfig {
+    /// Validate against `home` (for `~`) and the push state dir (the key's default
+    /// home). Anything invalid is [`KeyProblem::ConfigIncomplete`].
+    pub fn resolve_in(
+        &self,
+        state_dir: Option<&Path>,
+        home: &Path,
+    ) -> Result<ResolvedApns, crate::push::apns_key::KeyProblem> {
+        use crate::push::apns_key::KeyProblem;
+        if !apple_id10(&self.key_id) || !apple_id10(&self.team_id) || !bundle_id(&self.topic) {
+            return Err(KeyProblem::ConfigIncomplete);
+        }
+        let key_path = match &self.key_path {
+            Some(p) => expand_tilde(&p.to_string_lossy(), home),
+            None => state_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".nostromo").join("push"))
+                .join(format!("AuthKey_{}.p8", self.key_id)),
+        };
+        if !key_path.is_absolute() {
+            return Err(KeyProblem::ConfigIncomplete);
+        }
+        Ok(ResolvedApns {
+            key_id: self.key_id.clone(),
+            team_id: self.team_id.clone(),
+            topic: self.topic.clone(),
+            key_path,
+        })
+    }
 }
 
 impl Default for PushConfig {
@@ -352,7 +429,17 @@ impl Default for PushConfig {
             approval_grace_secs: None,
             grace_secs: None,
             state_dir: None,
+            apns: None,
         }
+    }
+}
+
+impl PushConfig {
+    /// The `[push.apns]` table, validated against the real home directory.
+    /// `None` when the table is absent.
+    pub fn resolved_apns(&self) -> Option<Result<ResolvedApns, crate::push::apns_key::KeyProblem>> {
+        let apns = self.apns.as_ref()?;
+        Some(apns.resolve_in(self.state_dir.as_deref(), &home_dir()))
     }
 }
 
@@ -429,6 +516,13 @@ pub struct DevicesConfig {
     /// switch is the person-only way to change it while the daemon runs.
     #[serde(deserialize_with = "lenient_false")]
     pub approvals_from_devices: bool,
+    /// `decisions_from_devices`: an accepted Act device may answer a decision a
+    /// session asked (`nostromo.ask_decision`) with one of its choices or
+    /// Dismiss. Off unless it is exactly `true`; any other value warns and stays
+    /// off. The Mac app's switch is the person-only way to change it while the
+    /// daemon runs.
+    #[serde(deserialize_with = "lenient_false")]
+    pub decisions_from_devices: bool,
     /// `require_tls`: refuse plaintext connections from the network with HTTP
     /// 426 (loopback is exempt). `false` or absent is off; `true` is on; any
     /// other value is **on** with a startup error (a security switch fails
@@ -740,6 +834,36 @@ pub struct Config {
     /// displays sleep. macOS only; the Mac app's Settings writes this key.
     /// See `docs/keep-awake.md`.
     pub keep_awake: KeepAwakeConfig,
+
+    /// `[session_autostart]`: how many sessions the daemon starts on its own and
+    /// how fast. Read only; the daemon never writes this file. See
+    /// `docs/session-autostart.md`.
+    pub session_autostart: SessionAutostartConfig,
+}
+
+/// `[session_autostart]` in `config.toml`: `max` (1-100, default 30) and
+/// `stagger_secs` (1-30, default 3). Out of range is clamped, with one log line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAutostartConfig {
+    pub max: Option<i64>,
+    pub stagger_secs: Option<i64>,
+}
+
+impl SessionAutostartConfig {
+    /// The values in force, clamped into range.
+    pub fn resolve(&self) -> crate::ipc::session_autostart::AutostartConfig {
+        let (cfg, changed) =
+            crate::ipc::session_autostart::AutostartConfig::clamped(self.max, self.stagger_secs);
+        if changed {
+            tracing::warn!(
+                max = cfg.max,
+                stagger_secs = cfg.stagger_secs,
+                "[session_autostart] value out of range; clamped"
+            );
+        }
+        cfg
+    }
 }
 
 /// `[keep_awake]` in `config.toml`. `enabled` defaults to true. A value that
@@ -860,6 +984,7 @@ impl Default for Config {
             qa: QaConfig::default(),
             devices: DevicesConfig::default(),
             keep_awake: KeepAwakeConfig::default(),
+            session_autostart: SessionAutostartConfig::default(),
         }
     }
 }
@@ -926,6 +1051,27 @@ impl Config {
     /// warnings (unknown names, `mother` disabled) for the caller to log.
     pub fn resolve_agents(&self) -> (crate::agents::EnabledAgents, Vec<String>) {
         crate::agents::resolve(self.agents.as_ref())
+    }
+
+    /// `[agents.fred] slack_host`: the host that holds Slack. `None` when the
+    /// key is absent (any Mac may hold it) or not a valid host name (a
+    /// warning names the key only, never the value).
+    pub fn resolve_slack_host(&self) -> (Option<String>, Vec<String>) {
+        let Some(raw) = self
+            .agents
+            .as_ref()
+            .and_then(|a| a.get("fred"))
+            .and_then(|f| f.get("slack_host"))
+        else {
+            return (None, Vec::new());
+        };
+        match raw.as_str().map(str::trim) {
+            Some(h) if valid_host_name(h) => (Some(h.to_owned()), Vec::new()),
+            _ => (
+                None,
+                vec!["agents.fred.slack_host must be a host name; ignoring it".to_owned()],
+            ),
+        }
     }
 
     /// Huey's optional `[agents.huey]` keys (report time, models, caps), plus
@@ -2541,6 +2687,31 @@ mod devices_tests {
                 toml::from_str::<Config>(&format!("[devices]\napprovals_from_devices = {bad}\n"));
             assert!(
                 cfg.is_ok_and(|c| !c.devices.approvals_from_devices),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn decisions_from_devices_is_off_unless_it_is_exactly_true() {
+        assert!(!DevicesConfig::default().decisions_from_devices);
+        assert!(!devices("").decisions_from_devices, "an absent key");
+        assert!(!devices("[devices]\n").decisions_from_devices);
+        assert!(
+            !devices("[devices]\napprovals_from_devices = true\n").decisions_from_devices,
+            "the approvals switch does not turn it on"
+        );
+        assert!(devices("[devices]\ndecisions_from_devices = true\n").decisions_from_devices);
+        assert!(!devices("[devices]\ndecisions_from_devices = false\n").decisions_from_devices);
+        // A bad value warns and stays off; the rest of the file still loads.
+        for bad in ["\"yes\"", "1", "[true]", "{ a = 1 }"] {
+            let cfg = toml::from_str::<Config>(&format!(
+                "[devices]\ndecisions_from_devices = {bad}\napprovals_from_devices = true\n"
+            ));
+            assert!(
+                cfg.is_ok_and(
+                    |c| !c.devices.decisions_from_devices && c.devices.approvals_from_devices
+                ),
                 "{bad}"
             );
         }

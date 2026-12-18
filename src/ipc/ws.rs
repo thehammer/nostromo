@@ -684,6 +684,7 @@ fn pairing_welcome(hub: &DeviceHub) -> ServerMsg {
         enabled_agents: None,
         disabled_agents: None,
         seq_epoch: None,
+        host: None,
     }
 }
 
@@ -860,6 +861,19 @@ impl UplinkSession {
                 match ingest_from_satellite(&self.record, msg, &self.tags) {
                     Ok(admitted) => {
                         router.observe_published(&name, &admitted);
+                        hub.registry_published(&name, &admitted);
+                        // The decision resolved, or its gate closed (the host stamped
+                        // it again, `devices_may_answer` now false: the switch went
+                        // off): a work host's card of it is gone.
+                        match &admitted {
+                            ServerMsg::DecisionResolved { request_id, .. }
+                            | ServerMsg::DecisionRequest {
+                                request_id,
+                                devices_may_answer: false,
+                                ..
+                            } => hub.forget_work_card(&name, request_id),
+                            _ => {}
+                        }
                         let _ = shared.tx.send(admitted);
                     }
                     Err(why) => {
@@ -909,6 +923,14 @@ impl UplinkSession {
                 }
                 if !self.admitted.is_admitted() {
                     router.drops.unadmitted.fetch_add(1, Ordering::Relaxed);
+                    return Inbound::Done;
+                }
+                // A work host's decision in full: held in memory and written to
+                // the Act devices it accepts, never published.
+                if matches!(msg, ServerMsg::DeviceDecisionCard { .. }) {
+                    if !hub.accept_decision_card(&self.record, msg) {
+                        router.note_drop(&name, "act_reply", "decision_card");
+                    }
                     return Inbound::Done;
                 }
                 if let Err(why) = hub.act_router().accept_act_reply(hub, &self.record, msg) {

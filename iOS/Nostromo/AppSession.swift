@@ -46,9 +46,19 @@ final class AppSession: ObservableObject, PairingSideEffects {
     private(set) var approvalHeld: ApprovalRoute.Held?
     /// True while a tapped approval asks the primary where it waits (up to a few seconds).
     @Published var approvalOpening = false
+    /// A decision asked to be shown (`openDecision`), until the app's sheet has taken it. Carries ids only.
+    @Published var decisionRequested: DecisionRef?
     /// Bumped when a route is about to open: the app's own non-critical sheets close themselves.
     @Published var dismissSheetsTick = 0
     private var approvalWatch: AnyCancellable?
+    /// An approval notification's Deny action waiting for its turn (a prompt, another sheet or the app not in
+    /// front; `DenyDelivery`), and the one on screen until its confirm is closed. Neither signs anything.
+    @Published var denyPending: DenyRequest?
+    @Published var denyRequest: DenyRequest?
+    private var denyWatch: AnyCancellable?
+    /// Bumped when a notification asks for the Waiting on you list: the app shows the Queue tab.
+    @Published private(set) var waitingListTick = 0
+    private var tapWatches: [AnyCancellable] = []
     /// "Paired as <name>" is up until the first Mother frame arrives, or 1.5 s, whichever is later.
     @Published private(set) var successName: String?
     /// Shown on the pairing start screen until the next pairing (PRD AC31), after an un-pair that could
@@ -149,6 +159,21 @@ final class AppSession: ObservableObject, PairingSideEffects {
             push?.approvalTapped = nil
             Task { await self?.routeApproval(payload) }
         }
+        denyWatch = push.$denyRequested.compactMap { $0 }.sink { [weak self, weak push] payload in
+            push?.denyRequested = nil
+            guard let self, DenyDelivery.accepts(held: self.denyPending != nil, onScreen: self.denyRequest != nil) else { return }
+            self.denyPending = DenyRequest(payload: payload, since: Date())
+        }
+        tapWatches = [
+            push.$decisionTapped.compactMap { $0 }.sink { [weak self, weak push] tap in
+                push?.decisionTapped = nil
+                self?.openDecision(host: tap.host, requestId: tap.requestId)
+            },
+            push.$listRequested.filter { $0 }.sink { [weak self, weak push] _ in
+                push?.listRequested = false
+                self?.waitingListTick += 1
+            },
+        ]
         stateWatch = client.$state.sink { [weak self] state in
             if case .serverKeyChanged = state { self?.serverKeyChanged = true }
             else if state == .connected { self?.serverKeyChanged = false }
@@ -297,6 +322,14 @@ final class AppSession: ObservableObject, PairingSideEffects {
         }
     }
 
+    /// Asks the primary for one item's detail, with the credential's current token and pin read now
+    /// (pinned `wss://` for a secured pairing). `nil` when there is no pairing or no answer.
+    private func fetchPushDetail(itemRef: String) async -> PushDetailWire? {
+        guard let address = SharedPushState.app.address, let credential = credentials.load() else { return nil }
+        let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
+        return await PushDetailFetcher(transport: transport).fetch(itemRef: itemRef)
+    }
+
     /// A tapped Approval notification: ask the primary where it waits (the app, never the extension),
     /// then open that session's chat on that host or the Queue tab. A host the phone does not know (yet)
     /// gets a few seconds to appear; after that the item sheet says the machines are unreachable. The
@@ -304,12 +337,33 @@ final class AppSession: ObservableObject, PairingSideEffects {
     func routeApproval(_ payload: PushPayload) async {
         approvalOpening = true
         defer { approvalOpening = false }
-        var detail: PushDetailWire?
-        if !payload.resolved, let address = SharedPushState.app.address, let credential = credentials.load() {
-            // The credential's current token and pin, read now: pinned `wss://` for a secured pairing.
-            let transport = WebSocketPushDetailTransport(host: address.host, port: address.port, credential: credential)
-            detail = await PushDetailFetcher(transport: transport).fetch(itemRef: payload.item)
+        let (route, detail) = await resolveApprovalRoute(payload)
+        if route == .unavailable {
+            push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
+        } else {
+            open(route, request: .notification(payload, detail))
         }
+    }
+
+    /// Where `payload`'s session is (the primary's answer, with the few seconds a host or session gets to
+    /// appear in the store). Opens nothing: `routeApproval` opens it, the Deny-only confirm reads its cards.
+    /// Which session a Deny may open on: only the one the primary named for THIS item (`DenyTarget`), with the
+    /// few seconds a host or session gets to appear in the store. It never guesses and never falls back.
+    func resolveDenyTarget(_ payload: PushPayload) async -> DenyTarget {
+        let detail = payload.resolved ? nil : await fetchPushDetail(itemRef: payload.item)
+        var target = DenyTarget.resolve(payload: payload, detail: detail, context: approvalContext())
+        var waits = 0
+        while store != nil, waits < 12, target == .awaiting, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            target = DenyTarget.resolve(payload: payload, detail: detail, context: approvalContext())
+            waits += 1
+        }
+        if target == .awaiting { return .failed(store?.connectionState == .connected ? .unresolved : .unreachable) }
+        return target
+    }
+
+    func resolveApprovalRoute(_ payload: PushPayload) async -> (route: ApprovalRoute, detail: PushDetailWire?) {
+        let detail = payload.resolved ? nil : await fetchPushDetail(itemRef: payload.item)
         // The host (and the session the primary named) get a few seconds to appear in the store.
         var route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
         var waits = 0
@@ -319,11 +373,7 @@ final class AppSession: ObservableObject, PairingSideEffects {
             route = ApprovalRoute.resolve(payload: payload, detail: detail, context: approvalContext())
             waits += 1
         }
-        if route == .unavailable {
-            push?.tapped = payload   // the item sheet's "Your machines are unreachable", kind and host only
-        } else {
-            open(route, request: .notification(payload, detail))
-        }
+        return (route, detail)
     }
 
     private func open(_ route: ApprovalRoute, request: ApprovalRoute.Request) {
@@ -394,6 +444,13 @@ final class AppSession: ObservableObject, PairingSideEffects {
     /// A banner's Settings button.
     func openConnectionSettings() { connectionSettingsRequested = true }
 
+    /// Shows the decision card for `requestId` on `host` (nil or empty: the primary's own). The one entry
+    /// point for a row, a notification or a link that opens a decision. An id this phone does not know shows
+    /// nothing (the app presents a card only for a decision it holds or one that just ended).
+    func openDecision(host: String?, requestId: String) {
+        decisionRequested = DecisionRef(host: host, requestId: requestId)
+    }
+
     func didPair(_ credential: DeviceCredential, address: String, port: UInt16) {
         client?.stop()
         store?.stop()
@@ -425,6 +482,13 @@ struct ActRotationSigner: RotationSigner {
         defer { context.invalidate() }
         return try? session.signer(with: context)?.sign(bytes)
     }
+}
+
+/// A Deny action's request, presented as the Deny-only confirm; `since` is when the operator tapped it.
+struct DenyRequest: Identifiable, Equatable {
+    let payload: PushPayload
+    var since = Date()
+    var id: String { payload.item }
 }
 
 /// Where an approval route opens: a session's chat on a personal satellite, always as that host's

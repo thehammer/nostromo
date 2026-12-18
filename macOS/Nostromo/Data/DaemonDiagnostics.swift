@@ -57,6 +57,7 @@ enum DaemonDiagnostics {
             return ["error": "socket_create_failed errno=\(errno)", "socket": path]
         }
         defer { Darwin.close(sock) }
+        SocketSafety.disableSigPipe(sock)
 
         // A wedged daemon must not hang the copy indefinitely.
         var tv = timeval(tv_sec: Int(timeout), tv_usec: 0)

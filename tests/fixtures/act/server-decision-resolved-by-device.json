@@ -1,0 +1,30 @@
+[
+  {
+    "by_device": "Sample iPhone",
+    "choice_id": "yes",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "resolution": "answered",
+    "tag": "cody-1",
+    "type": "decision_resolved"
+  },
+  {
+    "by_device": "Sample iPad",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "resolution": "dismissed",
+    "tag": "cody-1",
+    "type": "decision_resolved"
+  },
+  {
+    "choice_id": "no",
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "resolution": "answered",
+    "tag": "cody-1",
+    "type": "decision_resolved"
+  },
+  {
+    "request_id": "7b2f5f3e-3a58-4c1e-9e53-0f6c1d2a9b11",
+    "resolution": "timeout",
+    "tag": "cody-1",
+    "type": "decision_resolved"
+  }
+]

@@ -1,0 +1,145 @@
+[
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-1",
+    "op": "mark_read",
+    "ok": false,
+    "reason": "not_operator_app"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-2",
+    "op": "conversation",
+    "ok": false,
+    "reason": "not_signed_in"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-3",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "bad_token_format"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-4",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "auth_failed"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-5",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "missing_scopes",
+    "scopes": [
+      "im:history",
+      "users:read"
+    ]
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-6",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "unexpected_write_scopes",
+    "scopes": [
+      "chat:write"
+    ]
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-7",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "keychain_denied"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-8",
+    "op": "sign_out",
+    "ok": false,
+    "reason": "keychain_unavailable"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-9",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "unsupported_host"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-10",
+    "op": "conversation",
+    "ok": false,
+    "reason": "rate_limited"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-11",
+    "op": "mark_read",
+    "ok": false,
+    "reason": "beyond_newest"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-12",
+    "op": "conversation",
+    "ok": false,
+    "reason": "not_found"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-13",
+    "op": "sign_in",
+    "ok": false,
+    "reason": "network"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-14",
+    "op": "mark_read",
+    "ok": false,
+    "reason": "mark_read_unavailable"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-15",
+    "op": "mark_read",
+    "ok": false,
+    "reason": "mark_read_older"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-refused-16",
+    "op": "sign_out",
+    "ok": false,
+    "reason": "other"
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-ok-1",
+    "op": "mark_read",
+    "ok": true
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-ok-2",
+    "op": "sign_in",
+    "ok": true
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-ok-3",
+    "op": "sign_out",
+    "ok": true
+  },
+  {
+    "type": "slack_result",
+    "request_id": "req-ok-4",
+    "op": "conversation",
+    "ok": true
+  }
+]

@@ -11,7 +11,7 @@
 //!   directory and the focus's project path carry marker C. The markers are
 //!   assembled at run time, so no literal is in this source;
 //! * the primary runs the real push engine (`Server::start_push`, which wires
-//!   the eligibility the daemon injects), pointed at a wiremock relay and a
+//!   the eligibility the daemon injects), over a recording transport and a
 //!   temporary state directory, with a short `approval_grace_secs`;
 //! * three paired phones, all registered for push with
 //!   `capabilities.approvals: true`:
@@ -69,12 +69,26 @@ include!("support/act_world.rs");
 include!("support/approvals_helpers.rs");
 
 use nostromo::config::PushConfig;
+use nostromo::push::transport::RecordingTransport;
 use nostromo::push::vocab::{conforms, VocabContext};
 use nostromo::push::wire::{HostClass, PushCapabilities, PushEnvironment};
 use nostromo::push::ConfigSource;
+use nostromo::push::SenderInfo;
 use tokio::sync::broadcast::error::TryRecvError;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the engine handed to Apple, as the JSON of its request.
+struct Sent {
+    body: Vec<u8>,
+}
+
+fn apns_received(t: &RecordingTransport) -> Vec<Sent> {
+    t.sent()
+        .iter()
+        .map(|r| Sent {
+            body: serde_json::to_vec(r).unwrap(),
+        })
+        .collect()
+}
 
 /// A unique string that is not in this file's text.
 fn marker(what: &str) -> String {
@@ -264,13 +278,13 @@ fn relay_posts_to(posts: &[Value], apns_token: &str) -> Vec<Value> {
 
 /// Poll the relay until a request `pred` accepts arrives, for at most `limit`.
 async fn relay_gets(
-    relay: &MockServer,
+    relay: &RecordingTransport,
     limit: Duration,
     pred: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
     let start = Instant::now();
     loop {
-        let posts = relay.received_requests().await.unwrap_or_default();
+        let posts = apns_received(relay);
         for post in posts {
             if let Ok(body) = serde_json::from_slice::<Value>(&post.body) {
                 if pred(&body) {
@@ -356,18 +370,9 @@ async fn scenario() -> Observed {
 
     // The primary, running the push engine against a relay that accepts everything.
     let primary = Rig::with_sessions().await;
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
-    let relay_token = primary.tmp.path().join("relay-token");
-    std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
+    let relay = Arc::new(RecordingTransport::new());
     let state_dir = primary.tmp.path().join("push");
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(relay_token),
         state_dir: Some(state_dir.clone()),
         approval_grace_secs: Some(1),
         ..Default::default()
@@ -376,7 +381,9 @@ async fn scenario() -> Observed {
     cfg.hosts.insert("wk".into(), HostClass::Work);
     let source: ConfigSource = Arc::new(move || cfg.clone());
     // Before any satellite joins, so the engine hears of `sat` when it connects.
-    assert!(primary.server.start_push(source, "tokyo".into()));
+    assert!(primary
+        .server
+        .start_push_with_sender(source, "tokyo".into(), relay.clone()));
     let mut primary_rx = primary.server.tx.subscribe();
 
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
@@ -464,7 +471,7 @@ async fn scenario() -> Observed {
         Some(p) => p["data"]["item"].as_str().unwrap().to_string(),
         None => panic!(
             "no approval alert reached the device that may answer within 20 s; the relay was sent: {:#?}",
-            relay.received_requests().await.unwrap_or_default().iter()
+            apns_received(&relay).iter()
                 .map(|r| String::from_utf8_lossy(&r.body).into_owned())
                 .collect::<Vec<_>>()
         ),
@@ -516,7 +523,7 @@ async fn scenario() -> Observed {
             Err(_) => break,
         }
     }
-    let received = relay.received_requests().await.unwrap_or_default();
+    let received = apns_received(&relay);
     let relay_bodies: Vec<String> = received
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
@@ -754,8 +761,9 @@ async fn the_session_tag_reaches_only_the_push_detail_of_a_device_that_may_answe
             "a push_detail to a device that may not answer carries the tag: {frame}"
         );
     }
-    // Nor does any `push_waiting` carry it, to anyone.
-    for (who, frames) in [("A", &o.a), ("B", &o.b), ("C", &o.c)] {
+    // Nor does any `push_waiting` carry it to a device that may not answer. To one that
+    // may, an approval item carries its own session's tag (P1), as `push_detail` does.
+    for (who, frames) in [("C", &o.c)] {
         for frame in frames_of_type(frames, "push_waiting") {
             assert!(
                 !frame.to_string().contains(tag),
@@ -861,18 +869,9 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     let kept_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
     let open_tag = format!("focus-{}", uuid::Uuid::new_v4().simple());
     let primary = Rig::with_sessions().await;
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
-    let relay_token = primary.tmp.path().join("relay-token");
-    std::fs::write(&relay_token, "fake-relay-token\n").unwrap();
+    let relay = Arc::new(RecordingTransport::new());
     let state_dir = primary.tmp.path().join("push");
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(relay_token),
         state_dir: Some(state_dir.clone()),
         // Long enough to keep the session inside it, short enough for a test.
         approval_grace_secs: Some(6),
@@ -880,7 +879,9 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     };
     cfg.hosts.insert(HOST.into(), HostClass::Personal);
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    assert!(primary.server.start_push(source, "tokyo".into()));
+    assert!(primary
+        .server
+        .start_push_with_sender(source, "tokyo".into(), relay.clone()));
     let mut primary_rx = primary.server.tx.subscribe();
 
     let mut admin = primary.unix(vec![Topic::Devices], false).await;
@@ -946,6 +947,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             matches!(m, ServerMsg::FocusListResp { .. })
         })
         .await;
+    // Everything the device is told from here on, live updates the engine sends on its own
+    // included, is read below: the index is taken as soon as the keep has been republished,
+    // before the relay wait and the quiet second.
+    let after_keep = b.conn.raw.len();
 
     // The control's alert arrives (so a push is possible at all) ...
     let alert = relay_gets(&relay, Duration::from_secs(20), |p| {
@@ -969,6 +974,10 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     let mut frames = Vec::new();
+    // The engine also tells a connected device its list as it changes, so the session
+    // was listed (and its tag given) until it was kept: what must hold is what the
+    // device is told once the keep has been republished. Read what is still in flight first.
+    b.conn.sync().await;
     for item_ref in [open_item.clone()] {
         b.conn.send(&ClientMsg::PushWaiting).await;
         b.conn
@@ -981,12 +990,21 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             .next_matching("PushDetail", |m| matches!(m, ServerMsg::PushDetail { .. }))
             .await;
     }
-    for raw in &b.conn.raw {
+    for raw in &b.conn.raw[after_keep..] {
         if raw.contains("push_waiting") || raw.contains("push_detail") {
             frames.push(raw.clone());
         }
     }
-    let received = relay.received_requests().await.unwrap_or_default();
+    // No frame of any kind after the keep names the kept session, whether the device asked
+    // for it or the engine sent it unasked.
+    assert!(
+        b.conn.raw[after_keep..]
+            .iter()
+            .all(|raw| !raw.contains(&kept_tag)),
+        "a frame after the keep carries the kept session's tag: {:#?}",
+        &b.conn.raw[after_keep..]
+    );
+    let received = apns_received(&relay);
     let bodies: Vec<String> = received
         .iter()
         .map(|r| String::from_utf8_lossy(&r.body).into_owned())
@@ -1002,15 +1020,24 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
     );
     let mut state_files = Vec::new();
     read_tree(&state_dir, &mut state_files);
-    let waiting_items = frames
+    // Every list the device is given once the session is kept (its own asked-for reply and
+    // any update the engine sent) holds exactly the one open session.
+    let lists: Vec<usize> = frames
         .iter()
         .filter_map(|f| serde_json::from_str::<Value>(f).ok())
         .filter(|v| v["type"] == "push_waiting")
-        .flat_map(|v| v["items"].as_array().cloned().unwrap_or_default())
-        .filter(|i| i["kind"] == "approval")
-        .count();
-    assert_eq!(
-        waiting_items, 1,
+        .map(|v| {
+            v["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter(|i| i["kind"] == "approval")
+                .count()
+        })
+        .collect();
+    assert!(
+        !lists.is_empty() && lists.iter().all(|n| *n == 1),
         "the kept session is not counted: {frames:#?}"
     );
     let everywhere: Vec<String> = bodies
@@ -1024,5 +1051,242 @@ async fn keeping_a_session_inside_the_grace_sends_no_push_and_leaks_no_tag() {
             !text.contains(&kept_tag),
             "the kept session's tag reached place {what}: {text}"
         );
+    }
+}
+
+// ── P1: the answer facts a device is given leave nothing for Apple or the disk ──
+//
+// The engine of this section is the same engine, in process, over the registry rig of
+// `tests/support/push_facts_rig.rs` and an injected clock. The facts a phone needs to draw and
+// answer a decision card (`may_answer`, `request_id`, `agent_class`, `since`, `deadline`, `tag`,
+// how an item `ended` and `by_device`) travel only on the authenticated socket: never in a body
+// handed to Apple, never in a sent-log line, never in `devices.json`. And what a decision said
+// (prompt, detail, labels) is in no `push_waiting` or `push_detail` reply, nor in an update the
+// engine sends a connected device on its own.
+
+#[path = "support/push_facts_rig.rs"]
+mod facts_rig;
+
+mod answer_facts_privacy {
+    use super::facts_rig::*;
+    use super::marker;
+    use nostromo::ipc::protocol::{ClientMsg, DecisionResolution, ServerMsg};
+    use nostromo::push::wire::AgentClass;
+    use serde_json::Value;
+
+    /// The names of the fields P1 adds to what a device is told.
+    const NEW_FIELDS: [&str; 8] = [
+        "may_answer",
+        "request_id",
+        "agent_class",
+        "since",
+        "deadline",
+        "tag",
+        "ended",
+        "by_device",
+    ];
+
+    fn all_keys(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    out.push(k.clone());
+                    all_keys(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|i| all_keys(i, out)),
+            _ => {}
+        }
+    }
+
+    fn assert_no_new_field(what: &str, v: &Value) {
+        let mut keys = Vec::new();
+        all_keys(v, &mut keys);
+        for field in NEW_FIELDS {
+            assert!(
+                !keys.iter().any(|k| k == field),
+                "{what} carries `{field}`: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_answer_fact_reaches_apple_the_sent_log_or_the_devices_file_and_no_decision_text_reaches_a_device_reply(
+    ) {
+        let mut rig = FactsRig::new();
+        rig.record_sink();
+        let ada = rig.iphone("Ada's iPhone", true);
+        rig.elig.allow(PERSONAL, &ada);
+
+        let prompt = marker("prompt");
+        let detail_text = marker("detail");
+        let label = marker("label");
+        let choice_detail = marker("choicedetail");
+        let session_tag = marker("tag");
+        let approval_tag = marker("apptag");
+        let answered_by = marker("device");
+        let texts = [&prompt, &detail_text, &label, &choice_detail];
+
+        let t0 = base();
+        rig.start(t0).await;
+
+        // A decision on the primary and one on a personal satellite, the Mac away so both are
+        // pushed at once; one with a deadline. And an approval session.
+        let deadline = t0 + secs(900);
+        let own = Ask::new(None, &req(1))
+            .away()
+            .deadline(deadline)
+            .tag(&session_tag)
+            .text(&prompt, &detail_text, &label, &choice_detail);
+        let sat = Ask::new(Some(PERSONAL), &req(2))
+            .away()
+            .agent(AgentClass::Perri)
+            .tag(&session_tag)
+            .text(&prompt, &detail_text, &label, &choice_detail);
+        let t1 = t0 + secs(15);
+        rig.feed(own.frame(), t1).await;
+        rig.feed(sat.frame(), t1).await;
+        rig.feed(
+            approval_frame(PERSONAL, &approval_tag, 1, AgentClass::Fred),
+            t1,
+        )
+        .await;
+        rig.engine.step_at(t1 + secs(31)).await;
+
+        // What a device reads while they wait, and after one is answered on a device.
+        let mut replies: Vec<Value> = Vec::new();
+        let (items, _) = rig.waiting(&ada, t1 + secs(32));
+        assert_eq!(items.len(), 3, "{items:?}");
+        replies.push(serde_json::to_value(rig.engine.waiting_at(&ada, t1 + secs(32))).unwrap());
+        for item in &items {
+            replies.push(
+                serde_json::to_value(rig.engine.detail_at(&ada, &item.item_ref, t1 + secs(32)))
+                    .unwrap(),
+            );
+        }
+        let answered = t1 + secs(40);
+        rig.feed(
+            resolved(
+                Some(PERSONAL),
+                &req(2),
+                DecisionResolution::Answered,
+                Some(&answered_by),
+            ),
+            answered,
+        )
+        .await;
+        rig.feed(
+            resolved(None, &req(1), DecisionResolution::Dismissed, None),
+            answered + secs(2),
+        )
+        .await;
+        rig.feed(
+            approval_frame(PERSONAL, &approval_tag, 0, AgentClass::Fred),
+            answered + secs(4),
+        )
+        .await;
+        for item in &items {
+            replies.push(
+                serde_json::to_value(rig.engine.detail_at(
+                    &ada,
+                    &item.item_ref,
+                    answered + secs(6),
+                ))
+                .unwrap(),
+            );
+        }
+        replies
+            .push(serde_json::to_value(rig.engine.waiting_at(&ada, answered + secs(6))).unwrap());
+        let ended_seen = replies.iter().filter(|r| r.get("ended").is_some()).count();
+        assert!(
+            ended_seen >= 2,
+            "the scenario did produce endings: {replies:#?}"
+        );
+        let asked_for = rig.take_sink();
+        assert!(!asked_for.is_empty(), "and live updates");
+
+        // ── Apple, the sent log, the devices file ──
+        let posts = rig.posts();
+        assert!(
+            !posts.is_empty(),
+            "the scenario did push (else this proves nothing)"
+        );
+        let sent_log = match rig.paired(&ada, &ClientMsg::PushSentLog).pop() {
+            Some(m @ ServerMsg::PushSentLog { .. }) => serde_json::to_value(m).unwrap(),
+            other => panic!("expected PushSentLog, got {other:?}"),
+        };
+        let files = rig.state_files();
+        assert!(
+            files.iter().any(|(n, _)| n == "devices.json")
+                && files.iter().any(|(n, _)| n == "sent.jsonl"),
+            "the files exist: {:?}",
+            files.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+        let mut surfaces: Vec<(String, Vec<Value>)> = vec![
+            ("an APNs body".into(), posts.clone()),
+            ("a sent-log reply".into(), vec![sent_log]),
+        ];
+        for (name, text) in &files {
+            let parsed: Vec<Value> = match serde_json::from_str::<Value>(text) {
+                Ok(whole) => vec![whole],
+                Err(_) => text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect(),
+            };
+            surfaces.push((format!("the state file {name}"), parsed));
+        }
+        let hidden_values = [
+            req(1),
+            req(2),
+            session_tag.clone(),
+            approval_tag.clone(),
+            answered_by.clone(),
+            deadline.to_rfc3339(),
+            deadline.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ];
+        for (what, values) in &surfaces {
+            for v in values {
+                assert_no_new_field(what, v);
+                let text = v.to_string();
+                for hidden in &hidden_values {
+                    assert!(
+                        !text.contains(hidden.as_str()),
+                        "{what} holds {hidden}: {text}"
+                    );
+                }
+                for t in texts {
+                    assert!(
+                        !text.contains(t.as_str()),
+                        "{what} holds decision text: {text}"
+                    );
+                }
+            }
+        }
+        for (name, text) in &files {
+            for hidden in &hidden_values {
+                assert!(!text.contains(hidden.as_str()), "{name} holds {hidden}");
+            }
+            for t in texts {
+                assert!(!text.contains(t.as_str()), "{name} holds decision text");
+            }
+        }
+
+        // ── no decision text in any reply a device reads or any update it is sent ──
+        let mut everything = replies.clone();
+        everything.extend(
+            asked_for
+                .iter()
+                .map(|(_, m)| serde_json::to_value(m).unwrap()),
+        );
+        for v in &everything {
+            let text = v.to_string();
+            for t in texts {
+                assert!(
+                    !text.contains(t.as_str()),
+                    "a device reply holds decision text: {text}"
+                );
+            }
+        }
     }
 }

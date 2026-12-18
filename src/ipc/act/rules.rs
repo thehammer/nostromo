@@ -18,7 +18,7 @@ use super::{ActKind, ActProof, ActRefusal};
 use super::{
     ACT_APPROVAL_EXPIRY, ACT_EXPIRY, ACT_FORWARD_SKEW, ACT_MAX_TEXT_BYTES, ACT_MAX_TEXT_SCALARS,
 };
-use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer};
+use crate::ipc::protocol::{ClientMsg, DeviceApproveAnswer, DeviceDecisionAnswer};
 use crate::ipc::router::{Bucket, Verdict};
 
 /// A signed action as both sides read it.
@@ -35,6 +35,8 @@ pub struct Action<'a> {
     pub answer: Option<AnswerBody<'a>>,
     /// The held tool-permission prompt an approve names; `None` for any other verb.
     pub approve: Option<ApproveBody<'a>>,
+    /// The open decision a decide names; `None` for any other verb.
+    pub decide: Option<DecideBody<'a>>,
     /// The pictures a send carries, as sent (empty for a text-only send and
     /// every other verb).
     pub images: &'a [DeviceActImage],
@@ -52,6 +54,14 @@ pub struct ApproveBody<'a> {
     pub card_digest: &'a str,
     pub nonce: &'a str,
     pub answer: DeviceApproveAnswer,
+}
+
+/// What a `DeviceActDecide` names: the request, the card digest and the answer.
+#[derive(Debug, Clone, Copy)]
+pub struct DecideBody<'a> {
+    pub request_id: &'a str,
+    pub card_digest: &'a str,
+    pub answer: &'a DeviceDecisionAnswer,
 }
 
 /// What a `DeviceActAnswer` names.
@@ -81,6 +91,7 @@ impl<'a> Action<'a> {
                 turn_id: None,
                 answer: None,
                 approve: None,
+                decide: None,
                 images,
                 checked: None,
                 proof,
@@ -98,6 +109,7 @@ impl<'a> Action<'a> {
                 turn_id: turn_id.as_deref(),
                 answer: None,
                 approve: None,
+                decide: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -124,6 +136,7 @@ impl<'a> Action<'a> {
                     option_label,
                 }),
                 approve: None,
+                decide: None,
                 images: &[],
                 checked: None,
                 proof,
@@ -148,6 +161,31 @@ impl<'a> Action<'a> {
                     card_digest,
                     nonce,
                     answer: *answer,
+                }),
+                decide: None,
+                images: &[],
+                checked: None,
+                proof,
+            }),
+            ClientMsg::DeviceActDecide {
+                host,
+                tag,
+                request_id,
+                card_digest,
+                answer,
+                proof,
+            } => Some(Self {
+                kind: ActKind::Decide,
+                host,
+                tag,
+                text: None,
+                turn_id: None,
+                answer: None,
+                approve: None,
+                decide: Some(DecideBody {
+                    request_id,
+                    card_digest,
+                    answer,
                 }),
                 images: &[],
                 checked: None,
@@ -197,8 +235,15 @@ impl<'a> Action<'a> {
                 .into_bytes(),
             );
         }
+        if let (ActKind::Decide, Some(d)) = (self.kind, &self.decide) {
+            return Cow::Owned(
+                super::decide::decide_body(d.request_id, d.card_digest, d.answer)
+                    .unwrap_or_default()
+                    .into_bytes(),
+            );
+        }
         match (self.kind, &self.answer) {
-            (ActKind::Approve, _) => Cow::Borrowed(&[]),
+            (ActKind::Approve | ActKind::Decide, _) => Cow::Borrowed(&[]),
             (ActKind::Send, _) => Cow::Borrowed(self.text.unwrap_or_default().as_bytes()),
             (ActKind::Stop, _) => Cow::Borrowed(self.turn_id.unwrap_or_default().as_bytes()),
             (ActKind::Answer, Some(a)) => Cow::Owned(
@@ -249,6 +294,14 @@ impl<'a> Action<'a> {
                     && is_b64url(a.nonce, 22)
                     && a.answer != DeviceApproveAnswer::Unknown
             });
+            if !ok {
+                return Err(ActRefusal::Malformed);
+            }
+        }
+        if self.kind == ActKind::Decide {
+            let ok = self
+                .decide
+                .is_some_and(|d| super::decide::decide_shape_ok(&d));
             if !ok {
                 return Err(ActRefusal::Malformed);
             }
@@ -423,7 +476,7 @@ pub fn check_fresh(created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
 /// [`check_fresh`] with the expiry of `kind`: 60 s for an approve, 120 s for the rest.
 pub fn check_fresh_for(kind: ActKind, created_at_ms: u64, now_ms: u64) -> Result<(), ActRefusal> {
     let expiry = match kind {
-        ActKind::Approve => ACT_APPROVAL_EXPIRY,
+        ActKind::Approve | ActKind::Decide => ACT_APPROVAL_EXPIRY,
         _ => ACT_EXPIRY,
     };
     check_fresh_within(created_at_ms, now_ms, expiry)
@@ -539,7 +592,7 @@ impl DeviceLimits {
             return false;
         }
         // An answer sent as a message spends the same allowance as a send.
-        if !matches!(kind, ActKind::Stop | ActKind::Approve)
+        if !matches!(kind, ActKind::Stop | ActKind::Approve | ActKind::Decide)
             && self.messages.take(now) != Verdict::Allow
         {
             return false;

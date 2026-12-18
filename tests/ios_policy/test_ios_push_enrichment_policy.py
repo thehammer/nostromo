@@ -23,9 +23,11 @@ is shown, even after the app was force-quit. What it may do is small and checkab
    repository's own words and must not reach a log).
 
 6. Device approvals, slice 2c (a notification can never answer or reveal an approval):
-   (a) no `UNNotificationAction(` / `UNTextInputNotificationAction(` is constructed anywhere in `iOS/` or
-   Kit's sources; (b) every `UNNotificationCategory(` in `iOS/` is registered with `actions: []` and the
-   registered ids are exactly the five `nostromo.<kind>` ids the relay sends; (c) `EnrichmentPolicy.
+   (a) no `UNTextInputNotificationAction(` anywhere, and `UNNotificationAction(` only in
+   `PushAppDelegate.swift`, built from the Kit's `NotificationActions` table (no string literal there: the
+   table's own test pins that there is no Allow); (b) every `UNNotificationCategory(` in `iOS/` takes its
+   actions from `NotificationActions.actions(forCategory:)` (or `[]`), never a hand-written list, and the
+   ids are exactly the five `nostromo.<kind>` ids the relay sends; (c) `EnrichmentPolicy.
    shouldEnrich` returns false for an approval before it reads `hostClasses`; (d) the extension's own
    sources never name approval routing or `push_detail` handling (that is the app's, via the Kit).
 
@@ -402,12 +404,20 @@ EXTENSION_FORBIDDEN = re.compile(
     r"|\.tapped\b|\.approval\b|\"approval\"")
 
 
+ACTION_BUILDER = "PushAppDelegate.swift"
+
+
 def notification_action_violations(files):
-    """A notification action constructed in code (comments ignored): a notification must carry none."""
+    """A notification action constructed in code (comments ignored) anywhere but `PushAppDelegate.swift`,
+    or there with a string literal (it must be built from the Kit's table), or any text-input action."""
     out = []
     for path, source in files:
-        for m in NOTIFICATION_ACTION.finditer(_strip_comments(source)):
-            out.append((path, m.group(0)))
+        code = _strip_comments(source)
+        for m in NOTIFICATION_ACTION.finditer(code):
+            if os.path.basename(path) != ACTION_BUILDER or m.group(0).startswith("UNTextInput"):
+                out.append((path, m.group(0)))
+            elif '"' in _call_arguments(code, m.end() - 1):
+                out.append((path, "action built from a literal: " + m.group(0)))
     return out
 
 
@@ -431,21 +441,19 @@ def _call_arguments(code, open_index):
 
 
 def category_violations(files):
-    """Every `UNNotificationCategory(` registers `actions: []`, and the ids named in the files that
-    register categories are exactly CATEGORY_IDS. An empty result is a pass; no category at all is not."""
+    """Every `UNNotificationCategory(` takes `actions: []` or the Kit table's `NotificationActions.actions(
+    forCategory:)`, and the ids named in the given files are exactly CATEGORY_IDS. An empty result is a
+    pass; no category at all is not."""
     out = []
     ids, calls = set(), 0
     for path, source in files:
         code = _strip_comments(source)
-        found = list(CATEGORY_CALL.finditer(code))
-        if not found:
-            continue
         ids.update(CATEGORY_ID_LITERAL.findall(code))
-        for m in found:
+        for m in CATEGORY_CALL.finditer(code):
             calls += 1
             args = _call_arguments(code, m.end() - 1)
-            if not re.search(r"\bactions\s*:\s*\[\s*\]", args):
-                out.append((path, "category without `actions: []`: " + args.strip()[:60]))
+            if not re.search(r"\bactions\s*:\s*(\[\s*\]|NotificationActions\.actions\(forCategory:[^)]*\)(\.map\([^)]*\))?)", args):
+                out.append((path, "category with its own actions: " + args.strip()[:60]))
     if calls == 0:
         out.append(("iOS", "no UNNotificationCategory is registered"))
     if ids != CATEGORY_IDS:
@@ -729,7 +737,7 @@ class ExtensionLoggingPolicyTests(unittest.TestCase):
 
 
 class NoNotificationActionPolicyTests(unittest.TestCase):
-    def test_no_app_or_kit_source_constructs_a_notification_action(self):
+    def test_only_the_app_delegate_builds_actions_and_only_from_the_kit_table(self):
         paths = _swift_files(IOS_ROOT) + _swift_files(KIT_SOURCES)
         names = {os.path.basename(p) for p in paths}
         for expected in ("PushAppDelegate.swift", "NotificationService.swift", "EnrichmentPolicy.swift"):
@@ -740,6 +748,13 @@ class NoNotificationActionPolicyTests(unittest.TestCase):
         for source in ('let a = UNNotificationAction(identifier: "x", title: "Approve", options: [])',
                        'let a = UNTextInputNotificationAction (identifier: "x", title: "t", options: [])'):
             self.assertEqual(len(notification_action_violations([("X.swift", source)])), 1, source)
+
+    def test_the_one_builder_may_build_from_the_table_but_not_from_a_literal(self):
+        table = "UNNotificationAction(identifier: spec.identifier, title: spec.title, options: options)"
+        literal = 'UNNotificationAction(identifier: "allow", title: "Allow", options: [])'
+        self.assertEqual(notification_action_violations([("iOS/Nostromo/PushAppDelegate.swift", table)]), [])
+        self.assertEqual(len(notification_action_violations([("iOS/Nostromo/PushAppDelegate.swift", literal)])), 1)
+        self.assertEqual(len(notification_action_violations([("iOS/Nostromo/Other.swift", table)])), 1)
 
     def test_a_comment_or_a_longer_name_is_not_a_violation(self):
         for source in ("// UNNotificationAction( would let a banner approve",
@@ -756,9 +771,13 @@ class NotificationCategoryPolicyTests(unittest.TestCase):
         }
     """
 
-    def test_the_real_categories_carry_no_actions_and_are_exactly_the_five_the_relay_sends(self):
-        paths = _swift_files(IOS_ROOT)
+    def test_the_real_categories_take_the_kit_table_and_are_exactly_the_five_the_relay_sends(self):
+        paths = _swift_files(IOS_ROOT) + [os.path.join(KIT_PUSH_DIR, "NotificationActions.swift")]
         self.assertEqual(category_violations([(p, _read(p)) for p in paths]), [])
+
+    def test_a_registration_from_the_kit_table_passes(self):
+        source = self.GOOD.replace("actions: []", "actions: NotificationActions.actions(forCategory: $0).map(Self.action)")
+        self.assertEqual(category_violations([("X.swift", source)]), [])
 
     def test_the_synthetic_good_registration_passes(self):
         self.assertEqual(category_violations([("X.swift", self.GOOD)]), [])

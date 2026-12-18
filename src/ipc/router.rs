@@ -175,6 +175,7 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::FocusRegistryUpdated { host, .. }
         | ServerMsg::FocusCreated { host, .. }
         | ServerMsg::DecisionRequest { host, .. }
+        | ServerMsg::DeviceDecisionCard { host, .. }
         | ServerMsg::DecisionResolved { host, .. }
         | ServerMsg::ApprovalPending { host, .. }
         | ServerMsg::TrackerSummary { host, .. } => host.as_deref(),
@@ -225,6 +226,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::FocusLayout { tag, .. }
         | ServerMsg::PaneContent { tag, .. }
         | ServerMsg::DecisionRequest { tag, .. }
+        | ServerMsg::DeviceDecisionCard { tag, .. }
         | ServerMsg::DecisionResolved { tag, .. }
         | ServerMsg::ApprovalRequest { tag, .. }
         | ServerMsg::ApprovalPreview { tag, .. }
@@ -271,6 +273,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         ServerMsg::Welcome { .. }
         | ServerMsg::TeriState { .. }
         | ServerMsg::FredState { .. }
+        | ServerMsg::SlackState { .. }
+        | ServerMsg::SlackConversation { .. }
+        | ServerMsg::SlackResult { .. }
         | ServerMsg::Pong
         | ServerMsg::Error { .. }
         | ServerMsg::MotherPeek { .. }
@@ -281,6 +286,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::ApprovalsLogRefused { .. }
         | ServerMsg::ApprovalAnswerRefused { .. }
         | ServerMsg::ClaudeLoginState { .. }
+        | ServerMsg::SessionAutostartState { .. }
         | ServerMsg::ActivityHealth { .. }
         | ServerMsg::WorkSourceStatus { .. }
         | ServerMsg::WorkSnapshot { .. }
@@ -312,6 +318,14 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::RunCommandRunError { .. }
         | ServerMsg::RemoteShellTargets { .. }
         | ServerMsg::RemoteShellResolved { .. }
+        | ServerMsg::EnvTunnelConfirmRequest { .. }
+        | ServerMsg::EnvTunnelResolved { .. }
+        | ServerMsg::EnvTunnelOpened { .. }
+        | ServerMsg::EnvTunnelRefused { .. }
+        | ServerMsg::EnvTunnelList { .. }
+        | ServerMsg::EnvPolicyPreview { .. }
+        | ServerMsg::EnvPolicyState { .. }
+        | ServerMsg::EnvTunnelUnsanctioned { .. }
         | ServerMsg::DaemonReconnected
         | ServerMsg::AuthoredPrPreview { .. }
         | ServerMsg::AuthoredPrNotifyResult { .. }
@@ -319,6 +333,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::AuthoredPrLinkResult { .. }
         | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. }
+        | ServerMsg::PerriQueueActResult { .. }
+        | ServerMsg::PerriQueueHistoryResp { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
@@ -330,6 +346,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PushWaiting { .. }
         | ServerMsg::PushDetail { .. }
         | ServerMsg::PushStatus(_)
+        | ServerMsg::PushAdmin { .. }
+        | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
         | ServerMsg::Devices { .. }
@@ -346,6 +364,7 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::FocusDevicePresence { .. }
         | ServerMsg::FocusDeviceGates { .. }
         | ServerMsg::DeviceApprovalsState { .. }
+        | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::DeviceSharingResult { .. }
         | ServerMsg::DeviceSharingState { .. }
         | ServerMsg::Hosts { .. }
@@ -400,6 +419,9 @@ const NEVER_FROM_SATELLITE: &[&str] = &[
     // A held tool-permission prompt in full: a reply to one routed attach, to
     // one Act device; never state a satellite publishes.
     "session_approval_card",
+    // A work satellite's decision in full: its own carrier (`act_reply`), to
+    // the primary's memory and to Act devices only.
+    "device_decision_card",
 ];
 
 /// The administrative classes and the named list. Applied to what a satellite
@@ -447,6 +469,11 @@ pub enum IngestDrop {
     /// `devices_may_answer`, or `devices_may_answer` with nothing held) or a
     /// repository or owner is not in its shape.
     ApprovalFacts,
+    /// A `decision_request`'s facts are inconsistent: `devices_may_answer`
+    /// together with `stays_on_host`, or `you_may_answer` (the primary's alone),
+    /// (a work host's `devices_may_answer` is allowed: it carries only the two
+    /// closed facts, and the text travels as `device_decision_card`).
+    DecisionFacts,
 }
 
 /// The push facts a satellite may stamp on `approval_pending` (device
@@ -512,6 +539,119 @@ fn split_push_facts(msg: ServerMsg) -> (ServerMsg, Option<(u32, PushFacts)>) {
     }
 }
 
+/// What a satellite may stamp on a `decision_request`: `devices_may_answer`
+/// (split off the frame like the approval facts: no peer is sent it).
+/// `you_may_answer` is the primary's alone, so any a satellite sets is carried
+/// here to be refused.
+struct DecisionFacts {
+    devices_may_answer: bool,
+    stays_on_host: bool,
+    you_may_answer: bool,
+}
+
+impl DecisionFacts {
+    /// Never `you_may_answer`, and never `devices_may_answer` with a content
+    /// that keeps the decision on its Mac.
+    fn consistent(&self) -> bool {
+        !self.you_may_answer && !(self.devices_may_answer && self.stays_on_host)
+    }
+}
+
+/// `msg` without a decision request's `devices_may_answer`, and the facts.
+fn split_decision_facts(msg: ServerMsg) -> (ServerMsg, Option<DecisionFacts>) {
+    match msg {
+        ServerMsg::DecisionRequest {
+            tag,
+            request_id,
+            prompt,
+            detail,
+            choices,
+            context_pane_id,
+            host,
+            deadline,
+            agent_class,
+            operator_presence,
+            repo,
+            repo_owner,
+            devices_may_answer,
+            stays_on_host,
+            you_may_answer,
+        } => {
+            let facts = DecisionFacts {
+                devices_may_answer,
+                stays_on_host: stays_on_host.is_some(),
+                you_may_answer,
+            };
+            (
+                ServerMsg::DecisionRequest {
+                    tag,
+                    request_id,
+                    prompt,
+                    detail,
+                    choices,
+                    context_pane_id,
+                    host,
+                    deadline,
+                    agent_class,
+                    operator_presence,
+                    repo,
+                    repo_owner,
+                    devices_may_answer: false,
+                    stays_on_host,
+                    you_may_answer: false,
+                },
+                Some(facts),
+            )
+        }
+        other => (other, None),
+    }
+}
+
+/// A device's name as a satellite reports it in `decision_resolved.by_device`,
+/// redacted again here (the primary trusts no satellite's text): control and
+/// format characters stripped, and dropped when empty or longer than 64
+/// characters.
+pub(crate) fn redact_by_device(name: &str) -> Option<String> {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !crate::approvals::device::is_hidden_char(*c))
+        .collect();
+    (!clean.is_empty() && clean.chars().count() <= 64).then_some(clean)
+}
+
+/// `msg` with a resolved decision's `by_device` redacted again.
+fn with_redacted_by_device(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::DecisionResolved {
+            tag,
+            request_id,
+            resolution,
+            choice_id,
+            host,
+            by_device,
+        } => ServerMsg::DecisionResolved {
+            tag,
+            request_id,
+            resolution,
+            choice_id,
+            host,
+            by_device: by_device.as_deref().and_then(redact_by_device),
+        },
+        other => other,
+    }
+}
+
+/// An admitted `decision_request` with the host's `devices_may_answer` back on it.
+fn with_devices_may_answer(mut msg: ServerMsg) -> ServerMsg {
+    if let ServerMsg::DecisionRequest {
+        devices_may_answer, ..
+    } = &mut msg
+    {
+        *devices_may_answer = true;
+    }
+    msg
+}
+
 /// Put the push facts back on an admitted `approval_pending`.
 fn with_push_facts(msg: ServerMsg, facts: PushFacts) -> ServerMsg {
     match msg {
@@ -557,22 +697,37 @@ pub fn ingest_from_satellite(
             return Err(IngestDrop::ApprovalFacts);
         }
     }
+    // A decision request's facts likewise: judged apart from the rest.
+    let (msg, decision) = split_decision_facts(msg);
+    if decision.as_ref().is_some_and(|d| !d.consistent()) {
+        return Err(IngestDrop::DecisionFacts);
+    }
     // Step 4: the shape the record's egress allows.
     match record.egress {
         Egress::Work => {
             if !is_uplink_metadata_shape(&msg) {
                 return Err(IngestDrop::Shape);
             }
-            // A work host's push facts are never kept: it publishes metadata only.
-            Ok(msg)
+            // A work host's push facts are never kept: it publishes metadata
+            // only. Its decision's two closed facts are (`devices_may_answer`
+            // and `stays_on_host`); the text is the card's, never this frame's.
+            Ok(match decision {
+                Some(d) if d.devices_may_answer => with_devices_may_answer(msg),
+                _ => msg,
+            })
         }
         Egress::Personal => {
             if !unchanged_by_tcp_outbound(&msg, tags) {
                 return Err(IngestDrop::Egress);
             }
-            Ok(match facts {
+            let msg = match facts {
                 Some((_, facts)) => with_push_facts(msg, facts),
                 None => msg,
+            };
+            let msg = with_redacted_by_device(msg);
+            Ok(match decision {
+                Some(d) if d.devices_may_answer => with_devices_may_answer(msg),
+                _ => msg,
             })
         }
     }
@@ -897,6 +1052,14 @@ impl Router {
         self.inner.lock().unwrap().hosts.contains_key(name)
     }
 
+    /// Names of every connected satellite, whatever its egress.
+    pub fn connected_hosts(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        let mut hosts: Vec<String> = inner.hosts.keys().cloned().collect();
+        hosts.sort();
+        hosts
+    }
+
     /// Names of the connected satellites whose egress is `personal`.
     pub fn personal_hosts(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
@@ -935,15 +1098,16 @@ impl Router {
     /// under the host table's lock: `build` is given that connection's id, so
     /// what it puts in the frame (a roster's boot id) always matches the
     /// connection the frame goes down. `false` when the host is not connected
-    /// or is a `work` host (`build` is not called then).
-    pub fn send_server_to_personal_host_with(
+    /// (`build` is not called then). Any egress: a work satellite is told who
+    /// holds Act too, since it takes a device's decision answer.
+    pub fn send_server_to_host_with(
         &self,
         name: &str,
         build: impl FnOnce(u64) -> ServerMsg,
     ) -> bool {
         let inner = self.inner.lock().unwrap();
         match inner.hosts.get(name) {
-            Some(up) if up.egress == Egress::Personal => up
+            Some(up) => up
                 .tx
                 .send(UplinkFrame::Server {
                     msg: build(up.conn_id),
@@ -958,9 +1122,9 @@ impl Router {
         self.inner.lock().unwrap().hosts.get(name).map(|u| u.egress)
     }
 
-    /// Send a device's action to connected **personal** host `name`. A `work`
-    /// host is never sent one (`EgressMetadata`); an absent host is
-    /// `NotConnected`.
+    /// Send a device's action to connected host `name`. A `work` host is sent
+    /// a `device_act_decide` and nothing else (`EgressMetadata`); an absent
+    /// host is `NotConnected`.
     pub fn send_act(
         &self,
         name: &str,
@@ -986,7 +1150,8 @@ impl Router {
             .hosts
             .get(name)
             .ok_or(HostUnavailableReason::NotConnected)?;
-        if up.egress != Egress::Personal {
+        // The one verb a work host is sent: a decision's answer.
+        if up.egress != Egress::Personal && !matches!(msg, ClientMsg::DeviceActDecide { .. }) {
             return Err(HostUnavailableReason::EgressMetadata);
         }
         up.tx
@@ -1501,6 +1666,19 @@ impl Router {
                 .published
                 .get(host)
                 .is_some_and(|tags| tags.contains(tag))
+    }
+
+    /// Does `host`'s published registry list `tag` right now, whatever its
+    /// shape? A work host lists its sessions under pseudonymous tags, and drops
+    /// one that turned sensitive or protected: the rule a work decision card is
+    /// kept and written by.
+    pub fn lists(&self, host: &str, tag: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .published
+            .get(host)
+            .is_some_and(|tags| tags.contains(tag))
     }
 
     /// Does `device_id` hold a live routed attach to `tag` on `host` that asked
@@ -3002,6 +3180,7 @@ mod tests {
                 enabled_agents: None,
                 disabled_agents: None,
                 seq_epoch: None,
+                host: None,
             },
             ServerMsg::Pong,
             ServerMsg::DeviceUnpaired,
@@ -3901,5 +4080,438 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// What the primary admits of a satellite's decisions: the facts a personal host
+/// stamps on a `decision_request` for its devices, and the device name on a
+/// `decision_resolved` (`docs/device-decisions.md`).
+#[cfg(test)]
+mod decision_ingest_tests {
+    use super::*;
+    use crate::ipc::protocol::{DecisionChoice, DecisionResolution, DecisionStay};
+
+    fn rec(name: &str, egress: Egress) -> SatelliteRecord {
+        SatelliteRecord {
+            name: name.into(),
+            egress,
+        }
+    }
+
+    fn request(
+        host: &str,
+        devices_may_answer: bool,
+        stays_on_host: Option<DecisionStay>,
+        you_may_answer: bool,
+    ) -> ServerMsg {
+        ServerMsg::DecisionRequest {
+            tag: "cody-1".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![
+                DecisionChoice {
+                    id: "yes".into(),
+                    label: "Yes".into(),
+                    detail: None,
+                    is_default: false,
+                },
+                DecisionChoice {
+                    id: "no".into(),
+                    label: "No".into(),
+                    detail: None,
+                    is_default: false,
+                },
+            ],
+            context_pane_id: None,
+            host: Some(host.into()),
+            deadline: None,
+            agent_class: None,
+            operator_presence: None,
+            repo: None,
+            repo_owner: None,
+            devices_may_answer,
+            stays_on_host,
+            you_may_answer,
+        }
+    }
+
+    fn resolved(host: &str, by_device: Option<&str>) -> ServerMsg {
+        ServerMsg::DecisionResolved {
+            tag: "cody-1".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            resolution: DecisionResolution::Answered,
+            choice_id: Some("yes".into()),
+            host: Some(host.into()),
+            by_device: by_device.map(str::to_string),
+        }
+    }
+
+    fn flags(msg: &ServerMsg) -> (bool, Option<DecisionStay>, bool) {
+        match msg {
+            ServerMsg::DecisionRequest {
+                devices_may_answer,
+                stays_on_host,
+                you_may_answer,
+                ..
+            } => (*devices_may_answer, *stays_on_host, *you_may_answer),
+            other => panic!("not a decision request: {other:?}"),
+        }
+    }
+
+    fn by_device_of(msg: &ServerMsg) -> Option<String> {
+        match msg {
+            ServerMsg::DecisionResolved { by_device, .. } => by_device.clone(),
+            other => panic!("not a resolved decision: {other:?}"),
+        }
+    }
+
+    fn ingest(egress: Egress, msg: ServerMsg) -> Result<ServerMsg, IngestDrop> {
+        ingest_from_satellite(&rec("kobe", egress), msg, &SensitiveTags::default())
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_that_its_devices_may_answer_is_admitted_and_keeps_the_fact() {
+        let admitted = ingest(Egress::Personal, request("kobe", true, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (true, None, false));
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_with_no_facts_is_admitted_as_it_is() {
+        let admitted = ingest(Egress::Personal, request("kobe", false, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (false, None, false));
+    }
+
+    #[test]
+    fn a_personal_hosts_decision_that_stays_on_the_host_is_admitted_and_still_says_so() {
+        let admitted = ingest(
+            Egress::Personal,
+            request("kobe", false, Some(DecisionStay::TooManyChoices), false),
+        )
+        .unwrap();
+        assert_eq!(
+            flags(&admitted),
+            (false, Some(DecisionStay::TooManyChoices), false)
+        );
+    }
+
+    #[test]
+    fn a_personal_hosts_devices_may_answer_with_stays_on_host_is_refused_decision_facts() {
+        for stay in [
+            DecisionStay::TooManyChoices,
+            DecisionStay::HiddenCharacters,
+            DecisionStay::TooLong,
+        ] {
+            assert_eq!(
+                ingest(Egress::Personal, request("kobe", true, Some(stay), false)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "{stay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_satellite_cannot_say_you_may_answer_the_primary_alone_does() {
+        for devices_may_answer in [false, true] {
+            assert_eq!(
+                ingest(
+                    Egress::Personal,
+                    request("kobe", devices_may_answer, None, true)
+                )
+                .unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "personal, devices_may_answer={devices_may_answer}"
+            );
+            assert_eq!(
+                ingest(
+                    Egress::Work,
+                    request("kobe", devices_may_answer, None, true)
+                )
+                .unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "work, devices_may_answer={devices_may_answer}"
+            );
+        }
+    }
+
+    /// A work host's decision as it publishes it: the metadata shell (a
+    /// pseudonymous tag, no text, choices `c0..`), with the two closed facts.
+    fn shell(
+        host: &str,
+        devices_may_answer: bool,
+        stays_on_host: Option<DecisionStay>,
+        you_may_answer: bool,
+    ) -> ServerMsg {
+        let mut msg = request(host, devices_may_answer, stays_on_host, you_may_answer);
+        if let ServerMsg::DecisionRequest {
+            tag,
+            prompt,
+            choices,
+            ..
+        } = &mut msg
+        {
+            *tag = "f-0a1b2c3d".into();
+            prompt.clear();
+            for (i, c) in choices.iter_mut().enumerate() {
+                c.id = format!("c{i}");
+                c.label.clear();
+            }
+        }
+        msg
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_its_devices_may_answer_is_admitted_and_keeps_the_fact() {
+        let admitted = ingest(Egress::Work, shell("kobe", true, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (true, None, false));
+    }
+
+    #[test]
+    fn a_work_hosts_decision_with_no_facts_is_admitted_with_none() {
+        let admitted = ingest(Egress::Work, shell("kobe", false, None, false)).unwrap();
+        assert_eq!(flags(&admitted), (false, None, false));
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_stays_on_the_host_is_admitted_and_still_says_so() {
+        let admitted = ingest(
+            Egress::Work,
+            shell("kobe", false, Some(DecisionStay::HiddenCharacters), false),
+        )
+        .unwrap();
+        assert_eq!(
+            flags(&admitted),
+            (false, Some(DecisionStay::HiddenCharacters), false)
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_inconsistent_or_forged_facts_are_still_refused_whole() {
+        // Both facts together.
+        for stay in [
+            DecisionStay::TooManyChoices,
+            DecisionStay::HiddenCharacters,
+            DecisionStay::TooLong,
+        ] {
+            assert_eq!(
+                ingest(Egress::Work, shell("kobe", true, Some(stay), false)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "{stay:?}"
+            );
+        }
+        // `you_may_answer` is the primary's alone.
+        for may in [false, true] {
+            assert_eq!(
+                ingest(Egress::Work, shell("kobe", may, None, true)).unwrap_err(),
+                IngestDrop::DecisionFacts,
+                "devices_may_answer={may}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_decision_that_carries_any_text_is_still_refused_whatever_its_facts() {
+        for may in [false, true] {
+            assert_eq!(
+                ingest(Egress::Work, request("kobe", may, None, false)).unwrap_err(),
+                IngestDrop::Shape,
+                "a decision with its text, devices_may_answer={may}"
+            );
+            let mut with_prompt = shell("kobe", may, None, false);
+            if let ServerMsg::DecisionRequest { prompt, .. } = &mut with_prompt {
+                *prompt = "Ship it?".into();
+            }
+            assert_eq!(
+                ingest(Egress::Work, with_prompt).unwrap_err(),
+                IngestDrop::Shape,
+                "a prompt on the shell, devices_may_answer={may}"
+            );
+            let mut with_label = shell("kobe", may, None, false);
+            if let ServerMsg::DecisionRequest { choices, .. } = &mut with_label {
+                choices[0].label = "Yes".into();
+            }
+            assert_eq!(
+                ingest(Egress::Work, with_label).unwrap_err(),
+                IngestDrop::Shape,
+                "a label on the shell, devices_may_answer={may}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_resolved_decision_never_names_a_device() {
+        let mut ok = resolved("kobe", None);
+        if let ServerMsg::DecisionResolved { tag, choice_id, .. } = &mut ok {
+            *tag = "f-0a1b2c3d".into();
+            *choice_id = None;
+        }
+        let admitted = ingest(Egress::Work, ok.clone()).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+
+        let mut names = ok;
+        if let ServerMsg::DecisionResolved { by_device, .. } = &mut names {
+            *by_device = Some("Rivera iPhone".into());
+        }
+        assert_eq!(
+            ingest(Egress::Work, names).unwrap_err(),
+            IngestDrop::Shape,
+            "a device's name on a work host's resolved decision is refused"
+        );
+    }
+
+    #[test]
+    fn a_work_hosts_device_decision_card_cannot_be_published() {
+        let card = ServerMsg::DeviceDecisionCard {
+            tag: "f-0a1b2c3d".into(),
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt: "Ship it?".into(),
+            detail: None,
+            choices: vec![],
+            host: Some("kobe".into()),
+            deadline: None,
+            agent_class: None,
+            stays_on_host: None,
+        };
+        for egress in [Egress::Work, Egress::Personal] {
+            assert_eq!(
+                ingest(egress, card.clone()).unwrap_err(),
+                IngestDrop::NeverFromSatellite,
+                "{egress:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_hosts_decision_never_comes_out_with_the_fact() {
+        // Whatever else the primary does with it, it is never admitted carrying
+        // `devices_may_answer`.
+        if let Ok(admitted) = ingest(Egress::Work, request("kobe", false, None, false)) {
+            assert_eq!(flags(&admitted), (false, None, false));
+        }
+    }
+
+    #[test]
+    fn a_decision_stamped_for_another_host_is_still_a_wrong_host() {
+        assert_eq!(
+            ingest(Egress::Personal, request("sendai", true, None, false)).unwrap_err(),
+            IngestDrop::WrongHost
+        );
+    }
+
+    // ── the device that answered ─────────────────────────────────────────────
+
+    #[test]
+    fn a_device_name_is_kept_when_it_is_clean() {
+        assert_eq!(
+            redact_by_device("Rivera iPhone").as_deref(),
+            Some("Rivera iPhone")
+        );
+        let admitted = ingest(Egress::Personal, resolved("kobe", Some("Rivera iPhone"))).unwrap();
+        assert_eq!(by_device_of(&admitted).as_deref(), Some("Rivera iPhone"));
+    }
+
+    #[test]
+    fn control_and_hidden_characters_are_stripped_from_a_device_name() {
+        for (dirty, clean) in [
+            ("Riv\u{0}era\u{7}iPhone", "RiveraiPhone"),
+            ("Rivera\u{202e}iPhone", "RiveraiPhone"),
+            ("Rivera\u{200b}iPhone", "RiveraiPhone"),
+            ("line\nbreak\tand\rreturn", "linebreakandreturn"),
+            ("Rivera \u{1b}[31mphone", "Rivera [31mphone"),
+        ] {
+            assert_eq!(redact_by_device(dirty).as_deref(), Some(clean), "{dirty:?}");
+            let admitted = ingest(Egress::Personal, resolved("kobe", Some(dirty))).unwrap();
+            assert_eq!(by_device_of(&admitted).as_deref(), Some(clean), "{dirty:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_name_that_is_empty_or_only_hidden_characters_is_dropped() {
+        for name in ["", "\u{0}", "\u{200b}\u{202e}", "\n\t"] {
+            assert_eq!(redact_by_device(name), None, "{name:?}");
+            let admitted = ingest(Egress::Personal, resolved("kobe", Some(name))).unwrap();
+            assert_eq!(by_device_of(&admitted), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_name_over_64_characters_is_dropped_and_64_is_kept() {
+        let ok = "n".repeat(64);
+        let long = "n".repeat(65);
+        assert_eq!(redact_by_device(&ok), Some(ok.clone()));
+        assert_eq!(redact_by_device(&long), None);
+        let admitted = ingest(Egress::Personal, resolved("kobe", Some(&long))).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+        // Characters, not bytes.
+        let wide = "é".repeat(64);
+        assert_eq!(redact_by_device(&wide), Some(wide.clone()));
+    }
+
+    #[test]
+    fn a_resolved_decision_without_a_device_name_is_admitted_unchanged() {
+        let admitted = ingest(Egress::Personal, resolved("kobe", None)).unwrap();
+        assert_eq!(by_device_of(&admitted), None);
+        match admitted {
+            ServerMsg::DecisionResolved {
+                choice_id, host, ..
+            } => {
+                assert_eq!(choice_id.as_deref(), Some("yes"));
+                assert_eq!(host.as_deref(), Some("kobe"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod work_host_table_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    fn router_with_both() -> (
+        Router,
+        mpsc::UnboundedReceiver<UplinkFrame>,
+        mpsc::UnboundedReceiver<UplinkFrame>,
+    ) {
+        let router = Router::new();
+        let (work_tx, work_rx) = mpsc::unbounded_channel();
+        let (personal_tx, personal_rx) = mpsc::unbounded_channel();
+        router.register("tokyo-work", Egress::Work, work_tx);
+        router.register("kobe", Egress::Personal, personal_tx);
+        (router, work_rx, personal_rx)
+    }
+
+    #[test]
+    fn connected_hosts_names_every_satellite_and_personal_hosts_only_the_personal_ones() {
+        let (router, _w, _p) = router_with_both();
+        assert_eq!(router.connected_hosts(), vec!["kobe", "tokyo-work"]);
+        assert_eq!(router.personal_hosts(), vec!["kobe"]);
+    }
+
+    #[test]
+    fn a_server_frame_built_for_the_connection_goes_to_a_work_host_too() {
+        let (router, mut work, mut personal) = router_with_both();
+        for host in ["tokyo-work", "kobe"] {
+            assert!(
+                router.send_server_to_host_with(host, |conn| ServerMsg::DeviceActRoster {
+                    boot: format!("boot.{conn}"),
+                    seq: 1,
+                    devices: vec![],
+                }),
+                "{host}"
+            );
+        }
+        for rx in [&mut work, &mut personal] {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(UplinkFrame::Server {
+                    msg: ServerMsg::DeviceActRoster { .. }
+                })
+            ));
+        }
+        assert!(
+            !router.send_server_to_host_with("nowhere", |_| panic!("never built")),
+            "an absent host is not built for"
+        );
     }
 }

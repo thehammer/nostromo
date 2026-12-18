@@ -629,12 +629,28 @@ SEND_STATE = os.path.join(REPO_ROOT, "Shared", "NostromoKit", "Sources", "Nostro
 # (`ActGrantCopy.alert(...)` is words, not a presentation).
 PRESENTATION = re.compile(r"\.(sheet|popover|photosPicker|fullScreenCover|confirmationDialog|inspector)\(|"
                           r"(?<![\w])\.(alert)\(")
-BOUND_NAME = re.compile(r"\b(?:isPresented|item)\s*:\s*\$([A-Za-z_]\w*)")
+# The bound state, DOTTED when it is (`$session.denyRequest`): registering `session.securingNotice` must not
+# satisfy a sheet bound to `session.denyRequest`.
+BOUND_NAME = re.compile(r"\b(?:isPresented|item)\s*:\s*\$([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
 VIEW_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final)\s+)*(?:struct|class)\s+(\w+)[^{\n]*:"
                        r"[^{\n]*\b(?:View|UIViewRepresentable)\b", re.M)
 # The one presentation in the tree that is not a cover to register: the approval card's own paged
 # reader IS the reading surface (its last page feeds the gate directly: `onLastPage`).
 COVER_ALLOWLIST = {("ApprovalCardView.swift", "showsReader")}
+# The one system presentation over a chat that is NOT registered as a cover: the system text-selection
+# edit menu on selected reply text. It is system UI that appears only on the person's own long-press on
+# a reply and cannot report being shown. It can never apply to an approval card's own text: the card
+# files must not enable selection (`card_text_selection_violations` in test_ios_conversation_rules.py,
+# and the guard below).
+UNREGISTERED_SYSTEM_MENU = "system text-selection edit menu on selected reply text"
+CARD_FILES_WITHOUT_SELECTION = ("ApprovalCardView.swift", "ApprovalReaderView.swift")
+
+
+def card_selection_violations(files):
+    """`files`: {file name: source}. A card file that enables text selection would make the exception
+    above apply to a card's own text."""
+    return ["%s enables text selection" % n for n in CARD_FILES_WITHOUT_SELECTION
+            if n in files and ".textSelection(" in code_of(files[n])]
 
 
 def view_types(files):
@@ -711,7 +727,8 @@ SCOPE_TYPE = re.compile(r"^[ \t]*(?:(?:private|fileprivate|public|internal|final
 SCOPE_PROTOCOLS = {"View", "ViewModifier", "App", "Scene"}
 # These are drawn in a VStack above or inside content, so they push content and cover nothing. A banner
 # drawn OVER content (an overlay, a ZStack) must register with `.appCover(...)` like any presentation.
-IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner"}
+IN_FLOW_BANNERS = {"ConnectionBanner", "PushDeliveryBanner", "ActAlarmBanner", "MissedUpdatesBanner",
+                  "WaitingBanner"}
 _CONDITION_WORDS = {"if", "else", "let", "var", "case", "nil", "true", "false", "self", "in", "guard"}
 
 
@@ -1169,7 +1186,7 @@ def offer_view_violations(name, source):
     if name == "SendScreenSheet.swift":
         if not re.search(r"Button\(ScreenshotOfferCopy\.continueInChat\)", code) or "onContinue(" not in code:
             out.append("the sheet has no Continue in chat button that hands the choice on")
-        if not re.search(r"\.disabled\(\s*selection\s*==\s*nil\s*\)", code):
+        if not re.search(r"\.disabled\(\s*!\s*destinations\.contains\s*\{\s*\$0\.id\s*==\s*selection\s*\}\s*\)", code):
             out.append("Continue in chat is not off until a session is selected")
         if not re.search(r"Button\(ScreenshotOfferCopy\.cancel,\s*action:\s*onCancel\)", code):
             out.append("the sheet has no Cancel")
@@ -1258,6 +1275,7 @@ PROMPT_FACTS = (
     ("pairingConfirmation", r"session\.pendingLink\s*!=\s*nil"),
     ("decisionSheet", r"decisionSheetUp"),
     ("pushItemTapped", r"session\.push\?\.tapped\s*!=\s*nil"),
+    ("denySheet", r"session\.denyRequest\s*!=\s*nil"),
 )
 
 
@@ -1752,6 +1770,25 @@ class CoverBitesTests(unittest.TestCase):
             self.assertNotEqual(mutated, real, old)
             self.assertTrue(chat_cover_wiring_violations(mutated), old)
 
+    def test_the_selection_menu_exception_cannot_reach_a_card(self):
+        files = self.files()
+        for n in CARD_FILES_WITHOUT_SELECTION:
+            self.assertIn(n, files)
+        self.assertEqual(card_selection_violations(files), [])
+        self.assertTrue(UNREGISTERED_SYSTEM_MENU)
+        for n in CARD_FILES_WITHOUT_SELECTION:
+            bad = files[n] + "\nlet v = Text(\"x\").textSelection(.enabled)\n"
+            self.assertTrue(card_selection_violations(dict(files, **{n: bad})), n)
+        commented = files["ApprovalCardView.swift"] + "\n// .textSelection(.enabled) is not used\n"
+        self.assertEqual(card_selection_violations(dict(files, **{"ApprovalCardView.swift": commented})), [])
+
+    def test_bites_when_the_mode_popover_is_not_registered_as_a_cover(self):
+        real = _read(CHAT_VIEW)
+        self.assertEqual(cover_violations(self.files()), [])
+        mutated = real.replace(".chatCover(showingModeMenu)", "")
+        self.assertNotEqual(mutated, real)
+        self.assertTrue(cover_violations(self.files(**{"HostedChatView.swift": mutated})))
+
     def test_the_cover_modifier_has_a_home_that_reports_to_the_chat(self):
         text = _read(CHAT_COVER_HOME)
         self.assertIn("func chatCover(", text)
@@ -1795,6 +1832,28 @@ class AppCoverBitesTests(unittest.TestCase):
         violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
         self.assertTrue(any("ScreenshotOfferSheetHost" in v and "offers.offer.isChoosing" in v for v in violations), violations)
         self.assertTrue(offer_root_violations(mutated))
+
+    def test_REQUIRED_MUTATION_bites_when_the_deny_sheets_registration_is_removed(self):
+        # The Deny sheet is bound to a DOTTED state (`$session.denyRequest`); the sibling registration
+        # `.appCover(session.securingNotice != nil)` must not satisfy it by sharing the `session` prefix.
+        self.assertIn("$session.denyRequest", _read(APP_FILE))
+        mutated = self.removed(APP_FILE, "session.denyRequest != nil")
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(any("session.denyRequest" in v for v in violations), violations)
+
+    def test_bites_on_an_unregistered_sheet_bound_to_a_dotted_state_next_to_a_registered_sibling(self):
+        mutated = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                         '.sheet(item: $session.somethingElse) { _ in Text("x") }\n        .fullScreenCover(isPresented:')
+        violations = app_cover_violations(self.files(**{"NostromoApp.swift": mutated}))
+        self.assertTrue(any("session.somethingElse" in v for v in violations), violations)
+        registered = mutate(APP_FILE, ".fullScreenCover(isPresented:",
+                            '.sheet(item: $session.somethingElse) { _ in Text("x") }\n'
+                            '        .appCover(session.somethingElse != nil)\n        .fullScreenCover(isPresented:')
+        self.assertEqual(app_cover_violations(self.files(**{"NostromoApp.swift": registered})), [])
+
+    def test_the_bound_name_is_the_dotted_state(self):
+        self.assertEqual(BOUND_NAME.search("item: $session.denyRequest) { r in").group(1), "session.denyRequest")
+        self.assertEqual(BOUND_NAME.search("isPresented: $showSettings)").group(1), "showSettings")
 
     def test_the_scope_reaches_the_views_an_in_scope_modifier_names(self):
         types = {t for _f, t, _s, _e in app_cover_scope(self.files())}
@@ -2078,7 +2137,7 @@ class ScreenshotOfferBitesTests(unittest.TestCase):
     def test_bites_on_the_sheet_sending_or_continuing_unselected(self):
         real = _read(OFFER_SHEET)
         self.assertEqual(offer_view_violations("SendScreenSheet.swift", real), [])
-        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace(".disabled(selection == nil)", "")))
+        self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace(".disabled(!destinations.contains { $0.id == selection })", "")))
         self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("onContinue(chosen)", "")))
         self.assertTrue(offer_view_violations("SendScreenSheet.swift", real.replace("Button(ScreenshotOfferCopy.cancel, action: onCancel)", "EmptyView()")))
         for bad in ("actions.send(text: t)", "actions.attach(p)", "x.onLongPressGesture { }", "UIPasteboard.general.image = i"):
@@ -2140,8 +2199,8 @@ class ScreenshotPromptBitesTests(unittest.TestCase):
             self.assertTrue(any(label in v for v in screenshot_prompt_violations(mutated)), label)
         mutated = mutate_re(APP_FILE, r"ScreenCaptureEligibility\.promptUp\(", "ScreenCaptureEligibility.other(")
         self.assertTrue(screenshot_prompt_violations(mutated))
-        self.assertTrue(screenshot_prompt_violations(real.replace("pushItemTapped: session.push?.tapped != nil)",
-                                                                  "pushItemTapped: session.push?.tapped != nil, extra: true)")))
+        self.assertTrue(screenshot_prompt_violations(real.replace("denySheet: session.denyRequest != nil)",
+                                                                  "denySheet: session.denyRequest != nil, extra: true)")))
 
 
 class ScreenshotFollowupBitesTests(unittest.TestCase):

@@ -53,6 +53,8 @@ reads the raw registry, so nothing about a sensitive focus (not a row, not a cou
 `available: work_egress`, the config keys are ignored, and one `setting_ignored` audit line is written at start when
 any key is set.
 
+A work host's one exception is a device's answer to a decision: see [device-decisions.md](device-decisions.md), "Work hosts".
+
 *What each reason does* (setting on, sub-options off):
 
 | Reason | Session |

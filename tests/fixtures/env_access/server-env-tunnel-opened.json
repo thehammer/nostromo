@@ -1,0 +1,6 @@
+{
+  "type": "env_tunnel_opened",
+  "tunnel_id": "staging-portal-read",
+  "port": 33101,
+  "expires_at": "2026-12-16T16:00:00Z"
+}

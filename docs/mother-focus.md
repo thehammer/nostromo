@@ -418,6 +418,40 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
   made safe by a per-subscription rate, by excluding entries the user organised or that were created in
   the last N minutes, or by an explicit `allow_all_entries = true` acknowledgement that spells the risk
   out. At most 32 subscriptions, which is also the calendar monitor's watched-series limit.
+
+  **Several series ids.** A re-created meeting series gets a **new** series id, and a subscription keyed to
+  the old one then matches nothing. The series form therefore also takes a list, so the new id can be
+  added beside the old one:
+
+  ```toml
+  calendar = { account = "work", series_ids = ["<old Graph seriesMasterId>", "<new Graph seriesMasterId>"] }
+  ```
+
+  `series_id` keeps working unchanged. Limits: 4 ids per subscription, and 32 **distinct** series in total
+  across all subscriptions (a subscription that would bring the total above 32 is refused with
+  `subscriptions[<i>].calendar: more than 32 series in total`; the calendar monitor reads each watched
+  series once an hour, so the cap bounds its requests). **Refused at load**, with the warning
+  `subscriptions[<i>].calendar: series_ids must be a list of 1 to 4 distinct valid ids, without series_id or
+  instance_id` (no value in it): `series_id` together with `series_ids`; `series_ids` with `instance_id`;
+  anything but an array of strings; an empty list; more than 4 ids; a duplicate; any id that fails the
+  Graph-id check. The trust analysis is **unchanged**: each listed id passes the same check as a lone
+  `series_id` and derives the same per-series claim `calendar://<account>/<key_of(id)>/*`. A Graph
+  `seriesMasterId` is assigned by the calendar server to an existing series, so an outside inviter, an agent
+  with a calendar connector or a new event cannot mint an id that equals one the user typed. The list adds
+  no wildcard, no account-wide claim and no title. **A title is never matched** (the calendar source never
+  reads one, and an outside inviter can copy a title, which would let them choose when the instruction
+  fires). `series_id = "A"` and `series_ids = ["A"]` are the same subscription (same definition, so a
+  waiting item survives an upgrade); the order of a list does not matter.
+
+  **Reload of an id-only change.** A change that only **adds** ids to a subscription (same name, focus and
+  action) applies at once, like an added subscription: a half-written file can only show a prefix of the
+  new content (a cut-off array does not parse), so a read that adds an id names ids the user wrote, and an
+  add takes nothing back. A change that **removes** an id waits for two identical reads, 5 s apart, with
+  the old subscription in force meanwhile. When an id-only change applies, only the claims of removed ids
+  are released and only the items that wait under a removed id are taken back; items under kept ids stay
+  and are delivered as before. A change to the action (or anything else) together with an id change
+  follows the rule for any change. An item that waited through a **restart** carries the old definition: if
+  the ids changed while the daemon was down it is dropped `stale`, as for any change.
 - **Trust.** An event is untrusted information; the action is an instruction to an agent. The action is
   safe only because its text comes from this file, which the user edits, and which an agent can write
   only with the user's approval of that very write (both config locations are protected paths of the
@@ -448,7 +482,27 @@ stored or audited except one `subscriptions_loaded` line (`count: 0`).
 
   The element lists the event's facts that pass their check, in the calendar source's order; absent ones
   are left out. The calendar source carries no title, location or body, so none can appear anywhere.
-- **How it routes.** A subscription `N` with pattern `P` makes the hub claim `subscription://N/P` for its
+- **A subscribed series that went quiet.** When the organiser re-creates a series the old id ends, and
+  the subscription silently matches nothing. The calendar monitor now reads each watched series over
+  `[now − 31 d, now + 35 d]` (still one paged request per series per hour) and summarises what it saw
+  (counts only). A **series-form** subscription (`series_id` or `series_ids`; not the exact-instance forms)
+  is **quiet** when every one of its ids has a fresh, complete read with no announceable instance ahead
+  (not cancelled, declined or all-day: what the source would announce), or Graph answered 404 for it (the
+  id names no event: deleted, or mistyped). If any id has an instance in the next 35 days, or any id has no
+  fresh complete read (incomplete, signed out, throttled, unread, over the watch limit, another account), it
+  is not warned about. Case `past_only`: the ids had instances in the last 31 days and none ahead (the
+  re-created-series case). Case `none`: none in either window, or every id is a 404 (check the id). The
+  window of 35 days covers daily, weekly, biweekly, four-weekly and monthly series; a series sparser than
+  monthly (quarterly) warns between its occurrences. Keeping an old id beside a working new one is never
+  noisy. The warning is one `warn` log line (`config_index`, `focus`, `case`, `series`, `past`; no id, key,
+  account label or name) and one `subscription_quiet` audit event (`focus`, `index`, `case`, `series`,
+  `past`) per subscription per daemon run; a later read that is not quiet re-arms it, and an edited
+  subscription that is still quiet warns again (which tells you the fix did not work). Nothing is sent to
+  any session and the store is untouched. **Where to look:** `~/.nostromo/audit/mother.jsonl` and the
+  daemon log; no overview or diagnostics surface lists subscriptions. With `starting_soon` off (or Fred
+  disabled) the calendar monitor does not run, so there is no read and no warning (the subscription cannot
+  fire either).
+- **How it routes.** A subscription `N` with pattern `P` (one per series id) makes the hub claim `subscription://N/P` for its
   focus. When a source event on subject `S` is first reported, each subscription whose pattern matches `S`
   (in name order) renders its action and publishes a derived event on `subscription://N/S`. Two
   subscriptions of one focus matching one event are two pairs in one message; two focuses get one message
@@ -579,9 +633,13 @@ counts only.
   They are never combined with terminal-follow output or any other injected text (plan index Q1:
   coalesce keys `mother-notice:<tag>#<generation>` combine only with each other), and never with the
   user's own message.
-- No session running: nothing is started. The notice is held (`session_not_running`) and delivered
-  behind the session's next turn, whoever starts it, for up to 24 h; older held notices are dropped and
-  audited (`expired`).
+- No session running: the notice is held (`session_not_running`) and delivered for up to 24 h; older held
+  notices are dropped and audited (`expired`). A session **start** releases the hold (the daemon tells the
+  engine when a session's process can take a message; no turn is needed), exactly once. A focus that is
+  `Quiet` still waits for a turn: a start never wakes it, and a notice that would not wake a session
+  starts nothing. A focus that keeps a session running (see [session-autostart.md](session-autostart.md))
+  whose session is down is **started** by a held notice that would wake it; an opted-out, closed,
+  user-stopped or crash-held focus is not, and its notice stays held as before.
 - Who wrote a turn's message comes from the session manager's queue (`TurnHook`, `TurnAuthor`), never
   from the prompt text: a user who types `<nostromo-mother-job` is still the user.
 - A background wake (a `<task-notification>` the CLI answers; see [background-wake.md](background-wake.md))

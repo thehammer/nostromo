@@ -163,7 +163,8 @@ final class PushWireTests: XCTestCase {
         """)
         guard case .pushWaiting(let items, let badge) = msg else { return XCTFail("\(msg)") }
         XCTAssertEqual(badge, 3)
-        XCTAssertEqual(items.map(\.itemRef), ["aa", "bb"])
+        XCTAssertEqual(items.map(\.itemRef), ["aa", "bb", "cc"], "a kind this build does not know is kept: the badge counts it")
+        XCTAssertEqual(items.map(\.isGeneric), [false, false, true])
         XCTAssertEqual(items.first?.ref, "Job 3f9a1c2e")
         XCTAssertNil(items.last?.ref)
     }

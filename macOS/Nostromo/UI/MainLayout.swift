@@ -420,6 +420,16 @@ class MainLayout: NSView {
             }
             .store(in: &cancellables)
 
+        // Environment-access banners (a database connection opened, denied or timed out; a session started
+        // outside Nostromo) are about the app, not a focus: the window that is key shows them.
+        AppStore.shared.envAccessBanners
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] banner in
+                guard let self, let window = self.window, window === (NSApp.keyWindow ?? NSApp.mainWindow) else { return }
+                self.toastView.showToast(message: banner.message, severity: banner.severity.toastSeverity)
+            }
+            .store(in: &cancellables)
+
         // The window title (Window menu, Mission Control) names the environment while this window's
         // focus has a remote shell open; the title bar itself is hidden.
         TerminalSessionStore.shared.changes

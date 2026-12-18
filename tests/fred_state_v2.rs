@@ -134,8 +134,18 @@ async fn env(signed_in: bool, vip_senders: &[&str]) -> Env {
 /// rolling over mid-test, and (not being a whole hour or UTC) proves the
 /// source honours `day_offset` rather than guessing a zone.
 fn noon_offset() -> FixedOffset {
-    let secs_into_utc_day = Utc::now().num_seconds_from_midnight() as i32;
-    FixedOffset::east_opt(12 * 3600 - secs_into_utc_day).unwrap()
+    noon_offset_at(Utc::now())
+}
+
+/// [`noon_offset`] for a given instant. The local date is the UTC date of
+/// `now - 2h`, not of `now`: an all-day event is placed by its UTC start date,
+/// and the tests put one two hours back, so the two must name the same date
+/// at every hour (between 00:00 and 02:00 UTC the UTC date of `now` is a day
+/// later than the event's).
+fn noon_offset_at(now: DateTime<Utc>) -> FixedOffset {
+    let back = ChronoDuration::hours(2);
+    let secs_into_day = (now - back).num_seconds_from_midnight() as i32;
+    FixedOffset::east_opt(12 * 3600 - back.num_seconds() as i32 - secs_into_day).unwrap()
 }
 
 fn timing_at(poll: Duration, unread_count_ttl: Duration, offset: FixedOffset) -> FredTiming {
@@ -1947,4 +1957,53 @@ async fn across_sign_in_and_polling_every_graph_call_is_a_get_and_only_oauth_end
     for p in [DELTA, FOLDER, CALENDAR_VIEW] {
         assert!(count(&rs, "GET", p) >= 1, "{p} was never read");
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// The "Earlier today" all-day event is on today's list at every hour
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// The all-day event the calendar test places two hours back, judged by the
+/// engine's own window rule at a pinned `now` (the engine reads the real clock,
+/// so the hour is pinned here instead of in a run of the whole source).
+fn earlier_all_day_is_on_todays_list(now: DateTime<Utc>, offset: FixedOffset) -> bool {
+    let ev = CalendarEvent {
+        start: Some(now - ChronoDuration::minutes(120)),
+        end: Some(now - ChronoDuration::minutes(60)),
+        is_all_day: true,
+        ..CalendarEvent::default()
+    };
+    read_window(now, &offset).shows_today(&ev)
+}
+
+fn pinned(hour: u32, minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 13, hour, minute, 0).unwrap()
+}
+
+#[test]
+fn the_all_day_earlier_event_is_on_todays_list_at_0030_utc() {
+    let now = pinned(0, 30);
+    assert!(earlier_all_day_is_on_todays_list(now, noon_offset_at(now)));
+}
+
+#[test]
+fn the_all_day_earlier_event_is_on_todays_list_at_1200_utc() {
+    let now = pinned(12, 0);
+    assert!(earlier_all_day_is_on_todays_list(now, noon_offset_at(now)));
+}
+
+#[test]
+fn the_all_day_earlier_event_is_on_todays_list_at_2330_utc() {
+    let now = pinned(23, 30);
+    assert!(earlier_all_day_is_on_todays_list(now, noon_offset_at(now)));
+}
+
+/// The original offset (local noon on the UTC date of `now`) loses the event at
+/// 00:30 UTC: the reproduction of the failure seen at 01:16 UTC.
+#[test]
+fn the_original_noon_offset_lost_the_all_day_earlier_event_at_0030_utc() {
+    let now = pinned(0, 30);
+    let secs = now.num_seconds_from_midnight() as i32;
+    let original = FixedOffset::east_opt(12 * 3600 - secs).unwrap();
+    assert!(!earlier_all_day_is_on_todays_list(now, original));
 }

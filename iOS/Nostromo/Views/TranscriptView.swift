@@ -34,6 +34,8 @@ struct TranscriptView<Accessory: View>: View {
     /// which is what stops a restore producing a visible jump on a
     /// transition that happened not to move anything.
     let restoreScroll: (ClosedRange<Int>?) -> ScrollRestore
+    /// Whether the end of the conversation is on screen (the new-content marker clears then).
+    let onEndVisible: (Bool) -> Void
 
     /// The session's transcript. `@ObservedObject`, NOT `@StateObject`: the
     /// store is owned by `DaemonStore` and outlives this view, so a
@@ -50,6 +52,9 @@ struct TranscriptView<Accessory: View>: View {
     /// Guards the one-shot restore, so a later re-layout can't yank the
     /// viewport after the operator has started scrolling again.
     @State private var hasRestored = false
+    /// The end sentinel's and the scroll view's frames, in global space (`.null` until measured).
+    @State private var endFrame = CGRect.null
+    @State private var visibleFrame = CGRect.null
 
     @State private var showStopConfirm        = false
     @State private var showRestartConfirm     = false
@@ -60,6 +65,7 @@ struct TranscriptView<Accessory: View>: View {
         store: TranscriptStore,
         saveScrollKey: @escaping (Int) -> Void,
         restoreScroll: @escaping (ClosedRange<Int>?) -> ScrollRestore,
+        onEndVisible: @escaping (Bool) -> Void = { _ in },
         @ViewBuilder bottomAccessory: @escaping () -> Accessory
     ) {
         self.tag = tag
@@ -70,6 +76,7 @@ struct TranscriptView<Accessory: View>: View {
         self.bottomAccessory = bottomAccessory
         self.saveScrollKey = saveScrollKey
         self.restoreScroll = restoreScroll
+        self.onEndVisible = onEndVisible
         _store = ObservedObject(wrappedValue: store)
     }
 
@@ -87,8 +94,27 @@ struct TranscriptView<Accessory: View>: View {
                             .onAppear    { visibleTurnIndices.insert(index) }
                             .onDisappear { visibleTurnIndices.remove(index) }
                     }
+                    // Where the conversation ends: on screen means the newest turn is in view.
+                    Color.clear.frame(height: 1)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                            endFrame = $0
+                            reportEnd()
+                        }
+                        .onDisappear {
+                            endFrame = .null
+                            reportEnd()
+                        }
                 }
                 .padding()
+            }
+            .onGeometryChange(for: CGRect.self) { proxy in
+                let frame = proxy.frame(in: .global)
+                let insets = proxy.safeAreaInsets
+                return CGRect(x: frame.minX, y: frame.minY + insets.top, width: frame.width,
+                              height: frame.height - insets.top - insets.bottom)
+            } action: {
+                visibleFrame = $0
+                reportEnd()
             }
             .onChange(of: store.turns.count) { _, _ in
                 if let last = store.turns.last {
@@ -177,6 +203,10 @@ struct TranscriptView<Accessory: View>: View {
             if let topmost = visibleTurnIndices.min() { saveScrollKey(topmost) }
             store.detach()
         }
+    }
+
+    private func reportEnd() {
+        onEndVisible(SessionSeenRule.endVisible(end: endFrame, visible: visibleFrame) && store.held == nil)
     }
 
     /// The held view: why the focus stays on the primary. No share line (the primary has no Share).

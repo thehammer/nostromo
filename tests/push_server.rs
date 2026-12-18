@@ -33,21 +33,24 @@ use nostromo::ipc::decisions::{DecisionMeta, DecisionRegistry};
 use nostromo::ipc::devices::{DeviceKind, Egress, SatelliteAdmin};
 use nostromo::ipc::peer::is_refusal;
 use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
-use nostromo::ipc::protocol::{ClientMsg, DecisionChoice, ServerMsg, Topic, PROTOCOL_VERSION};
-use nostromo::ipc::server::Server;
-use nostromo::ipc::SessionManager;
-use nostromo::push::wire::{
-    AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKinds, PushPrefs,
-    QuietHours,
+use nostromo::ipc::protocol::{
+    ClientMsg, DecisionChoice, DecisionResolution, HelloRole, ServerMsg, Topic, PROTOCOL_VERSION,
 };
+use nostromo::ipc::server::Server;
+use nostromo::ipc::uplink_wire::UplinkFrame;
+use nostromo::ipc::SessionManager;
+use nostromo::push::transport::RecordingTransport;
+use nostromo::push::wire::{
+    AgentClass, HostClass, Presence, PushCapabilities, PushEnvironment, PushKind, PushKinds,
+    PushPrefs, QuietHours,
+};
+use nostromo::push::SenderInfo;
 use nostromo::push::{ConfigSource, PushEngine};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::broadcast;
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "support/ws_rig.rs"]
 mod rig;
@@ -94,6 +97,9 @@ fn decision_frame(
         operator_presence: presence,
         repo: repo.map(|(r, _)| r.to_string()),
         repo_owner: repo.map(|(_, o)| o.to_string()),
+        devices_may_answer: false,
+        stays_on_host: None,
+        you_may_answer: false,
     }
 }
 
@@ -196,12 +202,8 @@ async fn presence_is_stripped_from_every_decision_a_phone_is_sent_not_just_the_f
 // ── Welcome.features ─────────────────────────────────────────────────────────
 
 fn engine_config(rig: &Rig) -> ConfigSource {
-    let token = rig.tmp.path().join("relay-token");
-    std::fs::write(&token, "fake-relay-token\n").unwrap();
     let cfg = PushConfig {
-        // Nothing is ever sent in these tests; the address is never contacted.
-        relay_url: Some("http://127.0.0.1:9".into()),
-        relay_token_path: Some(token),
+        // Nothing is ever sent in these tests: the transport records.
         state_dir: Some(rig.tmp.path().join("push")),
         ..Default::default()
     };
@@ -239,7 +241,11 @@ async fn the_welcome_names_presence_on_every_daemon_and_push_only_once_the_engin
     }
 
     assert!(
-        rig.server.start_push(engine_config(&rig), "tokyo".into()),
+        rig.server.start_push_with_sender(
+            engine_config(&rig),
+            "tokyo".into(),
+            Arc::new(RecordingTransport::new()),
+        ),
         "a primary with [push] starts it"
     );
     let paired = rig.device(&dev.token, &[], vec![]).await;
@@ -253,7 +259,7 @@ async fn the_welcome_names_presence_on_every_daemon_and_push_only_once_the_engin
 }
 
 #[tokio::test]
-async fn the_engine_does_not_start_on_a_primary_without_a_relay_or_when_disabled() {
+async fn the_engine_does_not_start_on_a_primary_without_push_apns_or_when_disabled() {
     let rig = Rig::new().await;
     for cfg in [
         PushConfig::default(),
@@ -297,7 +303,11 @@ fn is_push_reply(m: &ServerMsg) -> bool {
 #[tokio::test]
 async fn a_paired_phone_registers_and_reads_its_own_state_over_the_websocket() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let dev = rig.mint_device("Phone");
     let mut phone = rig.device(&dev.token, &[], vec![]).await;
 
@@ -371,7 +381,11 @@ async fn a_paired_phone_registers_and_reads_its_own_state_over_the_websocket() {
 #[tokio::test]
 async fn no_other_peer_is_served_a_push_verb_and_none_can_register_a_device() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let dev = rig.mint_device("Phone");
     let mut phone = rig.device(&dev.token, &[], vec![]).await;
     phone.send(&register(&"ab".repeat(32))).await;
@@ -431,7 +445,11 @@ async fn no_other_peer_is_served_a_push_verb_and_none_can_register_a_device() {
 #[tokio::test]
 async fn two_paired_phones_have_separate_records_and_cannot_touch_each_others() {
     let rig = Rig::new().await;
-    assert!(rig.server.start_push(engine_config(&rig), "tokyo".into()));
+    assert!(rig.server.start_push_with_sender(
+        engine_config(&rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
     let a = rig.mint_device("Phone A");
     let b = rig.mint_device("Phone B");
     let mut pa = rig.device(&a.token, &[], vec![]).await;
@@ -1015,19 +1033,12 @@ async fn next_decision_from(rx: &mut broadcast::Receiver<ServerMsg>, host: &str)
     .unwrap_or_else(|_| panic!("no DecisionRequest from {host} reached the primary"))
 }
 
-async fn engine_with_relay(hosts: &[(&str, HostClass)]) -> (MockServer, Arc<PushEngine>, TempDir) {
-    let relay = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/push"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"apns_status": 200})))
-        .mount(&relay)
-        .await;
+async fn engine_with_transport(
+    hosts: &[(&str, HostClass)],
+) -> (Arc<RecordingTransport>, Arc<PushEngine>, TempDir) {
+    let relay = Arc::new(RecordingTransport::new());
     let tmp = TempDir::new().unwrap();
-    let token = tmp.path().join("relay-token");
-    std::fs::write(&token, "fake-relay-token\n").unwrap();
     let mut cfg = PushConfig {
-        relay_url: Some(relay.uri()),
-        relay_token_path: Some(token),
         state_dir: Some(tmp.path().join("push")),
         ..Default::default()
     };
@@ -1035,7 +1046,14 @@ async fn engine_with_relay(hosts: &[(&str, HostClass)]) -> (MockServer, Arc<Push
         cfg.hosts.insert(h.to_string(), *c);
     }
     let source: ConfigSource = Arc::new(move || cfg.clone());
-    let engine = PushEngine::new(source, "tokyo".into(), None).expect("an engine");
+    let engine = PushEngine::with_sender(
+        source,
+        "tokyo".into(),
+        None,
+        relay.clone(),
+        SenderInfo::default(),
+    )
+    .expect("an engine");
     (relay, engine, tmp)
 }
 
@@ -1093,7 +1111,7 @@ async fn a_personal_satellites_decision_reaches_the_primarys_engine_with_presenc
     }
 
     // The engine, given what the primary's channel carried, sends it at once.
-    let (relay, engine, _tmp) = engine_with_relay(&[("sat", HostClass::Personal)]).await;
+    let (relay, engine, _tmp) = engine_with_transport(&[("sat", HostClass::Personal)]).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     // (UTC: 10:00 there is outside quiet hours; in Chicago it would be 04:00.)
     let registration = ClientMsg::RegisterPush {
@@ -1116,11 +1134,9 @@ async fn a_personal_satellites_decision_reaches_the_primarys_engine_with_presenc
     engine.ingest(frame, when);
     engine.step_at(when).await;
     let posts: Vec<Value> = relay
-        .received_requests()
-        .await
-        .unwrap()
+        .sent()
         .iter()
-        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .map(|r| serde_json::to_value(r).unwrap())
         .collect();
     assert_eq!(posts.len(), 1, "{posts:#?}");
     assert_eq!(posts[0]["title"], "Decision · sat · bishop");
@@ -1188,9 +1204,270 @@ async fn every_daemon_says_presence_and_a_satellite_never_runs_the_engine() {
     assert!(!features.iter().any(|f| f == "push"), "{features:?}");
     assert!(!features.iter().any(|f| f == "push_detail"), "{features:?}");
     // A satellite has no device registry, so `start_push` cannot start an engine there.
-    let source: ConfigSource = Arc::new(|| PushConfig {
-        relay_url: Some("http://127.0.0.1:9".into()),
-        ..Default::default()
-    });
+    let source: ConfigSource = Arc::new(PushConfig::default);
     assert!(!sat.server.start_push(source, "sat".into()));
+}
+
+// ── a live `push_waiting` reaches a paired phone through the real server ─────
+//
+// Everything above this line in the engine's own suites hands the engine a
+// recording sink. These tests use the production sink (`wire_push`), real
+// connections and the real hub, so a sink that goes nowhere, or to the wrong
+// connections, fails here.
+
+fn start_engine(rig: &Rig) {
+    assert!(rig.server.start_push_with_sender(
+        engine_config(rig),
+        "tokyo".into(),
+        Arc::new(RecordingTransport::new()),
+    ));
+}
+
+fn caps_with_approvals() -> PushCapabilities {
+    PushCapabilities {
+        approvals: true,
+        ..Default::default()
+    }
+}
+
+/// A paired phone connected over the WebSocket and registered for push. The
+/// engine takes a device's baseline on its first step after it registers (it
+/// steps once a second), and a list is only sent once a device has one, so give
+/// it that time before anything changes.
+async fn registered_phone(rig: &Rig, name: &str) -> Conn {
+    let dev = rig.mint_device(name);
+    let mut phone = rig.device(&dev.token, &[], vec![]).await;
+    phone
+        .send(&ClientMsg::RegisterPush {
+            apns_token: format!("{:02x}", name.len() as u8 + 0x40).repeat(32),
+            environment: PushEnvironment::Sandbox,
+            tz: "UTC".into(),
+            capabilities: caps_with_approvals(),
+        })
+        .await;
+    phone
+        .next_matching("PushStatus", |m| matches!(m, ServerMsg::PushStatus(_)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    phone.take_all();
+    phone
+}
+
+fn waiting_list(m: &ServerMsg) -> Option<(&[nostromo::push::wire::PushWaitingItem], u32)> {
+    match m {
+        ServerMsg::PushWaiting { items, badge } => Some((items.as_slice(), *badge)),
+        _ => None,
+    }
+}
+
+fn is_push_waiting(m: &ServerMsg) -> bool {
+    waiting_list(m).is_some()
+}
+
+fn resolved_frame(request_id: &str) -> ServerMsg {
+    ServerMsg::DecisionResolved {
+        tag: "claudia".into(),
+        request_id: request_id.into(),
+        resolution: DecisionResolution::Answered,
+        choice_id: None,
+        host: None,
+        by_device: None,
+    }
+}
+
+#[tokio::test]
+async fn a_paired_phone_is_sent_a_push_waiting_it_did_not_ask_for_when_a_decision_starts_and_when_it_resolves(
+) {
+    let rig = Rig::new().await;
+    start_engine(&rig);
+    let mut phone = registered_phone(&rig, "Phone").await;
+
+    rig.server
+        .broadcast(decision_frame("req-live", None, None, None, None));
+    let started = phone
+        .next_matching("the update when the decision starts", |m| {
+            waiting_list(m).is_some_and(|(items, _)| !items.is_empty())
+        })
+        .await;
+    let (items, badge) = waiting_list(&started).unwrap();
+    assert_eq!(badge, 1, "{started:?}");
+    assert_eq!(items.len(), 1, "{started:?}");
+    assert_eq!(items[0].kind, PushKind::Decision);
+    assert_eq!(items[0].request_id.as_deref(), Some("req-live"));
+
+    rig.server.broadcast(resolved_frame("req-live"));
+    let resolved = phone
+        .next_matching("the update when the decision resolves", |m| {
+            waiting_list(m).is_some_and(|(items, _)| items.is_empty())
+        })
+        .await;
+    assert_eq!(waiting_list(&resolved).unwrap().1, 0, "{resolved:?}");
+}
+
+/// A satellite's uplink socket, enough to read everything the primary sends it.
+struct RawSat {
+    ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    seen: Vec<String>,
+}
+
+impl RawSat {
+    async fn connect(primary: &Rig, name: &str) -> RawSat {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+        use tokio_tungstenite::tungstenite::Message;
+        let r = primary
+            .registry
+            .redeem_with_egress(
+                name,
+                DeviceKind::Satellite,
+                Some(SatelliteAdmin::Full),
+                Some(Egress::Personal),
+                None,
+            )
+            .expect("a satellite record");
+        let mut req = format!("ws://127.0.0.1:{}", primary.ws_port)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::from_str(&format!("Bearer {}", r.token)).unwrap(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("the upgrade");
+        for msg in [
+            ClientMsg::Hello {
+                capabilities: vec![],
+                client_id: "raw-sat".into(),
+                protocol_version: PROTOCOL_VERSION,
+                client_kind: None,
+                client_build: None,
+                role: Some(HelloRole::Satellite {
+                    host: name.to_string(),
+                    egress: Egress::Personal,
+                }),
+            },
+            Conn::subscribe(vec![Topic::Decision]),
+        ] {
+            ws.send(Message::Text(
+                serde_json::to_string(&UplinkFrame::Client { msg }).unwrap(),
+            ))
+            .await
+            .unwrap();
+        }
+        let host = name.to_string();
+        Rig::wait_until("the raw satellite to be admitted", || {
+            primary.hub.router().is_connected(&host)
+        })
+        .await;
+        let mut sat = RawSat {
+            ws,
+            seen: Vec::new(),
+        };
+        sat.drain(Duration::from_millis(200)).await;
+        sat
+    }
+
+    /// Read whatever arrives until the socket has been quiet for `quiet`.
+    async fn drain(&mut self, quiet: Duration) {
+        use futures::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        while let Ok(Some(Ok(m))) = tokio::time::timeout(quiet, self.ws.next()).await {
+            if let Message::Text(t) = m {
+                self.seen.push(t);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_other_kind_of_peer_is_sent_a_live_push_waiting_and_a_phone_that_may_not_see_an_item_is_not_told_of_it(
+) {
+    let rig = Rig::new().await;
+    start_engine(&rig);
+    let mut phone = registered_phone(&rig, "Phone").await;
+    let mut other_phone = registered_phone(&rig, "Other phone").await;
+
+    let mut sat = RawSat::connect(&rig, "sendai").await;
+    let mut tcp = rig.tcp_raw().await;
+    tcp.handshake(&[], vec![Topic::Decision], false).await;
+    let mut local = rig.unix(vec![Topic::Decision], false).await;
+    let mut app = rig.unix(vec![Topic::Decision], true).await;
+
+    // An approval from a satellite no device may answer for (no host accepts
+    // either phone), then a decision every phone is told about.
+    rig.server.broadcast(ServerMsg::ApprovalPending {
+        tag: "MARKER-tag".into(),
+        count: 1,
+        host: Some("sendai".into()),
+        devices_may_answer: true,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
+    });
+    rig.server
+        .broadcast(decision_frame("req-live", None, None, None, None));
+    for p in [&mut phone, &mut other_phone] {
+        p.next_matching("the update for the decision", |m| {
+            waiting_list(m).is_some_and(|(items, _)| !items.is_empty())
+        })
+        .await;
+    }
+    rig.server.broadcast(resolved_frame("req-live"));
+    for p in [&mut phone, &mut other_phone] {
+        p.next_matching("the update when it resolves", |m| {
+            waiting_list(m).is_some_and(|(items, _)| items.is_empty())
+        })
+        .await;
+    }
+
+    // The phones' lists named the decision only, never the approval they may
+    // not see, and each phone got exactly the two updates.
+    for (what, p) in [("a phone", &mut phone), ("another phone", &mut other_phone)] {
+        p.sync().await;
+        let rest: Vec<_> = p.take_all().into_iter().filter(is_push_waiting).collect();
+        assert!(rest.is_empty(), "{what} was sent more updates: {rest:?}");
+    }
+    for p in [&phone, &other_phone] {
+        for text in p.raw.iter().filter(|t| t.contains("push_waiting")) {
+            assert!(
+                !text.contains("MARKER-tag") && !text.contains("\"kind\":\"approval\""),
+                "a phone was told of an approval it may not see: {text}"
+            );
+        }
+    }
+
+    // Nobody else is ever sent one.
+    for conn in [&mut tcp, &mut local, &mut app] {
+        conn.sync().await;
+    }
+    for (what, conn) in [
+        ("a tcp peer", &tcp),
+        ("a plain local peer", &local),
+        ("the operator app", &app),
+    ] {
+        assert!(
+            !conn.raw.iter().any(|t| t.contains("push_waiting")),
+            "{what} was sent a push_waiting: {:#?}",
+            conn.raw
+        );
+        // It is still in the conversation: the decision reached it.
+        assert!(
+            conn.raw.iter().any(|t| t.contains("req-live")),
+            "{what} is connected and saw the decision: {:#?}",
+            conn.raw
+        );
+    }
+    sat.drain(Duration::from_millis(500)).await;
+    assert!(
+        sat.seen.iter().any(|t| t.contains("\"type\":\"devices\"")),
+        "the satellite is connected and reading: {:#?}",
+        sat.seen
+    );
+    assert!(
+        !sat.seen.iter().any(|t| t.contains("push_waiting")),
+        "a satellite was sent a push_waiting: {:#?}",
+        sat.seen
+    );
 }

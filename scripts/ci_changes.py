@@ -35,6 +35,21 @@ changed paths are in this set):
     No Swift file and no script a Swift job runs reads a `tests/<suite>/` path. Other
     files directly in `tests/` (`tests/cases.json`, `tests/README.md`) and the bare
     `tests` stay non-skippable.
+  * `.gitignore` (the exact root path; `macOS/.gitignore` is NOT carved out). `README.md` is
+    deliberately NOT here: a Swift test names it as string data in a file that uses `#filePath`, and
+    the drift scanner (which is not weakened) counts that as a read.
+  * The scripts on `_SCRIPTS_NOT_READ_BY_SWIFT`, an EXPLICIT list of exact `scripts/` files and
+    `scripts/<dir>/` prefixes (see "Scripts" below). A script on no list runs every Swift group.
+
+Scripts. `_SWIFT_JOB_SCRIPTS` names the scripts the Swift jobs run or read (this gate, `mac_shards.py`,
+`ci_mac_aggregate.py`, `build-identity.sh`, `ci_watchos_sdk.sh`, `ios_archive_check.py`); they are never
+skippable. The classifier does not decide from that set: it skips a script only when it is on
+`_SCRIPTS_NOT_READ_BY_SWIFT`. The rule is NOT "`scripts/**` minus a keep-list": a new script, a new
+directory, `scripts/__pycache__/...`, a lookalike (`Scripts/x`, `scripts/ci_remote.py.bak`) and a bare
+`scripts/qa` (no slash) are unknown and run every Swift group until someone lists them.
+tests/ci_policy/test_ci_changes.py derives the scripts the Swift jobs run (ci.yml, Makefile recipes, both
+Xcode projects, both Package.swift, transitive references) and fails if one is on the skippable list.
+`code`, `pymac` and `rsmac` do not change: a script still runs the Python jobs and, where it did, the Rust one.
 
 Fixtures (`tests/fixtures/**`) are keyed by their first segment under
 `tests/fixtures/` (`tests/fixtures/standup/copy/x.txt` -> `standup`; a file directly in
@@ -53,7 +68,8 @@ fixtures (Rust and Python readers are covered by `code`, which any `tests/` path
 Per-group app-area rules, on top of that list (prefix matching is case-sensitive
 and needs the slash: `ios/x`, `iOSX/y`, `macOSfoo` and a bare `iOS` are unknown):
   * `mac` skips `iOS/**`, except the files a Mac test reads by path
-    (`_MAC_READS_FROM_IOS`).
+    (`_MAC_READS_FROM_IOS`), and `macOS/icon/**` (`_MAC_SKIPPABLE_PREFIXES`: the icon sources, read only by
+    the `make mac-icon` developer command and a Python test; the generated catalogs live elsewhere).
   * `kit` skips `macOS/**` and `iOS/**`, except the files a Kit test reads by path
     (`_KIT_READS_FROM_APPS`).
   * `ios` skips `macOS/**` (`_IOS_READS_FROM_MAC` is empty).
@@ -80,13 +96,19 @@ Truth table (changed paths -> mac kit ios code):
   tests/fixtures/a2ui/x.json                     T T F T
   tests/fixtures/keep_awake/x.json (unclassified) T T T T
   tests/fixtures/huey/x.json (no Swift reader)   F F F T
+  scripts/ci_remote.py, scripts/qa/lib/x.sh      F F F T   (no Swift job runs them)
+  scripts/mac_shards.py, scripts/new_one.py      T T T T   (a Swift job runs it / unlisted)
+  macOS/icon/nostromo-icon.svg                   F F F T
+  .gitignore                                     F F F T
+  README.md                                      T T T T
 
 Paths that cannot be read by a Rust or Python test (`code=false` when ALL
 changed paths are in this set):
   * `docs/**` and `.claude/**`, EXCEPT the docs the Rust tests read
     (`docs/terminal.md`, `docs/mcp/tools.md`: tests/terminal_agent_guide_docs.rs
     and tests/terminal_staging_tools.rs; `docs/mcp/panes.md`: tests/pane_own_focus.rs), which stay non-skippable.
-Nothing else: not `README.md`, not `scripts/`, not tests, not workflows.
+Nothing else: not `README.md`, not `scripts/`, not tests, not workflows (the script, icon and `.gitignore`
+carve-outs above are for the three Swift groups only).
 
 `tests/ci_policy/test_ci_changes.py` scans the Swift sources and the Rust and
 Python tests and fails if one starts reading a path an allow-list skips for the
@@ -106,7 +128,7 @@ changed path is in this short skippable set:
   * `tests/<suite>/**` and `scripts/<x>/tests/**` of every Python suite with NO `MACOS_ONLY` key
     (`_PYMAC_SUITES` lists the suites WITH keys; tests/ci_policy/test_python_platforms.py asserts
     it equals the registry's suites).
-Everything else keeps it on: `scripts/**`, `bin/**`, `Makefile`, `.github/**`, `macOS/scripts/**`
+Everything else keeps it on: `scripts/**` (the Swift gates' script carve-out does not touch it), `bin/**`, `Makefile`, `.github/**`, `macOS/scripts/**`
 (the awk and shell script under test), `macOS/ci/**`, `macOS/signing/**`, `macOS/icon/**`,
 `tests/<registered suite>/**`, `tests/python_platforms.py`, other root files, `dist/`, `infra/`.
 `pymac` implies `code`: a path that keeps `pymac` on is never `docs/**` or `.claude/**` content that `code`
@@ -149,6 +171,66 @@ _SWIFT_SKIPPABLE_FILES = frozenset(
 )
 _FIXTURES_PREFIX = "tests/fixtures/"
 
+# Root files that no build or test step of a Swift job reads. Exact paths only: `macOS/.gitignore` is
+# NOT carved out, `.gitignore.bak` is unknown. `README.md` is deliberately NOT here: its name appears as
+# string data in TranscriptLinkPolicyTests, a file with `#filePath` (an XCTest `file:` default), which the
+# drift scanner in tests/ci_policy/test_ci_changes.py counts as a repo read, and that scanner is not
+# weakened to say otherwise. A README change keeps every Swift job on.
+_SWIFT_SKIPPABLE_ROOT_FILES = frozenset((".gitignore",))
+
+# The scripts a Swift job runs or reads. Documentation plus the anchor of the drift guard in
+# tests/ci_policy/test_ci_changes.py, which derives the same set from ci.yml, the make recipes, both
+# project run-script phases and both Package.swift, and fails if one of these is skippable. The classifier
+# does not decide from this set: it never skips a script that is not on the list below.
+_SWIFT_JOB_SCRIPTS = frozenset(
+    (
+        "scripts/ci_changes.py",  # the gate itself: a change to it must run everything
+        "scripts/mac_shards.py",  # `make mac-test SHARD=n` (shard args) and the shard report step
+        "scripts/ci_mac_aggregate.py",  # `Swift tests (Mac app)`, which runs even when mac is false
+        "scripts/build-identity.sh",  # run-script phase of both Xcode projects
+        "scripts/ci_watchos_sdk.sh",  # Kit and iOS jobs: SDK check, `--kit-decision`
+        "scripts/ios_archive_check.py",  # iOS job: archive and entitlements checks
+    )
+)
+
+# Scripts no Swift job runs or reads: skippable for all three Swift groups. An EXPLICIT allow-list, never
+# "everything under scripts/ except a keep-list": a new script, a lookalike and `scripts/__pycache__/...`
+# are on no list and run every Swift job until someone adds them here. An entry ending in `/` is a
+# directory prefix (the slash is required: bare `scripts/qa` is unknown). The guard in
+# tests/ci_policy/test_ci_changes.py fails when a script a Swift job runs is listed here (remove it
+# from this list) and when an entry no longer exists in the tree.
+_SCRIPTS_NOT_READ_BY_SWIFT = frozenset(
+    (
+        "scripts/ExportOptions.plist",
+        "scripts/ci_python_skips.py",
+        "scripts/ci_remote.py",
+        "scripts/ci_rerun_lost_runners.py",
+        "scripts/ci_rust_macos.py",
+        "scripts/doctor-preflight.sh",
+        "scripts/install-operator-app.sh",
+        "scripts/mother-contract.py",
+        "scripts/probe-ask-user-question.py",
+        "scripts/probe-midturn-stdin.py",
+        "scripts/python-test-parallel.sh",
+        "scripts/python_test_select.py",
+        "scripts/rust_test_hang_loop.sh",
+        "scripts/sign-operator-app.sh",
+        "scripts/testflight.sh",
+        "scripts/vendor-a2ui.sh",
+        "scripts/write-operator-pin.sh",
+        "scripts/debug/",
+        "scripts/gates/",
+        "scripts/lib/",
+        "scripts/qa/",
+        "scripts/tracker/",
+    )
+)
+
+# Not read by the Mac shards: the icon sources (`make mac-icon`, a developer command, and the Python test
+# tests/ios_policy/test_app_icon_assets.py, which `code` runs). The generated catalogs live under
+# macOS/Nostromo/ and iOS/, which stay non-skippable. Kit and iOS already skip all of macOS/.
+_MAC_SKIPPABLE_PREFIXES = ("macOS/icon/",)
+
 # Fixture key (first segment under tests/fixtures/) -> the Swift job groups whose tests read it.
 # tests/ci_policy/test_ci_changes.py derives this from the Swift sources and fails if a file reads
 # a key listed here without its group. Keys in neither this map nor the set below run every group.
@@ -160,14 +242,17 @@ _FIXTURE_READERS = {
     "background-activity": frozenset(("kit",)),
     "command_offers": frozenset(("mac",)),
     "device-admin": frozenset(("mac",)),
+    "env_access": frozenset(("mac",)),
     "fred": frozenset(("mac", "kit")),
     "focus_activity": frozenset(("kit",)),
     "hosts": frozenset(("mac", "kit")),
     "mother-contract": frozenset(("mac", "kit")),
     "mother-v2": frozenset(("mac", "kit")),
+    "perri_queue": frozenset(("mac", "kit")),
     "push-detail": frozenset(("kit",)),
     "push-vocab": frozenset(("kit",)),
     "run_command": frozenset(("mac",)),
+    "session_autostart": frozenset(("mac", "kit")),
     "session_queue": frozenset(("mac",)),
     "standup": frozenset(("mac",)),
     "terminal_staging": frozenset(("mac", "kit")),
@@ -192,10 +277,12 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "model_catalog_initialize.json",
         "mother_headless_jobs.json",
         "mother_list.json",
+        "perri_curation",
         "perri_review_rules",
         "presence",
         "push-items",
         "sensitive_text",
+        "slack",
         "terminal_text",
         "transcript",
         "watch",
@@ -249,6 +336,10 @@ _RUST_PLATFORM_FILES = frozenset(
         "src/data/google_client.rs",
         "src/data/keep_awake/macos.rs",
         "src/data/keep_awake/mod.rs",
+        "src/data/slack/keychain.rs",
+        "src/data/slack/mod.rs",
+        "src/env_access/watcher.rs",
+        "src/ipc/memory_pressure.rs",
         "src/ipc/orphans.rs",
         "src/ipc/peer_verify.rs",
         "src/ipc/task_output.rs",
@@ -262,6 +353,7 @@ _RUST_PLATFORM_FILES = frozenset(
 
 # Tests with no platform cfg that are run on macOS for their behaviour.
 _RUST_MACOS_RUN_EXTRA = {
+    "tests/env_access_watcher.rs": "the tunnel watcher against real processes: the libproc snapshot, KERN_PROCARGS2 and kills of its own children",
     "tests/run_orphan_sweep.rs": "calls orphans::boot_id() on the host and kills process groups: the macOS boot-id path",
     "tests/support/run_rig.rs": "helper module of run_orphan_sweep.rs",
 }
@@ -362,11 +454,20 @@ def _python_suite_path(path):
     return len(segments) == 2 and segments[1].endswith(".py")
 
 
+def _script_not_read_by_swift(path):
+    """An exact file or a `scripts/<dir>/` member of the explicit allow-list (never a guess)."""
+    if path in _SCRIPTS_NOT_READ_BY_SWIFT:
+        return True
+    return any(e.endswith("/") and path.startswith(e) for e in _SCRIPTS_NOT_READ_BY_SWIFT)
+
+
 def _common_skippable(group, path):
     """Paths no Swift job of `group` reads, before the app-area rules."""
     if path in _KIT_READS_FROM_SRC:
         return group != "kit"
     if path in _SWIFT_SKIPPABLE_FILES or path.startswith(_SWIFT_SKIPPABLE_PREFIXES):
+        return True
+    if path in _SWIFT_SKIPPABLE_ROOT_FILES or _script_not_read_by_swift(path):
         return True
     if not path.startswith("tests/"):
         return False
@@ -384,6 +485,8 @@ def _skippable_for(group, path):
     if _common_skippable(group, path):
         return True
     if group == "mac":
+        if path.startswith(_MAC_SKIPPABLE_PREFIXES):
+            return True
         return path.startswith("iOS/") and path not in _MAC_READS_FROM_IOS
     if group == "kit":
         return path.startswith(("macOS/", "iOS/")) and path not in _KIT_READS_FROM_APPS
