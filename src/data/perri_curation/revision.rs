@@ -2,7 +2,9 @@
 //!
 //! The revision is a fingerprint's shadow.  The fingerprint is a SHA-256 over
 //! the sorted `(repo, number, group, reason, also_reviewed, ci_state,
-//! head_sha)` of every row plus the counts.  It is persisted with the revision
+//! head_sha)` of every row, the counts, and every manual state's `(repo,
+//! number, state, set_by, set_at, until, reason hash)`, so an op that changes
+//! nothing bumps nothing.  It is persisted with the revision
 //! so a restart that finds the same queue keeps the number, and a restart can
 //! never hand out a number it already used.
 
@@ -11,7 +13,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::data::{perri_curation::QueueCounts, perri_queue::PrQueueItem};
+use crate::data::{
+    perri_curation::{store::HiddenEntry, QueueCounts},
+    perri_queue::PrQueueItem,
+};
 use crate::mother::origin::{load_json_checked, write_private};
 
 /// File name under the daemon's state root.
@@ -56,8 +61,9 @@ impl RevisionTracker {
         &mut self,
         items: impl IntoIterator<Item = &'a PrQueueItem>,
         counts: &QueueCounts,
+        entries: &[HiddenEntry],
     ) -> u64 {
-        let fingerprint = fingerprint(items, counts);
+        let fingerprint = fingerprint(items, counts, entries);
         if fingerprint != self.stored.fingerprint {
             self.stored.revision += 1;
             self.stored.fingerprint = fingerprint;
@@ -74,6 +80,7 @@ impl RevisionTracker {
 fn fingerprint<'a>(
     items: impl IntoIterator<Item = &'a PrQueueItem>,
     counts: &QueueCounts,
+    entries: &[HiddenEntry],
 ) -> String {
     let mut rows: Vec<String> = items
         .into_iter()
@@ -84,7 +91,28 @@ fn fingerprint<'a>(
             )
         })
         .collect();
+    let mut states: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            let reason: String = Sha256::digest(e.reason.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!(
+                "{}#{}|{:?}|{:?}|{}|{}|{:?}|{reason}",
+                e.repo.to_ascii_lowercase(),
+                e.number,
+                e.state,
+                e.set_by.kind,
+                e.set_by.label,
+                e.set_at.to_rfc3339(),
+                e.until.map(|u| u.to_rfc3339()),
+            )
+        })
+        .collect();
     rows.sort();
+    states.sort();
+    rows.extend(states);
     let mut hasher = Sha256::new();
     for row in &rows {
         hasher.update(row.as_bytes());

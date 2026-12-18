@@ -1201,6 +1201,11 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         | ServerMsg::AuthoredPrLinkResult { .. }
         | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. } => ServerClass::LocalOnly,
+        // The Perri queue's manual-state answers (a reason, a person's name,
+        // who set it): the verified app asked; local peers only.
+        ServerMsg::PerriQueueActResult { .. } | ServerMsg::PerriQueueHistoryResp { .. } => {
+            ServerClass::LocalOnly
+        }
         // A session's queued messages (their text), the answer to a take-back
         // and what Stop dropped: the operator's own, never a network peer's.
         ServerMsg::SessionQueue { .. }
@@ -1461,6 +1466,9 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
             result: AuthoredPrResult::Err(e),
             ..
         } => is_secure_refusal(&e.code),
+        // The manual-state verbs' refusals: a code, no text.
+        ServerMsg::PerriQueueActResult { outcome, .. }
+        | ServerMsg::PerriQueueHistoryResp { outcome, .. } => is_secure_refusal(outcome),
         ServerMsg::Error { message } => message.starts_with("requires_secure_connection"),
         ServerMsg::ModelRequestResult {
             code: Some(code), ..
@@ -1720,6 +1728,22 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
     )
 }
 
+/// May a peer of this trust defer, ignore, hold or unhide a PR in the Perri
+/// queue, or read a PR's manual-state history (`PerriQueueAct`,
+/// `PerriQueueHistory`)?  The verified Mac app only: it is recorded as the
+/// operator on this Mac.  A paired device gets its own path later (the device
+/// Act), never this one.  Exhaustive, so a new trust kind is decided here.
+pub fn perri_queue_verb_allowed(trust: PeerTrust) -> bool {
+    match trust {
+        PeerTrust::OperatorApp => true,
+        PeerTrust::LocalOther
+        | PeerTrust::Tcp
+        | PeerTrust::Paired
+        | PeerTrust::Satellite { .. }
+        | PeerTrust::Routed => false,
+    }
+}
+
 /// What a network (TCP) peer may do with a client-to-daemon message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -1930,6 +1954,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // Merging a PR, irreversibly, with the operator's GitHub token: the
         // verified app only.
         | ClientMsg::AuthoredPrMerge { .. }
+        // Hiding a PR from the operator's queue, and reading who did: the
+        // verified app only (`perri_queue_verb_allowed`).
+        | ClientMsg::PerriQueueAct { .. }
+        | ClientMsg::PerriQueueHistory { .. }
         // Pairing verbs are accepted only on a token-less pairing socket (ws.rs
         // checks before dispatch); `DeviceUnpairSelf` and `DeviceRotateToken`
         // are allowed to a `Paired` peer (and the latter to a satellite, over
@@ -2197,7 +2225,10 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::AuthoredPrStartSession { .. }
         | ClientMsg::AuthoredPrLink { .. }
         | ClientMsg::AuthoredPrMarkHandled { .. }
-        | ClientMsg::AuthoredPrMerge { .. } => false,
+        | ClientMsg::AuthoredPrMerge { .. }
+        // Name a PR, never a session or focus.
+        | ClientMsg::PerriQueueAct { .. }
+        | ClientMsg::PerriQueueHistory { .. } => false,
     }
 }
 
@@ -2435,6 +2466,68 @@ pub fn withheld_msg_for(trust: PeerTrust) -> ServerMsg {
 mod tests {
     use super::*;
     use crate::data::work::{PicksSnapshot, SourceState, SourceStatus, WorkResult, WorkSource};
+
+    fn perri_queue_messages() -> Vec<ClientMsg> {
+        vec![
+            ClientMsg::PerriQueueAct {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Defer,
+                repo: "example-org/app".into(),
+                number: 1,
+                reason: Some("later".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+            },
+            ClientMsg::PerriQueueHistory {
+                request_id: "r".into(),
+                repo: "example-org/app".into(),
+                number: 1,
+            },
+        ]
+    }
+
+    #[test]
+    fn only_the_verified_mac_app_may_change_or_read_a_prs_manual_state() {
+        use crate::ipc::devices::SatelliteAdmin;
+        assert!(perri_queue_verb_allowed(PeerTrust::OperatorApp));
+        let others = [
+            PeerTrust::LocalOther,
+            PeerTrust::Tcp,
+            PeerTrust::Paired,
+            PeerTrust::Routed,
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Full,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::RevokeOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::ReadOnly,
+            },
+            PeerTrust::Satellite {
+                admin: SatelliteAdmin::Off,
+            },
+        ];
+        for trust in others {
+            assert!(
+                !perri_queue_verb_allowed(trust),
+                "{trust:?} must not reach the Perri queue verbs"
+            );
+        }
+    }
+
+    #[test]
+    fn the_perri_queue_verbs_are_refused_to_the_network_and_to_satellites_and_name_no_session() {
+        let tags = SensitiveTags::in_memory();
+        for msg in perri_queue_messages() {
+            assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+            assert!(refused_for_network(&msg));
+            assert!(!satellite_allowed(&msg));
+            assert!(!targets_sensitive_session(&msg, &tags));
+        }
+    }
 
     #[test]
     fn slack_rows_in_fred_state_reach_the_verified_mac_app_alone() {
@@ -4222,6 +4315,22 @@ mod tests {
                 expected_head_sha_short: "abcdef12".into(),
                 expected_via: None,
             },
+            ClientMsg::PerriQueueAct {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Hold,
+                repo: "o/r".into(),
+                number: 1,
+                reason: Some("r".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+            },
+            ClientMsg::PerriQueueHistory {
+                request_id: "r".into(),
+                repo: "o/r".into(),
+                number: 1,
+            },
             ClientMsg::ConversationHistoryGet {
                 request_id: "r".into(),
             },
@@ -4439,7 +4548,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 152;
+    const CLIENT_MSG_VARIANTS: usize = 154;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4599,6 +4708,8 @@ mod tests {
             ClientMsg::EnvTunnelList => 149,
             ClientMsg::EnvPolicyReloadPreview => 150,
             ClientMsg::EnvPolicyReloadConfirm { .. } => 151,
+            ClientMsg::PerriQueueAct { .. } => 152,
+            ClientMsg::PerriQueueHistory { .. } => 153,
         }
     }
 
@@ -4663,8 +4774,9 @@ mod tests {
         // 142 with `DeviceActDecide` and the decisions switch's two verbs.
         // 146 with the four Slack verbs (S1d), all the operator app's alone.
         // 152 with the six environment-tunnel verbs (G2), none for a network peer.
-        assert_eq!(CLIENT_MSG_VARIANTS, 152);
-        assert_eq!(every_client_msg().len(), 152);
+        // 154 with the Perri queue's two manual-state verbs (Q2m), the verified app's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 154);
+        assert_eq!(every_client_msg().len(), 154);
     }
 
     #[test]

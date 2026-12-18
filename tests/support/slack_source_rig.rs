@@ -22,12 +22,19 @@ use nostromo::data::slack::limiter::Clock;
 use nostromo::data::slack::model::{Message, Ts};
 use nostromo::data::slack::source::{
     ClientFactory, ConversationSummary, SlackCommand, SlackConfig, SlackSource, SlackView,
+    MIN_LOOP_WAIT,
 };
 use tokio::sync::{oneshot, watch};
 
 use crate::fake_slack::{
     conversation, ConvKind, FakeConversation, FakeMessage, FakeSlack, APP_TOKEN, USER_TOKEN,
 };
+
+/// The generic pacing driver (no Slack types in it), included here so every
+/// test crate that has the rig has it, too.
+#[path = "spin_guard.rs"]
+pub mod spin_guard;
+use spin_guard::{Paced, PacingBudget, PacingReport};
 
 /// The manual clock's UTC base (2030-01-01), in seconds.
 pub const BASE: u64 = 1_893_456_000;
@@ -121,6 +128,59 @@ pub fn seed(
 pub fn seed_read(fake: &FakeSlack, id: &str, kind: ConvKind, name: &str, msgs: Vec<FakeMessage>) {
     let read = newest_ts(&msgs);
     seed(fake, id, kind, name, msgs, &read);
+}
+
+/// 5 DMs and 40 channels, nothing unread, nothing arriving.
+pub fn seed_idle(fake: &FakeSlack) {
+    for i in 1..=5u64 {
+        seed_read(
+            fake,
+            &format!("D{i:02}"),
+            ConvKind::Im,
+            "",
+            vec![FakeMessage::new(&ts_at(BASE - DAY + i), "U0PEER", "hi")],
+        );
+    }
+    for i in 1..=40u64 {
+        seed_read(
+            fake,
+            &format!("C{i:02}"),
+            ConvKind::Public,
+            &format!("chan-{i}"),
+            vec![FakeMessage::new(
+                &ts_at(BASE - 3 * DAY + i),
+                "U0PEER",
+                "old",
+            )],
+        );
+    }
+}
+
+/// 30 recently active DMs (the whole hot set), 10 of them with an unread
+/// message that stays unread, plus 15 quiet channels.
+pub fn seed_busy(fake: &FakeSlack) {
+    for i in 1..=30u64 {
+        let m = FakeMessage::new(&ts_at(BASE - 3_600 + i), "U0PEER", "hi");
+        let id = format!("D{i:02}");
+        if i <= 10 {
+            seed(fake, &id, ConvKind::Im, "", vec![m], "0");
+        } else {
+            seed_read(fake, &id, ConvKind::Im, "", vec![m]);
+        }
+    }
+    for i in 1..=15u64 {
+        seed_read(
+            fake,
+            &format!("C{i:02}"),
+            ConvKind::Public,
+            &format!("chan-{i}"),
+            vec![FakeMessage::new(
+                &ts_at(BASE - 3 * DAY + i),
+                "U0PEER",
+                "old",
+            )],
+        );
+    }
 }
 
 /// Options of a [`Rig`].
@@ -267,7 +327,11 @@ impl Rig {
                 return;
             }
         }
-        panic!("the source never settled (state {:?})", self.state());
+        panic!(
+            "the source never settled: next_due() still 0 after 600 steps (state {:?}, {} s simulated)",
+            self.state(),
+            self.clock.now_ms() / 1_000
+        );
     }
 
     /// Step until the state is not `CatchingUp` (clock still). Capped.
@@ -350,6 +414,92 @@ impl Rig {
             worst_method: METHODS[worst_idx],
             worst_per_minute: worst_minute,
         }
+    }
+}
+
+/// The pacing driver's view of the Slack engine: its own `loop_wait` and
+/// `next_due`, the view's `watch` channel for publishes and the fake's request
+/// counters. The clock is the rig's manual one.
+struct SlackPaced<'a> {
+    src: &'a mut SlackSource,
+    clock: &'a Clock,
+    fake: &'a FakeSlack,
+    rx: watch::Receiver<SlackView>,
+    /// A run of zero-wait turns that began in `CatchingUp`. The view leaves
+    /// `CatchingUp` once the priority conversations are read, but the engine
+    /// goes on reading the rest in zero-wait chunks until the queue is empty,
+    /// so such a run may go on (the budget's `max_zero_wait_run` bounds it).
+    in_catch_up_run: bool,
+    /// The last step moved the manual clock itself (the rate limiter waiting
+    /// for tokens), so deadlines that fell inside that wait are due at once.
+    /// A spin never does this: it advances no time.
+    step_took_time: bool,
+}
+
+impl Paced for SlackPaced<'_> {
+    async fn step(&mut self) {
+        let before = self.clock.now_ms();
+        self.src.step().await;
+        self.step_took_time = self.clock.now_ms() > before;
+        if !self.due_now() {
+            self.in_catch_up_run = false;
+        } else if self.rx.borrow().input.status.state == FredSourceState::CatchingUp {
+            self.in_catch_up_run = true;
+        }
+    }
+
+    fn wait(&self) -> Duration {
+        self.src.loop_wait()
+    }
+
+    fn floor(&self) -> Duration {
+        MIN_LOOP_WAIT
+    }
+
+    fn due_now(&self) -> bool {
+        self.src.next_due() == Duration::ZERO
+    }
+
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.clock.now_ms())
+    }
+
+    async fn advance(&mut self, by: Duration) {
+        self.clock.advance(by);
+    }
+
+    /// The engine's own count of views it sent (a watcher's `has_changed`
+    /// would see one per step at most).
+    fn publishes(&mut self) -> usize {
+        self.src.publishes() as usize
+    }
+
+    fn requests(&mut self) -> usize {
+        total_requests(self.fake)
+    }
+
+    fn zero_wait_allowed(&self) -> bool {
+        self.in_catch_up_run || self.step_took_time
+    }
+}
+
+impl Rig {
+    /// Drive the engine as `run_loop` does for `sim` of simulated time: step,
+    /// ask `loop_wait()`, advance the manual clock by exactly that, repeat.
+    /// Returns what it spent; call `spin_guard::assert_within` on it. The
+    /// budget's own `sim` is overridden by `sim`.
+    pub async fn pace(&mut self, sim: Duration, budget: PacingBudget) -> PacingReport {
+        let budget = PacingBudget { sim, ..budget };
+        let rx = self.rx.clone();
+        let mut paced = SlackPaced {
+            src: &mut self.src,
+            clock: &self.clock,
+            fake: &self.fake,
+            rx,
+            in_catch_up_run: false,
+            step_took_time: false,
+        };
+        spin_guard::drive(&mut paced, &budget).await
     }
 }
 

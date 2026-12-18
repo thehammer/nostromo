@@ -12,13 +12,14 @@
 
 use std::path::PathBuf;
 
+use nostromo::data::perri_curation::audit::{AuditCause, AuditEntry, AuditEvent};
 use nostromo::data::perri_curation::{
-    AlsoReviewed, DependabotFacts, Ecosystem, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
-    QueueReason, UpdateType,
+    AlsoReviewed, DependabotFacts, Ecosystem, ImportNotice, ManualState, MyVerdict, QueueCounts,
+    QueueCuration, QueueGroup, QueueReason, Resurface, SetBy, UpdateType,
 };
-use nostromo::data::perri_queue::{CiState, PrQueueItem, PrQueueSnapshot};
+use nostromo::data::perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot};
 use nostromo::ipc::perri_state::build_perri_state;
-use nostromo::ipc::protocol::ServerMsg;
+use nostromo::ipc::protocol::{ClientMsg, PerriQueueVerb, ServerMsg};
 
 const FRAME: &str = "frame-perri-state-curated.json";
 
@@ -69,7 +70,27 @@ fn snapshot() -> PrQueueSnapshot {
             batch_ready: false,
             has_foreign_commits: Some(false),
         }),
+        // The dependabot rule's hold: no reason, no time, set by the rule.
+        hidden: Some(HiddenFacts {
+            state: ManualState::Held,
+            set_by: SetBy::rule(),
+            resurface_on: vec![Resurface::TargetVersion],
+            ..Default::default()
+        }),
         ..row(121, QueueGroup::Held, QueueReason::HeldRuleMajor)
+    };
+    // A manual defer: who, why, to whom, until when.
+    let deferred = PrQueueItem {
+        hidden: Some(HiddenFacts {
+            state: ManualState::Deferred,
+            reason: "waiting on the schema review".into(),
+            deferred_to: Some("dave".into()),
+            set_by: SetBy::operator("test-mac"),
+            set_at: Some("2026-12-15T08:00:00Z".parse().unwrap()),
+            until: Some("2026-12-22T08:00:00Z".parse().unwrap()),
+            resurface_on: vec![Resurface::NewHead, Resurface::Until, Resurface::Rerequested],
+        }),
+        ..row(131, QueueGroup::Deferred, QueueReason::ManualDefer)
     };
     PrQueueSnapshot {
         generated_at: Some("2026-12-15T09:00:00Z".parse().unwrap()),
@@ -80,15 +101,20 @@ fn snapshot() -> PrQueueSnapshot {
         stale: false,
         error: None,
         review_rules: Default::default(),
-        hidden: vec![waiting, held],
+        hidden: vec![waiting, held, deferred],
         curation: Some(QueueCuration {
             revision: 7,
             counts: QueueCounts {
                 needs_you: 2,
                 awaiting_author: 1,
                 held: 1,
+                deferred: 1,
                 ..Default::default()
             },
+            import_notice: Some(ImportNotice {
+                imported: 3,
+                at: "2026-12-15T08:30:00Z".parse().unwrap(),
+            }),
         }),
     }
 }
@@ -133,9 +159,16 @@ fn the_golden_frame_decodes_and_reencodes_identically() {
             ..
         } => {
             assert_eq!(queue.len(), 2);
-            assert_eq!(queue_hidden.len(), 2);
+            assert_eq!(queue_hidden.len(), 3);
             assert_eq!(curation.unwrap().revision, 7);
             assert_eq!(queue_hidden[0].group, Some(QueueGroup::AwaitingAuthor));
+            let held = queue_hidden[1].hidden.as_ref().unwrap();
+            assert_eq!(held.state, ManualState::Held);
+            assert_eq!(held.set_by, SetBy::rule());
+            let deferred = queue_hidden[2].hidden.as_ref().unwrap();
+            assert_eq!(deferred.state, ManualState::Deferred);
+            assert_eq!(deferred.deferred_to.as_deref(), Some("dave"));
+            assert_eq!(curation.unwrap().import_notice.unwrap().imported, 3);
         }
         other => panic!("expected perri_state, got {other:?}"),
     }
@@ -255,4 +288,278 @@ fn the_new_target_version_reason_has_its_own_wire_word() {
     let item: PrQueueItem = serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
     assert_eq!(item.group, Some(QueueGroup::Held));
     assert_eq!(item.reason, Some(QueueReason::NewTargetVersion));
+}
+
+// ── The manual-state messages ────────────────────────────────────────────────
+
+/// Compare `value`'s pretty JSON with the committed file `name` (or write it
+/// with `UPDATE_GOLDEN=1`).
+fn golden<T: serde::Serialize>(name: &str, value: &T) {
+    let mut want = serde_json::to_string_pretty(value).unwrap();
+    want.push('\n');
+    let path = fixture_path(name);
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &want).unwrap();
+        return;
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("{name} is missing ({e}); generate it with UPDATE_GOLDEN=1 cargo test --test perri_queue_wire_golden")
+    });
+    assert_eq!(
+        have, want,
+        "{name} no longer matches what the daemon serialises"
+    );
+}
+
+fn act() -> ClientMsg {
+    ClientMsg::PerriQueueAct {
+        request_id: "req-1".into(),
+        op: PerriQueueVerb::Defer,
+        repo: "example-org/app".into(),
+        number: 102,
+        reason: Some("waiting on the schema review".into()),
+        deferred_to: Some("dave".into()),
+        until: Some("2026-12-22".into()),
+        resurface_on_new_head: Some(true),
+        until_head_changes: None,
+    }
+}
+
+fn history_msg() -> ClientMsg {
+    ClientMsg::PerriQueueHistory {
+        request_id: "req-2".into(),
+        repo: "example-org/app".into(),
+        number: 102,
+    }
+}
+
+fn act_result() -> ServerMsg {
+    ServerMsg::PerriQueueActResult {
+        request_id: "req-1".into(),
+        outcome: "ok".into(),
+        revision: Some(8),
+        group: Some(QueueGroup::Deferred),
+    }
+}
+
+fn history_resp() -> ServerMsg {
+    let at: chrono::DateTime<chrono::Utc> = "2026-12-15T08:00:00Z".parse().unwrap();
+    let set = AuditEntry {
+        ts: at,
+        repo: "example-org/app".into(),
+        number: 102,
+        event: AuditEvent::Set,
+        state: Some(ManualState::Deferred),
+        reason_code: Some("deferred".into()),
+        reason: Some("waiting on the schema review".into()),
+        deferred_to: Some("dave".into()),
+        set_by: Some(SetBy::operator("test-mac")),
+        head_sha: Some("sha-102".into()),
+        resurface_on: vec![Resurface::NewHead, Resurface::Until, Resurface::Rerequested],
+        cause: None,
+        count: None,
+    };
+    let back = AuditEntry {
+        ts: "2026-12-16T09:00:00Z".parse().unwrap(),
+        event: AuditEvent::Resurfaced,
+        state: None,
+        reason_code: None,
+        reason: None,
+        deferred_to: None,
+        set_by: None,
+        resurface_on: Vec::new(),
+        cause: Some(AuditCause::Rerequested),
+        ..set.clone()
+    };
+    ServerMsg::PerriQueueHistoryResp {
+        request_id: "req-2".into(),
+        entries: vec![back, set],
+        outcome: "ok".into(),
+    }
+}
+
+/// A history whose newest line is a mention clearing a state.
+fn history_mention_resp() -> ServerMsg {
+    let entry = AuditEntry {
+        ts: "2026-12-17T09:00:00Z".parse().unwrap(),
+        repo: "example-org/app".into(),
+        number: 102,
+        event: AuditEvent::Resurfaced,
+        state: None,
+        reason_code: None,
+        reason: None,
+        deferred_to: None,
+        set_by: None,
+        head_sha: Some("sha-102".into()),
+        resurface_on: Vec::new(),
+        cause: Some(AuditCause::MentionedYou),
+        count: None,
+    };
+    ServerMsg::PerriQueueHistoryResp {
+        request_id: "req-3".into(),
+        entries: vec![entry],
+        outcome: "ok".into(),
+    }
+}
+
+#[test]
+fn a_history_line_for_a_mention_carries_the_cause_mentioned_you_on_the_wire() {
+    golden(
+        "frame-perri-queue-history-mention-resp.json",
+        &history_mention_resp(),
+    );
+    let text = std::fs::read_to_string(fixture_path("frame-perri-queue-history-mention-resp.json"))
+        .unwrap();
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match msg {
+        ServerMsg::PerriQueueHistoryResp { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].event, AuditEvent::Resurfaced);
+            assert_eq!(entries[0].cause, Some(AuditCause::MentionedYou));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        serde_json::to_value(AuditCause::MentionedYou).unwrap(),
+        "mentioned_you"
+    );
+}
+
+#[test]
+fn the_manual_state_messages_match_their_committed_golden_files_byte_for_byte() {
+    golden("frame-perri-queue-act.json", &act());
+    golden("frame-perri-queue-history.json", &history_msg());
+    golden("frame-perri-queue-act-result.json", &act_result());
+    golden("frame-perri-queue-history-resp.json", &history_resp());
+}
+
+#[test]
+fn the_golden_manual_state_messages_decode_and_reencode_identically() {
+    let read = |name: &str| std::fs::read_to_string(fixture_path(name)).unwrap();
+    let again = |v: &dyn erased::Ser| v.pretty();
+
+    let text = read("frame-perri-queue-act.json");
+    let msg: ClientMsg = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        msg,
+        ClientMsg::PerriQueueAct {
+            op: PerriQueueVerb::Defer,
+            number: 102,
+            ..
+        }
+    ));
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-queue-history.json");
+    let msg: ClientMsg = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        msg,
+        ClientMsg::PerriQueueHistory { number: 102, .. }
+    ));
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-queue-act-result.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMsg::PerriQueueActResult {
+            revision: Some(8),
+            group: Some(QueueGroup::Deferred),
+            ..
+        }
+    ));
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-queue-history-resp.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ServerMsg::PerriQueueHistoryResp {
+            entries, outcome, ..
+        } => {
+            assert_eq!(outcome, "ok");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].event, AuditEvent::Resurfaced);
+            assert_eq!(entries[0].cause, Some(AuditCause::Rerequested));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(again(&msg), text);
+}
+
+mod erased {
+    pub trait Ser {
+        fn pretty(&self) -> String;
+    }
+    impl<T: serde::Serialize> Ser for T {
+        fn pretty(&self) -> String {
+            let mut s = serde_json::to_string_pretty(self).unwrap();
+            s.push('\n');
+            s
+        }
+    }
+}
+
+#[test]
+fn an_act_message_without_the_optional_arguments_omits_their_keys() {
+    let msg = ClientMsg::PerriQueueAct {
+        request_id: "r".into(),
+        op: PerriQueueVerb::Unhide,
+        repo: "example-org/app".into(),
+        number: 1,
+        reason: None,
+        deferred_to: None,
+        until: None,
+        resurface_on_new_head: None,
+        until_head_changes: None,
+    };
+    let v = serde_json::to_value(&msg).unwrap();
+    for key in [
+        "reason",
+        "deferred_to",
+        "until",
+        "resurface_on_new_head",
+        "until_head_changes",
+    ] {
+        assert!(v.get(key).is_none(), "{key}");
+    }
+    assert_eq!(v["op"], "unhide");
+}
+
+#[test]
+fn an_unknown_verb_decodes_to_unknown_rather_than_failing_the_frame() {
+    let text =
+        r#"{"type":"perri_queue_act","request_id":"r","op":"teleport","repo":"a/b","number":1}"#;
+    match serde_json::from_str::<ClientMsg>(text).unwrap() {
+        ClientMsg::PerriQueueAct { op, .. } => assert_eq!(op, PerriQueueVerb::Unknown),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn the_manual_state_words_are_snake_case_on_the_wire() {
+    assert_eq!(
+        serde_json::to_string(&ManualState::ShownByHand).unwrap(),
+        "\"shown_by_hand\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualHold).unwrap(),
+        "\"manual_hold\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualDefer).unwrap(),
+        "\"manual_defer\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ManualIgnore).unwrap(),
+        "\"manual_ignore\""
+    );
+    assert_eq!(
+        serde_json::to_string(&QueueReason::ShownByHand).unwrap(),
+        "\"shown_by_hand\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ManualState>("\"brand_new\"").unwrap(),
+        ManualState::Unknown
+    );
 }

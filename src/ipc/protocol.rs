@@ -2144,6 +2144,23 @@ pub enum DeviceApprovalsError {
     Unknown,
 }
 
+/// The manual-state verbs of `ClientMsg::PerriQueueAct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerriQueueVerb {
+    Defer,
+    Ignore,
+    Hold,
+    Unhide,
+    /// A verb this daemon does not know: refused with `invalid_args`.
+    #[serde(other)]
+    Unknown,
+}
+
+fn ok_outcome() -> String {
+    "ok".to_owned()
+}
+
 /// Messages sent from a TUI client to the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3298,6 +3315,37 @@ pub enum ClientMsg {
         /// Absent means `direct` (an app that does not know merge queues).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_via: Option<crate::data::authored_prs::snapshot::MergeVia>,
+    },
+    /// Defer, ignore, hold or unhide a PR in the Perri queue (a manual state;
+    /// see `docs/perri-queue.md`). Answered with
+    /// `ServerMsg::PerriQueueActResult`. Verified app only: recorded as set by
+    /// the operator on this Mac. Nothing is written to GitHub. An argument the
+    /// verb does not take is refused (`invalid_args`).
+    PerriQueueAct {
+        request_id: String,
+        op: PerriQueueVerb,
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_to: Option<String>,
+        /// RFC 3339, or `YYYY-MM-DD` (midnight in the daemon's zone).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        /// Defer only; default true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resurface_on_new_head: Option<bool>,
+        /// Ignore only; default true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_head_changes: Option<bool>,
+    },
+    /// A PR's manual-state history, newest first, at most 50. Answered with
+    /// `ServerMsg::PerriQueueHistoryResp`. Verified app only.
+    PerriQueueHistory {
+        request_id: String,
+        repo: String,
+        number: u64,
     },
 
     // ── device pairing (device side) ──────────────────────────────────────────
@@ -5351,6 +5399,27 @@ pub enum ServerMsg {
     /// to a client that names the topic). Sent on change and after Subscribe.
     AuthoredPrs {
         snapshot: crate::data::authored_prs::AuthoredPrsSnapshot,
+    },
+    /// Targeted answer to `PerriQueueAct`: `ok` or a code (`invalid_args`,
+    /// `not_found`, `no_effect_on_checks`, `head_unknown`, `not_saved`,
+    /// `perri_off`, `not_permitted`, `requires_secure_connection`, …). On
+    /// `ok`, the queue's revision after
+    /// the op and the group the row now shows in.
+    PerriQueueActResult {
+        request_id: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<crate::data::perri_curation::QueueGroup>,
+    },
+    /// Targeted answer to `PerriQueueHistory`: the entries, newest first.
+    /// `outcome` is `ok` or a refusal code (then `entries` is empty).
+    PerriQueueHistoryResp {
+        request_id: String,
+        entries: Vec<crate::data::perri_curation::audit::AuditEntry>,
+        #[serde(default = "ok_outcome")]
+        outcome: String,
     },
 
     // ── device pairing (daemon → device) ──────────────────────────────────────
@@ -7586,6 +7655,7 @@ mod tests {
                     awaiting_author: 1,
                     ..Default::default()
                 },
+                import_notice: None,
             }),
         });
     }
