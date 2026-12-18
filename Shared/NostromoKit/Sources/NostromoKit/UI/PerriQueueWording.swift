@@ -20,6 +20,8 @@ public struct PerriQueueRowFacts: Equatable {
     public var title: String
     public var author: String
     public var group: QueueGroup
+    /// The daemon sent no group, or one this build does not know (`group` is then Needs you).
+    public var groupWasUnknown: Bool
     public var chip: QueueReason
     public var alsoReviewed: AlsoReviewed
     public var ciState: CiState
@@ -41,7 +43,7 @@ public struct PerriQueueRowFacts: Equatable {
 
     public init(
         repo: String = "", number: Int = 0, title: String = "", author: String = "",
-        group: QueueGroup = .needsYou, chip: QueueReason = .unknown,
+        group: QueueGroup = .needsYou, groupWasUnknown: Bool = false, chip: QueueReason = .unknown,
         alsoReviewed: AlsoReviewed = AlsoReviewed.none, ciState: CiState = .unknown,
         myLastVerdict: MyVerdict? = nil, reviewedAt: Date? = nil, note: String = "",
         hiddenState: ManualState? = nil, setBy: PerriSetBy? = nil, setAt: Date? = nil,
@@ -53,6 +55,7 @@ public struct PerriQueueRowFacts: Equatable {
         self.title = title
         self.author = author
         self.group = group
+        self.groupWasUnknown = groupWasUnknown
         self.chip = chip
         self.alsoReviewed = alsoReviewed
         self.ciState = ciState
@@ -72,14 +75,17 @@ public struct PerriQueueRowFacts: Equatable {
 }
 
 extension PrQueueItem {
-    /// The row as the wording reads it. A row with no `group` (an older daemon) needs the operator.
+    /// The row as the wording reads it. A row with no `group` (an older daemon) or one this build does not
+    /// know needs the operator, and the note on a row a rule placed is not a typed note (the chip says it).
     public var queueFacts: PerriQueueRowFacts {
         PerriQueueRowFacts(
             repo: repo, number: number, title: title, author: author,
-            group: group ?? .needsYou, chip: chip ?? .unknown,
+            group: PerriQueueSection.group(of: group), groupWasUnknown: group == .unknown,
+            chip: chip ?? .unknown,
             alsoReviewed: alsoReviewed ?? AlsoReviewed.none, ciState: ciState,
             myLastVerdict: myLastVerdict,
-            note: hidden?.reason ?? "", hiddenState: hidden?.state, setBy: hidden?.setBy,
+            note: hidden?.setBy.kind == .rule ? "" : hidden?.reason ?? "",
+            hiddenState: hidden?.state, setBy: hidden?.setBy,
             setAt: hidden?.setAt, deferredTo: hidden?.deferredTo, until: hidden?.until,
             resurfaceOn: hidden?.resurfaceOn ?? [],
             updateType: dependabot?.updateType, ecosystem: dependabot?.ecosystem,
@@ -89,14 +95,16 @@ extension PrQueueItem {
 }
 
 extension PrListItemModel {
-    /// The row as the wording reads it. A row with no `group` (an older daemon) needs the operator.
+    /// The row as the wording reads it. A row with no `group` (an older daemon) or one this build does not
+    /// know needs the operator, and the note on a row a rule placed is not a typed note (the chip says it).
     public var queueFacts: PerriQueueRowFacts {
         PerriQueueRowFacts(
             repo: repo, number: number, title: title, author: author,
-            group: group ?? .needsYou, chip: chip ?? .unknown,
+            group: PerriQueueSection.group(of: group), groupWasUnknown: group == .unknown,
+            chip: chip ?? .unknown,
             alsoReviewed: alsoReviewed ?? AlsoReviewed.none, ciState: ciState,
             myLastVerdict: myLastVerdict,
-            note: reason ?? "", hiddenState: nil, setBy: setBy, setAt: setAt,
+            note: setBy?.kind == .rule ? "" : reason ?? "", hiddenState: state, setBy: setBy, setAt: setAt,
             deferredTo: deferredTo, until: until, resurfaceOn: resurfaceOn,
             updateType: updateType, ecosystem: ecosystem,
             isDependabot: updateType != nil || ecosystem != nil

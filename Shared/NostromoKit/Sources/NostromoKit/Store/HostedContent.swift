@@ -13,15 +13,24 @@ import Foundation
 
 // MARK: - Per-host state
 
-/// A satellite's Perri state: the queue and the PR under review per focus tag.
+/// A satellite's Perri state: the queue, the rows it keeps out of Needs you, the curation block (counts,
+/// store, mirror) and the PR under review per focus tag.
 public struct HostedPerriState: Equatable {
     public var queue: [PrQueueItem]
+    public var hidden: [PrQueueItem]
+    public var curation: PerriQueueCuration?
     public var currents: [String: PrSnapshot]
 
-    public init(queue: [PrQueueItem] = [], currents: [String: PrSnapshot] = [:]) {
+    public init(queue: [PrQueueItem] = [], hidden: [PrQueueItem] = [], curation: PerriQueueCuration? = nil,
+                currents: [String: PrSnapshot] = [:]) {
         self.queue = queue
+        self.hidden = hidden
+        self.curation = curation
         self.currents = currents
     }
+
+    /// Every row the satellite listed.
+    var allRows: [PrQueueItem] { queue + hidden }
 }
 
 /// A decision a satellite holds for the operator. The phone shows that it exists and answers nothing.
@@ -136,17 +145,23 @@ public enum HostedFocuses {
 public struct HostedPerriRow: Identifiable, Equatable {
     public let id: String
     public let host: String
-    public let bucket: String
+    /// The block the row is in: the daemon's `group`, and Needs you for one it did not say or this build
+    /// does not know.
+    public let section: PerriQueueSection
+    /// The row as the daemon sent it, for the words (`PerriQueueRowText`) and for an action's target.
+    public let item: PrQueueItem
     /// The title the frame carried, or the fixed `PR #N · …` line when it carried none.
     public let text: String
     /// The repository (a real name, or the host's `r-xxxxxxxx` token) and the author, when present.
     public let secondary: String?
-    public let newActivity: Bool
     public let ciState: CiState
     /// The repository is the host's pseudonymous token, not a name.
     public let isPseudonymous: Bool
     /// Where the PR is on GitHub. `nil` for a pseudonymous row, an empty URL or anything but https.
     public let url: URL?
+
+    /// `repo#number`, which names the PR whichever Mac lists it.
+    public var prKey: String { "\(item.repo)#\(item.number)" }
 }
 
 /// One Mac's Perri queue.
@@ -155,38 +170,39 @@ public struct PerriHostSection: Identifiable, Equatable {
     public let title: String?
     public let lastKnownLabel: String?
     public let rows: [HostedPerriRow]
+    /// The host's counts, revision, store and mirror, when its frame carried them.
+    public let curation: PerriQueueCuration?
 
     public var id: String { host.id }
     public var isLastKnown: Bool { !host.connected }
 
-    /// The rows under their bucket headings, in the Perri tab's order; a bucket the host sent that
-    /// the tab does not know is listed last under its own name.
+    /// A work Mac's queue (pseudonymous repositories, its hidden states not shared), or one that says
+    /// nothing about its store: shown, never written to.
+    public var isReadOnly: Bool { (curation?.store ?? .off) == .off }
+
+    /// The rows in their blocks, in the fixed order; a block with no rows is left out.
     public var groups: [PerriHostGroup] {
-        var groups: [PerriHostGroup] = []
-        let known = HostedPerri.buckets.map(\.key)
-        for bucket in HostedPerri.buckets {
-            let inBucket = rows.filter { $0.bucket == bucket.key }
-            if !inBucket.isEmpty { groups.append(PerriHostGroup(id: bucket.key, label: bucket.label, rows: inBucket)) }
+        PerriQueueSection.order.compactMap { section in
+            let inSection = rows.filter { $0.section == section }
+            return inSection.isEmpty ? nil : PerriHostGroup(section: section, rows: inSection)
         }
-        let other = rows.filter { !known.contains($0.bucket) }
-        if !other.isEmpty { groups.append(PerriHostGroup(id: "other", label: "Other", rows: other)) }
-        return groups
     }
+
+    /// The header line over the section, from the host's own counts, or from its rows when it sent none.
+    public var headerLine: String { PerriQueueWording.headerLine(curation?.counts ?? QueueCounts.of(rows.map(\.item))) }
+
+    /// The Needs you rows.
+    public var needsYou: [HostedPerriRow] { rows.filter { $0.section == .needsYou } }
 }
 
 public struct PerriHostGroup: Identifiable, Equatable {
-    public let id: String
-    public let label: String
+    public let section: PerriQueueSection
     public let rows: [HostedPerriRow]
+    public var id: String { section.rawValue }
+    public var title: String { section.title }
 }
 
 public enum HostedPerri {
-
-    /// The review buckets in the order the Perri tab lists them, with their headings.
-    public static let buckets: [(key: String, label: String)] = [
-        ("requested", "Requested"), ("needs_review", "Needs Review"),
-        ("changes_req", "Changes Req"), ("dependabot", "Dependabot"),
-    ]
 
     /// `r-` and eight lower-case hex: the token a `work` host puts where a repository name was.
     public static func isPseudonymousRepo(_ repo: String) -> Bool {
@@ -205,27 +221,23 @@ public enum HostedPerri {
         let visible = HostScopeOptions.ordered(hosts).filter {
             !$0.isPrimary && scope.matches(host: $0.name, egress: $0.egress)
         }
-        let withRows = visible.filter { !(hostedPerri[$0.name]?.queue.isEmpty ?? true) }
+        let withRows = visible.filter { !(hostedPerri[$0.name]?.allRows.isEmpty ?? true) }
         let showTitle = withRows.count + (includePrimary ? 1 : 0) > 1 || !scope.isSingleHost
         return withRows.map { host in
-            let queue = hostedPerri[host.name]?.queue ?? []
+            let state = hostedPerri[host.name] ?? HostedPerriState()
             return PerriHostSection(host: host, title: showTitle ? host.name : nil,
                                     lastKnownLabel: HostScopeOptions.lastKnownLabel(host, now: now),
-                                    rows: rows(host: host.name, queue: queue))
+                                    rows: rows(host: host.name, queue: state.allRows), curation: state.curation)
         }
     }
 
+    /// The rows in the fixed block order, and within a block the daemon's order. A PR a host lists twice is
+    /// listed once.
     static func rows(host: String, queue: [PrQueueItem]) -> [HostedPerriRow] {
         var seen = Set<String>()
-        let unique = queue.filter { seen.insert("\($0.repo)#\($0.number)#\($0.bucket)").inserted }
-        let order = Dictionary(uniqueKeysWithValues: buckets.enumerated().map { ($1.key, $0) })
-        let sorted = unique.sorted {
-            let a = order[$0.bucket] ?? buckets.count, b = order[$1.bucket] ?? buckets.count
-            if a != b { return a < b }
-            if $0.number != $1.number { return $0.number < $1.number }
-            return $0.repo < $1.repo
-        }
-        return sorted.map { row($0, host: host, waiting: unique.count) }
+        let unique = queue.filter { seen.insert("\($0.repo)#\($0.number)").inserted }
+        let rows = unique.map { row($0, host: host, waiting: unique.count) }
+        return PerriQueueSection.order.flatMap { section in rows.filter { $0.section == section } }
     }
 
     private static func row(_ item: PrQueueItem, host: String, waiting: Int) -> HostedPerriRow {
@@ -234,13 +246,14 @@ public enum HostedPerri {
             ? ReasonPhrases.prLine(number: item.number, sizeChangedLines: item.changedLines, waiting: waiting)
             : item.title
         let secondary = [item.repo, item.author].filter { !$0.isEmpty }.joined(separator: " · ")
-        return HostedPerriRow(id: "\(host)|\(item.bucketScopedId)", host: host, bucket: item.bucket, text: text,
-                              secondary: secondary.isEmpty ? nil : secondary, newActivity: item.newActivity,
+        return HostedPerriRow(id: "\(host)|\(item.id)", host: host, section: PerriQueueSection.of(item.group),
+                              item: item, text: text, secondary: secondary.isEmpty ? nil : secondary,
                               ciState: item.ciState, isPseudonymous: pseudonymous,
                               url: pseudonymous ? nil : httpsURL(item.url))
     }
 
-    private static func httpsURL(_ text: String) -> URL? {
+    /// An `https` URL, or nil.
+    public static func httpsURL(_ text: String) -> URL? {
         guard !text.isEmpty, let url = URL(string: text), url.scheme?.lowercased() == "https" else { return nil }
         return url
     }

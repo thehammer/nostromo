@@ -654,6 +654,40 @@ struct ClientDeviceActDecide: Codable, Equatable {
     }
 }
 
+/// The two flags of a `perri_queue`: whether a defer comes back on a new commit, and whether an ignore
+/// does. `nil` is the daemon's default, which is on, and is what the signed body spells `1`.
+public struct PerriQueueFlags: Equatable {
+    public var resurfaceOnNewHead: Bool?
+    public var untilHeadChanges: Bool?
+
+    public init(resurfaceOnNewHead: Bool? = nil, untilHeadChanges: Bool? = nil) {
+        self.resurfaceOnNewHead = resurfaceOnNewHead
+        self.untilHeadChanges = untilHeadChanges
+    }
+
+    /// `resurface_on_new_head` then `until_head_changes`, `0` or `1` each.
+    var bits: String { "\((resurfaceOnNewHead ?? true) ? 1 : 0)\((untilHeadChanges ?? true) ? 1 : 0)" }
+}
+
+struct ClientDeviceActPerriQueue: Codable, Equatable {
+    var type_ = "device_act_perri_queue"
+    let host: String
+    let op: PerriQueueVerb
+    let repo: String
+    let number: Int
+    let reason: String?
+    let deferredTo: String?
+    let until: String?
+    let resurfaceOnNewHead: Bool?
+    let untilHeadChanges: Bool?
+    let proof: ActProofWire
+    enum CodingKeys: String, CodingKey {
+        case type_ = "type", host, op, repo, number, reason, until, proof
+        case deferredTo = "deferred_to", resurfaceOnNewHead = "resurface_on_new_head"
+        case untilHeadChanges = "until_head_changes"
+    }
+}
+
 struct ClientDeviceActStop: Codable, Equatable {
     var type_ = "device_act_stop"
     let host: String

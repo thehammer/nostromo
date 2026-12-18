@@ -63,7 +63,9 @@ public enum ServerMsg {
     /// same one. `current` is per-focus: the PR **`tag`'s focus** has under
     /// review, or `nil` when it has none. Callers must key `current` by
     /// `tag` and never let one focus's frame overwrite another's.
-    case perriState(tag: String, queue: [PrQueueItem], current: PrSnapshot?)
+    /// `queueHidden` and `curation` are the curated queue's parts (empty and `nil` from an older daemon).
+    case perriState(tag: String, queue: [PrQueueItem], current: PrSnapshot?,
+                    queueHidden: [PrQueueItem] = [], curation: PerriQueueCuration? = nil)
 
     /// Broadcast snapshot of Fred's mailbox + calendar state.
     case fredState(mailbox: MailboxSnapshot, calendar: CalendarSnapshot,
@@ -1174,7 +1176,22 @@ extension ServerMsg {
     private struct SessionExitedWrapper:     Decodable { let tag: String; let exit_code: Int? }
     private struct FocusListWrapper:         Decodable { let focuses: [FocusMeta] }
     private struct MotherJobsWrapper:        Decodable { let jobs: [MotherJob] }
-    private struct PerriStateWrapper:        Decodable { let tag: String; let queue: [PrQueueItem]; let current: PrSnapshot? }
+    private struct PerriStateWrapper: Decodable {
+        let tag: String
+        let queue: [PrQueueItem]
+        let current: PrSnapshot?
+        let queueHidden: [PrQueueItem]
+        let curation: PerriQueueCuration?
+        enum CodingKeys: String, CodingKey { case tag, queue, current, curation, queueHidden = "queue_hidden" }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tag = try c.decode(String.self, forKey: .tag)
+            queue = try c.decode([PrQueueItem].self, forKey: .queue)
+            current = try? c.decode(PrSnapshot.self, forKey: .current)
+            queueHidden = (try? c.decode([PrQueueItem].self, forKey: .queueHidden)) ?? []
+            curation = try? c.decode(PerriQueueCuration.self, forKey: .curation)
+        }
+    }
     private struct FredStateWrapper:         Decodable {
         let mailbox: MailboxSnapshot; let calendar: CalendarSnapshot
         let needs_you: FredNeedsYouSnapshot?; let sources: [FredSourceStatus]?
@@ -1370,7 +1387,8 @@ extension ServerMsg {
 
         case "perri_state":
             if let m = try? dec.decode(PerriStateWrapper.self, from: data) {
-                return .perriState(tag: m.tag, queue: m.queue, current: m.current)
+                return .perriState(tag: m.tag, queue: m.queue, current: m.current,
+                                   queueHidden: m.queueHidden, curation: m.curation)
             }
 
         case "fred_state":

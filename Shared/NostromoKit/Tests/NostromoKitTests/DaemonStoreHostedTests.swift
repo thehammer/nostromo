@@ -163,6 +163,17 @@ final class DaemonStoreHostedTests: XCTestCase {
         #"{"type":"perri_state"\#(hostKey(host)),"tag":"\#(tag)","queue":[\#(queue.joined(separator: ","))],"current":\#(current ?? "null")}"#
     }
 
+    private func groupedItem(_ repo: String, _ number: Int, group: String) -> String {
+        #"{"repo":"\#(repo)","number":\#(number),"title":"T\#(number)","author":"a","bucket":"requested","url":"","group":"\#(group)"}"#
+    }
+
+    private func curatedPerriFrame(host: String?, tag: String = "perri", queue: [String], hidden: [String],
+                                   store: String?) -> String {
+        let storeKey = store.map { #","store":"\#($0)""# } ?? ""
+        let counts = #""counts":{"needs_you":\#(queue.count),"bumps_ready":0,"awaiting_author":\#(hidden.count),"held":0,"deferred":0,"ignored":0,"ci_not_ready":0}"#
+        return #"{"type":"perri_state"\#(hostKey(host)),"tag":"\#(tag)","queue":[\#(queue.joined(separator: ","))],"queue_hidden":[\#(hidden.joined(separator: ","))],"curation":{"revision":4,\#(counts)\#(storeKey)},"current":null}"#
+    }
+
     private func focusFrame(host: String?, tags: [String], type: String = "focus_registry_updated") -> String {
         let list = tags.map { #"{"tag":"\#($0)","display_name":"\#($0)","agent_name":"cody","is_built_in":false}"# }
             .joined(separator: ",")
@@ -269,6 +280,67 @@ final class DaemonStoreHostedTests: XCTestCase {
         try await deliverFixture("decision_resolved", "personal", via: transport)
         XCTAssertNil(store.hostedDecisions["studio"])
         XCTAssertEqual(store.hostedDecisions["kobe"]?.map(\.requestId), ["req-0a1b2c3d"])
+    }
+
+    // MARK: - Perri state: the curated queue's parts
+
+    func testASatellitesHiddenRowsAndCurationAreKeptAndDrawnInTheirBlocks() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(hostsFrame([("studio", "personal", nil)]), via: transport)
+
+        await deliver(curatedPerriFrame(host: "studio", queue: [groupedItem("acme/web", 1, group: "needs_you")],
+                                        hidden: [groupedItem("acme/web", 2, group: "awaiting_author")],
+                                        store: "replica"), via: transport)
+
+        let state = try XCTUnwrap(store.hostedPerri["studio"])
+        XCTAssertEqual(state.queue.map(\.number), [1])
+        XCTAssertEqual(state.hidden.map(\.number), [2])
+        XCTAssertEqual(state.curation?.store, .replica)
+        XCTAssertEqual(state.curation?.revision, 4)
+        XCTAssertEqual(state.curation?.counts.awaitingAuthor, 1)
+        let section = try XCTUnwrap(store.perriSections(primaryName: primaryName).first)
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .awaitingAuthor])
+        XCTAssertEqual(section.headerLine, "1 needs you · 1 waiting on author")
+        XCTAssertFalse(section.isReadOnly, "a replica takes a change")
+    }
+
+    func testAWorkSatellitesStoreOffMakesItsSectionReadOnly() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(hostsFrame([("kobe", "work", nil)]), via: transport)
+
+        await deliver(curatedPerriFrame(host: "kobe", queue: [groupedItem("r-a9c56c1a", 1, group: "needs_you")],
+                                        hidden: [], store: "off"), via: transport)
+
+        XCTAssertEqual(store.hostedPerri["kobe"]?.curation?.store, .off)
+        XCTAssertEqual(try XCTUnwrap(store.perriSections(primaryName: primaryName).first).isReadOnly, true)
+    }
+
+    func testANewerPerriStateReplacesTheHiddenRowsAndCurationAndAnOlderFrameClearsThem() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(curatedPerriFrame(host: "studio", queue: [], hidden: [groupedItem("acme/web", 2, group: "held")],
+                                        store: "home"), via: transport)
+        XCTAssertEqual(store.hostedPerri["studio"]?.hidden.map(\.number), [2])
+
+        await deliver(curatedPerriFrame(host: "studio", queue: [], hidden: [groupedItem("acme/web", 3, group: "held")],
+                                        store: "replica"), via: transport)
+        XCTAssertEqual(store.hostedPerri["studio"]?.hidden.map(\.number), [3])
+        XCTAssertEqual(store.hostedPerri["studio"]?.curation?.store, .replica)
+
+        await deliver(perriFrame(host: "studio", tag: "perri", queue: [queueItem("acme/web", 4)]), via: transport)
+        XCTAssertEqual(store.hostedPerri["studio"]?.queue.map(\.number), [4])
+        XCTAssertEqual(store.hostedPerri["studio"]?.hidden.map(\.number), [])
+        XCTAssertNil(store.hostedPerri["studio"]?.curation, "a daemon that stops sending curation leaves none behind")
+    }
+
+    func testThePrimarysCuratedFrameNeverLandsInAHostsHiddenRows() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+
+        await deliver(curatedPerriFrame(host: nil, queue: [groupedItem("acme/web", 1, group: "needs_you")],
+                                        hidden: [groupedItem("acme/web", 2, group: "held")], store: "home"),
+                      via: transport)
+
+        XCTAssertTrue(store.hostedPerri.isEmpty)
+        XCTAssertEqual(store.perriQueue.map(\.number), [1])
     }
 
     // MARK: - Perri state
@@ -654,8 +726,10 @@ final class DaemonStoreHostedTests: XCTestCase {
 
         let perri = try XCTUnwrap(store.perriSections(primaryName: primaryName).first)
         XCTAssertEqual(perri.rows.map(\.text),
-                       ["PR #77 · small change · 3 waiting", "PR #4821 · medium change · 3 waiting",
-                        "PR #5 · large change · 3 waiting"])
+                       ["PR #4821 · medium change · 3 waiting", "PR #77 · small change · 3 waiting",
+                        "PR #5 · large change · 3 waiting"],
+                       "The host's own order: its frame names no group, so every row needs the operator")
+        XCTAssertEqual(perri.groups.map(\.section), [.needsYou])
         XCTAssertTrue(perri.rows.allSatisfy { $0.url == nil && $0.isPseudonymous })
         XCTAssertFalse(perri.isLastKnown)
     }
@@ -678,6 +752,17 @@ final class DaemonStoreHostedTests: XCTestCase {
         try await deliverFixture("perri_state", "work", via: transport)
 
         XCTAssertTrue(store.hasLastKnownContent)
+    }
+
+    func testAHostedPerriQueueWhoseRowsAreAllHiddenStillCountsAsLastKnownContent() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        XCTAssertFalse(store.hasLastKnownContent)
+
+        await deliver(curatedPerriFrame(host: "studio", queue: [],
+                                        hidden: [groupedItem("acme/web", 2, group: "held")], store: "home"),
+                      via: transport)
+
+        XCTAssertTrue(store.hasLastKnownContent, "nothing needs the operator, but the queue is not empty")
     }
 
     // MARK: - wipeAll

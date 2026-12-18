@@ -30,6 +30,8 @@ public enum ActKind: String, Equatable {
     case decide
     /// A send that carries pictures (the text-only send stays `send`).
     case sendImages = "send_images"
+    /// A defer, ignore, hold or unhide of a PR in the Perri queue (`tag` is `"perri"`).
+    case perriQueue = "perri_queue"
 }
 
 public enum ActProof {
@@ -93,6 +95,24 @@ public enum ActProof {
     public static func decideBody(requestId: String, cardDigest: String, answer: DeviceDecideAnswer) -> Data {
         Data("\(requestId)\n\(cardDigest)\n\(answer.bodyText)".utf8)
     }
+
+    /// The `tag` a `perri_queue` is signed for: it is about no session.
+    public static let perriQueueTag = "perri"
+
+    /// `perri_queue`: `"{op}\n{repo}\n{number}\n{until or -}\n{flags}\n{b64url sha256(reason)}\n{b64url sha256(deferred_to)}"`,
+    /// byte for byte `src/ipc/act/perri_queue.rs`. `flags` is `resurface_on_new_head` then `until_head_changes`,
+    /// each `0` or `1`; an absent flag is its default, `1`. A reason or person that is absent digests as the
+    /// empty text. Vectors: `tests/fixtures/act/perri-queue-signed-bytes.json`.
+    public static func perriQueueBody(op: PerriQueueVerb, repo: String, number: Int, until: String?,
+                                      flags: PerriQueueFlags, reason: String?, deferredTo: String?) -> Data {
+        let fields = [
+            op.rawValue, repo, String(number), until ?? "-", flags.bits,
+            digest(reason), digest(deferredTo),
+        ]
+        return Data(fields.joined(separator: "\n").utf8)
+    }
+
+    private static func digest(_ text: String?) -> String { bodyHash(Data((text ?? "").utf8)) }
 
     static func base64url(_ data: Data) -> String {
         data.base64EncodedString()

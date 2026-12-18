@@ -70,6 +70,9 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
     public let chip:        QueueReason?
     /// A hidden row's group word (`awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready`).
     public let reasonCode:  QueueGroup?
+    /// A hidden row's manual state (`deferred`, `ignored`, `held`, `shown_by_hand`); absent on a row no one
+    /// parked by hand and from a daemon that does not say.
+    public let state:       ManualState?
     /// A hidden row's note: what a person or Perri typed, else the chip in words.
     public let reason:      String?
     public let setBy:       PerriSetBy?
@@ -88,7 +91,7 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
     public let batchReady:  Bool
 
     enum CodingKeys: String, CodingKey {
-        case repo, number, title, author, bucket, url, tickets, group, chip, reason, until, ecosystem
+        case repo, number, title, author, bucket, url, tickets, group, chip, reason, until, ecosystem, state
         case ciState     = "ci_state"
         case newActivity = "new_activity"
         case headSha     = "head_sha"
@@ -121,6 +124,7 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         group:       QueueGroup? = nil,
         chip:        QueueReason? = nil,
         reasonCode:  QueueGroup? = nil,
+        state:       ManualState? = nil,
         reason:      String? = nil,
         setBy:       PerriSetBy? = nil,
         setAt:       Date? = nil,
@@ -149,6 +153,7 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         self.group       = group
         self.chip        = chip
         self.reasonCode  = reasonCode
+        self.state       = state
         self.reason      = reason
         self.setBy       = setBy
         self.setAt       = setAt
@@ -180,6 +185,7 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         group       = try? c.decode(QueueGroup.self,  forKey: .group)
         chip        = try? c.decode(QueueReason.self, forKey: .chip)
         reasonCode  = try? c.decode(QueueGroup.self,  forKey: .reasonCode)
+        state       = try? c.decode(ManualState.self, forKey: .state)
         reason      = try? c.decode(String.self,      forKey: .reason)
         setBy       = try? c.decode(PerriSetBy.self,  forKey: .setBy)
         setAt       = PerriWireDate.decode(c, .setAt)

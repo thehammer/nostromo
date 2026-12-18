@@ -40,6 +40,12 @@ public final class DaemonStore: ObservableObject {
     /// Perri PR review queue. Updated by `perri_state` broadcasts.
     @Published public private(set) var perriQueue: [PrQueueItem] = []
 
+    /// The rows the primary's queue keeps out of Needs you (`queue_hidden`): each carries its `group`.
+    @Published public private(set) var perriQueueHidden: [PrQueueItem] = []
+
+    /// The primary queue's counts, revision, store and mirror. `nil` from an older daemon.
+    @Published public private(set) var perriCuration: PerriQueueCuration?
+
     /// Perri current-PR detail snapshot, per focus (W7/W8). Updated by
     /// `perri_state` broadcasts, keyed by the frame's `tag` — a frame for one
     /// focus never overwrites another's entry. An entry's lifetime matches
@@ -328,7 +334,7 @@ public final class DaemonStore: ObservableObject {
         let scope = displayScope(primaryName: primaryName)
         return HostedPerri.sections(hostedPerri: hostedPerri, hosts: hostEntries(primaryName: primaryName),
                                     scope: scope, includePrimary: scope.matches(host: primaryName, egress: .personal)
-                                        && !perriQueue.isEmpty,
+                                        && !perriPrimaryRows.isEmpty,
                                     now: now)
     }
 
@@ -398,9 +404,9 @@ public final class DaemonStore: ObservableObject {
     /// Whether anything last-known is on screen. While it is, the tabs keep showing it under a banner
     /// instead of replacing it with "Disconnected".
     public var hasLastKnownContent: Bool {
-        !motherJobs.isEmpty || !sessions.isEmpty || !focuses.isEmpty || !perriQueue.isEmpty
+        !motherJobs.isEmpty || !sessions.isEmpty || !focuses.isEmpty || !perriPrimaryRows.isEmpty
             || !hostedMotherJobs.isEmpty || !hostedSessions.isEmpty || !hostedFocuses.isEmpty
-            || hostedPerri.values.contains { !$0.queue.isEmpty } || !hostedDecisions.isEmpty
+            || hostedPerri.values.contains { !$0.allRows.isEmpty } || !hostedDecisions.isEmpty
             || approvalCounts.contains { !$0.key.isEmpty && $0.value.values.contains { $0 > 0 } }
     }
 
@@ -476,6 +482,8 @@ public final class DaemonStore: ObservableObject {
     public let deviceActStore: DeviceActStore
     /// What this device answers a decision with, and where each answer stands.
     public let decisionActions: DecisionActions
+    /// Signs and sends a change to the primary's Perri queue (one Face ID per action).
+    public let perriQueueActions: PerriQueueActions
 
     /// The legacy TCP client, when that is the transport (Settings → Advanced → Local network).
     public var legacyClient: NetworkClient? { client as? NetworkClient }
@@ -557,6 +565,8 @@ public final class DaemonStore: ObservableObject {
         self.deviceActStore = actStore
         self.decisionActions = DecisionActions(transport: client, client: actClient, store: actStore,
                                                session: session, clock: clock)
+        self.perriQueueActions = PerriQueueActions(transport: client, client: actClient, store: actStore,
+                                                   session: session, clock: clock)
         self.scopeDefaults = scopeDefaults
         self.sessionActivity = SessionActivityTracker(store: SessionSeenStore(defaults: scopeDefaults))
         self.scopeSelection = HostScope(storageValue: scopeDefaults.string(forKey: Self.scopeDefaultsKey))
@@ -796,6 +806,8 @@ public final class DaemonStore: ObservableObject {
         focuses        = [:]
         motherJobs     = []
         perriQueue     = []
+        perriQueueHidden = []
+        perriCuration  = nil
         perriCurrentPr = [:]
         hostedMotherJobs = [:]
         hostedSessions = [:]
@@ -855,6 +867,7 @@ public final class DaemonStore: ObservableObject {
         chatCache?.wipe()
         // Nothing of Act survives a wipe: the key, the session, the unsent drafts, the answers to decisions.
         decisionActions.wipe()
+        perriQueueActions.wipe()
         decisionEndings = [:]
         endedDecisionCards = [:]
         endedDecisionOrder = []
@@ -921,9 +934,11 @@ public final class DaemonStore: ObservableObject {
                 state.currents = state.currents.filter { live.contains($0.key) }
                 hostedPerri[host] = state
             }
-        case .perriState(let tag, let queue, let current):
+        case .perriState(let tag, let queue, let current, let queueHidden, let curation):
             var state = hostedPerri[host] ?? HostedPerriState()
             state.queue = queue
+            state.hidden = queueHidden
+            state.curation = curation
             if let current { state.currents[tag] = current } else { state.currents.removeValue(forKey: tag) }
             hostedPerri[host] = state
         case .decisionRequest(let tag, let requestId, let prompt, let detail, let choices, _,
@@ -1111,8 +1126,10 @@ public final class DaemonStore: ObservableObject {
                 motherPeeks[snap.jobId] = snap
             }
 
-        case .perriState(let tag, let queue, let current):
+        case .perriState(let tag, let queue, let current, let queueHidden, let curation):
             perriQueue = queue   // fleet-wide, unchanged regardless of tag
+            perriQueueHidden = queueHidden
+            perriCuration = curation
             if let current {
                 perriCurrentPr[tag] = current
             } else {
@@ -1320,6 +1337,29 @@ public final class DaemonStore: ObservableObject {
     }
 
     // MARK: - Perri actions
+
+    /// Every row of the primary's queue, in the fixed block order and the daemon's order within a block.
+    public var perriPrimaryRows: [PrQueueItem] {
+        let all = perriQueue + perriQueueHidden
+        return PerriQueueSection.order.flatMap { section in all.filter { PerriQueueSection.of($0.group) == section } }
+    }
+
+    /// Whether a row may offer Defer, Ignore, Hold or Show in Needs you: the primary advertises
+    /// `act_perri_queue_v1`, this device holds Act on the primary, and the connection is live.
+    public var perriQueueActionsAvailable: Bool { perriQueueActions.isAvailable }
+
+    /// One change to the primary's Perri queue, after one fresh Face ID. The outcome is in words.
+    public func perriQueueAct(_ request: PerriQueueActRequest) async -> PerriQueueActOutcome {
+        await perriQueueActions.act(request)
+    }
+
+    /// The same change from its parts: `op`, the PR, a note, a person, a day (`YYYY-MM-DD`) and the flags.
+    public func perriQueueAct(op: PerriQueueVerb, repo: String, number: Int, reason: String? = nil,
+                              deferredTo: String? = nil, until: String? = nil,
+                              flags: PerriQueueFlags = PerriQueueFlags()) async -> PerriQueueActOutcome {
+        await perriQueueAct(PerriQueueActRequest(op: op, repo: repo, number: number, reason: reason,
+                                                 deferredTo: deferredTo, until: until, flags: flags))
+    }
 
     /// Load a specific PR into the Perri current-PR view.
     ///

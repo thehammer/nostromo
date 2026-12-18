@@ -6,21 +6,11 @@ import NostromoKit
 // request that asked. Kit decodes the counts, the rows and the replies (`PerriQueueCuration.swift`);
 // what is here is what Kit does not know yet (`curation.store`) and what only the Mac does (send).
 
-/// Where this Mac keeps the queue's hidden states. Mirrors `curation.store` (`home | replica | off`).
-/// A frame without the field is `home` (a daemon that has no sharing), and a word this build does
-/// not know is `home` too: it is only ever read to hide write actions, and a refused write is
-/// worded, so the safe reading of an unknown word is the one that still tells the person why.
-enum PerriQueueStore: String, Equatable {
-    case home, replica, off
-}
-
 /// A frame's `curation` and the store it names, as the app keeps them. Decodes from the `curation`
 /// object itself.
 struct PerriCurationInfo: Decodable, Equatable {
     let curation: PerriQueueCuration
     let store: PerriQueueStore
-
-    private enum CodingKeys: String, CodingKey { case store }
 
     init(curation: PerriQueueCuration, store: PerriQueueStore = .home) {
         self.curation = curation
@@ -29,8 +19,7 @@ struct PerriCurationInfo: Decodable, Equatable {
 
     init(from decoder: Decoder) throws {
         curation = try PerriQueueCuration(from: decoder)
-        let raw = try? decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .store)
-        store = raw.flatMap(PerriQueueStore.init(rawValue:)) ?? .home
+        store = curation.store
     }
 }
 

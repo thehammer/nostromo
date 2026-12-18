@@ -14,6 +14,7 @@
 // Modelled after MotherQueueView.
 
 import SwiftUI
+import UIKit
 import NostromoKit
 
 struct PerriView: View {
@@ -28,11 +29,20 @@ struct PerriView: View {
     /// Nothing is sent to GitHub until the user confirms.
     @State private var pendingApproval: PrQueueItem?
 
+    /// The Defer, Ignore or Hold sheet's target. Named so the sheet is registered with the app covers.
+    @State private var actionTarget: PerriQueueActionTarget?
+
+    /// The last change that did not happen, in words (shown in place at the top of the list).
+    @State private var notice: String?
+
+    /// Which collapsed blocks are open, remembered on this device.
+    @StateObject private var openGroups = PerriOpenGroups()
+
     var body: some View {
         let hosted = store.perriSections(primaryName: HostNames.primary)
         let showsPrimary = store.showsPrimary(primaryName: HostNames.primary)
         let primaryHasContent = showsPrimary
-            && !(store.perriQueue.isEmpty && store.perriCurrentPr(for: Self.builtInTag) == nil)
+            && !(store.perriPrimaryRows.isEmpty && store.perriCurrentPr(for: Self.builtInTag) == nil)
         Group {
             if !store.connected && !store.hasLastKnownContent {
                 disconnectedView
@@ -71,88 +81,278 @@ struct PerriView: View {
         } message: {
             Text("The approval will be posted to GitHub. The PR will leave the queue once the index catches up.")
         }
+        .appCover(pendingApproval != nil)
+        // The reason sheet of Defer…, Ignore… and Hold….
+        .sheet(item: $actionTarget) { target in
+            PerriQueueActionSheet(target: target) { actionTarget = nil }
+        }
+        .appCover(actionTarget != nil)
     }
 
-    // MARK: - Main content
+    // MARK: - A satellite's queue (read-only)
+
+    // How a satellite's rows reach the list. A satellite's own content is only displayed: nothing in this
+    // part of the file changes state. A row of a personal Mac that offers Defer, Ignore or Hold does it
+    // below, signed here and sent to the primary, which owns the states.
+
+    /// One Mac's block of the list: its header line and its rows.
+    private struct HostBlock: Identifiable {
+        let id: String
+        let title: String?
+        let counts: QueueCounts
+        let revision: Int
+        let mirrorNotice: String?
+        let rows: [QueueEntry]
+        /// A work Mac's queue, or one that says nothing about its store: never written to.
+        let isReadOnly: Bool
+        let isPrimary: Bool
+        let isLastKnown: Bool
+        let footer: String?
+    }
+
+    /// One PR row, from the primary or a satellite.
+    private struct QueueEntry: Identifiable {
+        let id: String
+        let item: PrQueueItem
+        let url: URL?
+        let isPrimary: Bool
+        var section: PerriQueueSection { PerriQueueSection.of(item.group) }
+    }
+
+    private func blocks(hosted: [PerriHostSection], showsPrimary: Bool) -> [HostBlock] {
+        let scope = store.displayScope(primaryName: HostNames.primary)
+        // Each Mac's name heads its block once another Mac is on the list or the scope is a group.
+        let named = showsPrimary ? (!hosted.isEmpty || !scope.isSingleHost) : (hosted.count > 1 || !scope.isSingleHost)
+        var out: [HostBlock] = []
+        if showsPrimary, !store.perriPrimaryRows.isEmpty {
+            let rows = store.perriPrimaryRows.map {
+                QueueEntry(id: "\(HostNames.primary)|\($0.id)", item: $0,
+                           url: HostedPerri.isPseudonymousRepo($0.repo) ? nil : HostedPerri.httpsURL($0.url),
+                           isPrimary: true)
+            }
+            out.append(HostBlock(
+                id: HostNames.primary, title: named ? HostNames.primary : nil,
+                counts: store.perriCuration?.counts ?? QueueCounts.of(store.perriPrimaryRows),
+                revision: store.perriCuration?.revision ?? 0,
+                mirrorNotice: PerriQueueNotices.mirror(store.perriCuration?.mirror),
+                rows: rows, isReadOnly: store.perriCuration?.store == .off, isPrimary: true,
+                isLastKnown: false, footer: nil))
+        }
+        for section in hosted {
+            let rows = section.rows.map {
+                QueueEntry(id: $0.id, item: $0.item, url: $0.url, isPrimary: false)
+            }
+            out.append(HostBlock(
+                id: section.id, title: named ? section.host.name : nil,
+                counts: section.curation?.counts ?? QueueCounts.of(section.rows.map(\.item)),
+                revision: section.curation?.revision ?? 0,
+                mirrorNotice: PerriQueueNotices.mirror(section.curation?.mirror),
+                rows: rows, isReadOnly: section.isReadOnly, isPrimary: false,
+                isLastKnown: section.isLastKnown,
+                footer: [section.lastKnownLabel,
+                         section.isReadOnly ? PerriQueueActionPolicy.workMacFooter : nil]
+                    .compactMap { $0 }.joined(separator: "\n").nilIfEmpty))
+        }
+        return out
+    }
 
     private func contentList(hosted: [PerriHostSection], showsPrimary: Bool) -> some View {
-        // The primary's headings carry its name once another Mac is on the list or the scope is a group.
-        let scope = store.displayScope(primaryName: HostNames.primary)
-        let primaryTitle = (!hosted.isEmpty || !scope.isSingleHost) ? HostNames.primary : nil
+        let now = Date()
+        let zone = TimeZone.current
+        let blocks = blocks(hosted: hosted, showsPrimary: showsPrimary)
         return List {
-            if showsPrimary {
-                if !store.perriQueue.isEmpty {
-                    queueSection(title: primaryTitle)
-                }
-
-                if let pr = store.perriCurrentPr(for: Self.builtInTag) {
-                    currentPrSection(pr)
+            if let notice {
+                Section {
+                    HStack {
+                        Text(notice).font(.callout).foregroundStyle(.red)
+                        Spacer()
+                        Button("Dismiss") { self.notice = nil }.font(.callout)
+                    }
+                    .accessibilityElement(children: .combine)
                 }
             }
 
-            ForEach(hosted) { section in
-                hostedSections(section)
+            ForEach(blocks) { block in
+                blockSections(block, now: now, zone: zone)
+            }
+
+            if showsPrimary, let pr = store.perriCurrentPr(for: Self.builtInTag) {
+                currentPrSection(pr)
             }
         }
         .listStyle(.insetGrouped)
     }
 
-    // MARK: - A satellite's queue (read-only)
+    // MARK: - One Mac's queue
 
     @ViewBuilder
-    private func hostedSections(_ section: PerriHostSection) -> some View {
-        ForEach(section.groups) { group in
-            Section {
-                ForEach(group.rows) { row in
-                    HostedPerriRowView(row: row)
-                        .opacity(section.isLastKnown ? 0.55 : 1)
+    private func blockSections(_ block: HostBlock, now: Date, zone: TimeZone) -> some View {
+        Section {
+            headerView(block)
+        } header: {
+            if let title = block.title { Text(title) }
+        }
+
+        // Needs you is a normal section, with its own words when empty.
+        let needsYou = block.rows.filter { $0.section == .needsYou }
+        Section {
+            if needsYou.isEmpty {
+                Text(PerriQueueSection.emptyNeedsYou).foregroundStyle(.secondary)
+            }
+            ForEach(needsYou) { row in
+                rowView(row, block: block, now: now, zone: zone)
+            }
+        } header: {
+            Text(PerriQueueSection.needsYou.title)
+        }
+
+        // Every other group is collapsed until opened; what is open is remembered on this device.
+        ForEach(PerriQueueSection.order.filter { $0.isCollapsible }, id: \.self) { section in
+            let rows = block.rows.filter { $0.section == section }
+            if !rows.isEmpty {
+                Section {
+                    DisclosureGroup(isExpanded: openGroups.binding(for: section)) {
+                        ForEach(rows) { row in
+                            rowView(row, block: block, now: now, zone: zone)
+                        }
+                    } label: {
+                        Text(section.headingWithCount(rows.count))
+                            .font(.headline)
+                            .accessibilityLabel(section.spokenHeader(
+                                count: rows.count, open: openGroups.isOpen(section)))
+                    }
                 }
-            } header: {
-                Text([section.title, group.label].compactMap { $0 }.joined(separator: " · "))
-            } footer: {
-                if let label = section.lastKnownLabel { Text(label) }
             }
         }
+
+        if let footer = block.footer {
+            Section { EmptyView() } footer: { Text(footer) }
+        }
+    }
+
+    /// The header line, wrapped on the phone and read as one sentence.
+    private func headerView(_ block: HostBlock) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(PerriQueueWording.headerLine(block.counts))
+                .font(.subheadline.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if let notice = block.mirrorNotice {
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            PerriQueueWording.headerSpoken(block.counts, revision: block.revision)
+                + (block.mirrorNotice.map { " \($0)." } ?? ""))
     }
 
     // MARK: - Queue section
 
-    private func queueSection(title: String?) -> some View {
-        let buckets: [(label: String, key: String)] = [
-            ("Requested",   "requested"),
-            ("Needs Review","needs_review"),
-            ("Changes Req", "changes_req"),
-            ("Dependabot",  "dependabot"),
-        ]
+    // A row, and what it offers.
 
-        return ForEach(buckets, id: \.key) { bucket in
-            let items = store.perriQueue.filter { $0.bucket == bucket.key }
-            if !items.isEmpty {
-                Section([title, bucket.label].compactMap { $0 }.joined(separator: " · ")) {
-                    ForEach(items, id: \.bucketScopedId) { item in
-                        NostromoKit.PerriPRRow(
-                            model:   rowModel(for: item),
-                            onLoad:  { store.perriLoadPr(number: item.number, repo: item.repo) },
-                            onClear: { store.perriClear() },
-                            actionsEnabled: store.canMutate
-                        )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            // Approve, Load and Clear change the Mac's Perri state: not offered
-                            // when the transport cannot send them (WebSocket).
-                            if store.canMutate {
-                                Button {
-                                    // First tap only stages the approval — confirmation
-                                    // dialog fires before anything is sent to GitHub.
-                                    pendingApproval = item
-                                } label: {
-                                    Label("Approve", systemImage: "checkmark.seal.fill")
-                                }
-                                .tint(.green)
-                            }
-                        }
+    /// What a row offers to write: never on a work Mac's rows, never without the primary taking it.
+    private func writes(for row: QueueEntry, in block: HostBlock) -> [PerriQueueAction] {
+        guard !block.isReadOnly, store.perriQueueActionsAvailable else { return [] }
+        return PerriQueueActionPolicy.writes(in: row.section, store: .home)
+    }
+
+    @ViewBuilder
+    private func rowView(_ row: QueueEntry, block: HostBlock, now: Date, zone: TimeZone) -> some View {
+        let text = PerriQueueRowText(row.item, now: now, zone: zone)
+        let writes = writes(for: row, in: block)
+        // Approve stays on the primary's Needs you rows alone, and behind `canMutate`, as before.
+        let approvable = row.isPrimary && row.section == .needsYou && store.canMutate
+        let canLoad = row.isPrimary && store.canMutate
+        PerriQueueRowContent(text: text, ciState: row.item.ciState)
+            .contentShape(Rectangle())
+            .onTapGesture { if canLoad { store.perriLoadPr(number: row.item.number, repo: row.item.repo) } }
+            .opacity(block.isLastKnown ? 0.55 : 1)
+            .hoverEffect()
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if store.canMutate && approvable {
+                    Button {
+                        // First tap only stages the approval — confirmation
+                        // dialog fires before anything is sent to GitHub.
+                        pendingApproval = row.item
+                    } label: {
+                        Label("Approve", systemImage: "checkmark.seal.fill")
+                    }
+                    .tint(.green)
+                }
+                ForEach(writes, id: \.self) { action in
+                    Button { perform(action, on: row) } label: {
+                        Label(PerriQueueWording.actionName(action), systemImage: icon(action))
+                    }
+                    .tint(tint(action))
+                }
+            }
+            .contextMenu {
+                ForEach(writes, id: \.self) { action in
+                    Button { perform(action, on: row) } label: {
+                        Label(PerriQueueWording.actionName(action), systemImage: icon(action))
+                    }
+                }
+                if let url = row.url {
+                    Link(destination: url) { Label("Open on GitHub", systemImage: "safari") }
+                    Button { PerriLinkCopy.copyLink(url) } label: {
+                        Label("Copy link", systemImage: "doc.on.doc")
                     }
                 }
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text.spoken)
+            .accessibilityAddTraits(canLoad ? .isButton : [])
+            .accessibilityActions {
+                if approvable {
+                    Button("Approve") { pendingApproval = row.item }
+                }
+                ForEach(writes, id: \.self) { action in
+                    Button(PerriQueueWording.actionName(action)) { perform(action, on: row) }
+                }
+                if let url = row.url {
+                    Button("Copy link") { PerriLinkCopy.copyLink(url) }
+                }
+            }
+    }
+
+    private func perform(_ action: PerriQueueAction, on row: QueueEntry) {
+        let item = row.item
+        switch action {
+        case .deferPR:
+            actionTarget = PerriQueueActionTarget(repo: item.repo, number: item.number, title: item.title, kind: .deferPR)
+        case .ignore:
+            actionTarget = PerriQueueActionTarget(repo: item.repo, number: item.number, title: item.title, kind: .ignore)
+        case .hold:
+            actionTarget = PerriQueueActionTarget(repo: item.repo, number: item.number, title: item.title, kind: .hold)
+        case .showInNeedsYou:
+            notice = nil
+            Task { @MainActor in
+                let outcome = await store.perriQueueAct(op: .unhide, repo: item.repo, number: item.number)
+                if case .failed(let words) = outcome { notice = words }
+            }
+        case .history:
+            // The daemon's history verb is for the operator app only: not offered on this device.
+            break
+        }
+    }
+
+    private func icon(_ action: PerriQueueAction) -> String {
+        switch action {
+        case .deferPR:        return "clock"
+        case .ignore:         return "eye.slash"
+        case .hold:           return "pause.circle"
+        case .showInNeedsYou: return "arrow.up.circle"
+        case .history:        return "clock.arrow.circlepath"
+        }
+    }
+
+    private func tint(_ action: PerriQueueAction) -> Color {
+        switch action {
+        case .deferPR:        return .blue
+        case .ignore:         return .gray
+        case .hold:           return .orange
+        case .showInNeedsYou: return .indigo
+        case .history:        return .gray
         }
     }
 
@@ -262,54 +462,90 @@ struct PerriView: View {
         }
         .padding()
     }
-
-    // MARK: - Row model helper
-
-    // Deliberately no `marked:` here (unlike PaneSurfaceView's `pr_list`
-    // rows — W2, ios-curated-view-parity). This tab's queue is not a pane:
-    // it has no `PaneAddress` to mark *from*. Giving it one would mean
-    // inventing a second addressing path for the same queue, which is the
-    // disagreeing-renderers problem this PRD family exists to end.
-    // Reconciling iOS's three PR renderings is out of scope for this wedge.
-    private func rowModel(for item: PrQueueItem) -> PerriPRRowModel {
-        PerriPRRowModel(
-            id:          item.id,
-            number:      item.number,
-            title:       item.title,
-            repo:        item.repo,
-            author:      item.author,
-            bucket:      item.bucket,
-            ciState:     item.ciState,
-            newActivity: item.newActivity
-        )
-    }
 }
 
 // MARK: - A satellite's PR row
 
-/// One PR from a satellite's queue, read-only: no approve, load or clear. It shows the fields the
-/// frame carried (a title, or the fixed `PR #N` line when the host sent none). Its GitHub link is
-/// offered only for a real URL, never for a pseudonymous row.
-private struct HostedPerriRowView: View {
-    let row: HostedPerriRow
+/// One PR in the Perri queue, as displayed (it changes nothing): a CI dot, the title, the repository and author, the reason chip in words, the
+/// bump's size and ecosystem, and on a hidden row who parked it, when it comes back and the note.
+private struct PerriQueueRowContent: View {
+    let text: PerriQueueRowText
+    let ciState: CiState
 
     var body: some View {
-        if let url = row.url {
-            Link(destination: url) { content }
-        } else {
-            content
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(ciColor)
+                .frame(width: 10, height: 10)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(text.title).font(.headline).lineLimit(2)
+                Text(text.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(text.chip)
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.15))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+                    if let bump = text.bump {
+                        Text(bump).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if let line = text.hiddenLine {
+                    Text(line).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if let note = text.note {
+                    Text(note).font(.caption).italic().foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
         }
+        .padding(.vertical, 4)
     }
 
-    private var content: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(row.text).font(.body)
-            if let secondary = row.secondary {
-                Text(secondary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
+    private var ciColor: Color {
+        switch ciState {
+        case .success: return .green
+        case .pending: return .orange
+        case .failure: return .red
+        case .unknown: return .gray
         }
-        .accessibilityElement(children: .combine)
     }
+}
+
+// MARK: - Which blocks are open
+
+/// Which collapsed blocks are open, remembered on this device (one `UserDefaults` key per block).
+/// Every block starts closed.
+@MainActor
+private final class PerriOpenGroups: ObservableObject {
+    static func key(_ section: PerriQueueSection) -> String { "perriQueue.group.open.\(section.rawValue)" }
+
+    private let defaults: UserDefaults
+    @Published private var open: Set<PerriQueueSection>
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        open = Set(PerriQueueSection.order.filter { $0.isCollapsible && defaults.bool(forKey: Self.key($0)) })
+    }
+
+    func isOpen(_ section: PerriQueueSection) -> Bool { open.contains(section) }
+
+    func binding(for section: PerriQueueSection) -> Binding<Bool> {
+        Binding(
+            get: { self.open.contains(section) },
+            set: { isOpen in
+                self.defaults.set(isOpen, forKey: Self.key(section))
+                if isOpen { self.open.insert(section) } else { self.open.remove(section) }
+            })
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 // MARK: - Preview

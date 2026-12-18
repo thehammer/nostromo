@@ -47,6 +47,7 @@ public struct ActEnvelope: Equatable {
         case answer(ClientDeviceActAnswer)
         case approve(ClientDeviceActApprove)
         case decide(ClientDeviceActDecide)
+        case perriQueue(ClientDeviceActPerriQueue)
     }
 }
 
@@ -178,6 +179,26 @@ public final class DeviceActClient {
                            message: .decide(message))
     }
 
+    /// A defer, ignore, hold or unhide of a PR in the primary's Perri queue. `host` is the primary's own
+    /// name (`primaryHostName`); the verb is about no session, so it is signed for the tag `perri`.
+    func signPerriQueue(host: String, op: PerriQueueVerb, repo: String, number: Int, reason: String?,
+                        deferredTo: String?, until: String?, flags: PerriQueueFlags,
+                        signer: any ActSigner) throws -> ActEnvelope {
+        let body = ActProof.perriQueueBody(op: op, repo: repo, number: number, until: until, flags: flags,
+                                           reason: reason, deferredTo: deferredTo)
+        let (id, at, sig) = try sign(.perriQueue, host: host, tag: ActProof.perriQueueTag, body: body, signer: signer)
+        let proof = ActProofWire(actionId: id, createdAtMs: at, sig: sig)
+        let message = ClientDeviceActPerriQueue(
+            host: host, op: op, repo: repo, number: number, reason: reason, deferredTo: deferredTo,
+            until: until, resurfaceOnNewHead: flags.resurfaceOnNewHead, untilHeadChanges: flags.untilHeadChanges,
+            proof: proof)
+        return ActEnvelope(kind: .perriQueue, host: host, tag: ActProof.perriQueueTag, actionId: id,
+                           createdAtMs: at, message: .perriQueue(message))
+    }
+
+    /// Whether the primary takes a change to its Perri queue (`Welcome.features` lists `act_perri_queue_v1`).
+    public var primaryServesPerriQueue: Bool { transport.features.contains(ActClient.perriQueueFeature) }
+
     /// Whether the primary takes a decision answer (`Welcome.features` lists `act_decide_v1`).
     public var primaryServesDecisions: Bool { transport.features.contains(ActClient.decideFeature) }
 
@@ -189,15 +210,17 @@ public final class DeviceActClient {
     /// Sends the signed action. Nothing goes, and the reason says why, unless every guard holds.
     @discardableResult
     func transmit(_ envelope: ActEnvelope) -> ActTransmitRefusal? {
-        // An Allow or a decision answer is proven by its own fresh Face ID, not by the Act session, so it
-        // needs only the guards of a read; every other verb needs the session unlocked.
-        if let refusal = envelope.kind == .approve || envelope.kind == .decide ? readRefusal : refusal { return refusal }
+        // An Allow, a decision answer or a queue change is proven by its own fresh Face ID, not by the Act
+        // session, so it needs only the guards of a read; every other verb needs the session unlocked.
+        let ownFaceID: Set<ActKind> = [.approve, .decide, .perriQueue]
+        if let refusal = ownFaceID.contains(envelope.kind) ? readRefusal : refusal { return refusal }
         switch envelope.message {
         case .send(let message):     transport.send(message)
         case .stop(let message):     transport.send(message)
         case .answer(let message):   transport.send(message)
         case .approve(let message):  transport.send(message)
         case .decide(let message):   transport.send(message)
+        case .perriQueue(let message): transport.send(message)
         }
         return nil
     }
@@ -244,6 +267,8 @@ enum ActClient {
     static let imagesFeature = "device_act_images_v1"
     /// `Welcome.features` entry of a primary that answers a decision for an accepted device.
     static let decideFeature = "act_decide_v1"
+    /// `Welcome.features` entry of a primary that changes its Perri queue for an accepted device.
+    static let perriQueueFeature = "act_perri_queue_v1"
     /// The daemon answers at most this many ids in one status read.
     static let statusBatch = 20
 }
