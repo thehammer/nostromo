@@ -520,6 +520,7 @@ pub fn redact_for_uplink_metadata(
                 import_notice: None,
                 // A closed word: kept.
                 store: c.store,
+                mirror: c.mirror,
             }),
         }),
         ServerMsg::SessionState { tag, state, host } => Some(ServerMsg::SessionState {

@@ -187,6 +187,20 @@ final class PerriQueueWireTests: XCTestCase {
         XCTAssertEqual(deferred.resurfaceOn, [.newHead, .unknown])
     }
 
+    func test_theMirrorWordIsLiveWhenAbsentAndTolerantOfAWordItDoesNotKnow() throws {
+        var frame = try object(try fixture("frame-perri-state-curated.json"))
+        func mirror(_ word: String?) throws -> PerriMirrorState? {
+            var curation = try XCTUnwrap(frame["curation"] as? [String: Any])
+            curation["mirror"] = word
+            frame["curation"] = curation
+            return PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame))?.curation?.mirror
+        }
+        XCTAssertEqual(try mirror(nil), .live)
+        XCTAssertEqual(try mirror("live"), .live)
+        XCTAssertEqual(try mirror("stale"), .stale)
+        XCTAssertEqual(try mirror("half_asleep"), .unknown)
+    }
+
     func test_anUnplaceableRowStillWordsNeutrally() throws {
         var frame = try object(try fixture("frame-perri-state-curated.json"))
         var queue = try XCTUnwrap(frame["queue"] as? [[String: Any]])

@@ -123,8 +123,8 @@ use crate::{
                 ManualVerdict, ResurfaceFacts,
             },
             store::HiddenEntry,
-            Curated, ImportNotice, ManualState, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
-            QueueReason, Resurface, SetBy, StoreMode,
+            Curated, ImportNotice, ManualState, MirrorState, MyVerdict, QueueCounts, QueueCuration,
+            QueueGroup, QueueReason, Resurface, SetBy, StoreMode,
         },
         perri_pr_native::prefetch_into_cache,
         perri_queue::{
@@ -964,11 +964,19 @@ pub fn render_with_suppression(
         &store,
         now,
     );
+    // A replica with no set from the primary applies none: say so.
+    let mirror =
+        if caches.manual.mode == StoreMode::Replica && !caches.manual.store.mirror_received() {
+            MirrorState::Stale
+        } else {
+            MirrorState::Live
+        };
     let revision = caches.revision.observe(
         visible.iter().chain(&hidden),
         &counts,
         caches.manual.store.entries(),
         caches.manual.store.store_revision(),
+        mirror,
     );
     Rendered {
         visible,
@@ -978,6 +986,7 @@ pub fn render_with_suppression(
             counts,
             import_notice: import_notice(&caches.manual),
             store: caches.manual.mode,
+            mirror,
         },
         unlisted,
     }
@@ -1277,7 +1286,7 @@ pub fn apply_queue_op(
     Ok((
         Applied {
             row_group,
-            revision: rendered.curation.revision,
+            revision: Some(rendered.curation.revision),
             changed,
         },
         rendered,
@@ -1756,6 +1765,13 @@ impl PerriQueueNativeSource {
                 reply,
             } => {
                 let _ = reply.send(Ok(caches.manual.audit.history(&repo, number)));
+            }
+            Command::MirrorLost => {
+                if caches.manual.mode != StoreMode::Replica {
+                    return;
+                }
+                caches.manual.store.drop_mirror();
+                self.republish(client, me, caches, suppress, tx);
             }
             Command::Sync {
                 store_revision,

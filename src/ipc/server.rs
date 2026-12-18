@@ -7681,7 +7681,7 @@ fn serve_hidden_from_satellite(
                     Ok(applied) => ServerMsg::PerriHiddenWriteResult {
                         request_id,
                         outcome: "ok".to_owned(),
-                        revision: Some(applied.revision),
+                        revision: applied.revision,
                         group: Some(applied.row_group),
                     },
                     Err(e) => ServerMsg::PerriHiddenWriteResult {
@@ -7858,7 +7858,7 @@ fn perri_queue_act_result(
         Ok(applied) => ServerMsg::PerriQueueActResult {
             request_id,
             outcome: "ok".to_owned(),
-            revision: Some(applied.revision),
+            revision: applied.revision,
             group: Some(applied.row_group),
         },
         Err(e) => ServerMsg::PerriQueueActResult {

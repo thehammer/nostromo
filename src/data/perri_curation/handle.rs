@@ -210,17 +210,31 @@ impl QueueOpError {
             "primary_unreachable" => QueueOpError::PrimaryUnreachable,
             "not_on_this_mac" => QueueOpError::NotOnThisMac,
             "perri_off" => QueueOpError::PerriOff,
-            _ => QueueOpError::InvalidArgs("primary"),
+            "invalid_args" => QueueOpError::InvalidArgs("primary"),
+            _ => QueueOpError::InvalidArgs(UNKNOWN_CODE),
         }
     }
+
+    /// The primary answered with a code this build does not know: not a
+    /// definitive answer about the line asked.
+    pub fn is_unknown_code(&self) -> bool {
+        *self == QueueOpError::InvalidArgs(UNKNOWN_CODE)
+    }
 }
+
+/// The detail word of an `InvalidArgs` made from a code nobody here knows.
+const UNKNOWN_CODE: &str = "unknown_code";
 
 /// What an op did: where the row now sits, the queue's revision after it, and
 /// whether anything changed (the same op twice changes nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Applied {
     pub row_group: QueueGroup,
-    pub revision: u64,
+    /// This Mac's own queue revision after the op (`curation.revision`).
+    /// `None` on a replica: the primary's answer carries the primary's
+    /// revision, which is not comparable with this Mac's, so it is not
+    /// passed on.  A replica's revision moves when the primary's set arrives.
+    pub revision: Option<u64>,
     pub changed: bool,
 }
 
@@ -553,6 +567,9 @@ pub enum Command {
         store_revision: u64,
         entries: Vec<HiddenEntry>,
     },
+    /// A replica: the uplink has been down past the grace period.  Drops the
+    /// mirror and re-renders, so no row stays hidden on out-of-date states.
+    MirrorLost,
 }
 
 /// What a `Home` daemon offers its personal satellites: the set and its
@@ -561,6 +578,10 @@ pub enum Command {
 pub struct HiddenSync {
     pub store_revision: u64,
     pub entries: Arc<Vec<HiddenEntry>>,
+    /// The run loop has published at least once.  Until then the set is not
+    /// real, and a satellite that connects first is sent nothing (not an
+    /// empty set it would take for the operator's).
+    pub published: bool,
 }
 
 /// A replica's request to the primary.
@@ -662,11 +683,11 @@ impl ReplicaLink {
         match answer {
             ReplicaAnswer::Write {
                 outcome,
-                revision,
+                revision: _,
                 group,
             } if outcome == "ok" => Ok(Applied {
                 row_group: group.unwrap_or_default(),
-                revision: revision.unwrap_or_default(),
+                revision: None,
                 changed: true,
             }),
             ReplicaAnswer::Write { outcome, .. } | ReplicaAnswer::History { outcome, .. } => {
@@ -703,6 +724,9 @@ pub struct HiddenStoreHandle {
     mode: StoreMode,
     replica: Arc<ReplicaLink>,
     sync: Arc<watch::Sender<HiddenSync>>,
+    /// Moves on every reconnect and every set received: a grace timer that
+    /// finds it moved did not run out.
+    link_epoch: Arc<AtomicU64>,
 }
 
 /// The run loop's end of a [`HiddenStoreHandle`].
@@ -739,6 +763,7 @@ impl HiddenStoreHandle {
                 mode,
                 replica: Arc::clone(&replica),
                 sync: Arc::clone(&sync),
+                link_epoch: Arc::new(AtomicU64::new(0)),
             },
             HandleReceiver {
                 rx,
@@ -811,6 +836,28 @@ impl HiddenStoreHandle {
         (self.mode == StoreMode::Home).then(|| self.sync.subscribe())
     }
 
+    /// A replica: the uplink went down.  After `grace` with no reconnect the
+    /// mirror is dropped, so no row stays hidden on states that may be out of
+    /// date (a quick reconnect never shows a flicker).  Needs a tokio runtime.
+    pub fn link_lost(&self, grace: Duration) {
+        if self.mode != StoreMode::Replica {
+            return;
+        }
+        let epoch = self.link_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let (current, tx) = (Arc::clone(&self.link_epoch), self.tx.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            if current.load(Ordering::SeqCst) == epoch {
+                let _ = tx.send(Command::MirrorLost);
+            }
+        });
+    }
+
+    /// A replica: the uplink is back; a pending grace timer is cancelled.
+    pub fn link_restored(&self) {
+        self.link_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// A replica: the primary sent its set.  Handled by the run loop (which
     /// re-renders), so a `PerriState` after this carries the new set.  A
     /// daemon in any other mode ignores it.
@@ -818,6 +865,7 @@ impl HiddenStoreHandle {
         if self.mode != StoreMode::Replica {
             return;
         }
+        self.link_restored();
         let _ = self.tx.send(Command::Sync {
             store_revision,
             entries,
@@ -854,12 +902,16 @@ impl HandleReceiver {
         }
         let store_revision = store.store_revision();
         self.sync.send_if_modified(|cur| {
-            if cur.store_revision == store_revision && cur.entries.as_slice() == entries {
+            if cur.published
+                && cur.store_revision == store_revision
+                && cur.entries.as_slice() == entries
+            {
                 return false;
             }
             *cur = HiddenSync {
                 store_revision,
                 entries: Arc::new(entries.to_vec()),
+                published: true,
             };
             true
         });
@@ -1165,7 +1217,7 @@ mod tests {
             applied,
             Ok(Applied {
                 row_group: QueueGroup::Held,
-                revision: 7,
+                revision: None,
                 changed: true
             })
         );
@@ -1337,7 +1389,7 @@ mod tests {
             got,
             Ok(Applied {
                 row_group: QueueGroup::Deferred,
-                revision: 8,
+                revision: None,
                 changed: true
             })
         );
@@ -1378,7 +1430,7 @@ mod tests {
                 .answer(&id, ok_write(2, QueueGroup::Held));
         };
         let (got, ()) = tokio::join!(write, primary);
-        assert_eq!(got.unwrap().revision, 2);
+        assert_eq!(got.unwrap().revision, None);
     }
 
     // ── the set a primary offers, and what a replica does with one ───────────
@@ -1413,9 +1465,16 @@ mod tests {
         let mut offer = handle.subscribe_sync().expect("a home handle offers a set");
         let mut store = HiddenStore::in_memory();
 
-        // Nothing has changed since the handle was made.
-        rx.publish(&store);
+        // Until the run loop publishes, the set is not real.
+        assert!(!offer.borrow().published);
         assert!(!offer.has_changed().unwrap());
+
+        // The first publish is offered even when the set is empty, and says so.
+        rx.publish(&store);
+        assert!(offer.has_changed().unwrap());
+        assert!(offer.borrow_and_update().published);
+        rx.publish(&store);
+        assert!(!offer.has_changed().unwrap(), "the same empty set again");
 
         store.put(entry(1));
         rx.publish(&store);
@@ -1447,6 +1506,75 @@ mod tests {
             rx.publish(&store);
             assert_eq!(handle.snapshot().len(), 1, "{mode:?}");
             assert!(handle.subscribe_sync().is_none(), "{mode:?}");
+        }
+    }
+
+    // ── a replica whose uplink stays down loses its copy of the set ──────────
+
+    const GRACE: Duration = Duration::from_secs(30);
+
+    fn is_mirror_lost(cmd: Option<Command>) -> bool {
+        matches!(cmd, Some(Command::MirrorLost))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_whose_uplink_stays_down_for_the_grace_period_asks_its_loop_to_drop_the_mirror(
+    ) {
+        let (handle, mut rx) = replica(None);
+        handle.link_lost(GRACE);
+
+        tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+        assert!(rx.try_recv().is_none(), "not before the grace has run out");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(is_mirror_lost(rx.try_recv()), "after the grace period");
+        assert!(rx.try_recv().is_none(), "asked once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_inside_the_grace_period_keeps_the_mirror_and_a_later_loss_starts_a_fresh_grace(
+    ) {
+        let (handle, mut rx) = replica(None);
+        handle.link_lost(GRACE);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        handle.link_restored();
+
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(rx.try_recv().is_none(), "the reconnect cancelled it");
+
+        // A second outage is judged on its own: a full grace from its start.
+        handle.link_lost(GRACE);
+        tokio::time::sleep(GRACE - Duration::from_secs(1)).await;
+        assert!(rx.try_recv().is_none(), "the earlier outage does not count");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(is_mirror_lost(rx.try_recv()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_set_from_the_primary_inside_the_grace_period_keeps_the_mirror() {
+        let (handle, mut rx) = replica(None);
+        handle.link_lost(GRACE);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        handle.deliver_sync(3, vec![entry(1)]);
+
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        match rx.try_recv() {
+            Some(Command::Sync {
+                store_revision,
+                entries,
+            }) => assert_eq!((store_revision, entries.len()), (3, 1)),
+            _ => panic!("the set is what the loop is given"),
+        }
+        assert!(rx.try_recv().is_none(), "and the mirror is not dropped");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_replica_ever_drops_a_mirror() {
+        for mode in [StoreMode::Home, StoreMode::Off] {
+            let (handle, mut rx) = HiddenStoreHandle::channel_for("x", mode);
+            handle.link_lost(GRACE);
+            tokio::time::sleep(GRACE * 4).await;
+            assert!(rx.try_recv().is_none(), "{mode:?}");
         }
     }
 

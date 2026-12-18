@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::data::{
-    perri_curation::{store::HiddenEntry, QueueCounts},
+    perri_curation::{store::HiddenEntry, MirrorState, QueueCounts},
     perri_queue::PrQueueItem,
 };
 use crate::mother::origin::{load_json_checked, write_private};
@@ -63,8 +63,9 @@ impl RevisionTracker {
         counts: &QueueCounts,
         entries: &[HiddenEntry],
         store_revision: u64,
+        mirror: MirrorState,
     ) -> u64 {
-        let fingerprint = fingerprint(items, counts, entries, store_revision);
+        let fingerprint = fingerprint(items, counts, entries, store_revision, mirror);
         if fingerprint != self.stored.fingerprint {
             self.stored.revision += 1;
             self.stored.fingerprint = fingerprint;
@@ -83,6 +84,7 @@ fn fingerprint<'a>(
     counts: &QueueCounts,
     entries: &[HiddenEntry],
     store_revision: u64,
+    mirror: MirrorState,
 ) -> String {
     let mut rows: Vec<String> = items
         .into_iter()
@@ -123,6 +125,10 @@ fn fingerprint<'a>(
     hasher.update(format!("{counts:?}").as_bytes());
     // Every Mac's revision moves when a manual state changes anywhere.
     hasher.update(format!("|store:{store_revision}").as_bytes());
+    // Only a stale mirror adds a word, so a live queue keeps its fingerprint.
+    if !mirror.is_live() {
+        hasher.update(format!("|mirror:{mirror:?}").as_bytes());
+    }
     hasher
         .finalize()
         .iter()

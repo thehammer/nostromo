@@ -7777,6 +7777,7 @@ mod tests {
                 },
                 import_notice: None,
                 store: Default::default(),
+                mirror: Default::default(),
             }),
         });
     }

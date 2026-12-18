@@ -441,9 +441,12 @@ configuration (`StoreMode`, on the wire as `curation.store`: `home`,
   later wins on every Mac, and both are in the history. The queue revision
   includes `store_revision`, so every Mac's revision moves when a state
   changes. The one-time import of Perri's ignore file goes through the same
-  path: the marker is set only after the primary has answered every line it
-  was asked about, and when the primary cannot be reached nothing is marked
-  and the next start tries again.
+  path: the marker is set only after the primary has given a definitive answer
+  for every line it was asked about (accepted, already set, invalid input, a
+  closed PR). When it gave none (`primary_unreachable`, `perri_off`,
+  `not_saved`, `not_found` because it may not have fetched that PR yet, or a
+  code this build does not know) nothing is marked, the file is untouched and
+  the next start tries again.
 - **Work Macs excluded (`off`, a work satellite).** No manual states: `apply`
   and `history` answer `not_on_this_mac`, the set is empty, the import does
   not run, and rows carry the automatic groups only. A work satellite is never
@@ -451,9 +454,31 @@ configuration (`StoreMode`, on the wire as `curation.store`: `home`,
   `not_on_this_mac`. The Mac reads `curation.store` to hide the write actions.
 - **Unreachable.** A replica with no uplink, or no answer within 5 s, answers
   `primary_unreachable`. Nothing is applied locally, queued or retried for the
-  operator: a write the primary did not accept did not happen. The last set
-  stays on screen until the uplink is back, when the primary sends the whole
-  set again.
+  operator. A write that was refused did not happen; a write that times out
+  after 5 s has an **unknown result** (the primary may have applied it and the
+  answer been lost), and the next `perri_hidden_sync` shows the truth.
+  A replica never keeps hiding rows on states that may be out of date. When
+  the uplink drops, the last set stays for a **30 s grace period** (so a quick
+  redial never flickers a row; `UplinkTimings.mirror_grace`). If the uplink is
+  not back by then, the replica drops its copy: no manual state applies, every
+  row shows by its automatic group, and the queue is re-rendered. Until the
+  primary sends the whole set again (it does on every admission) the curation
+  says so with `curation.mirror`: `live` (the default, left off the wire) or
+  `stale`; a word a client does not know is read as stale. A replica that has
+  not yet received the set at start is also `stale`. The queue `revision`
+  moves with the word. The Mac shows nothing for it yet (Q4 words it).
+- **Who may write.** Any **personal** satellite may write manual states
+  through the primary, whatever its `SatelliteAdmin` level; that level governs
+  device actions, not the operator's own queue. A work satellite may not.
+- **The result's `revision`.** A write made on a replica answers `changed:
+  true` and **no revision** (`Applied.revision` is `None`): the primary's
+  queue revision is its own and is not comparable with the replica's
+  `curation.revision`, which moves when the primary's set arrives. Compare
+  `curation.revision` only against another `curation.revision` from the same
+  Mac (Q4: do not wait for the write's revision on a replica).
+- **Before the primary has published.** A satellite that connects before the
+  primary's queue loop has published once is sent nothing (not an empty set);
+  its first `perri_hidden_sync` is the primary's first real set.
 
 `perri_hidden_sync` and the two answers are accepted only from a satellite's
 own uplink; a local, TCP, paired or routed peer's copy is ignored, and the
@@ -461,7 +486,7 @@ write and history verbs are refused for every network peer.
 
 ## Egress
 
-A work satellite's uplink keeps `curation.store` (a closed word), `group`, `reason`, `also_reviewed`,
+A work satellite's uplink keeps `curation.store` and `curation.mirror` (closed words), `group`, `reason`, `also_reviewed`,
 `my_last_verdict` and the dependabot `update_type`, `ecosystem`,
 `batch_ready`, `has_foreign_commits`, and of a row's `hidden` only `state` and
 `set_by.kind`. Titles, authors, versions, package names, the reviewed head, a

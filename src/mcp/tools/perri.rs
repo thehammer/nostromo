@@ -545,6 +545,8 @@ mod tests {
                 ci_not_ready: 1,
             },
             import_notice: None,
+            store: Default::default(),
+            mirror: Default::default(),
         });
         let state = state_with_queue(snap);
         let out = get_state(&state, Some("perri"));

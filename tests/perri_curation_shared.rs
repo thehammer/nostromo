@@ -56,7 +56,7 @@ use nostromo::data::perri_curation::import::{self, ImportOutcome};
 use nostromo::data::perri_curation::revision::RevisionTracker;
 use nostromo::data::perri_curation::store::{HiddenEntry, HOLDS_FILE, IMPORT_MARKER_FILE};
 use nostromo::data::perri_curation::{
-    ManualState, QueueCounts, QueueCuration, QueueGroup, SetBy, SetByKind, StoreMode,
+    ManualState, MirrorState, QueueCounts, QueueCuration, QueueGroup, SetBy, SetByKind, StoreMode,
 };
 use nostromo::data::perri_queue::{HiddenFacts, PrQueueItem, PrQueueSnapshot};
 use nostromo::data::perri_queue_native::{
@@ -70,6 +70,7 @@ use nostromo::ipc::peer_verify::testing::FakePeerVerifier;
 use nostromo::ipc::perri_state::build_perri_state;
 use nostromo::ipc::protocol::{ClientMsg, PerriQueueVerb, ServerMsg, PROTOCOL_VERSION};
 use nostromo::ipc::server::Server;
+use nostromo::ipc::uplink::UplinkTimings;
 use nostromo::ipc::uplink_wire::UplinkFrame;
 use nostromo::ipc::SessionManager;
 
@@ -366,6 +367,19 @@ fn start_satellite(
     egress: Egress,
     queue: Option<HiddenStoreHandle>,
 ) -> SatNode {
+    start_satellite_with(url, token, name, egress, queue, UplinkTimings::default())
+}
+
+/// [`start_satellite`] with the uplink's timings set (the grace period a
+/// replica keeps its copy of the set for, for one).
+fn start_satellite_with(
+    url: String,
+    token: &str,
+    name: &str,
+    egress: Egress,
+    queue: Option<HiddenStoreHandle>,
+    timings: UplinkTimings,
+) -> SatNode {
     let tmp = TempDir::new().unwrap();
     let socket = tmp.path().join("sat.sock");
     let session_mgr = Arc::new(Mutex::new(SessionManager::with_store_path(
@@ -391,12 +405,13 @@ fn start_satellite(
     .expect("bind the satellite's socket");
     let token_path = tmp.path().join("uplink-token");
     nostromo::uplink_cli::write_token(&token_path, token).unwrap();
-    server.bind_uplink(
+    server.bind_uplink_with_timings(
         setup_for(name, url, token_path, egress),
         tmp.path().join("tag-key"),
         Arc::clone(&session_mgr),
         perri,
         decisions,
+        timings,
     );
     SatNode {
         server,
@@ -484,14 +499,28 @@ struct Replica {
 
 impl Replica {
     async fn join(p: &Primary, fake: &Fake, name: &str, ignore: Option<&str>) -> Replica {
+        Replica::join_with(p, fake, name, ignore, p.url(), UplinkTimings::default()).await
+    }
+
+    /// A personal satellite dialing `url` (the primary's, or a [`Cut`] in
+    /// front of it) with its own uplink timings.
+    async fn join_with(
+        p: &Primary,
+        fake: &Fake,
+        name: &str,
+        ignore: Option<&str>,
+        url: String,
+        timings: UplinkTimings,
+    ) -> Replica {
         let m = p.enrol(name, Egress::Personal);
         let queue = Queue::start(&fake.world, StoreMode::Replica, "Example Satellite", ignore);
-        let node = start_satellite(
-            p.url(),
+        let node = start_satellite_with(
+            url,
             &m.token,
             name,
             Egress::Personal,
             Some(queue.handle.clone()),
+            timings,
         );
         Rig::wait_until("the uplink to be admitted", || {
             p.rig.hub.router().is_connected(name)
@@ -499,6 +528,110 @@ impl Replica {
         .await;
         queue.wait_fetched().await;
         Replica { node, queue }
+    }
+}
+
+/// A TCP relay between a satellite and the primary that a test can cut: every
+/// open connection is closed and new ones are refused until it is let through
+/// again.  The satellite's uplink sees exactly what a lost network looks like,
+/// and the test decides how long it lasts.
+struct Cut {
+    port: u16,
+    state: Arc<Mutex<CutState>>,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+struct CutState {
+    /// New connections are carried through.
+    open: bool,
+    /// Moves when open connections are to be closed.
+    generation: u64,
+    /// Connections carried through, ever.
+    carried: usize,
+}
+
+impl Cut {
+    async fn in_front_of(primary_port: u16) -> Cut {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(CutState {
+            open: true,
+            generation: 0,
+            carried: 0,
+        }));
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let (st, ch) = (Arc::clone(&state), Arc::clone(&changed));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                let born = {
+                    let mut s = st.lock().unwrap();
+                    if !s.open {
+                        continue; // dropped: refused
+                    }
+                    s.carried += 1;
+                    s.generation
+                };
+                let (st, ch) = (Arc::clone(&st), Arc::clone(&ch));
+                tokio::spawn(async move {
+                    let Ok(mut up) = TcpStream::connect(("127.0.0.1", primary_port)).await else {
+                        return;
+                    };
+                    let relay = tokio::io::copy_bidirectional(&mut client, &mut up);
+                    let cut = async {
+                        loop {
+                            // Register for the wake-up before looking.
+                            let notified = ch.notified();
+                            if st.lock().unwrap().generation != born {
+                                return;
+                            }
+                            notified.await;
+                        }
+                    };
+                    tokio::select! {
+                        _ = relay => {}
+                        _ = cut => {}
+                    }
+                });
+            }
+        });
+        Cut {
+            port,
+            state,
+            changed,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    /// Close every connection and refuse new ones.
+    fn cut(&self) {
+        {
+            let mut s = self.state.lock().unwrap();
+            s.open = false;
+            s.generation += 1;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Close every open connection; a new one is carried through.
+    fn hang_up_all(&self) {
+        self.state.lock().unwrap().generation += 1;
+        self.changed.notify_waiters();
+    }
+
+    /// Let connections through again.
+    fn restore(&self) {
+        self.state.lock().unwrap().open = true;
+    }
+
+    /// How many connections have been carried through so far.
+    fn carried(&self) -> usize {
+        self.state.lock().unwrap().carried
     }
 }
 
@@ -1196,7 +1329,11 @@ async fn the_primarys_ok_is_the_answer_and_the_mirror_changes_only_when_the_prim
         },
     });
     let applied = within(write).await.unwrap().expect("the primary said ok");
-    assert_eq!((applied.row_group, applied.revision), (QueueGroup::Held, 7));
+    // The primary's revision (7) is not this Mac's own: it is not passed on.
+    assert_eq!(
+        (applied.row_group, applied.revision),
+        (QueueGroup::Held, None)
+    );
     assert!(sat.commands.try_recv().is_none(), "nothing applied here");
     assert!(sat.handle.snapshot().is_empty());
 
@@ -1280,9 +1417,26 @@ async fn the_set_is_sent_to_a_satellite_on_admission_and_after_a_change_at_most_
     let acquire = move || Some(offer.clone());
     let mut store = HiddenStore::in_memory();
 
+    // The primary's loop has not published yet: the set is not real, so a
+    // satellite admitted now is sent nothing (not an empty set it would take
+    // for the operator's).
+    let quiet = tokio::time::timeout(Duration::from_secs(60), feed.next(&acquire)).await;
+    assert!(quiet.is_err(), "no frame before the first publish");
+
+    // The first publish is the first frame, even when the set is empty.
+    rx.publish(&store);
     let first = feed.next(&acquire).await;
     let sent_at = tokio::time::Instant::now();
-    assert!(matches!(first, ServerMsg::PerriHiddenSync { entries, .. } if entries.is_empty()));
+    match first {
+        ServerMsg::PerriHiddenSync {
+            store_revision,
+            entries,
+        } => {
+            assert!(entries.is_empty());
+            assert_eq!(store_revision, store.store_revision());
+        }
+        other => panic!("{other:?}"),
+    }
 
     // Three changes inside the window are one frame, with the last set.
     for n in 1..=3 {
@@ -1346,6 +1500,147 @@ async fn after_a_reconnect_the_whole_set_arrives_on_admission_not_a_delta() {
     for n in [A, B, W1] {
         assert!(numbers.contains(&n), "{numbers:?}");
     }
+}
+
+/// A grace period short enough to watch run out in a test.
+fn short_grace() -> UplinkTimings {
+    UplinkTimings {
+        mirror_grace: Duration::from_millis(400),
+        ..UplinkTimings::default()
+    }
+}
+
+#[tokio::test]
+async fn a_satellite_cut_off_from_the_primary_shows_held_rows_in_needs_you_after_the_grace_and_hides_them_again_when_the_primary_is_back(
+) {
+    let fake = Fake::new().await;
+    let p = Primary::start(&fake).await;
+    p.pane(hold(B, "parked")).await.unwrap();
+    p.pane(defer(A, "later", Some("dave"))).await.unwrap();
+    let cut = Cut::in_front_of(p.rig.ws_port).await;
+    let sat = Replica::join_with(&p, &fake, SAT, None, cut.url(), short_grace()).await;
+    eventually("both states on the satellite", PATIENT, || {
+        sat.queue.hidden(A).is_some() && sat.queue.hidden(B).is_some()
+    })
+    .await;
+    let live = sat.queue.curation();
+    assert_eq!(live.mirror, MirrorState::Live);
+
+    // The network goes and stays gone: past the grace period the satellite no
+    // longer trusts its copy, and the rows are where the operator can see them.
+    cut.cut();
+    eventually("the rows back in Needs you", PATIENT, || {
+        sat.queue.curation().mirror == MirrorState::Stale
+    })
+    .await;
+    let (queue, hidden, curation) = sat.queue.perri_state();
+    let curation = curation.expect("a curated queue");
+    assert_eq!(curation.mirror, MirrorState::Stale);
+    assert_ne!(curation.revision, live.revision, "panes are told to redraw");
+    for n in [A, B] {
+        let row = queue.iter().find(|r| r.number == n);
+        assert_eq!(
+            row.and_then(|r| r.group),
+            Some(QueueGroup::NeedsYou),
+            "#{n} shows in Needs you"
+        );
+        assert!(
+            row.unwrap().hidden.is_none(),
+            "#{n} carries no manual state"
+        );
+        assert!(!hidden.iter().any(|r| r.number == n), "#{n} is not hidden");
+    }
+    // The primary still has them: nothing was written there.
+    assert!(p.entry(A).is_some() && p.entry(B).is_some());
+
+    // The network is back: the primary sends its set on admission and the
+    // states apply again.
+    cut.restore();
+    eventually("the states applied again", Duration::from_secs(20), || {
+        sat.queue.curation().mirror == MirrorState::Live
+            && sat.queue.group(A) == Some(QueueGroup::Deferred)
+            && sat
+                .queue
+                .hidden(B)
+                .is_some_and(|h| h.state == ManualState::Held)
+    })
+    .await;
+    assert!(cut.carried() >= 2, "it redialled through the relay");
+    let (queue, _, curation) = sat.queue.perri_state();
+    assert_eq!(curation.unwrap().mirror, MirrorState::Live);
+    assert!(!queue.iter().any(|r| r.number == B), "B left Needs you");
+}
+
+#[tokio::test]
+async fn a_satellite_that_reconnects_inside_the_grace_period_never_shows_a_held_row() {
+    let fake = Fake::new().await;
+    let p = Primary::start(&fake).await;
+    p.pane(hold(B, "parked")).await.unwrap();
+    let cut = Cut::in_front_of(p.rig.ws_port).await;
+    let timings = UplinkTimings {
+        mirror_grace: Duration::from_secs(8),
+        ..UplinkTimings::default()
+    };
+    let sat = Replica::join_with(&p, &fake, SAT, None, cut.url(), timings).await;
+    eventually("the hold on the satellite", PATIENT, || {
+        sat.queue.hidden(B).is_some()
+    })
+    .await;
+
+    // Every snapshot the satellite publishes from here on must have B hidden
+    // and the mirror live.
+    let flicker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut snaps = sat.queue.snap.clone();
+    let flag = Arc::clone(&flicker);
+    let watcher = tokio::spawn(async move {
+        loop {
+            {
+                let snap = snaps.borrow_and_update();
+                if let Some((s, c)) = snap
+                    .as_ref()
+                    .and_then(|s| s.curation.as_ref().map(|c| (s, c)))
+                {
+                    let hidden = s.hidden.iter().any(|i| i.number == B && i.hidden.is_some());
+                    if !hidden || c.mirror != MirrorState::Live {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            if snaps.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+
+    // The connection drops and the satellite redials (about a second later).
+    let before = cut.carried();
+    cut.hang_up_all();
+    let start = Instant::now();
+    while cut.carried() == before {
+        assert!(start.elapsed() < PATIENT, "the satellite did not redial");
+        assert!(sat.queue.hidden(B).is_some(), "B showed during the gap");
+        assert_eq!(sat.queue.curation().mirror, MirrorState::Live);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Back on the primary: a state set now reaches it, so the link is live,
+    // and B has been hidden all along.
+    eventually("the primary to see it again", PATIENT, || {
+        p.rig.hub.router().is_connected(SAT)
+    })
+    .await;
+    p.pane(hold(W1, "parked too")).await.unwrap();
+    eventually("the new hold on the satellite", PATIENT, || {
+        sat.queue.hidden(W1).is_some()
+    })
+    .await;
+    assert!(sat.queue.hidden(B).is_some());
+    assert_eq!(sat.queue.curation().mirror, MirrorState::Live);
+    watcher.abort();
+    assert!(
+        !flicker.load(std::sync::atomic::Ordering::SeqCst),
+        "a snapshot showed B or a stale mirror while the uplink was down for less than the grace"
+    );
 }
 
 // ══ Q2b-3: a work satellite keeps no manual state ═════════════════════════════
@@ -1938,6 +2233,56 @@ impl Mini {
 }
 
 #[tokio::test]
+async fn a_replica_with_no_set_from_the_primary_says_its_mirror_is_stale_and_live_once_it_has_one_while_a_home_and_a_work_mac_are_always_live(
+) {
+    let _fake = Fake::new().await;
+    let (mut primary, mut replica, mut work) = (
+        Mini::new(StoreMode::Home),
+        Mini::new(StoreMode::Replica),
+        Mini::new(StoreMode::Off),
+    );
+    for m in [&mut primary, &mut replica, &mut work] {
+        m.poll().await;
+    }
+    primary.apply(hold(B, "parked"), SetBy::operator("example-primary"));
+
+    // The primary's set has not arrived: no manual state applies, and the
+    // curation says so.
+    let (groups, curation) = replica.render();
+    assert_eq!(curation.mirror, MirrorState::Stale);
+    assert_eq!(groups[&B], Some(QueueGroup::NeedsYou));
+    assert_eq!(
+        serde_json::to_value(curation).unwrap()["mirror"],
+        "stale",
+        "the word is on the wire"
+    );
+
+    // The set arrives: live, and the hold applies.
+    replica.receive_from(&primary);
+    let (groups, curation) = replica.render();
+    assert_eq!(curation.mirror, MirrorState::Live);
+    assert_eq!(groups[&B], Some(QueueGroup::Held));
+    assert!(serde_json::to_value(curation)
+        .unwrap()
+        .get("mirror")
+        .is_none());
+
+    // A Mac that keeps its own states, and a Mac that keeps none, are live,
+    // and say nothing.
+    for (name, mac) in [("home", &mut primary), ("work", &mut work)] {
+        let (_, curation) = mac.render();
+        assert_eq!(curation.mirror, MirrorState::Live, "{name}");
+        assert!(
+            serde_json::to_value(curation)
+                .unwrap()
+                .get("mirror")
+                .is_none(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_same_pr_on_the_primary_and_a_replica_lands_in_the_same_group_with_the_same_counts_and_store_revision(
 ) {
     let _fake = Fake::new().await;
@@ -2292,15 +2637,25 @@ struct Loopback {
     pending: Mutex<VecDeque<(String, QueueOp, SetBy)>>,
     marker: PathBuf,
     marker_seen_early: Mutex<bool>,
+    /// PR numbers the primary answers with a fixed outcome code instead of
+    /// applying the op (a primary that is not running the queue, cannot save,
+    /// has not fetched the PR, or speaks a newer protocol).
+    answers: BTreeMap<u64, String>,
 }
 
 impl Loopback {
     fn new(accept: usize, marker: PathBuf) -> Arc<Loopback> {
+        Loopback::answering(accept, marker, &[])
+    }
+
+    /// Accepts every request; answers `code` for each `(number, code)` given.
+    fn answering(accept: usize, marker: PathBuf, answers: &[(u64, &str)]) -> Arc<Loopback> {
         Arc::new(Loopback {
             accept: Mutex::new(accept),
             pending: Mutex::new(VecDeque::new()),
             marker,
             marker_seen_early: Mutex::new(false),
+            answers: answers.iter().map(|(n, c)| (*n, (*c).to_owned())).collect(),
         })
     }
 }
@@ -2340,6 +2695,17 @@ async fn serve(l: &Loopback, link: &ReplicaLink, primary: &mut Mini) {
         let next = l.pending.lock().unwrap().pop_front();
         match next {
             Some((id, op, actor)) => {
+                if let Some(code) = l.answers.get(&op.pr().1) {
+                    link.answer(
+                        &id,
+                        ReplicaAnswer::Write {
+                            outcome: code.clone(),
+                            revision: None,
+                            group: None,
+                        },
+                    );
+                    continue;
+                }
                 let answer = match apply_queue_op(
                     &mut primary.caches,
                     ME,
@@ -2349,7 +2715,7 @@ async fn serve(l: &Loopback, link: &ReplicaLink, primary: &mut Mini) {
                 ) {
                     Ok((applied, _)) => ReplicaAnswer::Write {
                         outcome: "ok".into(),
-                        revision: Some(applied.revision),
+                        revision: applied.revision,
                         group: Some(applied.row_group),
                     },
                     Err(e) => ReplicaAnswer::Write {
@@ -2471,6 +2837,164 @@ async fn an_import_the_primary_could_not_take_leaves_no_marker_and_is_retried_at
     );
     assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), mtime);
     assert!(!replica.state().join(HOLDS_FILE).exists());
+}
+
+/// A replica daemon with Perri's ignore file, ready to import: returns the
+/// replica, a primary, the file and its bytes and mtime.
+async fn import_world() -> (Mini, Mini, PathBuf, Vec<u8>, std::time::SystemTime) {
+    let mut replica = Mini::new(StoreMode::Replica);
+    let mut primary = Mini::new(StoreMode::Home);
+    replica.poll().await;
+    primary.poll().await;
+    replica.caches.manual.store.replace_mirror(Vec::new(), 0);
+    let file = replica.dir.path().join("ignore.jsonl");
+    std::fs::write(&file, IGNORE_FILE_TEXT).unwrap();
+    let (bytes, mtime) = (
+        std::fs::read(&file).unwrap(),
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+    );
+    (replica, primary, file, bytes, mtime)
+}
+
+/// One start of the replica's import against a primary that answers `answers`
+/// itself and takes everything else.
+async fn import_start_answering(
+    replica: &mut Mini,
+    primary: &mut Mini,
+    answers: &[(u64, &str)],
+) -> (ImportOutcome, Arc<Loopback>) {
+    let marker = replica.state().join(IMPORT_MARKER_FILE);
+    let link = Arc::new(ReplicaLink::default());
+    let way = Loopback::answering(100, marker, answers);
+    let dyn_way: Arc<dyn PrimaryLink> = way.clone();
+    link.attach(dyn_way);
+    let out = replica_import(replica, primary, &link, &way).await;
+    (out, way)
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_a_final_one_for_a_line_leaves_no_marker_and_the_next_start_imports_it(
+) {
+    // The primary is not running the queue, could not save, has not fetched
+    // the PR yet, or answered in words this build does not know: not an
+    // answer about the line, so nothing is marked and the file stays as it was.
+    for code in ["perri_off", "not_saved", "not_found", "teleported"] {
+        let _fake = Fake::new().await;
+        let (mut replica, mut primary, file, bytes, mtime) = import_world().await;
+        let marker = replica.state().join(IMPORT_MARKER_FILE);
+
+        // The primary takes the first line and gives `code` for the second.
+        let (out, way) = import_start_answering(&mut replica, &mut primary, &[(H2, code)]).await;
+        assert!(!out.ran, "{code}: {out:?}");
+        assert!(out.retry.is_some(), "{code}: {out:?}");
+        assert!(!marker.exists(), "{code}: nothing is marked");
+        assert!(
+            replica.caches.manual.store.import_done().is_none(),
+            "{code}"
+        );
+        assert!(
+            !*way.marker_seen_early.lock().unwrap(),
+            "{code}: marked while the primary still owed an answer"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{code}");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            mtime,
+            "{code}"
+        );
+        assert!(
+            primary.caches.manual.store.get(REPO, H2).is_none(),
+            "{code}"
+        );
+
+        // The next start, with a primary that answers every line: it is
+        // imported, and only now marked.
+        restart_replica(&mut replica);
+        let (out, way) = import_start_answering(&mut replica, &mut primary, &[]).await;
+        assert!(out.ran, "{code}: {out:?}");
+        assert!(out.retry.is_none(), "{code}: {out:?}");
+        assert!(marker.exists(), "{code}: marked once the primary answered");
+        assert!(!*way.marker_seen_early.lock().unwrap(), "{code}");
+        for n in [H1, H2] {
+            assert!(
+                primary.caches.manual.store.get(REPO, n).is_some(),
+                "{code} #{n}"
+            );
+        }
+
+        // Once: a start after that does nothing.
+        restart_replica(&mut replica);
+        let (out, way) = import_start_answering(&mut replica, &mut primary, &[]).await;
+        assert_eq!(out, ImportOutcome::default(), "{code}");
+        assert!(way.pending.lock().unwrap().is_empty(), "{code}");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "{code}");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            mtime,
+            "{code}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_final_refusal_of_one_line_is_counted_skipped_and_the_marker_is_still_set() {
+    let _fake = Fake::new().await;
+    let (mut replica, mut primary, file, bytes, _) = import_world().await;
+    let marker = replica.state().join(IMPORT_MARKER_FILE);
+
+    // The primary refuses the second line for good (invalid arguments).
+    let (out, way) =
+        import_start_answering(&mut replica, &mut primary, &[(H2, "invalid_args")]).await;
+    assert!(out.ran, "{out:?}");
+    assert!(out.retry.is_none(), "{out:?}");
+    assert_eq!(out.imported, 1);
+    // That line, and the one whose head had moved.
+    assert_eq!(out.skipped, 2);
+    assert!(marker.exists());
+    assert!(!*way.marker_seen_early.lock().unwrap());
+    assert!(primary.caches.manual.store.get(REPO, H1).is_some());
+    assert!(primary.caches.manual.store.get(REPO, H2).is_none());
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+
+    // Not asked again at the next start.
+    restart_replica(&mut replica);
+    let (out, way) = import_start_answering(&mut replica, &mut primary, &[]).await;
+    assert_eq!(out, ImportOutcome::default());
+    assert!(way.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_line_whose_state_the_primary_already_has_is_skipped_and_does_not_hold_the_marker_back() {
+    let _fake = Fake::new().await;
+    let (mut replica, mut primary, _, _, _) = import_world().await;
+    let marker = replica.state().join(IMPORT_MARKER_FILE);
+    // The primary's set already carries a state for the first line.
+    replica.caches.manual.store.replace_mirror(
+        vec![entry_of(
+            H1,
+            ManualState::Held,
+            "parked by hand",
+            SetBy::operator("example-primary"),
+        )],
+        1,
+    );
+
+    let (out, way) = import_start_answering(&mut replica, &mut primary, &[]).await;
+    assert!(out.ran, "{out:?}");
+    assert!(out.retry.is_none(), "{out:?}");
+    assert_eq!(out.imported, 1);
+    assert_eq!(out.skipped, 2, "the line already set, and the moved head");
+    assert!(marker.exists());
+    let asked: Vec<u64> = primary
+        .caches
+        .manual
+        .store
+        .entries()
+        .iter()
+        .map(|e| e.number)
+        .collect();
+    assert_eq!(asked, vec![H2], "the state already there was not touched");
+    assert!(way.pending.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

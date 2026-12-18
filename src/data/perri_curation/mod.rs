@@ -239,6 +239,34 @@ pub struct QueueCuration {
     /// egress.
     #[serde(default, skip_serializing_if = "StoreMode::is_home")]
     pub store: StoreMode,
+    /// Whether the states this Mac applies are the primary's current set.  A
+    /// closed word; `live` (the default) is left off the wire.
+    #[serde(default, skip_serializing_if = "MirrorState::is_live")]
+    pub mirror: MirrorState,
+}
+
+/// Whether a replica's copy of the primary's states can be trusted.  Only a
+/// replica is ever `stale`: it has not received the set yet, or it lost the
+/// uplink for longer than the grace period and dropped the copy, so every row
+/// shows with no manual state until the primary sends its set again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorState {
+    /// The states are the primary's current set (or this Mac keeps them).
+    #[default]
+    Live,
+    /// The states are out of date: none are applied.
+    Stale,
+    /// A word this build does not know.  Treat it as `stale`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MirrorState {
+    /// The default, left off the wire.
+    pub fn is_live(&self) -> bool {
+        *self == MirrorState::Live
+    }
 }
 
 /// How many lines of Perri's ignore file became live states, and when.

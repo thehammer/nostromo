@@ -2001,6 +2001,10 @@ pub struct UplinkTimings {
     /// Past the time the next dial was due by this much, the watchdog forces
     /// one (about twice the longest backoff).
     pub watchdog_slack: Duration,
+    /// A personal satellite whose uplink is down this long drops its copy of
+    /// the primary's manual states (rows then show with none).  A reconnect
+    /// inside it keeps the copy, so a quick redial never flickers a row.
+    pub mirror_grace: Duration,
 }
 
 impl Default for UplinkTimings {
@@ -2014,6 +2018,7 @@ impl Default for UplinkTimings {
             guard_tick: Duration::from_secs(5),
             watchdog_tick: Duration::from_secs(15),
             watchdog_slack: BACKOFF_CAP * 2,
+            mirror_grace: Duration::from_secs(30),
         }
     }
 }
@@ -3333,6 +3338,9 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     }
     env.relay.set_up(Some(out_tx.clone()));
     attach_replica(env);
+    if let Some(handle) = env.dispatch.perri_queue_handle() {
+        handle.link_restored();
+    }
     // Device actions run one at a time, in arrival order, off this loop (a
     // session write may block); their answers go up this connection.
     let act_tx = env.relay.executor().map(|exec| {
@@ -3428,9 +3436,11 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     // lost, and every routed read's local connection is closed (the guard),
     // and only then the old stream is let go, with a deadline on the goodbye.
     drop(session);
-    // A manual-state write still waiting on the primary fails now.
+    // A manual-state write still waiting on the primary fails now, and the
+    // copy of the primary's states is dropped if it stays down.
     if let Some(handle) = env.dispatch.perri_queue_handle() {
         handle.replica_link().link_down();
+        handle.link_lost(env.timings.mirror_grace);
     }
     close_bounded(ws, t.close).await;
     if let Err(e) = reason {

@@ -85,6 +85,11 @@ impl HiddenSyncFeed {
                 }
                 self.dirty = true;
             }
+            // Nothing is sent until the primary's queue has published once.
+            if !rx.borrow().published {
+                self.dirty = false;
+                continue;
+            }
             if let Some(last) = self.last_sent {
                 tokio::time::sleep_until(last + COALESCE).await;
             }
@@ -105,6 +110,16 @@ mod tests {
         HiddenSync {
             store_revision: revision,
             entries: Arc::new(Vec::new()),
+            published: true,
+        }
+    }
+
+    /// What a primary's handle offers before its run loop has published.
+    fn unpublished() -> HiddenSync {
+        HiddenSync {
+            store_revision: 0,
+            entries: Arc::new(Vec::new()),
+            published: false,
         }
     }
 
@@ -150,5 +165,31 @@ mod tests {
         // Nothing changed: nothing is sent.
         let quiet = tokio::time::timeout(Duration::from_secs(60), feed.next(&acquire)).await;
         assert!(quiet.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_until_the_primarys_queue_has_published_then_the_first_real_set_goes_at_once(
+    ) {
+        let (tx, rx) = watch::channel(unpublished());
+        let mut feed = HiddenSyncFeed::new();
+        let acquire = move || Some(rx.clone());
+
+        // A satellite is admitted before the queue has loaded: no frame, so
+        // it cannot take an empty placeholder for the operator's set.
+        let quiet = tokio::time::timeout(Duration::from_secs(60), feed.next(&acquire)).await;
+        assert!(quiet.is_err(), "nothing yet");
+
+        // Still nothing while the value moves but is not real.
+        tx.send_replace(unpublished());
+        let quiet = tokio::time::timeout(Duration::from_secs(60), feed.next(&acquire)).await;
+        assert!(quiet.is_err(), "nothing yet");
+
+        // The first publish is sent, even when the set is empty, with no
+        // wait for the coalescing window.
+        let published_at = Instant::now();
+        tx.send_replace(sync(5));
+        let first = feed.next(&acquire).await;
+        assert_eq!(revision_of(&first), 5);
+        assert_eq!(Instant::now() - published_at, Duration::ZERO);
     }
 }

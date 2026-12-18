@@ -247,6 +247,7 @@ mod tests {
             },
             import_notice: None,
             store: Default::default(),
+            mirror: Default::default(),
         });
         match build_perri_state("perri", Some(&q), None, None) {
             ServerMsg::PerriState {

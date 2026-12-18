@@ -117,6 +117,7 @@ fn snapshot() -> PrQueueSnapshot {
                 at: "2026-12-15T08:30:00Z".parse().unwrap(),
             }),
             store: Default::default(),
+            mirror: Default::default(),
         }),
         unlisted: Vec::new(),
     }
@@ -803,6 +804,29 @@ fn a_frame_from_a_home_mac_omits_the_store_word_and_the_others_carry_it() {
         serde_json::from_str::<StoreMode>("\"brand_new\"").unwrap(),
         StoreMode::Unknown,
         "a word this build does not know decodes, it does not fail the frame"
+    );
+}
+
+#[test]
+fn the_mirror_word_is_left_off_when_live_and_carried_when_stale_and_a_new_word_decodes() {
+    use nostromo::data::perri_curation::MirrorState;
+    let live = serde_json::to_value(snapshot().curation.unwrap()).unwrap();
+    assert!(live.get("mirror").is_none(), "{live}");
+    let committed = std::fs::read_to_string(fixture_path(FRAME)).unwrap();
+    assert!(!committed.contains("\"mirror\""));
+
+    let stale = QueueCuration {
+        store: StoreMode::Replica,
+        mirror: MirrorState::Stale,
+        ..snapshot().curation.unwrap()
+    };
+    assert_eq!(serde_json::to_value(stale).unwrap()["mirror"], "stale");
+    // A frame from before the word existed decodes as live.
+    let old: QueueCuration = serde_json::from_str(r#"{"revision":1}"#).unwrap();
+    assert_eq!(old.mirror, MirrorState::Live);
+    assert_eq!(
+        serde_json::from_str::<MirrorState>("\"half_asleep\"").unwrap(),
+        MirrorState::Unknown
     );
 }
 

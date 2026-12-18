@@ -52,6 +52,9 @@ pub struct ImportOutcome {
     /// A replica could not start yet (the primary's set has not arrived):
     /// ask again at the next fetch.
     pub waiting: bool,
+    /// A replica import stopped with no marker because the primary gave no
+    /// definitive answer for a line (its closed code): the next start retries.
+    pub retry: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -219,10 +222,12 @@ fn parse_lines(text: &str) -> (Vec<ImportLine>, u32, u32) {
 
 /// [`run`] on a personal satellite: the lines go **through the primary**, which
 /// keeps the states, as ignores set by the import.  The marker is set only
-/// after the primary has accepted every line it was asked about (a line it
-/// refuses, such as a closed PR, is skipped); when the primary cannot be
-/// reached nothing is marked and the next start tries again.  Nothing is
-/// written here but the marker, and the file itself is never touched.
+/// after the primary has given a definitive answer for every line it was asked
+/// about: accepted, already set, or refused for good (invalid input, a closed
+/// PR).  When it gave none (unreachable, `perri_off`, `not_saved`, a code this
+/// build does not know, or `not_found`, because it may not have fetched that PR
+/// yet) nothing is marked and the next start tries again.  Nothing is written
+/// here but the marker, and the file itself is never touched.
 pub async fn run_replica(
     client: &GithubClient,
     me: &str,
@@ -276,16 +281,18 @@ pub async fn run_replica(
         };
         match link.write(op, SetBy::import()).await {
             Ok(_) => out.imported += 1,
-            Err(QueueOpError::PrimaryUnreachable) => {
-                tracing::warn!(
-                    outcome = "primary_unreachable",
-                    "perri ignore file not imported: the primary did not answer"
-                );
-                return ImportOutcome {
-                    imported: out.imported,
-                    ..Default::default()
-                };
-            }
+            // Not a definitive answer about this line (the primary did not
+            // answer, is not running the queue, could not save, has not
+            // fetched the PR yet, or spoke a code this build does not know):
+            // no marker, the file untouched, ask again at the next start.
+            Err(
+                e @ (QueueOpError::PrimaryUnreachable
+                | QueueOpError::PerriOff
+                | QueueOpError::NotSaved
+                | QueueOpError::NotFound),
+            ) => return retry_later(out, e.code()),
+            Err(e) if e.is_unknown_code() => return retry_later(out, "unknown_code"),
+            // Refused for good: invalid input, a head that could not be read.
             Err(_) => out.skipped += 1,
         }
     }
@@ -308,6 +315,19 @@ pub async fn run_replica(
         "perri ignore file sent to the primary"
     );
     out
+}
+
+/// Stop a replica import with no marker, so the next start tries again.
+fn retry_later(out: ImportOutcome, code: &'static str) -> ImportOutcome {
+    tracing::warn!(
+        outcome = code,
+        "perri ignore file not fully imported: no definitive answer from the primary, will retry at the next start"
+    );
+    ImportOutcome {
+        imported: out.imported,
+        retry: Some(code),
+        ..Default::default()
+    }
 }
 
 /// The file's first [`MAX_BYTES`], read-only; `None` when it is missing, a

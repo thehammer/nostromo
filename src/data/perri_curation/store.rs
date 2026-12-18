@@ -200,6 +200,15 @@ impl HiddenStore {
         self.mirror_received = true;
     }
 
+    /// The uplink has been down too long to trust the copy: forget it, so no
+    /// row stays hidden on states that may be out of date.  The next set from
+    /// the primary replaces it.
+    pub fn drop_mirror(&mut self) {
+        self.file.entries.clear();
+        self.file.store_revision = 0;
+        self.mirror_received = false;
+    }
+
     /// Has the primary's set arrived (a replica only)?
     pub fn mirror_received(&self) -> bool {
         self.mirror_received
