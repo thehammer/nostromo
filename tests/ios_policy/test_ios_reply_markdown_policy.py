@@ -60,12 +60,25 @@ def view_async_violations(source):
 
 
 def view_selection_violations(source):
+    """A reply may be selected only under `if selectable` (decision 24: not on a paired-machine focus
+    whose reads are not safe), and is never told `.textSelection(.disabled)`."""
     code = code_of(source)
     out = []
     if ".textSelection(.enabled)" not in code:
         out.append("no .textSelection(.enabled)")
     if ".textSelection(.disabled)" in code:
         out.append(".textSelection(.disabled)")
+    if not re.search(r"var\s+selectable\s*:\s*Bool\s*=\s*true", code):
+        out.append("no `var selectable: Bool = true`")
+    inside = 0
+    for m in re.finditer(r"\bif\s+selectable\s*\{", code):
+        depth, i = 1, m.end()
+        while i < len(code) and depth:
+            depth += {"{": 1, "}": -1}.get(code[i], 0)
+            i += 1
+        inside += code[m.end():i].count(".textSelection(.enabled)")
+    if inside != code.count(".textSelection(.enabled)"):
+        out.append(".textSelection(.enabled) outside `if selectable`")
     return out
 
 
@@ -196,6 +209,13 @@ class BitesTests(unittest.TestCase):
     def test_removed_selection_bites(self):
         self.assertTrue(view_selection_violations(_mutate(self.view, ".textSelection(.enabled)", "")))
 
+    def test_selection_outside_the_selectable_guard_bites(self):
+        self.assertEqual(view_selection_violations(self.view), [])
+        self.assertTrue(view_selection_violations(_mutate(self.view, "if selectable {", "if true {")))
+        self.assertTrue(view_selection_violations(_mutate(self.view, "var selectable: Bool = true", "var other = 0")))
+        self.assertTrue(view_selection_violations(_mutate(
+            self.view, "struct ReplyMarkdownView", "let y = Text(x).textSelection(.enabled)\nstruct ReplyMarkdownView")))
+
     def test_ui_import_in_the_kit_bites(self):
         self.assertTrue(kit_violations(_mutate(self.kit, "import Foundation", "import Foundation\nimport SwiftUI")))
 
@@ -217,7 +237,7 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(routing_violations(mutated))
 
     def test_a_missing_hosted_flag_bites(self):
-        self.assertTrue(routing_violations(_mutate(self.blocks, "ownDeviceName: ownDeviceName, richReply: true)", "ownDeviceName: ownDeviceName)")))
+        self.assertTrue(routing_violations(_mutate(self.blocks, "ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)", "ownDeviceName: ownDeviceName, selectable: readsSafe)")))
 
 
 class SuiteNeverSkipsTests(unittest.TestCase):

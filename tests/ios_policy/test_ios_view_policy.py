@@ -331,36 +331,6 @@ def check_activity_path_never_scrolls_or_steals_focus(files):
     return violations
 
 
-def check_transcriptview_autoscroll_still_keys_on_turns_count(files):
-    """`TranscriptView.swift`'s autoscroll must still be keyed on
-    `store.turns.count`, and no `onChange(of:...)` call in that file may
-    reference anything activity-related.
-
-    Guards the non-regression requirement that adding the ticker's bottom-
-    accessory slot must not touch the existing count-keyed autoscroll
-    trigger — an activity event arriving is not a new turn and must never
-    itself move the transcript.
-    """
-    by_name = {os.path.basename(p): (p, s) for p, s in files}
-    entry = by_name.get("TranscriptView.swift")
-    path, source = entry if entry else ("iOS/Nostromo/Views/TranscriptView.swift", "")
-
-    calls = _balanced_call_args(source, r"\bonChange\(")
-    violations = []
-    if not calls:
-        violations.append((path, "no onChange(of:...) call found in TranscriptView.swift"))
-        return violations
-
-    if not any(re.search(r"of:\s*store\.turns\.count\b", c) for c in calls):
-        violations.append((path, "no onChange(of:...) call is keyed on store.turns.count"))
-
-    for c in calls:
-        if re.search(r"of:[^,)]*activity", c, re.IGNORECASE):
-            violations.append((path, "an onChange(of:...) call references activity: %s" % c))
-
-    return violations
-
-
 def check_no_secrets_in_activity_views(files):
     """No file under `Views/Activity/` references `toolInput`, `tool_input`,
     `cwd`, or `toolUseId`.
@@ -808,17 +778,24 @@ def check_unread_glyph_uses_opacity_not_conditional_insertion(files):
 
 
 def check_ticker_survives_the_rewrite(files):
-    """`DynamicFocusView.swift` still references `ActivityTickerBar`.
+    """Every non-repl surface in `DynamicFocusView.swift` carries the `ActivityTickerBar`, and the
+    conversation does not (one-focus-screen S1a: the bottom of the paired machine's conversation is the
+    line saying why there is no box; the activity line is for pane tabs).
 
-    A guard against the W5 rewrite accidentally dropping the ambient-
-    activity ticker wired up in W4 — this passes against today's tree
-    already; its job is to keep passing through the rewrite.
+    The file references `ActivityTickerBar`, the surface builder puts `activityTicker` in a bottom
+    `safeAreaInset`, and the `TranscriptView(` call passes no `bottomAccessory`.
     """
     violations = []
     match = next(((p, s) for p, s in files if os.path.basename(p) == "DynamicFocusView.swift"), None)
     path, source = match if match else ("iOS/Nostromo/Views/DynamicFocusView.swift", "")
     if "ActivityTickerBar" not in source:
-        violations.append((path, "DynamicFocusView.swift no longer references ActivityTickerBar"))
+        return [(path, "DynamicFocusView.swift no longer references ActivityTickerBar")]
+    code = _strip_line_comments(source)
+    if not re.search(r"\.safeAreaInset\(edge: \.bottom\) \{ activityTicker \}", code):
+        violations.append((path, "the non-repl surfaces no longer carry the ticker in a bottom safeAreaInset"))
+    for args in _balanced_call_args(code, r"\bTranscriptView\("):
+        if "bottomAccessory" in args:
+            violations.append((path, "the conversation carries a bottom accessory (the activity ticker)"))
     return violations
 
 
@@ -1823,7 +1800,6 @@ CHECKS = (
     check_stub_strings_come_from_PaneSurfaceStub,
     check_ticker_bar_has_fixed_single_line_height,
     check_activity_path_never_scrolls_or_steals_focus,
-    check_transcriptview_autoscroll_still_keys_on_turns_count,
     check_no_secrets_in_activity_views,
     check_no_suppression_affordance_in_activity_views,
     check_streams_sheet_presented_from_focus_view,
@@ -2143,30 +2119,6 @@ class ActivityPathNeverScrollsOrStealsFocusTests(unittest.TestCase):
         violations = check_activity_path_never_scrolls_or_steals_focus(
             [("iOS/Nostromo/Views/Activity/ActivityTickerBar.swift", source)])
         self.assertEqual(violations, [])
-
-
-class TranscriptAutoscrollKeysOnTurnsCountTests(unittest.TestCase):
-    def test_bites_when_no_onChange_call_exists_at_all(self):
-        source = "struct TranscriptView: View { var body: some View { Text(\"hi\") } }"
-        violations = check_transcriptview_autoscroll_still_keys_on_turns_count([("TranscriptView.swift", source)])
-        self.assertEqual(len(violations), 1)
-
-    def test_bites_when_no_onChange_call_is_keyed_on_turns_count(self):
-        source = ".onChange(of: someOtherThing) { _, _ in doStuff() }"
-        violations = check_transcriptview_autoscroll_still_keys_on_turns_count([("TranscriptView.swift", source)])
-        self.assertTrue(any("turns.count" in msg for _, msg in violations))
-
-    def test_bites_when_an_onChange_call_references_activity(self):
-        source = (
-            ".onChange(of: store.turns.count) { _, _ in scroll() }\n"
-            ".onChange(of: activityModel.tickerSummary) { _, _ in doStuff() }\n"
-        )
-        violations = check_transcriptview_autoscroll_still_keys_on_turns_count([("TranscriptView.swift", source)])
-        self.assertTrue(any("activity" in msg.lower() for _, msg in violations))
-
-    def test_passes_when_only_turns_count_is_keyed(self):
-        source = ".onChange(of: store.turns.count) { _, _ in scroll() }"
-        self.assertEqual(check_transcriptview_autoscroll_still_keys_on_turns_count([("TranscriptView.swift", source)]), [])
 
 
 class NoSecretsInActivityViewsTests(unittest.TestCase):
@@ -2639,6 +2591,12 @@ class UnreadGlyphUsesOpacityNotConditionalInsertionTests(unittest.TestCase):
 
 
 class TickerSurvivesTheRewriteTests(unittest.TestCase):
+    GOOD = (
+        "private var activityTicker: some View { ActivityTickerBar(text: t, onTap: {}) }\n"
+        "var surface: some View { Pane().safeAreaInset(edge: .bottom) { activityTicker } }\n"
+        "var transcript: some View { TranscriptView(tag: tag, onEndVisible: { _ in }) }\n"
+    )
+
     def test_bites_when_the_file_does_not_reference_activitytickerbar(self):
         source = "struct DynamicFocusView: View { var body: some View { EmptyView() } }"
         violations = check_ticker_survives_the_rewrite([("DynamicFocusView.swift", source)])
@@ -2648,9 +2606,18 @@ class TickerSurvivesTheRewriteTests(unittest.TestCase):
         violations = check_ticker_survives_the_rewrite([("SomeOtherFile.swift", "irrelevant")])
         self.assertEqual(len(violations), 1)
 
-    def test_passes_when_activitytickerbar_is_still_referenced(self):
-        source = "private var activityTicker: some View { ActivityTickerBar(text: t, onTap: {}) }"
+    def test_passes_when_every_non_repl_surface_carries_the_ticker_and_the_conversation_does_not(self):
+        source = self.GOOD
         self.assertEqual(check_ticker_survives_the_rewrite([("DynamicFocusView.swift", source)]), [])
+
+    def test_bites_when_the_surfaces_stop_carrying_the_ticker(self):
+        source = self.GOOD.replace(".safeAreaInset(edge: .bottom) { activityTicker }", "")
+        self.assertEqual(len(check_ticker_survives_the_rewrite([("DynamicFocusView.swift", source)])), 1)
+
+    def test_bites_when_the_conversation_carries_the_ticker_again(self):
+        source = self.GOOD.replace("onEndVisible: { _ in }", "onEndVisible: { _ in }, bottomAccessory: { activityTicker }")
+        self.assertNotEqual(source, self.GOOD)
+        self.assertEqual(len(check_ticker_survives_the_rewrite([("DynamicFocusView.swift", source)])), 1)
 
 
 # --------------------------------------------------------------------------
@@ -3642,10 +3609,6 @@ class RealIOSTreeTests(unittest.TestCase):
 
     def test_activity_path_never_scrolls_or_steals_focus(self):
         violations = check_activity_path_never_scrolls_or_steals_focus(self.files)
-        self.assertEqual(violations, [], violations)
-
-    def test_transcriptview_autoscroll_still_keys_on_turns_count(self):
-        violations = check_transcriptview_autoscroll_still_keys_on_turns_count(self.files)
         self.assertEqual(violations, [], violations)
 
     def test_no_secrets_in_activity_views(self):

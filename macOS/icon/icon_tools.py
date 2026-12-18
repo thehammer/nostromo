@@ -6,6 +6,9 @@
   strip-alpha <in.png> <out.png>     8-bit RGBA PNG -> 8-bit RGB (colour type 2)
   preview <out.png> <png>...         side-by-side, 8x nearest neighbour
   manifest <repo> <out.json> <svg> <rsvg-version> <file>...
+  glass-layers <master.svg> <pkg.icon>        write the glass package's layers and icon.json
+  glass-sheet <out.png> <ictool-export-dir>   compose the appearance sheet from ictool PNGs
+  glass-manifest <repo> <out.json> <svg> <ictool-version-json> <design-generation> <file>...
 
 Every output is deterministic: same input bytes, same output bytes.
 """
@@ -136,8 +139,41 @@ def _chunk(tag, data):
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
+def _unfilter(raw, h, stride, bpp):
+    """Undo PNG scanline filters; bpp is bytes per pixel."""
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        off = y * (stride + 1)
+        ft = raw[off]
+        cur = bytearray(raw[off + 1:off + 1 + stride])
+        if ft == 1:
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 255
+        elif ft == 2:
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 255
+        elif ft == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 255
+        elif ft == 4:
+            for i in range(stride):
+                a = cur[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                cur[i] = (cur[i] + pred) & 255
+        elif ft != 0:
+            raise ValueError("bad PNG filter %d" % ft)
+        rows.append(cur)
+        prev = cur
+    return rows
+
+
 def decode_png(data):
-    """8-bit, non-interlaced colour type 2 or 6 -> (width, height, channels, rows)."""
+    """8- or 16-bit (high byte kept), non-interlaced colour type 2 or 6 -> (width, height, channels, rows)."""
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
     pos, idat, ihdr = 8, b"", None
     while pos < len(data):
@@ -149,38 +185,12 @@ def decode_png(data):
             idat += body
         pos += 12 + n
     w, h, depth, ctype, _, _, interlace = ihdr
-    assert depth == 8 and ctype in (2, 6) and interlace == 0, "unsupported PNG %r" % (ihdr,)
+    assert depth in (8, 16) and ctype in (2, 6) and interlace == 0, "unsupported PNG %r" % (ihdr,)
     ch = 3 if ctype == 2 else 4
-    stride = w * ch
-    raw = zlib.decompress(idat)
-    rows, prev = [], bytearray(stride)
-    for y in range(h):
-        off = y * (stride + 1)
-        ft = raw[off]
-        cur = bytearray(raw[off + 1:off + 1 + stride])
-        if ft == 1:
-            for i in range(ch, stride):
-                cur[i] = (cur[i] + cur[i - ch]) & 255
-        elif ft == 2:
-            for i in range(stride):
-                cur[i] = (cur[i] + prev[i]) & 255
-        elif ft == 3:
-            for i in range(stride):
-                left = cur[i - ch] if i >= ch else 0
-                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 255
-        elif ft == 4:
-            for i in range(stride):
-                a = cur[i - ch] if i >= ch else 0
-                b = prev[i]
-                c = prev[i - ch] if i >= ch else 0
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                pred = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-                cur[i] = (cur[i] + pred) & 255
-        elif ft != 0:
-            raise ValueError("bad PNG filter %d" % ft)
-        rows.append(cur)
-        prev = cur
+    bpp = ch * (depth // 8)
+    rows = _unfilter(zlib.decompress(idat), h, w * bpp, bpp)
+    if depth == 16:  # keep each sample's high byte
+        rows = [bytearray(r[0::2]) for r in rows]
     return w, h, ch, rows
 
 
@@ -243,6 +253,157 @@ def make_manifest(repo, dst, svg, rsvg_version, files):
         fh.write("\n")
 
 
+# ---------------------------------------------------------------- glass icon package
+# Every glass value lives here. Keys not proven live by the Step 0 probes (see the PR) are absent.
+# Groups and layers are listed front to back. Tune by eye in Icon Composer, then copy back.
+GLASS_SPEC = {
+    "design_generation": 27,
+    "tinted_dot_fill": "srgb:1.00000,1.00000,1.00000,1.00000",
+    "groups": [
+        {"specular": True, "shadow": {"kind": "layer-color", "opacity": 0.5},
+         "layers": [
+             {"asset": "dot", "glass": True, "tinted_fill": True},
+             {"asset": "dot-ring", "glass": False},
+             {"asset": "halo", "glass": False, "hidden_in_tinted": True}]},
+        {"specular": True, "translucency": {"enabled": True, "value": 0.4},
+         "shadow": {"kind": "neutral", "opacity": 0.5},
+         "layers": [{"asset": "frame", "glass": True}]},
+    ],
+}
+GLASS_RENDITIONS = ("Default", "Dark", "ClearLight", "ClearDark", "TintedLight", "TintedDark")
+
+
+def _glass_svg(children, defs=()):
+    root = ET.Element(_q("svg"), {"width": "1024", "height": "1024", "viewBox": "0 0 1024 1024"})
+    if defs:
+        d = ET.SubElement(root, _q("defs"))
+        for el in defs:
+            d.append(copy.deepcopy(el))
+    for el in children:
+        root.append(el)
+    return root
+
+
+def _srgb(hexcolor):
+    h = hexcolor.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    return "srgb:%.5f,%.5f,%.5f,1.00000" % (r, g, b)
+
+
+def _glass_layer_svgs(master):
+    src = _load(master)
+    bracket = _by_id(src, "bracket")
+    uses = []
+    for angle in (0, 90, 180, 270):
+        use = ET.Element(_q("use"), {"href": "#bracket"})
+        if angle:
+            use.set("transform", "rotate(%d 512 512)" % angle)
+        uses.append(use)
+
+    def bare(ident):
+        el = copy.deepcopy(_by_id(src, ident))
+        el.attrib.pop("filter", None)
+        return el
+
+    return {
+        "frame": _glass_svg(uses, [bracket]),
+        "dot": _glass_svg([bare("dot")]),
+        "dot-ring": _glass_svg([bare("dot-ring")]),
+        "halo": _glass_svg([bare("node-halo")], [_by_id(src, "halo")]),
+    }
+
+
+def _glass_icon_json(master, spec):
+    src = _load(master)
+    stops = [s.get("stop-color") for s in _by_id(src, "bg").iter(_q("stop"))]
+    groups = []
+    for g in spec["groups"]:
+        layers = []
+        for l in g["layers"]:
+            layer = {"image-name": l["asset"] + ".svg", "glass": l["glass"]}
+            if l.get("tinted_fill"):
+                layer["fill-specializations"] = [
+                    {"appearance": "tinted", "value": {"solid": spec["tinted_dot_fill"]}}]
+            if l.get("hidden_in_tinted"):
+                layer["hidden-specializations"] = [{"appearance": "tinted", "value": True}]
+            layers.append(layer)
+        group = {"layers": layers, "specular": g["specular"], "shadow": g["shadow"]}
+        if "translucency" in g:
+            group["translucency"] = g["translucency"]
+        groups.append(group)
+    return {
+        # No "orientation": it did not change a render in Step 0; the default is top to bottom.
+        "fill": {"linear-gradient": [_srgb(c) for c in stops]},
+        "groups": groups,
+        "supported-platforms": {"circles": ["watchOS"], "squares": "shared"},
+    }
+
+
+def make_glass_layers(master, pkg, spec=None):
+    spec = spec or GLASS_SPEC
+    assets = os.path.join(pkg, "Assets")
+    os.makedirs(assets, exist_ok=True)
+    for name, root in _glass_layer_svgs(master).items():
+        _write(root, os.path.join(assets, name + ".svg"))
+    with open(os.path.join(pkg, "icon.json"), "w") as fh:
+        json.dump(_glass_icon_json(master, spec), fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
+def glass_sheet_layout():
+    """(width, height): row 1 six 256 px renditions, row 2 four 8x small sizes, row 3 generation 26."""
+    pad, big = 16, 256
+    row1 = pad + 6 * (big + pad)
+    row2 = 8 * (16 + 32 + 58 + 87) + pad * 5
+    return max(row1, row2), pad + (big + pad) + (8 * 87 + pad) + (big + pad)
+
+
+def make_glass_sheet(dst, exports, bg=(0x80, 0x80, 0x80)):
+    """exports: dir holding <Rendition>-256.png, Default-<px>.png and <Rendition>-256-gen26.png."""
+    pad, big, scale = 16, 256, 8
+    width, height = glass_sheet_layout()
+    canvas = [bytearray(bytes(bg) * width) for _ in range(height)]
+
+    def paste(name, x0, y0, zoom):
+        w, h, ch, rows = decode_png(open(os.path.join(exports, name), "rb").read())
+        for y in range(h):
+            line = bytearray()
+            for x in range(w):
+                px = rows[y][x * ch:(x + 1) * ch]
+                a = px[3] if ch == 4 else 255
+                line += bytes((px[i] * a + bg[i] * (255 - a) + 127) // 255 for i in range(3)) * zoom
+            for dy in range(zoom):
+                canvas[y0 + y * zoom + dy][x0 * 3:(x0 + w * zoom) * 3] = line
+        return w * zoom
+
+    y0 = pad
+    x = pad
+    for r in GLASS_RENDITIONS:
+        x += paste("%s-%d.png" % (r, big), x, y0, 1) + pad
+    y0 += big + pad
+    x = pad
+    for px in (16, 32, 58, 87):
+        x += paste("Default-%d.png" % px, x, y0, scale) + pad
+    y0 += 8 * 87 + pad
+    x = pad
+    for r in ("Default", "TintedDark"):  # design generation 26: what iOS 26 devices show
+        x += paste("%s-%d-gen26.png" % (r, big), x, y0, 1) + pad
+    open(dst, "wb").write(encode_png(width, height, canvas))
+
+
+def make_glass_manifest(repo, dst, svg, ictool_version, generation, files):
+    doc = {
+        "source": os.path.relpath(svg, repo),
+        "source_sha256": sha256(svg),
+        "ictool": json.dumps(json.loads(ictool_version), sort_keys=True, separators=(",", ":")),
+        "design_generation": int(generation),
+        "outputs": {os.path.relpath(f, repo): sha256(f) for f in sorted(files)},
+    }
+    with open(dst, "w") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+
 def main(argv):
     cmd, args = argv[1], argv[2:]
     if cmd == "variants":
@@ -255,6 +416,12 @@ def main(argv):
         make_preview(args[0], args[1:])
     elif cmd == "manifest":
         make_manifest(args[0], args[1], args[2], args[3], args[4:])
+    elif cmd == "glass-layers":
+        make_glass_layers(*args)
+    elif cmd == "glass-sheet":
+        make_glass_sheet(*args)
+    elif cmd == "glass-manifest":
+        make_glass_manifest(args[0], args[1], args[2], args[3], args[4], args[5:])
     else:
         sys.exit("unknown command %s" % cmd)
 

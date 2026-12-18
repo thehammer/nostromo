@@ -1,10 +1,10 @@
 // Nostromo iOS — TranscriptBlocks.swift
 //
-// How one turn renders, shared by the primary's TranscriptView and the read-only HostedChatView.
-// `expandableTools` (a host name) is set only by the hosted chat: tool calls and results then render
-// as one expandable row per call. When nil, a tool call draws its summary and a result its chip, nothing
-// expandable (the primary's transcript, which passes `foldedItems`: those same blocks with a subagent
-// as one plain row of title and state).
+// How one turn renders, shared by the paired machine's TranscriptView and the read-only HostedChatView.
+// Both pass `expandableTools` (a host name) and `hostedItems` (from `HostedChatLayout`): tool calls render
+// as one row per call, replies as markdown. The hosted chat never passes `readsSafe`, so it keeps true:
+// always copyable, always expandable. TranscriptView passes it from `PairedMachineReads`: replies cannot
+// be selected and tool rows do not expand while the paired machine's reads are not safe (decision 24).
 
 import SwiftUI
 import NostromoKit
@@ -24,10 +24,9 @@ struct TurnCard: View {
     /// Hosted chat only: what the turn draws, from `HostedChatLayout` (the fold: a subagent's blocks
     /// are one row under their Agent call). Nothing of the turn is drawn without it.
     var hostedItems: [HostedChatLayout.Item] = []
-    /// The primary's transcript only: the same layout, for a turn drawn without `expandableTools`. The
-    /// main agent's blocks draw as `BlockView` always has (summary, Result chip, nothing expandable);
-    /// a subagent is a row with a title and a state, nothing of its input or output.
-    var foldedItems: [HostedChatLayout.PlainItem]? = nil
+    /// The reader may copy replies and expand tool and subagent rows. True everywhere but the paired
+    /// machine's conversation while its reads are not safe (`PairedMachineReads`).
+    var readsSafe: Bool = true
     /// Hosted chat only: the Focus reading of `hostedItems` (the Mac's Focus rule, from the Kit). Nil
     /// draws every item as today (All activity).
     var readingRows: [ChatReading.Row]? = nil
@@ -113,16 +112,6 @@ struct TurnCard: View {
                 } else {
                     hostedBlocks(host: host)
                 }
-            } else if let items = foldedItems {
-                // The primary's transcript: a subagent is one plain row, where its Agent call is.
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    switch item {
-                    case .block(let block):
-                        BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
-                    case .agent(let agent):
-                        HostedSubagentRowView(agent: agent, isExpanded: .constant(false), expandable: false)
-                    }
-                }
             } else {
                 ForEach(Array(turn.blocks.enumerated()), id: \.offset) { _, block in
                     BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
@@ -148,13 +137,15 @@ struct TurnCard: View {
         ForEach(hostedItems.filter { shownIds?.contains($0.id) ?? true }, id: \.id) { item in
             switch item {
             case .tool(let key, let row):
-                HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key))
+                HostedToolRow(row: row, host: host, turnIsRunning: !turn.isComplete, isExpanded: expandedBinding(key),
+                              expandable: readsSafe)
             case .agent(let agent):
-                HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key))
+                HostedSubagentRowView(agent: agent, isExpanded: expandedBinding("agent:" + agent.key),
+                                      expandable: readsSafe)
             case .block(let index, let block):
                 BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer,
                           hostedQuestions: hostedQuestions, turnId: turn.id, blockIndex: index,
-                          ownDeviceName: ownDeviceName, richReply: true)
+                          ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)
             }
         }
     }
@@ -238,10 +229,44 @@ struct HostedToolRow: View {
     /// The turn is still running; a call in a finished (interrupted or cached) turn never spins.
     let turnIsRunning: Bool
     @Binding var isExpanded: Bool
+    /// False while the paired machine's reads are not safe: only the collapsed line is drawn.
+    var expandable: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button { isExpanded.toggle() } label: {
+            if expandable {
+                Button { isExpanded.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wrench").imageScale(.small)
+                        Text(row.collapsedLine)
+                            .font(.caption)
+                            .lineLimit(1)
+                        if row.isRunning && turnIsRunning {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Spacer(minLength: 0)
+                        Text(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(row.collapsedLine)
+                .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
+
+                if isExpanded {
+                    codeBlock(row.inputText)
+                    if !row.outputText.isEmpty {
+                        codeBlock(row.outputText, isError: row.isError)
+                    }
+                    if row.outputTruncated {
+                        Text(HostedChatCopy.fullOutputOnHost(host))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
                 HStack(spacing: 6) {
                     Image(systemName: "wrench").imageScale(.small)
                     Text(row.collapsedLine)
@@ -251,25 +276,6 @@ struct HostedToolRow: View {
                         ProgressView().controlSize(.mini)
                     }
                     Spacer(minLength: 0)
-                    Text(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(row.collapsedLine)
-            .accessibilityHint(isExpanded ? HostedChatCopy.showLess : HostedChatCopy.showMore)
-
-            if isExpanded {
-                codeBlock(row.inputText)
-                if !row.outputText.isEmpty {
-                    codeBlock(row.outputText, isError: row.isError)
-                }
-                if row.outputTruncated {
-                    Text(HostedChatCopy.fullOutputOnHost(host))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -297,7 +303,7 @@ struct HostedToolRow: View {
 struct HostedSubagentRowView: View {
     let agent: HostedSubagentRow
     @Binding var isExpanded: Bool
-    /// False on the primary's transcript: a title and a state, no steps and no text.
+    /// False while the paired machine's reads are not safe: a title and a state, no steps and no text.
     var expandable: Bool = true
 
     var body: some View {
@@ -433,17 +439,23 @@ struct BlockView: View {
     var ownDeviceName: String? = nil
     /// Hosted chat only: an assistant reply is drawn as markdown. Everywhere else it stays literal.
     var richReply: Bool = false
+    /// A reply may be selected and copied.
+    var selectable: Bool = true
 
     var body: some View {
         switch block {
         case .text(let s, _):
             if richReply {
-                ReplyMarkdownView(text: s)
-            } else {
+                ReplyMarkdownView(text: s, selectable: selectable)
+            } else if selectable {
                 Text(s)
                     .font(.body)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            } else {
+                Text(s)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
         case .toolCall(let toolName, let inputSummary, _, _):

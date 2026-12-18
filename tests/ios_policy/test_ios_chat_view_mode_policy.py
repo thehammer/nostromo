@@ -247,11 +247,13 @@ def turn_card_violations(source):
         out.append("no user-slot switch")
     elif "readingRows" in slot:
         out.append("readingRows inside the user slot")
-    primary = body_after(card, r"else if let items = foldedItems\s*\{")
-    if primary is None:
-        out.append("no primary path")
-    elif "readingRows" in primary:
-        out.append("readingRows inside the primary path")
+    # The path with no hosted items (a turn drawn flat from `turn.blocks`) never reads the mode.
+    # (S1a: the paired machine's `foldedItems` path is gone; its conversation reads the mode by design.)
+    fallback = body_after(card, r"\}\s*else\s*\{(?=\s*ForEach\(Array\(turn\.blocks)")
+    if fallback is None:
+        out.append("no flat fallback path")
+    elif "readingRows" in fallback:
+        out.append("readingRows inside the flat fallback path")
     hosted = body_after(card, r"func hostedBlocks\([^)]*\)[^{]*\{")
     if card.count("richReply: true") != 1:
         out.append(f"richReply: true appears {card.count('richReply: true')} times in TurnCard")
@@ -267,7 +269,6 @@ OFF_LIMITS = [
     os.path.join(VIEWS, "ApprovalReaderView.swift"),
     os.path.join(VIEWS, "ApprovalStallCard.swift"),
     os.path.join(VIEWS, "OutgoingMessageRow.swift"),
-    os.path.join(VIEWS, "TranscriptView.swift"),
     os.path.join(VIEWS, "DynamicFocusView.swift"),
     os.path.join(KIT, "Store", "HostedChatStore.swift"),
 ]
@@ -432,13 +433,15 @@ class TurnCardTests(unittest.TestCase):
         bad = _mutate(BLK, "switch TurnUserSlot.of(turn) {", "switch TurnUserSlot.of(turn) {\n            let _ = readingRows")
         self.assertTrue(turn_card_violations(bad))
 
-    def test_bites_when_the_primary_path_reads_the_mode(self):
-        bad = _mutate(BLK, "} else if let items = foldedItems {", "} else if let items = foldedItems {\n                let _ = readingRows")
+    def test_bites_when_the_flat_fallback_path_reads_the_mode(self):
+        # Retargeted from the removed `foldedItems` branch to the final `else` (a turn drawn flat).
+        bad = _mutate(BLK, "} else {\n                ForEach(Array(turn.blocks.enumerated())",
+                      "} else {\n                let _ = readingRows\n                ForEach(Array(turn.blocks.enumerated())")
         self.assertTrue(turn_card_violations(bad))
 
     def test_bites_when_richReply_moves_or_repeats(self):
-        bad = _mutate(BLK, "ownDeviceName: ownDeviceName, richReply: true)",
-                      "ownDeviceName: ownDeviceName, richReply: true)\n        BlockView(block: .text(\"\", parentToolUseId: nil), canAnswer: false, onAnswer: { _ in }, richReply: true)")
+        bad = _mutate(BLK, "ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)",
+                      "ownDeviceName: ownDeviceName, richReply: true, selectable: readsSafe)\n        BlockView(block: .text(\"\", parentToolUseId: nil), canAnswer: false, onAnswer: { _ in }, richReply: true)")
         self.assertTrue(turn_card_violations(bad))
 
     def test_bites_when_the_hosted_loop_is_gone(self):

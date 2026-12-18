@@ -2,13 +2,15 @@
 
 Source scan only. Properties:
   (a) HostedChatView and TranscriptView build their turns with `HostedChatLayout` and hand its items to
-      TurnCard (`hostedItems:` / `foldedItems:`); neither passes `laidOut`-less raw turns;
+      TurnCard (`hostedItems:`); neither passes `laidOut`-less raw turns;
   (b) TurnCard has no loop over `turn.blocks` that draws a block of an agent turn except the legacy
       fallback, and its hosted path draws only the layout's items (`.agent` goes to the subagent row);
   (c) the Latest/dot tail counts `ownBlockCount` (the main agent's blocks), never `turn.blocks.count`;
   (d) tool-permission stalls are drawn at the top level from `chat.stalls` (the card, the kept card and
       the stall card), never inside a subagent row, and nothing names an agent as asking for one;
-  (e) the primary's TurnCard path draws plain items only: `BlockView` and a non-expanding agent row.
+  (e) the paired machine's path (one-focus-screen S1a) draws the same items as the chat and hands
+      `readsSafe:` from `PairedMachineReads` to TurnCard; TurnCard passes `expandable: readsSafe` to both
+      the tool row and the subagent row. (It used to draw plain items only, `foldedItems`, removed.)
 
 Each check is a function over text returning violations; a "bites" test feeds it a broken string.
 
@@ -68,8 +70,13 @@ def hosted_view_violations(code):
 
 def primary_view_violations(code):
     out = []
-    if "store.layout.turns" not in code or "foldedItems: laidOut.plainItems" not in code:
+    if "store.layout.turns" not in code or "hostedItems: laidOut.items" not in code:
         out.append("TranscriptView does not draw its turns through the fold")
+    if "foldedItems" in code:
+        out.append("TranscriptView passes foldedItems, which no longer exists")
+    call = re.search(r"TurnCard\(.*?\n\s*readingRows:", code, re.S)
+    if not call or not re.search(r"readsSafe:\s*PairedMachineReads\.", call.group(0)):
+        out.append("TranscriptView does not pass `readsSafe:` from the PairedMachineReads rule")
     return out
 
 
@@ -79,20 +86,32 @@ def turn_card_violations(code):
         out.append("TurnCard does not draw an agent as one subagent row")
     if "ForEach(hostedItems" not in code:
         out.append("TurnCard's hosted path does not draw the layout's items")
-    folded = re.search(r"else if let items = foldedItems\s*\{", code)
-    if not folded:
-        out.append("TurnCard has no primary path for foldedItems")
+    if "foldedItems" in code:
+        out.append("TurnCard still has a foldedItems path")
+    hosted = re.search(r"private func hostedBlocks\(", code)
+    body = _brace_body(code, code.index("{", code.index("some View", hosted.end()))) if hosted else ""
+    if not hosted:
+        out.append("TurnCard has no hostedBlocks")
     else:
-        body = _brace_body(code, folded.end() - 1)
-        if "HostedToolRow" in body or "expandableBody" in body or "expandable: true" in body:
-            out.append("the primary path draws an expandable row")
-        if "expandable: false" not in body or "BlockView(block: block, canAnswer: canAnswer" not in body:
-            out.append("the primary path does not draw blocks as BlockView and agents as plain rows")
-    if "[HostedChatLayout.PlainItem]?" not in code:
-        out.append("foldedItems is not the plain item type")
+        for row in ("HostedToolRow(", "HostedSubagentRowView("):
+            at = body.find(row)
+            if at < 0 or not re.search(r"expandable:\s*readsSafe\b", _call_args(body, at + len(row) - 1)):
+                out.append("the hosted path does not pass `expandable: readsSafe` to " + row)
     if "this Mac" in code:
         out.append("a hard-coded host name")
     return out
+
+
+def _call_args(code, open_at):
+    depth = 0
+    for i in range(open_at, len(code)):
+        if code[i] == "(":
+            depth += 1
+        elif code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_at:i + 1]
+    return ""
 
 
 class HostedChatFoldPolicy(unittest.TestCase):
@@ -133,11 +152,24 @@ class HostedChatFoldPolicy(unittest.TestCase):
     def test_the_primary_path_bites_on_an_expandable_row(self):
         real = _read("TranscriptBlocks.swift")
         self.assertEqual(turn_card_violations(real), [])
-        bad = real.replace("expandable: false", "expandable: true", 1)
-        self.assertNotEqual(bad, real)
-        self.assertTrue(turn_card_violations(bad))
-        self.assertTrue(turn_card_violations(real.replace("[HostedChatLayout.PlainItem]?", "[HostedChatLayout.Item]?")))
-        self.assertTrue(turn_card_violations(real.replace("BlockView(block: block, canAnswer: canAnswer", "Text(", 1)))
+        for bad in (real.replace("expandable: readsSafe", "expandable: true", 1),
+                    real + "\nvar foldedItems: [HostedChatLayout.PlainItem]? = nil"):
+            self.assertNotEqual(bad, real)
+            self.assertTrue(turn_card_violations(bad))
+        # each of the two rows is checked on its own
+        once = real.replace("expandable: readsSafe", "expandable: true", 1)
+        self.assertEqual(len(turn_card_violations(once)), 1)
+        twice = once.replace("expandable: readsSafe", "expandable: true", 1)
+        self.assertEqual(len(turn_card_violations(twice)), 2)
+
+    def test_the_paired_view_bites_without_the_rule(self):
+        real = _read("TranscriptView.swift")
+        self.assertEqual(primary_view_violations(real), [])
+        for old, new in (("readsSafe: PairedMachineReads.", "readsSafe: true, x: PairedMachineReads."),
+                         ("hostedItems: laidOut.items", "hostedItems: []")):
+            bad = real.replace(old, new, 1)
+            self.assertNotEqual(bad, real)
+            self.assertTrue(primary_view_violations(bad), old)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,9 @@ Slice 3 (the iOS view) adds, over `iOS/Nostromo/Views/`:
 
 5. chat_view_violations: `HostedChatView.swift` has no composer, send, Stop or primary-client name,
    and passes `canAnswer: false` to every `TurnCard`.
-6. transcript_view_violations: `TranscriptView.swift` never passes `expandableTools`.
+6. (retired by one-focus-screen S1a) `TranscriptView.swift` used to never pass `expandableTools`. It now
+   draws the hosted layout; `test_ios_paired_chat_policy.py` pins that expansion and selection follow
+   `readsSafe` (decision 24) instead.
 7. focus_list_chat_violations: `FocusListView.swift` chooses the chat only behind one
    `egress == .personal` check inside the satellite branch, and still presents `HostedFocusSheet`.
 
@@ -421,23 +423,6 @@ def question_prompt_violations(source):
             if not re.search(r"canAnswer:\s*canAnswer\b", _call_text(code, m.end() - 1))]
 
 
-def transcript_view_violations(source):
-    """The primary's transcript draws tool calls as `BlockView` always has: a summary and a Result chip,
-    never an expandable row (the daemon applies no `chat_safe` on that path, so full input and output
-    must never be drawn). It may pass `foldedItems` only as the layout's PLAIN items (blocks and a
-    title-and-state agent row), never `items` (expandable rows), and never build a `HostedToolRow`."""
-    code = _strip_line_comments(source)
-    out = []
-    if "expandableTools" in code:
-        out.append("passes expandableTools")
-    if "HostedToolRow" in code or "hostedItems" in code:
-        out.append("draws an expandable hosted row")
-    for m in re.finditer(r"foldedItems:\s*([^\s,)]+)", code):
-        if m.group(1) != "laidOut.plainItems":
-            out.append("passes foldedItems that are not the layout's plain items: " + m.group(1))
-    return out
-
-
 def focus_list_chat_violations(source):
     code = _strip_line_comments(source)
     out = []
@@ -461,7 +446,6 @@ class ChatViewPolicyTests(unittest.TestCase):
         self.assertEqual(chat_view_violations(_read(CHAT_VIEW)), [])
         for name, path in ACT_VIEW_FILES.items():
             self.assertEqual(act_view_violations(name, _read(path)), [], name)
-        self.assertEqual(transcript_view_violations(_read(TRANSCRIPT_VIEW)), [])
         self.assertEqual(question_prompt_violations(_read(TRANSCRIPT_BLOCKS)), [])
         self.assertEqual(focus_list_chat_violations(_read(FOCUS_LIST)), [])
 
@@ -496,22 +480,6 @@ class ChatViewPolicyTests(unittest.TestCase):
 
     def test_chat_view_ignores_a_comment_naming_a_composer(self):
         self.assertEqual(chat_view_violations(_read(CHAT_VIEW) + "\n// no TextField here\n"), [])
-
-    def test_transcript_view_bites_on_expandable_tools(self):
-        real = _read(TRANSCRIPT_VIEW)
-        edited = real.replace("onAnswer: { store.send($0) }", 'onAnswer: { store.send($0) }, expandableTools: "h"')
-        self.assertNotEqual(edited, real)
-        self.assertTrue(transcript_view_violations(edited))
-
-    def test_transcript_view_bites_on_expandable_rows_under_the_fold_name(self):
-        # The first version of the fold fixup passed the expandable items as `foldedItems`.
-        real = _read(TRANSCRIPT_VIEW)
-        self.assertEqual(transcript_view_violations(real), [])
-        edited = real.replace("foldedItems: laidOut.plainItems", "foldedItems: laidOut.items")
-        self.assertNotEqual(edited, real)
-        self.assertTrue(transcript_view_violations(edited))
-        self.assertTrue(transcript_view_violations(real + "\nHostedToolRow(row: r, host: h)"))
-        self.assertTrue(transcript_view_violations(real + "\nTurnCard(turn: t, hostedItems: x)"))
 
     def test_focus_list_bites_when_the_chat_check_is_wrong(self):
         real = _read(FOCUS_LIST)

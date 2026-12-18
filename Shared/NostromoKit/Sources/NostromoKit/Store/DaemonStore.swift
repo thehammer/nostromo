@@ -1087,7 +1087,15 @@ public final class DaemonStore: ObservableObject {
             client.send(ClientSessionList())
 
         case .focusListResp(let list), .focusRegistryUpdated(let list):
+            let previousTags = Set(focuses.keys)
             focuses = Dictionary(list.map { ($0.tag, $0) }, uniquingKeysWith: { _, last in last })
+            // A focus that left the primary's list is not shown any more: drop what the phone holds
+            // for it and show the kept card; one that is listed again is asked for again.
+            for tag in previousTags.subtracting(focuses.keys) {
+                dropFocusContent(tag: tag)
+                transcriptStores[tag]?.focusLeftList()
+            }
+            for tag in focuses.keys { transcriptStores[tag]?.focusListed() }
             // Per-focus PR pin dies with its focus (W8, D3): a tag no longer
             // in the registry can never be shown on screen again, so its
             // entry must not linger in perriCurrentPr forever.
@@ -1504,8 +1512,22 @@ extension DaemonStore {
     public func transcriptStore(for tag: String) -> TranscriptStore {
         if let existing = transcriptStores[tag] { return existing }
         let created = TranscriptStore(client: client)
+        created.onHeld = { [weak self] tag in self?.dropFocusContent(tag: tag) }
         transcriptStores[tag] = created
         return created
+    }
+
+    /// The primary no longer shows `tag` (it refused the focus, or the focus left its list): forget
+    /// the layout, the panes' region state (selected files included), scroll keys (per-file diff keys
+    /// included), described-interface reports and activity held for it. Focuses, sessions, approval
+    /// counts and the hosted chat are not touched.
+    private func dropFocusContent(tag: String) {
+        focusLayouts[tag] = nil
+        focusRegionStates[tag] = nil
+        scrollKeys[tag] = nil
+        activityModels[tag] = nil
+        pendingActivitySnapshotRequests.remove(tag)
+        drawnReports = drawnReports.filter { $0.key.tag != tag }
     }
 
     /// The read-only chat of `tag` on satellite `host`. At most one is attached at a time: asking for
