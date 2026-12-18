@@ -91,6 +91,7 @@ final class DaemonStorePairedDropTests: XCTestCase {
 
     /// What the phone held for `tag` is gone and what it held for `kept` is not: activity, the pending
     /// snapshot request, the saved scroll key, and the drawn report (seen as what a reconnect re-sends).
+    /// Reconnects, which resets the store: call it last.
     private func assertDropped(_ tag: String, keptFor kept: String, store: DaemonStore,
                                transport: ChatFakeTransport, file: StaticString = #filePath, line: UInt = #line) async {
         XCTAssertNil(store.activityModels[tag], file: file, line: line)
@@ -125,12 +126,12 @@ final class DaemonStorePairedDropTests: XCTestCase {
 
         XCTAssertNil(store.focusLayouts[tag])
         XCTAssertNil(store.focusRegionStates[tag])
-        await assertDropped(tag, keptFor: other, store: store, transport: transport)
         XCTAssertTrue(transcript.turns.isEmpty)
         XCTAssertEqual(transcript.held, TranscriptHeld(kept: AttachKept(reason: .workItem, shareable: false)))
         XCTAssertNotNil(store.focusLayouts[other], "another focus's layout is untouched")
         XCTAssertNotNil(store.focusRegionStates[other])
         XCTAssertNotNil(store.focuses[tag], "the focus itself stays in the registry")
+        await assertDropped(tag, keptFor: other, store: store, transport: transport)
     }
 
     func testARefusalStampedWithASatelliteHostChangesNothing() async {
@@ -152,8 +153,8 @@ final class DaemonStorePairedDropTests: XCTestCase {
 
         XCTAssertNil(store.focusLayouts[tag])
         XCTAssertNil(store.focusRegionStates[tag])
-        await assertDropped(tag, keptFor: other, store: store, transport: transport)
         XCTAssertEqual(transcript.held, TranscriptHeld(kept: nil))
+        await assertDropped(tag, keptFor: other, store: store, transport: transport)
     }
 
     // MARK: - Leaving and returning to the list
@@ -166,9 +167,9 @@ final class DaemonStorePairedDropTests: XCTestCase {
 
         XCTAssertNil(store.focusLayouts[tag])
         XCTAssertNil(store.focusRegionStates[tag])
-        await assertDropped(tag, keptFor: other, store: store, transport: transport)
         XCTAssertEqual(transcript.held, TranscriptHeld(kept: nil))
         XCTAssertNotNil(store.focusLayouts[other])
+        await assertDropped(tag, keptFor: other, store: store, transport: transport)
     }
 
     func testAFocusThatComesBackIsAskedForAgainAndASnapshotClearsTheHold() async {
