@@ -335,6 +335,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::AuthoredPrMergeResult { .. }
         | ServerMsg::PerriQueueActResult { .. }
         | ServerMsg::PerriQueueHistoryResp { .. }
+        | ServerMsg::PerriHiddenSync { .. }
+        | ServerMsg::PerriHiddenWriteResult { .. }
+        | ServerMsg::PerriHiddenHistoryResp { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }

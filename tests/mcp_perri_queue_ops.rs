@@ -419,8 +419,10 @@ impl Rig {
                     } => {
                         let _ = reply.send(Ok(caches.manual.audit.history(&repo, number)));
                     }
+                    // A satellite's traffic: this loop is a primary's.
+                    Command::Sync { .. } | Command::MirrorLost => {}
                 }
-                commands.publish(caches.manual.store.entries());
+                commands.publish(&caches.manual.store);
             }
         });
 

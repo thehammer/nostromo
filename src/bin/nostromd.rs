@@ -1810,13 +1810,30 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
         // The manual states (defer, ignore, hold): their store and audit live
         // beside the queue revision, on this Mac's clock and zone. The Mac
         // app's verbs reach them through the handle.
-        let manual = nostromo::data::perri_curation::handle::ManualStates::load(
+        // Where they live depends on the uplink: a primary (or a daemon with
+        // none) keeps them, a personal satellite mirrors the primary's, and a
+        // work satellite has none (`docs/perri-queue.md`, "Several Macs").
+        let mode = nostromo::data::perri_curation::StoreMode::for_daemon(
+            match self.config.resolved_mode() {
+                nostromo::config::DaemonMode::Satellite => Some(
+                    self.config
+                        .uplink
+                        .as_ref()
+                        .map_or_else(nostromo::ipc::devices::Egress::default, |u| u.egress),
+                ),
+                nostromo::config::DaemonMode::Primary => None,
+            },
+        );
+        info!(mode = ?mode, "perri queue manual states");
+        let manual = nostromo::data::perri_curation::handle::ManualStates::for_mode(
+            mode,
             &self.state_root,
             Arc::new(nostromo::data::perri_curation::clock::SystemClock::new()),
         );
         let (queue_handle, queue_commands) =
-            nostromo::data::perri_curation::handle::HiddenStoreHandle::channel(
+            nostromo::data::perri_curation::handle::HiddenStoreHandle::channel_for(
                 &nostromo::push::local_host_label(self.config.host_name.as_deref()),
+                mode,
             );
         self.session_mgr
             .lock()

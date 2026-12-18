@@ -360,20 +360,40 @@ public struct PerriImportNotice: Decodable, Equatable {
     }
 }
 
+/// Whether the manual states this Mac applies are the primary's current set. Mirrors `MirrorState`.
+/// Absent on the wire means `live`. `stale` is a satellite that lost the primary (or has not heard from
+/// it yet): it applies no states, so every row is shown. A word this build does not know decodes to
+/// `.unknown`; a client words it as stale (the states may be out of date), never as the raw string.
+public enum PerriMirrorState: String, Codable, Equatable, CaseIterable {
+    case live
+    case stale
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = PerriMirrorState(rawValue: raw) ?? .unknown
+    }
+}
+
 /// The queue's counts and a revision that moves only when the curated result does. Mirrors `QueueCuration`.
 public struct PerriQueueCuration: Decodable, Equatable {
     public let revision: Int
     public let counts: QueueCounts
     public let importNotice: PerriImportNotice?
+    public let mirror: PerriMirrorState
 
-    public init(revision: Int, counts: QueueCounts, importNotice: PerriImportNotice? = nil) {
+    public init(
+        revision: Int, counts: QueueCounts, importNotice: PerriImportNotice? = nil,
+        mirror: PerriMirrorState = .live
+    ) {
         self.revision = revision
         self.counts = counts
         self.importNotice = importNotice
+        self.mirror = mirror
     }
 
     enum CodingKeys: String, CodingKey {
-        case revision, counts
+        case revision, counts, mirror
         case importNotice = "import_notice"
     }
 
@@ -382,6 +402,7 @@ public struct PerriQueueCuration: Decodable, Equatable {
         revision     = (try? c.decode(Int.self, forKey: .revision)) ?? 0
         counts       = (try? c.decode(QueueCounts.self, forKey: .counts)) ?? QueueCounts()
         importNotice = try? c.decode(PerriImportNotice.self, forKey: .importNotice)
+        mirror       = (try? c.decode(PerriMirrorState.self, forKey: .mirror)) ?? .live
     }
 }
 

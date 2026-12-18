@@ -712,6 +712,13 @@ pub(super) struct LocalDispatch {
 }
 
 impl LocalDispatch {
+    /// The Perri queue's manual-state handle, when the queue runs here.
+    pub(super) fn perri_queue_handle(
+        &self,
+    ) -> Option<crate::data::perri_curation::handle::HiddenStoreHandle> {
+        self.session_mgr.lock().unwrap().perri_queue_handle()
+    }
+
     /// Register `conn_key` as a network client whose targeted frames (and
     /// session fan-out) go to `tx`. A network client never closes a session's
     /// merge gate (it is attached through `attach_network`).
@@ -1756,6 +1763,11 @@ where
     // what the `Hello` claimed), and told its level and where it may pair from:
     // targeted to this connection, never broadcast.
     let mut uplink: Option<(String, u64)> = None;
+    // The record's name and egress of this satellite (never what its `Hello`
+    // claimed), and, for a personal one, its stream of the primary's manual
+    // states.
+    let mut sat_ident: Option<(String, crate::ipc::devices::Egress)> = None;
+    let mut hidden_feed: Option<crate::ipc::hidden_sync::HiddenSyncFeed> = None;
     let mut sat_level = None;
     // Subscribed before `full_hosts` is read, so a change between the read and
     // the first `changed()` is not missed.
@@ -1792,6 +1804,10 @@ where
             }
             // A personal satellite is told who holds Act (a work one never is).
             h.host_connected(&info.name);
+            sat_ident = Some((info.name.clone(), info.egress));
+            if info.egress == crate::ipc::devices::Egress::Personal {
+                hidden_feed = Some(crate::ipc::hidden_sync::HiddenSyncFeed::new());
+            }
             uplink = Some((info.name, conn_id));
             let pair_from = h.registry().full_hosts();
             let _ = targeted_tx.send(ServerMsg::DeviceAdminLevel {
@@ -2379,6 +2395,13 @@ where
                 // this targeted queue is the one place it is written, and only to
                 // a paired device (the router put it here after its own Act
                 // checks: a card reaches no other connection's queue).
+                // The down path's own check: a manual state is written to a
+                // personal satellite's uplink and to no other connection.
+                let down_egress = sat_ident.as_ref().map(|(_, e)| *e);
+                if !crate::ipc::hidden_sync::down_allowed(down_egress, &msg) {
+                    warn!(code = "not_on_this_mac", "perri hidden sync withheld");
+                    continue;
+                }
                 let Some(msg) = targeted_outbound(trust, msg, &sensitive) else {
                     continue;
                 };
@@ -2394,6 +2417,26 @@ where
                 if write_outbound(&mut writer, &bytes, &conn_key).await.is_err() {
                     break Ok(());
                 }
+            }
+
+            // A personal satellite is sent the primary's manual states: on
+            // admission, then after a change, at most twice a second.
+            sync = async {
+                match hidden_feed.as_mut() {
+                    Some(feed) => {
+                        feed.next(|| {
+                            session_mgr
+                                .lock()
+                                .unwrap()
+                                .perri_queue_handle()
+                                .and_then(|h| h.subscribe_sync())
+                        })
+                        .await
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                let _ = targeted_tx.send(sync);
             }
 
             // The auto-start state changed (operator app only).
@@ -2459,6 +2502,23 @@ where
                         // refused here, before any other gate and never routed.
                         if matches!(trust, PeerTrust::Satellite { .. }) && !satellite_allowed(&msg) {
                             refuse_over_network(&msg, &targeted_tx);
+                            continue;
+                        }
+                        // A personal satellite's manual-state write or read:
+                        // answered by the queue handle this primary keeps.
+                        if matches!(trust, PeerTrust::Satellite { .. })
+                            && matches!(
+                                msg,
+                                ClientMsg::PerriHiddenWrite { .. }
+                                    | ClientMsg::PerriHiddenHistory { .. }
+                            )
+                        {
+                            serve_hidden_from_satellite(
+                                msg,
+                                sat_ident.as_ref(),
+                                &session_mgr,
+                                &targeted_tx,
+                            );
                             continue;
                         }
                         // A later `Subscribe` replaces the topic list: a client
@@ -5197,6 +5257,14 @@ fn handle_client_msg(
             let _ = targeted_tx.send(perri_queue_refusal(&msg, "not_permitted"));
         }
 
+        // A satellite's forwarded write is answered where the uplink's record
+        // is known (the connection loop); from any other peer, here, it is
+        // refused.
+        msg @ (ClientMsg::PerriHiddenWrite { .. } | ClientMsg::PerriHiddenHistory { .. }) => {
+            warn!(code = "not_permitted", "perri hidden verb refused");
+            let _ = targeted_tx.send(hidden_refusal(&msg, "not_permitted"));
+        }
+
         ClientMsg::PerriQueueAct {
             request_id,
             op,
@@ -7525,8 +7593,167 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
         ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. } => {
             perri_queue_refusal(msg, &refusal.code)
         }
+        ClientMsg::PerriHiddenWrite { .. } | ClientMsg::PerriHiddenHistory { .. } => {
+            hidden_refusal(msg, &refusal.code)
+        }
         _ => ServerMsg::Error {
             message: format!("{}: {}", refusal.code, refusal.message),
+        },
+    }
+}
+
+/// A personal satellite's `PerriHiddenWrite` or `PerriHiddenHistory`: judged
+/// here against the record of the uplink it came on, then handed to the
+/// queue handle exactly as the Mac's own verbs are.  Every argument is
+/// checked again; the actor is recorded with `via` set to the satellite's
+/// name from its record (a `via` in the frame is ignored).  Logs closed words
+/// only.
+fn serve_hidden_from_satellite(
+    msg: ClientMsg,
+    sat: Option<&(String, crate::ipc::devices::Egress)>,
+    session_mgr: &Arc<Mutex<SessionManager>>,
+    targeted_tx: &mpsc::UnboundedSender<ServerMsg>,
+) {
+    use crate::data::perri_curation::{handle::QueueOpError, SetBy, SetByKind};
+    use crate::ipc::devices::Egress;
+    // Only a satellite's own uplink record may write; a work satellite keeps
+    // no states and is told so.
+    let refuse = |code: &str| {
+        warn!(code, "perri hidden verb refused");
+        let _ = targeted_tx.send(hidden_refusal(&msg, code));
+    };
+    let Some((host, egress)) = sat else {
+        return refuse("not_permitted");
+    };
+    if *egress != Egress::Personal {
+        return refuse(QueueOpError::NotOnThisMac.code());
+    }
+    let handle = session_mgr.lock().unwrap().perri_queue_handle();
+    let tx = targeted_tx.clone();
+    match msg {
+        ClientMsg::PerriHiddenWrite {
+            request_id,
+            op,
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+            until_head_changes,
+            actor,
+        } => {
+            let host = host.clone();
+            let op = perri_queue_op(
+                op,
+                repo,
+                number,
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                until_head_changes,
+            );
+            tokio::spawn(async move {
+                let result = match (handle, op) {
+                    (_, Err(e)) => Err(e),
+                    (None, Ok(_)) => Err(QueueOpError::PerriOff),
+                    (Some(h), Ok(op)) => {
+                        // The satellite says who; the primary says where it
+                        // came through.
+                        if !matches!(
+                            actor.kind,
+                            SetByKind::Operator | SetByKind::Perri | SetByKind::Import
+                        ) {
+                            Err(QueueOpError::InvalidArgs("actor"))
+                        } else {
+                            let by = SetBy {
+                                kind: actor.kind,
+                                label: clean_label(&actor.label),
+                                via: None,
+                            }
+                            .via(&host);
+                            h.apply(op, by).await
+                        }
+                    }
+                };
+                let reply = match result {
+                    Ok(applied) => ServerMsg::PerriHiddenWriteResult {
+                        request_id,
+                        outcome: "ok".to_owned(),
+                        revision: applied.revision,
+                        group: Some(applied.row_group),
+                    },
+                    Err(e) => ServerMsg::PerriHiddenWriteResult {
+                        request_id,
+                        outcome: e.code().to_owned(),
+                        revision: None,
+                        group: None,
+                    },
+                };
+                if let ServerMsg::PerriHiddenWriteResult { outcome, .. } = &reply {
+                    debug!(outcome = outcome.as_str(), "perri hidden write answered");
+                }
+                let _ = tx.send(reply);
+            });
+        }
+        ClientMsg::PerriHiddenHistory {
+            request_id,
+            repo,
+            number,
+        } => {
+            tokio::spawn(async move {
+                let result = match handle {
+                    None => Err(QueueOpError::PerriOff),
+                    Some(h) => h.history(&repo, number).await,
+                };
+                let reply = match result {
+                    Ok(entries) => ServerMsg::PerriHiddenHistoryResp {
+                        request_id,
+                        entries,
+                        outcome: "ok".to_owned(),
+                    },
+                    Err(e) => ServerMsg::PerriHiddenHistoryResp {
+                        request_id,
+                        entries: Vec::new(),
+                        outcome: e.code().to_owned(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// An actor's label as the primary records it: one line, no characters a
+/// person cannot see, at most 64 scalars.
+fn clean_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_control() && !crate::approvals::device::is_hidden_char(*c))
+        .take(64)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// The refusal frame for a satellite's manual-state verb: a code, nothing else.
+fn hidden_refusal(msg: &ClientMsg, code: &str) -> ServerMsg {
+    match msg {
+        ClientMsg::PerriHiddenHistory { request_id, .. } => ServerMsg::PerriHiddenHistoryResp {
+            request_id: request_id.clone(),
+            entries: Vec::new(),
+            outcome: code.to_owned(),
+        },
+        ClientMsg::PerriHiddenWrite { request_id, .. } => ServerMsg::PerriHiddenWriteResult {
+            request_id: request_id.clone(),
+            outcome: code.to_owned(),
+            revision: None,
+            group: None,
+        },
+        _ => ServerMsg::Error {
+            message: code.to_owned(),
         },
     }
 }
@@ -7631,7 +7858,7 @@ fn perri_queue_act_result(
         Ok(applied) => ServerMsg::PerriQueueActResult {
             request_id,
             outcome: "ok".to_owned(),
-            revision: Some(applied.revision),
+            revision: applied.revision,
             group: Some(applied.row_group),
         },
         Err(e) => ServerMsg::PerriQueueActResult {

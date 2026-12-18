@@ -941,7 +941,7 @@ async fn the_same_op_twice_changes_nothing_the_second_time() {
     assert!(!second.changed);
     assert_eq!(second.revision, first.revision, "the queue did not change");
     assert_eq!(second.row_group, Held);
-    assert_eq!(r.revision(), first.revision);
+    assert_eq!(Some(r.revision()), first.revision);
     assert_eq!(h.history(B).len(), 1, "no second entry");
 
     // The same goes for defers and ignores.
@@ -1110,6 +1110,8 @@ async fn the_import_makes_live_ignores_of_current_lines_and_audits_the_rest() {
             skipped: 3,
             malformed: 2,
             over_limit: 0,
+            waiting: false,
+            retry: None,
         }
     );
 
@@ -1529,7 +1531,9 @@ async fn the_handle_answers_through_the_run_loop_and_says_perri_off_without_one(
                     .map(|(applied, _)| applied);
                 let _ = reply.send(answer);
             }
-            Command::History { .. } => panic!("an apply was sent"),
+            Command::History { .. } | Command::Sync { .. } | Command::MirrorLost => {
+                panic!("an apply was sent")
+            }
         }
     };
     let (applied, ()) = tokio::join!(apply, history);
@@ -1621,9 +1625,9 @@ async fn an_op_changes_the_revision_and_a_poll_that_changes_nothing_does_not() {
     let mut h = Harness::new().await;
     let before = h.poll().await.revision();
     let (applied, _) = h.ok(hold(B, "parked"));
-    assert!(applied.revision > before);
+    assert!(applied.revision.unwrap() > before);
     let after = h.poll().await.revision();
-    assert_eq!(after, applied.revision);
+    assert_eq!(Some(after), applied.revision);
 }
 
 // ── a state whose PR left the ledger but is still open ───────────────────────

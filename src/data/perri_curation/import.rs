@@ -20,6 +20,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::audit::{AuditCause, AuditEntry, AuditEvent};
+use super::handle::{QueueOp, QueueOpError, ReplicaLink};
 use super::store::HiddenEntry;
 use super::{validate, ManualState, SetBy};
 use crate::approvals::device::is_hidden_char;
@@ -48,6 +49,12 @@ pub struct ImportOutcome {
     pub skipped: u32,
     pub malformed: u32,
     pub over_limit: u32,
+    /// A replica could not start yet (the primary's set has not arrived):
+    /// ask again at the next fetch.
+    pub waiting: bool,
+    /// A replica import stopped with no marker because the primary gave no
+    /// definitive answer for a line (its closed code): the next start retries.
+    pub retry: Option<&'static str>,
 }
 
 #[derive(Deserialize)]
@@ -95,21 +102,13 @@ pub async fn run(
         return ImportOutcome::default();
     }
 
+    let (lines, malformed, over_limit) = parse_lines(&text);
     let mut out = ImportOutcome {
         ran: true,
+        malformed,
+        over_limit,
         ..Default::default()
     };
-    let mut lines = Vec::new();
-    for (i, raw) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
-        if i >= MAX_LINES {
-            out.over_limit += 1;
-            continue;
-        }
-        match parse(raw) {
-            Some(line) => lines.push(line),
-            None => out.malformed += 1,
-        }
-    }
 
     for (repo, number, head, reason) in lines {
         let now = caches.manual.clock.now();
@@ -198,6 +197,137 @@ pub async fn run(
         "perri ignore file imported"
     );
     out
+}
+
+/// `(repo, number, head, reason)` of one line to import.
+type ImportLine = (String, u64, String, String);
+
+/// The lines worth importing, the count that did not parse, and the count past
+/// the limit.
+fn parse_lines(text: &str) -> (Vec<ImportLine>, u32, u32) {
+    let (mut malformed, mut over_limit) = (0, 0);
+    let mut lines = Vec::new();
+    for (i, raw) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if i >= MAX_LINES {
+            over_limit += 1;
+            continue;
+        }
+        match parse(raw) {
+            Some(line) => lines.push(line),
+            None => malformed += 1,
+        }
+    }
+    (lines, malformed, over_limit)
+}
+
+/// [`run`] on a personal satellite: the lines go **through the primary**, which
+/// keeps the states, as ignores set by the import.  The marker is set only
+/// after the primary has given a definitive answer for every line it was asked
+/// about: accepted, already set, or refused for good (invalid input, a closed
+/// PR).  When it gave none (unreachable, `perri_off`, `not_saved`, a code this
+/// build does not know, or `not_found`, because it may not have fetched that PR
+/// yet) nothing is marked and the next start tries again.  Nothing is written
+/// here but the marker, and the file itself is never touched.
+pub async fn run_replica(
+    client: &GithubClient,
+    me: &str,
+    caches: &mut QueueCaches,
+    perri_state_dir: &Path,
+    link: &ReplicaLink,
+) -> ImportOutcome {
+    if caches.manual.store.import_done().is_some() {
+        return ImportOutcome::default();
+    }
+    let Some(text) = read_capped(&perri_state_dir.join(IGNORE_FILE)) else {
+        return ImportOutcome::default();
+    };
+    // The primary's set decides what is already there: until it has arrived,
+    // an import could overwrite a state the operator set.
+    if !caches.manual.store.mirror_received() {
+        return ImportOutcome {
+            waiting: true,
+            ..Default::default()
+        };
+    }
+    let (lines, malformed, over_limit) = parse_lines(&text);
+    let mut out = ImportOutcome {
+        malformed,
+        over_limit,
+        ..Default::default()
+    };
+    for (repo, number, head, reason) in lines {
+        if caches.manual.store.get(&repo, number).is_some() {
+            out.skipped += 1;
+            continue;
+        }
+        let open_head = match ledger_head(caches, &repo, number) {
+            Some(h) => Some(h),
+            None => match probe_pr(client, &repo, number, me).await {
+                ProbeResult::Open(p) => Some(p.head_sha),
+                ProbeResult::Terminal { .. } | ProbeResult::Failed(_) => None,
+            },
+        };
+        let same = |full: &str| full == head || (head.len() >= 7 && full.starts_with(&head));
+        if !open_head.as_deref().is_some_and(same) {
+            out.skipped += 1;
+            continue;
+        }
+        let op = QueueOp::Ignore {
+            repo,
+            number,
+            reason,
+            until: None,
+            until_head_changes: Some(true),
+        };
+        match link.write(op, SetBy::import()).await {
+            Ok(_) => out.imported += 1,
+            // Not a definitive answer about this line (the primary did not
+            // answer, is not running the queue, could not save, has not
+            // fetched the PR yet, or spoke a code this build does not know):
+            // no marker, the file untouched, ask again at the next start.
+            Err(
+                e @ (QueueOpError::PrimaryUnreachable
+                | QueueOpError::PerriOff
+                | QueueOpError::NotSaved
+                | QueueOpError::NotFound),
+            ) => return retry_later(out, e.code()),
+            Err(e) if e.is_unknown_code() => return retry_later(out, "unknown_code"),
+            // Refused for good: invalid input, a head that could not be read.
+            Err(_) => out.skipped += 1,
+        }
+    }
+    out.ran = true;
+    if !caches
+        .manual
+        .store
+        .mark_import_done(caches.manual.clock.now(), out.imported)
+    {
+        tracing::warn!(
+            outcome = "marker_not_saved",
+            "perri ignore file import marker could not be saved"
+        );
+    }
+    tracing::info!(
+        imported = out.imported,
+        skipped = out.skipped,
+        malformed = out.malformed,
+        over_limit = out.over_limit,
+        "perri ignore file sent to the primary"
+    );
+    out
+}
+
+/// Stop a replica import with no marker, so the next start tries again.
+fn retry_later(out: ImportOutcome, code: &'static str) -> ImportOutcome {
+    tracing::warn!(
+        outcome = code,
+        "perri ignore file not fully imported: no definitive answer from the primary, will retry at the next start"
+    );
+    ImportOutcome {
+        imported: out.imported,
+        retry: Some(code),
+        ..Default::default()
+    }
 }
 
 /// The file's first [`MAX_BYTES`], read-only; `None` when it is missing, a

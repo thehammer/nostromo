@@ -518,6 +518,9 @@ pub fn redact_for_uplink_metadata(
                 revision: c.revision.min(MAX_COUNT),
                 counts: cap_counts(c.counts),
                 import_notice: None,
+                // A closed word: kept.
+                store: c.store,
+                mirror: c.mirror,
             }),
         }),
         ServerMsg::SessionState { tag, state, host } => Some(ServerMsg::SessionState {
@@ -770,6 +773,11 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrMergeResult { .. }
         | ServerMsg::PerriQueueActResult { .. }
         | ServerMsg::PerriQueueHistoryResp { .. }
+        // The primary's manual states go down to a personal satellite only
+        // and never up from any: nothing about them leaves a work host.
+        | ServerMsg::PerriHiddenSync { .. }
+        | ServerMsg::PerriHiddenWriteResult { .. }
+        | ServerMsg::PerriHiddenHistoryResp { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
@@ -863,6 +871,7 @@ fn metadata_queue_item(
                 set_by: crate::data::perri_curation::SetBy {
                     kind: h.set_by.kind,
                     label: String::new(),
+                    via: None,
                 },
                 ..Default::default()
             }),

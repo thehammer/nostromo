@@ -75,6 +75,10 @@ pub struct ImportDone {
 struct StoreFile {
     #[serde(default)]
     entries: Vec<HiddenEntry>,
+    /// Moves up by one on every change to `entries`, so a replica (and the
+    /// queue's revision) can tell "same set" from "changed".
+    #[serde(default)]
+    store_revision: u64,
     /// Where an earlier build of this slice kept the marker.  Moved to the
     /// marker file at load; written back here only while that move has not
     /// landed, so a save of the holds file never loses it.
@@ -110,6 +114,8 @@ pub struct HiddenStore {
     file: StoreFile,
     import_done: Option<ImportDone>,
     unreadable: bool,
+    /// A replica has been sent the primary's set at least once.
+    mirror_received: bool,
 }
 
 impl HiddenStore {
@@ -158,11 +164,64 @@ impl HiddenStore {
             file,
             import_done,
             unreadable,
+            mirror_received: false,
         }
     }
 
     pub fn in_memory() -> Self {
         HiddenStore::default()
+    }
+
+    /// A replica's store: the states live on the primary, so the holds file is
+    /// neither read nor written, but the import marker (whether this Mac sent
+    /// Perri's ignore file up) is kept here.
+    pub fn mirror(state_root: &Path) -> Self {
+        let marker_path = state_root.join(IMPORT_MARKER_FILE);
+        let import_done = match read_json::<ImportDone>(&marker_path, "perri queue import marker") {
+            Read::Missing => None,
+            Read::Parsed(done) => Some(done),
+            // A marker that cannot be read still says the import ran.
+            Read::Unreadable => Some(ImportDone {
+                at: DateTime::UNIX_EPOCH,
+                imported: 0,
+            }),
+        };
+        HiddenStore {
+            marker_path: Some(marker_path),
+            import_done,
+            ..HiddenStore::default()
+        }
+    }
+
+    /// The set the primary last sent, in memory only.
+    pub fn replace_mirror(&mut self, entries: Vec<HiddenEntry>, store_revision: u64) {
+        self.file.entries = entries;
+        self.file.store_revision = store_revision;
+        self.mirror_received = true;
+    }
+
+    /// The uplink has been down too long to trust the copy: forget it, so no
+    /// row stays hidden on states that may be out of date.  The next set from
+    /// the primary replaces it.
+    pub fn drop_mirror(&mut self) {
+        self.file.entries.clear();
+        self.file.store_revision = 0;
+        self.mirror_received = false;
+    }
+
+    /// Has the primary's set arrived (a replica only)?
+    pub fn mirror_received(&self) -> bool {
+        self.mirror_received
+    }
+
+    /// The change counter (see [`StoreFile`]).
+    pub fn store_revision(&self) -> u64 {
+        self.file.store_revision
+    }
+
+    /// Put the counter back (a write that did not hold is rolled back).
+    pub fn set_store_revision(&mut self, store_revision: u64) {
+        self.file.store_revision = store_revision;
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -187,6 +246,7 @@ impl HiddenStore {
     /// whether the save landed.
     pub fn put(&mut self, entry: HiddenEntry) -> PutOutcome {
         let replaced = self.take(&entry.repo, entry.number);
+        self.file.store_revision += 1;
         self.file.entries.push(entry);
         let mut retired = Vec::new();
         while self.file.entries.len() > MAX_ENTRIES {
@@ -211,6 +271,7 @@ impl HiddenStore {
     /// Drop the PR's entry.  Saved before it returns.
     pub fn remove(&mut self, repo: &str, number: u64) -> Option<Removed> {
         let entry = self.take(repo, number)?;
+        self.file.store_revision += 1;
         let saved = self.save();
         Some(Removed { entry, saved })
     }
@@ -234,6 +295,7 @@ impl HiddenStore {
             return;
         };
         e.head_sha = head.to_owned();
+        self.file.store_revision += 1;
         self.save();
     }
 

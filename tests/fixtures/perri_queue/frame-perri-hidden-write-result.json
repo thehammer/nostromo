@@ -1,0 +1,7 @@
+{
+  "type": "perri_hidden_write_result",
+  "request_id": "h1",
+  "outcome": "ok",
+  "revision": 9,
+  "group": "deferred"
+}

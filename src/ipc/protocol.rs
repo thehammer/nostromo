@@ -2190,6 +2190,12 @@ pub enum DeviceApprovalsError {
     Unknown,
 }
 
+/// One manual state, as `ServerMsg::PerriHiddenSync` carries it.
+pub type HiddenEntryWire = crate::data::perri_curation::store::HiddenEntry;
+
+/// The most entries one `PerriHiddenSync` carries.
+pub const MAX_HIDDEN_SYNC_ENTRIES: usize = 500;
+
 /// The manual-state verbs of `ClientMsg::PerriQueueAct`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3389,6 +3395,36 @@ pub enum ClientMsg {
     /// A PR's manual-state history, newest first, at most 50. Answered with
     /// `ServerMsg::PerriQueueHistoryResp`. Verified app only.
     PerriQueueHistory {
+        request_id: String,
+        repo: String,
+        number: u64,
+    },
+    /// A personal satellite's manual-state write, forwarded to the primary
+    /// that keeps the states (`docs/perri-queue.md`, "Several Macs"). Answered
+    /// with `ServerMsg::PerriHiddenWriteResult`. Satellite uplink only; the
+    /// primary re-validates every argument, and records `actor` with `via`
+    /// set to the satellite's own name. A work satellite is refused
+    /// (`not_on_this_mac`).
+    PerriHiddenWrite {
+        request_id: String,
+        op: PerriQueueVerb,
+        repo: String,
+        number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resurface_on_new_head: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until_head_changes: Option<bool>,
+        actor: crate::data::perri_curation::SetBy,
+    },
+    /// A personal satellite's read of a PR's manual-state history from the
+    /// primary. Answered with `ServerMsg::PerriHiddenHistoryResp`.
+    PerriHiddenHistory {
         request_id: String,
         repo: String,
         number: u64,
@@ -5462,6 +5498,33 @@ pub enum ServerMsg {
     /// Targeted answer to `PerriQueueHistory`: the entries, newest first.
     /// `outcome` is `ok` or a refusal code (then `entries` is empty).
     PerriQueueHistoryResp {
+        request_id: String,
+        entries: Vec<crate::data::perri_curation::audit::AuditEntry>,
+        #[serde(default = "ok_outcome")]
+        outcome: String,
+    },
+    /// Primary to a **personal** satellite, on its uplink only: every manual
+    /// state the primary keeps (at most 500), whenever one changes (at most
+    /// one frame per 500 ms) and on admission. Never sent to a work
+    /// satellite. A satellite accepts it from its own uplink and from no
+    /// other peer.
+    PerriHiddenSync {
+        store_revision: u64,
+        entries: Vec<HiddenEntryWire>,
+    },
+    /// Primary to satellite: the answer to `PerriHiddenWrite`: `ok` or a code.
+    /// On `ok`, the primary's queue revision after the write and the group the
+    /// row now shows in.
+    PerriHiddenWriteResult {
+        request_id: String,
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<crate::data::perri_curation::QueueGroup>,
+    },
+    /// Primary to satellite: the answer to `PerriHiddenHistory`.
+    PerriHiddenHistoryResp {
         request_id: String,
         entries: Vec<crate::data::perri_curation::audit::AuditEntry>,
         #[serde(default = "ok_outcome")]
@@ -7736,6 +7799,8 @@ mod tests {
                     ..Default::default()
                 },
                 import_notice: None,
+                store: Default::default(),
+                mirror: Default::default(),
             }),
         });
     }

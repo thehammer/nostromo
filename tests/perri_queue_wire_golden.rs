@@ -13,9 +13,10 @@
 use std::path::PathBuf;
 
 use nostromo::data::perri_curation::audit::{AuditCause, AuditEntry, AuditEvent};
+use nostromo::data::perri_curation::store::HiddenEntry;
 use nostromo::data::perri_curation::{
     AlsoReviewed, DependabotFacts, Ecosystem, ImportNotice, ManualState, MyVerdict, QueueCounts,
-    QueueCuration, QueueGroup, QueueReason, Resurface, SetBy, UpdateType,
+    QueueCuration, QueueGroup, QueueReason, Resurface, SetBy, StoreMode, UpdateType,
 };
 use nostromo::data::perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot};
 use nostromo::ipc::perri_state::build_perri_state;
@@ -115,6 +116,8 @@ fn snapshot() -> PrQueueSnapshot {
                 imported: 3,
                 at: "2026-12-15T08:30:00Z".parse().unwrap(),
             }),
+            store: Default::default(),
+            mirror: Default::default(),
         }),
         unlisted: Vec::new(),
     }
@@ -563,4 +566,276 @@ fn the_manual_state_words_are_snake_case_on_the_wire() {
         serde_json::from_str::<ManualState>("\"brand_new\"").unwrap(),
         ManualState::Unknown
     );
+}
+
+// ── Several Macs: the satellite's forwarded writes and the primary's states ──
+
+fn hidden_write() -> ClientMsg {
+    ClientMsg::PerriHiddenWrite {
+        request_id: "h1".into(),
+        op: PerriQueueVerb::Defer,
+        repo: "example-org/app".into(),
+        number: 102,
+        reason: Some("waiting on the schema review".into()),
+        deferred_to: Some("dave".into()),
+        until: Some("2026-12-22".into()),
+        resurface_on_new_head: Some(true),
+        until_head_changes: None,
+        actor: SetBy::operator("example-satellite"),
+    }
+}
+
+fn hidden_history() -> ClientMsg {
+    ClientMsg::PerriHiddenHistory {
+        request_id: "h2".into(),
+        repo: "example-org/app".into(),
+        number: 102,
+    }
+}
+
+fn hidden_entry(number: u64, state: ManualState, by: SetBy) -> HiddenEntry {
+    HiddenEntry {
+        repo: "example-org/app".into(),
+        number,
+        state,
+        reason: "waiting on the schema review".into(),
+        deferred_to: (state == ManualState::Deferred).then(|| "dave".to_owned()),
+        set_by: by,
+        set_at: "2026-12-15T08:00:00Z".parse().unwrap(),
+        head_sha: format!("sha-{number}"),
+        until: Some("2026-12-22T08:00:00Z".parse().unwrap()),
+        resurface_on_new_head: true,
+        target_version: None,
+    }
+}
+
+fn hidden_sync() -> ServerMsg {
+    ServerMsg::PerriHiddenSync {
+        store_revision: 12,
+        entries: vec![
+            hidden_entry(102, ManualState::Deferred, SetBy::operator("test-mac")),
+            hidden_entry(
+                121,
+                ManualState::Held,
+                SetBy::perri("focus-7").via("example-satellite"),
+            ),
+        ],
+    }
+}
+
+fn hidden_write_result() -> ServerMsg {
+    ServerMsg::PerriHiddenWriteResult {
+        request_id: "h1".into(),
+        outcome: "ok".into(),
+        revision: Some(9),
+        group: Some(QueueGroup::Deferred),
+    }
+}
+
+fn hidden_history_resp() -> ServerMsg {
+    let entry = AuditEntry {
+        ts: "2026-12-15T08:00:00Z".parse().unwrap(),
+        repo: "example-org/app".into(),
+        number: 102,
+        event: AuditEvent::Set,
+        state: Some(ManualState::Deferred),
+        reason_code: Some("deferred".into()),
+        reason: Some("waiting on the schema review".into()),
+        deferred_to: Some("dave".into()),
+        set_by: Some(SetBy::operator("test-mac").via("example-satellite")),
+        head_sha: Some("sha-102".into()),
+        resurface_on: vec![Resurface::NewHead, Resurface::Until],
+        cause: None,
+        count: None,
+    };
+    ServerMsg::PerriHiddenHistoryResp {
+        request_id: "h2".into(),
+        entries: vec![entry],
+        outcome: "ok".into(),
+    }
+}
+
+/// The curated frame of a personal satellite: the same rows, `store` replica.
+fn replica_frame() -> ServerMsg {
+    let mut snap = snapshot();
+    snap.curation = snap.curation.map(|c| QueueCuration {
+        store: StoreMode::Replica,
+        ..c
+    });
+    build_perri_state("f-00000000", Some(&snap), None, None)
+}
+
+#[test]
+fn the_several_macs_messages_match_their_committed_golden_files_byte_for_byte() {
+    golden("frame-perri-hidden-write.json", &hidden_write());
+    golden("frame-perri-hidden-history.json", &hidden_history());
+    golden("frame-perri-hidden-sync.json", &hidden_sync());
+    golden(
+        "frame-perri-hidden-write-result.json",
+        &hidden_write_result(),
+    );
+    golden(
+        "frame-perri-hidden-history-resp.json",
+        &hidden_history_resp(),
+    );
+    golden("frame-perri-state-curated-replica.json", &replica_frame());
+}
+
+#[test]
+fn the_golden_several_macs_messages_decode_and_reencode_identically() {
+    let read = |name: &str| std::fs::read_to_string(fixture_path(name)).unwrap();
+    let again = |v: &dyn erased::Ser| v.pretty();
+
+    let text = read("frame-perri-hidden-write.json");
+    let msg: ClientMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ClientMsg::PerriHiddenWrite {
+            op, number, actor, ..
+        } => {
+            assert_eq!((*op, *number), (PerriQueueVerb::Defer, 102));
+            assert_eq!(*actor, SetBy::operator("example-satellite"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-hidden-history.json");
+    let msg: ClientMsg = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        msg,
+        ClientMsg::PerriHiddenHistory { number: 102, .. }
+    ));
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-hidden-sync.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ServerMsg::PerriHiddenSync {
+            store_revision,
+            entries,
+        } => {
+            assert_eq!(*store_revision, 12);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].set_by.via, None);
+            assert_eq!(entries[1].set_by.via.as_deref(), Some("example-satellite"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-hidden-write-result.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMsg::PerriHiddenWriteResult {
+            revision: Some(9),
+            group: Some(QueueGroup::Deferred),
+            ..
+        }
+    ));
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-hidden-history-resp.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ServerMsg::PerriHiddenHistoryResp {
+            entries, outcome, ..
+        } => {
+            assert_eq!(outcome, "ok");
+            assert_eq!(
+                entries[0].set_by.as_ref().unwrap().via.as_deref(),
+                Some("example-satellite")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(again(&msg), text);
+
+    let text = read("frame-perri-state-curated-replica.json");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ServerMsg::PerriState { curation, .. } => {
+            assert_eq!(curation.unwrap().store, StoreMode::Replica);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(again(&msg), text);
+}
+
+#[test]
+fn a_write_result_refusal_carries_a_code_and_no_revision_or_group() {
+    let msg = ServerMsg::PerriHiddenWriteResult {
+        request_id: "h1".into(),
+        outcome: "primary_unreachable".into(),
+        revision: None,
+        group: None,
+    };
+    let v = serde_json::to_value(&msg).unwrap();
+    assert_eq!(v["outcome"], "primary_unreachable");
+    assert!(v.get("revision").is_none() && v.get("group").is_none());
+}
+
+#[test]
+fn an_older_history_answer_without_an_outcome_reads_as_ok() {
+    let text = r#"{"type":"perri_hidden_history_resp","request_id":"h2","entries":[]}"#;
+    match serde_json::from_str::<ServerMsg>(text).unwrap() {
+        ServerMsg::PerriHiddenHistoryResp { outcome, .. } => assert_eq!(outcome, "ok"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_frame_from_a_home_mac_omits_the_store_word_and_the_others_carry_it() {
+    // The default stays off the wire, so every frame an older Mac decodes is
+    // unchanged; the committed curated golden carries no `store` key.
+    let home = serde_json::to_value(snapshot().curation.unwrap()).unwrap();
+    assert!(home.get("store").is_none(), "{home}");
+    let committed = std::fs::read_to_string(fixture_path(FRAME)).unwrap();
+    assert!(!committed.contains("\"store\""));
+
+    for (mode, word) in [(StoreMode::Replica, "replica"), (StoreMode::Off, "off")] {
+        let c = QueueCuration {
+            store: mode,
+            ..snapshot().curation.unwrap()
+        };
+        assert_eq!(serde_json::to_value(c).unwrap()["store"], word);
+    }
+    assert_eq!(
+        serde_json::from_str::<StoreMode>("\"brand_new\"").unwrap(),
+        StoreMode::Unknown,
+        "a word this build does not know decodes, it does not fail the frame"
+    );
+}
+
+#[test]
+fn the_mirror_word_is_left_off_when_live_and_carried_when_stale_and_a_new_word_decodes() {
+    use nostromo::data::perri_curation::MirrorState;
+    let live = serde_json::to_value(snapshot().curation.unwrap()).unwrap();
+    assert!(live.get("mirror").is_none(), "{live}");
+    let committed = std::fs::read_to_string(fixture_path(FRAME)).unwrap();
+    assert!(!committed.contains("\"mirror\""));
+
+    let stale = QueueCuration {
+        store: StoreMode::Replica,
+        mirror: MirrorState::Stale,
+        ..snapshot().curation.unwrap()
+    };
+    assert_eq!(serde_json::to_value(stale).unwrap()["mirror"], "stale");
+    // A frame from before the word existed decodes as live.
+    let old: QueueCuration = serde_json::from_str(r#"{"revision":1}"#).unwrap();
+    assert_eq!(old.mirror, MirrorState::Live);
+    assert_eq!(
+        serde_json::from_str::<MirrorState>("\"half_asleep\"").unwrap(),
+        MirrorState::Unknown
+    );
+}
+
+#[test]
+fn a_set_by_without_via_decodes_and_omits_the_key() {
+    let old: SetBy = serde_json::from_str(r#"{"kind":"operator","label":"test-mac"}"#).unwrap();
+    assert_eq!(old, SetBy::operator("test-mac"));
+    let v = serde_json::to_value(&old).unwrap();
+    assert!(v.get("via").is_none());
+    let via = serde_json::to_value(SetBy::operator("test-mac").via("example-satellite")).unwrap();
+    assert_eq!(via["via"], "example-satellite");
 }

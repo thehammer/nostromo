@@ -44,13 +44,63 @@ final class PerriQueueWireTests: XCTestCase {
     func test_everyGoldenInTheDirectoryIsCoveredByATest() throws {
         let covered: Set<String> = [
             "frame-perri-state-curated.json",
+            "frame-perri-state-curated-replica.json",
             "frame-perri-queue-act.json",
             "frame-perri-queue-act-result.json",
             "frame-perri-queue-history.json",
             "frame-perri-queue-history-resp.json",
             "frame-perri-queue-history-mention-resp.json",
         ]
-        XCTAssertEqual(Set(try goldenFiles()), covered)
+        XCTAssertEqual(Set(try goldenFiles()), covered.union(Self.notForApps))
+    }
+
+    /// Daemon-to-daemon frames: a personal satellite and its primary exchange them. The daemon never sends
+    /// them to an app (`uplink_redact` keeps them off every uplink) and an app never sends one, so the Kit
+    /// has no type for them. Named, not a wildcard: a new golden must be read by a test or listed here.
+    private static let notForApps: Set<String> = [
+        "frame-perri-hidden-sync.json",          // primary -> satellite: the whole manual-state set
+        "frame-perri-hidden-write.json",         // satellite -> primary: one defer/hold/ignore write
+        "frame-perri-hidden-write-result.json",  // primary -> satellite: the outcome of that write
+        "frame-perri-hidden-history.json",       // satellite -> primary: asks for one PR's history
+        "frame-perri-hidden-history-resp.json",  // primary -> satellite: that history
+    ]
+
+    func test_theNotForAppsFramesAreTheDaemonsOwnAndNoAppFrameIsHiddenAmongThem() throws {
+        for file in Self.notForApps {
+            let type = try XCTUnwrap(try object(try fixture(file))["type"] as? String)
+            XCTAssertTrue(type.hasPrefix("perri_hidden_"), "\(file) is not a satellite control frame")
+        }
+    }
+
+    // MARK: - Satellite replica
+
+    func test_aSatelliteReplicaFrameDecodesAsLiveAndIgnoresItsStoreWord() throws {
+        let data = try fixture("frame-perri-state-curated-replica.json")
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: data))
+        XCTAssertEqual(frame.queue.map(\.number), [101, 102])
+        XCTAssertEqual(frame.queueHidden.map(\.number), [111, 121, 131])
+        let curation = try XCTUnwrap(frame.curation)
+        XCTAssertEqual(curation.revision, 7)
+        XCTAssertEqual(curation.counts.held, 1)
+        XCTAssertEqual(curation.mirror, .live, "no mirror word on the wire means live")
+        if case .perriState = ServerMsg.decodeHosted(from: data).msg {} else {
+            XCTFail("a replica frame must still be a .perriState")
+        }
+    }
+
+    func test_aReplicaFrameWithAnUnknownFieldAndMirrorWordsStillShowsEveryRow() throws {
+        var frame = try object(try fixture("frame-perri-state-curated-replica.json"))
+        var curation = try XCTUnwrap(frame["curation"] as? [String: Any])
+        curation["store"] = "quantum"
+        curation["brand_new_field"] = ["x": 1]
+        for (word, expected) in [("stale", PerriMirrorState.stale), ("live", .live), ("half_asleep", .unknown)] {
+            curation["mirror"] = word
+            frame["curation"] = curation
+            let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
+            XCTAssertEqual(decoded.curation?.mirror, expected)
+            XCTAssertEqual(decoded.queue.count, 2, "a mirror word never hides a visible row")
+            XCTAssertEqual(decoded.queueHidden.count, 3)
+        }
     }
 
     // MARK: - perri_state
@@ -185,6 +235,20 @@ final class PerriQueueWireTests: XCTestCase {
         XCTAssertEqual(deferred.state, .unknown)
         XCTAssertEqual(deferred.setBy.kind, .unknown)
         XCTAssertEqual(deferred.resurfaceOn, [.newHead, .unknown])
+    }
+
+    func test_theMirrorWordIsLiveWhenAbsentAndTolerantOfAWordItDoesNotKnow() throws {
+        var frame = try object(try fixture("frame-perri-state-curated.json"))
+        func mirror(_ word: String?) throws -> PerriMirrorState? {
+            var curation = try XCTUnwrap(frame["curation"] as? [String: Any])
+            curation["mirror"] = word
+            frame["curation"] = curation
+            return PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame))?.curation?.mirror
+        }
+        XCTAssertEqual(try mirror(nil), .live)
+        XCTAssertEqual(try mirror("live"), .live)
+        XCTAssertEqual(try mirror("stale"), .stale)
+        XCTAssertEqual(try mirror("half_asleep"), .unknown)
     }
 
     func test_anUnplaceableRowStillWordsNeutrally() throws {

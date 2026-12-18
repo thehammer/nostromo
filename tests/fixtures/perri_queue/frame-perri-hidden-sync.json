@@ -1,0 +1,36 @@
+{
+  "type": "perri_hidden_sync",
+  "store_revision": 12,
+  "entries": [
+    {
+      "repo": "example-org/app",
+      "number": 102,
+      "state": "deferred",
+      "reason": "waiting on the schema review",
+      "deferred_to": "dave",
+      "set_by": {
+        "kind": "operator",
+        "label": "test-mac"
+      },
+      "set_at": "2026-12-15T08:00:00Z",
+      "head_sha": "sha-102",
+      "until": "2026-12-22T08:00:00Z",
+      "resurface_on_new_head": true
+    },
+    {
+      "repo": "example-org/app",
+      "number": 121,
+      "state": "held",
+      "reason": "waiting on the schema review",
+      "set_by": {
+        "kind": "perri",
+        "label": "focus-7",
+        "via": "example-satellite"
+      },
+      "set_at": "2026-12-15T08:00:00Z",
+      "head_sha": "sha-121",
+      "until": "2026-12-22T08:00:00Z",
+      "resurface_on_new_head": true
+    }
+  ]
+}
