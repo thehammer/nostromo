@@ -12,8 +12,8 @@ use crate::{
     agent_bus::ActivityEvent,
     data::{
         perri_curation::{
-            AlsoReviewed, Ecosystem, MyVerdict, QueueCuration, QueueGroup, QueueReason, Resurface,
-            SetBy, UpdateType,
+            AlsoReviewed, Ecosystem, ManualState, MyVerdict, QueueCuration, QueueGroup, QueueReason,
+            Resurface, SetBy, UpdateType,
         },
         perri_pr::PrSnapshot,
         perri_queue::{CiState, PrQueueItem},
@@ -759,6 +759,11 @@ pub struct PrListItem {
     /// `ignored`, `ci_not_ready`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<QueueGroup>,
+    /// A hidden row's manual state (`deferred`, `ignored`, `held`,
+    /// `shown_by_hand`); absent on a row no one parked by hand and on a rule's
+    /// placement of a row that is not a hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ManualState>,
     /// A hidden row's note: what a person or Perri typed, else the chip in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

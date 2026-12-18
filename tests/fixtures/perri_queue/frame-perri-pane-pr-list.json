@@ -1,0 +1,59 @@
+{
+  "type": "pane_content",
+  "tag": "perri",
+  "pane_id": "queue",
+  "content": {
+    "kind": "pr_list",
+    "items": [
+      {
+        "repo": "example-org/app",
+        "number": 101,
+        "title": "PR 101",
+        "author": "alice",
+        "bucket": "needs_review",
+        "ci_state": "success",
+        "new_activity": false,
+        "author_responded": false,
+        "others_reviewed": false,
+        "url": "https://github.com/example-org/app/pull/101",
+        "head_sha": "sha-101",
+        "group": "needs_you",
+        "chip": "manual_defer"
+      },
+      {
+        "repo": "example-org/app",
+        "number": 131,
+        "title": "PR 131",
+        "author": "alice",
+        "bucket": "needs_review",
+        "ci_state": "success",
+        "new_activity": false,
+        "author_responded": false,
+        "others_reviewed": false,
+        "url": "https://github.com/example-org/app/pull/131",
+        "head_sha": "sha-131",
+        "group": "deferred",
+        "chip": "manual_defer",
+        "reason_code": "deferred",
+        "state": "deferred"
+      },
+      {
+        "repo": "example-org/app",
+        "number": 125,
+        "title": "PR 125",
+        "author": "alice",
+        "bucket": "needs_review",
+        "ci_state": "success",
+        "new_activity": false,
+        "author_responded": false,
+        "others_reviewed": false,
+        "url": "https://github.com/example-org/app/pull/125",
+        "head_sha": "sha-125",
+        "group": "held",
+        "chip": "manual_defer",
+        "reason_code": "held",
+        "state": "held"
+      }
+    ]
+  }
+}

@@ -20,9 +20,12 @@ use nostromo::data::perri_curation::{
 };
 use nostromo::data::perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot};
 use nostromo::ipc::perri_state::build_perri_state;
-use nostromo::ipc::protocol::{ClientMsg, PerriQueueVerb, ServerMsg};
+use nostromo::ipc::protocol::{
+    ClientMsg, PaneContentWire, PerriQueueVerb, PrListItem, ServerMsg,
+};
 
 const FRAME: &str = "frame-perri-state-curated.json";
+const PANE_FRAME: &str = "frame-perri-pane-pr-list.json";
 
 fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -838,4 +841,78 @@ fn a_set_by_without_via_decodes_and_omits_the_key() {
     assert!(v.get("via").is_none());
     let via = serde_json::to_value(SetBy::operator("test-mac").via("example-satellite")).unwrap();
     assert_eq!(via["via"], "example-satellite");
+}
+
+// ── the pane's `pr_list`: a hidden row carries its manual state ─────────────────
+
+fn pane_item(number: u64, group: QueueGroup, state: Option<ManualState>) -> PrListItem {
+    PrListItem {
+        repo: "example-org/app".into(),
+        number,
+        title: format!("PR {number}"),
+        author: "alice".into(),
+        bucket: "needs_review".into(),
+        ci_state: CiState::Success,
+        url: format!("https://github.com/example-org/app/pull/{number}"),
+        head_sha: format!("sha-{number}"),
+        group: Some(group),
+        chip: Some(QueueReason::ManualDefer),
+        reason_code: (group != QueueGroup::NeedsYou).then_some(group),
+        state,
+        ..Default::default()
+    }
+}
+
+fn pane_frame() -> ServerMsg {
+    ServerMsg::PaneContent {
+        tag: "perri".into(),
+        pane_id: "queue".into(),
+        content: PaneContentWire::PrList {
+            items: vec![
+                pane_item(101, QueueGroup::NeedsYou, None),
+                pane_item(131, QueueGroup::Deferred, Some(ManualState::Deferred)),
+                pane_item(125, QueueGroup::Held, Some(ManualState::Held)),
+            ],
+            curation: None,
+        },
+        freshness: None,
+        address: None,
+        author: None,
+    }
+}
+
+#[test]
+fn the_pane_pr_list_carries_the_manual_state_and_matches_its_golden() {
+    let want = rendered(&pane_frame());
+    let path = fixture_path(PANE_FRAME);
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+        std::fs::write(&path, &want).unwrap();
+        return;
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!("{PANE_FRAME} is missing ({e}); generate it with UPDATE_GOLDEN=1 cargo test --test perri_queue_wire_golden")
+    });
+    assert_eq!(have, want, "{PANE_FRAME} no longer matches what the daemon serialises");
+    let msg: ServerMsg = serde_json::from_str(&have).unwrap();
+    let ServerMsg::PaneContent {
+        content: PaneContentWire::PrList { items, .. },
+        ..
+    } = &msg
+    else {
+        panic!("expected a pr_list pane, got {msg:?}");
+    };
+    assert_eq!(items[0].state, None, "a Needs you row has no manual state");
+    assert_eq!(items[1].state, Some(ManualState::Deferred));
+    assert_eq!(items[2].state, Some(ManualState::Held));
+    assert!(!have.contains("\"state\": null"), "an absent state is omitted");
+}
+
+#[test]
+fn a_pane_row_from_an_older_daemon_without_state_decodes_to_none() {
+    let old = r#"{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"held","ci_state":"success"}"#;
+    let item: PrListItem = serde_json::from_str(old).unwrap();
+    assert_eq!(item.state, None);
+    let newer = r#"{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"held","ci_state":"success","state":"from_the_future"}"#;
+    let item: PrListItem = serde_json::from_str(newer).unwrap();
+    assert_eq!(item.state, Some(ManualState::Unknown));
 }
