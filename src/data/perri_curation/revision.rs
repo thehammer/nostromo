@@ -62,8 +62,9 @@ impl RevisionTracker {
         items: impl IntoIterator<Item = &'a PrQueueItem>,
         counts: &QueueCounts,
         entries: &[HiddenEntry],
+        store_revision: u64,
     ) -> u64 {
-        let fingerprint = fingerprint(items, counts, entries);
+        let fingerprint = fingerprint(items, counts, entries, store_revision);
         if fingerprint != self.stored.fingerprint {
             self.stored.revision += 1;
             self.stored.fingerprint = fingerprint;
@@ -81,6 +82,7 @@ fn fingerprint<'a>(
     items: impl IntoIterator<Item = &'a PrQueueItem>,
     counts: &QueueCounts,
     entries: &[HiddenEntry],
+    store_revision: u64,
 ) -> String {
     let mut rows: Vec<String> = items
         .into_iter()
@@ -119,6 +121,8 @@ fn fingerprint<'a>(
         hasher.update(b"\n");
     }
     hasher.update(format!("{counts:?}").as_bytes());
+    // Every Mac's revision moves when a manual state changes anywhere.
+    hasher.update(format!("|store:{store_revision}").as_bytes());
     hasher
         .finalize()
         .iter()

@@ -3332,6 +3332,7 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
         sh.publish = Some(pub_tx.clone());
     }
     env.relay.set_up(Some(out_tx.clone()));
+    attach_replica(env);
     // Device actions run one at a time, in arrival order, off this loop (a
     // session write may block); their answers go up this connection.
     let act_tx = env.relay.executor().map(|exec| {
@@ -3389,6 +3390,11 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
                 match incoming {
                     Some(Ok(Message::Text(t))) => {
                         match serde_json::from_str::<UplinkFrame>(&t) {
+                            // Only here, on this satellite's own uplink, does the
+                            // primary's manual-state traffic arrive.
+                            Ok(UplinkFrame::Server { msg }) if is_hidden_frame(&msg) => {
+                                deliver_hidden(env, personal, msg);
+                            }
                             Ok(UplinkFrame::Server { msg }) => env.relay.from_primary(msg),
                             Ok(UplinkFrame::Request { id, msg, device_id, replay_end }) => {
                                 handle_request_from(env, shared, &mut session.routed, &out_tx, personal, id, msg, device_id, replay_end);
@@ -3422,6 +3428,10 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     // lost, and every routed read's local connection is closed (the guard),
     // and only then the old stream is let go, with a deadline on the goodbye.
     drop(session);
+    // A manual-state write still waiting on the primary fails now.
+    if let Some(handle) = env.dispatch.perri_queue_handle() {
+        handle.replica_link().link_down();
+    }
     close_bounded(ws, t.close).await;
     if let Err(e) = reason {
         info!("uplink ended: {e}");
@@ -3431,6 +3441,120 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     }
     SessionEnd::Ended {
         up_for: admitted_at.elapsed(),
+    }
+}
+
+/// Is `msg` part of the primary's manual-state traffic to a replica?
+fn is_hidden_frame(msg: &ServerMsg) -> bool {
+    matches!(
+        msg,
+        ServerMsg::PerriHiddenSync { .. }
+            | ServerMsg::PerriHiddenWriteResult { .. }
+            | ServerMsg::PerriHiddenHistoryResp { .. }
+    )
+}
+
+/// Give a replica queue handle the way up to the primary (this uplink).
+fn attach_replica(env: &Env) {
+    if env.setup.uplink.egress != Egress::Personal {
+        return;
+    }
+    let handle = env.dispatch.perri_queue_handle();
+    if let Some(handle) = handle {
+        if handle.mode() == crate::data::perri_curation::StoreMode::Replica {
+            let link: Arc<dyn crate::data::perri_curation::handle::PrimaryLink> = env.relay.clone();
+            handle.replica_link().attach(link);
+        }
+    }
+}
+
+/// A manual-state frame the primary wrote to this uplink: the set, or the
+/// answer to a write or a read this satellite sent.  A work satellite is
+/// never sent one; if one arrives it is dropped (a closed word is logged).
+fn deliver_hidden(env: &Env, personal: bool, msg: ServerMsg) {
+    use crate::data::perri_curation::{handle::ReplicaAnswer, StoreMode};
+    if !personal {
+        warn!(
+            code = "not_on_this_mac",
+            "a manual-state frame for a work satellite dropped"
+        );
+        return;
+    }
+    let handle = env.dispatch.perri_queue_handle();
+    let Some(handle) = handle.filter(|h| h.mode() == StoreMode::Replica) else {
+        return;
+    };
+    attach_replica(env);
+    match msg {
+        ServerMsg::PerriHiddenSync {
+            store_revision,
+            mut entries,
+        } => {
+            entries.truncate(crate::ipc::protocol::MAX_HIDDEN_SYNC_ENTRIES);
+            debug!(entries = entries.len(), "perri hidden set received");
+            handle.deliver_sync(store_revision, entries);
+        }
+        ServerMsg::PerriHiddenWriteResult {
+            request_id,
+            outcome,
+            revision,
+            group,
+        } => handle.replica_link().answer(
+            &request_id,
+            ReplicaAnswer::Write {
+                outcome,
+                revision,
+                group,
+            },
+        ),
+        ServerMsg::PerriHiddenHistoryResp {
+            request_id,
+            entries,
+            outcome,
+        } => handle
+            .replica_link()
+            .answer(&request_id, ReplicaAnswer::History { outcome, entries }),
+        _ => {}
+    }
+}
+
+impl crate::data::perri_curation::handle::PrimaryLink for UplinkRelay {
+    fn send(&self, request: crate::data::perri_curation::handle::ReplicaRequest) -> bool {
+        use crate::data::perri_curation::handle::ReplicaRequest;
+        let msg = match request {
+            ReplicaRequest::Write {
+                request_id,
+                op,
+                actor,
+            } => {
+                let w = op.to_wire();
+                ClientMsg::PerriHiddenWrite {
+                    request_id,
+                    op: w.op,
+                    repo: w.repo,
+                    number: w.number,
+                    reason: w.reason,
+                    deferred_to: w.deferred_to,
+                    until: w.until,
+                    resurface_on_new_head: w.resurface_on_new_head,
+                    until_head_changes: w.until_head_changes,
+                    actor,
+                }
+            }
+            ReplicaRequest::History {
+                request_id,
+                repo,
+                number,
+            } => ClientMsg::PerriHiddenHistory {
+                request_id,
+                repo,
+                number,
+            },
+        };
+        let st = self.state.lock().unwrap();
+        st.up
+            .as_ref()
+            .is_some_and(|up| up.try_send(UplinkFrame::Client { msg }).is_ok())
     }
 }
 

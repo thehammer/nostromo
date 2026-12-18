@@ -39,6 +39,7 @@ pub mod device_sharing;
 pub mod devices;
 pub mod drawn_reports;
 pub mod focus_activity;
+pub mod hidden_sync;
 pub mod memory_pressure;
 pub mod orphans;
 pub mod pairing;

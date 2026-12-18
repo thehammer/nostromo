@@ -124,7 +124,7 @@ use crate::{
             },
             store::HiddenEntry,
             Curated, ImportNotice, ManualState, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
-            QueueReason, Resurface, SetBy,
+            QueueReason, Resurface, SetBy, StoreMode,
         },
         perri_pr_native::prefetch_into_cache,
         perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot},
@@ -905,6 +905,7 @@ pub fn render_with_suppression(
         visible.iter().chain(&hidden),
         &counts,
         caches.manual.store.entries(),
+        caches.manual.store.store_revision(),
     );
     Rendered {
         visible,
@@ -913,6 +914,7 @@ pub fn render_with_suppression(
             revision,
             counts,
             import_notice: import_notice(&caches.manual),
+            store: caches.manual.mode,
         },
     }
 }
@@ -936,6 +938,12 @@ fn import_notice(manual: &ManualStates) -> Option<ImportNotice> {
 /// clock alone (`until`, or a clock that ran ahead).  Closed and merged PRs are
 /// retired by [`retire_closed_manual`].
 fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
+    // Only the Mac that keeps the states clears them: a replica's set is the
+    // primary's, judged afresh at each render and cleared when the primary
+    // clears it.
+    if caches.manual.mode != StoreMode::Home {
+        return;
+    }
     let now = caches.manual.clock.now();
     caches.manual.audit.prune_if_due(now);
     let candidates = &caches.candidates;
@@ -1120,6 +1128,9 @@ pub const MAX_RETIRE_PROBES_PER_POLL: usize = 10;
 /// probed again until it comes back to the ledger.  A failed probe is tried
 /// next poll.
 pub async fn retire_closed_manual(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
+    if caches.manual.mode != StoreMode::Home {
+        return;
+    }
     let due: Vec<(String, u64)> = caches
         .manual
         .store
@@ -1479,7 +1490,9 @@ impl PerriQueueNativeSource {
             manual,
             ..Default::default()
         };
-        commands.publish(caches.manual.store.entries());
+        // The handle and the store agree on where the states live.
+        caches.manual.mode = commands.mode();
+        commands.publish(&caches.manual.store);
         // Perri's ignore file is imported once, after the first fetch lands.
         let mut import_checked = false;
         // Dedup / ordering / audit bookkeeping for the targeted path.
@@ -1562,18 +1575,35 @@ impl PerriQueueNativeSource {
                         .is_some_and(|s| !s.stale && s.error.is_none());
                     if landed && !import_checked {
                         import_checked = true;
-                        let outcome = import::run(
-                            &client,
-                            &me_login,
-                            &mut caches,
-                            &self.config.perri_state_dir(),
-                        )
-                        .await;
+                        let state_dir = self.config.perri_state_dir();
+                        let outcome = match commands.mode() {
+                            StoreMode::Home | StoreMode::Unknown => {
+                                import::run(&client, &me_login, &mut caches, &state_dir).await
+                            }
+                            // Through the primary, which keeps the states.
+                            StoreMode::Replica => {
+                                let link = Arc::clone(commands.replica_link());
+                                let outcome = import::run_replica(
+                                    &client,
+                                    &me_login,
+                                    &mut caches,
+                                    &state_dir,
+                                    &link,
+                                )
+                                .await;
+                                // The primary's set has not arrived: ask again
+                                // at the next fetch.
+                                import_checked = !outcome.waiting;
+                                outcome
+                            }
+                            // A work Mac has no manual states to import into.
+                            StoreMode::Off => import::ImportOutcome::default(),
+                        };
                         if outcome.imported > 0 || outcome.ran {
                             self.republish(&client, &me_login, &mut caches, &suppress, &tx);
                         }
                     }
-                    commands.publish(caches.manual.store.entries());
+                    commands.publish(&caches.manual.store);
                     // A reconnect's stashed events are applied on the very
                     // next iteration, so they are never silently dropped.
                     (!deferred.is_empty()).then_some(Wake::Targeted(deferred))
@@ -1590,7 +1620,7 @@ impl PerriQueueNativeSource {
                         events,
                     )
                     .await;
-                    commands.publish(caches.manual.store.entries());
+                    commands.publish(&caches.manual.store);
                     None
                 }
             };
@@ -1615,11 +1645,11 @@ impl PerriQueueNativeSource {
                     ) => break w,
                     Some(cmd) = commands.recv() => {
                         self.serve_command(cmd, &client, &me_login, &mut caches, &suppress, &tx);
-                        commands.publish(caches.manual.store.entries());
+                        commands.publish(&caches.manual.store);
                     }
                     _ = sleep_or_never(until) => {
                         self.republish(&client, &me_login, &mut caches, &suppress, &tx);
-                        commands.publish(caches.manual.store.entries());
+                        commands.publish(&caches.manual.store);
                     }
                 }
             };
@@ -1661,6 +1691,17 @@ impl PerriQueueNativeSource {
                 reply,
             } => {
                 let _ = reply.send(Ok(caches.manual.audit.history(&repo, number)));
+            }
+            Command::Sync {
+                store_revision,
+                entries,
+            } => {
+                // Only a replica mirrors; anything else ignores the frame.
+                if caches.manual.mode != StoreMode::Replica {
+                    return;
+                }
+                caches.manual.store.replace_mirror(entries, store_revision);
+                self.republish(client, me, caches, suppress, tx);
             }
         }
     }

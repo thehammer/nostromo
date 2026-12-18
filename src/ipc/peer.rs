@@ -1390,6 +1390,13 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
             ServerClass::SatelliteControl
         }
 
+        // The primary's manual states and the answers to a personal
+        // satellite's writes: written to that satellite's own uplink only,
+        // never broadcast, never accepted from a satellite's publish.
+        ServerMsg::PerriHiddenSync { .. }
+        | ServerMsg::PerriHiddenWriteResult { .. }
+        | ServerMsg::PerriHiddenHistoryResp { .. } => ServerClass::SatelliteControl,
+
         // Satellite bookkeeping: host names, egress and timestamps only.
         ServerMsg::Hosts { .. } | ServerMsg::HostUnavailable { .. } => ServerClass::Open,
 
@@ -1467,7 +1474,9 @@ pub fn is_refusal(msg: &ServerMsg) -> bool {
         } => is_secure_refusal(&e.code),
         // The manual-state verbs' refusals: a code, no text.
         ServerMsg::PerriQueueActResult { outcome, .. }
-        | ServerMsg::PerriQueueHistoryResp { outcome, .. } => is_secure_refusal(outcome),
+        | ServerMsg::PerriQueueHistoryResp { outcome, .. }
+        | ServerMsg::PerriHiddenWriteResult { outcome, .. }
+        | ServerMsg::PerriHiddenHistoryResp { outcome, .. } => is_secure_refusal(outcome),
         ServerMsg::Error { message } => message.starts_with("requires_secure_connection"),
         ServerMsg::ModelRequestResult {
             code: Some(code), ..
@@ -1722,6 +1731,12 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
             | ClientMsg::DeviceSetAdmin { .. }
             | ClientMsg::DeviceSetTier { .. }
             | ClientMsg::DeviceAcceptancesReport { .. }
+            // A personal satellite's manual-state write and history read,
+            // forwarded to the primary that keeps the states. The primary
+            // then also checks the satellite's egress (a work satellite is
+            // refused `not_on_this_mac`).
+            | ClientMsg::PerriHiddenWrite { .. }
+            | ClientMsg::PerriHiddenHistory { .. }
             // Its own token, over TLS (judged by `DeviceHub::dispatch`).
             | ClientMsg::DeviceRotateToken { .. }
     )
@@ -1957,6 +1972,10 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         // verified app only (`perri_queue_verb_allowed`).
         | ClientMsg::PerriQueueAct { .. }
         | ClientMsg::PerriQueueHistory { .. }
+        // A satellite's forwarded writes: its uplink only, never a network
+        // peer's (a satellite's uplink is judged by `satellite_allowed`).
+        | ClientMsg::PerriHiddenWrite { .. }
+        | ClientMsg::PerriHiddenHistory { .. }
         // Pairing verbs are accepted only on a token-less pairing socket (ws.rs
         // checks before dispatch); `DeviceUnpairSelf` and `DeviceRotateToken`
         // are allowed to a `Paired` peer (and the latter to a satellite, over
@@ -2227,7 +2246,9 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::AuthoredPrMerge { .. }
         // Name a PR, never a session or focus.
         | ClientMsg::PerriQueueAct { .. }
-        | ClientMsg::PerriQueueHistory { .. } => false,
+        | ClientMsg::PerriQueueHistory { .. }
+        | ClientMsg::PerriHiddenWrite { .. }
+        | ClientMsg::PerriHiddenHistory { .. } => false,
     }
 }
 
@@ -4330,6 +4351,23 @@ mod tests {
                 repo: "o/r".into(),
                 number: 1,
             },
+            ClientMsg::PerriHiddenWrite {
+                request_id: "r".into(),
+                op: crate::ipc::protocol::PerriQueueVerb::Hold,
+                repo: "o/r".into(),
+                number: 1,
+                reason: Some("r".into()),
+                deferred_to: None,
+                until: None,
+                resurface_on_new_head: None,
+                until_head_changes: None,
+                actor: crate::data::perri_curation::SetBy::operator("example-satellite"),
+            },
+            ClientMsg::PerriHiddenHistory {
+                request_id: "r".into(),
+                repo: "o/r".into(),
+                number: 1,
+            },
             ClientMsg::ConversationHistoryGet {
                 request_id: "r".into(),
             },
@@ -4547,7 +4585,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 154;
+    const CLIENT_MSG_VARIANTS: usize = 156;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4709,6 +4747,8 @@ mod tests {
             ClientMsg::EnvPolicyReloadConfirm { .. } => 151,
             ClientMsg::PerriQueueAct { .. } => 152,
             ClientMsg::PerriQueueHistory { .. } => 153,
+            ClientMsg::PerriHiddenWrite { .. } => 154,
+            ClientMsg::PerriHiddenHistory { .. } => 155,
         }
     }
 

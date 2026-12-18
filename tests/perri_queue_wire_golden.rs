@@ -115,6 +115,7 @@ fn snapshot() -> PrQueueSnapshot {
                 imported: 3,
                 at: "2026-12-15T08:30:00Z".parse().unwrap(),
             }),
+            store: Default::default(),
         }),
     }
 }

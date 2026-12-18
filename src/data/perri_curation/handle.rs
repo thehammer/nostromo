@@ -5,20 +5,39 @@
 //! sends each op to its run loop, which applies it, re-renders the queue (no
 //! GitHub read) and answers.  Nothing here writes to GitHub.
 //!
+//! The handle has three modes ([`StoreMode`], chosen at daemon start from the
+//! uplink configuration; see `docs/perri-queue.md`, "Several Macs"):
+//!
+//! - `Home`: this daemon keeps the states (the primary, or a daemon with no
+//!   uplink).  Writes are applied here, and every change is offered to the
+//!   uplink code through [`HiddenStoreHandle::subscribe_sync`].
+//! - `Replica`: a personal satellite.  [`HiddenStoreHandle::snapshot`] is the
+//!   last set the primary sent; a write or a history read goes up the uplink
+//!   and waits at most [`REPLICA_TIMEOUT`].  No uplink, or no answer in time,
+//!   is `primary_unreachable` and **nothing is applied here**.
+//! - `Off`: a work satellite.  No manual states: every op is
+//!   `not_on_this_mac`, the snapshot is empty.
+//!
 //! [`ManualStates`] is what the source keeps: the store, the audit log and the
 //! clock.  [`decide`] is the transition itself, given what the ledger says
 //! about the row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::audit::{AuditCause, AuditEntry, AuditEvent, AuditLog};
 use super::clock::{QueueClock, SystemClock};
 use super::store::{HiddenEntry, HiddenStore};
-use super::{validate, ManualState, QueueGroup, SetBy};
+use super::{validate, ManualState, QueueGroup, SetBy, StoreMode};
+use crate::ipc::protocol::PerriQueueVerb;
+
+/// How long a replica waits for the primary to answer a write or a read.
+pub const REPLICA_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One change to a PR's manual state, as the caller gave it.  The arguments
 /// are checked by [`validate`] when it is applied, so every write path gets
@@ -66,6 +85,54 @@ impl QueueOp {
         }
     }
 
+    /// The op as the uplink carries it: the verb and the arguments it takes.
+    pub fn to_wire(&self) -> WireOp {
+        let (repo, number) = self.pr();
+        let mut w = WireOp {
+            op: PerriQueueVerb::Unhide,
+            repo: repo.to_owned(),
+            number,
+            reason: None,
+            deferred_to: None,
+            until: None,
+            resurface_on_new_head: None,
+            until_head_changes: None,
+        };
+        match self {
+            QueueOp::Defer {
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                ..
+            } => {
+                w.op = PerriQueueVerb::Defer;
+                w.reason = Some(reason.clone());
+                w.deferred_to = deferred_to.clone();
+                w.until = until.clone();
+                w.resurface_on_new_head = *resurface_on_new_head;
+            }
+            QueueOp::Ignore {
+                reason,
+                until,
+                until_head_changes,
+                ..
+            } => {
+                w.op = PerriQueueVerb::Ignore;
+                w.reason = Some(reason.clone());
+                w.until = until.clone();
+                w.until_head_changes = *until_head_changes;
+            }
+            QueueOp::Hold { reason, until, .. } => {
+                w.op = PerriQueueVerb::Hold;
+                w.reason = Some(reason.clone());
+                w.until = until.clone();
+            }
+            QueueOp::Unhide { .. } => {}
+        }
+        w
+    }
+
     /// The verb, as a closed word for logs.
     pub fn verb(&self) -> &'static str {
         match self {
@@ -75,6 +142,19 @@ impl QueueOp {
             QueueOp::Unhide { .. } => "unhide",
         }
     }
+}
+
+/// A [`QueueOp`] spread into the fields `ClientMsg::PerriHiddenWrite` carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireOp {
+    pub op: PerriQueueVerb,
+    pub repo: String,
+    pub number: u64,
+    pub reason: Option<String>,
+    pub deferred_to: Option<String>,
+    pub until: Option<String>,
+    pub resurface_on_new_head: Option<bool>,
+    pub until_head_changes: Option<bool>,
 }
 
 /// Why an op was refused.  A closed set: the wire carries [`Self::code`] only.
@@ -94,9 +174,10 @@ pub enum QueueOpError {
     /// not applied; an unhide holds in memory (the row is shown) until the
     /// daemon restarts.
     NotSaved,
-    /// Reserved: the primary that owns the states cannot be reached (Q2b).
+    /// This Mac mirrors the primary's states and the primary did not answer
+    /// (no uplink, or no answer in time).  Nothing was applied here.
     PrimaryUnreachable,
-    /// Reserved: the PR's states live on another Mac (Q2b).
+    /// This Mac keeps no manual states (a work satellite).
     NotOnThisMac,
     /// The Perri queue is not running here.
     PerriOff,
@@ -117,6 +198,23 @@ impl QueueOpError {
     }
 }
 
+impl QueueOpError {
+    /// The refusal a code on the wire names.  A code this build does not know
+    /// is `invalid_args`: the op did not happen.
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "not_found" => QueueOpError::NotFound,
+            "no_effect_on_checks" => QueueOpError::NoEffectOnChecks,
+            "head_unknown" => QueueOpError::HeadUnknown,
+            "not_saved" => QueueOpError::NotSaved,
+            "primary_unreachable" => QueueOpError::PrimaryUnreachable,
+            "not_on_this_mac" => QueueOpError::NotOnThisMac,
+            "perri_off" => QueueOpError::PerriOff,
+            _ => QueueOpError::InvalidArgs("primary"),
+        }
+    }
+}
+
 /// What an op did: where the row now sits, the queue's revision after it, and
 /// whether anything changed (the same op twice changes nothing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +229,9 @@ pub struct ManualStates {
     pub store: HiddenStore,
     pub audit: AuditLog,
     pub clock: Arc<dyn QueueClock>,
+    /// Where the states live.  Only `Home` changes them here: a replica's
+    /// store is the primary's set, and a work Mac's is always empty.
+    pub mode: StoreMode,
     /// PRs whose entry outlived their place in the ledger and that a probe
     /// found still open: not probed again until they come back.
     pub(crate) probed_absent: HashSet<(String, u64)>,
@@ -151,7 +252,25 @@ impl ManualStates {
             store: HiddenStore::load(state_root),
             audit,
             clock,
+            mode: StoreMode::Home,
             probed_absent: HashSet::new(),
+        }
+    }
+
+    /// The store for a daemon in `mode`.  A replica reads no holds file and
+    /// keeps only its import marker; a work Mac keeps nothing.
+    pub fn for_mode(mode: StoreMode, state_root: &Path, clock: Arc<dyn QueueClock>) -> Self {
+        match mode {
+            StoreMode::Home | StoreMode::Unknown => ManualStates::load(state_root, clock),
+            StoreMode::Replica => ManualStates {
+                store: HiddenStore::mirror(state_root),
+                mode,
+                ..ManualStates::in_memory(clock)
+            },
+            StoreMode::Off => ManualStates {
+                mode,
+                ..ManualStates::in_memory(clock)
+            },
         }
     }
 
@@ -161,6 +280,7 @@ impl ManualStates {
             store: HiddenStore::in_memory(),
             audit: AuditLog::in_memory(),
             clock,
+            mode: StoreMode::Home,
             probed_absent: HashSet::new(),
         }
     }
@@ -177,9 +297,11 @@ impl ManualStates {
         };
         let line = AuditEntry::about(now, event, &entry);
         let before = self.store.entries().to_vec();
+        let revision_before = self.store.store_revision();
         let outcome = self.store.put(entry);
         if !outcome.saved {
             self.store.restore(before);
+            self.store.set_store_revision(revision_before);
             return Err(QueueOpError::NotSaved);
         }
         self.audit.append(&line);
@@ -425,6 +547,150 @@ pub enum Command {
         number: u64,
         reply: oneshot::Sender<Result<Vec<AuditEntry>, QueueOpError>>,
     },
+    /// A replica: the primary's whole set, as it stands.  Replaces the
+    /// mirror and re-renders.
+    Sync {
+        store_revision: u64,
+        entries: Vec<HiddenEntry>,
+    },
+}
+
+/// What a `Home` daemon offers its personal satellites: the set and its
+/// change counter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenSync {
+    pub store_revision: u64,
+    pub entries: Arc<Vec<HiddenEntry>>,
+}
+
+/// A replica's request to the primary.
+#[derive(Debug, Clone)]
+pub enum ReplicaRequest {
+    Write {
+        request_id: String,
+        op: QueueOp,
+        actor: SetBy,
+    },
+    History {
+        request_id: String,
+        repo: String,
+        number: u64,
+    },
+}
+
+/// The primary's answer to a [`ReplicaRequest`].
+#[derive(Debug, Clone)]
+pub enum ReplicaAnswer {
+    Write {
+        outcome: String,
+        revision: Option<u64>,
+        group: Option<QueueGroup>,
+    },
+    History {
+        outcome: String,
+        entries: Vec<AuditEntry>,
+    },
+}
+
+/// The way up to the primary (the satellite's uplink).
+pub trait PrimaryLink: Send + Sync {
+    /// Queue `request` on the uplink.  `false` when there is no uplink.
+    fn send(&self, request: ReplicaRequest) -> bool;
+}
+
+/// A replica's requests in flight, and the uplink they go up.
+#[derive(Default)]
+pub struct ReplicaLink {
+    link: OnceLock<Arc<dyn PrimaryLink>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ReplicaAnswer>>>,
+    next: AtomicU64,
+}
+
+impl ReplicaLink {
+    /// Where requests go.  The first call wins; later ones are ignored.
+    pub fn attach(&self, link: Arc<dyn PrimaryLink>) {
+        let _ = self.link.set(link);
+    }
+
+    /// An answer arrived on the uplink.  An id nobody waits for (it timed
+    /// out, or never was ours) is dropped.
+    pub fn answer(&self, request_id: &str, answer: ReplicaAnswer) {
+        if let Some(waiting) = self.pending.lock().unwrap().remove(request_id) {
+            let _ = waiting.send(answer);
+        }
+    }
+
+    /// The uplink dropped: everything still waiting fails now, not at the
+    /// timeout.
+    pub fn link_down(&self) {
+        self.pending.lock().unwrap().clear();
+    }
+
+    async fn ask(
+        &self,
+        build: impl FnOnce(String) -> ReplicaRequest,
+    ) -> Result<ReplicaAnswer, QueueOpError> {
+        let id = format!("h{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        let (reply, answer) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id.clone(), reply);
+        let sent = self
+            .link
+            .get()
+            .is_some_and(|link| link.send(build(id.clone())));
+        if !sent {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(QueueOpError::PrimaryUnreachable);
+        }
+        match tokio::time::timeout(REPLICA_TIMEOUT, answer).await {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(QueueOpError::PrimaryUnreachable)
+            }
+        }
+    }
+
+    /// Send a write up and wait for the primary's verdict.
+    pub async fn write(&self, op: QueueOp, actor: SetBy) -> Result<Applied, QueueOpError> {
+        let answer = self
+            .ask(|request_id| ReplicaRequest::Write {
+                request_id,
+                op,
+                actor,
+            })
+            .await?;
+        match answer {
+            ReplicaAnswer::Write {
+                outcome,
+                revision,
+                group,
+            } if outcome == "ok" => Ok(Applied {
+                row_group: group.unwrap_or_default(),
+                revision: revision.unwrap_or_default(),
+                changed: true,
+            }),
+            ReplicaAnswer::Write { outcome, .. } | ReplicaAnswer::History { outcome, .. } => {
+                Err(QueueOpError::from_code(&outcome))
+            }
+        }
+    }
+
+    /// Read a PR's history from the primary.
+    pub async fn history(&self, repo: &str, number: u64) -> Result<Vec<AuditEntry>, QueueOpError> {
+        let answer = self
+            .ask(|request_id| ReplicaRequest::History {
+                request_id,
+                repo: repo.to_owned(),
+                number,
+            })
+            .await?;
+        match answer {
+            ReplicaAnswer::History { outcome, entries } if outcome == "ok" => Ok(entries),
+            ReplicaAnswer::History { outcome, .. } | ReplicaAnswer::Write { outcome, .. } => {
+                Err(QueueOpError::from_code(&outcome))
+            }
+        }
+    }
 }
 
 /// The way in for every caller (the Mac verb now; MCP and the device Act
@@ -434,32 +700,63 @@ pub struct HiddenStoreHandle {
     tx: mpsc::UnboundedSender<Command>,
     entries: Arc<RwLock<Arc<Vec<HiddenEntry>>>>,
     operator_label: String,
+    mode: StoreMode,
+    replica: Arc<ReplicaLink>,
+    sync: Arc<watch::Sender<HiddenSync>>,
 }
 
 /// The run loop's end of a [`HiddenStoreHandle`].
 pub struct HandleReceiver {
     rx: mpsc::UnboundedReceiver<Command>,
     entries: Arc<RwLock<Arc<Vec<HiddenEntry>>>>,
+    mode: StoreMode,
+    replica: Arc<ReplicaLink>,
+    sync: Arc<watch::Sender<HiddenSync>>,
 }
 
 impl HiddenStoreHandle {
-    /// A handle and the run loop's receiver.  `operator_label` is this Mac's
-    /// name, recorded as who set a state from the Mac app.
+    /// A `Home` handle and the run loop's receiver.  `operator_label` is this
+    /// Mac's name, recorded as who set a state from the Mac app.
     pub fn channel(operator_label: &str) -> (HiddenStoreHandle, HandleReceiver) {
+        Self::channel_for(operator_label, StoreMode::Home)
+    }
+
+    /// A handle in `mode` and the run loop's receiver.
+    pub fn channel_for(
+        operator_label: &str,
+        mode: StoreMode,
+    ) -> (HiddenStoreHandle, HandleReceiver) {
         let (tx, rx) = mpsc::unbounded_channel();
         let entries = Arc::new(RwLock::new(Arc::new(Vec::new())));
+        let replica = Arc::new(ReplicaLink::default());
+        let (sync, _) = watch::channel(HiddenSync::default());
+        let sync = Arc::new(sync);
         (
             HiddenStoreHandle {
                 tx,
                 entries: Arc::clone(&entries),
                 operator_label: operator_label.to_owned(),
+                mode,
+                replica: Arc::clone(&replica),
+                sync: Arc::clone(&sync),
             },
-            HandleReceiver { rx, entries },
+            HandleReceiver {
+                rx,
+                entries,
+                mode,
+                replica,
+                sync,
+            },
         )
     }
 
     /// Apply `op` as `actor`.  `perri_off` when the queue is not running.
     pub async fn apply(&self, op: QueueOp, actor: SetBy) -> Result<Applied, QueueOpError> {
+        match self.mode {
+            StoreMode::Off => return Err(QueueOpError::NotOnThisMac),
+            StoreMode::Replica => return self.replica.write(op, actor).await,
+            StoreMode::Home | StoreMode::Unknown => {}
+        }
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Command::Apply { op, actor, reply })
@@ -470,6 +767,11 @@ impl HiddenStoreHandle {
     /// The PR's audit history, newest first, at most 50.
     pub async fn history(&self, repo: &str, number: u64) -> Result<Vec<AuditEntry>, QueueOpError> {
         validate::pr(repo, number)?;
+        match self.mode {
+            StoreMode::Off => return Err(QueueOpError::NotOnThisMac),
+            StoreMode::Replica => return self.replica.history(repo, number).await,
+            StoreMode::Home | StoreMode::Unknown => {}
+        }
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Command::History {
@@ -481,7 +783,8 @@ impl HiddenStoreHandle {
         answer.await.map_err(|_| QueueOpError::PerriOff)?
     }
 
-    /// Every entry as of the last change.
+    /// Every entry as of the last change (on a replica, the last set the
+    /// primary sent; on a work Mac, none).
     pub fn snapshot(&self) -> Arc<Vec<HiddenEntry>> {
         Arc::clone(&self.entries.read().unwrap())
     }
@@ -489,6 +792,36 @@ impl HiddenStoreHandle {
     /// This Mac's name, for `SetBy::operator`.
     pub fn operator_label(&self) -> &str {
         &self.operator_label
+    }
+
+    pub fn mode(&self) -> StoreMode {
+        self.mode
+    }
+
+    /// A replica's requests in flight; the uplink code attaches the way up
+    /// and delivers the primary's answers here.
+    pub fn replica_link(&self) -> &Arc<ReplicaLink> {
+        &self.replica
+    }
+
+    /// The set a `Home` daemon offers its personal satellites, and a signal
+    /// when it changes.  `None` for any other mode: a replica or a work Mac
+    /// never offers states to anyone.
+    pub fn subscribe_sync(&self) -> Option<watch::Receiver<HiddenSync>> {
+        (self.mode == StoreMode::Home).then(|| self.sync.subscribe())
+    }
+
+    /// A replica: the primary sent its set.  Handled by the run loop (which
+    /// re-renders), so a `PerriState` after this carries the new set.  A
+    /// daemon in any other mode ignores it.
+    pub fn deliver_sync(&self, store_revision: u64, entries: Vec<HiddenEntry>) {
+        if self.mode != StoreMode::Replica {
+            return;
+        }
+        let _ = self.tx.send(Command::Sync {
+            store_revision,
+            entries,
+        });
     }
 }
 
@@ -501,8 +834,34 @@ impl HandleReceiver {
         self.rx.try_recv().ok()
     }
 
-    /// Publish the store's entries for [`HiddenStoreHandle::snapshot`].
-    pub fn publish(&self, entries: &[HiddenEntry]) {
+    pub fn mode(&self) -> StoreMode {
+        self.mode
+    }
+
+    /// A replica's way up to the primary (the import goes through it).
+    pub fn replica_link(&self) -> &Arc<ReplicaLink> {
+        &self.replica
+    }
+
+    /// Publish the store's entries for [`HiddenStoreHandle::snapshot`], and
+    /// (in `Home` mode) offer the set to the personal satellites when it has
+    /// changed.
+    pub fn publish(&self, store: &HiddenStore) {
+        let entries = store.entries();
         *self.entries.write().unwrap() = Arc::new(entries.to_vec());
+        if self.mode != StoreMode::Home {
+            return;
+        }
+        let store_revision = store.store_revision();
+        self.sync.send_if_modified(|cur| {
+            if cur.store_revision == store_revision && cur.entries.as_slice() == entries {
+                return false;
+            }
+            *cur = HiddenSync {
+                store_revision,
+                entries: Arc::new(entries.to_vec()),
+            };
+            true
+        });
     }
 }

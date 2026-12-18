@@ -1110,6 +1110,7 @@ async fn the_import_makes_live_ignores_of_current_lines_and_audits_the_rest() {
             skipped: 3,
             malformed: 2,
             over_limit: 0,
+            waiting: false,
         }
     );
 
@@ -1529,7 +1530,7 @@ async fn the_handle_answers_through_the_run_loop_and_says_perri_off_without_one(
                     .map(|(applied, _)| applied);
                 let _ = reply.send(answer);
             }
-            Command::History { .. } => panic!("an apply was sent"),
+            Command::History { .. } | Command::Sync { .. } => panic!("an apply was sent"),
         }
     };
     let (applied, ()) = tokio::join!(apply, history);

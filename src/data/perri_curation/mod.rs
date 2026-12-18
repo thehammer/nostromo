@@ -189,6 +189,39 @@ impl QueueCounts {
     }
 }
 
+/// Where this Mac's manual states live (see `docs/perri-queue.md`, "Several
+/// Macs").  Closed: a word this build does not know decodes to `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreMode {
+    /// This daemon keeps the states (the primary, or a daemon with no uplink).
+    #[default]
+    Home,
+    /// A personal satellite: it mirrors the primary's set and forwards writes.
+    Replica,
+    /// A work satellite: no manual states at all.
+    Off,
+    #[serde(other)]
+    Unknown,
+}
+
+impl StoreMode {
+    /// The default, left off the wire.
+    pub fn is_home(&self) -> bool {
+        *self == StoreMode::Home
+    }
+
+    /// The mode for a daemon: a satellite mirrors (personal) or has no manual
+    /// states (work); anything else keeps them.
+    pub fn for_daemon(satellite_egress: Option<crate::ipc::devices::Egress>) -> Self {
+        match satellite_egress {
+            None => StoreMode::Home,
+            Some(crate::ipc::devices::Egress::Personal) => StoreMode::Replica,
+            Some(crate::ipc::devices::Egress::Work) => StoreMode::Off,
+        }
+    }
+}
+
 /// The queue's counts and a revision that moves only when the curated result
 /// does, so a surface can tell "same queue" from "changed" without diffing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -201,6 +234,11 @@ pub struct QueueCuration {
     /// import of the ignore file.  Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_notice: Option<ImportNotice>,
+    /// Where the manual states live, so the Mac hides write actions on a work
+    /// Mac and words an error on a replica.  A closed word, kept on the work
+    /// egress.
+    #[serde(default, skip_serializing_if = "StoreMode::is_home")]
+    pub store: StoreMode,
 }
 
 /// How many lines of Perri's ignore file became live states, and when.
@@ -267,6 +305,11 @@ pub struct SetBy {
     pub kind: SetByKind,
     #[serde(default)]
     pub label: String,
+    /// The satellite a write came through, when the operator's Mac that took
+    /// it is not the one that keeps the states (set by the primary, from the
+    /// uplink's own record; never read from a frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 impl SetBy {
@@ -274,6 +317,7 @@ impl SetBy {
         SetBy {
             kind: SetByKind::Operator,
             label: label.to_owned(),
+            via: None,
         }
     }
 
@@ -281,6 +325,7 @@ impl SetBy {
         SetBy {
             kind: SetByKind::Perri,
             label: tag.to_owned(),
+            via: None,
         }
     }
 
@@ -288,13 +333,21 @@ impl SetBy {
         SetBy {
             kind: SetByKind::Rule,
             label: String::new(),
+            via: None,
         }
+    }
+
+    /// The same author, reached through satellite `host`.
+    pub fn via(mut self, host: &str) -> Self {
+        self.via = Some(host.to_owned());
+        self
     }
 
     pub fn import() -> Self {
         SetBy {
             kind: SetByKind::Import,
             label: String::new(),
+            via: None,
         }
     }
 }
