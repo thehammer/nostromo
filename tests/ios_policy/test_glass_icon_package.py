@@ -1,16 +1,33 @@
-"""Glass icon experiment: the layered Icon Composer package is well-formed, derived from the one
-SVG, and not wired into either app.
+"""The shipped glass icon: both `AppIcon.icon` packages are well-formed, derived from the one SVG,
+identical to each other, and wired into each app's Resources phase.
 
-Pure standard library; never runs ictool or actool (the Linux runners have neither). The package
-is `macOS/icon/glass/NostromoGlass.icon`, written by `macOS/icon/glass/build-glass-icon.sh`.
+Pure standard library; never runs ictool or actool (the Linux runners have neither). The packages
+are `iOS/Nostromo/AppIcon.icon` and `macOS/Nostromo/AppIcon.icon`, written by
+`macOS/icon/build-icon.sh` (through `macOS/icon/icon_tools.py glass-layers`). The manifest and the
+classic-set checks live in test_app_icon_assets.py.
+
+What changed: this was the experiment's guard (a package named NostromoGlass, kept out of both
+apps). The package now ships as the apps' icon, so the guard flipped from "not wired" to "wired",
+and three traps the shipping exposed are pinned here.
 
 Why these checks exist: the `.icon` format has no published schema, and its tools fail silently.
   * An unknown key in `icon.json` is ignored without an error, so a typo'd key renders the same as
     no key. `ALLOWED_KEYS` is exactly what `GLASS_SPEC` writes (each proven live in a render).
   * `ictool` drops a layer whose `image-name` file is missing without an error. Only `actool`
     complains, and then compiles nothing. `check_assets` catches that without either tool.
-  * `actool` silently prefers an `.icon` over a same-named appiconset, so the package is named
-    NostromoGlass and `check_not_wired` keeps it out of both apps.
+  * `actool` silently prefers an `.icon` over a same-named `AppIcon.appiconset`: the old classic
+    set is shadowed, never used, and never warns. `check_wired` keeps the package named AppIcon in
+    each app's Resources phase (a package that is not in the phase is not compiled at all, and
+    the app ships with no icon), and test_app_icon_assets.py's `check_no_classic_set` keeps the
+    shadowed sets from coming back.
+  * The bracket chord trap: an open multi-segment stroked subpath (`M a L b L c`) renders a visible
+    closing chord from its last point back to its first, in the generation-26 glass render and in
+    actool's flattened iOS and macOS fallback. The shipped bracket is split into one-segment
+    subpaths, pixel-identical at generation 27. `check_mark_kept` pins that split against the
+    master, and `check_no_open_polyline` forbids an unsplit path in any asset.
+  * The two copies: each Xcode project builds from its own app directory, so the package exists
+    twice. `check_copies_identical` and the generator check keep them byte-identical to each other
+    and to what the generator derives.
 
 Every check is a function over a repo root returning violations (empty == pass), with a "bites"
 test that runs it on a mutated copy. This suite must never report a skip; SuiteNeverSkipsTests
@@ -21,7 +38,6 @@ Run with:
 """
 
 import ast
-import hashlib
 import importlib.util
 import json
 import os
@@ -36,14 +52,15 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 SVG = "macOS/icon/nostromo-icon.svg"
 TOOLS = "macOS/icon/icon_tools.py"
-GLASS_DIR = "macOS/icon/glass"
-PKG = GLASS_DIR + "/NostromoGlass.icon"
-ICON_JSON = PKG + "/icon.json"
-ASSETS = PKG + "/Assets"
-MANIFEST = GLASS_DIR + "/glass-manifest.json"
+GENERATOR = "macOS/icon/build-icon.sh"
+PKGS = ["iOS/Nostromo/AppIcon.icon", "macOS/Nostromo/AppIcon.icon"]
 SHEET = "macOS/icon/preview/glass-appearances.png"
-PBXPROJS = ["macOS/Nostromo.xcodeproj/project.pbxproj", "iOS/Nostromo.xcodeproj/project.pbxproj"]
+REMOVED_GLASS_DIR = "macOS/icon/glass"
+IOS_PBXPROJ = "iOS/Nostromo.xcodeproj/project.pbxproj"
+MAC_PBXPROJ = "macOS/Nostromo.xcodeproj/project.pbxproj"
+PBXPROJS = [MAC_PBXPROJ, IOS_PBXPROJ]
 APP_DIRS = ["macOS/Nostromo", "iOS/Nostromo", "macOS/Nostromo.xcodeproj", "iOS/Nostromo.xcodeproj"]
+IOS_EXTENSION_RESOURCES_PHASE = "BT1800000000000000000006"  # NostromoNotificationService's Resources phase
 
 # Every key GLASS_SPEC writes into icon.json, and nothing else (see the module docstring).
 ALLOWED_KEYS = {
@@ -55,11 +72,15 @@ APPEARANCES = {"tinted"}  # `clear` is rejected by ictool; light/dark are valid 
 SHADOW_KINDS = {"neutral", "layer-color"}
 SVG_NS = "http://www.w3.org/2000/svg"
 
-# The sheet: 16 px padding; row 1 six 256 px renditions (6 * 272 + 16 = 1648 wide); row 2 the 8x
-# small sizes (16, 32, 58, 87); row 3 the generation-26 pair. Height 16 + 272 + (696 + 16) + 272.
-SHEET_SIZE = (1648, 1272)
+# The review sheet, pinned as a literal so a layout change is a deliberate edit here. Computed from
+# icon_tools.glass_sheet_layout(): 16 px padding; width is row 1, six 256 px renditions
+# (16 + 6 * 272 = 1648); height is 16 + 272 (row 1) + (696 + 16) (row 2, the 8x small sizes)
+# + 272 (row 3, the generation-26 pair) + (256 + 16) (row 4, the real Mac 16 and 32 px fallbacks
+# at 8x and the iOS 120 px fallback at 2x) = 1544.
+SHEET_SIZE = (1648, 1544)
 
-TREE = [SVG, TOOLS, GLASS_DIR, SHEET] + PBXPROJS
+# Everything these checks read, relative to a repo root (what the bites tests clone).
+TREE = [SVG, TOOLS] + PKGS + [SHEET] + PBXPROJS
 
 
 # ------------------------------------------------------------------ helpers
@@ -81,16 +102,20 @@ def _json(root, rel):
     return json.loads(_text(root, rel))
 
 
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
+def _asset_names(root, pkg):
+    d = _path(root, pkg + "/Assets")
+    return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
 
-def _asset_names(root):
-    return sorted(os.listdir(_path(root, ASSETS))) if os.path.isdir(_path(root, ASSETS)) else []
-
-
-def _package_files(root):
-    return [ICON_JSON] + [ASSETS + "/" + n for n in _asset_names(root)]
+def _tree_files(base):
+    """Every file under a directory as {path relative to it: bytes}."""
+    found = {}
+    for dirpath, _, names in os.walk(base):
+        for name in names:
+            full = os.path.join(dirpath, name)
+            with open(full, "rb") as fh:
+                found[os.path.relpath(full, base).replace(os.sep, "/")] = fh.read()
+    return found
 
 
 def _walk_keys(node, found):
@@ -120,8 +145,8 @@ def _master_by_id(root, ident):
     raise KeyError(ident)
 
 
-def _asset_by_id(root, name, ident):
-    for el in ET.fromstring(_bytes(root, ASSETS + "/" + name)).iter():
+def _asset_by_id(root, pkg, name, ident):
+    for el in ET.fromstring(_bytes(root, pkg + "/Assets/" + name)).iter():
         if el.get("id") == ident:
             return el
     return None
@@ -140,12 +165,80 @@ def _png_size(data):
     return struct.unpack(">II", data[16:24])
 
 
+def _per_copy(root, fn):
+    """Run fn(root, pkg) over both copies; every message names the copy it came from."""
+    v = []
+    for pkg in PKGS:
+        v.extend("%s: %s" % (pkg, m) for m in fn(root, pkg))
+    return v
+
+
+# --- path data: this module's own small parser, deliberately not the generator's ---
+
+_PATH_TOKEN = re.compile(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_ARITY = {"L": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "T": 2, "A": 7}
+
+
+def _flat(d):
+    """Path data as a flat list: command letters as strings, numbers as floats."""
+    return [t if t.isalpha() else float(t) for t in _PATH_TOKEN.findall(d)]
+
+
+def _one_segment_subpaths(master_d):
+    """The master's absolute `M a b L c d L e f ...` cut into one subpath per segment, as _flat() would read it."""
+    t = _flat(master_d)
+    ok = (len(t) >= 6 and len(t) % 3 == 0 and t[0] == "M"
+          and all(t[i] == "L" for i in range(3, len(t), 3)))
+    if not ok:
+        raise ValueError("master bracket is not absolute M x y then L x y segments: %r; extend this parser" % master_d)
+    pts = [tuple(t[i + 1:i + 3]) for i in range(0, len(t), 3)]
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        out += ["M", a[0], a[1], "L", b[0], b[1]]
+    return out
+
+
+def _subpath_segments(d):
+    """Segment count of each subpath in path data (M starts a subpath; each drawing command adds its segments)."""
+    counts, tokens, i = [], _PATH_TOKEN.findall(d), 0
+    while i < len(tokens):
+        cmd = tokens[i].upper()
+        nums = 0
+        i += 1
+        while i < len(tokens) and not tokens[i].isalpha():
+            nums += 1
+            i += 1
+        if cmd == "M":
+            counts.append(0)
+        elif counts and cmd in _ARITY:
+            counts[-1] += max(1, nums // _ARITY[cmd])
+    return counts
+
+
+def _is_unfilled(el):
+    return el.get("fill") == "none" or bool(re.search(r"fill\s*:\s*none", el.get("style", "")))
+
+
+# --- project files: simple regexes over the pbxproj text ---
+
+def _objects(text, isa):
+    """(id, body) of each top-level multi-line object of this isa."""
+    for m in re.finditer(r"^\t\t(\w+)[^\n]*= \{\n(.*?)^\t\t\};", text, re.M | re.S):
+        if re.search(r"^\t\t\tisa = %s;" % isa, m.group(2), re.M):
+            yield m.group(1), m.group(2)
+
+
+def _id_list(body, key):
+    m = re.search(r"^\t\t\t%s = \(\n(.*?)^\t\t\t\);" % key, body, re.M | re.S)
+    return re.findall(r"^\t+(\w+)", m.group(1), re.M) if m else []
+
+
 # ------------------------------------------------------------------ checks
 
-def check_package_parses(root):
+def _parses(root, pkg):
     v = []
     try:
-        doc = _json(root, ICON_JSON)
+        doc = _json(root, pkg + "/icon.json")
     except (OSError, ValueError) as exc:
         return ["icon.json is missing or not valid JSON: %s" % exc]
     keys = set()
@@ -162,15 +255,19 @@ def check_package_parses(root):
     return v
 
 
-def check_assets(root):
+def check_package_parses(root):
+    return _per_copy(root, _parses)
+
+
+def _assets(root, pkg):
     """Every image-name is a file in Assets/, every file there is referenced, names are plain."""
     v = []
     try:
-        doc = _json(root, ICON_JSON)
+        doc = _json(root, pkg + "/icon.json")
     except (OSError, ValueError):
         return ["icon.json is missing or not valid JSON"]
     referenced = {d["image-name"] for d in _walk_dicts(doc) if "image-name" in d}
-    present = set(_asset_names(root))
+    present = set(_asset_names(root, pkg))
     for name in sorted(referenced):
         if "/" in name or ".." in name:
             v.append("image-name %r is not a plain file name" % name)
@@ -181,42 +278,54 @@ def check_assets(root):
     return v
 
 
-def check_no_network(root):
+def check_assets(root):
+    return _per_copy(root, _assets)
+
+
+def _no_network(root, pkg):
     v = []
-    files = [ICON_JSON] + [ASSETS + "/" + n for n in _asset_names(root)]
-    for rel in files:
+    files = ["icon.json"] + ["Assets/" + n for n in _asset_names(root, pkg)]
+    for name in files:
         try:
-            text = _text(root, rel)
+            text = _text(root, pkg + "/" + name)
         except OSError:
             continue
         for url in re.findall(r"https?://[^\s\"'<>)]+", text):
             if url != SVG_NS:
-                v.append("%s references %s" % (rel, url))
+                v.append("%s references %s" % (name, url))
         for pattern, why in ((r"<image\b", "<image"), (r"@import", "@import"), (r"<text\b", "<text")):
             if re.search(pattern, text):
-                v.append("%s contains %s" % (rel, why))
+                v.append("%s contains %s" % (name, why))
         for href in re.findall(r"href\s*=\s*[\"']([^\"']*)[\"']", text):
             if not href.startswith("#"):
-                v.append("%s has an href that is not local: %s" % (rel, href))
+                v.append("%s has an href that is not local: %s" % (name, href))
         for ref in re.findall(r"url\(([^)]*)\)", text):
             if not ref.startswith("#"):
-                v.append("%s has url(%s) that is not local" % (rel, ref))
+                v.append("%s has url(%s) that is not local" % (name, ref))
     return v
 
 
-def check_mark_kept(root):
+def check_no_network(root):
+    return _per_copy(root, _no_network)
+
+
+def _mark_kept(root, pkg):
     v = []
     try:
         bracket = _master_by_id(root, "bracket")
-        got = _asset_by_id(root, "frame.svg", "bracket")
+        got = _asset_by_id(root, pkg, "frame.svg", "bracket")
         if got is None:
             v.append("frame.svg has no #bracket")
         else:
-            for attr in ("d", "stroke", "stroke-width"):
+            # The shipped path is the master's polyline cut into one-segment subpaths (the chord trap).
+            if _flat(got.get("d") or "") != _one_segment_subpaths(bracket.get("d")):
+                v.append("frame.svg bracket d %r is not the master's %r split into one-segment subpaths"
+                         % (got.get("d"), bracket.get("d")))
+            for attr in ("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin"):
                 if got.get(attr) != bracket.get(attr):
                     v.append("frame.svg bracket %s %r differs from the master's %r"
                              % (attr, got.get(attr), bracket.get(attr)))
-        dot, got_dot = _master_by_id(root, "dot"), _asset_by_id(root, "dot.svg", "dot")
+        dot, got_dot = _master_by_id(root, "dot"), _asset_by_id(root, pkg, "dot.svg", "dot")
         if got_dot is None:
             v.append("dot.svg has no #dot")
         else:
@@ -226,67 +335,148 @@ def check_mark_kept(root):
         stops = [s.get("stop-color") for s in _master_by_id(root, "bg").iter("{%s}stop" % SVG_NS)]
         want = ["srgb:%.5f,%.5f,%.5f,1.00000" % tuple(int(c.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))
                 for c in stops]
-        if _json(root, ICON_JSON).get("fill", {}).get("linear-gradient") != want:
+        if _json(root, pkg + "/icon.json").get("fill", {}).get("linear-gradient") != want:
             v.append("icon.json background gradient differs from #bg's stops %s" % stops)
     except (OSError, KeyError, ValueError, ET.ParseError) as exc:
         v.append("could not compare the package with the master: %r" % exc)
     return v
 
 
+def check_mark_kept(root):
+    return _per_copy(root, _mark_kept)
+
+
+def _no_open_polyline(root, pkg):
+    v = []
+    for name in _asset_names(root, pkg):
+        if not name.endswith(".svg"):
+            continue
+        try:
+            tree = ET.fromstring(_bytes(root, pkg + "/Assets/" + name))
+        except (OSError, ET.ParseError) as exc:
+            v.append("Assets/%s could not be parsed: %r" % (name, exc))
+            continue
+        for el in tree.iter("{%s}path" % SVG_NS):
+            if not _is_unfilled(el):
+                continue
+            for n in _subpath_segments(el.get("d") or ""):
+                if n > 1:
+                    v.append("Assets/%s path %r has an unfilled subpath of %d segments: the glass render and "
+                             "actool's flattened fallback draw a closing chord artifact across it; split it "
+                             "into one-segment subpaths (icon_tools.py _split_polyline)"
+                             % (name, el.get("id") or el.get("d"), n))
+    return v
+
+
+def check_no_open_polyline(root):
+    return _per_copy(root, _no_open_polyline)
+
+
+def check_copies_identical(root):
+    """The two packages hold the same files with the same bytes."""
+    a, b = (_tree_files(_path(root, pkg)) for pkg in PKGS)
+    v = []
+    for name in sorted(set(a) | set(b)):
+        if name not in b:
+            v.append("%s has %s, which %s does not" % (PKGS[0], name, PKGS[1]))
+        elif name not in a:
+            v.append("%s has %s, which %s does not" % (PKGS[1], name, PKGS[0]))
+        elif a[name] != b[name]:
+            v.append("%s differs between the two copies: re-run %s" % (name, GENERATOR))
+    return v
+
+
 def check_generator_reproduces_package(root):
-    """The committed package is byte-identical to what `glass-layers` derives from the master."""
+    """Both committed packages are byte-identical to what `glass-layers` derives from the master."""
     v = []
     tmp = tempfile.mkdtemp()
     try:
-        out = os.path.join(tmp, "NostromoGlass.icon")
+        out = os.path.join(tmp, "AppIcon.icon")
         _load_tools(root).make_glass_layers(_path(root, SVG), out)
-        want = {"icon.json": open(os.path.join(out, "icon.json"), "rb").read()}
-        for n in os.listdir(os.path.join(out, "Assets")):
-            want["Assets/" + n] = open(os.path.join(out, "Assets", n), "rb").read()
-        have = {rel[len(PKG) + 1:]: _bytes(root, rel) for rel in _package_files(root)}
-        for name in sorted(set(want) | set(have)):
-            if name not in have:
-                v.append("%s is derived by the generator but not committed" % name)
-            elif name not in want:
-                v.append("%s is committed but the generator does not write it" % name)
-            elif want[name] != have[name]:
-                v.append("%s differs from the generator's output: re-run build-glass-icon.sh "
-                         "(or update GLASS_SPEC if it was tuned in Icon Composer)" % name)
+        want = _tree_files(out)
+        for pkg in PKGS:
+            have = _tree_files(_path(root, pkg))
+            for name in sorted(set(want) | set(have)):
+                if name not in have:
+                    v.append("%s: %s is derived by the generator but not committed" % (pkg, name))
+                elif name not in want:
+                    v.append("%s: %s is committed but the generator does not write it" % (pkg, name))
+                elif want[name] != have[name]:
+                    v.append("%s: %s differs from the generator's output: re-run %s "
+                             "(or update GLASS_SPEC if it was tuned in Icon Composer)" % (pkg, name, GENERATOR))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return v
 
 
-def check_glass_manifest(root):
+def _wired(root, rel):
+    """One project file: AppIcon.icon is a folder reference in the app's group and Resources phase, only."""
     v = []
-    m = _json(root, MANIFEST)
-    if m.get("source_sha256") != _sha(_bytes(root, SVG)):
-        v.append("nostromo-icon.svg changed since glass-manifest.json was written: re-run build-glass-icon.sh")
-    outputs = m.get("outputs", {})
-    for rel in _package_files(root) + [SHEET]:
-        if rel not in outputs:
-            v.append("%s is not in glass-manifest.json" % rel)
-    for rel, digest in sorted(outputs.items()):
-        if not os.path.isfile(_path(root, rel)):
-            v.append("glass-manifest.json lists %s, which does not exist" % rel)
-        elif _sha(_bytes(root, rel)) != digest:
-            v.append("%s differs from glass-manifest.json: re-run build-glass-icon.sh" % rel)
+    try:
+        text = _text(root, rel)
+    except OSError:
+        return ["%s is missing" % rel]
+    refs = [(m.group(1), m.group(2)) for m in re.finditer(
+        r"^\t\t(\w+) /\*[^\n]*\*/ = \{isa = PBXFileReference;([^\n]*)\};", text, re.M)
+        if "path = AppIcon.icon;" in m.group(2)]
+    if len(refs) != 1:
+        return ["%s has %d PBXFileReference entries with path = AppIcon.icon;, want exactly one" % (rel, len(refs))]
+    ref_id, ref_body = refs[0]
+    if "lastKnownFileType = folder.iconcomposer.icon;" not in ref_body:
+        v.append("%s: AppIcon.icon's PBXFileReference is not lastKnownFileType = folder.iconcomposer.icon; "
+                 "(Xcode would treat the package as an opaque folder or a plain file)" % rel)
+    build_files = re.findall(r"^\t\t(\w+) /\*[^\n]*\*/ = \{isa = PBXBuildFile; fileRef = %s\b" % ref_id, text, re.M)
+    if len(build_files) != 1:
+        v.append("%s has %d PBXBuildFile entries for AppIcon.icon, want exactly one" % (rel, len(build_files)))
+        bf_id = None
+    else:
+        bf_id = build_files[0]
+
+    phases = dict(_objects(text, "PBXResourcesBuildPhase"))
+    apps = [body for _, body in _objects(text, "PBXNativeTarget")
+            if 'productType = "com.apple.product-type.application";' in body]
+    if len(apps) != 1:
+        v.append("%s has %d application targets, want exactly one" % (rel, len(apps)))
+    elif bf_id:
+        app_phases = [p for p in _id_list(apps[0], "buildPhases") if p in phases]
+        if not any(bf_id in _id_list(phases[p], "files") for p in app_phases):
+            v.append("%s: AppIcon.icon (%s) is not in the application target's Resources phase: "
+                     "it would not be compiled and the app would have no icon" % (rel, bf_id))
+        for pid, body in sorted(phases.items()):
+            if pid not in app_phases and bf_id in _id_list(body, "files"):
+                v.append("%s: AppIcon.icon (%s) is also in Resources phase %s, which is not the application "
+                         "target's (an extension would bundle the app icon)" % (rel, bf_id, pid))
+
+    groups = [body for _, body in _objects(text, "PBXGroup") if re.search(r"^\t\t\tpath = Nostromo;", body, re.M)]
+    if len(groups) != 1:
+        v.append("%s has %d PBXGroup entries with path = Nostromo;, want exactly one" % (rel, len(groups)))
+    elif ref_id not in _id_list(groups[0], "children"):
+        v.append("%s: AppIcon.icon (%s) is not a child of the Nostromo group" % (rel, ref_id))
+
+    names = re.findall(r"ASSETCATALOG_COMPILER_APPICON_NAME = ([^;]+);", text)
+    if len(names) < 2:
+        v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME %d times, want at least two (Debug and Release)"
+                 % (rel, len(names)))
+    for n in sorted(set(names) - {"AppIcon"}):
+        v.append("%s sets ASSETCATALOG_COMPILER_APPICON_NAME = %s, want AppIcon (the package's name)" % (rel, n))
+    if "NostromoGlass" in text:
+        v.append("%s still mentions NostromoGlass, the experiment's name" % rel)
     return v
 
 
-def check_not_wired(root):
+def check_wired(root):
     v = []
     for rel in PBXPROJS:
-        if os.path.isfile(_path(root, rel)):
-            text = _text(root, rel)
-            for needle in (".icon", "NostromoGlass"):
-                if needle in text:
-                    v.append("%s mentions %s: the glass package must not be wired in" % (rel, needle))
+        v.extend(_wired(root, rel))
     for d in APP_DIRS:
         for dirpath, dirnames, _ in os.walk(_path(root, d)):
             for name in dirnames:
-                if name.endswith(".icon"):
-                    v.append("%s/%s is inside an app directory" % (os.path.relpath(dirpath, root), name))
+                found = os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")
+                if name.endswith(".icon") and found not in PKGS:
+                    v.append("%s is an .icon directory other than the two AppIcon.icon packages "
+                             "(actool silently picks one)" % found)
+    if os.path.exists(_path(root, REMOVED_GLASS_DIR)):
+        v.append("%s exists; the experiment's directory was removed when the package shipped" % REMOVED_GLASS_DIR)
     return v
 
 
@@ -300,32 +490,20 @@ def check_preview(root):
     return []
 
 
+ALL_CHECKS = [check_package_parses, check_assets, check_no_network, check_mark_kept, check_no_open_polyline,
+              check_copies_identical, check_generator_reproduces_package, check_wired, check_preview]
+
+
 # ------------------------------------------------------------------ tests
 
 class GlassIconTests(unittest.TestCase):
-    def test_package_parses(self):
-        self.assertEqual(check_package_parses(REPO_ROOT), [])
+    def test_every_check_passes_on_the_repo(self):
+        for check in ALL_CHECKS:
+            with self.subTest(check=check.__name__):
+                self.assertEqual(check(REPO_ROOT), [])
 
-    def test_assets(self):
-        self.assertEqual(check_assets(REPO_ROOT), [])
-
-    def test_no_network(self):
-        self.assertEqual(check_no_network(REPO_ROOT), [])
-
-    def test_mark_kept(self):
-        self.assertEqual(check_mark_kept(REPO_ROOT), [])
-
-    def test_generator_reproduces_package(self):
-        self.assertEqual(check_generator_reproduces_package(REPO_ROOT), [])
-
-    def test_glass_manifest(self):
-        self.assertEqual(check_glass_manifest(REPO_ROOT), [])
-
-    def test_not_wired(self):
-        self.assertEqual(check_not_wired(REPO_ROOT), [])
-
-    def test_preview(self):
-        self.assertEqual(check_preview(REPO_ROOT), [])
+    def test_the_pinned_sheet_size_is_what_the_generator_lays_out(self):
+        self.assertEqual(_load_tools(REPO_ROOT).glass_sheet_layout(), SHEET_SIZE)
 
 
 class BitesTests(unittest.TestCase):
@@ -349,6 +527,9 @@ class BitesTests(unittest.TestCase):
         with open(_path(self.root, rel), "w", encoding="utf-8") as fh:
             fh.write(new)
 
+    def restore(self, rel):
+        shutil.copy(_path(REPO_ROOT, rel), _path(self.root, rel))
+
     def assertBites(self, check, *needles):
         found = check(self.root)
         self.assertTrue(found, "%s passed on a mutated copy" % check.__name__)
@@ -356,90 +537,198 @@ class BitesTests(unittest.TestCase):
             self.assertTrue(any(needle in line for line in found), "%r not in %r" % (needle, found))
 
     def test_copy_is_clean(self):
-        for check in (check_package_parses, check_assets, check_no_network, check_mark_kept,
-                      check_generator_reproduces_package, check_glass_manifest, check_not_wired,
-                      check_preview):
+        for check in ALL_CHECKS:
             self.assertEqual(check(self.root), [], check.__name__)
 
+    # --- package and asset shape, on each copy ---
+
     def test_package_parses_bites_on_typo_key(self):
-        self.edit(ICON_JSON, lambda t: t.replace('"specular"', '"specualr"', 1))
-        self.assertBites(check_package_parses, "specualr")
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace('"specular"', '"specualr"', 1))
+        self.assertBites(check_package_parses, PKGS[0], "specualr")
 
     def test_package_parses_bites_on_bad_appearance(self):
-        self.edit(ICON_JSON, lambda t: t.replace('"tinted"', '"clear"', 1))
-        self.assertBites(check_package_parses, "clear")
+        self.edit(PKGS[1] + "/icon.json", lambda t: t.replace('"tinted"', '"clear"', 1))
+        self.assertBites(check_package_parses, PKGS[1], "clear")
 
     def test_package_parses_bites_on_invalid_json(self):
-        self.edit(ICON_JSON, lambda t: t + "{")
-        self.assertBites(check_package_parses, "not valid JSON")
+        self.edit(PKGS[0] + "/icon.json", lambda t: t + "{")
+        self.assertBites(check_package_parses, PKGS[0], "not valid JSON")
 
     def test_assets_bites_on_missing_file(self):
-        os.remove(_path(self.root, ASSETS + "/dot.svg"))
-        self.assertBites(check_assets, "dot.svg")
+        os.remove(_path(self.root, PKGS[1] + "/Assets/dot.svg"))
+        self.assertBites(check_assets, PKGS[1], "dot.svg")
 
     def test_assets_bites_on_unreferenced_file(self):
-        shutil.copy(_path(self.root, ASSETS + "/dot.svg"), _path(self.root, ASSETS + "/extra.svg"))
-        self.assertBites(check_assets, "extra.svg")
+        shutil.copy(_path(self.root, PKGS[0] + "/Assets/dot.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
+        self.assertBites(check_assets, PKGS[0], "extra.svg")
 
     def test_assets_bites_on_path_in_name(self):
-        self.edit(ICON_JSON, lambda t: t.replace('"dot.svg"', '"../dot.svg"', 1))
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace('"dot.svg"', '"../dot.svg"', 1))
         self.assertBites(check_assets, "plain file name")
 
     def test_no_network_bites_on_remote_href(self):
-        self.edit(ASSETS + "/dot.svg", lambda t: t.replace("<circle", '<image href="https://example.com/x.png"/><circle', 1))
-        self.assertBites(check_no_network, "https://example.com")
+        self.edit(PKGS[0] + "/Assets/dot.svg",
+                  lambda t: t.replace("<circle", '<image href="https://example.com/x.png"/><circle', 1))
+        self.assertBites(check_no_network, PKGS[0], "https://example.com")
 
     def test_no_network_bites_on_text(self):
-        self.edit(ASSETS + "/dot.svg", lambda t: t.replace("<circle", "<text>x</text><circle", 1))
-        self.assertBites(check_no_network, "<text")
+        self.edit(PKGS[1] + "/Assets/dot.svg", lambda t: t.replace("<circle", "<text>x</text><circle", 1))
+        self.assertBites(check_no_network, PKGS[1], "<text")
 
     def test_no_network_bites_on_external_url_ref(self):
-        self.edit(ASSETS + "/dot.svg", lambda t: t.replace('fill="#F5B23E"', 'fill="#F5B23E" filter="url(x.svg#f)"'))
-        self.assertBites(check_no_network, "url(")
+        self.edit(PKGS[1] + "/Assets/dot.svg",
+                  lambda t: t.replace('fill="#F5B23E"', 'fill="#F5B23E" filter="url(x.svg#f)"'))
+        self.assertBites(check_no_network, PKGS[1], "url(")
 
-    def test_mark_kept_bites_on_bracket_stroke(self):
-        self.edit(ASSETS + "/frame.svg", lambda t: t.replace('stroke-width="46"', 'stroke-width="40"'))
-        self.assertBites(check_mark_kept, "stroke-width")
+    # --- the mark is the master's, on each copy ---
+
+    def test_mark_kept_bites_on_bracket_stroke_width(self):
+        self.edit(PKGS[1] + "/Assets/frame.svg", lambda t: t.replace('stroke-width="46"', 'stroke-width="40"'))
+        self.assertBites(check_mark_kept, PKGS[1], "stroke-width")
+
+    def test_mark_kept_bites_on_bracket_caps(self):
+        self.edit(PKGS[0] + "/Assets/frame.svg",
+                  lambda t: t.replace('stroke-linecap="round"', 'stroke-linecap="butt"'))
+        self.assertBites(check_mark_kept, PKGS[0], "stroke-linecap")
+
+    def test_mark_kept_bites_on_bracket_joins(self):
+        self.edit(PKGS[0] + "/Assets/frame.svg",
+                  lambda t: t.replace('stroke-linejoin="round"', 'stroke-linejoin="miter"'))
+        self.assertBites(check_mark_kept, PKGS[0], "stroke-linejoin")
+
+    def test_mark_kept_bites_on_bracket_colour(self):
+        self.edit(PKGS[1] + "/Assets/frame.svg", lambda t: t.replace('stroke="#34E2C2"', 'stroke="#34E2C3"'))
+        self.assertBites(check_mark_kept, PKGS[1], "bracket stroke ")
+
+    def test_mark_kept_bites_on_bracket_geometry(self):
+        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("L 438 288", "L 430 288"))
+        self.assertBites(check_mark_kept, PKGS[0], "split into one-segment subpaths")
+
+    def test_mark_kept_bites_on_an_unsplit_bracket(self):
+        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("M 288 288 L 438 288", "L 438 288"))
+        self.assertBites(check_mark_kept, PKGS[0], "split into one-segment subpaths")
 
     def test_mark_kept_bites_on_dot_radius(self):
-        self.edit(ASSETS + "/dot.svg", lambda t: t.replace('r="80"', 'r="70"'))
-        self.assertBites(check_mark_kept, "dot.svg r")
+        self.edit(PKGS[1] + "/Assets/dot.svg", lambda t: t.replace('r="80"', 'r="70"'))
+        self.assertBites(check_mark_kept, PKGS[1], "dot.svg r")
 
     def test_mark_kept_bites_on_gradient(self):
-        self.edit(ICON_JSON, lambda t: t.replace("0.07843", "0.17843"))
-        self.assertBites(check_mark_kept, "gradient")
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace("0.07843", "0.17843"))
+        self.assertBites(check_mark_kept, PKGS[0], "gradient")
 
-    def test_generator_bites_on_hand_edit(self):
-        self.edit(ICON_JSON, lambda t: t.replace("0.4", "0.5", 1))
-        self.assertBites(check_generator_reproduces_package, "icon.json differs")
+    def test_mark_kept_expectation_follows_the_master(self):
+        """The expected split is computed from the master's bracket, not remembered."""
+        self.edit(SVG, lambda t: t.replace("M 288 438 L 288 288 L 438 288", "M 288 440 L 288 288 L 440 288"))
+        self.assertBites(check_mark_kept, "split into one-segment subpaths")
+
+    # --- the chord trap ---
+
+    def test_no_open_polyline_bites_on_the_masters_unsplit_bracket(self):
+        self.edit(PKGS[0] + "/Assets/frame.svg",
+                  lambda t: t.replace("M 288 438 L 288 288 M 288 288 L 438 288", "M 288 438 L 288 288 L 438 288"))
+        self.assertBites(check_no_open_polyline, PKGS[0], "frame.svg", "chord artifact")
+
+    def test_no_open_polyline_bites_in_any_asset_of_either_copy(self):
+        self.edit(PKGS[1] + "/Assets/dot.svg",
+                  lambda t: t.replace("<circle", '<path d="M 1 1 L 2 2 L 3 1" fill="none" stroke="#fff"/><circle', 1))
+        self.assertBites(check_no_open_polyline, PKGS[1], "dot.svg", "chord artifact")
+
+    def test_no_open_polyline_leaves_filled_paths_alone(self):
+        self.edit(PKGS[0] + "/Assets/dot.svg",
+                  lambda t: t.replace("<circle", '<path d="M 1 1 L 2 2 L 3 1" fill="#fff"/><circle', 1))
+        self.assertEqual(check_no_open_polyline(self.root), [])
+
+    # --- the copies and the generator ---
+
+    def test_copies_identical_bites_on_an_edited_icon_json(self):
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace("0.4", "0.5", 1))
+        self.assertBites(check_copies_identical, "icon.json differs between the two copies")
+
+    def test_copies_identical_bites_on_an_edited_asset(self):
+        self.edit(PKGS[1] + "/Assets/halo.svg", lambda t: t + "<!-- touched -->\n")
+        self.assertBites(check_copies_identical, "halo.svg differs between the two copies")
+
+    def test_copies_identical_bites_on_a_file_in_only_one_copy(self):
+        shutil.copy(_path(self.root, PKGS[0] + "/Assets/dot.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
+        self.assertBites(check_copies_identical, "extra.svg")
+
+    def test_generator_bites_on_a_hand_edit_in_either_copy(self):
+        for pkg in PKGS:
+            with self.subTest(pkg=pkg):
+                self.edit(pkg + "/icon.json", lambda t: t.replace("0.4", "0.5", 1))
+                self.assertBites(check_generator_reproduces_package, pkg + ": icon.json differs")
+                self.restore(pkg + "/icon.json")
 
     def test_generator_bites_on_master_change(self):
         self.edit(SVG, lambda t: t.replace('stroke-width="46"', 'stroke-width="50"'))
-        self.assertBites(check_generator_reproduces_package, "frame.svg differs")
+        self.assertBites(check_generator_reproduces_package, PKGS[0] + ": Assets/frame.svg differs",
+                         PKGS[1] + ": Assets/frame.svg differs")
 
-    def test_manifest_bites_on_changed_master(self):
-        self.edit(SVG, lambda t: t + "<!-- touched -->\n")
-        self.assertBites(check_glass_manifest, "build-glass-icon.sh")
+    def test_generator_bites_on_an_uncommitted_layer(self):
+        os.remove(_path(self.root, PKGS[1] + "/Assets/halo.svg"))
+        self.assertBites(check_generator_reproduces_package, PKGS[1],
+                         "halo.svg is derived by the generator but not committed")
 
-    def test_manifest_bites_on_changed_file(self):
-        self.edit(ASSETS + "/halo.svg", lambda t: t + "<!-- touched -->\n")
-        self.assertBites(check_glass_manifest, "halo.svg differs")
+    # --- wiring ---
 
-    def test_manifest_bites_on_unlisted_file(self):
-        self.edit(MANIFEST, lambda t: t.replace("macOS/icon/preview/glass-appearances.png", "macOS/icon/preview/other.png"))
-        self.assertBites(check_glass_manifest, "glass-appearances.png is not in")
+    def test_wired_bites_when_dropped_from_the_resources_phase(self):
+        for rel in PBXPROJS:
+            with self.subTest(project=rel):
+                self.edit(rel, lambda t: re.sub(r"^\t+\w+ /\* AppIcon\.icon in Resources \*/,\n", "", t, flags=re.M))
+                self.assertBites(check_wired, rel, "Resources phase")
+                self.restore(rel)
 
-    def test_manifest_bites_on_missing_file(self):
-        os.remove(_path(self.root, SHEET))
-        self.assertBites(check_glass_manifest, "does not exist")
+    def test_wired_bites_when_the_file_type_is_a_plain_folder(self):
+        for rel in PBXPROJS:
+            with self.subTest(project=rel):
+                self.edit(rel, lambda t: t.replace("lastKnownFileType = folder.iconcomposer.icon;",
+                                                   "lastKnownFileType = folder;"))
+                self.assertBites(check_wired, rel, "folder.iconcomposer.icon")
+                self.restore(rel)
 
-    def test_not_wired_bites_on_pbxproj_mention(self):
-        self.edit(PBXPROJS[1], lambda t: t + "\n/* NostromoGlass.icon */\n")
-        self.assertBites(check_not_wired, "NostromoGlass")
+    def test_wired_bites_when_also_added_to_the_extensions_resources_phase(self):
+        anchor = "\t\t\t\tBT1800000000000000000005 /* PrivacyInfo.xcprivacy in Resources */,\n"
+        icon = "\t\t\t\tGI0000000000000000000002 /* AppIcon.icon in Resources */,\n"
+        self.edit(IOS_PBXPROJ, lambda t: t.replace(anchor, anchor + icon))
+        self.assertBites(check_wired, IOS_PBXPROJ, IOS_EXTENSION_RESOURCES_PHASE, "not the application")
 
-    def test_not_wired_bites_on_icon_in_app_dir(self):
-        os.makedirs(_path(self.root, "iOS/Nostromo/AppIcon.icon"))
-        self.assertBites(check_not_wired, "app directory")
+    def test_wired_bites_when_missing_from_the_nostromo_group(self):
+        for rel in PBXPROJS:
+            with self.subTest(project=rel):
+                self.edit(rel, lambda t: re.sub(r"^\t+\w+ /\* AppIcon\.icon \*/,\n", "", t, flags=re.M))
+                self.assertBites(check_wired, rel, "Nostromo group")
+                self.restore(rel)
+
+    def test_wired_bites_when_the_file_reference_is_gone(self):
+        for rel in PBXPROJS:
+            with self.subTest(project=rel):
+                self.edit(rel, lambda t: re.sub(r"^\t\t\w+ /\* AppIcon\.icon \*/ = \{isa = PBXFileReference;[^\n]*\n",
+                                                "", t, flags=re.M))
+                self.assertBites(check_wired, rel, "PBXFileReference")
+                self.restore(rel)
+
+    def test_wired_bites_on_a_wrong_appicon_name(self):
+        self.edit(MAC_PBXPROJ, lambda t: t.replace("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;",
+                                                   "ASSETCATALOG_COMPILER_APPICON_NAME = NostromoGlass;", 1))
+        self.assertBites(check_wired, MAC_PBXPROJ, "want AppIcon")
+
+    def test_wired_bites_on_a_missing_appicon_name(self):
+        self.edit(IOS_PBXPROJ, lambda t: t.replace("ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;", "", 1))
+        self.assertBites(check_wired, IOS_PBXPROJ, "at least two")
+
+    def test_wired_bites_on_the_experiments_name(self):
+        self.edit(IOS_PBXPROJ, lambda t: t + "\n/* NostromoGlass.icon */\n")
+        self.assertBites(check_wired, "NostromoGlass")
+
+    def test_wired_bites_on_a_stray_icon_directory(self):
+        os.makedirs(_path(self.root, "iOS/Nostromo/Other.icon"))
+        self.assertBites(check_wired, "iOS/Nostromo/Other.icon", "other than the two AppIcon.icon packages")
+
+    def test_wired_bites_on_the_experiments_directory_coming_back(self):
+        os.makedirs(_path(self.root, REMOVED_GLASS_DIR))
+        self.assertBites(check_wired, REMOVED_GLASS_DIR)
+
+    # --- the sheet ---
 
     def test_preview_bites_on_wrong_size(self):
         with open(_path(self.root, SHEET), "r+b") as fh:

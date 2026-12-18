@@ -445,8 +445,7 @@ mac-run: mac mac-kill
 	open -n "$(APP_BUNDLE)"
 	@echo "Nostromo launched."
 
-## Regenerate every icon file (macOS and iOS catalogs, glyph, preview, manifest) from macOS/icon/nostromo-icon.svg
-## The script writes both asset catalogs in place; there is no copy step.
+## Regenerate the app icon (both apps' AppIcon.icon), glyph, review sheet and manifest from macOS/icon/nostromo-icon.svg
 mac-icon:
 	macOS/icon/build-icon.sh
 

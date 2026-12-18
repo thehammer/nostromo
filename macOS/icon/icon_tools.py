@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 """Helpers for build-icon.sh (Python 3 standard library only).
 
-  variants <master.svg> <outdir>     write the variant SVGs derived from the master
-  glyph <master.svg> <out.svg>       write the one-colour glyph
-  strip-alpha <in.png> <out.png>     8-bit RGBA PNG -> 8-bit RGB (colour type 2)
-  preview <out.png> <png>...         side-by-side, 8x nearest neighbour
-  manifest <repo> <out.json> <svg> <rsvg-version> <file>...
-  glass-layers <master.svg> <pkg.icon>        write the glass package's layers and icon.json
-  glass-sheet <out.png> <ictool-export-dir>   compose the appearance sheet from ictool PNGs
-  glass-manifest <repo> <out.json> <svg> <ictool-version-json> <design-generation> <file>...
+  glyph <master.svg> <out.svg>                 write the one-colour glyph
+  glass-layers <master.svg> <pkg.icon>         write the AppIcon.icon package's layers and icon.json
+  fallback-check <build-dir>                   check actool's output (plists, assetutil JSON, mark probe)
+  glass-sheet <out.png> <build-dir>            compose the review sheet from ictool PNGs and the fallbacks
+  manifest <repo> <out.json> <svg> <ictool-version-json> <actool-version-json> <generation> <file>...
 
 Every output is deterministic: same input bytes, same output bytes.
 """
@@ -16,6 +13,7 @@ import copy
 import hashlib
 import json
 import os
+import plistlib
 import struct
 import sys
 import xml.etree.ElementTree as ET
@@ -23,14 +21,6 @@ import zlib
 
 SVG_NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG_NS)
-
-# Apple's macOS icon grid: 824 x 824 body centred on 1024, radius 185.
-MAC_BODY = 824
-MAC_SCALE = MAC_BODY / 1024
-MAC_INSET = (1024 - MAC_BODY) / 2
-MAC_RADIUS = 185
-TINY_STROKE = 64  # bracket stroke at 16 and 32 px (master: 46)
-
 
 def _q(tag):
     return "{%s}%s" % (SVG_NS, tag)
@@ -59,60 +49,6 @@ def _load(path):
 def _write(root, path):
     ET.indent(root, space="  ")
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
-
-
-def _no_glow(root):
-    del _by_id(root, "frame").attrib["filter"]
-    del _by_id(root, "dot").attrib["filter"]
-    _remove(root, "node-halo")
-
-
-def _mac_grid(root):
-    """Shrink the art to the 824 grid; rx is chosen so the drawn radius is 185."""
-    _by_id(root, "bg-rect").set("rx", repr(MAC_RADIUS / MAC_SCALE))
-    _by_id(root, "bg-rect").set("ry", repr(MAC_RADIUS / MAC_SCALE))
-    _by_id(root, "art").set(
-        "transform", "translate(%g %g) scale(%.10f)" % (MAC_INSET, MAC_INSET, MAC_SCALE))
-
-
-def _transparent(root):
-    _remove(root, "bg-rect")
-
-
-def make_variants(master, outdir):
-    os.makedirs(outdir, exist_ok=True)
-    base = _load(master)
-
-    def out(name, mutate):
-        root = copy.deepcopy(base)
-        mutate(root)
-        _write(root, os.path.join(outdir, name + ".svg"))
-
-    def ios_light(r):
-        for a in ("rx", "ry"):
-            _by_id(r, "bg-rect").set(a, "0")
-
-    def ios_tinted(r):
-        _transparent(r)
-        _no_glow(r)
-        _remove(r, "dot-ring")
-        _by_id(r, "bracket").set("stroke", "#FFFFFF")
-        _by_id(r, "dot").set("fill", "#FFFFFF")
-
-    def mac_small(r):
-        _mac_grid(r)
-        _no_glow(r)
-
-    def mac_tiny(r):
-        mac_small(r)
-        _by_id(r, "bracket").set("stroke-width", str(TINY_STROKE))
-
-    out("ios-light", ios_light)
-    out("ios-dark", _transparent)
-    out("ios-tinted", ios_tinted)
-    out("mac", _mac_grid)
-    out("mac-small", mac_small)  # 64 px: no glow, no halo
-    out("mac-tiny", mac_tiny)    # 16, 32 px: no glow, no halo, heavier stroke
 
 
 def make_glyph(master, out_path):
@@ -202,55 +138,8 @@ def encode_png(w, h, rows, ctype=2):
             + _chunk(b"IEND", b""))
 
 
-def strip_alpha(src, dst):
-    """Drop the alpha channel (the iOS light master is fully opaque, so nothing is lost)."""
-    w, h, ch, rows = decode_png(open(src, "rb").read())
-    if ch == 4:
-        for y, r in enumerate(rows):
-            assert all(a == 255 for a in r[3::4]), "alpha is not fully opaque in %s" % src
-            rows[y] = bytearray(b for i, b in enumerate(r) if i % 4 != 3)
-    open(dst, "wb").write(encode_png(w, h, rows))
-
-
-def make_preview(dst, sources, scale=8, pad=2, bg=(0xE6, 0xE6, 0xE6)):
-    """Sources side by side on a light ground, each enlarged `scale`x nearest neighbour."""
-    tiles = []
-    for s in sources:
-        w, h, ch, rows = decode_png(open(s, "rb").read())
-        tiles.append((w, h, ch, rows))
-    height = (max(t[1] for t in tiles) + 2 * pad) * scale
-    width = (sum(t[0] + pad for t in tiles) + pad) * scale
-    canvas = [bytearray(bytes(bg) * width) for _ in range(height)]
-    x0 = pad * scale
-    for w, h, ch, rows in tiles:
-        y0 = pad * scale
-        for y in range(h):
-            line = bytearray()
-            for x in range(w):
-                px = rows[y][x * ch:(x + 1) * ch]
-                a = px[3] if ch == 4 else 255
-                rgb = bytes((px[i] * a + bg[i] * (255 - a) + 127) // 255 for i in range(3))
-                line += rgb * scale
-            for dy in range(scale):
-                canvas[y0 + y * scale + dy][x0 * 3:(x0 + w * scale) * 3] = line
-        x0 += (w + pad) * scale
-    open(dst, "wb").write(encode_png(width, height, canvas))
-
-
 def sha256(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
-
-
-def make_manifest(repo, dst, svg, rsvg_version, files):
-    doc = {
-        "source": os.path.relpath(svg, repo),
-        "source_sha256": sha256(svg),
-        "rsvg_convert": rsvg_version,
-        "outputs": {os.path.relpath(f, repo): sha256(f) for f in sorted(files)},
-    }
-    with open(dst, "w") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True)
-        fh.write("\n")
 
 
 # ---------------------------------------------------------------- glass icon package
@@ -290,9 +179,26 @@ def _srgb(hexcolor):
     return "srgb:%.5f,%.5f,%.5f,1.00000" % (r, g, b)
 
 
+def _split_polyline(d):
+    """`M a b L c d L e f` -> `M a b L c d M c d L e f` (one segment per subpath).
+
+    Why: an open multi-segment subpath gets a visible closing chord (the line from its last point back to
+    its first) in the generation-26 glass render and in actool's flattened iOS/macOS fallback. One-segment
+    subpaths have a zero-area chord. With round caps, two caps at the vertex draw the same shape as one
+    round join at 90 degrees, so generation 27 is pixel-identical. Only absolute M then L is accepted.
+    """
+    tokens = d.split()
+    if (len(tokens) < 6 or len(tokens) % 3 != 0 or tokens[0] != "M"
+            or any(tokens[i] != "L" for i in range(3, len(tokens), 3))):
+        raise ValueError("bracket path is not an absolute M x y followed by L x y segments: %r" % d)
+    pts = [(tokens[i + 1], tokens[i + 2]) for i in range(0, len(tokens), 3)]
+    return " ".join("M %s %s L %s %s" % (a + b) for a, b in zip(pts, pts[1:]))
+
+
 def _glass_layer_svgs(master):
     src = _load(master)
-    bracket = _by_id(src, "bracket")
+    bracket = copy.deepcopy(_by_id(src, "bracket"))
+    bracket.set("d", _split_polyline(bracket.get("d")))
     uses = []
     for angle in (0, 90, 180, 270):
         use = ET.Element(_q("use"), {"href": "#bracket"})
@@ -351,21 +257,24 @@ def make_glass_layers(master, pkg, spec=None):
 
 
 def glass_sheet_layout():
-    """(width, height): row 1 six 256 px renditions, row 2 four 8x small sizes, row 3 generation 26."""
+    """(width, height): row 1 six 256 px renditions, row 2 four 8x small sizes, row 3 generation 26,
+    row 4 the real fallbacks (Mac 16 and 32 px at 8x, iOS 120 px at 2x)."""
     pad, big = 16, 256
     row1 = pad + 6 * (big + pad)
     row2 = 8 * (16 + 32 + 58 + 87) + pad * 5
-    return max(row1, row2), pad + (big + pad) + (8 * 87 + pad) + (big + pad)
+    return max(row1, row2), pad + (big + pad) + (8 * 87 + pad) + (big + pad) + (8 * 32 + pad)
 
 
-def make_glass_sheet(dst, exports, bg=(0x80, 0x80, 0x80)):
-    """exports: dir holding <Rendition>-256.png, Default-<px>.png and <Rendition>-256-gen26.png."""
+def make_glass_sheet(dst, build, bg=(0x80, 0x80, 0x80)):
+    """build: dir holding exports/<Rendition>-256.png, exports/Default-<px>.png,
+    exports/<Rendition>-256-gen26.png, fallback-mac.iconset/ and actool-ios/AppIcon60x60@2x.png."""
     pad, big, scale = 16, 256, 8
+    exports = os.path.join(build, "exports")
     width, height = glass_sheet_layout()
     canvas = [bytearray(bytes(bg) * width) for _ in range(height)]
 
-    def paste(name, x0, y0, zoom):
-        w, h, ch, rows = decode_png(open(os.path.join(exports, name), "rb").read())
+    def paste(path, x0, y0, zoom):
+        w, h, ch, rows = decode_png(open(path, "rb").read())
         for y in range(h):
             line = bytearray()
             for x in range(w):
@@ -379,23 +288,122 @@ def make_glass_sheet(dst, exports, bg=(0x80, 0x80, 0x80)):
     y0 = pad
     x = pad
     for r in GLASS_RENDITIONS:
-        x += paste("%s-%d.png" % (r, big), x, y0, 1) + pad
+        x += paste(os.path.join(exports, "%s-%d.png" % (r, big)), x, y0, 1) + pad
     y0 += big + pad
     x = pad
     for px in (16, 32, 58, 87):
-        x += paste("Default-%d.png" % px, x, y0, scale) + pad
+        x += paste(os.path.join(exports, "Default-%d.png" % px), x, y0, scale) + pad
     y0 += 8 * 87 + pad
     x = pad
     for r in ("Default", "TintedDark"):  # design generation 26: what iOS 26 devices show
-        x += paste("%s-%d-gen26.png" % (r, big), x, y0, 1) + pad
+        x += paste(os.path.join(exports, "%s-%d-gen26.png" % (r, big)), x, y0, 1) + pad
+    y0 += big + pad
+    x = pad
+    mac = os.path.join(build, "fallback-mac.iconset")
+    x += paste(os.path.join(mac, "icon_16x16.png"), x, y0, scale) + pad
+    x += paste(os.path.join(mac, "icon_16x16@2x.png"), x, y0, scale) + pad
+    x += paste(os.path.join(build, "actool-ios", "AppIcon60x60@2x.png"), x, y0, 2) + pad
     open(dst, "wb").write(encode_png(width, height, canvas))
 
 
-def make_glass_manifest(repo, dst, svg, ictool_version, generation, files):
+# ---------------------------------------------------------------- compile check
+MIN_TEAL, MIN_AMBER = 2.0, 0.8  # percent of pixels, after compositing alpha over black
+
+
+def mark_figures(png_path):
+    """(teal %, amber %) of the pixels, with alpha composited over black."""
+    w, h, ch, rows = decode_png(open(png_path, "rb").read())
+    teal = amber = 0
+    for row in rows:
+        for x in range(w):
+            r, g, b = row[x * ch], row[x * ch + 1], row[x * ch + 2]
+            if ch == 4:
+                a = row[x * ch + 3]
+                r, g, b = (r * a + 127) // 255, (g * a + 127) // 255, (b * a + 127) // 255
+            if g >= 90 and g - r >= 40 and b - r >= 20:
+                teal += 1
+            elif r >= 150 and r - b >= 60 and g >= 80:
+                amber += 1
+    n = w * h
+    return 100.0 * teal / n, 100.0 * amber / n
+
+
+def fallback_check(build):
+    """Check actool's iOS and Mac output under `build`; returns one string per problem."""
+    p = []
+    ios, mac = os.path.join(build, "actool-ios"), os.path.join(build, "actool-mac")
+
+    def plist(path):
+        with open(path, "rb") as fh:
+            return plistlib.load(fh)
+
+    def cars(name):
+        with open(os.path.join(build, name)) as fh:
+            return json.load(fh)
+
+    # partial plists
+    ip = plist(os.path.join(build, "actool-ios.plist"))
+    for key, files in (("CFBundleIcons", ["AppIcon60x60"]), ("CFBundleIcons~ipad", ["AppIcon60x60", "AppIcon76x76"])):
+        prim = ip.get(key, {}).get("CFBundlePrimaryIcon", {})
+        if prim.get("CFBundleIconName") != "AppIcon":
+            p.append("iOS plist %s: CFBundleIconName is %r, want 'AppIcon'" % (key, prim.get("CFBundleIconName")))
+        if prim.get("CFBundleIconFiles") != files:
+            p.append("iOS plist %s: CFBundleIconFiles is %r, want %r" % (key, prim.get("CFBundleIconFiles"), files))
+    mp = plist(os.path.join(build, "actool-mac.plist"))
+    if mp.get("CFBundleIconFile") != "AppIcon" or mp.get("CFBundleIconName") != "AppIcon":
+        p.append("Mac plist: CFBundleIconFile/CFBundleIconName are %r/%r, want AppIcon/AppIcon"
+                 % (mp.get("CFBundleIconFile"), mp.get("CFBundleIconName")))
+
+    # assetutil JSON, iOS
+    car = cars("actool-ios-car.json")
+    big = [e for e in car if e.get("AssetType") == "Icon Image" and e.get("Name") == "AppIcon"
+           and e.get("PixelWidth") == 1024 and e.get("PixelHeight") == 1024]
+    for idiom in ("phone", "pad"):
+        for appearance in ("", "UIAppearanceDark", "ISAppearanceTintable"):
+            if not any(e.get("Idiom") == idiom and e.get("Appearance", "") == appearance for e in big):
+                p.append("iOS Assets.car: no 1024 AppIcon rendition for idiom %s, appearance %r" % (idiom, appearance or "any"))
+    for e in big:
+        if e.get("Opaque") is not True:
+            p.append("iOS Assets.car: 1024 AppIcon rendition %s (%s, %s) is not opaque"
+                     % (e.get("RenditionName"), e.get("Idiom"), e.get("Appearance", "any")))
+    if not any(e.get("AssetType") == "IconImageStack" and e.get("Name") == "AppIcon" for e in car):
+        p.append("iOS Assets.car: no IconImageStack named AppIcon")
+    if not any(e.get("Name") == "AccentColor" for e in car):
+        p.append("iOS Assets.car: AccentColor is missing")
+    for name, c in (("iOS", car), ("Mac", cars("actool-mac-car.json"))):
+        for e in c:
+            if e.get("RenditionName", "").startswith("icon_"):
+                p.append("%s Assets.car: classic-set rendition %s leaked in" % (name, e["RenditionName"]))
+    mcar = cars("actool-mac-car.json")
+    if not any(e.get("AssetType") == "IconImageStack" and e.get("Name") == "AppIcon" for e in mcar):
+        p.append("Mac Assets.car: no IconImageStack named AppIcon")
+    if not any(e.get("AssetType") == "Icon Image" and e.get("Name") == "AppIcon" for e in mcar):
+        p.append("Mac Assets.car: no Icon Image rendition for AppIcon")
+
+    # mark probe
+    images = [os.path.join(ios, "AppIcon60x60@2x.png"), os.path.join(ios, "AppIcon76x76@2x~ipad.png")]
+    images += [os.path.join(build, "fallback-mac.iconset", n) for n in (
+        "icon_16x16.png", "icon_16x16@2x.png", "icon_128x128.png", "icon_128x128@2x.png")]
+    for path in images:
+        if not os.path.exists(path):
+            p.append("missing fallback image %s" % os.path.relpath(path, build))
+            continue
+        teal, amber = mark_figures(path)
+        print("%-40s teal %5.1f%%  amber %4.1f%%" % (os.path.relpath(path, build), teal, amber))
+        if teal < MIN_TEAL or amber < MIN_AMBER:
+            p.append("%s lost the mark: teal %.1f%% (min %.1f), amber %.1f%% (min %.1f)"
+                     % (os.path.relpath(path, build), teal, MIN_TEAL, amber, MIN_AMBER))
+    return p
+
+
+def make_manifest(repo, dst, svg, ictool_version, actool_version, generation, files):
+    actool = json.loads(actool_version)["com.apple.actool.version"]
     doc = {
         "source": os.path.relpath(svg, repo),
         "source_sha256": sha256(svg),
         "ictool": json.dumps(json.loads(ictool_version), sort_keys=True, separators=(",", ":")),
+        "actool": json.dumps({k: actool[k] for k in ("short-bundle-version", "bundle-version")},
+                             sort_keys=True, separators=(",", ":")),
         "design_generation": int(generation),
         "outputs": {os.path.relpath(f, repo): sha256(f) for f in sorted(files)},
     }
@@ -406,22 +414,20 @@ def make_glass_manifest(repo, dst, svg, ictool_version, generation, files):
 
 def main(argv):
     cmd, args = argv[1], argv[2:]
-    if cmd == "variants":
-        make_variants(*args)
-    elif cmd == "glyph":
+    if cmd == "glyph":
         make_glyph(*args)
-    elif cmd == "strip-alpha":
-        strip_alpha(*args)
-    elif cmd == "preview":
-        make_preview(args[0], args[1:])
-    elif cmd == "manifest":
-        make_manifest(args[0], args[1], args[2], args[3], args[4:])
     elif cmd == "glass-layers":
         make_glass_layers(*args)
     elif cmd == "glass-sheet":
         make_glass_sheet(*args)
-    elif cmd == "glass-manifest":
-        make_glass_manifest(args[0], args[1], args[2], args[3], args[4], args[5:])
+    elif cmd == "fallback-check":
+        problems = fallback_check(*args)
+        for p in problems:
+            print("error: " + p, file=sys.stderr)
+        if problems:
+            sys.exit(1)
+    elif cmd == "manifest":
+        make_manifest(args[0], args[1], args[2], args[3], args[4], args[5], args[6:])
     else:
         sys.exit("unknown command %s" % cmd)
 
