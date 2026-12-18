@@ -38,7 +38,8 @@ use crate::{
     data::{
         dirty_file,
         perri_curation::{
-            AlsoReviewed, DependabotFacts, MyVerdict, QueueCuration, QueueGroup, QueueReason,
+            AlsoReviewed, DependabotFacts, ManualState, MyVerdict, QueueCuration, QueueGroup,
+            QueueReason, Resurface, SetBy,
         },
     },
 };
@@ -168,6 +169,31 @@ pub struct PrQueueItem {
     /// What the daemon read about a dependabot PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependabot: Option<DependabotFacts>,
+    /// Why the row is hidden (or shown by hand), who said so, and what brings
+    /// it back: a manual state, or the dependabot rule's hold.  Absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<HiddenFacts>,
+}
+
+/// The facts behind a manual state or a rule hold, as a row carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HiddenFacts {
+    pub state: ManualState,
+    /// The short note a person or Perri typed; empty for a rule.
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_to: Option<String>,
+    #[serde(default)]
+    pub set_by: SetBy,
+    /// Absent for a rule hold (the rule holds while it applies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resurface_on: Vec<Resurface>,
 }
 
 fn default_bucket() -> String {

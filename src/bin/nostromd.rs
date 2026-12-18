@@ -1770,8 +1770,27 @@ impl nostromo::agents::AgentSpawner for RealAgentSpawner {
     }
 
     fn start_perri(&mut self) -> nostromo::agents::PerriSources {
-        let (queue_rx, queue_refresh_tx, queue_relay_tx) =
-            PerriQueueNativeSource::spawn(self.config.clone(), Some(self.state_root.clone()));
+        // The manual states (defer, ignore, hold): their store and audit live
+        // beside the queue revision, on this Mac's clock and zone. The Mac
+        // app's verbs reach them through the handle.
+        let manual = nostromo::data::perri_curation::handle::ManualStates::load(
+            &self.state_root,
+            Arc::new(nostromo::data::perri_curation::clock::SystemClock::new()),
+        );
+        let (queue_handle, queue_commands) =
+            nostromo::data::perri_curation::handle::HiddenStoreHandle::channel(
+                &nostromo::push::local_host_label(self.config.host_name.as_deref()),
+            );
+        self.session_mgr
+            .lock()
+            .unwrap()
+            .configure_perri_queue_handle(queue_handle);
+        let (queue_rx, queue_refresh_tx, queue_relay_tx) = PerriQueueNativeSource::spawn(
+            self.config.clone(),
+            Some(self.state_root.clone()),
+            manual,
+            queue_commands,
+        );
         // W7 — D8 backstop. The PR source serves a pin only while its focus still
         // exists, so a missed eviction cannot resurrect one. `None` until a client
         // has actually pushed a registry: an empty registry means "nobody has told

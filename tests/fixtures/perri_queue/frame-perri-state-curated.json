@@ -82,6 +82,50 @@
         "package": "left-pad",
         "batch_ready": false,
         "has_foreign_commits": false
+      },
+      "hidden": {
+        "state": "held",
+        "reason": "",
+        "set_by": {
+          "kind": "rule",
+          "label": ""
+        },
+        "resurface_on": [
+          "target_version"
+        ]
+      }
+    },
+    {
+      "repo": "example-org/app",
+      "number": 131,
+      "title": "PR 131",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/131",
+      "ci_state": "success",
+      "head_sha": "sha-131",
+      "is_bot": false,
+      "group": "deferred",
+      "reason": "manual_defer",
+      "also_reviewed": "none",
+      "hidden": {
+        "state": "deferred",
+        "reason": "waiting on the schema review",
+        "deferred_to": "dave",
+        "set_by": {
+          "kind": "operator",
+          "label": "test-mac"
+        },
+        "set_at": "2026-12-15T08:00:00Z",
+        "until": "2026-12-22T08:00:00Z",
+        "resurface_on": [
+          "new_head",
+          "until",
+          "rerequested"
+        ]
       }
     }
   ],
@@ -92,9 +136,13 @@
       "bumps_ready": 0,
       "awaiting_author": 1,
       "held": 1,
-      "deferred": 0,
+      "deferred": 1,
       "ignored": 0,
       "ci_not_ready": 0
+    },
+    "import_notice": {
+      "imported": 3,
+      "at": "2026-12-15T08:30:00Z"
     }
   }
 }

@@ -2044,8 +2044,16 @@ fn the_fifteen_minute_approval_suppression_hides_a_reask_until_it_expires() {
     );
     store.record("acme/widgets", 7, HEAD, APPROVED_AT);
     let shown = |now: u64| {
-        classify(&candidate, ME, &[], &store, now, &TicketScope::default())
-            .map(|i| (i.group, i.reason))
+        classify(
+            &candidate,
+            ME,
+            &[],
+            &store,
+            now,
+            &TicketScope::default(),
+            None,
+        )
+        .map(|i| (i.group, i.reason))
     };
 
     // The rules alone put the mention back ...
