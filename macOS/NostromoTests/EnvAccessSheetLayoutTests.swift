@@ -176,7 +176,8 @@ final class EnvTunnelConfirmSheetBuildTests: XCTestCase {
         XCTAssertFalse(open.canBecomeKeyView, "Tab must skip Open")
         XCTAssertFalse(open.acceptsFirstResponder, "Open never holds the keyboard focus")
         XCTAssertTrue(open.refusesFirstResponder, "even a click does not give Open the focus")
-        XCTAssertFalse(window.makeFirstResponder(open), "the window will not hand Open the focus")
+        // A programmatic `makeFirstResponder(open)` can still force it (AppKit allows that); no Tab or click
+        // can, and a key event never counts for Open anyway (`EnvAccessGestureTests.testAKeyPressNeverOpens`).
         XCTAssertNotEqual(open.keyEquivalent, "\r", "Open is never the default button")
         XCTAssertEqual(open.keyEquivalent, "", "Open has no key equivalent")
     }
