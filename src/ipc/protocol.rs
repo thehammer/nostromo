@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent_bus::ActivityEvent,
     data::{
+        perri_curation::{
+            AlsoReviewed, Ecosystem, MyVerdict, QueueCuration, QueueGroup, QueueReason, Resurface,
+            SetBy, UpdateType,
+        },
         perri_pr::PrSnapshot,
         perri_queue::{CiState, PrQueueItem},
     },
@@ -709,7 +713,7 @@ impl ReplLeaf for PaneTree {
 ///
 /// Carries the fields `PerriPRRowModel` needs plus the `repo`/`number`
 /// identity the action path (`load_pr`, `approve`) keys on.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PrListItem {
     /// Repository in `owner/name` form.
     pub repo: String,
@@ -745,6 +749,43 @@ pub struct PrListItem {
         deserialize_with = "deserialize_ticket_keys"
     )]
     pub tickets: Vec<String>,
+    /// Where the curated queue puts the row.  Absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<QueueGroup>,
+    /// The one reason chip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<QueueReason>,
+    /// A hidden row's group word (`awaiting_author`, `held`, `deferred`,
+    /// `ignored`, `ci_not_ready`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<QueueGroup>,
+    /// A hidden row's note: what a person or Perri typed, else the chip in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_by: Option<SetBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resurface_on: Vec<Resurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_reviewed: Option<AlsoReviewed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_verdict: Option<MyVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_last_reviewed_head: Option<String>,
+    /// Dependabot rows: the bump's size and ecosystem, and whether it is in
+    /// the batch-ready group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_type: Option<UpdateType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<Ecosystem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch_ready: bool,
 }
 
 /// Decode `tickets` keeping only well-formed keys, at most five: an agent can
@@ -778,7 +819,12 @@ pub enum PaneContentWire {
         interface: Option<DescribedInterfaceWire>,
     },
     /// A typed list of PR queue items, rendered by `PerriPRRow`.
-    PrList { items: Vec<PrListItem> },
+    PrList {
+        items: Vec<PrListItem>,
+        /// The queue's counts and revision, when the source has them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curation: Option<QueueCuration>,
+    },
     /// Transient loading state — agent signals "I'm refreshing this pane"
     /// before a slow fetch. The client shows a subtle spinner/indicator.
     Loading,
@@ -7904,7 +7950,9 @@ mod tests {
                     url: "https://github.com/acme/web/pull/42".into(),
                     head_sha: "abc123".into(),
                     tickets: vec![],
+                    ..Default::default()
                 }],
+                curation: None,
             },
             freshness: None,
             address: None,
@@ -7928,6 +7976,7 @@ mod tests {
             url: String::new(),
             head_sha: String::new(),
             tickets: vec![],
+            ..Default::default()
         })
         .unwrap();
         raw["tickets"] = serde_json::json!([
@@ -7955,6 +8004,7 @@ mod tests {
             url: String::new(),
             head_sha: String::new(),
             tickets,
+            ..Default::default()
         };
         let v = serde_json::to_value(mk(vec!["CORE-1".into()])).unwrap();
         assert_eq!(v["tickets"], serde_json::json!(["CORE-1"]));
@@ -7971,7 +8021,11 @@ mod tests {
     #[test]
     fn pane_content_pr_list_wire_kind() {
         let json: serde_json::Value = serde_json::from_str(
-            &serde_json::to_string(&PaneContentWire::PrList { items: vec![] }).unwrap(),
+            &serde_json::to_string(&PaneContentWire::PrList {
+                items: vec![],
+                curation: None,
+            })
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json["kind"], "pr_list");

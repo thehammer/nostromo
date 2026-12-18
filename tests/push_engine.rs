@@ -3361,6 +3361,7 @@ fn fetched_frame(host: Option<&str>, items: Vec<PrQueueItem>) -> ServerMsg {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     frame_of(&snapshot, host)
 }
@@ -3563,6 +3564,7 @@ fn failed_first_fetch_frame(host: Option<&str>) -> ServerMsg {
             review_rules: Default::default(),
             hidden: vec![],
             curation: None,
+            unlisted: vec![],
         },
         host,
     )
@@ -3615,6 +3617,7 @@ async fn a_failure_after_a_good_fetch_keeps_the_old_queue_and_is_not_unfetched()
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     assert!(!flag(frame_of(&snapshot, None)));
 
@@ -4644,6 +4647,7 @@ fn grouped_frame(visible: Vec<PrQueueItem>, hidden: Vec<PrQueueItem>) -> ServerM
             review_rules: Default::default(),
             hidden,
             curation: None,
+            unlisted: vec![],
         },
         None,
     )

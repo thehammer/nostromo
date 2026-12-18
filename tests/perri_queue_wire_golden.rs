@@ -118,6 +118,7 @@ fn snapshot() -> PrQueueSnapshot {
             }),
             store: Default::default(),
         }),
+        unlisted: Vec::new(),
     }
 }
 

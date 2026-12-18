@@ -2373,6 +2373,7 @@ async fn targeted_publish_writes_queue_cache_and_bumps_generated_at() {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     h.source
         .publish_snapshot(&tx, &h.client, snap, PrefetchScope::NewlyTopThree(&[]));
@@ -2823,6 +2824,7 @@ async fn divergence_warn_fires_on_disagreement() {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Success, "sha-42", true)],
@@ -2897,6 +2899,7 @@ async fn divergence_audit_issues_no_github_request() {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     let poll = PrQueueSnapshot {
         items: vec![item(42, "changes_req", CiState::Failure, "other", true)],
@@ -2925,6 +2928,7 @@ async fn divergence_audit_stays_quiet_without_a_trustworthy_baseline() {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: vec![],
     };
     let stale_prev = PrQueueSnapshot {
         items: vec![item(42, "needs_review", CiState::Success, "sha-42", false)],

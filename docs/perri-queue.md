@@ -215,7 +215,8 @@ write replaces an earlier one.
 
 They are set by the operator (the Mac app's `PerriQueueAct`, recorded as
 `set_by: operator` with this Mac's name; phone and iPad come later), or by
-Perri's session (MCP, a later slice). The dependabot rule's holds carry
+Perri's session over MCP (`perri.defer_pr`, `ignore_pr`, `hold_pr`, `unhide_pr`; recorded as `set_by: perri`
+with the focus tag; see `docs/mcp/tools.md`). The dependabot rule's holds carry
 `set_by: rule`. Nothing here writes to GitHub.
 
 ### Precedence

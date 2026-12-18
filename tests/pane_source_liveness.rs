@@ -55,6 +55,7 @@ fn seeded_queue_snapshot() -> PrQueueSnapshot {
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: Default::default(),
     }
 }
 

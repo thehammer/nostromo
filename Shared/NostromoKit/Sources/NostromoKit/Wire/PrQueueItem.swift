@@ -57,6 +57,24 @@ public struct PrQueueItem: Codable, Identifiable, Equatable {
     /// Lines added plus lines deleted, when the daemon said (absent when unknown). A `work`
     /// host sends it as its only size signal.
     public let changedLines: Int?
+    /// Where the curated queue puts the row. `nil` from an older daemon, whose rows all need the
+    /// operator (`bucket` is still filled for such a client).
+    public let group: QueueGroup?
+    /// The one reason chip for the row (the frame's `reason`).
+    public let chip: QueueReason?
+    /// Whether another human reviewed after the operator's last review.
+    public let alsoReviewed: AlsoReviewed?
+    /// The operator's newest verdict on the PR, and the commit it was made on.
+    public let myLastVerdict: MyVerdict?
+    public let myLastReviewedHead: String?
+    /// The PR author pushed, commented or replied after the operator's last review.
+    public let authorResponded: Bool
+    /// Another human reviewed after the operator's last review.
+    public let othersReviewed: Bool
+    /// What the daemon read about a dependabot PR.
+    public let dependabot: PerriDependabotFacts?
+    /// Why the row is hidden (or shown by hand), who said so, and what brings it back.
+    public let hidden: PerriHiddenFacts?
 
     // MARK: Identifiable
 
@@ -87,6 +105,14 @@ public struct PrQueueItem: Codable, Identifiable, Equatable {
         case isBot       = "is_bot"
         case tickets
         case changedLines = "changed_lines"
+        case group
+        case chip               = "reason"
+        case alsoReviewed       = "also_reviewed"
+        case myLastVerdict      = "my_last_verdict"
+        case myLastReviewedHead = "my_last_reviewed_head"
+        case authorResponded    = "author_responded"
+        case othersReviewed     = "others_reviewed"
+        case dependabot, hidden
     }
 
     // MARK: Init
@@ -103,7 +129,16 @@ public struct PrQueueItem: Codable, Identifiable, Equatable {
         headSha: String,
         isBot: Bool = false,
         tickets: [String] = [],
-        changedLines: Int? = nil
+        changedLines: Int? = nil,
+        group: QueueGroup? = nil,
+        chip: QueueReason? = nil,
+        alsoReviewed: AlsoReviewed? = nil,
+        myLastVerdict: MyVerdict? = nil,
+        myLastReviewedHead: String? = nil,
+        authorResponded: Bool = false,
+        othersReviewed: Bool = false,
+        dependabot: PerriDependabotFacts? = nil,
+        hidden: PerriHiddenFacts? = nil
     ) {
         self.repo        = repo
         self.number      = number
@@ -117,6 +152,15 @@ public struct PrQueueItem: Codable, Identifiable, Equatable {
         self.isBot       = isBot
         self.tickets     = TicketKeys.sanitize(tickets)
         self.changedLines = changedLines
+        self.group              = group
+        self.chip               = chip
+        self.alsoReviewed       = alsoReviewed
+        self.myLastVerdict      = myLastVerdict
+        self.myLastReviewedHead = myLastReviewedHead
+        self.authorResponded    = authorResponded
+        self.othersReviewed     = othersReviewed
+        self.dependabot         = dependabot
+        self.hidden             = hidden
     }
 
     // MARK: Decode with defaults
@@ -135,5 +179,14 @@ public struct PrQueueItem: Codable, Identifiable, Equatable {
         isBot       = (try? c.decode(Bool.self,   forKey: .isBot))   ?? false
         tickets     = TicketKeys.sanitize((try? c.decode([String].self, forKey: .tickets)) ?? [])
         changedLines = try? c.decode(Int.self, forKey: .changedLines)
+        group              = try? c.decode(QueueGroup.self, forKey: .group)
+        chip               = try? c.decode(QueueReason.self, forKey: .chip)
+        alsoReviewed       = try? c.decode(AlsoReviewed.self, forKey: .alsoReviewed)
+        myLastVerdict      = try? c.decode(MyVerdict.self, forKey: .myLastVerdict)
+        myLastReviewedHead = try? c.decode(String.self, forKey: .myLastReviewedHead)
+        authorResponded    = (try? c.decode(Bool.self, forKey: .authorResponded)) ?? false
+        othersReviewed     = (try? c.decode(Bool.self, forKey: .othersReviewed)) ?? false
+        dependabot         = try? c.decode(PerriDependabotFacts.self, forKey: .dependabot)
+        hidden             = try? c.decode(PerriHiddenFacts.self, forKey: .hidden)
     }
 }

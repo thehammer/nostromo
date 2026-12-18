@@ -203,6 +203,7 @@ mod tests {
             review_rules: Default::default(),
             hidden: vec![],
             curation: None,
+            unlisted: Default::default(),
         }
     }
 
@@ -433,6 +434,7 @@ mod tests {
             review_rules: Default::default(),
             hidden: vec![],
             curation: None,
+            unlisted: Default::default(),
         };
         assert!(!flag(build_perri_state("perri", Some(&empty), None, None)));
     }
