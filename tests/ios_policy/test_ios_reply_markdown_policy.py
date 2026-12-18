@@ -232,8 +232,8 @@ class BitesTests(unittest.TestCase):
         self.assertTrue(routing_violations(mutated))
 
     def test_rich_reply_on_the_primary_path_bites(self):
-        mutated = _mutate(self.blocks, "BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)",
-                          "BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer, richReply: true)")
+        mutated = _mutate(self.blocks, "BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer, selectable: readsSafe)",
+                          "BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer, selectable: readsSafe, richReply: true)")
         self.assertTrue(routing_violations(mutated))
 
     def test_a_missing_hosted_flag_bites(self):
