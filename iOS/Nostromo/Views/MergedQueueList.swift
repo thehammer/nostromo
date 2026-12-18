@@ -62,14 +62,10 @@ struct MergedQueueList: View {
         } else if let job = row.job {
             NavigationLink { MotherJobDetailView(job: job, host: row.host) } label: { label(row) }
         } else if row.kind == .approval, let tag = row.tag {
-            if let host = row.host {
-                NavigationLink { HostedChatView(host: host, tag: tag, label: row.text) } label: { label(row) }
-            } else if let meta = store.focuses[tag] {
-                NavigationLink {
-                    DynamicFocusView(tag: tag, displayName: row.text, agentName: meta.agentName,
-                                     viewName: meta.displayName, client: store.client)
-                        .environmentObject(store)
-                } label: { label(row) }
+            if isBuiltInFocus(tag: tag, agentName: row.host == nil ? store.focuses[tag]?.agentName ?? "" : "") {
+                label(row)
+            } else if row.host != nil || store.focuses[tag] != nil {
+                NavigationLink { FocusScreen(host: row.host, tag: tag, label: row.text) } label: { label(row) }
             } else {
                 label(row)
             }

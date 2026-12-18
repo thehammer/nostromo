@@ -1,0 +1,228 @@
+// NostromoKit — FocusScreenRulesTests.swift
+//
+// The pure rules of the one focus screen (docs/prds/one-focus-screen.md, slice S1b): where a tap goes,
+// whether Chat is the tab he sees, the area the approval card is handed while it is not, the PR line,
+// and the tab words. No screen size, no clock: fixed literals only.
+
+import XCTest
+import CoreGraphics
+@testable import NostromoKit
+
+final class FocusScreenRulesTests: XCTestCase {
+
+    // MARK: - Fixtures
+
+    private func leaf(_ id: String) -> PaneTree { .leaf(paneId: id) }
+
+    private func split(_ children: [PaneTree]) -> PaneTree {
+        .split(direction: .horizontal, children: children,
+               ratios: children.map { _ in 1.0 / Double(children.count) })
+    }
+
+    private func tabs(_ children: [PaneTree], _ labels: [String] = [], active: Int = 0) -> PaneTree {
+        .tabs(children: children, labels: labels, active: active, region: nil)
+    }
+
+    private func plan(_ tree: PaneTree, _ width: WidthClass) -> LayoutPlan {
+        layoutPlan(tree: tree, width: width)
+    }
+
+    // MARK: - FocusEntry
+
+    func testAPairedMachineFocusOpensTheFocusScreen() {
+        XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: true, egress: nil, tag: "ticket-1",
+                                              agentName: "cody"), .focusScreen)
+    }
+
+    func testABuiltInNeverOpensOnAnyHost() {
+        for tag in ["mother", "perri", "fred", "teri", "huey", "teri-picks"] {
+            XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: true, egress: nil, tag: tag,
+                                                  agentName: "cody"), .none, tag)
+            XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: false, egress: .personal, tag: tag,
+                                                  agentName: "cody"), .none, tag)
+            XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: false, egress: .work, tag: tag,
+                                                  agentName: "cody"), .none, tag)
+        }
+        XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: true, egress: nil, tag: "x",
+                                              agentName: "plugin:Perri"), .none)
+    }
+
+    func testAPersonalMacOpensTheFocusScreen() {
+        XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: false, egress: .personal, tag: "t",
+                                              agentName: "cody"), .focusScreen)
+    }
+
+    func testAWorkOrUnknownEgressHostOpensTheSheet() {
+        XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: false, egress: .work, tag: "t",
+                                              agentName: "cody"), .workSheet)
+        XCTAssertEqual(FocusEntry.destination(hostIsPairedMachine: false, egress: nil, tag: "t",
+                                              agentName: "cody"), .workSheet)
+    }
+
+    // MARK: - FocusChatShown
+
+    func testNoPlanMeansChatIsShown() {
+        XCTAssertTrue(FocusChatShown.isShown(plan: nil, region: FocusRegionState()))
+    }
+
+    func testASingleEntryMeansChatIsShown() {
+        XCTAssertTrue(FocusChatShown.isShown(plan: plan(leaf("repl"), .compact), region: FocusRegionState()))
+    }
+
+    func testCompactStripWithReplFrontIsShownAndWithAPaneFrontIsNot() {
+        let p = plan(tabs([leaf("repl"), leaf("diff")]), .compact)
+        var region = FocusRegionState()
+        region.select(paneId: "repl", regionPath: FocusRegionState.compactRegion, contentVersion: 0)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: region))
+        region.select(paneId: "diff", regionPath: FocusRegionState.compactRegion, contentVersion: 0)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region))
+    }
+
+    func testARegionStateThatNeverSelectedAnythingFallsBackToChat() {
+        let p = plan(tabs([leaf("repl"), leaf("diff")]), .compact)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+    }
+
+    func testRegularRegionsWhereReplsRegionHasReplFrontIsShown() {
+        let p = plan(split([tabs([leaf("repl"), leaf("notes")]), leaf("diff")]), .regular)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+    }
+
+    func testRegularRegionsWhereReplsRegionHasAnotherPaneFrontIsNotShown() {
+        let tree = split([tabs([leaf("repl"), leaf("notes")]), leaf("diff")])
+        let p = plan(tree, .regular)
+        guard let membership = p.regions.first(where: { $0.paneIds.contains("repl") }) else {
+            return XCTFail("repl is in a region")
+        }
+        var region = FocusRegionState()
+        region.select(paneId: "notes", regionPath: membership.path, contentVersion: 0)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region))
+    }
+
+    func testReplFrontInOneRegionIsShownWhileAnotherRegionSelectsAPane() {
+        let tree = split([tabs([leaf("repl"), leaf("notes")]), tabs([leaf("diff"), leaf("code")])])
+        let p = plan(tree, .regular)
+        let other = p.regions.first { !$0.paneIds.contains("repl") }
+        var region = FocusRegionState()
+        region.select(paneId: "code", regionPath: other?.path ?? "", contentVersion: 0)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: region))
+    }
+
+    func testReplInNoRegionFailsClosed() {
+        let p = plan(split([leaf("a"), leaf("b")]), .regular)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+    }
+
+    // MARK: - FocusCardArea
+
+    private let areas: [CGRect] = [
+        .null, .zero, CGRect(x: 0, y: 0, width: 0, height: 100),
+        CGRect(x: 0, y: 100, width: 400, height: 600), CGRect(x: -10, y: -10, width: 50, height: 50),
+    ]
+
+    func testWhileChatIsShownTheAreaPassesThroughUnchanged() {
+        for area in areas {
+            let out = FocusCardArea.area(area, chatShown: true)
+            XCTAssertEqual(out.isNull, area.isNull)
+            if !area.isNull { XCTAssertEqual(out, area) }
+        }
+    }
+
+    func testWhileChatIsHiddenTheAreaIsEmpty() {
+        for area in areas { XCTAssertEqual(FocusCardArea.area(area, chatShown: false), .zero) }
+    }
+
+    func testAHiddenChatMakesEveryEndMarkerNotVisibleAndAShownOneKeepsTheExistingRule() {
+        let real = CGRect(x: 0, y: 100, width: 400, height: 600)
+        let textBox = CGRect(x: 0, y: 150, width: 400, height: 300)
+        for markerY in stride(from: CGFloat(-50), through: 900, by: 50) {
+            let marker = CGRect(x: 0, y: markerY, width: 400, height: 0)
+            XCTAssertFalse(ApprovalEndVisibility.endIsVisible(
+                marker: marker, textBox: textBox,
+                visibleArea: FocusCardArea.area(real, chatShown: false)), "marker \(markerY)")
+            XCTAssertEqual(
+                ApprovalEndVisibility.endIsVisible(marker: marker, textBox: textBox,
+                                                   visibleArea: FocusCardArea.area(real, chatShown: true)),
+                ApprovalEndVisibility.endIsVisible(marker: marker, textBox: textBox, visibleArea: real),
+                "marker \(markerY)")
+        }
+    }
+
+    func testACoverAndAHiddenChatTogetherStillGiveAnEmptyArea() {
+        let covered = ApprovalEndVisibility.cardArea(chat: CGRect(x: 0, y: 0, width: 400, height: 600),
+                                                     latestButtonShown: false, coverUp: true)
+        XCTAssertEqual(FocusCardArea.area(covered, chatShown: false), .zero)
+        XCTAssertEqual(FocusCardArea.area(covered, chatShown: true), .zero)
+    }
+
+    // MARK: - FocusPRLine
+
+    func testNoNumberMeansNoPRLine() {
+        XCTAssertNil(FocusPRLine.text(repo: "Carefeed/admin-portal", number: nil))
+        XCTAssertNil(FocusPRLine.text(repo: nil, number: nil))
+    }
+
+    func testANumberGivesTheLabel() {
+        XCTAssertEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42),
+                       FocusPRLabel.secondary(repo: "Carefeed/admin-portal", number: 42, fallback: nil))
+        XCTAssertNotEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42), FocusPRLabel.noPR)
+    }
+
+    // MARK: - The tab words
+
+    func testEveryContentKindMapsToItsWord() throws {
+        let payload = try DescribedFixtures.payload(named: "json_snapshot_object.json")
+        let cases: [(PaneContentWire, String)] = [
+            (.prList([]), "Queue"),
+            (.diff(DiffPayload(repo: "r", number: nil, files: [])), "Diff"),
+            (.code(CodePayload(path: "p", revision: "working", firstLine: 1, text: "")), "File"),
+            (.ticket(TicketPayload(provider: "jira", key: "K-1", summary: "", status: "", assignee: nil,
+                                   url: "", sections: [], comments: [])), "Ticket"),
+            (.prConversation(PrConversationPayload(repo: "r", number: nil, title: "", author: "", url: "",
+                                                   body: [], threads: [], conversationError: nil)),
+             "PR comments"),
+            (.describedInterface(payload, value: "x"), "Interface"),
+            (.terminal(TerminalPlaceholder(terminalId: "t", label: "l", environment: nil)), "Terminal"),
+            (.text("hi"), "Pane"),
+            (.jsonSnapshot(["k": "v"]), "Pane"),
+            (.loading, "Pane"),
+            (.error("boom"), "Pane"),
+            (.document(DocumentPayload(title: "d")), "Pane"),
+            (.unknown("???"), "Pane"),
+        ]
+        for (content, word) in cases {
+            XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: content), word)
+        }
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: nil), "Pane")
+    }
+
+    func testReplIsChatWithAnyContentAndNothingIsViewReplOrConversation() {
+        for content in [nil, PaneContentWire.text("hi"), .loading] {
+            XCTAssertEqual(TabPlan.fallbackLabel(paneId: "repl", content: content), "Chat")
+        }
+        let banned: Set<String> = ["View", "Repl", "Conversation"]
+        for content in [nil, PaneContentWire.text("hi"), .loading, .prList([]), .error("e")] {
+            XCTAssertFalse(banned.contains(TabPlan.fallbackLabel(paneId: "x", content: content)))
+        }
+    }
+
+    func testATreeThatLabelsTheReplPaneReplStillYieldsChat() {
+        let tree = tabs([leaf("repl"), leaf("notes")], ["Repl", "Notes"])
+        XCTAssertEqual(TabPlan.build(tree: tree, content: [:]).first?.label, "Chat")
+        XCTAssertEqual(TabPlan.build(tree: tree, content: [:]).last?.label, "Notes")
+        guard case .regions(let node) = layoutPlan(tree: split([tree, leaf("diff")]), width: .regular) else {
+            return XCTFail("regular width with a split is regions")
+        }
+        var labels: [String: String] = [:]
+        func walk(_ n: RegionNode) {
+            switch n {
+            case .split(_, let children, _): children.forEach(walk)
+            case .tabbed(_, let tabs): tabs.forEach { labels[$0.entry.paneId] = $0.entry.label; walk($0.content) }
+            case .bare: break
+            }
+        }
+        walk(node)
+        XCTAssertEqual(labels["repl"], "Chat")
+        XCTAssertEqual(labels["notes"], "Notes")
+    }
+}

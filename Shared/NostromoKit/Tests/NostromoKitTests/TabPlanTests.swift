@@ -113,8 +113,8 @@ final class TabPlanTests: XCTestCase {
 
     // MARK: - fallbackLabel: pure content-kind rule, never the pane id
 
-    func testFallbackLabelForReplIsRepl() {
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "repl", content: nil), "Repl")
+    func testFallbackLabelForReplIsChat() {
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "repl", content: nil), "Chat")
     }
 
     func testFallbackLabelIsDrivenByContentKindNotPaneId() {
@@ -125,7 +125,7 @@ final class TabPlanTests: XCTestCase {
             TabPlan.fallbackLabel(paneId: "x", content: .prConversation(
                 PrConversationPayload(repo: "r", number: nil, title: "", author: "", url: "", body: [], threads: [], conversationError: nil)
             )),
-            "Conversation"
+            "PR comments"
         )
         XCTAssertEqual(
             TabPlan.fallbackLabel(paneId: "x", content: .ticket(
@@ -135,13 +135,13 @@ final class TabPlanTests: XCTestCase {
         )
     }
 
-    func testFallbackLabelIsViewForEveryOtherContentKindOrMissingContent() {
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .text("hi")), "View")
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .loading), "View")
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .error("boom")), "View")
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .jsonSnapshot(["k": "v"])), "View")
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .unknown("???")), "View")
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: nil), "View")
+    func testFallbackLabelIsPaneForEveryOtherContentKindOrMissingContent() {
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .text("hi")), "Pane")
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .loading), "Pane")
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .error("boom")), "Pane")
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .jsonSnapshot(["k": "v"])), "Pane")
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: .unknown("???")), "Pane")
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "x", content: nil), "Pane")
     }
 
     // MARK: - A pane with no entry in `content` yet still gets a valid label
@@ -149,7 +149,7 @@ final class TabPlanTests: XCTestCase {
     func testAPaneWithNoContentEntryYetStillGetsAValidFallbackLabel() {
         let tree = tabs([leaf("ticket"), leaf("notyetloaded")], ["Ticket"], active: 0)
         let entries = TabPlan.build(tree: tree, content: [:])
-        XCTAssertEqual(entries.first(where: { $0.paneId == "notyetloaded" })?.label, "View")
+        XCTAssertEqual(entries.first(where: { $0.paneId == "notyetloaded" })?.label, "Pane")
     }
 
     // MARK: - Region paths — literal strings must match
@@ -222,14 +222,9 @@ final class TabPlanTests: XCTestCase {
         }
     }
 
-    func testReplIsTheOnlyExemptionFromTheAntiCapitalizationRuleByCoincidenceNotDesign() {
-        // "Repl" happens to equal "repl".capitalized — documented as a
-        // coincidence of English capitalization, not evidence the rule is
-        // secretly `paneId.capitalized`: fallbackLabel keys off paneId=="repl"
-        // as a dedicated case, not off any generic capitalization scheme (see
-        // the other cases in testFallbackLabelIsDrivenByContentKindNotPaneId,
-        // none of which capitalize their pane id at all).
-        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "repl", content: nil), "Repl")
-        XCTAssertEqual("repl".capitalized, "Repl")
+    func testReplIsLabelledChatNotItsCapitalizedId() {
+        // "repl" is a dedicated case, "Chat": the label is not `paneId.capitalized` ("Repl").
+        XCTAssertEqual(TabPlan.fallbackLabel(paneId: "repl", content: nil), "Chat")
+        XCTAssertNotEqual(TabPlan.fallbackLabel(paneId: "repl", content: nil), "repl".capitalized)
     }
 }

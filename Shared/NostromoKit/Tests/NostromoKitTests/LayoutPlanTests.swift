@@ -87,13 +87,13 @@ final class LayoutPlanTests: XCTestCase {
                 tabs([
                     leaf("repl"),
                     split(.vertical, [leaf("a"), leaf("b")], [0.5, 0.5])
-                ], ["Repl", "Split"], active: 0)
+                ], ["Chat", "Split"], active: 0)
             ),
             TreeCase(name: "tabs inside tabs", tree:
                 tabs([
                     leaf("repl"),
                     tabs([leaf("a"), leaf("b")], ["A", "B"], active: 0)
-                ], ["Repl", "Nested"], active: 0)
+                ], ["Chat", "Nested"], active: 0)
             ),
             TreeCase(name: "split with one child", tree:
                 split(.horizontal, [leaf("solo")], [1.0])
@@ -498,7 +498,7 @@ final class LayoutPlanTests: XCTestCase {
         let tree = tabs([
             leaf("repl"),
             tabs([leaf("a"), leaf("b")], ["A", "B"], active: 0)
-        ], ["Repl", "Nested"], active: 0)
+        ], ["Chat", "Nested"], active: 0)
         let plan = layoutPlan(tree: tree, width: .regular, content: [:])
 
         XCTAssertEqual(
@@ -515,7 +515,7 @@ final class LayoutPlanTests: XCTestCase {
         let tree = tabs([
             leaf("repl"),
             split(.vertical, [leaf("a"), leaf("b")], [0.5, 0.5])
-        ], ["Repl", "Split"], active: 0)
+        ], ["Chat", "Split"], active: 0)
         let plan = layoutPlan(tree: tree, width: .regular, content: [:])
 
         XCTAssertEqual(
@@ -553,7 +553,7 @@ final class LayoutPlanTests: XCTestCase {
         let tree = tabs([
             leaf("repl"),
             tabs([leaf("a"), leaf("b")], ["A", "B"], active: 0)
-        ], ["Repl", "Nested"], active: 0)
+        ], ["Chat", "Nested"], active: 0)
         XCTAssertEqual(
             LayoutRegions.hostingPaths(of: "a", in: tree), ["root", "root.tab1"],
             "the hosting region for a pane behind a nested tabs-in-a-tab is its immediate tabs parent, not the outermost tabs node"

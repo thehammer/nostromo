@@ -2,10 +2,9 @@
 //
 // Shows the focuses of every Mac in the selected scope: the primary's first, then each satellite's
 // (W11 slice 2), each grouped by org with live state badges joined to session state by tag. Tapping
-// the primary's focus navigates to TranscriptView. A satellite's focus is read-only: on a personal
-// satellite it opens a read-only chat of the conversation (HostedChatView); on a work satellite (or
-// one of unknown egress) a small card that says to open it on that Mac. Everything is keyed by
-// (host, tag).
+// a personal focus (the paired machine's or a personal Mac's) opens the one focus screen
+// (`FocusScreen`); a focus on a work Mac (or one of unknown egress) opens a small card that says to
+// open it on that Mac; a built-in opens nothing. `FocusEntry` decides. Everything is keyed by (host, tag).
 
 import SwiftUI
 import NostromoKit
@@ -15,8 +14,8 @@ struct FocusListView: View {
 
     /// A satellite's focus the operator tapped: read-only, so it opens a small card, not the focus.
     @State private var hostedSelection: HostedFocusSelection?
-    /// A personal satellite's focus the operator tapped: opens the read-only chat.
-    @State private var hostedChat: HostedFocusSelection?
+    /// A personal focus the operator tapped: opens the one focus screen.
+    @State private var focusScreen: FocusScreenSelection?
 
     var body: some View {
         let sections = store.focusSections(primaryName: HostNames.primary)
@@ -41,8 +40,8 @@ struct FocusListView: View {
             HostedFocusSheet(selection: selection)
         }
         .appCover(hostedSelection != nil)
-        .navigationDestination(item: $hostedChat) { selection in
-            HostedChatView(host: selection.host, tag: selection.tag, label: selection.label)
+        .navigationDestination(item: $focusScreen) { selection in
+            FocusScreen(host: selection.host, tag: selection.tag, label: selection.label)
         }
     }
 
@@ -115,32 +114,30 @@ struct FocusListView: View {
             .listRowInsets(EdgeInsets(
                 top: 6, leading: indented ? 24 : 8, bottom: 6, trailing: 16
             ))
-            if section.host.isPrimary {
-                NavigationLink {
-                    DynamicFocusView(
-                        tag:         meta.tag,
-                        displayName: label,
-                        agentName:   meta.agentName,
-                        viewName:    meta.displayName,
-                        client:      store.client
-                    )
-                    .environmentObject(store)
-                } label: {
-                    content
-                }
-            } else {
-                // A satellite's focus is read-only here: no transcript, pane or terminal.
-                // Egress decides, never the host name: only a personal satellite opens the chat.
-                let selection = HostedFocusSelection(host: section.host.name, tag: meta.tag, label: label)
-                let opensChat = section.host.egress == .personal
+            // Egress decides, never the host name; a built-in opens nothing from any entry.
+            let entry = FocusEntry.destination(hostIsPairedMachine: section.host.isPrimary,
+                                               egress: section.host.egress,
+                                               tag: meta.tag, agentName: meta.agentName)
+            switch entry {
+            case .focusScreen:
                 Button {
-                    if opensChat { hostedChat = selection } else { hostedSelection = selection }
+                    focusScreen = FocusScreenSelection(host: section.host.isPrimary ? nil : section.host.name,
+                                                       tag: meta.tag, label: label)
                 } label: {
                     content
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint(opensChat ? "Opens this focus's conversation, read only"
-                                             : "Shows where to open this focus")
+                .accessibilityHint("Opens this focus")
+            case .workSheet:
+                Button {
+                    hostedSelection = HostedFocusSelection(host: section.host.name, tag: meta.tag, label: label)
+                } label: {
+                    content
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Shows where to open this focus")
+            case .none:
+                content
             }
         }
     }
@@ -174,6 +171,16 @@ struct FocusListView: View {
         }
         .padding()
     }
+}
+
+// MARK: - Focus screen selection
+
+/// A personal focus the operator tapped. `host == nil` is the paired machine's. `(host, tag)` identifies it.
+struct FocusScreenSelection: Identifiable, Hashable {
+    let host: String?
+    let tag: String
+    let label: String
+    var id: String { "\(host ?? "")|\(tag)" }
 }
 
 // MARK: - Hosted focus card

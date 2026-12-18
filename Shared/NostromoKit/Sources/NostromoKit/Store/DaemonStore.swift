@@ -58,6 +58,13 @@ public final class DaemonStore: ObservableObject {
         perriCurrentPr[tag]
     }
 
+    /// The PR under review for a focus on `host` (`nil`: the paired machine) or `nil` when it has none.
+    /// A satellite's tag can equal a primary tag, so the host decides which table is read.
+    public func focusPR(host: String?, tag: String) -> PrSnapshot? {
+        guard let host else { return perriCurrentPr(for: tag) }
+        return hostedPerri[host]?.currents[tag]
+    }
+
     /// Fred mailbox snapshot. Updated by `fred_state` broadcasts; nil until first broadcast.
     @Published public private(set) var fredMailbox: MailboxSnapshot? = nil
 

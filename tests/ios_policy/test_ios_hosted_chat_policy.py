@@ -424,20 +424,20 @@ def question_prompt_violations(source):
 
 
 def focus_list_chat_violations(source):
+    """After the one focus screen (S1b) the egress rule is the Kit's `FocusEntry.destination(`: the list
+    asks it exactly once, hands it the host's egress (never a name), opens `FocusScreen(` for a personal
+    focus and still presents the `work` sheet."""
     code = _strip_line_comments(source)
     out = []
-    checks = list(re.finditer(r"egress\s*==\s*\.personal", code))
-    if len(checks) != 1:
-        out.append("expected exactly one `egress == .personal` check, found %d" % len(checks))
-    else:
-        guard = re.search(r"\bif\s+section\.host\.isPrimary\s*\{", code)
-        end = _brace_end(code, guard.end() - 1) if guard else -1
-        if end < 0 or checks[0].start() < end:
-            out.append("the personal-egress check is not in the satellite branch")
+    asks = list(re.finditer(r"FocusEntry\.destination\(", code))
+    if len(asks) != 1:
+        out.append("expected exactly one `FocusEntry.destination(` decision, found %d" % len(asks))
+    elif not re.search(r"FocusEntry\.destination\([^)]*egress:\s*section\.host\.egress\b", code):
+        out.append("the entry decision is not handed the host's egress")
     if not re.search(r"\.sheet\(item:[^)]*\)\s*\{[^}]*HostedFocusSheet\(", code):
         out.append("HostedFocusSheet is no longer presented")
-    if "HostedChatView(" not in code:
-        out.append("the chat is never presented")
+    if "FocusScreen(" not in code:
+        out.append("the focus screen is never presented")
     return out
 
 
@@ -483,11 +483,11 @@ class ChatViewPolicyTests(unittest.TestCase):
 
     def test_focus_list_bites_when_the_chat_check_is_wrong(self):
         real = _read(FOCUS_LIST)
-        # a second egress check, an egress check outside the satellite branch, none at all
-        self.assertTrue(focus_list_chat_violations(real + "\nlet z = host.egress == .personal\n"))
-        outside = "let z = e.egress == .personal\n" + real.replace("egress == .personal", "x")
-        self.assertTrue(focus_list_chat_violations(outside))
-        self.assertTrue(focus_list_chat_violations(real.replace("egress == .personal", "true")))
+        # a second decision, a decision not handed the egress, none at all, and no focus screen
+        self.assertTrue(focus_list_chat_violations(real + "\nlet z = FocusEntry.destination(egress: e)\n"))
+        self.assertTrue(focus_list_chat_violations(real.replace("egress: section.host.egress", "egress: nil")))
+        self.assertTrue(focus_list_chat_violations(real.replace("FocusEntry.destination(", "decide(")))
+        self.assertTrue(focus_list_chat_violations(real.replace("FocusScreen(", "Other(")))
 
     def test_focus_list_bites_when_the_sheet_is_dropped(self):
         real = _read(FOCUS_LIST)

@@ -42,6 +42,9 @@ STALL_WORDS = re.compile(r"chatViewMode|readingRows|ChatReading|TranscriptViewMo
 # The argument of `.environment(\.approvalVisibleArea, ...)` on the merged base (bfa99edd), whitespace-normalised.
 READ_GATE_BASE = ("ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom, "
                   "coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp))")
+# One focus screen (S1b) wraps that unchanged text: while Chat is not the tab he sees the card is handed an
+# empty area. The inner call stays exactly READ_GATE_BASE.
+READ_GATE_WRAPPED = "FocusCardArea.area(" + READ_GATE_BASE + ", chatShown: chatShown)"
 
 # Presentations in HostedChatView.swift: only the mode popover.
 BASE_PRESENTATIONS = {".sheet(": 0, ".popover(": 1, ".fullScreenCover(": 0,
@@ -167,7 +170,7 @@ def read_gate_violations(source):
     open_paren = code.index("(", m.start())
     end = balanced(code, open_paren)
     args = code[m.end():end - 1]
-    if normalise(args) != READ_GATE_BASE:
+    if normalise(args) != READ_GATE_WRAPPED:
         return ["the read-gate input changed: " + normalise(args)]
     return []
 
@@ -401,8 +404,8 @@ class OwnSwitchOnlyTests(unittest.TestCase):
 
 class PresentationTests(unittest.TestCase):
     def test_bites_when_a_sheet_is_added(self):
-        bad = _mutate(CHAT, ".navigationBarTitleDisplayMode(.inline)",
-                      ".navigationBarTitleDisplayMode(.inline)\n        .sheet(isPresented: $x) { }")
+        bad = _mutate(CHAT, ".reportsPrompt(covers.anyUp)",
+                      ".reportsPrompt(covers.anyUp)\n        .sheet(isPresented: $x) { }")
         self.assertTrue(presentation_violations(bad))
 
     def test_bites_when_a_system_menu_returns(self):
@@ -415,8 +418,8 @@ class PresentationTests(unittest.TestCase):
         self.assertTrue(presentation_violations(bad))
 
     def test_bites_when_a_second_popover_is_added(self):
-        bad = _mutate(CHAT, ".navigationBarTitleDisplayMode(.inline)",
-                      ".navigationBarTitleDisplayMode(.inline)\n        .popover(isPresented: $x) { }")
+        bad = _mutate(CHAT, ".reportsPrompt(covers.anyUp)",
+                      ".reportsPrompt(covers.anyUp)\n        .popover(isPresented: $x) { }")
         self.assertTrue(presentation_violations(bad))
 
     def test_bites_when_the_selected_mode_is_not_marked(self):

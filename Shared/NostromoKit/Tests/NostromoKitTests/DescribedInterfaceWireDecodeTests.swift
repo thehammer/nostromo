@@ -62,9 +62,9 @@ final class DescribedInterfaceWireDecodeTests: XCTestCase {
         XCTAssertNotEqual(PaneContentWire.describedInterface(a, value: "x"), .jsonSnapshot("x"))
     }
 
-    func testTheTabLabelIsView() throws {
+    func testTheTabLabelIsInterface() throws {
         let payload = try DescribedFixtures.payload(named: "json_snapshot_object.json")
         XCTAssertEqual(
-            TabPlan.fallbackLabel(paneId: "notes", content: .describedInterface(payload, value: "x")), "View")
+            TabPlan.fallbackLabel(paneId: "notes", content: .describedInterface(payload, value: "x")), "Interface")
     }
 }
