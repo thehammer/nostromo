@@ -61,6 +61,9 @@ struct TranscriptView: View {
         var rowFrames: [Int: CGRect] = [:]
         /// The one-shot width-change restore has been decided.
         var restored = false
+        /// The one-shot restore ran and there was a saved place to honour (it may have found the place
+        /// already on screen and not scrolled). Cleared by the appear handler's second pass.
+        var restoredSavedPlace = false
     }
 
     var body: some View {
@@ -179,6 +182,27 @@ struct TranscriptView: View {
         }
     }
 
+    /// A saved place waits for the first layout, or the one-shot restore has just honoured one: the
+    /// reader's place wins over any end-scroll on appear.
+    private var restorePendingOrJustRan: Bool {
+        tracker.restoredSavedPlace || (!tracker.restored && restoreScroll(nil) != .none)
+    }
+
+    /// The end-scroll on appear (and its second pass), decided by `AppearScroll`: never over a saved place
+    /// that is waiting to be restored or has just been, never under a finger, only for a reader who was
+    /// following.
+    private func scrollToLatestOnAppear(_ proxy: ScrollViewProxy) {
+        func shouldScroll() -> Bool {
+            AppearScroll.scrollsToEnd(restorePendingOrJustRan: restorePendingOrJustRan,
+                                      wasFollowing: atBottom, fingerDown: dragging)
+        }
+        if shouldScroll() { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+        DispatchQueue.main.async {
+            if shouldScroll() { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            tracker.restoredSavedPlace = false
+        }
+    }
+
     /// The content or the viewport moved: work out where the reader stands, follow or stop following,
     /// and recover from the blank state (scrolled past the end) unless a finger is down.
     private func refreshPlace(_ proxy: ScrollViewProxy) {
@@ -202,6 +226,7 @@ struct TranscriptView: View {
     private func restoreOnce(_ proxy: ScrollViewProxy) {
         guard !tracker.restored, !tracker.rowFrames.isEmpty, !visibleArea.isNull else { return }
         tracker.restored = true
+        tracker.restoredSavedPlace = restoreScroll(nil) != .none
         let shown = onScreenIndices
         let range = shown.min().flatMap { low in shown.max().map { low...$0 } }
         guard case .scrollTo(let target) = restoreScroll(range),
@@ -274,7 +299,7 @@ struct TranscriptView: View {
                 if !atBottom { latestButton(proxy) }
             }
             // On return to the conversation.
-            .onAppear { if atBottom { scrollToLatest(proxy) } }
+            .onAppear { scrollToLatestOnAppear(proxy) }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active, atBottom { scrollToLatest(proxy) }
             }

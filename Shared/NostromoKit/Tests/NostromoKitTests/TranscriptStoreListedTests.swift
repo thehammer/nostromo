@@ -136,4 +136,32 @@ final class TranscriptStoreListedTests: XCTestCase {
 
         XCTAssertEqual(heldTags, [tag])
     }
+
+    func testReturningAHeldFocusAsksAgainEvenAfterARefusalClearedTheAbsenceMark() async {
+        let (store, transport) = makeStore()
+        store.focusLeftList()
+        await deliver(#"{"type":"session_attach_refused","tag":"\#(tag)","reason":"stays_on_host"}"#, to: transport)
+        let before = transport.sends("session_attach").count
+
+        store.focusListed()
+        XCTAssertEqual(transport.sends("session_attach").count, before, "the mark is gone: focusListed asks nothing")
+
+        store.focusReturned()
+
+        XCTAssertEqual(transport.sends("session_attach").count, before + 1)
+        XCTAssertNotNil(store.held, "the held card stays until a snapshot answers")
+    }
+
+    func testReturningAFocusThatIsNotHeldOrHasNoViewSendsNothing() async {
+        let (store, transport) = makeStore()
+        await deliver(snapshot(ids: ["t1"]), to: transport)
+        let before = transport.sends("session_attach").count
+        store.focusReturned()
+        XCTAssertEqual(transport.sends("session_attach").count, before)
+
+        let (detached, detachedTransport) = makeStore(attached: false)
+        detached.focusLeftList()
+        detached.focusReturned()
+        XCTAssertTrue(detachedTransport.sends("session_attach").isEmpty)
+    }
 }

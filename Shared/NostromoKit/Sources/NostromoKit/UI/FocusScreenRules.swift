@@ -72,3 +72,12 @@ public enum FocusPRLine {
         return FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)
     }
 }
+
+/// Whether the conversation scrolls to the end when its view appears (and on the next main-queue turn
+/// after). The reader's place comes first: a saved place that is waiting to be restored, or was just
+/// restored, is never overridden by an end-scroll; a finger on the transcript never is either.
+public enum AppearScroll {
+    public static func scrollsToEnd(restorePendingOrJustRan: Bool, wasFollowing: Bool, fingerDown: Bool) -> Bool {
+        wasFollowing && !restorePendingOrJustRan && !fingerDown
+    }
+}

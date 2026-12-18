@@ -114,7 +114,7 @@ struct TurnCard: View {
                 }
             } else {
                 ForEach(Array(turn.blocks.enumerated()), id: \.offset) { _, block in
-                    BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer)
+                    BlockView(block: block, canAnswer: canAnswer, onAnswer: onAnswer, selectable: readsSafe)
                 }
             }
         }

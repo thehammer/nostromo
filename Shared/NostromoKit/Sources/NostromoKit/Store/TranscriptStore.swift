@@ -225,6 +225,16 @@ public final class TranscriptStore: ObservableObject {
         client.send(ClientSessionAttach(tag: tag))
     }
 
+    /// The focus is newly listed (it was not in the previous list). A hold that a refusal made while it
+    /// was absent (an attach sent then, answered by a typed refusal, clears the absence mark) would
+    /// otherwise never be asked about again: with a view attached and the store held, ask again.
+    public func focusReturned() {
+        guard held != nil, attachCount > 0, let tag else { return }
+        heldFromAbsence = false
+        awaitingSnapshot = true
+        client.send(ClientSessionAttach(tag: tag))
+    }
+
     /// The focus stays on the primary: nothing of it is kept here.
     private func hold(_ kept: AttachKept?, refusal: Bool = true) {
         turns = []
