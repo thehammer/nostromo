@@ -630,7 +630,7 @@ async fn apply_probe(
             Outcome::Deferred
         }
         // Same verdict `get_pr_head_sha` reaches for a terminal PR.
-        ProbeResult::Terminal => {
+        ProbeResult::Terminal { .. } => {
             state.consecutive_probe_failures = 0;
             state.mark_touched(key, incoming);
             if remove_candidate(caches, key) {
@@ -919,7 +919,10 @@ pub enum ProbeFailure {
 pub enum ProbeResult {
     Open(Box<ProbedPr>),
     /// Closed or merged — the same verdict `get_pr_head_sha` reaches.
-    Terminal,
+    /// `merged` tells the two apart (the manual states' audit says which).
+    Terminal {
+        merged: bool,
+    },
     /// No verdict was established — see [`ProbeFailure`].
     Failed(ProbeFailure),
 }
@@ -1072,7 +1075,7 @@ pub async fn probe_pr_for(
     };
 
     if pr.merged || pr.state != "OPEN" {
-        return ProbeResult::Terminal;
+        return ProbeResult::Terminal { merged: pr.merged };
     }
 
     // The query is `pullRequest(number: $number)`, so a response naming a

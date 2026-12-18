@@ -86,8 +86,20 @@ accounts' rows). `worst` is the source with the highest severity (`signed_out`
 - Requests are debounced per source: one within 2 seconds of the last accepted
   request for that source is dropped, and signals that queue up while a source
   is busy are one read.
-- The frame is re-sent every 30 seconds so rows age out (a meeting passing its
-  10-minute mark) and freshness windows lapse.
+- The frame is sent when it changes. A source that notifies with nothing new
+  sends nothing: a frame byte-identical to the last one sent is skipped.
+- Four things send it even when it is identical: the daemon's start, a wake,
+  every 30 seconds (`FRED_REBROADCAST`: rows age out, such as a meeting passing
+  its 10-minute mark, and freshness windows lapse), and a republish (below).
+  `slack_state` follows the same rules, except that the 30-second tick never
+  sends it.
+- A client that connects is replayed the last frame from the daemon's retained
+  cache, so a skipped frame is never missed. When the task that keeps that cache
+  falls behind, it clears the cache at once and asks for a republish. The first
+  fall-behind asks at once; others within 2 seconds of the last request
+  (`REPUBLISH_MIN_GAP`) share one more when the 2 seconds end, so the cache is
+  always refilled after the last one. Until then (2 seconds at most) a client
+  that connects may be replayed nothing.
 
 ## Wake: rule R8
 

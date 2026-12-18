@@ -5188,6 +5188,85 @@ fn handle_client_msg(
             let _ = targeted_tx.send(authored_pr_refusal_reply(&msg, code));
         }
 
+        // ── The Perri queue's manual states: the verified app only. Anyone
+        // else is told `not_permitted`; it is logged by code alone.
+        msg @ (ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. })
+            if !crate::ipc::peer::perri_queue_verb_allowed(trust) =>
+        {
+            warn!(code = "not_permitted", "perri queue verb refused");
+            let _ = targeted_tx.send(perri_queue_refusal(&msg, "not_permitted"));
+        }
+
+        ClientMsg::PerriQueueAct {
+            request_id,
+            op,
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+            until_head_changes,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            let op = perri_queue_op(
+                op,
+                repo,
+                number,
+                reason,
+                deferred_to,
+                until,
+                resurface_on_new_head,
+                until_head_changes,
+            );
+            tokio::spawn(async move {
+                use crate::data::perri_curation::{handle::QueueOpError, SetBy};
+                let result = match (handle, op) {
+                    (_, Err(e)) => Err(e),
+                    (None, Ok(_)) => Err(QueueOpError::PerriOff),
+                    (Some(h), Ok(op)) => {
+                        let actor = SetBy::operator(h.operator_label());
+                        h.apply(op, actor).await
+                    }
+                };
+                let reply = perri_queue_act_result(request_id, result);
+                if let ServerMsg::PerriQueueActResult { outcome, .. } = &reply {
+                    debug!(outcome = outcome.as_str(), "perri queue act answered");
+                }
+                let _ = tx.send(reply);
+            });
+        }
+
+        ClientMsg::PerriQueueHistory {
+            request_id,
+            repo,
+            number,
+        } => {
+            let handle = session_mgr.lock().unwrap().perri_queue_handle();
+            let tx = targeted_tx.clone();
+            tokio::spawn(async move {
+                use crate::data::perri_curation::handle::QueueOpError;
+                let result = match handle {
+                    None => Err(QueueOpError::PerriOff),
+                    Some(h) => h.history(&repo, number).await,
+                };
+                let reply = match result {
+                    Ok(entries) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries,
+                        outcome: "ok".to_owned(),
+                    },
+                    Err(e) => ServerMsg::PerriQueueHistoryResp {
+                        request_id,
+                        entries: Vec::new(),
+                        outcome: e.code().to_owned(),
+                    },
+                };
+                let _ = tx.send(reply);
+            });
+        }
+
         ClientMsg::AuthoredPrPreviewRequest {
             request_id,
             repo,
@@ -7443,8 +7522,123 @@ fn network_refusal_reply(msg: &ClientMsg) -> ServerMsg {
             source: None,
             message: Some(format!("{}: {}", refusal.code, refusal.message)),
         },
+        ClientMsg::PerriQueueAct { .. } | ClientMsg::PerriQueueHistory { .. } => {
+            perri_queue_refusal(msg, &refusal.code)
+        }
         _ => ServerMsg::Error {
             message: format!("{}: {}", refusal.code, refusal.message),
+        },
+    }
+}
+
+/// The refusal frame for a Perri queue verb: a code, nothing else.
+fn perri_queue_refusal(msg: &ClientMsg, code: &str) -> ServerMsg {
+    match msg {
+        ClientMsg::PerriQueueHistory { request_id, .. } => ServerMsg::PerriQueueHistoryResp {
+            request_id: request_id.clone(),
+            entries: Vec::new(),
+            outcome: code.to_owned(),
+        },
+        ClientMsg::PerriQueueAct { request_id, .. } => ServerMsg::PerriQueueActResult {
+            request_id: request_id.clone(),
+            outcome: code.to_owned(),
+            revision: None,
+            group: None,
+        },
+        _ => ServerMsg::Error {
+            message: code.to_owned(),
+        },
+    }
+}
+
+/// The op a `PerriQueueAct` names.  An argument the verb does not take, or a
+/// verb this daemon does not know, is `invalid_args`; the values are checked
+/// when the op is applied.
+#[allow(clippy::too_many_arguments)]
+fn perri_queue_op(
+    verb: crate::ipc::protocol::PerriQueueVerb,
+    repo: String,
+    number: u64,
+    reason: Option<String>,
+    deferred_to: Option<String>,
+    until: Option<String>,
+    resurface_on_new_head: Option<bool>,
+    until_head_changes: Option<bool>,
+) -> Result<
+    crate::data::perri_curation::handle::QueueOp,
+    crate::data::perri_curation::handle::QueueOpError,
+> {
+    use crate::data::perri_curation::{handle::QueueOp, validate};
+    use crate::ipc::protocol::PerriQueueVerb;
+    let given: Vec<&str> = [
+        ("reason", reason.is_some()),
+        ("deferred_to", deferred_to.is_some()),
+        ("until", until.is_some()),
+        ("resurface_on_new_head", resurface_on_new_head.is_some()),
+        ("until_head_changes", until_head_changes.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(name, _)| name)
+    .collect();
+    let allowed: &[&str] = match verb {
+        PerriQueueVerb::Defer => &["reason", "deferred_to", "until", "resurface_on_new_head"],
+        PerriQueueVerb::Ignore => &["reason", "until", "until_head_changes"],
+        PerriQueueVerb::Hold => &["reason", "until"],
+        PerriQueueVerb::Unhide => &[],
+        PerriQueueVerb::Unknown => {
+            return Err(crate::data::perri_curation::handle::QueueOpError::InvalidArgs("op"))
+        }
+    };
+    validate::known_arguments(&given, allowed)?;
+    let reason = reason.unwrap_or_default();
+    Ok(match verb {
+        PerriQueueVerb::Defer => QueueOp::Defer {
+            repo,
+            number,
+            reason,
+            deferred_to,
+            until,
+            resurface_on_new_head,
+        },
+        PerriQueueVerb::Ignore => QueueOp::Ignore {
+            repo,
+            number,
+            reason,
+            until,
+            until_head_changes,
+        },
+        PerriQueueVerb::Hold => QueueOp::Hold {
+            repo,
+            number,
+            reason,
+            until,
+        },
+        PerriQueueVerb::Unhide | PerriQueueVerb::Unknown => QueueOp::Unhide { repo, number },
+    })
+}
+
+/// The answer to a `PerriQueueAct`: `ok` with the revision and group, or the
+/// refusal's code.
+fn perri_queue_act_result(
+    request_id: String,
+    result: Result<
+        crate::data::perri_curation::handle::Applied,
+        crate::data::perri_curation::handle::QueueOpError,
+    >,
+) -> ServerMsg {
+    match result {
+        Ok(applied) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: "ok".to_owned(),
+            revision: Some(applied.revision),
+            group: Some(applied.row_group),
+        },
+        Err(e) => ServerMsg::PerriQueueActResult {
+            request_id,
+            outcome: e.code().to_owned(),
+            revision: None,
+            group: None,
         },
     }
 }
@@ -7590,6 +7784,12 @@ pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
 /// Retained frames kept for one satellite.
 const MAX_RETAINED_PER_HOST: usize = 512;
 
+/// Least time between two `republish` bumps from [`retain_broadcasts`]. Each
+/// bump makes every poller re-send its frames, so one per lag would feed the
+/// very overload that caused the lag. Two seconds lets a burst drain, and is the
+/// longest a cleared cache waits for its refill.
+const REPUBLISH_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Remember the latest retained frame per key until the broadcast channel closes.
 ///
 /// If this task falls behind the channel it cannot know which retained frames
@@ -7602,22 +7802,42 @@ const MAX_RETAINED_PER_HOST: usize = 512;
 /// own the retained `fred`/`teri` frames (poked through `republish`).
 /// Lag-triggered refreshes are coalesced: at most one runs at a time, and a
 /// burst of lags during it costs one more run, not one per lag.
+///
+/// So are the `republish` bumps: the first lag bumps at once, and lags within
+/// [`REPUBLISH_MIN_GAP`] of the last bump share one more when the gap ends, so
+/// the cache is always refilled after the last lag. The clear never waits.
 async fn retain_broadcasts(
     mut rx: broadcast::Receiver<ServerMsg>,
     cache: RetainedCache,
     republish: tokio::sync::watch::Sender<u64>,
 ) {
     let resync = Arc::new(Mutex::new(Resync::Idle));
+    let bump = || republish.send_modify(|generation| *generation = generation.wrapping_add(1));
+    // The end of the gap after the last bump, and whether a bump waits for it.
+    let mut gap_ends = tokio::time::Instant::now();
+    let mut pending = false;
     loop {
-        match rx.recv().await {
-            Ok(msg) => apply_retention(&mut cache.lock().unwrap(), msg),
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!("retained-message cache lagged {n} broadcast messages; clearing it and refreshing the sources");
-                cache.lock().unwrap().clear();
-                republish.send_modify(|generation| *generation = generation.wrapping_add(1));
-                request_work_resync(&resync);
+        tokio::select! {
+            received = rx.recv() => match received {
+                Ok(msg) => apply_retention(&mut cache.lock().unwrap(), msg),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("retained-message cache lagged {n} broadcast messages; clearing it and refreshing the sources");
+                    cache.lock().unwrap().clear();
+                    let now = tokio::time::Instant::now();
+                    pending = now < gap_ends;
+                    if !pending {
+                        bump();
+                        gap_ends = now + REPUBLISH_MIN_GAP;
+                    }
+                    request_work_resync(&resync);
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tokio::time::sleep_until(gap_ends), if pending => {
+                bump();
+                pending = false;
+                gap_ends = tokio::time::Instant::now() + REPUBLISH_MIN_GAP;
             }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }
@@ -9748,5 +9968,212 @@ mod decide_gate_tests {
         for t in [flipper, raiser, decider] {
             t.join().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod retain_republish_tests {
+    //! `retain_broadcasts` on its own: a lag clears the cache at once, but the
+    //! `republish` bump that refills it is rate limited, and the last lag is
+    //! always followed by a bump.
+    use super::*;
+    use std::time::Duration;
+
+    struct Rig {
+        tx: broadcast::Sender<ServerMsg>,
+        cache: RetainedCache,
+        generation: tokio::sync::watch::Receiver<u64>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Rig {
+        fn start() -> Rig {
+            let (tx, rx) = broadcast::channel::<ServerMsg>(2);
+            let cache: RetainedCache = Arc::new(Mutex::new(BTreeMap::new()));
+            let (republish, generation) = tokio::sync::watch::channel(0u64);
+            let task = tokio::spawn(retain_broadcasts(rx, Arc::clone(&cache), republish));
+            Rig {
+                tx,
+                cache,
+                generation,
+                task,
+            }
+        }
+
+        fn generation(&self) -> u64 {
+            *self.generation.borrow()
+        }
+
+        /// Make the task lag once and wait until it has handled that lag. The
+        /// probe is an entry only a clear removes.
+        async fn lag(&self) {
+            self.cache
+                .lock()
+                .unwrap()
+                .insert("probe".to_owned(), ServerMsg::Pong);
+            for _ in 0..3 {
+                let _ = self.tx.send(ServerMsg::Pong);
+            }
+            for _ in 0..100 {
+                if self.cache.lock().unwrap().is_empty() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("the lag was not handled: the cache was not cleared");
+        }
+
+        /// Move the clock on and let the task act on it.
+        async fn pass(&self, d: Duration) {
+            tokio::time::advance(d).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fifty_lags_in_a_second_bump_republish_at_most_twice_and_once_more_after_the_last() {
+        let rig = Rig::start();
+        for _ in 0..50 {
+            rig.lag().await;
+            assert!(
+                rig.generation() <= 2,
+                "republish was bumped {} times within the gap",
+                rig.generation()
+            );
+            rig.pass(Duration::from_millis(20)).await;
+        }
+        let at_the_last_lag = rig.generation();
+
+        rig.pass(REPUBLISH_MIN_GAP + Duration::from_secs(1)).await;
+        assert_eq!(
+            rig.generation(),
+            at_the_last_lag + 1,
+            "exactly one trailing bump follows the last lag"
+        );
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(
+            rig.generation(),
+            at_the_last_lag + 1,
+            "nothing is bumped once the trailing bump is done"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_lag_bumps_republish_at_once_and_no_bump_follows() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1, "the first lag bumps without waiting");
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 1, "no trailing bump after a lone lag");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cache_is_cleared_at_once_on_a_lag_whose_bump_is_held_back() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1);
+
+        // `lag` returns only once the cache is empty.
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        assert!(rig.cache.lock().unwrap().is_empty());
+        assert_eq!(
+            rig.generation(),
+            1,
+            "the second lag came inside the gap, so its bump waits"
+        );
+
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(rig.generation(), 2, "and arrives when the gap ends");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_after_a_quiet_gap_bumps_at_once_again() {
+        let rig = Rig::start();
+        rig.lag().await;
+        assert_eq!(rig.generation(), 1);
+
+        rig.pass(REPUBLISH_MIN_GAP + Duration::from_secs(1)).await;
+        rig.lag().await;
+        assert_eq!(
+            rig.generation(),
+            2,
+            "more than the gap since the last bump: no waiting"
+        );
+
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 2, "and no trailing bump follows");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lag_shortly_after_the_trailing_bump_is_held_back_too() {
+        let rig = Rig::start();
+        rig.lag().await;
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(rig.generation(), 2, "the trailing bump has fired");
+
+        rig.pass(Duration::from_millis(100)).await;
+        rig.lag().await;
+        assert_eq!(
+            rig.generation(),
+            2,
+            "the trailing bump started a new gap, so this lag waits"
+        );
+
+        rig.pass(REPUBLISH_MIN_GAP).await;
+        assert_eq!(
+            rig.generation(),
+            3,
+            "and its bump arrives when that gap ends"
+        );
+        rig.pass(Duration::from_secs(600)).await;
+        assert_eq!(rig.generation(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fred_state_sent_once_and_not_repeated_stays_replayable_to_a_later_client() {
+        use crate::data::fred_mailbox::MailboxSnapshot;
+        let rig = Rig::start();
+        let _ = rig.tx.send(ServerMsg::FredState {
+            mailbox: MailboxSnapshot {
+                unread_count: 7,
+                ..Default::default()
+            },
+            calendar: Default::default(),
+            needs_you: None,
+            sources: Vec::new(),
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Other traffic follows; the fred_state is not sent again.
+        for _ in 0..5 {
+            let _ = rig.tx.send(ServerMsg::Pong);
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        }
+        rig.pass(Duration::from_secs(600)).await;
+
+        let replayed = retained_matching(&rig.cache, &[Topic::Fred], None);
+        assert!(
+            matches!(
+                replayed.as_slice(),
+                [ServerMsg::FredState { mailbox, .. }] if mailbox.unread_count == 7
+            ),
+            "a client subscribing now should be replayed the one fred_state, got {replayed:?}"
+        );
     }
 }

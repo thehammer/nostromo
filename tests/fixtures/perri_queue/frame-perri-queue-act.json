@@ -1,0 +1,11 @@
+{
+  "type": "perri_queue_act",
+  "request_id": "req-1",
+  "op": "defer",
+  "repo": "example-org/app",
+  "number": 102,
+  "reason": "waiting on the schema review",
+  "deferred_to": "dave",
+  "until": "2026-12-22",
+  "resurface_on_new_head": true
+}
