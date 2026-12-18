@@ -1,0 +1,102 @@
+{
+  "answered": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": null,
+    "revision": 8,
+    "server_time_ms": 1733400002050,
+    "state": "answered",
+    "type": "device_act_result"
+  },
+  "bad_proof": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "bad_proof",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "expired": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "expired",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "host_unreachable": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "host_unreachable",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "malformed": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "malformed",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "no_effect_on_checks": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "no_effect_on_checks",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_accepted": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "not_accepted",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "not_found": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "not_found",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "perri_off": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "perri_off",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  },
+  "received": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": null,
+    "server_time_ms": 1733400002050,
+    "state": "received",
+    "type": "device_act_result"
+  },
+  "too_long": {
+    "action_id": "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b",
+    "at_ms": 1733400002000,
+    "host": "studio",
+    "reason": "too_long",
+    "server_time_ms": 1733400002050,
+    "state": "refused",
+    "type": "device_act_result"
+  }
+}

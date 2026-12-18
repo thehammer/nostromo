@@ -2554,6 +2554,40 @@ mod tests {
         }
     }
 
+    fn a_device_perri_queue() -> ClientMsg {
+        ClientMsg::DeviceActPerriQueue {
+            host: "example-primary".into(),
+            op: crate::ipc::protocol::PerriQueueVerb::Hold,
+            repo: "example-org/app".into(),
+            number: 1,
+            reason: Some("parked".into()),
+            deferred_to: None,
+            until: None,
+            resurface_on_new_head: None,
+            until_head_changes: None,
+            proof: crate::ipc::act::ActProof {
+                action_id: "a".into(),
+                created_at_ms: 0,
+                sig: "s".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_devices_signed_perri_queue_is_no_network_verb_and_no_satellite_may_forward_it() {
+        let tags = SensitiveTags::in_memory();
+        let msg = a_device_perri_queue();
+        assert_eq!(network_policy(&msg), NetworkPolicy::Refused);
+        assert!(refused_for_network(&msg));
+        assert!(!satellite_allowed(&msg));
+        // It names no session or focus, so no sensitivity rule can be what lets it by.
+        assert!(!targets_sensitive_session(&msg, &tags));
+        for trust in [PeerTrust::Tcp, PeerTrust::Paired, PeerTrust::Routed] {
+            assert!(trust.is_network());
+            assert!(refuse_for_network(&msg, &tags), "{trust:?}");
+        }
+    }
+
     fn perri_hidden_messages() -> Vec<ClientMsg> {
         vec![
             ClientMsg::PerriHiddenWrite {

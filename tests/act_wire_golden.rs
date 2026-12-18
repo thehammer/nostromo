@@ -993,6 +993,8 @@ async fn the_fixture_directory_holds_exactly_the_files_built_here() {
         .chain(DECIDE_FIXTURES.iter().map(|s| s.to_string()))
         // Built by `images_golden`.
         .chain(images_golden::NAMES.iter().map(|s| s.to_string()))
+        // Built by `perri_queue_golden`.
+        .chain(perri_queue_golden::NAMES.iter().map(|s| s.to_string()))
         .collect();
     want.sort();
     let mut have: Vec<String> = std::fs::read_dir(dir())
@@ -2914,5 +2916,294 @@ mod images_golden {
         // And it decodes as a send with no pictures, signed as `send`.
         let back: ClientMsg = serde_json::from_str(&before).unwrap();
         assert_eq!(Action::of(&back).unwrap().signed_kind(), "send");
+    }
+}
+
+// ── the Perri queue verb (`perri_queue`, Q2c) ─────────────────────────────────
+//
+// `docs/device-approvals.md`, "`perri_queue`". A request frame per verb, the
+// signed bytes the contract names (kind `perri_queue`, tag `perri`, signed with
+// fixed key A and checked with the daemon's own verification), and the results
+// a device is told, `answered` carrying the queue's `revision`. The Mac and Kit
+// decode these in their Swift tests. Regenerate with `UPDATE_GOLDEN=1` as above.
+
+mod perri_queue_golden {
+    use super::*;
+    use nostromo::ipc::act::proof::PublicKey;
+    use nostromo::ipc::act::rules::{signed_bytes, Action};
+    use nostromo::ipc::act::{ActProof, ActRefusal, ActState};
+    use nostromo::ipc::protocol::PerriQueueVerb;
+
+    pub const NAMES: &[&str] = &[
+        "client-device-act-perri-queue.json",
+        "perri-queue-signed-bytes.json",
+        "server-device-act-result-perri-queue.json",
+    ];
+
+    const HOST: &str = "studio";
+    const DEVICE: &str = "dev-golden";
+    const CREATED: u64 = 1_733_400_001_000;
+    const ACTION_ID: &str = "6f1c2a3e-8b4d-4e5f-9a6b-7c8d9e0f1a2b";
+
+    fn proof(sig: &str) -> ActProof {
+        ActProof {
+            action_id: ACTION_ID.into(),
+            created_at_ms: CREATED,
+            sig: sig.into(),
+        }
+    }
+
+    /// One frame per verb: every argument given, the defaults, and none.
+    fn frame(case: &str, sig: &str) -> ClientMsg {
+        let (op, reason, deferred_to, until, resurface, head) = match case {
+            "defer" => (
+                PerriQueueVerb::Defer,
+                Some("waiting on the schema review"),
+                Some("dave"),
+                Some("2026-12-22"),
+                Some(false),
+                None,
+            ),
+            "ignore" => (
+                PerriQueueVerb::Ignore,
+                Some("not mine to review"),
+                None,
+                None,
+                None,
+                Some(false),
+            ),
+            "hold" => (
+                PerriQueueVerb::Hold,
+                Some("parked until the schema lands"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            "unhide" => (PerriQueueVerb::Unhide, None, None, None, None, None),
+            other => panic!("{other}"),
+        };
+        ClientMsg::DeviceActPerriQueue {
+            host: HOST.into(),
+            op,
+            repo: "example-org/app".into(),
+            number: 102,
+            reason: reason.map(str::to_owned),
+            deferred_to: deferred_to.map(str::to_owned),
+            until: until.map(str::to_owned),
+            resurface_on_new_head: resurface,
+            until_head_changes: head,
+            proof: proof(sig),
+        }
+    }
+
+    const CASES: [&str; 4] = ["defer", "ignore", "hold", "unhide"];
+
+    fn requests() -> Value {
+        let mut out = serde_json::Map::new();
+        for case in CASES {
+            out.insert(
+                case.to_string(),
+                serde_json::to_value(frame(case, SIGNATURE_PLACEHOLDER)).unwrap(),
+            );
+        }
+        Value::Object(out)
+    }
+
+    /// The signed body of each case, written out here from the contract:
+    /// `{op}\n{repo}\n{number}\n{until or -}\n{flags}\n{b64url sha256(reason)}\n{b64url sha256(deferred_to)}`.
+    fn contract_body(case: &str) -> String {
+        let digest = |t: &str| URL_SAFE_NO_PAD.encode(Sha256::digest(t.as_bytes()));
+        match case {
+            // resurface_on_new_head off, until_head_changes absent (its default, 1).
+            "defer" => format!(
+                "defer\nexample-org/app\n102\n2026-12-22\n01\n{}\n{}",
+                digest("waiting on the schema review"),
+                digest("dave")
+            ),
+            // resurface_on_new_head absent (1), until_head_changes off.
+            "ignore" => format!(
+                "ignore\nexample-org/app\n102\n-\n10\n{}\n{}",
+                digest("not mine to review"),
+                digest("")
+            ),
+            "hold" => format!(
+                "hold\nexample-org/app\n102\n-\n11\n{}\n{}",
+                digest("parked until the schema lands"),
+                digest("")
+            ),
+            "unhide" => format!(
+                "unhide\nexample-org/app\n102\n-\n11\n{}\n{}",
+                digest(""),
+                digest("")
+            ),
+            other => panic!("{other}"),
+        }
+    }
+
+    fn signed_bytes_file() -> Value {
+        let digest = |x: &[u8]| URL_SAFE_NO_PAD.encode(Sha256::digest(x));
+        let key = Key::fixed(KEY_A_PKCS8);
+        let public = PublicKey::from_bytes(&key.public_bytes()).unwrap();
+        let mut cases = serde_json::Map::new();
+        for case in CASES {
+            let want_body = contract_body(case);
+            let msg = frame(case, "");
+            let action = Action::of(&msg).unwrap();
+            assert_eq!(action.body().into_owned(), want_body.as_bytes(), "{case}");
+
+            // The envelope, written out independently.
+            let want_bytes = format!(
+                "nostromo-act/1\nperri_queue\n{DEVICE}\n{HOST}\nperri\n{ACTION_ID}\n{CREATED}\n{}",
+                digest(want_body.as_bytes())
+            );
+            let bytes = signed_bytes(&action, DEVICE, HOST).unwrap();
+            assert_eq!(bytes, want_bytes.as_bytes(), "{case}");
+
+            // A signature by fixed key A over those bytes verifies with the
+            // daemon's own check (a fresh signature differs every time, so the
+            // file holds the bytes, not one).
+            let sig = URL_SAFE_NO_PAD.encode(key.pair.sign(&key.rng, &bytes).unwrap().as_ref());
+            let signed = frame(case, &sig);
+            assert!(
+                Action::of(&signed).unwrap().verify(&public, DEVICE, HOST),
+                "{case}"
+            );
+            // And not for another host, device or body.
+            assert!(!Action::of(&signed)
+                .unwrap()
+                .verify(&public, DEVICE, "elsewhere"));
+            assert!(!Action::of(&signed)
+                .unwrap()
+                .verify(&public, "dev-other", HOST));
+
+            cases.insert(
+                case.to_string(),
+                json!({
+                    "body": want_body,
+                    "body_sha256": digest(want_body.as_bytes()),
+                    "bytes_b64": URL_SAFE_NO_PAD.encode(&bytes),
+                }),
+            );
+        }
+        json!({
+            "kind": "perri_queue", "device_id": DEVICE, "host": HOST, "tag": "perri",
+            "action_id": ACTION_ID, "created_at_ms": CREATED,
+            "cases": cases,
+        })
+    }
+
+    fn results() -> Value {
+        let result = |state: ActState, reason: Option<ActRefusal>, revision: Option<u64>| {
+            ServerMsg::DeviceActResult {
+                action_id: ACTION_ID.into(),
+                host: HOST.into(),
+                state,
+                reason,
+                at_ms: 1_733_400_002_000,
+                server_time_ms: 1_733_400_002_050,
+                by: None,
+                choice: None,
+                revision,
+            }
+        };
+        let refused = |r| result(ActState::Refused, Some(r), None);
+        json!({
+            "answered": result(ActState::Answered, None, Some(8)),
+            "received": result(ActState::Received, None, None),
+            "perri_off": refused(ActRefusal::PerriOff),
+            "not_found": refused(ActRefusal::NotFound),
+            "no_effect_on_checks": refused(ActRefusal::NoEffectOnChecks),
+            "not_accepted": refused(ActRefusal::NotAccepted),
+            "host_unreachable": refused(ActRefusal::HostUnreachable),
+            "too_long": refused(ActRefusal::TooLong),
+            "malformed": refused(ActRefusal::Malformed),
+            "bad_proof": refused(ActRefusal::BadProof),
+            "expired": refused(ActRefusal::Expired),
+        })
+    }
+
+    #[test]
+    fn the_perri_queue_frames_match_their_committed_golden_files() {
+        check(NAMES[0], &requests());
+        check(NAMES[1], &signed_bytes_file());
+        check(NAMES[2], &results());
+    }
+
+    #[test]
+    fn the_perri_queue_goldens_decode_as_the_daemons_own_messages() {
+        let sends: std::collections::BTreeMap<String, ClientMsg> =
+            serde_json::from_str(&read(NAMES[0])).unwrap();
+        assert_eq!(sends.len(), CASES.len());
+        for (case, msg) in &sends {
+            match msg {
+                ClientMsg::DeviceActPerriQueue { op, host, repo, .. } => {
+                    let word = match op {
+                        PerriQueueVerb::Defer => "defer",
+                        PerriQueueVerb::Ignore => "ignore",
+                        PerriQueueVerb::Hold => "hold",
+                        PerriQueueVerb::Unhide => "unhide",
+                        PerriQueueVerb::Unknown => "unknown",
+                    };
+                    assert_eq!(word, case);
+                    assert_eq!((host.as_str(), repo.as_str()), (HOST, "example-org/app"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // An argument that is not given is not on the wire at all.
+        let unhide = read(NAMES[0]);
+        let unhide: Value = serde_json::from_str(&unhide).unwrap();
+        let keys: Vec<&str> = unhide["unhide"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for absent in [
+            "reason",
+            "deferred_to",
+            "until",
+            "resurface_on_new_head",
+            "until_head_changes",
+        ] {
+            assert!(
+                !keys.contains(&absent),
+                "{absent} is on an unhide: {keys:?}"
+            );
+        }
+
+        let results: std::collections::BTreeMap<String, ServerMsg> =
+            serde_json::from_str(&read(NAMES[2])).unwrap();
+        for (name, msg) in &results {
+            match msg {
+                ServerMsg::DeviceActResult {
+                    state,
+                    reason,
+                    revision,
+                    ..
+                } => match name.as_str() {
+                    "answered" => {
+                        assert_eq!(
+                            (*state, *reason, *revision),
+                            (ActState::Answered, None, Some(8))
+                        )
+                    }
+                    "received" => assert_eq!(
+                        (*state, *reason, *revision),
+                        (ActState::Received, None, None)
+                    ),
+                    code => {
+                        assert_eq!(*state, ActState::Refused, "{code}");
+                        assert_eq!(reason.map(|r| r.as_str()), Some(code));
+                        assert_eq!(*revision, None, "{code}: a refusal carries no revision");
+                    }
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        // A result that carries no revision has no `revision` key (what a
+        // satellite's executor and every other verb answer is unchanged).
+        assert!(!read(NAMES[2]).contains("\"revision\": null"));
     }
 }

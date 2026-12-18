@@ -20,6 +20,8 @@ mod executor_approve_tests;
 #[cfg(test)]
 mod executor_decide_tests;
 #[cfg(test)]
+mod executor_perri_queue_tests;
+#[cfg(test)]
 mod executor_tests;
 pub mod image_staging;
 pub mod images;
@@ -423,7 +425,7 @@ pub struct ActivityEntry {
     pub image_count: u32,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub image_bytes: u64,
-    /// On a `changed_review_queue` line: which change (`defer`, `ignore`,
+    /// On a `changed_review_queue` line (and the refusal of one that was recorded): which change (`defer`, `ignore`,
     /// `hold` or `unhide`). A closed word, never the PR, reason or person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
