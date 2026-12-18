@@ -99,7 +99,7 @@ final class PerriQueueWireTests: XCTestCase {
         let bump = try XCTUnwrap(row.dependabot)
         XCTAssertEqual(bump.updateType, .major)
         XCTAssertEqual(bump.ecosystem, .npm)
-        XCTAssertEqual(bump.package, "left-pad")
+        XCTAssertEqual(bump.packageName, "left-pad")
         XCTAssertEqual(bump.fromVersion, "1.4.2")
         XCTAssertEqual(bump.toVersion, "2.0.0")
         XCTAssertFalse(bump.batchReady)

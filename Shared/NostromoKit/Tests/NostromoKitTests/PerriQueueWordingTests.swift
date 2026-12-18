@@ -213,14 +213,14 @@ final class PerriQueueWordingTests: XCTestCase {
         XCTAssertEqual(
             PerriQueueWording.hiddenLine(rule, now: now, zone: zone),
             "Held by rule · comes back when the bump's version changes")
-        let asked = hidden(by: .perri, at: ago(60), back: [.rerequested])
+        let asked = hidden(by: .perri, at: ago(30), back: [.rerequested])
         XCTAssertEqual(
             PerriQueueWording.hiddenLine(asked, now: now, zone: zone),
             "Perri just now · comes back when someone asks you again")
     }
 
     func test_severalWaysBackAreJoined() {
-        let r = hidden(by: .perri, at: ago(60), until: untilDate(2026, 12, 22), back: [.rerequested, .until, .newHead])
+        let r = hidden(by: .perri, at: ago(30), until: untilDate(2026, 12, 22), back: [.rerequested, .until, .newHead])
         XCTAssertEqual(
             PerriQueueWording.hiddenLine(r, now: now, zone: zone),
             "Perri just now · comes back on a new commit, 22 Dec or when someone asks you again")

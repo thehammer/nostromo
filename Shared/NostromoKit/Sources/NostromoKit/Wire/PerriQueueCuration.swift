@@ -251,7 +251,7 @@ public struct PerriDependabotFacts: Codable, Equatable {
     public let ecosystem: Ecosystem
     public let fromVersion: String?
     public let toVersion: String?
-    public let package: String?
+    public let packageName: String?
     /// Safe to approve in one sweep: the row is in `bumps_ready`.
     public let batchReady: Bool
     public let hasForeignCommits: Bool?
@@ -261,7 +261,7 @@ public struct PerriDependabotFacts: Codable, Equatable {
         ecosystem: Ecosystem = .unknown,
         fromVersion: String? = nil,
         toVersion: String? = nil,
-        package: String? = nil,
+        packageName: String? = nil,
         batchReady: Bool = false,
         hasForeignCommits: Bool? = nil
     ) {
@@ -269,13 +269,14 @@ public struct PerriDependabotFacts: Codable, Equatable {
         self.ecosystem = ecosystem
         self.fromVersion = fromVersion
         self.toVersion = toVersion
-        self.package = package
+        self.packageName = packageName
         self.batchReady = batchReady
         self.hasForeignCommits = hasForeignCommits
     }
 
     enum CodingKeys: String, CodingKey {
-        case ecosystem, package
+        case ecosystem
+        case packageName       = "package"
         case updateType        = "update_type"
         case fromVersion       = "from_version"
         case toVersion         = "to_version"
@@ -289,7 +290,7 @@ public struct PerriDependabotFacts: Codable, Equatable {
         ecosystem         = (try? c.decode(Ecosystem.self, forKey: .ecosystem)) ?? .unknown
         fromVersion       = try? c.decode(String.self, forKey: .fromVersion)
         toVersion         = try? c.decode(String.self, forKey: .toVersion)
-        package           = try? c.decode(String.self, forKey: .package)
+        packageName       = try? c.decode(String.self, forKey: .packageName)
         batchReady        = (try? c.decode(Bool.self, forKey: .batchReady)) ?? false
         hasForeignCommits = try? c.decode(Bool.self, forKey: .hasForeignCommits)
     }
