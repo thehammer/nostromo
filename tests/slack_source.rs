@@ -44,8 +44,8 @@ mod rig;
 
 use fake_slack::{conversation, ConvKind, FakeMessage, FakeSlack, FakeUserGroup};
 use rig::{
-    counts, creds, factory, model_msg, msg, seed, seed_read, t, total_requests, ts, ts_at, Opts,
-    Rig, BASE, DAY,
+    counts, creds, factory, model_msg, msg, seed, seed_busy, seed_idle, seed_read, t,
+    total_requests, ts, ts_at, Opts, Rig, BASE, DAY,
 };
 
 // ── the workspace most tests start from ─────────────────────────────────────
@@ -602,59 +602,6 @@ async fn an_empty_store_is_not_set_up_and_retry_picks_up_a_sign_in_saved_later()
 // ═════════════════════════════════════════════════════════════════════════════
 // 6. The request budget
 // ═════════════════════════════════════════════════════════════════════════════
-
-/// 5 DMs and 40 channels, nothing unread, nothing arriving.
-fn seed_idle(fake: &FakeSlack) {
-    for i in 1..=5u64 {
-        seed_read(
-            fake,
-            &format!("D{i:02}"),
-            ConvKind::Im,
-            "",
-            vec![FakeMessage::new(&ts_at(BASE - DAY + i), "U0PEER", "hi")],
-        );
-    }
-    for i in 1..=40u64 {
-        seed_read(
-            fake,
-            &format!("C{i:02}"),
-            ConvKind::Public,
-            &format!("chan-{i}"),
-            vec![FakeMessage::new(
-                &ts_at(BASE - 3 * DAY + i),
-                "U0PEER",
-                "old",
-            )],
-        );
-    }
-}
-
-/// 30 recently active DMs (the whole hot set), 10 of them with an unread
-/// message that stays unread, plus 15 quiet channels.
-fn seed_busy(fake: &FakeSlack) {
-    for i in 1..=30u64 {
-        let m = FakeMessage::new(&ts_at(BASE - 3_600 + i), "U0PEER", "hi");
-        let id = format!("D{i:02}");
-        if i <= 10 {
-            seed(fake, &id, ConvKind::Im, "", vec![m], "0");
-        } else {
-            seed_read(fake, &id, ConvKind::Im, "", vec![m]);
-        }
-    }
-    for i in 1..=15u64 {
-        seed_read(
-            fake,
-            &format!("C{i:02}"),
-            ConvKind::Public,
-            &format!("chan-{i}"),
-            vec![FakeMessage::new(
-                &ts_at(BASE - 3 * DAY + i),
-                "U0PEER",
-                "old",
-            )],
-        );
-    }
-}
 
 /// One simulated hour after catch-up, in 5 s steps.
 async fn an_hour(seed_fn: impl Fn(&FakeSlack), battery: bool, reconcile: bool) -> rig::Meter {
