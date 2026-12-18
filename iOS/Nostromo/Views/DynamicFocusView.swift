@@ -294,10 +294,8 @@ struct DynamicFocusView: View {
     private var transcriptView: some View {
         TranscriptView(
             tag:         tag,
-            displayName: displayName,
             agentName:   agentName,
             viewName:    viewName,
-            client:      client,
             // Owned by `DaemonStore`, not by the view (D5): a width-class
             // change rebuilds this hierarchy, and a view-owned store would
             // blank the transcript and re-request it from the daemon.
@@ -306,8 +304,7 @@ struct DynamicFocusView: View {
             restoreScroll: { range in
                 store.scrollRestore(tag: tag, paneId: "repl", visibleRange: range)
             },
-            onEndVisible: { seen.endOnScreen = $0 },
-            bottomAccessory: { activityTicker }
+            onEndVisible: { seen.endOnScreen = $0 }
         )
     }
 }

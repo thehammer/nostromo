@@ -268,19 +268,14 @@ def legacy_path_violations(start_view, flow_view):
 def gating_violations(files):
     """Every control that changes state on the Mac must sit behind `canMutate`.
 
-    Checked per site: an `InputBar(` composer, an Approve swipe action, the transcript toolbar menu
-    and the decision sheet's read-only flag. `files` maps a path suffix to its source."""
+    Checked per site: PerriView's Approve swipe action and rows, and the decision sheet's read-only
+    flag. `files` maps a path suffix to its source. The focus screen (`TranscriptView.swift`,
+    `DynamicFocusView.swift`, `Panes/`) no longer has any such control: `test_ios_paired_chat_policy.py`
+    pins that it has none (one-focus-screen decision 14), so it is not listed here."""
     out = []
     for path, source in files.items():
         code = _strip_line_comments(source)
-        if path.endswith("TranscriptView.swift"):
-            if not re.search(r"if store\.canMutate \{\s*InputBar\(", code):
-                out.append("%s: the composer is not behind `if store.canMutate`" % path)
-            if not re.search(r"\.toolbar \{\s*if store\.canMutate \{\s*ToolbarItem", code):
-                out.append("%s: the Restart/Stop/New Session menu is not behind `if store.canMutate`" % path)
-            if "canAnswer: store.canMutate" not in code:
-                out.append("%s: turn-card answer buttons do not receive canMutate" % path)
-        if path.endswith(("PerriView.swift", "PaneSurfaceView.swift")):
+        if path.endswith("PerriView.swift"):
             for m in re.finditer(r"\.swipeActions\([^)]*\) \{(.*?)\n\s*\}\n", code, re.S):
                 if "Approve" in m.group(1) and "if store.canMutate" not in m.group(1):
                     out.append("%s: an Approve swipe action is not behind `if store.canMutate`" % path)
@@ -543,7 +538,7 @@ class LegacyPathPolicyTests(unittest.TestCase):
 
 
 class MutatingControlGatingPolicyTests(unittest.TestCase):
-    PATHS = ("Views/TranscriptView.swift", "Views/PerriView.swift", "Views/Panes/PaneSurfaceView.swift", "NostromoApp.swift")
+    PATHS = ("Views/PerriView.swift", "NostromoApp.swift")
 
     def _files(self):
         return {p: _read(os.path.join(IOS_DIR, p)) for p in self.PATHS}
@@ -554,11 +549,8 @@ class MutatingControlGatingPolicyTests(unittest.TestCase):
     def test_bites_when_a_gate_is_removed(self):
         files = self._files()
         cases = (
-            ("Views/TranscriptView.swift", "if store.canMutate {\n                    InputBar(", "if true {\n                    InputBar("),
-            ("Views/TranscriptView.swift", "canAnswer: store.canMutate", "canAnswer: true"),
             ("Views/PerriView.swift", "if store.canMutate {\n                                Button {", "if true {\n                                Button {"),
             ("Views/PerriView.swift", "actionsEnabled: store.canMutate", "actionsEnabled: true"),
-            ("Views/Panes/PaneSurfaceView.swift", "if store.canMutate {\n                                        Button {", "if true {\n                                        Button {"),
             ("NostromoApp.swift", "{ !store.canMutate }", "{ false }"),
         )
         for path, old, new in cases:

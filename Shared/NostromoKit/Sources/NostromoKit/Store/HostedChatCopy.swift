@@ -7,6 +7,9 @@ import Foundation
 
 public enum HostedChatCopy {
 
+    /// The bottom of the paired machine's conversation, in place of a message box.
+    public static let pairedMachineTakesNoMessages = "Sessions on your Mac don't take messages from devices."
+
     public static func staysOnHost(_ host: String) -> String { "This focus stays on \(host)." }
 
     /// Why this Mac keeps the focus; when the operator can share it from there, a second sentence says so.

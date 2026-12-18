@@ -1,212 +1,141 @@
 // Nostromo iOS — TranscriptView.swift
 //
-// Phase 2: interactive transcript view for a single focus session.
-// Attaches on appear, streams live deltas, detaches on disappear.
-// Bottom input bar sends user messages via session_send.
-// askQuestion blocks render as tappable option buttons (same mechanism).
+// The paired machine's conversation: a focus the phone's own connection hosts, read as the hosted chat
+// is read (docs/prds/one-focus-screen.md). It draws `HostedChatLayout.items` (markdown replies, one row
+// per tool call, the collapsed subagent row, injected-turn markers, Focus / All activity from the
+// per-device `chatViewMode`), holds the reader's place, follows the end only when he is at it, and shows
+// the Latest button with its dot, by the Kit's `ConversationScroll` rules.
 //
-// Phase 3: toolbar menu provides Stop, Restart, and New Session controls.
-// Stop is enabled only when the session is mid-turn or awaiting permission.
-// New Session re-spawns in $HOME (iOS never receives project paths via
-// FocusMeta — cwd-awareness is intentionally out of scope on mobile).
+// It takes no message and shows no card: a session on the paired machine takes nothing from a device,
+// so the bottom says so in place of a box. Copying replies and expanding tool rows follow
+// `PairedMachineReads` (decision 24): only while the paired machine's reads are safe.
+// The store is owned by `DaemonStore` and outlives this view, so a width-class change does not reload.
 
 import SwiftUI
 import NostromoKit
 
-struct TranscriptView<Accessory: View>: View {
-    let tag:         String
-    let displayName: String
-    let agentName:   String
-    let viewName:    String
-    let client:      any DaemonTransport
-    /// The ambient-activity ticker (ios-curated-view-parity W4), composed
-    /// above the input bar inside this view's own bottom safe-area inset —
-    /// NOT a second `safeAreaInset` (that would land below the input bar
-    /// instead of above it). Owned and injected by `DynamicFocusView`; this
-    /// view knows nothing about `ActivityStreamModel`/`DaemonStore`.
-    let bottomAccessory: () -> Accessory
-    /// Save this surface's scroll-restore key (W6 — ios-curated-view-parity,
-    /// D5): the index of the topmost turn currently on screen. Called on
-    /// teardown only, never mid-drag — see `DaemonStore.setScrollKey`.
+struct TranscriptView: View {
+    let tag:       String
+    let agentName: String
+    let viewName:  String
+    /// The session's transcript. `@ObservedObject`, NOT `@StateObject`: the store is owned by
+    /// `DaemonStore` and outlives this view (a width-class change rebuilds the hierarchy), so a
+    /// rebuild neither blanks the transcript nor re-requests it from the daemon.
+    @ObservedObject var store: TranscriptStore
+    /// Save this surface's scroll-restore key: the index of the topmost turn on screen. Called on
+    /// teardown only, never mid-drag.
     let saveScrollKey: (Int) -> Void
-    /// Decide whether to restore a previously-saved position, given what is
-    /// currently visible. `.none` when the saved turn is already on screen,
-    /// which is what stops a restore producing a visible jump on a
-    /// transition that happened not to move anything.
+    /// Decide whether to restore a previously-saved position, given what is currently visible.
     let restoreScroll: (ClosedRange<Int>?) -> ScrollRestore
     /// Whether the end of the conversation is on screen (the new-content marker clears then).
     let onEndVisible: (Bool) -> Void
 
-    /// The session's transcript. `@ObservedObject`, NOT `@StateObject`: the
-    /// store is owned by `DaemonStore` and outlives this view, so a
-    /// width-class change — which destroys and rebuilds this whole hierarchy
-    /// — no longer blanks the transcript and re-requests it from the daemon.
-    @ObservedObject private var store: TranscriptStore
-    @State private var draft = ""
+    @EnvironmentObject private var daemon: DaemonStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// Which turn indices are currently on screen. View-local and transient
-    /// on purpose — this is "what is in front of the operator right now",
-    /// not durable state; the durable half is the single key handed to
-    /// `saveScrollKey` on teardown.
-    @State private var visibleTurnIndices: Set<Int> = []
-    /// Guards the one-shot restore, so a later re-layout can't yank the
-    /// viewport after the operator has started scrolling again.
-    @State private var hasRestored = false
-    /// The end sentinel's and the scroll view's frames, in global space (`.null` until measured).
-    @State private var endFrame = CGRect.null
-    @State private var visibleFrame = CGRect.null
+    /// Whether the conversation follows the newest content: true at the end and past it, false only
+    /// when a person scrolled up (`ConversationScroll.follows`).
+    @State private var atBottom = true
+    /// The measured content frame and the place derived from it. Not view state: it changes on every
+    /// scrolled frame and must not re-render the transcript.
+    @State private var tracker = ScrollTracker()
+    /// A finger is on the transcript. Resets itself if the gesture is cancelled.
+    @GestureState private var dragging = false
+    /// The conversation's own visible frame.
+    @State private var visibleArea = CGRect.null
+    @State private var showingModeMenu = false
+    @State private var marker = ConversationScroll.LatestMarker()
 
-    @State private var showStopConfirm        = false
-    @State private var showRestartConfirm     = false
-    @State private var showNewSessionConfirm  = false
+    private static let bottomID = "paired-chat-bottom"
 
-    init(
-        tag: String, displayName: String, agentName: String, viewName: String, client: any DaemonTransport,
-        store: TranscriptStore,
-        saveScrollKey: @escaping (Int) -> Void,
-        restoreScroll: @escaping (ClosedRange<Int>?) -> ScrollRestore,
-        onEndVisible: @escaping (Bool) -> Void = { _ in },
-        @ViewBuilder bottomAccessory: @escaping () -> Accessory
-    ) {
-        self.tag = tag
-        self.displayName = displayName
-        self.agentName = agentName
-        self.viewName = viewName
-        self.client = client
-        self.bottomAccessory = bottomAccessory
-        self.saveScrollKey = saveScrollKey
-        self.restoreScroll = restoreScroll
-        self.onEndVisible = onEndVisible
-        _store = ObservedObject(wrappedValue: store)
+    /// Plain storage for the scroll bookkeeping (see `tracker`).
+    private final class ScrollTracker {
+        var content = CGRect.null
+        var place = ConversationScroll.Place.atEnd
+        var corrections = 0
+        /// Set only by this view's own mode popover: whether it was following at the moment of the
+        /// switch. `nil` otherwise, so another change to the mode never scrolls this view.
+        var followedBeforeSwitch: Bool?
+        /// Each turn row's frame in global space, by index in `store.layout.turns`.
+        var rowFrames: [Int: CGRect] = [:]
+        /// The one-shot width-change restore has been decided.
+        var restored = false
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(store.layout.turns.enumerated()), id: \.element.turn.id) { index, laidOut in
-                        TurnCard(turn: laidOut.turn, canAnswer: store.canMutate, onAnswer: { store.send($0) },
-                                 foldedItems: laidOut.plainItems)
-                            // Turn rendering itself is untouched (W6 is not
-                            // allowed to assume a turn is one fixed-height
-                            // row, and doesn't): these only record which
-                            // indices are on screen.
-                            .onAppear    { visibleTurnIndices.insert(index) }
-                            .onDisappear { visibleTurnIndices.remove(index) }
-                    }
-                    // Where the conversation ends: on screen means the newest turn is in view.
-                    Color.clear.frame(height: 1)
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-                            endFrame = $0
-                            reportEnd()
-                        }
-                        .onDisappear {
-                            endFrame = .null
-                            reportEnd()
-                        }
-                }
-                .padding()
-            }
-            .onGeometryChange(for: CGRect.self) { proxy in
-                let frame = proxy.frame(in: .global)
-                let insets = proxy.safeAreaInsets
-                return CGRect(x: frame.minX, y: frame.minY + insets.top, width: frame.width,
-                              height: frame.height - insets.top - insets.bottom)
-            } action: {
-                visibleFrame = $0
-                reportEnd()
-            }
-            .onChange(of: store.turns.count) { _, _ in
-                if let last = store.turns.last {
-                    withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                }
-            }
-            // The restore half of D5. Fires on the first layout that knows
-            // what it is showing — not in `onAppear`, where nothing is
-            // measured yet and a saved key could only be obeyed blindly.
-            .onChange(of: visibleTurnIndices) { _, indices in
-                guard !hasRestored, !indices.isEmpty else { return }
-                hasRestored = true
-                guard case .scrollTo(let target) = restoreScroll(visibleRange(from: indices)),
-                      store.turns.indices.contains(target) else { return }
-                // No animation: this is putting the operator back where she
-                // already was, not taking her somewhere.
-                proxy.scrollTo(store.turns[target].id, anchor: .top)
+        Group {
+            if let held = store.held {
+                heldCard(held)
+            } else {
+                conversation
+                    // Runs no action: it only records that a finger is down (`dragging`).
+                    .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
+                    .safeAreaInset(edge: .bottom, spacing: 0) { footer }
             }
         }
-        // The primary keeps this focus: say why, in the hosted chat's words, never a blank screen.
-        .overlay {
-            if let held = store.held { heldCard(held) }
-        }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                bottomAccessory()
-                // The composer is hidden when the transport cannot send a message (WebSocket).
-                if store.canMutate {
-                    InputBar(draft: $draft) {
-                        store.send(draft)
-                        draft = ""
-                    }
-                }
-            }
-        }
-        .navigationTitle(displayName)
-        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            // Restart, Stop and New Session all change the session: hidden when the transport cannot.
-            if store.canMutate {
-                ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button { showRestartConfirm = true } label: {
-                        Label("Restart", systemImage: "arrow.clockwise")
-                    }
-
-                    Button(role: .destructive) { showStopConfirm = true } label: {
-                        Label("Stop", systemImage: "stop.circle")
-                    }
-                    .disabled(store.state != .midTurn && store.state != .awaitingPermission)
-
-                    Button(role: .destructive) { showNewSessionConfirm = true } label: {
-                        Label("New Session", systemImage: "plus.bubble")
-                    }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingModeMenu = true
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Image(systemName: daemon.chatViewMode == .focus ? "text.line.first.and.arrowtriangle.forward" : "list.bullet")
                 }
+                .accessibilityLabel(ChatReadingCopy.menuLabel)
+                .accessibilityValue(ChatReadingCopy.accessibilityValue(daemon.chatViewMode))
+                .popover(isPresented: $showingModeMenu) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach([TranscriptViewMode.focus, TranscriptViewMode.allActivity], id: \.self) { mode in
+                            Button {
+                                if mode != daemon.chatViewMode {
+                                    tracker.followedBeforeSwitch = ConversationScroll.follows(tracker.place)
+                                }
+                                daemon.selectChatViewMode(mode)
+                                showingModeMenu = false
+                            } label: {
+                                HStack {
+                                    Text(mode == .focus ? ChatReadingCopy.focus : ChatReadingCopy.allActivity)
+                                    Spacer(minLength: 16)
+                                    if mode == daemon.chatViewMode { Image(systemName: "checkmark").accessibilityHidden(true) }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(mode == daemon.chatViewMode ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .presentationCompactAdaptation(.popover)
                 }
+                .chatCover(showingModeMenu)
             }
         }
-        .confirmationDialog(
-            "Stop session?",
-            isPresented: $showStopConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Stop", role: .destructive) { store.stop() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The running turn will be interrupted.")
-        }
-        .confirmationDialog(
-            "New Session?",
-            isPresented: $showNewSessionConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("New Session", role: .destructive) { store.newSession() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Starts a fresh session in your home directory (not the project folder). The current transcript will be cleared.")
-        }
+        .chatCover(showingModeMenu)
         .onAppear { store.attach(tag: tag, agentName: agentName, viewName: viewName) }
+        .onChange(of: store.held != nil) { _, isHeld in
+            if isHeld { onEndVisible(false) }
+        }
         .onDisappear {
-            // Save the topmost visible turn before this hierarchy goes away
-            // — a width-class change is the case that matters, and it gives
-            // no other warning.
-            if let topmost = visibleTurnIndices.min() { saveScrollKey(topmost) }
+            // Save the topmost turn on screen before this hierarchy goes away: a width-class change
+            // is the case that matters, and it gives no other warning.
+            if let topmost = onScreenIndices.min() { saveScrollKey(topmost) }
             store.detach()
         }
     }
 
-    private func reportEnd() {
-        onEndVisible(SessionSeenRule.endVisible(end: endFrame, visible: visibleFrame) && store.held == nil)
+    // MARK: - Footer
+
+    /// In place of a message box: a session on the paired machine takes no message from a device.
+    private var footer: some View {
+        Text(HostedChatCopy.pairedMachineTakesNoMessages)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal)
+            .background(.bar)
     }
 
     /// The held view: why the focus stays on the primary. No share line (the primary has no Share).
@@ -226,42 +155,142 @@ struct TranscriptView<Accessory: View>: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// The contiguous span of turn indices currently on screen. `nil` before
-    /// anything has been laid out, which `ScrollRestore` reads as a first
-    /// paint.
-    private func visibleRange(from indices: Set<Int>) -> ClosedRange<Int>? {
-        guard let low = indices.min(), let high = indices.max() else { return nil }
-        return low...high
-    }
-}
+    // MARK: - Scrolling
 
-// MARK: - InputBar
-
-private struct InputBar: View {
-    @Binding var draft: String
-    let onSend: () -> Void
-
-    private var isEmpty: Bool {
-        draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var transcriptTail: ConversationScroll.Tail {
+        // Only the main agent's blocks count: a background agent's progress is not new content.
+        ConversationScroll.Tail(turnCount: store.turns.count, lastTurnId: store.turns.last?.id,
+                                lastTurnBlockCount: store.layout.turns.last?.ownBlockCount ?? 0,
+                                stallCount: 0, messageCount: 0)
     }
 
-    var body: some View {
-        HStack(spacing: 8) {
-            TextField("Message", text: $draft, axis: .vertical)
-                .lineLimit(1...5)
-                .textFieldStyle(.roundedBorder)
-                .submitLabel(.send)
-                .onSubmit {
-                    if !isEmpty { onSend() }
-                }
+    /// The indices of the turn rows whose frame is inside the visible area.
+    private var onScreenIndices: [Int] {
+        guard !visibleArea.isNull else { return [] }
+        return tracker.rowFrames.filter { $0.value.intersects(visibleArea) }.map(\.key)
+    }
 
-            Button(action: onSend) {
-                Image(systemName: "paperplane.fill")
-            }
-            .disabled(isEmpty)
+    /// The one automatic scroll to the newest content: now, and once more on the next main-queue turn,
+    /// after layout. The second pass is skipped while a finger is on the transcript.
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomID, anchor: .bottom)
+        DispatchQueue.main.async {
+            if !dragging { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
-        .background(.bar)
+    }
+
+    /// The content or the viewport moved: work out where the reader stands, follow or stop following,
+    /// and recover from the blank state (scrolled past the end) unless a finger is down.
+    private func refreshPlace(_ proxy: ScrollViewProxy) {
+        let place = ConversationScroll.place(content: tracker.content, visible: visibleArea)
+        let previous = tracker.place
+        tracker.place = place
+        onEndVisible(SessionSeenRule.endOnScreen(place: place, content: tracker.content, visible: visibleArea)
+                     && store.held == nil)
+        let follows = ConversationScroll.follows(place)
+        if atBottom != follows { atBottom = follows }
+        if place == .atEnd, previous != .atEnd { marker.reachedBottom() }
+        restoreOnce(proxy)
+        if place == .pastEnd, dragging { return }
+        let step = ConversationScroll.correction(for: place, done: tracker.corrections)
+        tracker.corrections = step.done
+        if step.scroll { scrollToLatest(proxy) }
+    }
+
+    /// Once, on the first layout that has row frames: put the reader back on the turn he was reading
+    /// before a width change rebuilt this view, unless it is already on screen.
+    private func restoreOnce(_ proxy: ScrollViewProxy) {
+        guard !tracker.restored, !tracker.rowFrames.isEmpty, !visibleArea.isNull else { return }
+        tracker.restored = true
+        let shown = onScreenIndices
+        let range = shown.min().flatMap { low in shown.max().map { low...$0 } }
+        guard case .scrollTo(let target) = restoreScroll(range),
+              store.layout.turns.indices.contains(target) else { return }
+        proxy.scrollTo(store.layout.turns[target].turn.id, anchor: .top)
+    }
+
+    private func latestButton(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            if reduceMotion {
+                proxy.scrollTo(Self.bottomID, anchor: .bottom)
+            } else {
+                withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
+            }
+        } label: {
+            Image(systemName: "arrow.down")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+                .background(.regularMaterial, in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if marker.showsDot {
+                        Circle().fill(Color.accentColor).frame(width: 10, height: 10)
+                    }
+                }
+        }
+        .accessibilityLabel(marker.showsDot ? "Latest, new below" : "Latest")
+        .padding(.trailing, 12)
+        .padding(.bottom, 12)
+    }
+
+    private var conversation: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                // Not lazy: the place rule needs real geometry. At most 20 turns arrive.
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(store.layout.turns.enumerated()), id: \.element.turn.id) { index, laidOut in
+                        TurnCard(turn: laidOut.turn, canAnswer: false, onAnswer: { _ in },
+                                 expandableTools: HostNames.primary,
+                                 hostedItems: laidOut.items,
+                                 readsSafe: PairedMachineReads.mayCopyReplies(
+                                     hostIsPairedMachine: true,
+                                     pairedReadsAreSafe: daemon.pairedMachineReadsAreSafe),
+                                 readingRows: daemon.chatViewMode == .focus ? laidOut.readingRows : nil)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                                tracker.rowFrames[index] = frame
+                                if !tracker.restored { refreshPlace(proxy) }
+                            }
+                    }
+                    Color.clear.frame(height: 1)
+                        .id(Self.bottomID)
+                }
+                .padding()
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                    tracker.content = frame
+                    refreshPlace(proxy)
+                }
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { area in
+                visibleArea = area
+                refreshPlace(proxy)
+            }
+            .onChange(of: dragging) { _, isDragging in
+                if !isDragging { refreshPlace(proxy) }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom { latestButton(proxy) }
+            }
+            // On return to the conversation.
+            .onAppear { if atBottom { scrollToLatest(proxy) } }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, atBottom { scrollToLatest(proxy) }
+            }
+            // The view mode was switched: the content height changes at once. Following: put the end
+            // back. Scrolled up: no programmatic scroll (the scroll view keeps its offset).
+            .onChange(of: daemon.chatViewMode) { _, _ in
+                let ownSwitchFollowed = tracker.followedBeforeSwitch == true
+                tracker.followedBeforeSwitch = nil
+                if ownSwitchFollowed { atBottom = true; scrollToLatest(proxy) }
+            }
+            .onChange(of: transcriptTail) { old, new in
+                if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
+                    marker.contentArrived(atBottom: false)
+                }
+                if atBottom { scrollToLatest(proxy) }
+            }
+        }
     }
 }

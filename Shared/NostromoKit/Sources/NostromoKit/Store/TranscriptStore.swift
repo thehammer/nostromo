@@ -40,6 +40,9 @@ public final class TranscriptStore: ObservableObject {
     @Published public private(set) var state: SessionState = .idle
     /// Set when the primary refused (or ended) the attach; cleared by the next snapshot.
     @Published public private(set) var held: TranscriptHeld?
+    /// Called with the tag when the primary refuses this focus (a typed refusal, or an older
+    /// daemon's `requires_secure_connection`): the owner drops what it holds for the focus.
+    public var onHeld: ((String) -> Void)?
 
     // MARK: - Dependencies
 
@@ -57,6 +60,8 @@ public final class TranscriptStore: ObservableObject {
     /// An attach was sent and no snapshot has answered it yet: an older daemon's untagged
     /// `requires_secure_connection` error in this window is its refusal.
     private var awaitingSnapshot = false
+    /// The current hold came from the focus leaving the primary's focus list, not from a refusal.
+    private var heldFromAbsence = false
 
     /// Whether this transcript may send anything: the composer, answer buttons, Stop and New
     /// Session show only when it can. False over the WebSocket transport.
@@ -104,6 +109,7 @@ public final class TranscriptStore: ObservableObject {
         self.tag = tag
         turns = []
         held = nil
+        heldFromAbsence = false
         attachCount = 1
         awaitingSnapshot = true
         cancellable = client.framePublisher
@@ -187,6 +193,7 @@ public final class TranscriptStore: ObservableObject {
         case .sessionTurns(let t, let snapshot) where t == tag:
             turns = snapshot                         // replace full snapshot
             held = nil
+            heldFromAbsence = false
             awaitingSnapshot = false
         case .sessionTurnDelta(let t, let delta) where t == tag && held == nil:
             apply(delta)                             // append / mutate
@@ -202,11 +209,29 @@ public final class TranscriptStore: ObservableObject {
         }
     }
 
+    /// The focus is no longer in the primary's focus list: show the held card with no reason, and
+    /// remember the hold came from absence so `focusListed()` can ask again.
+    public func focusLeftList() {
+        hold(nil, refusal: false)
+        heldFromAbsence = true
+    }
+
+    /// The focus is in the primary's focus list again. If it left the list while a view was attached,
+    /// ask for it again; the held card stays until a snapshot answers.
+    public func focusListed() {
+        guard heldFromAbsence, attachCount > 0, let tag else { return }
+        heldFromAbsence = false
+        awaitingSnapshot = true
+        client.send(ClientSessionAttach(tag: tag))
+    }
+
     /// The focus stays on the primary: nothing of it is kept here.
-    private func hold(_ kept: AttachKept?) {
+    private func hold(_ kept: AttachKept?, refusal: Bool = true) {
         turns = []
         awaitingSnapshot = false
+        heldFromAbsence = false
         held = TranscriptHeld(kept: kept.map { AttachKept(reason: $0.reason, shareable: false) })
+        if refusal, let tag { onHeld?(tag) }
     }
 
     /// The turn that now answers what the user sent replaces its optimistic echo: one echo per
