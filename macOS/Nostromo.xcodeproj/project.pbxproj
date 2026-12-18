@@ -230,6 +230,7 @@
 		AM00000000000000000000F1 /* AppControlMouseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AM00000000000000000000F0 /* AppControlMouseTests.swift */; };
 		PS00000000000000000000F1 /* ProseSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = PS00000000000000000000F0 /* ProseSelectionTests.swift */; };
 		AA0000000000000000000017 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000007 /* Assets.xcassets */; };
+		GI0000000000000000000012 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = GI0000000000000000000011 /* AppIcon.icon */; };
 		AA0000000000000000000011 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000001 /* main.swift */; };
 		AA0000000000000000000012 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000002 /* AppDelegate.swift */; };
 		ZZ0000000000000000MM0002 /* MainMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = ZZ0000000000000000MM0001 /* MainMenu.swift */; };
@@ -1324,6 +1325,7 @@
 		AA0000000000000000000003 /* NostromoWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoWindow.swift; sourceTree = "<group>"; };
 		AA0000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA0000000000000000000007 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		GI0000000000000000000011 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		AA0000000000000000000006 /* Nostromo.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Nostromo.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000020000000000000001 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		AA0000020000000000000002 /* NostromodClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromodClient.swift; sourceTree = "<group>"; };
@@ -2015,6 +2017,7 @@
 				AA0000000000000000000003 /* NostromoWindow.swift */,
 				AA0000000000000000000005 /* Info.plist */,
 				AA0000000000000000000007 /* Assets.xcassets */,
+				GI0000000000000000000011 /* AppIcon.icon */,
 				AA0000020000000000000010 /* Data */,
 				AA0000020000000000000011 /* UI */,
 				AC0000000000000000000001 /* AppControl */,
@@ -3074,6 +3077,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				AA0000000000000000000017 /* Assets.xcassets in Resources */,
+				GI0000000000000000000012 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

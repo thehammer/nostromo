@@ -14,6 +14,7 @@
 		BP1600000000000000000006 /* NostromoNotificationService.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BP1600000000000000000005 /* NostromoNotificationService.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		BP160000000000000000000A /* NostromoKit in Frameworks */ = {isa = PBXBuildFile; productRef = BP160000000000000000000B /* NostromoKit */; };
 		5318BC5A2FD5A28A00957D5C /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5318BC592FD5A28A00957D5C /* Assets.xcassets */; };
+		GI0000000000000000000002 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = GI0000000000000000000001 /* AppIcon.icon */; };
 		AA000001000000000000000B /* NostromoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000000A /* NostromoApp.swift */; };
 		AA000001000000000000000D /* FocusListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000000C /* FocusListView.swift */; };
 		AA000001000000000000000F /* ConnectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000001000000000000000E /* ConnectionSettingsView.swift */; };
@@ -137,6 +138,7 @@
 		BP1600000000000000000004 /* NostromoNotificationService.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NostromoNotificationService.entitlements; sourceTree = "<group>"; };
 		BP1600000000000000000005 /* NostromoNotificationService.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NostromoNotificationService.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		5318BC592FD5A28A00957D5C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		GI0000000000000000000001 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		AA000001000000000000000A /* NostromoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostromoApp.swift; sourceTree = "<group>"; };
 		AA000001000000000000000C /* FocusListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusListView.swift; sourceTree = "<group>"; };
 		AA000001000000000000000E /* ConnectionSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSettingsView.swift; sourceTree = "<group>"; };
@@ -278,6 +280,7 @@
 				B1000000000000000000E0C1 /* ScreenshotOfferCenter.swift */,
 				B10000000000000000000B01 /* PushAppDelegate.swift */,
 				5318BC592FD5A28A00957D5C /* Assets.xcassets */,
+				GI0000000000000000000001 /* AppIcon.icon */,
 				AA000001000000000000000A /* NostromoApp.swift */,
 				AA000001000000000000002C /* Views */,
 				AA0000010000000000000026 /* Info.plist */,
@@ -531,6 +534,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5318BC5A2FD5A28A00957D5C /* Assets.xcassets in Resources */,
+				GI0000000000000000000002 /* AppIcon.icon in Resources */,
 				BT1800000000000000000004 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
