@@ -56,10 +56,6 @@ struct PaneSurfaceView: View {
     /// viewport after the operator has started scrolling again.
     @State private var hasRestored = false
 
-    /// Staged pending approval — set on first swipe tap; cleared on cancel or after
-    /// the confirmation dialog fires. Mirrors the pattern in `PerriView`.
-    @State private var pendingApproval: (repo: String, number: Int)?
-
     private let bucketOrder: [(label: String, key: String)] = [
         ("Requested",    "requested"),
         ("Needs Review", "needs_review"),
@@ -188,26 +184,6 @@ struct PaneSurfaceView: View {
                     .padding(.bottom, 4)
             }
         }
-        // Confirmation gate — nothing reaches GitHub until the user taps "Approve" here.
-        // This mirrors the existing PerriView swipe-to-approve + pendingApproval pattern.
-        .confirmationDialog(
-            pendingApproval.map { "Approve PR #\($0.number) in \($0.repo)?" } ?? "",
-            isPresented: Binding(
-                get:  { pendingApproval != nil },
-                set:  { if !$0 { pendingApproval = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let item = pendingApproval {
-                Button("Approve") {
-                    store.perriApprove(number: item.number, repo: item.repo)
-                    pendingApproval = nil
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingApproval = nil }
-        } message: {
-            Text("The approval will be posted to GitHub. The PR will leave the queue once the index catches up.")
-        }
     }
 
     // MARK: - pr_list renderer
@@ -236,22 +212,10 @@ struct PaneSurfaceView: View {
                             ForEach(group, id: \.bucketScopedId) { item in
                                 NostromoKit.PerriPRRow(
                                     model:  item.toRowModel(marked: address?.marks(repo: item.repo, number: item.number) ?? false),
-                                    onLoad: { store.perriLoadPr(number: item.number, repo: item.repo) },
+                                    onLoad: {},
                                     onClear: {},
-                                    actionsEnabled: store.canMutate
+                                    actionsEnabled: false
                                 )
-                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                    if store.canMutate {
-                                        Button {
-                                            // First tap only stages the approval — confirmation
-                                            // dialog fires before anything is sent to GitHub.
-                                            pendingApproval = (repo: item.repo, number: item.number)
-                                        } label: {
-                                            Label("Approve", systemImage: "checkmark.seal.fill")
-                                        }
-                                        .tint(.green)
-                                    }
-                                }
                                 .onAppear    { noteRowVisible(item, in: ordered, visible: true) }
                                 .onDisappear { noteRowVisible(item, in: ordered, visible: false) }
                             }
@@ -266,20 +230,10 @@ struct PaneSurfaceView: View {
                         ForEach(overflow, id: \.bucketScopedId) { item in
                             NostromoKit.PerriPRRow(
                                 model:  item.toRowModel(marked: address?.marks(repo: item.repo, number: item.number) ?? false),
-                                onLoad: { store.perriLoadPr(number: item.number, repo: item.repo) },
+                                onLoad: {},
                                 onClear: {},
-                                actionsEnabled: store.canMutate
+                                actionsEnabled: false
                             )
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if store.canMutate {
-                                    Button {
-                                        pendingApproval = (repo: item.repo, number: item.number)
-                                    } label: {
-                                        Label("Approve", systemImage: "checkmark.seal.fill")
-                                    }
-                                    .tint(.green)
-                                }
-                            }
                             .onAppear    { noteRowVisible(item, in: ordered, visible: true) }
                             .onDisappear { noteRowVisible(item, in: ordered, visible: false) }
                         }

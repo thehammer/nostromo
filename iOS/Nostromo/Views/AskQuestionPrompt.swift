@@ -16,8 +16,7 @@ struct AskQuestionPrompt: View {
     let header:    String
     let options:   [DaemonAskOption]
     let onAnswer:  (String) -> Void
-    /// False over the WebSocket transport (it sends nothing that changes state): the options are
-    /// shown but cannot be tapped.
+    /// False where the device may not answer: the options are shown as text, with no button.
     var canAnswer: Bool = true
 
     @State private var answered = false
@@ -35,19 +34,43 @@ struct AskQuestionPrompt: View {
                     .font(.subheadline)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(options, id: \.label) { option in
-                    Button {
-                        guard !answered else { return }
-                        answered = true
-                        let reply: String
-                        if question.isEmpty {
-                            reply = option.label
-                        } else {
-                            reply = "\(option.label)\n\n(This answers your question: \"\(question)\" — please proceed.)"
+            if canAnswer {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(options, id: \.label) { option in
+                        Button {
+                            guard !answered else { return }
+                            answered = true
+                            let reply: String
+                            if question.isEmpty {
+                                reply = option.label
+                            } else {
+                                reply = "\(option.label)\n\n(This answers your question: \"\(question)\" — please proceed.)"
+                            }
+                            onAnswer(reply)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.label)
+                                    .font(.subheadline)
+                                    .fontWeight(.medium)
+                                if !option.description.isEmpty {
+                                    Text(option.description)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.accentColor.opacity(answered ? 0.05 : 0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
-                        onAnswer(reply)
-                    } label: {
+                        .disabled(answered)
+                    }
+                }
+            } else {
+                // No device that may not answer gets a button: the options are text.
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(options, id: \.label) { option in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(option.label)
                                 .font(.subheadline)
@@ -61,10 +84,9 @@ struct AskQuestionPrompt: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(Color.accentColor.opacity(answered ? 0.05 : 0.12))
+                        .background(Color.accentColor.opacity(0.05))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
-                    .disabled(answered || !canAnswer)
                 }
             }
 

@@ -206,10 +206,21 @@ def struct_body(code, name):
 # Rules
 # --------------------------------------------------------------------------
 
+def _selection_outside_selectable(code):
+    """How many `.textSelection(.enabled)` in `code` sit outside every `if selectable { ... }` block."""
+    inside = 0
+    for m in re.finditer(r"\bif\s+selectable\s*\{", code):
+        end = balanced(code, m.end() - 1)
+        inside += len(re.findall(r"\.textSelection\(\s*\.enabled\s*\)", code[m.end():end]))
+    return len(re.findall(r"\.textSelection\(\s*\.enabled\s*\)", code)) - inside
+
+
 def reply_selection_violations(source, reply_view_source=None):
-    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`. When the branch
-    draws a `ReplyMarkdownView`, that view's file (`reply_view_source`) must carry `.textSelection(.enabled)`
-    too and never `.textSelection(.disabled)`."""
+    """`BlockView`'s `case .text(` branch carries `.textSelection(.enabled)` on its `Text`: selectable on a
+    routed focus, and on a paired-machine focus only with the flag (decision 24), so every selection in the
+    branch sits under `if selectable`. When the branch draws a `ReplyMarkdownView`, that view's file
+    (`reply_view_source`) must carry `.textSelection(.enabled)` under `if selectable` too and never
+    `.textSelection(.disabled)`."""
     code = code_of(source)
     body = struct_body(code, "BlockView")
     if body is None:
@@ -226,6 +237,8 @@ def reply_selection_violations(source, reply_view_source=None):
     chain = expression_at(branch, texts[0])
     if not re.search(r"\.textSelection\(\s*\.enabled\s*\)", chain):
         return ["an assistant reply's Text is not selectable: no .textSelection(.enabled) on it"]
+    if _selection_outside_selectable(branch):
+        return ["an assistant reply's selection is not under `if selectable`"]
     if "ReplyMarkdownView" in branch:
         if reply_view_source is None:
             return ["the reply branch draws ReplyMarkdownView but its source was not given"]
@@ -234,6 +247,8 @@ def reply_selection_violations(source, reply_view_source=None):
             return ["ReplyMarkdownView does not carry .textSelection(.enabled)"]
         if re.search(r"\.textSelection\(\s*\.disabled\s*\)", view):
             return ["ReplyMarkdownView carries .textSelection(.disabled)"]
+        if _selection_outside_selectable(view):
+            return ["ReplyMarkdownView's selection is not under `if selectable`"]
     return []
 
 
@@ -418,10 +433,12 @@ struct BlockView: View {
     var body: some View {
         switch block {
         case .text(let s, _):
+            if selectable {
             Text(s)
                 .font(.body)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+            } else { Text(s) }
 
         case .toolCall(let toolName, let inputSummary, _, _):
             Text("\(toolName) — \(inputSummary)")
@@ -547,11 +564,15 @@ class ReplySelectionBitesTests(unittest.TestCase):
     def test_bites_when_the_text_branch_is_gone(self):
         self.assertTrue(reply_selection_violations(_mutate(BLOCKS_OK, "case .text(let s, _):", "case .prose(let s, _):")))
 
+    def test_bites_when_the_selection_is_not_under_the_flag(self):
+        # Selectable on every focus, whatever the paired machine announces: decision 24 broken.
+        self.assertTrue(reply_selection_violations(_mutate(BLOCKS_OK, "if selectable {", "if true {")))
+
 
 REPLY_VIEW_OK = r'''
 struct ReplyMarkdownView: View {
     let text: String
-    var body: some View { Text(verbatim: text).textSelection(.enabled) }
+    var body: some View { if selectable { Text(verbatim: text).textSelection(.enabled) } else { Text(verbatim: text) } }
 }
 '''
 
@@ -567,6 +588,10 @@ class ReplyViewSelectionBitesTests(unittest.TestCase):
 
     def test_bites_when_the_reply_view_is_not_selectable(self):
         view = _mutate(REPLY_VIEW_OK, ".textSelection(.enabled)", "")
+        self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
+
+    def test_bites_when_the_reply_view_selects_without_the_flag(self):
+        view = _mutate(REPLY_VIEW_OK, "if selectable {", "if true {")
         self.assertTrue(reply_selection_violations(BLOCKS_RICH_OK, view))
 
     def test_bites_when_the_reply_view_disables_selection(self):

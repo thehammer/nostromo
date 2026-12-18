@@ -10,10 +10,16 @@ import NostromoKit
 
 struct ReplyMarkdownView: View {
     let text: String
+    /// False while the paired machine's reads are not safe (decision 24): the reply cannot be copied.
+    var selectable: Bool = true
 
     var body: some View {
-        content(ReplyRenderingCache.shared.rendering(for: text))
-            .textSelection(.enabled)
+        if selectable {
+            content(ReplyRenderingCache.shared.rendering(for: text))
+                .textSelection(.enabled)
+        } else {
+            content(ReplyRenderingCache.shared.rendering(for: text))
+        }
     }
 
     // MARK: Rendering
