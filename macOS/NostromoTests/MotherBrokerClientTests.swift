@@ -94,6 +94,7 @@ final class MotherBrokerClientTests: MouseQueueTestCase {
         // naming the wrong failure.
         let socketFd     = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         let socketErrno  = errno
+        SocketSafety.disableSigPipe(socketFd)
         listenFd = socketFd                       // assign before throwing so tearDown closes it
         guard socketFd >= 0 else {
             throw SocketSetUpFailure(operation: "socket", errnoValue: socketErrno)
@@ -148,6 +149,7 @@ final class MotherBrokerClientTests: MouseQueueTestCase {
                 let ready = Darwin.poll(&poller, 1, 50)
                 if ready > 0 {
                     self.serverFd = Darwin.accept(listenFdCopy, nil, nil)
+                    SocketSafety.disableSigPipe(self.serverFd)
                     self.accepted.signal()
                     break
                 }

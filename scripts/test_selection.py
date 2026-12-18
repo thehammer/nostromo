@@ -100,7 +100,7 @@ _SOURCE_SCANNING_CLASSES = frozenset((
     "RunCommandMenuTests", "RunCommandWireTests", "RunMarkerTests", "SRBody", "SRDrawerPane",
     "SRForeignAreaPane",
     "SRPaneHost", "SRRig", "SRSolidView", "SRTerminalSurface", "ScreenshotRedactionTests", "SentLog",
-    "SessionQueueWireTests", "SlackFake", "SlackTestClock", "StagingCallLog", "StagingInsertControllerTests",
+    "SessionQueueWireTests", "SigPipeGuardTests", "SigPipePolicyTests", "SlackFake", "SlackTestClock", "StagingCallLog", "StagingInsertControllerTests",
     "StagingRig", "StagingRigState", "StagingSide", "StandupCopyTextTests", "StandupFrameWiringTests",
     "StandupStoreTests", "StandupWireDecodingTests", "TeriStandupHistoryTests", "TerminalFitnessTests",
     "Timer", "TrackerGateClock", "TrackerGateEditLog", "TrackerGateHarness", "TrackerHostileTextTests",
