@@ -42,6 +42,9 @@ use super::local_state::LocalState;
 use super::model::{ConvKind, Conversation, Me, Message, Model, ReadCursor, Team, Ts};
 use super::rules;
 
+/// The shortest `run_loop` ever waits between two steps.
+pub const MIN_LOOP_WAIT: Duration = Duration::from_millis(1);
+
 const HOUR_SECS: u64 = 3_600;
 const DAY_SECS: u64 = 24 * HOUR_SECS;
 /// Longest a DM stays in the hot set without a message.
@@ -606,6 +609,14 @@ impl SlackSource {
         self.publish();
     }
 
+    /// How long `run_loop` sleeps after a step: `next_due`, never below
+    /// [`MIN_LOOP_WAIT`]. This is the only place the wait is computed; the
+    /// pacing harness (`tests/slack_pacing.rs`) drives the engine through it,
+    /// so the harness and the loop cannot drift apart.
+    pub fn loop_wait(&self) -> Duration {
+        self.next_due().max(MIN_LOOP_WAIT)
+    }
+
     /// How long until something is due. Zero while there is work to do now.
     pub fn next_due(&self) -> Duration {
         let now = self.clock.now_ms();
@@ -616,15 +627,17 @@ impl SlackSource {
                 if self.catching_up() {
                     self.catch_resume_at
                 } else {
-                    let mut due = self
-                        .next_tick
-                        .min(self.last_user_ok + ms(self.heartbeat_interval()))
+                    let due = (self.last_user_ok + ms(self.heartbeat_interval()))
                         .min(self.next_power)
                         .min(self.next_emoji);
+                    // Only the schedule `run_due` actually runs: in Reconcile no
+                    // tick runs, so `next_tick` is never moved and would read
+                    // "due now" forever (a busy loop).
                     if self.mode == SlackMode::Reconcile {
-                        due = due.min(self.next_reconcile).min(self.next_unread_check);
+                        due.min(self.next_reconcile).min(self.next_unread_check)
+                    } else {
+                        due.min(self.next_tick)
                     }
-                    due
                 }
             }
         };
@@ -2034,7 +2047,7 @@ async fn run_loop(
             return;
         }
         engine.step().await;
-        let wait = engine.next_due().max(Duration::from_millis(1));
+        let wait = engine.loop_wait();
         heartbeat.beat(wait);
         tokio::select! {
             biased;

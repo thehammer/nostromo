@@ -44,8 +44,8 @@ mod rig;
 
 use fake_slack::{conversation, ConvKind, FakeMessage, FakeSlack, FakeUserGroup};
 use rig::{
-    counts, creds, factory, model_msg, msg, seed, seed_read, t, total_requests, ts, ts_at, Opts,
-    Rig, BASE, DAY,
+    counts, creds, factory, model_msg, msg, seed, seed_busy, seed_idle, seed_read, t,
+    total_requests, ts, ts_at, Opts, Rig, BASE, DAY,
 };
 
 // ── the workspace most tests start from ─────────────────────────────────────
@@ -602,59 +602,6 @@ async fn an_empty_store_is_not_set_up_and_retry_picks_up_a_sign_in_saved_later()
 // ═════════════════════════════════════════════════════════════════════════════
 // 6. The request budget
 // ═════════════════════════════════════════════════════════════════════════════
-
-/// 5 DMs and 40 channels, nothing unread, nothing arriving.
-fn seed_idle(fake: &FakeSlack) {
-    for i in 1..=5u64 {
-        seed_read(
-            fake,
-            &format!("D{i:02}"),
-            ConvKind::Im,
-            "",
-            vec![FakeMessage::new(&ts_at(BASE - DAY + i), "U0PEER", "hi")],
-        );
-    }
-    for i in 1..=40u64 {
-        seed_read(
-            fake,
-            &format!("C{i:02}"),
-            ConvKind::Public,
-            &format!("chan-{i}"),
-            vec![FakeMessage::new(
-                &ts_at(BASE - 3 * DAY + i),
-                "U0PEER",
-                "old",
-            )],
-        );
-    }
-}
-
-/// 30 recently active DMs (the whole hot set), 10 of them with an unread
-/// message that stays unread, plus 15 quiet channels.
-fn seed_busy(fake: &FakeSlack) {
-    for i in 1..=30u64 {
-        let m = FakeMessage::new(&ts_at(BASE - 3_600 + i), "U0PEER", "hi");
-        let id = format!("D{i:02}");
-        if i <= 10 {
-            seed(fake, &id, ConvKind::Im, "", vec![m], "0");
-        } else {
-            seed_read(fake, &id, ConvKind::Im, "", vec![m]);
-        }
-    }
-    for i in 1..=15u64 {
-        seed_read(
-            fake,
-            &format!("C{i:02}"),
-            ConvKind::Public,
-            &format!("chan-{i}"),
-            vec![FakeMessage::new(
-                &ts_at(BASE - 3 * DAY + i),
-                "U0PEER",
-                "old",
-            )],
-        );
-    }
-}
 
 /// One simulated hour after catch-up, in 5 s steps.
 async fn an_hour(seed_fn: impl Fn(&FakeSlack), battery: bool, reconcile: bool) -> rig::Meter {
@@ -2527,4 +2474,32 @@ async fn after_the_person_marks_it_unread_in_slack_a_mark_between_moves_slack_an
         .await
         .expect("3 is newer than Slack's 2, though older than Fred's old mark");
     assert_eq!(rig.fake.last_read("C1"), ts(3));
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Regression: Live mode must not busy-loop once the polling tick falls due
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// In `Reconcile` (Live) mode the polling tick never runs, so `next_tick` is
+/// never moved forward. `next_due` used to take it into account anyway: once a
+/// tick interval had passed it said "due now" forever, and the engine looped
+/// with no wait, publishing its view on every turn (2026-12-17: the daemon
+/// sent ~400 `fred_state` frames a second and the Mac app was cut off).
+#[tokio::test]
+async fn live_mode_waits_between_passes_after_a_tick_interval_has_passed() {
+    let fake = FakeSlack::start().await;
+    let mut rig = Rig::new(fake).await;
+    rig.settle().await;
+    rig.src
+        .handle(SlackCommand::SetMode(SlackMode::Reconcile))
+        .await;
+    assert_eq!(rig.state(), FredSourceState::Live);
+
+    // Past the polling tick (60 s on power), well short of the next reconcile.
+    rig.run_for(90, 5).await;
+
+    assert!(
+        rig.src.next_due() > Duration::ZERO,
+        "Live mode says work is due now with nothing to do; the engine would spin"
+    );
 }

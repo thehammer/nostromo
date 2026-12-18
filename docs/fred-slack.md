@@ -130,7 +130,8 @@ public / private conversations (with `is_ext_shared`), membership, messages with
 subtypes and files, and a per-conversation `last_read`. `unread_count_display` appears on `im` only;
 `last_read` appears on channels only while `channels_expose_last_read` is true, so a test can run
 under either answer. Controls: `deliver`, `edit`, `delete`, `mark_read_elsewhere`, `revoke`,
-`rate_limit` (429 plus `Retry-After`), `ratelimited_body`, `fail_with`, `stall`, `requests`, `marks`,
+`rate_limit` (429 plus `Retry-After`, once), `rate_limit_all` / `clear_rate_limit` (every method, until
+cleared), `go_down` / `come_back` (every method answers 503 until cleared), `ratelimited_body`, `fail_with`, `stall`, `requests`, `marks`,
 `revoked_at_slack`. Socket Mode is added to the same file by S1c.
 
 # Fred and Slack: the source (S1b)
@@ -142,7 +143,7 @@ exercised by tests against the fake Slack.
 
 Code: `src/data/slack/{model,rules,render,emoji,source,local_state,facts}.rs`, `src/data/power_source.rs`,
 the Slack input of `src/data/fred_needs_you.rs`, and the Slack refresh hook of `src/data/fred_refresh.rs`.
-Tests: unit tests in each module, `tests/slack_source.rs` and `tests/slack_source_log_guard.rs`.
+Tests: unit tests in each module, `tests/slack_source.rs`, `tests/slack_pacing.rs` and `tests/slack_source_log_guard.rs`.
 
 ## The model (memory only)
 
@@ -224,6 +225,36 @@ power or 120 s on battery, H of at most 30, a sweep of 10 and no failures.
 `tests/slack_source.rs` asserts these with the fake's request counters over simulated hours (a manual
 clock; no wall-clock hour). Power comes from `pmset -g ps` (5 s timeout, re-read every 60 s; any failure, or
 a non-macOS host, counts as power).
+
+## Pacing harness
+
+`tests/slack_pacing.rs` drives the engine exactly as `run_loop` does, for ten simulated minutes per mode:
+`step()`, then `SlackSource::loop_wait()`, then advance the manual clock by that wait. `loop_wait()` is
+`next_due().max(MIN_LOOP_WAIT)` and is the only place the loop's wait is computed (`run_loop` calls it too),
+so the harness and the loop cannot drift apart. It bounds three counters per case: loop turns, published
+views and API requests. This is the check that would have caught the Live busy loop of 2026-12-17: the older
+rig advances its clock by a fixed cadence, so it never asks the engine when it next wants to run.
+
+- **The invariant**, checked after every step: `next_due() > 0`, except in a run of zero-wait turns that
+  began in `catching_up` (the engine reads the rest of the queue in chunks of 8 back to back, about 13 chunks
+  for 100 conversations) or after a step that moved the clock itself (the limiter waited, so deadlines passed
+  inside the step). No such run may be longer than the case's `max_zero_wait_run`.
+- **Fail fast.** The driver stops at the first violation and in any case at `max_turns + 1`, so a spinning
+  engine costs milliseconds, not hundreds of thousands of fake HTTP calls. The failure names the mode, the
+  counter and the simulated second.
+- **Bounds.** Requests are the hourly budgets above scaled to ten minutes and rounded up; turns and
+  publishes are about twice the measured value (always far below one turn per simulated second). Each bound
+  has the measured value beside it in a comment.
+- **Pieces.** `tests/support/spin_guard.rs` is generic (a `Paced` trait, `PacingBudget`, `PacingReport`, `drive`,
+  `assert_within`; no Slack types) so another engine can use it. `Rig::pace` in `tests/support/slack_source_rig.rs`
+  is the Slack adapter: publishes through a cloned view receiver, requests through the fake's counters.
+- **Manual clock only.** Never `#[tokio::test(start_paused = true)]`: a paused tokio clock fires the client's
+  request timeout against the HTTP fake.
+
+To add a mode: seed a fake, bring the rig to the state (`settled(...)`, then the command or fake switch),
+call `pace(label, &mut rig, &caps(turns, publishes, requests))`, run it with `--nocapture` to read the measured
+values, and set the bounds as above. **A new deadline in `next_due` needs a pacing case**: a deadline that
+`run_due` does not advance is exactly the bug this guards against.
 
 ## States
 

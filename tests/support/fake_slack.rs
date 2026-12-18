@@ -101,6 +101,11 @@ pub struct FakeWorkspace {
     channel_requests: HashMap<(String, String), usize>,
     /// One-shot: next call to the method answers 429 with this header (None = no header).
     http_429: HashMap<String, Option<String>>,
+    /// Standing: every method answers HTTP 503 until `come_back`.
+    down: bool,
+    /// Standing: every method answers HTTP 429 with `Retry-After: <secs>`
+    /// until `clear_rate_limit`.
+    rate_limit_all: Option<u64>,
     /// One-shot: next call answers 200 `{"ok":false,"error":"ratelimited"}` (+ optional header).
     ratelimited_body: HashMap<String, Option<String>>,
     stalled: HashSet<String>,
@@ -169,6 +174,8 @@ impl FakeWorkspace {
             requests: HashMap::new(),
             channel_requests: HashMap::new(),
             http_429: HashMap::new(),
+            down: false,
+            rate_limit_all: None,
             ratelimited_body: HashMap::new(),
             stalled: HashSet::new(),
             forced_error: HashMap::new(),
@@ -383,6 +390,29 @@ impl FakeSlack {
         self.rate_limit_header(method, Some(&retry_after.to_string()));
     }
 
+    /// Every method answers HTTP 503 until `come_back`: the network (or Slack)
+    /// is down. The client maps it to `SlackError::Http`. Persistent, unlike
+    /// the one-shot `rate_limit`.
+    pub fn go_down(&self) {
+        self.with(|w| w.down = true);
+    }
+
+    /// Undo `go_down`.
+    pub fn come_back(&self) {
+        self.with(|w| w.down = false);
+    }
+
+    /// Every method answers HTTP 429 with `Retry-After: <retry_after_secs>`
+    /// until `clear_rate_limit`. Persistent, unlike the one-shot `rate_limit`.
+    pub fn rate_limit_all(&self, retry_after_secs: u64) {
+        self.with(|w| w.rate_limit_all = Some(retry_after_secs));
+    }
+
+    /// Undo `rate_limit_all`.
+    pub fn clear_rate_limit(&self) {
+        self.with(|w| w.rate_limit_all = None);
+    }
+
     /// As `rate_limit`, with any (or no) header value, e.g. garbage.
     pub fn rate_limit_header(&self, method: &str, header: Option<&str>) {
         self.with(|w| w.http_429.insert(method.into(), header.map(String::from)));
@@ -577,6 +607,14 @@ impl Respond for FakeResponder {
         }
         if let Some(to) = w.redirects.remove(&method) {
             return ResponseTemplate::new(302).insert_header("Location", to.as_str());
+        }
+        if w.down {
+            return ResponseTemplate::new(503).set_body_string("service unavailable");
+        }
+        if let Some(secs) = w.rate_limit_all {
+            return ResponseTemplate::new(429)
+                .set_body_string("rate limited")
+                .insert_header("Retry-After", secs.to_string().as_str());
         }
         if let Some(h) = w.http_429.remove(&method) {
             let mut r = ResponseTemplate::new(429).set_body_string("rate limited");
