@@ -203,7 +203,7 @@ names (refreshed every 6 h). It is never written to disk. A revoked sign-in drop
 | Catching up (start, wake, Retry, sign-in) | While the conversation queue is not empty no polling tick runs (the first tick is one interval after the queue empties), so no conversation is read twice. `auth.test` (scopes), `team.info`, `usergroups.list`, `users.conversations`; then per conversation `info` and `history`. DMs first, then the 20 most recently active channels (state `catching_up` until those are read, target ≤ 30 s), then `checked` while the rest complete within the Tier 3 budget (100 conversations ≈ 4-5 minutes). |
 | Polling (branch P always; branch L while Socket Mode is down, `live_off`) | A tick every 60 s on power, 120 s on battery. Hot set H (at most 30, newest first): DMs with a message in 7 days, every conversation unread now, channels he posted in or was mentioned in during 24 h, tracked threads active in 24 h. Each tick: `history` (threads: `replies`) for H, `info` for at most 10 unread conversations (below), a cold sweep of the next 10 channels outside H (round robin, so every channel is seen about every 10 minutes on power). |
 | Reconcile (branch L while Live; S1c switches it in) | Every 5 minutes `users.conversations`, `history` for the 5 most active of H and a sweep of 5; plus `info` for each unread conversation every 60 s on power / 120 s on battery. Live events feed `SlackSource::apply_event`. |
-| Heartbeat | When no user-token call succeeded in 60 s, one `auth.test`, so a revoked credential is seen within about 60 s. On battery the tick (every 120 s) is itself the heartbeat: the heartbeat waits as long as a tick, so a revoked sign-in is seen within one tick (120 s). Without that, the heartbeat would add 30 requests an hour and push a busy battery hour to 1,530. |
+| Heartbeat | When no user-token call succeeded in 60 s, one `auth.test`, so a revoked credential is seen within about 60 s. On battery the tick (every 120 s) is itself the heartbeat: the heartbeat waits as long as a tick, so a revoked sign-in is seen within one tick (120 s). Without that, the heartbeat would add 30 requests an hour and push a busy battery hour to 1,530. Its deadline moves when it is *attempted* (see "Pacing rules"), and it backs off while it fails. |
 
 **`info` is bounded.** A read-only app cannot clear Slack's own unread state, so dozens of unread channels
 at first sign-in is normal, and the `info` calls must not grow with them. The arithmetic: 3,000 requests/h
@@ -226,6 +226,30 @@ power or 120 s on battery, H of at most 30, a sweep of 10 and no failures.
 clock; no wall-clock hour). Power comes from `pmset -g ps` (5 s timeout, re-read every 60 s; any failure, or
 a non-macOS host, counts as power).
 
+## Pacing rules
+
+`run_loop` is `step()`, then sleep `loop_wait()` (commands and wakes are `select!`ed beside the sleep). These
+rules keep a deadline that does not move from turning into a busy loop and a flood of frames:
+
+- **The loop floor is 50 ms** (`MIN_LOOP_WAIT`). It only paces turns the engine's own timers ask for; a command
+  or a wake never waits for it. Back-to-back catch-up chunks cost at most about 0.6 s extra for 100
+  conversations; a stuck deadline is capped at 20 turns a second instead of 1000.
+- **Every deadline is advanced on attempt.** A scheduled call moves its own deadline before it runs, never only
+  when it succeeds, or a network that is down keeps it due forever. The heartbeat is due at
+  `max(last_user_ok + interval, next_heartbeat)` (one helper, `heartbeat_due`, read by both `next_due` and
+  `run_due`); an attempt sets `next_heartbeat = now + interval`, a failure `now + min(interval × 2^failures, 10 min)`
+  (60, 120, 240, 480, 600 s on power), and any successful call resets the backoff. A refused sign-in still
+  signs out at once. Ticks (`next_tick`) and reconcile passes already move at the start of the pass.
+- **No client, no deadlines.** `next_due` waits 60 s (`NO_CLIENT_RECHECK`) when there is no client: not set
+  up, signed out, or `Active` without a client (unreachable today, pinned by the in-module test in `source.rs`).
+- **Publish only on change.** `publish()` is `send_if_modified`: a step that leaves the view as it was wakes
+  nobody (`SlackView` derives `PartialEq`; its privacy-safe `Debug` is unchanged). A pass legitimately moves
+  `checked_at`, so an idle hour still publishes about once a pass. The broadcaster's 30 s keep-alive
+  (`FRED_REBROADCAST`) re-sends `fred_state` from the current view on its own tick and does not depend on it.
+  `SlackSource::publishes()` counts the views actually sent.
+- **The socket backoff resets only after a stable connection.** See "Backoff" under Socket Mode:
+  `stable_after` (30 s).
+
 ## Pacing harness
 
 `tests/slack_pacing.rs` drives the engine exactly as `run_loop` does, for ten simulated minutes per mode:
@@ -239,22 +263,30 @@ rig advances its clock by a fixed cadence, so it never asks the engine when it n
   began in `catching_up` (the engine reads the rest of the queue in chunks of 8 back to back, about 13 chunks
   for 100 conversations) or after a step that moved the clock itself (the limiter waited, so deadlines passed
   inside the step). No such run may be longer than the case's `max_zero_wait_run`.
-- **Fail fast.** The driver stops at the first violation and in any case at `max_turns + 1`, so a spinning
-  engine costs milliseconds, not hundreds of thousands of fake HTTP calls. The failure names the mode, the
-  counter and the simulated second.
+- **The floor.** After every step the driver also checks the engine's own wait: never zero and never below
+  its floor (`Paced::floor`, `MIN_LOOP_WAIT` for Slack). `the_loop_floor_is_fifty_milliseconds` pins the value.
+- **Fail fast.** The driver stops at the first violation, before it would run turn `max_turns + 1`, so a
+  spinning engine costs milliseconds, not hundreds of thousands of fake HTTP calls. The failure names the
+  mode, the counter and the simulated second. The `driver_*` cases prove the driver itself bites (a toy engine
+  that publishes 50 times a step, a zero wait, a wait below the floor).
 - **Bounds.** Requests are the hourly budgets above scaled to ten minutes and rounded up; turns and
   publishes are about twice the measured value (always far below one turn per simulated second). Each bound
   has the measured value beside it in a comment.
 - **Pieces.** `tests/support/spin_guard.rs` is generic (a `Paced` trait, `PacingBudget`, `PacingReport`, `drive`,
   `assert_within`; no Slack types) so another engine can use it. `Rig::pace` in `tests/support/slack_source_rig.rs`
-  is the Slack adapter: publishes through a cloned view receiver, requests through the fake's counters.
+  is the Slack adapter: publishes through the engine's own `publishes()` counter (a watcher's `has_changed`
+  sees at most one per step), requests through the fake's counters. `Paced::advance` is `async` so an engine
+  on tokio's paused time can plug in.
 - **Manual clock only.** Never `#[tokio::test(start_paused = true)]`: a paused tokio clock fires the client's
   request timeout against the HTTP fake.
 
 To add a mode: seed a fake, bring the rig to the state (`settled(...)`, then the command or fake switch),
 call `pace(label, &mut rig, &caps(turns, publishes, requests))`, run it with `--nocapture` to read the measured
-values, and set the bounds as above. **A new deadline in `next_due` needs a pacing case**: a deadline that
-`run_due` does not advance is exactly the bug this guards against.
+values, and set the bounds as above. **Every deadline in `next_due` is advanced on attempt and has a pacing
+case**, including the case where its call fails (`go_down()`, `rate_limit_all(secs)`): a deadline that
+`run_due` does not advance is exactly the bug this guards against. Covered failure modes: network down and
+rate-limited (Polling and Reconcile, each with a recovery check), not set up, signed out, and a Retry from not
+set up back through `Starting`.
 
 ## States
 
@@ -447,11 +479,15 @@ revoked app token (`apps.connections.open` answers an auth error) is `live_off` 
 ("Live updates off · the Slack app token was revoked · Sign in again"); polling goes on with the user token. A
 revoked **user** token is the source's `signed_out`: the socket closes and stays closed.
 
-**Backoff.** After a drop of a healthy session the first reconnect waits 2 s; each failed attempt then waits
-4, 8, 16 and 32 s (± 20 % jitter); after five failures in a row one try every 5 minutes (no jitter) until Retry
-or a wake, which reset the count. A wake drops the socket and reconnects at once and is not a failure. Every
-open is also subject to the Tier 1 budget (1 per minute), so reconnects are in practice at least 60 s apart.
-While the channel is down the engine polls (`live_off`).
+**Backoff.** After a drop of a healthy session (its last frame came at least `stable_after`, 30 s, after its
+`hello`) the first reconnect waits 2 s; each failed attempt then waits 4, 8, 16 and 32 s (± 20 % jitter);
+after five failures in a row one try every 5 minutes (no jitter) until Retry or a wake, which reset the count
+(so do a Retry while connected and a sign-out). A connection that drops sooner, or was silent since its
+`hello` (given up only after the 60 s read deadline), is a failure, so a server that greets and drops at once
+reaches the slow retry instead of reconnecting (and sending `GoLive`) every few seconds; the uplink has the
+same rule (`STABLE_AFTER`). A wake drops the socket and reconnects at once and is not a failure. Every open is
+also subject to the Tier 1 budget (1 per minute), so reconnects are in practice at least 60 s apart. While the
+channel is down the engine polls (`live_off`).
 
 **Envelopes.** Every envelope with an `envelope_id` is acked before it is processed; the ack is exactly
 `{"envelope_id":"<id>"}` (a test pins it). `events_api` payloads are applied only when

@@ -841,6 +841,8 @@ struct SocketState {
     /// `Some(after)`: resend an envelope not acked within `after`.
     require_ack: Option<Duration>,
     withhold_hello: bool,
+    /// Every accepted connection says hello and is then dropped at once.
+    drop_after_hello: bool,
     /// Acks that were not exactly `{"envelope_id":"<id>"}`.
     bad_acks: usize,
 }
@@ -880,15 +882,19 @@ impl SocketShared {
     async fn serve(self: Arc<Self>, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
         let (mut tx, mut rx) = ws.split();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let withhold = {
+        let (withhold, drop_at_once) = {
             let mut st = self.st.lock().unwrap();
             st.accepted += 1;
             st.conns.push(cmd_tx);
-            st.withhold_hello
+            (st.withhold_hello, st.drop_after_hello)
         };
         if !withhold {
             let hello = json!({"type": "hello", "num_connections": 1, "debug_info": {}});
             if tx.send(WsMessage::Text(hello.to_string())).await.is_err() {
+                return;
+            }
+            if drop_at_once {
+                // No closing handshake: the connection just goes away.
                 return;
             }
         }
@@ -1113,6 +1119,13 @@ impl FakeSlack {
     /// Accept connections but never send `hello` (while `true`).
     pub fn withhold_hello(&self, on: bool) {
         self.socket.st.lock().unwrap().withhold_hello = on;
+    }
+
+    /// While `true`, every connection accepted from now on says `hello` and is
+    /// dropped at once (a flapping socket). Persistent, unlike
+    /// [`drop_connection`](Self::drop_connection), which closes what is open now.
+    pub fn drop_after_hello(&self, on: bool) {
+        self.socket.st.lock().unwrap().drop_after_hello = on;
     }
 
     /// The app token (bearer) of every `apps.connections.open` call so far, in
