@@ -314,6 +314,28 @@ This builds `nostromd` and the `nostromo` CLI in release mode, copies them to
 `~/Library/LaunchAgents/com.hammer.nostromd.plist`, and bootstraps it so it
 starts at login.
 
+### Keep Keychain trust across rebuilds
+
+By default every binary is signed ad hoc, so each rebuild is a new code identity and macOS asks
+for your login password again for Keychain items `nostromd` created (for example the Fred Slack
+sign-in). A stable signing identity stops that.
+
+1. Create `local.mk` in the repo root (it is git-ignored) with the name of a code-signing
+   certificate in your login Keychain, from `security find-identity -v -p codesigning`:
+
+   ```make
+   SIGN_IDENTITY := Example Developer
+   ```
+
+2. Run `make install-daemon` and `make mac-install`. `make install` signs the daemon the same way.
+3. Expect one prompt to let `codesign` use the certificate's key and one Keychain prompt for the
+   existing item. Choose **Always Allow** on both. Re-grant any app permissions (Accessibility,
+   Screen Recording and the like) once; they stick from then on.
+
+Without `local.mk` nothing changes: `SIGN_IDENTITY` defaults to `-` (ad hoc), which is what CI and
+machines without a certificate use. `make mac-verify-install` prints the signing authority and team.
+Signing out of Slack in Fred revokes its tokens, so don't use that to re-create the Keychain item.
+
 ### Install (Linux)
 
 A Linux host can be the always-on **primary** `nostromd` (a `systemd --user` service).

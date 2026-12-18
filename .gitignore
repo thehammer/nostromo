@@ -28,3 +28,6 @@ iOS/Nostromo.xcodeproj/xcuserdata/
 # rwx sandbox local files (logs from `rwx logs`, sync state and patch-rejected diffs)
 .rwx/downloads/
 .rwx/sandboxes/
+
+# per-machine Makefile overrides (signing identity); see README.md
+local.mk

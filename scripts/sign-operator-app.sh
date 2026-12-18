@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sign the Nostromo app as the operator app: ad-hoc, hardened runtime, and the
+# Sign the Nostromo app as the operator app: ad-hoc (or the NOSTROMO_SIGN_IDENTITY
+# certificate), hardened runtime, and the
 # empty entitlements in macOS/signing/Nostromo.installed.entitlements. Then
 # verify the signature and assert the result (scripts/lib/operator-app-checks.sh).
 #
@@ -18,6 +19,11 @@ app=$1
 entitlements="$here/../macOS/signing/Nostromo.installed.entitlements"
 
 [ -d "$app" ] || operator_app_fail "$app is not an app bundle"
-codesign --force --sign - --options runtime --entitlements "$entitlements" "$app"
+identity=${NOSTROMO_SIGN_IDENTITY:--}
+timestamp=()
+[ "$identity" = "-" ] || timestamp=(--timestamp=none)
+# ${arr[@]+...}: an empty array is an unbound variable to bash 3.2 (macOS) under set -u
+codesign --force --sign "$identity" ${timestamp[@]+"${timestamp[@]}"} --options runtime --entitlements "$entitlements" "$app"
 assert_operator_app "$app"
-echo "signed $app (ad-hoc, hardened runtime, no entitlements)"
+if [ "$identity" = "-" ]; then kind="ad-hoc"; else kind="identity: $identity"; fi
+echo "signed $app ($kind, hardened runtime, no entitlements)"
