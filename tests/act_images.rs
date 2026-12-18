@@ -997,6 +997,26 @@ async fn a_queued_pictures_file_is_private_and_a_stop_deletes_it() {
         .any(|t| t == "queued behind the turn"));
 }
 
+/// The rig's switch returns only once the satellite has switched. The app is
+/// re-sent the gates as they stood before each switch; a helper that matched
+/// one of those leftovers returned before the satellite acted, and a device
+/// message sent next raced the reopen and was refused `focus_closed` (a CI
+/// flake under load, `docs/ci.md` "Known flakes").
+#[tokio::test]
+async fn the_rigs_switch_returns_only_once_the_satellite_has_switched() {
+    let (mut w, _fake) = world().await;
+    let slot = w.sat.server.hub_slot();
+    let relay = slot.relay().expect("the satellite's relay");
+    for open in [false, true, false, true] {
+        w.app.set_gate(TAG, open).await;
+        assert_eq!(
+            relay.device_gate(TAG),
+            open,
+            "set_gate({open}) returned before the satellite switched"
+        );
+    }
+}
+
 #[tokio::test]
 async fn switching_device_messages_off_or_ending_the_session_deletes_a_queued_picture() {
     let (mut w, fake) = world().await;
