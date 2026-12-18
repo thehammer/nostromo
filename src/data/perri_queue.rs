@@ -219,6 +219,30 @@ pub struct PrQueueSnapshot {
     /// Counts per group and the revision; absent from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curation: Option<QueueCuration>,
+    /// PRs the ledger knows that are in no group, with why.  In-process only
+    /// (`perri.load_pr`'s `queue_status`); never serialised or sent.
+    #[serde(skip)]
+    pub unlisted: Vec<UnlistedPr>,
+}
+
+/// Why a PR the ledger holds is in no group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AbsentReason {
+    /// The operator approved this head and nothing has happened since.
+    ApprovedAtHead,
+    /// Closed, a draft, the operator's own, or otherwise not a candidate.
+    #[default]
+    NotListed,
+}
+
+/// A ledger PR that is in no group, with what Perri last said about it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnlistedPr {
+    pub repo: String,
+    pub number: u64,
+    pub absent: AbsentReason,
+    pub my_last_verdict: Option<MyVerdict>,
+    pub my_last_reviewed_head: Option<String>,
 }
 
 pub struct PerriQueueSource {

@@ -46,6 +46,18 @@ fn invalid(detail: &str) -> Value {
     json!({ "error": "invalid_args", "detail": detail })
 }
 
+/// The registered focus a call came from, or `None` for a caller with no tag or
+/// a tag that matches none (a stray local process claiming a name).  Shared by
+/// every tool that records something on a focus's say.
+pub(crate) fn registered_focus(
+    daemon: &crate::mcp::state::DaemonMcpBackend,
+    pty_id: Option<&str>,
+) -> Option<crate::ipc::protocol::FocusMeta> {
+    let tag = pty_id.filter(|t| !t.is_empty())?;
+    let mgr = daemon.session_mgr.lock().unwrap();
+    mgr.focus_registry().into_iter().find(|f| f.tag == tag)
+}
+
 /// Handle `perri.record_verdict`.
 pub async fn record_verdict(state: &McpSharedState, args: &Value, pty_id: Option<&str>) -> Value {
     let Some(obj) = args.as_object() else {
@@ -87,11 +99,7 @@ pub async fn record_verdict(state: &McpSharedState, args: &Value, pty_id: Option
     // The caller is a registered focus: a tag that matches none (a stray local
     // process claiming a name) records nothing. Self-declared, so this is a
     // record of who, not a proof of who (see the module docs).
-    let focus = pty_id.filter(|t| !t.is_empty()).and_then(|tag| {
-        let mgr = daemon.session_mgr.lock().unwrap();
-        mgr.focus_registry().into_iter().find(|f| f.tag == tag)
-    });
-    let Some(focus) = focus else {
+    let Some(focus) = registered_focus(daemon, pty_id) else {
         return json!({
             "error": "unidentified_caller",
             "detail": "a verdict is recorded for a registered focus; the caller is none"

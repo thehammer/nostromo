@@ -247,8 +247,8 @@ async fn list_views_perri_summary_has_pr_count() {
         .expect("perri view should be present");
 
     assert_eq!(
-        perri["summary"]["open_pr_count"], 3,
-        "perri summary should report 3 open PRs from fixture"
+        perri["summary"]["open_pr_count"], 2,
+        "perri summary counts the rows the queue shows (the fixture's third is hidden: waiting on its author)"
     );
 }
 
@@ -316,11 +316,27 @@ async fn perri_list_pr_queue_returns_items() {
         None,
     );
 
-    let result = perri::list_pr_queue(&state);
+    let result = perri::list_pr_queue(&state, &serde_json::Value::Null);
     let items = result
         .as_array()
         .expect("list_pr_queue should return an array");
-    assert_eq!(items.len(), 3, "should return all 3 items from fixture");
+    assert_eq!(
+        items.len(),
+        2,
+        "by default only the two rows in Needs you, not the one waiting on its author"
+    );
+    assert!(items.iter().all(|i| i["group"] == "needs_you"));
+
+    let result = perri::list_pr_queue(&state, &serde_json::json!({ "include_hidden": true }));
+    let all = result.as_array().unwrap();
+    assert_eq!(all.len(), 3, "include_hidden returns all 3 rows");
+    assert_eq!(all[2]["number"], 99, "the hidden row comes after Needs you");
+    assert_eq!(all[2]["group"], "awaiting_author");
+    assert_eq!(all[2]["chip"], "waiting_changes_requested");
+    assert!(
+        all[2]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "a hidden row says why"
+    );
 }
 
 #[tokio::test]
@@ -338,7 +354,7 @@ async fn perri_list_pr_queue_fields_match() {
         None,
     );
 
-    let result = perri::list_pr_queue(&state);
+    let result = perri::list_pr_queue(&state, &serde_json::Value::Null);
     let items = result.as_array().unwrap();
 
     // Check the first item matches fixture data exactly.
@@ -431,7 +447,7 @@ async fn perri_get_state_composite() {
     let queue_arr = result["queue"]
         .as_array()
         .expect("queue should be an array");
-    assert_eq!(queue_arr.len(), 3);
+    assert_eq!(queue_arr.len(), 2, "queue is the Needs you list");
 
     assert!(!result["current_pr"].is_null(), "current_pr should be set");
     assert_eq!(result["current_pr"]["pr_number"], 7);
@@ -443,7 +459,7 @@ async fn perri_get_state_composite() {
 async fn perri_list_pr_queue_empty_when_no_snapshot() {
     // for_test state — all channels hold None.
     let state = empty_state();
-    let result = perri::list_pr_queue(&state);
+    let result = perri::list_pr_queue(&state, &serde_json::Value::Null);
     let items = result
         .as_array()
         .expect("should return an array even with no snapshot");

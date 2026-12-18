@@ -364,15 +364,11 @@ async fn load_pr_daemon(
 
     // D5: coherence win — if the loaded PR is in the current queue, move the
     // agent-scoped selected index to it. Leave it unchanged otherwise.
-    if let Some(snap) = state.perri_queue_rx.borrow().as_ref() {
-        if let Some(idx) = snap
-            .items
-            .iter()
-            .chain(&snap.hidden)
-            .position(|item| item.repo == repo && item.number == number)
-        {
-            daemon.perri.selected_index.store(idx, Ordering::SeqCst);
-        }
+    // The pane's order: every row, in the fixed group order.
+    if let Some(idx) = super::perri::all_rows(state).iter().position(|row| {
+        row["repo"].as_str() == Some(repo) && row["number"].as_u64() == Some(number)
+    }) {
+        daemon.perri.selected_index.store(idx, Ordering::SeqCst);
     }
 
     // D3: report which panes were actually targeted — empty when this focus
@@ -381,6 +377,10 @@ async fn load_pr_daemon(
     // no unresolvable-tag case left to report emptily for; that caller was
     // already refused.
     let mut result = json!({ "ok": true, "pane_ids": &targets });
+    // Where the PR stands in Perri's queue, when the ledger knows it.
+    if let Some(status) = super::perri::queue_status(state, repo, number) {
+        result["queue_status"] = status;
+    }
     if perri_focus {
         result["views_opened"] = json!(false);
         result["note"] = json!("Perri focus: loading a PR opens no view; the user opens Conversation, Diff or Ticket from the queue row.");
