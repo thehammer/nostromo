@@ -116,6 +116,7 @@ fn snapshot() -> PrQueueSnapshot {
                 at: "2026-12-15T08:30:00Z".parse().unwrap(),
             }),
         }),
+        unlisted: Vec::new(),
     }
 }
 

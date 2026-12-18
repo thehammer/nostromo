@@ -127,7 +127,9 @@ use crate::{
             QueueReason, Resurface, SetBy,
         },
         perri_pr_native::prefetch_into_cache,
-        perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot},
+        perri_queue::{
+            AbsentReason, CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot, UnlistedPr,
+        },
         perri_queue_targeted::{
             apply_relay_event, diff_snapshots, probe_and_upsert, qualifies, remove_candidate,
             ProbeResult, TargetedState,
@@ -856,6 +858,61 @@ pub struct Rendered {
     /// `deferred` and `ignored`), in that order.
     pub hidden: Vec<PrQueueItem>,
     pub curation: QueueCuration,
+    /// Ledger PRs in no group (see [`PrQueueSnapshot::unlisted`]).
+    pub unlisted: Vec<UnlistedPr>,
+}
+
+/// The ledger PRs that `visible` and `hidden` do not carry, with why.
+fn unlisted_prs(
+    candidates: &HashMap<(String, u64), Candidate>,
+    listed: &[&PrQueueItem],
+    store: &SuppressStore,
+    now_secs: u64,
+) -> Vec<UnlistedPr> {
+    let mut out: Vec<(u64, UnlistedPr)> = candidates
+        .values()
+        .filter(|c| {
+            !listed
+                .iter()
+                .any(|i| i.number == c.number && i.repo.eq_ignore_ascii_case(&c.repo))
+        })
+        .map(|c| {
+            let approved_at = |a: &crate::data::perri_activity::ActivityFacts| {
+                a.my_last_verdict == MyLastVerdict::Approved
+                    && !c.head_sha.is_empty()
+                    && a.my_last_reviewed_head == c.head_sha
+            };
+            let approved_at_head = !c.closed_or_merged
+                && !c.draft
+                && (c.activity.as_ref().is_some_and(approved_at)
+                    || store.is_suppressed(&c.repo, c.number, &c.head_sha, now_secs));
+            let last = c.activity.as_ref().map(|f| {
+                (
+                    wire_verdict(f.my_last_verdict),
+                    Some(f.my_last_reviewed_head.clone()).filter(|h| !h.is_empty()),
+                )
+            });
+            (
+                c.seq,
+                UnlistedPr {
+                    repo: c.repo.clone(),
+                    number: c.number,
+                    absent: if approved_at_head {
+                        AbsentReason::ApprovedAtHead
+                    } else {
+                        AbsentReason::NotListed
+                    },
+                    my_last_verdict: last
+                        .as_ref()
+                        .map(|(v, _)| *v)
+                        .or(approved_at_head.then_some(MyVerdict::Approved)),
+                    my_last_reviewed_head: last.and_then(|(_, h)| h),
+                },
+            )
+        })
+        .collect();
+    out.sort_by_key(|(seq, _)| *seq);
+    out.into_iter().map(|(_, u)| u).collect()
 }
 
 /// Render the ledger with the live suppression store: prune expired entries
@@ -901,6 +958,12 @@ pub fn render_with_suppression(
         &caches.manual,
     );
     record_hold_targets(caches, me, &teams);
+    let unlisted = unlisted_prs(
+        &caches.candidates,
+        &visible.iter().chain(&hidden).collect::<Vec<_>>(),
+        &store,
+        now,
+    );
     let revision = caches.revision.observe(
         visible.iter().chain(&hidden),
         &counts,
@@ -914,6 +977,7 @@ pub fn render_with_suppression(
             counts,
             import_notice: import_notice(&caches.manual),
         },
+        unlisted,
     }
 }
 
@@ -1227,6 +1291,7 @@ pub fn republished_snapshot(current: &PrQueueSnapshot, rendered: Rendered) -> Pr
         review_rules: current.review_rules.clone(),
         hidden: rendered.hidden,
         curation: Some(rendered.curation),
+        unlisted: rendered.unlisted,
     }
 }
 
@@ -1822,6 +1887,7 @@ impl PerriQueueNativeSource {
                 review_rules: current.review_rules.clone(),
                 hidden: rendered.hidden,
                 curation: Some(rendered.curation),
+                unlisted: rendered.unlisted,
             };
             self.publish_snapshot(
                 tx,
@@ -2283,6 +2349,7 @@ impl PerriQueueNativeSource {
             review_rules: caches.review_rules.fact(unix_now_secs()),
             hidden: rendered.hidden,
             curation: Some(rendered.curation),
+            unlisted: rendered.unlisted,
         })
     }
 

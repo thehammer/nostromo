@@ -351,10 +351,15 @@ pub(crate) fn fetch(
 ) -> Result<PaneContentWire, ApplyLayoutError> {
     match source {
         SOURCE_PR_QUEUE => {
-            let items_json = crate::mcp::tools::perri::list_pr_queue(state);
+            // The pane keeps every row (the list Perri's session reads defaults
+            // to Needs you), and carries the counts and revision.
+            let rows = serde_json::Value::Array(crate::mcp::tools::perri::all_rows(state));
             let items: Vec<PrListItem> =
-                serde_json::from_value(items_json).map_err(|_| ApplyLayoutError::FetchFailed)?;
-            Ok(PaneContentWire::PrList { items })
+                serde_json::from_value(rows).map_err(|_| ApplyLayoutError::FetchFailed)?;
+            Ok(PaneContentWire::PrList {
+                items,
+                curation: crate::mcp::tools::perri::curation(state),
+            })
         }
         SOURCE_CURRENT_PR => {
             let snapshot = crate::mcp::tools::perri::get_current_pr(state, args.tag);

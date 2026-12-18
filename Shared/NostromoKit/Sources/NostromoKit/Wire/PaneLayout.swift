@@ -62,11 +62,48 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
     /// Jira ticket keys the daemon detected; empty when none.
     public let tickets:     [String]
 
+    // The curated queue's fields, absent from an older daemon's frame.
+
+    /// Where the queue puts the row.
+    public let group:       QueueGroup?
+    /// The one reason chip.
+    public let chip:        QueueReason?
+    /// A hidden row's group word (`awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready`).
+    public let reasonCode:  QueueGroup?
+    /// A hidden row's note: what a person or Perri typed, else the chip in words.
+    public let reason:      String?
+    public let setBy:       PerriSetBy?
+    public let setAt:       Date?
+    public let deferredTo:  String?
+    public let until:       Date?
+    public let resurfaceOn: [Resurface]
+    public let alsoReviewed: AlsoReviewed?
+    public let myLastVerdict: MyVerdict?
+    public let myLastReviewedHead: String?
+    public let authorResponded: Bool
+    public let othersReviewed: Bool
+    /// A dependabot row's bump size and ecosystem, and whether it is in the batch-ready group.
+    public let updateType:  UpdateType?
+    public let ecosystem:   Ecosystem?
+    public let batchReady:  Bool
+
     enum CodingKeys: String, CodingKey {
-        case repo, number, title, author, bucket, url, tickets
+        case repo, number, title, author, bucket, url, tickets, group, chip, reason, until, ecosystem
         case ciState     = "ci_state"
         case newActivity = "new_activity"
         case headSha     = "head_sha"
+        case reasonCode  = "reason_code"
+        case setBy       = "set_by"
+        case setAt       = "set_at"
+        case deferredTo  = "deferred_to"
+        case resurfaceOn = "resurface_on"
+        case alsoReviewed       = "also_reviewed"
+        case myLastVerdict      = "my_last_verdict"
+        case myLastReviewedHead = "my_last_reviewed_head"
+        case authorResponded    = "author_responded"
+        case othersReviewed     = "others_reviewed"
+        case updateType         = "update_type"
+        case batchReady         = "batch_ready"
     }
 
     /// Memberwise init — used directly in tests and by callers building models in memory.
@@ -80,7 +117,24 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         newActivity: Bool,
         url:         String,
         headSha:     String,
-        tickets:     [String] = []
+        tickets:     [String] = [],
+        group:       QueueGroup? = nil,
+        chip:        QueueReason? = nil,
+        reasonCode:  QueueGroup? = nil,
+        reason:      String? = nil,
+        setBy:       PerriSetBy? = nil,
+        setAt:       Date? = nil,
+        deferredTo:  String? = nil,
+        until:       Date? = nil,
+        resurfaceOn: [Resurface] = [],
+        alsoReviewed: AlsoReviewed? = nil,
+        myLastVerdict: MyVerdict? = nil,
+        myLastReviewedHead: String? = nil,
+        authorResponded: Bool = false,
+        othersReviewed: Bool = false,
+        updateType:  UpdateType? = nil,
+        ecosystem:   Ecosystem? = nil,
+        batchReady:  Bool = false
     ) {
         self.repo        = repo
         self.number      = number
@@ -92,6 +146,23 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         self.url         = url
         self.headSha     = headSha
         self.tickets     = TicketKeys.sanitize(tickets)
+        self.group       = group
+        self.chip        = chip
+        self.reasonCode  = reasonCode
+        self.reason      = reason
+        self.setBy       = setBy
+        self.setAt       = setAt
+        self.deferredTo  = deferredTo
+        self.until       = until
+        self.resurfaceOn = resurfaceOn
+        self.alsoReviewed = alsoReviewed
+        self.myLastVerdict = myLastVerdict
+        self.myLastReviewedHead = myLastReviewedHead
+        self.authorResponded = authorResponded
+        self.othersReviewed = othersReviewed
+        self.updateType  = updateType
+        self.ecosystem   = ecosystem
+        self.batchReady  = batchReady
     }
 
     public init(from decoder: Decoder) throws {
@@ -106,6 +177,23 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
         url         = (try? c.decode(String.self,  forKey: .url))          ?? ""
         headSha     = (try? c.decode(String.self,  forKey: .headSha))      ?? ""
         tickets     = TicketKeys.sanitize((try? c.decode([String].self, forKey: .tickets)) ?? [])
+        group       = try? c.decode(QueueGroup.self,  forKey: .group)
+        chip        = try? c.decode(QueueReason.self, forKey: .chip)
+        reasonCode  = try? c.decode(QueueGroup.self,  forKey: .reasonCode)
+        reason      = try? c.decode(String.self,      forKey: .reason)
+        setBy       = try? c.decode(PerriSetBy.self,  forKey: .setBy)
+        setAt       = PerriWireDate.decode(c, .setAt)
+        deferredTo  = try? c.decode(String.self,      forKey: .deferredTo)
+        until       = PerriWireDate.decode(c, .until)
+        resurfaceOn = (try? c.decode([Resurface].self, forKey: .resurfaceOn)) ?? []
+        alsoReviewed = try? c.decode(AlsoReviewed.self, forKey: .alsoReviewed)
+        myLastVerdict = try? c.decode(MyVerdict.self, forKey: .myLastVerdict)
+        myLastReviewedHead = try? c.decode(String.self, forKey: .myLastReviewedHead)
+        authorResponded = (try? c.decode(Bool.self, forKey: .authorResponded)) ?? false
+        othersReviewed  = (try? c.decode(Bool.self, forKey: .othersReviewed)) ?? false
+        updateType  = try? c.decode(UpdateType.self, forKey: .updateType)
+        ecosystem   = try? c.decode(Ecosystem.self,  forKey: .ecosystem)
+        batchReady  = (try? c.decode(Bool.self, forKey: .batchReady)) ?? false
     }
 
     /// Map to the shared `PerriPRRowModel` used by `PerriPRRow`.

@@ -2154,6 +2154,7 @@ async fn relay_review_then_poll(
         review_rules: Default::default(),
         hidden: vec![],
         curation: None,
+        unlisted: Default::default(),
     };
     let logs = CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()

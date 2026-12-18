@@ -1,0 +1,332 @@
+// NostromoKit — PerriQueueWireTests.swift
+//
+// The curated Perri queue's wire, against the frames the real Rust serialiser wrote
+// (`tests/fixtures/perri_queue/`, from the daemon's own code). What these guard:
+//   * every golden in the directory decodes, to the values the daemon wrote;
+//   * an unknown word of any enum decodes to `.unknown` and the frame still decodes;
+//   * a frame from an older daemon (no curation fields) still decodes;
+//   * the existing `ServerMsg.perriState` still decodes the curated frame.
+
+import XCTest
+@testable import NostromoKit
+
+final class PerriQueueWireTests: XCTestCase {
+
+    // MARK: - Fixtures
+
+    /// `tests/fixtures/perri_queue/`, found from this file's path (five levels up is the repository root).
+    private func fixture(_ file: String, from filePath: String = #filePath) throws -> Data {
+        var url = URL(fileURLWithPath: filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url = url.appendingPathComponent("tests/fixtures/perri_queue", isDirectory: true)
+            .appendingPathComponent(file)
+        return try Data(contentsOf: url)
+    }
+
+    private func goldenFiles(from filePath: String = #filePath) throws -> [String] {
+        var url = URL(fileURLWithPath: filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        url = url.appendingPathComponent("tests/fixtures/perri_queue", isDirectory: true)
+        return try FileManager.default.contentsOfDirectory(atPath: url.path).filter { $0.hasSuffix(".json") }.sorted()
+    }
+
+    private func object(_ data: Data) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func date(_ text: String) -> Date {
+        PerriWireDate.parse(text)!
+    }
+
+    // MARK: - Every golden is read
+
+    /// A golden added to the directory must be read by one of the tests below, not skipped by accident.
+    func test_everyGoldenInTheDirectoryIsCoveredByATest() throws {
+        let covered: Set<String> = [
+            "frame-perri-state-curated.json",
+            "frame-perri-queue-act.json",
+            "frame-perri-queue-act-result.json",
+            "frame-perri-queue-history.json",
+            "frame-perri-queue-history-resp.json",
+            "frame-perri-queue-history-mention-resp.json",
+        ]
+        XCTAssertEqual(Set(try goldenFiles()), covered)
+    }
+
+    // MARK: - perri_state
+
+    func test_curatedPerriStateFrameDecodesWithItsHiddenRowsAndCuration() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        XCTAssertEqual(frame.tag, "f-00000000")
+        XCTAssertEqual(frame.queue.map(\.number), [101, 102])
+        XCTAssertEqual(frame.queueHidden.map(\.number), [111, 121, 131])
+        XCTAssertFalse(frame.queueUnfetched)
+
+        let curation = try XCTUnwrap(frame.curation)
+        XCTAssertEqual(curation.revision, 7)
+        XCTAssertEqual(
+            curation.counts,
+            QueueCounts(needsYou: 2, bumpsReady: 0, awaitingAuthor: 1, held: 1, deferred: 1, ignored: 0, ciNotReady: 0))
+        XCTAssertEqual(curation.importNotice?.imported, 3)
+        XCTAssertEqual(curation.importNotice?.at, date("2026-12-15T08:30:00Z"))
+    }
+
+    func test_visibleRowsCarryTheirGroupChipAndNoHiddenFacts() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        XCTAssertEqual(frame.queue.map(\.group), [.needsYou, .needsYou])
+        XCTAssertEqual(frame.queue.map(\.chip), [.reviewRequested, .newPr])
+        XCTAssertEqual(frame.queue.map(\.alsoReviewed), [AlsoReviewed.none, AlsoReviewed.none])
+        XCTAssertTrue(frame.queue.allSatisfy { $0.hidden == nil && $0.dependabot == nil })
+    }
+
+    func test_aWaitingRowCarriesMyVerdictAndWhoElseReviewed() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        let row = try XCTUnwrap(frame.queueHidden.first { $0.number == 111 })
+        XCTAssertEqual(row.group, .awaitingAuthor)
+        XCTAssertEqual(row.chip, .waitingChangesRequested)
+        XCTAssertEqual(row.alsoReviewed, .reviewed)
+        XCTAssertEqual(row.myLastVerdict, .changesRequested)
+        XCTAssertEqual(row.myLastReviewedHead, "sha-111")
+        XCTAssertNil(row.hidden, "an automatic hold has no note of its own")
+    }
+
+    func test_aRuleHeldBumpCarriesItsDependabotFactsAndTheRulesHold() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        let row = try XCTUnwrap(frame.queueHidden.first { $0.number == 121 })
+        XCTAssertEqual(row.group, .held)
+        XCTAssertEqual(row.chip, .heldRuleMajor)
+        XCTAssertTrue(row.isBot)
+        let bump = try XCTUnwrap(row.dependabot)
+        XCTAssertEqual(bump.updateType, .major)
+        XCTAssertEqual(bump.ecosystem, .npm)
+        XCTAssertEqual(bump.packageName, "left-pad")
+        XCTAssertEqual(bump.fromVersion, "1.4.2")
+        XCTAssertEqual(bump.toVersion, "2.0.0")
+        XCTAssertFalse(bump.batchReady)
+        XCTAssertEqual(bump.hasForeignCommits, false)
+        let hold = try XCTUnwrap(row.hidden)
+        XCTAssertEqual(hold.state, .held)
+        XCTAssertEqual(hold.setBy, PerriSetBy(kind: .rule))
+        XCTAssertNil(hold.setAt, "a rule hold has no set time")
+        XCTAssertEqual(hold.resurfaceOn, [.targetVersion])
+    }
+
+    func test_aDeferredRowCarriesWhoWhenAndWhatBringsItBack() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        let row = try XCTUnwrap(frame.queueHidden.first { $0.number == 131 })
+        XCTAssertEqual(row.group, .deferred)
+        XCTAssertEqual(row.chip, .manualDefer)
+        let hold = try XCTUnwrap(row.hidden)
+        XCTAssertEqual(hold.state, .deferred)
+        XCTAssertEqual(hold.reason, "waiting on the schema review")
+        XCTAssertEqual(hold.deferredTo, "dave")
+        XCTAssertEqual(hold.setBy, PerriSetBy(kind: .operator, label: "test-mac"))
+        XCTAssertEqual(hold.setAt, date("2026-12-15T08:00:00Z"))
+        XCTAssertEqual(hold.until, date("2026-12-22T08:00:00Z"))
+        XCTAssertEqual(hold.resurfaceOn, [.newHead, .until, .rerequested])
+    }
+
+    func test_theExistingPerriStateCaseStillDecodesTheCuratedFrame() throws {
+        let data = try fixture("frame-perri-state-curated.json")
+        guard case .perriState(let tag, let queue, let current) = ServerMsg.decodeHosted(from: data).msg else {
+            return XCTFail("the curated frame must still be a .perriState")
+        }
+        XCTAssertEqual(tag, "f-00000000")
+        XCTAssertEqual(queue.map(\.number), [101, 102])
+        XCTAssertNil(current)
+    }
+
+    func test_aFrameFromAnOlderDaemonHasNoGroupsAndEveryRowNeedsTheOperator() throws {
+        let json = #"""
+        {"type":"perri_state","tag":"perri","queue":[{"repo":"acme/web","number":42,"title":"feat",
+        "author":"alice","bucket":"requested","new_activity":true,"url":"https://example.com/42",
+        "ci_state":"success","head_sha":"abc123"}],"current":null}
+        """#
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: Data(json.utf8)))
+        XCTAssertNil(frame.curation)
+        XCTAssertEqual(frame.queueHidden, [])
+        let row = try XCTUnwrap(frame.queue.first)
+        XCTAssertNil(row.group)
+        XCTAssertEqual(row.queueFacts.group, .needsYou)
+        XCTAssertEqual(row.queueFacts.chip, .unknown)
+    }
+
+    // MARK: - Unknown words
+
+    func test_anUnknownWordOfEveryEnumDecodesToUnknownAndTheFrameStillDecodes() throws {
+        var frame = try object(try fixture("frame-perri-state-curated.json"))
+        var hidden = try XCTUnwrap(frame["queue_hidden"] as? [[String: Any]])
+        // Row 111 (waiting) and 131 (deferred) get words from "the future".
+        hidden[0]["group"] = "snoozed"
+        hidden[0]["reason"] = "waiting_on_robots"
+        hidden[0]["also_reviewed"] = "enthusiastically"
+        hidden[0]["my_last_verdict"] = "shrugged"
+        var bump = try XCTUnwrap(hidden[1]["dependabot"] as? [String: Any])
+        bump["update_type"] = "colossal"
+        bump["ecosystem"] = "cargo"
+        hidden[1]["dependabot"] = bump
+        var facts = try XCTUnwrap(hidden[2]["hidden"] as? [String: Any])
+        facts["state"] = "frozen"
+        facts["set_by"] = ["kind": "a_robot", "label": ""]
+        facts["resurface_on"] = ["new_head", "full_moon"]
+        hidden[2]["hidden"] = facts
+        frame["queue_hidden"] = hidden
+
+        let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
+        XCTAssertEqual(decoded.queueHidden.count, 3)
+        let waiting = decoded.queueHidden[0]
+        XCTAssertEqual(waiting.group, .unknown)
+        XCTAssertEqual(waiting.chip, .unknown)
+        XCTAssertEqual(waiting.alsoReviewed, .unknown)
+        XCTAssertEqual(waiting.myLastVerdict, .unknown)
+        XCTAssertEqual(decoded.queueHidden[1].dependabot?.updateType, .unknown)
+        XCTAssertEqual(decoded.queueHidden[1].dependabot?.ecosystem, .unknown)
+        let deferred = try XCTUnwrap(decoded.queueHidden[2].hidden)
+        XCTAssertEqual(deferred.state, .unknown)
+        XCTAssertEqual(deferred.setBy.kind, .unknown)
+        XCTAssertEqual(deferred.resurfaceOn, [.newHead, .unknown])
+    }
+
+    func test_anUnplaceableRowStillWordsNeutrally() throws {
+        var frame = try object(try fixture("frame-perri-state-curated.json"))
+        var queue = try XCTUnwrap(frame["queue"] as? [[String: Any]])
+        queue[0]["group"] = "snoozed"
+        queue[0]["reason"] = "waiting_on_robots"
+        frame["queue"] = queue
+        let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
+        let facts = decoded.queue[0].queueFacts
+        let now = date("2026-12-15T12:00:00Z")
+        XCTAssertEqual(PerriQueueWording.chip(facts, now: now), "Other")
+        XCTAssertEqual(PerriQueueWording.groupTitle(facts.group), "In another group")
+    }
+
+    // MARK: - Act and history
+
+    func test_theActResultGoldenDecodes() throws {
+        let result = try JSONDecoder().decode(
+            PerriQueueActResult.self, from: try fixture("frame-perri-queue-act-result.json"))
+        XCTAssertEqual(result.requestId, "req-1")
+        XCTAssertTrue(result.isOk)
+        XCTAssertEqual(result.revision, 8)
+        XCTAssertEqual(result.group, .deferred)
+    }
+
+    func test_aRefusedActResultHasNoRevisionOrGroup() throws {
+        let json = #"{"type":"perri_queue_act_result","request_id":"req-9","outcome":"not_permitted"}"#
+        let result = try JSONDecoder().decode(PerriQueueActResult.self, from: Data(json.utf8))
+        XCTAssertFalse(result.isOk)
+        XCTAssertEqual(result.outcome, "not_permitted")
+        XCTAssertNil(result.revision)
+        XCTAssertNil(result.group)
+    }
+
+    func test_theActAndHistoryRequestGoldensNameClosedVerbsAndThePr() throws {
+        let act = try object(try fixture("frame-perri-queue-act.json"))
+        XCTAssertEqual(act["type"] as? String, "perri_queue_act")
+        let verb = try JSONDecoder().decode(
+            PerriQueueVerb.self, from: JSONSerialization.data(withJSONObject: act["op"] as Any, options: .fragmentsAllowed))
+        XCTAssertEqual(verb, .deferPR)
+        XCTAssertEqual(act["repo"] as? String, "example-org/app")
+        XCTAssertEqual(act["number"] as? Int, 102)
+
+        let history = try object(try fixture("frame-perri-queue-history.json"))
+        XCTAssertEqual(history["type"] as? String, "perri_queue_history")
+        XCTAssertEqual(history["request_id"] as? String, "req-2")
+        XCTAssertEqual(history["number"] as? Int, 102)
+    }
+
+    func test_theHistoryGoldenDecodesNewestFirstWithItsCauses() throws {
+        let response = try JSONDecoder().decode(
+            PerriQueueHistoryResponse.self, from: try fixture("frame-perri-queue-history-resp.json"))
+        XCTAssertEqual(response.requestId, "req-2")
+        XCTAssertEqual(response.outcome, "ok")
+        XCTAssertEqual(response.entries.map(\.event), [.resurfaced, .set])
+        XCTAssertEqual(response.entries[0].cause, .rerequested)
+        XCTAssertNil(response.entries[0].state)
+        XCTAssertEqual(response.entries[0].ts, date("2026-12-16T09:00:00Z"))
+        let set = response.entries[1]
+        XCTAssertEqual(set.state, .deferred)
+        XCTAssertEqual(set.reason, "waiting on the schema review")
+        XCTAssertEqual(set.deferredTo, "dave")
+        XCTAssertEqual(set.setBy, PerriSetBy(kind: .operator, label: "test-mac"))
+        XCTAssertEqual(set.resurfaceOn, [.newHead, .until, .rerequested])
+    }
+
+    func test_theMentionHistoryGoldenDecodes() throws {
+        let response = try JSONDecoder().decode(
+            PerriQueueHistoryResponse.self, from: try fixture("frame-perri-queue-history-mention-resp.json"))
+        XCTAssertEqual(response.entries.count, 1)
+        XCTAssertEqual(response.entries[0].event, .resurfaced)
+        XCTAssertEqual(response.entries[0].cause, .mentionedYou)
+    }
+
+    func test_anUnknownHistoryEventAndCauseDecodeToUnknown() throws {
+        let json = #"""
+        {"type":"perri_queue_history_resp","request_id":"r","outcome":"ok","entries":[
+        {"ts":"2026-12-17T09:00:00Z","repo":"a/b","number":1,"event":"teleported","state":"frozen",
+         "cause":"gravity","resurface_on":[],"count":null}]}
+        """#
+        let response = try JSONDecoder().decode(PerriQueueHistoryResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(response.entries[0].event, .unknown)
+        XCTAssertEqual(response.entries[0].state, .unknown)
+        XCTAssertEqual(response.entries[0].cause, .unknown)
+    }
+
+    // MARK: - The pane
+
+    func test_aPrListPaneCarriesCurationAndTheRowFieldsOfAHiddenRow() throws {
+        let json = #"""
+        {"kind":"pr_list","items":[
+         {"repo":"example-org/app","number":131,"title":"PR 131","author":"alice","bucket":"needs_review",
+          "ci_state":"success","new_activity":false,"url":"https://example.com/131","head_sha":"sha-131",
+          "group":"deferred","chip":"manual_defer","reason_code":"deferred","reason":"waiting on the schema review",
+          "state":"deferred","set_by":{"kind":"perri","label":"perri"},"set_at":"2026-12-15T08:00:00Z",
+          "deferred_to":"dave","until":"2026-12-22T08:00:00Z","resurface_on":["new_head","until"],
+          "also_reviewed":"none","my_last_verdict":"approved","my_last_reviewed_head":"sha-130"},
+         {"repo":"example-org/app","number":121,"title":"PR 121","author":"dependabot[bot]","bucket":"dependabot",
+          "ci_state":"success","new_activity":false,"url":"https://example.com/121","head_sha":"sha-121",
+          "group":"held","chip":"held_rule_major","reason_code":"held","reason":"major version bump, held by rule",
+          "update_type":"major","ecosystem":"npm","batch_ready":false}],
+         "curation":{"revision":9,"counts":{"needs_you":0,"bumps_ready":0,"awaiting_author":0,"held":1,"deferred":1,"ignored":0,"ci_not_ready":0}}}
+        """#
+        let payload = try XCTUnwrap(PrListPayload.decode(from: Data(json.utf8)))
+        XCTAssertEqual(payload.curation?.revision, 9)
+        XCTAssertEqual(payload.curation?.counts.held, 1)
+        let deferred = payload.items[0]
+        XCTAssertEqual(deferred.group, .deferred)
+        XCTAssertEqual(deferred.chip, .manualDefer)
+        XCTAssertEqual(deferred.reasonCode, .deferred)
+        XCTAssertEqual(deferred.reason, "waiting on the schema review")
+        XCTAssertEqual(deferred.setBy, PerriSetBy(kind: .perri, label: "perri"))
+        XCTAssertEqual(deferred.setAt, date("2026-12-15T08:00:00Z"))
+        XCTAssertEqual(deferred.deferredTo, "dave")
+        XCTAssertEqual(deferred.until, date("2026-12-22T08:00:00Z"))
+        XCTAssertEqual(deferred.resurfaceOn, [.newHead, .until])
+        XCTAssertEqual(deferred.myLastVerdict, .approved)
+        let bump = payload.items[1]
+        XCTAssertEqual(bump.updateType, .major)
+        XCTAssertEqual(bump.ecosystem, .npm)
+        XCTAssertFalse(bump.batchReady)
+        XCTAssertEqual(PerriQueueWording.bump(bump.queueFacts), "Major · npm")
+    }
+
+    func test_aPrListPaneFromAnOlderDaemonDecodesWithoutCuration() throws {
+        let json = #"""
+        {"kind":"pr_list","items":[{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested"}]}
+        """#
+        let payload = try XCTUnwrap(PrListPayload.decode(from: Data(json.utf8)))
+        XCTAssertNil(payload.curation)
+        XCTAssertNil(payload.items[0].group)
+        XCTAssertEqual(payload.items[0].queueFacts.group, .needsYou)
+    }
+
+    func test_thePaneContentEnumStillDecodesAPrListWithCuration() throws {
+        let json = #"""
+        {"kind":"pr_list","items":[{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested"}],
+         "curation":{"revision":1,"counts":{}}}
+        """#
+        let content = try JSONDecoder().decode(PaneContentWire.self, from: Data(json.utf8))
+        guard case .prList(let items) = content else { return XCTFail("expected .prList") }
+        XCTAssertEqual(items.count, 1)
+    }
+}

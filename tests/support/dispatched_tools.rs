@@ -23,10 +23,24 @@ pub fn dispatched_tool_names() -> BTreeSet<String> {
         // Arms sit one level in from the match: eight spaces.
         .filter(|l| l.starts_with("        ") && !l.starts_with("         "))
         .filter_map(|l| l.trim().split_once(" =>").map(|(label, _)| label.trim()))
-        .filter(|label| label.starts_with('"') || label.starts_with(char::is_uppercase))
-        .map(|label| match label.strip_prefix('"') {
-            Some(lit) => lit.trim_end_matches('"').to_string(),
-            None => resolve(&consts, label),
+        .filter(|label| {
+            label.starts_with('"')
+                || label.starts_with(char::is_uppercase)
+                || label.contains(" @ (\"")
+        })
+        .flat_map(|label| -> Vec<String> {
+            if label.contains('"') {
+                // One literal, or several joined with `|` (optionally bound
+                // with `name @ (...)`): every quoted name is an arm.
+                label
+                    .split('"')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                vec![resolve(&consts, label)]
+            }
         })
         .collect();
     assert!(

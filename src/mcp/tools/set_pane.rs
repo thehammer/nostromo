@@ -94,7 +94,10 @@ pub async fn set_pane_content(state: &McpSharedState, args: &Value, pty_id: Opti
                     }
                 }
             }
-            PaneContent::PrList(items) => PaneContentWire::PrList { items },
+            PaneContent::PrList(items) => PaneContentWire::PrList {
+                items,
+                curation: None,
+            },
             PaneContent::Loading => PaneContentWire::Loading,
             PaneContent::Error(msg) => PaneContentWire::Error { message: msg },
         };
