@@ -391,6 +391,37 @@ fn activity_facts_table() {
 
 /// (i) With no review of hers there is nothing to have responded to.
 #[test]
+fn mentions_carry_the_times_the_operator_was_mentioned_and_nobody_elses() {
+    use TimelineKind::*;
+    let timeline = [
+        event(Mentioned, ME, BEFORE),
+        event(Mentioned, "someone-else", AFTER),
+        event(Mentioned, ME, AFTER),
+        // Not a mention.
+        event(IssueComment, ME, AFTER),
+        // A mention with no actor GitHub could name is nobody's.
+        event(Mentioned, "", AFTER),
+    ];
+    let reviewed = compute(&timeline, &[my_review()], HEAD, AUTHOR);
+    assert_eq!(reviewed.mentions, vec![BEFORE.to_owned(), AFTER.to_owned()]);
+
+    // Whether or not the operator reviewed.
+    let never_reviewed = compute(&timeline, &[], HEAD, AUTHOR);
+    assert_eq!(
+        never_reviewed.mentions,
+        vec![BEFORE.to_owned(), AFTER.to_owned()]
+    );
+
+    let nobody = compute(
+        &[event(Mentioned, "someone-else", AFTER)],
+        &[],
+        HEAD,
+        AUTHOR,
+    );
+    assert!(nobody.mentions.is_empty());
+}
+
+#[test]
 fn without_a_review_by_the_operator_nothing_responded_and_no_baseline() {
     use TimelineKind::*;
 

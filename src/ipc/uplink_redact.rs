@@ -517,6 +517,7 @@ pub fn redact_for_uplink_metadata(
             curation: curation.map(|c| crate::data::perri_curation::QueueCuration {
                 revision: c.revision.min(MAX_COUNT),
                 counts: cap_counts(c.counts),
+                import_notice: None,
             }),
         }),
         ServerMsg::SessionState { tag, state, host } => Some(ServerMsg::SessionState {
@@ -766,6 +767,8 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::AuthoredPrLinkResult { .. }
         | ServerMsg::AuthoredPrMarkHandledResult { .. }
         | ServerMsg::AuthoredPrMergeResult { .. }
+        | ServerMsg::PerriQueueActResult { .. }
+        | ServerMsg::PerriQueueHistoryResp { .. }
         | ServerMsg::AuthoredPrs { .. }
         | ServerMsg::PairOffer { .. }
         | ServerMsg::Paired { .. }
@@ -849,6 +852,19 @@ fn metadata_queue_item(
                 has_foreign_commits: d.has_foreign_commits,
                 ..Default::default()
             }),
+        // A manual state's closed words only: no reason, person or label,
+        // and no times.
+        hidden: q
+            .hidden
+            .as_ref()
+            .map(|h| crate::data::perri_queue::HiddenFacts {
+                state: h.state,
+                set_by: crate::data::perri_curation::SetBy {
+                    kind: h.set_by.kind,
+                    label: String::new(),
+                },
+                ..Default::default()
+            }),
         ..Default::default()
     }
 }
@@ -886,6 +902,14 @@ fn queue_item_shape_ok(q: &crate::data::perri_queue::PrQueueItem) -> bool {
         && q.dependabot.as_ref().is_none_or(|d| {
             d.from_version.is_none() && d.to_version.is_none() && d.package.is_none()
         })
+        && q.hidden.as_ref().is_none_or(|h| {
+            h.reason.is_empty()
+                && h.deferred_to.is_none()
+                && h.set_by.label.is_empty()
+                && h.set_at.is_none()
+                && h.until.is_none()
+                && h.resurface_on.is_empty()
+        })
 }
 
 /// Does `msg` have the shape [`redact_for_uplink_metadata`] produces (host
@@ -922,6 +946,7 @@ pub fn is_uplink_metadata_shape(msg: &ServerMsg) -> bool {
                 && curation.is_none_or(|c| {
                     let k = c.counts;
                     c.revision <= MAX_COUNT
+                        && c.import_notice.is_none()
                         && [
                             k.needs_you,
                             k.bumps_ready,

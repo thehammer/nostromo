@@ -110,13 +110,24 @@ use crate::{
         github_client::GithubClient,
         perri_activity::{fetch_activity, ActivityFacts, MyLastVerdict},
         perri_curation::{
+            audit::{AuditCause, AuditEntry, AuditEvent},
             dependabot,
+            handle::{
+                decide, Applied, Command, HandleReceiver, ManualStates, QueueOp, QueueOpError,
+                RowView,
+            },
+            import,
             revision::RevisionTracker,
-            rules::{bump_verdict, curate, Bump, CandidateFacts},
-            Curated, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
+            rules::{
+                bump_verdict, curate, fold_manual, judge_manual, Bump, CandidateFacts,
+                ManualVerdict, ResurfaceFacts,
+            },
+            store::HiddenEntry,
+            Curated, ImportNotice, ManualState, MyVerdict, QueueCounts, QueueCuration, QueueGroup,
+            QueueReason, Resurface, SetBy,
         },
         perri_pr_native::prefetch_into_cache,
-        perri_queue::{CiState, PrQueueItem, PrQueueSnapshot},
+        perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot},
         perri_queue_targeted::{
             apply_relay_event, diff_snapshots, probe_and_upsert, qualifies, remove_candidate,
             ProbeResult, TargetedState,
@@ -402,6 +413,9 @@ pub struct QueueCaches {
     /// closes or leaves the ledger.  Memory only: a retarget while the daemon
     /// is down is not noticed.
     pub hold_targets: HashMap<(String, u64), String>,
+    /// The manual states (defer, ignore, hold, shown by hand), their audit
+    /// log and the clock they run on.
+    pub manual: ManualStates,
 }
 
 /// A PR whose activity read failed: skipped until the poll counter reaches
@@ -692,8 +706,16 @@ pub fn classify(
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
+    manual: Option<(&HiddenEntry, ManualVerdict)>,
 ) -> Option<PrQueueItem> {
-    let curated = curate_candidate(c, me, my_teams)?;
+    // A manual state in doubt (see `judge_manual`) does not place the row; it
+    // still rides along in `hidden`.
+    let auto = curate_candidate(c, me, my_teams)?;
+    let entry = manual.map(|(e, _)| e);
+    let curated = match manual {
+        Some((e, ManualVerdict::Applies)) => fold_manual(auto, Some(e)),
+        _ => auto,
+    };
 
     // The short-lived approval suppression (a bridge over search-index lag) is
     // checked after the curated rules.  An unresolved (empty) head_sha never
@@ -762,6 +784,38 @@ pub fn classify(
         my_last_verdict,
         my_last_reviewed_head,
         dependabot,
+        hidden: hidden_facts(&curated, entry),
+    })
+}
+
+/// The row's `hidden`: the manual state when there is one, else the
+/// dependabot rule's hold.  `None` for any other row.
+fn hidden_facts(curated: &Curated, entry: Option<&HiddenEntry>) -> Option<HiddenFacts> {
+    if let Some(e) = entry.filter(|e| e.state != ManualState::Unknown) {
+        return Some(HiddenFacts {
+            state: e.state,
+            reason: e.reason.clone(),
+            deferred_to: e.deferred_to.clone(),
+            set_by: e.set_by.clone(),
+            set_at: Some(e.set_at),
+            until: e.until,
+            resurface_on: crate::data::perri_curation::audit::resurface_on(e),
+        });
+    }
+    let by_rule = curated.group == QueueGroup::Held
+        && matches!(
+            curated.reason,
+            QueueReason::HeldRuleMajor
+                | QueueReason::HeldRuleActions
+                | QueueReason::HeldRuleOurCommits
+                | QueueReason::HeldRuleUnknownUpdate
+                | QueueReason::NewTargetVersion
+        );
+    by_rule.then(|| HiddenFacts {
+        state: ManualState::Held,
+        set_by: SetBy::rule(),
+        resurface_on: vec![Resurface::TargetVersion],
+        ..Default::default()
     })
 }
 
@@ -821,6 +875,7 @@ pub fn render_with_suppression(
     for (key, c) in caches.candidates.iter_mut() {
         c.held_target = caches.hold_targets.get(key).cloned();
     }
+    reconcile_manual(caches, me, &teams);
     let mut store = suppress.lock().unwrap();
     if store.prune(now) {
         store.save();
@@ -843,15 +898,335 @@ pub fn render_with_suppression(
         &store,
         now,
         &caches.ticket_scope,
+        &caches.manual,
     );
     record_hold_targets(caches, me, &teams);
-    let revision = caches
-        .revision
-        .observe(visible.iter().chain(&hidden), &counts);
+    let revision = caches.revision.observe(
+        visible.iter().chain(&hidden),
+        &counts,
+        caches.manual.store.entries(),
+    );
     Rendered {
         visible,
         hidden,
-        curation: QueueCuration { revision, counts },
+        curation: QueueCuration {
+            revision,
+            counts,
+            import_notice: import_notice(&caches.manual),
+        },
+    }
+}
+
+/// "Imported n holds from Perri's notes", for a day after an import that
+/// made any live.
+fn import_notice(manual: &ManualStates) -> Option<ImportNotice> {
+    let done = manual.store.import_done()?;
+    let fresh = manual.clock.now() - done.at < chrono::Duration::hours(import::NOTICE_HOURS);
+    (done.imported > 0 && fresh).then_some(ImportNotice {
+        imported: done.imported,
+        at: done.at,
+    })
+}
+
+/// Apply the re-surface rules ([`judge_manual`]) to every manual state,
+/// before a render, clearing and auditing what an event cleared.  A state in
+/// doubt is kept (the render shows its row).  When the dependabot rule holds
+/// the PR again after its hold lifted on a new version, that is audited too.
+/// A draft keeps its state, and a PR the ledger does not hold is judged on the
+/// clock alone (`until`, or a clock that ran ahead).  Closed and merged PRs are
+/// retired by [`retire_closed_manual`].
+fn reconcile_manual(caches: &mut QueueCaches, me: &str, teams: &[String]) {
+    let now = caches.manual.clock.now();
+    caches.manual.audit.prune_if_due(now);
+    let candidates = &caches.candidates;
+    caches
+        .manual
+        .probed_absent
+        .retain(|key| !open_in_ledger(candidates, &key.0, key.1));
+
+    let mut cleared: Vec<(String, u64, AuditEvent, AuditCause)> = Vec::new();
+    let mut heads_now_known: Vec<(String, u64, String)> = Vec::new();
+    for e in caches.manual.store.entries() {
+        let c = find_candidate(&caches.candidates, &e.repo, e.number);
+        if let Some(c) = c.filter(|c| {
+            e.state == ManualState::ShownByHand
+                && e.head_sha.is_empty()
+                && !c.head_sha.is_empty()
+                && !c.closed_or_merged
+        }) {
+            heads_now_known.push((e.repo.clone(), e.number, c.head_sha.clone()));
+        }
+        let verdict = match c {
+            Some(c) if !c.draft && !c.closed_or_merged => judge_candidate(e, c, me, teams, now),
+            // Not judged against the ledger: the clock alone applies.
+            _ => judge_manual(
+                e,
+                &ResurfaceFacts {
+                    now,
+                    head_sha: &e.head_sha,
+                    requests: &[],
+                    mentions: &[],
+                    requests_fresh: true,
+                    listed_requested: false,
+                    updated_at: None,
+                    target_version: e.target_version.as_deref(),
+                },
+            ),
+        };
+        if let ManualVerdict::Cleared(event, cause) = verdict {
+            cleared.push((e.repo.clone(), e.number, event, cause));
+        }
+    }
+    // "Shown by hand" set while the head was unknown learns it now, silently:
+    // only a head that differs from a known one clears it.
+    for (repo, number, head) in heads_now_known {
+        caches.manual.store.record_head(&repo, number, &head);
+    }
+    for (repo, number, event, cause) in cleared {
+        let Some(gone) = caches.manual.clear(&repo, number, event, Some(cause)) else {
+            continue;
+        };
+        debug!(event = ?event, cause = ?cause, state = gone.state.word(), "perri queue: manual state cleared");
+        if cause != AuditCause::TargetVersion {
+            continue;
+        }
+        // The hold lifted on a new version: the rule judges it again.
+        let Some(c) = find_candidate(&caches.candidates, &repo, number) else {
+            continue;
+        };
+        if let Some(k) = curate_candidate(c, me, teams).filter(|k| k.group == QueueGroup::Held) {
+            let mut line = AuditEntry::bare(now, &repo, number, AuditEvent::Set);
+            line.state = Some(ManualState::Held);
+            line.reason_code = serde_json::to_value(k.reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned));
+            line.set_by = Some(SetBy::rule());
+            line.head_sha = Some(c.head_sha.clone()).filter(|h| !h.is_empty());
+            line.resurface_on = vec![Resurface::TargetVersion];
+            caches.manual.audit.append(&line);
+        }
+    }
+}
+
+/// Judge a manual state against what the ledger knows about its PR now.
+fn judge_candidate(
+    e: &HiddenEntry,
+    c: &Candidate,
+    me: &str,
+    teams: &[String],
+    now: chrono::DateTime<Utc>,
+) -> ManualVerdict {
+    let target = dependabot::is_dependabot(&c.author)
+        .then(|| dependabot::target_version(&c.title, &c.head_ref))
+        .flatten();
+    let requests = requests_of_me(c, me, teams);
+    let mentions = mentions_of_me(c);
+    judge_manual(
+        e,
+        &ResurfaceFacts {
+            now,
+            head_sha: &c.head_sha,
+            requests: &requests,
+            mentions: &mentions,
+            requests_fresh: c.fresh_activity().is_some(),
+            listed_requested: c.in_requested,
+            updated_at: c.updated_at.as_deref().and_then(parse_time),
+            target_version: target.as_deref(),
+        },
+    )
+}
+
+/// When a review was requested of me, or of a team of mine, from the activity
+/// read (fresh or not: a request that happened did happen).  A time that does
+/// not parse is `None`: the state is then in doubt, never cleared nor ignored.
+fn requests_of_me(c: &Candidate, me: &str, teams: &[String]) -> Vec<Option<chrono::DateTime<Utc>>> {
+    let Some(facts) = c.activity.as_ref() else {
+        return Vec::new();
+    };
+    facts
+        .review_requests
+        .iter()
+        .filter(|(who, _)| match who.strip_prefix("team:") {
+            Some(id) => teams.iter().any(|t| t.eq_ignore_ascii_case(id)),
+            None => crate::data::perri_queue_targeted::logins_match(who, me),
+        })
+        .map(|(_, at)| parse_time(at))
+        .collect()
+}
+
+/// An RFC 3339 time, or `None` when it does not parse.
+fn parse_time(at: &str) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// When I was mentioned, from the activity read (fresh or not).  A time that
+/// does not parse is `None`: the state is then in doubt, never cleared nor
+/// ignored.
+fn mentions_of_me(c: &Candidate) -> Vec<Option<chrono::DateTime<Utc>>> {
+    let Some(facts) = c.activity.as_ref() else {
+        return Vec::new();
+    };
+    facts.mentions.iter().map(|at| parse_time(at)).collect()
+}
+
+/// The ledger entry for `(repo, number)`, the repository case-folded.
+fn find_candidate<'a>(
+    candidates: &'a HashMap<(String, u64), Candidate>,
+    repo: &str,
+    number: u64,
+) -> Option<&'a Candidate> {
+    candidates.get(&(repo.to_owned(), number)).or_else(|| {
+        candidates
+            .values()
+            .find(|c| c.number == number && c.repo.eq_ignore_ascii_case(repo))
+    })
+}
+
+fn open_in_ledger(candidates: &HashMap<(String, u64), Candidate>, repo: &str, number: u64) -> bool {
+    find_candidate(candidates, repo, number).is_some_and(|c| !c.closed_or_merged)
+}
+
+/// How long until the soonest `until` of a manual state, if any (zero when one
+/// has already passed).
+fn next_until_in(manual: &ManualStates) -> Option<std::time::Duration> {
+    let now = manual.clock.now();
+    manual
+        .store
+        .entries()
+        .iter()
+        .filter_map(|e| e.until)
+        .min()
+        .map(|u| (u - now).to_std().unwrap_or_default())
+}
+
+/// Sleep for `d`, or forever without one.
+async fn sleep_or_never(d: Option<std::time::Duration>) {
+    match d {
+        Some(d) => tokio::time::sleep(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// At most this many probes per poll find out whether a PR with a manual
+/// state that left the ledger closed or merged.
+pub const MAX_RETIRE_PROBES_PER_POLL: usize = 10;
+
+/// Retire the manual state of a PR that closed or merged.  A PR with a state
+/// that is not open in the ledger is probed once (one GraphQL read, no
+/// search); closed or merged, its state goes, audited `retired` with the
+/// cause.  Still open (no longer listed for me), it keeps its state and is not
+/// probed again until it comes back to the ledger.  A failed probe is tried
+/// next poll.
+pub async fn retire_closed_manual(client: &GithubClient, me: &str, caches: &mut QueueCaches) {
+    let due: Vec<(String, u64)> = caches
+        .manual
+        .store
+        .entries()
+        .iter()
+        .filter(|e| !open_in_ledger(&caches.candidates, &e.repo, e.number))
+        .map(|e| (e.repo.clone(), e.number))
+        .filter(|key| !caches.manual.probed_absent.contains(key))
+        .take(MAX_RETIRE_PROBES_PER_POLL)
+        .collect();
+    for (repo, number) in due {
+        match crate::data::perri_queue_targeted::probe_pr(client, &repo, number, me).await {
+            crate::data::perri_queue_targeted::ProbeResult::Terminal { merged } => {
+                let cause = if merged {
+                    AuditCause::Merged
+                } else {
+                    AuditCause::Closed
+                };
+                caches
+                    .manual
+                    .clear(&repo, number, AuditEvent::Retired, Some(cause));
+                debug!(cause = ?cause, "perri queue: manual state retired");
+            }
+            crate::data::perri_queue_targeted::ProbeResult::Open(_) => {
+                caches.manual.probed_absent.insert((repo, number));
+            }
+            crate::data::perri_queue_targeted::ProbeResult::Failed(_) => {}
+        }
+    }
+}
+
+/// Apply one manual-state op against the ledger and re-render (no GitHub
+/// read).  The row must be an open PR the queue holds.  Logs the verb and the
+/// outcome code only.
+pub fn apply_queue_op(
+    caches: &mut QueueCaches,
+    me: &str,
+    suppress: &Arc<Mutex<SuppressStore>>,
+    op: &QueueOp,
+    actor: &SetBy,
+) -> Result<(Applied, Rendered), QueueOpError> {
+    let (repo, number) = op.pr();
+    let teams = caches.review_rules.my_team_ids(me);
+    let row = find_candidate(&caches.candidates, repo, number).and_then(|c| {
+        let auto = curate_candidate(c, me, &teams)?;
+        let now = caches.manual.clock.now();
+        let shown = match caches.manual.store.get(&c.repo, c.number) {
+            Some(e) if judge_candidate(e, c, me, &teams, now) == ManualVerdict::Applies => {
+                fold_manual(auto, Some(e))
+            }
+            _ => auto,
+        };
+        let target_version = dependabot::is_dependabot(&c.author)
+            .then(|| dependabot::target_version(&c.title, &c.head_ref))
+            .flatten();
+        Some(RowView {
+            auto: auto.group,
+            shown: shown.group,
+            head_sha: c.head_sha.clone(),
+            target_version,
+        })
+    });
+    let changed = match decide(&mut caches.manual, op, actor, row.as_ref()) {
+        Ok(changed) => changed,
+        Err(e) => {
+            debug!(verb = op.verb(), code = e.code(), "perri queue op refused");
+            return Err(e);
+        }
+    };
+    let rendered = render_with_suppression(caches, me, suppress);
+    let row_group = rendered
+        .visible
+        .iter()
+        .chain(&rendered.hidden)
+        .find(|i| i.number == number && i.repo.eq_ignore_ascii_case(repo))
+        .and_then(|i| i.group)
+        .or(row.map(|r| r.shown))
+        .unwrap_or_default();
+    debug!(verb = op.verb(), changed, "perri queue op applied");
+    Ok((
+        Applied {
+            row_group,
+            revision: rendered.curation.revision,
+            changed,
+        },
+        rendered,
+    ))
+}
+
+/// The snapshot a render made between fetches becomes: the render's rows and
+/// curation over `current`'s health facts.  A stale or failed `current` stays
+/// stale, with its error and its `generated_at` (the rows are as old as the
+/// last fetch that landed); a healthy one is stamped now.
+pub fn republished_snapshot(current: &PrQueueSnapshot, rendered: Rendered) -> PrQueueSnapshot {
+    let healthy = !current.stale && current.error.is_none();
+    PrQueueSnapshot {
+        generated_at: if healthy {
+            Some(Utc::now())
+        } else {
+            current.generated_at
+        },
+        items: rendered.visible,
+        stale: current.stale,
+        error: current.error.clone(),
+        review_rules: current.review_rules.clone(),
+        hidden: rendered.hidden,
+        curation: Some(rendered.curation),
     }
 }
 
@@ -914,6 +1289,7 @@ fn rule_still_holds(c: &Candidate) -> bool {
 /// Render the whole ledger, in insertion order, into the visible and hidden
 /// item lists and the per-group counts.  An approved-at-head row is in
 /// neither.
+#[allow(clippy::too_many_arguments)]
 pub fn render_items(
     candidates: &HashMap<(String, u64), Candidate>,
     me: &str,
@@ -921,12 +1297,20 @@ pub fn render_items(
     suppress: &SuppressStore,
     now_secs: u64,
     scope: &TicketScope,
+    manual: &ManualStates,
 ) -> (Vec<PrQueueItem>, Vec<PrQueueItem>, QueueCounts) {
+    let manual_now = manual.clock.now();
     let mut ordered: Vec<&Candidate> = candidates.values().collect();
     ordered.sort_by_key(|c| c.seq);
     let items: Vec<PrQueueItem> = ordered
         .into_iter()
-        .filter_map(|c| classify(c, me, my_teams, suppress, now_secs, scope))
+        .filter_map(|c| {
+            let entry = manual
+                .store
+                .get(&c.repo, c.number)
+                .map(|e| (e, judge_candidate(e, c, me, my_teams, manual_now)));
+            classify(c, me, my_teams, suppress, now_secs, scope, entry)
+        })
         .collect();
 
     let mut counts = QueueCounts::default();
@@ -1000,6 +1384,8 @@ impl PerriQueueNativeSource {
     pub fn spawn(
         config: Config,
         state_root: Option<std::path::PathBuf>,
+        manual: ManualStates,
+        commands: HandleReceiver,
     ) -> (
         watch::Receiver<Option<PrQueueSnapshot>>,
         mpsc::UnboundedSender<()>,
@@ -1051,6 +1437,8 @@ impl PerriQueueNativeSource {
                     &mut relay_rx,
                     suppress,
                     interval_secs,
+                    manual,
+                    commands,
                 )
                 .await;
         });
@@ -1068,6 +1456,8 @@ impl PerriQueueNativeSource {
         relay_rx: &mut mpsc::UnboundedReceiver<QueueSignal>,
         suppress: Arc<Mutex<SuppressStore>>,
         interval_secs: u64,
+        manual: ManualStates,
+        mut commands: HandleReceiver,
     ) {
         let client = match self.build_client() {
             Ok(c) => c,
@@ -1086,8 +1476,12 @@ impl PerriQueueNativeSource {
                 .as_deref()
                 .map(RevisionTracker::load)
                 .unwrap_or_default(),
+            manual,
             ..Default::default()
         };
+        commands.publish(caches.manual.store.entries());
+        // Perri's ignore file is imported once, after the first fetch lands.
+        let mut import_checked = false;
         // Dedup / ordering / audit bookkeeping for the targeted path.
         let mut tstate = TargetedState::default();
         // Authenticated user login — fetched once and reused.
@@ -1118,7 +1512,20 @@ impl PerriQueueNativeSource {
                         snap.stale = true;
                         snap.error = Some(format!("GitHub auth check failed: {e:#}"));
                         let _ = tx.send(Some(snap));
-                        tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+                        // Ops still get an answer while the login is unknown
+                        // (no fetch has landed, so there is no ledger: an op
+                        // is `not_found`, a history read works).
+                        let retry =
+                            tokio::time::sleep(std::time::Duration::from_secs(interval_secs));
+                        tokio::pin!(retry);
+                        loop {
+                            tokio::select! {
+                                _ = &mut retry => break,
+                                Some(cmd) = commands.recv() => {
+                                    self.serve_command(cmd, &client, "", &mut caches, &suppress, &tx);
+                                }
+                            }
+                        }
                         // A reconnect's deferred batch must survive an auth
                         // retry, exactly as the old `pending` local did. A
                         // targeted batch is still not replayed — the full
@@ -1149,6 +1556,24 @@ impl PerriQueueNativeSource {
                         reason,
                     )
                     .await;
+                    let landed = tx
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|s| !s.stale && s.error.is_none());
+                    if landed && !import_checked {
+                        import_checked = true;
+                        let outcome = import::run(
+                            &client,
+                            &me_login,
+                            &mut caches,
+                            &self.config.perri_state_dir(),
+                        )
+                        .await;
+                        if outcome.imported > 0 || outcome.ran {
+                            self.republish(&client, &me_login, &mut caches, &suppress, &tx);
+                        }
+                    }
+                    commands.publish(caches.manual.store.entries());
                     // A reconnect's stashed events are applied on the very
                     // next iteration, so they are never silently dropped.
                     (!deferred.is_empty()).then_some(Wake::Targeted(deferred))
@@ -1165,6 +1590,7 @@ impl PerriQueueNativeSource {
                         events,
                     )
                     .await;
+                    commands.publish(caches.manual.store.entries());
                     None
                 }
             };
@@ -1174,16 +1600,111 @@ impl PerriQueueNativeSource {
                 continue;
             }
 
-            wake = wait_for_wake(
-                dirty_rx,
-                refresh_rx,
-                approvals_rx,
-                relay_rx,
-                interval_secs,
-                targeted_enabled,
-            )
-            .await;
+            // Between wakes: answer manual-state ops, and re-render when a
+            // state's `until` passes.  Neither reads GitHub.
+            wake = loop {
+                let until = next_until_in(&caches.manual);
+                tokio::select! {
+                    w = wait_for_wake(
+                        dirty_rx,
+                        refresh_rx,
+                        approvals_rx,
+                        relay_rx,
+                        interval_secs,
+                        targeted_enabled,
+                    ) => break w,
+                    Some(cmd) = commands.recv() => {
+                        self.serve_command(cmd, &client, &me_login, &mut caches, &suppress, &tx);
+                        commands.publish(caches.manual.store.entries());
+                    }
+                    _ = sleep_or_never(until) => {
+                        self.republish(&client, &me_login, &mut caches, &suppress, &tx);
+                        commands.publish(caches.manual.store.entries());
+                    }
+                }
+            };
         }
+    }
+
+    /// Answer one manual-state request; publish when the queue changed.
+    fn serve_command(
+        &self,
+        cmd: Command,
+        client: &GithubClient,
+        me: &str,
+        caches: &mut QueueCaches,
+        suppress: &Arc<Mutex<SuppressStore>>,
+        tx: &watch::Sender<Option<PrQueueSnapshot>>,
+    ) {
+        match cmd {
+            Command::Apply { op, actor, reply } => {
+                let result = apply_queue_op(caches, me, suppress, &op, &actor);
+                let answer = match result {
+                    Ok((applied, rendered)) => {
+                        if applied.changed {
+                            self.publish_rendered(tx, client, rendered);
+                        }
+                        Ok(applied)
+                    }
+                    // An unhide that could not be saved still shows the row.
+                    Err(QueueOpError::NotSaved) => {
+                        self.republish(client, me, caches, suppress, tx);
+                        Err(QueueOpError::NotSaved)
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = reply.send(answer);
+            }
+            Command::History {
+                repo,
+                number,
+                reply,
+            } => {
+                let _ = reply.send(Ok(caches.manual.audit.history(&repo, number)));
+            }
+        }
+    }
+
+    /// Re-render the ledger (no GitHub read) and publish if the queue moved.
+    fn republish(
+        &self,
+        client: &GithubClient,
+        me: &str,
+        caches: &mut QueueCaches,
+        suppress: &Arc<Mutex<SuppressStore>>,
+        tx: &watch::Sender<Option<PrQueueSnapshot>>,
+    ) {
+        let before = tx
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.curation.map(|c| c.revision));
+        let rendered = render_with_suppression(caches, me, suppress);
+        if before != Some(rendered.curation.revision) {
+            self.publish_rendered(tx, client, rendered);
+        }
+    }
+
+    /// Publish a render made between wakes (an op, an expiry), keeping the
+    /// last snapshot's health facts.  Over a failed fetch it is published too,
+    /// still marked stale, so an expiry or an unhide during an outage reaches
+    /// every screen.
+    fn publish_rendered(
+        &self,
+        tx: &watch::Sender<Option<PrQueueSnapshot>>,
+        client: &GithubClient,
+        rendered: Rendered,
+    ) {
+        let current = tx.borrow().clone();
+        let Some(current) = current else {
+            return;
+        };
+        let snap = republished_snapshot(&current, rendered);
+        self.publish_snapshot(
+            tx,
+            client,
+            snap,
+            PrefetchScope::NewlyTopThree(&current.items),
+        );
     }
 
     /// Re-derive the whole queue and publish it, auditing the targeted path
@@ -1751,6 +2272,7 @@ impl PerriQueueNativeSource {
         // entries is a side effect that rides along.  A PR whose current
         // head_sha exactly matches a live suppression entry is hidden — PRs with
         // an empty head_sha (unresolved) never match (is_suppressed() guards it).
+        retire_closed_manual(client, me, caches).await;
         let rendered = render_with_suppression(caches, me, suppress);
 
         Ok(PrQueueSnapshot {
@@ -3773,6 +4295,8 @@ mod tests {
             &mut relay_rx,
             suppress,
             3600,
+            ManualStates::default(),
+            crate::data::perri_curation::handle::HiddenStoreHandle::channel("test").1,
         );
         tokio::pin!(run);
         tokio::select! {
@@ -3832,6 +4356,116 @@ mod tests {
         assert!(snap.stale && snap.items.is_empty());
         assert!(snap.error.is_some());
         assert!(is_unfetched(&snap), "{snap:?}");
+    }
+
+    // ── a frame rendered between fetches reaches the screen in an outage ─────
+
+    /// The run loop itself: a hold, then a fetch that fails, then an unhide.
+    /// The unhide's frame is published over the failed snapshot, still stale.
+    #[tokio::test]
+    async fn an_unhide_while_the_last_fetch_failed_is_published_still_marked_stale() {
+        use crate::data::perri_curation::clock::FixedClock;
+        use crate::data::perri_curation::handle::HiddenStoreHandle;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        API_BASE_OVERRIDE.with(|c| *c.borrow_mut() = Some(server.uri()));
+        mount_pr_mocks(&server, "sha-1").await;
+        let (source, dir) = make_source();
+        let suppress = Arc::new(Mutex::new(SuppressStore::new(
+            dir.path().join("approvals-state.json"),
+            std::time::Duration::from_secs(900),
+        )));
+        let clock = Arc::new(FixedClock::new(
+            "2026-06-07T13:00:00Z".parse().unwrap(),
+            chrono_tz::Tz::UTC,
+        ));
+        let (handle, commands) = HiddenStoreHandle::channel("test");
+        let (tx, mut rx) = watch::channel(None);
+        let (_dirty_tx, mut dirty_rx) = mpsc::unbounded_channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+        let (_approvals_tx, mut approvals_rx) = mpsc::unbounded_channel();
+        let (_relay_tx, mut relay_rx) = mpsc::unbounded_channel();
+        let run = source.run(
+            tx,
+            &mut dirty_rx,
+            &mut refresh_rx,
+            &mut approvals_rx,
+            &mut relay_rx,
+            suppress,
+            3600,
+            ManualStates::in_memory(clock),
+            commands,
+        );
+        tokio::pin!(run);
+        let listed = |s: &PrQueueSnapshot| s.items.iter().any(|i| i.number == 42);
+
+        // Drive the run loop until a published snapshot satisfies `pred`.
+        macro_rules! published {
+            ($pred:expr) => {{
+                let deadline = tokio::time::sleep(std::time::Duration::from_secs(20));
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        _ = &mut run => panic!("run() returned"),
+                        _ = &mut deadline => panic!("no such snapshot was published"),
+                        changed = rx.changed() => {
+                            changed.expect("published");
+                            let snap = rx.borrow().clone().expect("a snapshot");
+                            if $pred(&snap) {
+                                break snap;
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+        // Answer one op through the run loop.
+        macro_rules! act {
+            ($op:expr) => {{
+                let op = handle.apply($op, SetBy::operator("test"));
+                tokio::pin!(op);
+                loop {
+                    tokio::select! {
+                        _ = &mut run => panic!("run() returned"),
+                        answer = &mut op => break answer,
+                    }
+                }
+            }};
+        }
+
+        let snap = published!(|s: &PrQueueSnapshot| !s.stale && listed(s));
+        assert!(snap.error.is_none());
+        let applied = act!(QueueOp::Hold {
+            repo: "Carefeed/admin-portal".into(),
+            number: 42,
+            reason: "parked".into(),
+            until: None,
+        })
+        .expect("the hold is accepted");
+        assert_eq!(applied.row_group, QueueGroup::Held);
+        published!(|s: &PrQueueSnapshot| !listed(s));
+
+        // GitHub's searches fail from here on.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        refresh_tx.send(()).unwrap();
+        published!(|s: &PrQueueSnapshot| s.stale);
+
+        let applied = act!(QueueOp::Unhide {
+            repo: "Carefeed/admin-portal".into(),
+            number: 42,
+        })
+        .expect("the unhide is accepted");
+        assert!(applied.changed);
+        let snap = published!(|s: &PrQueueSnapshot| listed(s));
+        assert!(snap.stale, "the data is still as old as the last fetch");
+        assert!(snap.error.is_some(), "the failure is still said");
     }
 
     /// Call `fetch()` with the given suppress store, returning the snapshot.

@@ -677,13 +677,16 @@ async fn a_socket_that_goes_silent_is_given_up_after_sixty_seconds_and_polling_c
 // ═════════════════════════════════════════════════════════════════════════════
 
 /// Five refused reconnects in a row after a drop. Returns `opens` before the
-/// drop (so the refused attempts are `base+1..=base+5`).
+/// drop (so the refused attempts are `base+1..=base+5`). The drop itself comes
+/// right after `hello` (no simulated time has passed), so it is a failure too:
+/// six in all, and the fifth refused attempt is about 360 test seconds after the
+/// drop (4 + 8 + 16 + 32 + 300; the limiter's own clock jumps are not counted).
 async fn five_refused_attempts(live: &Live) -> usize {
     let base = live.fake.opens();
     live.fake.refuse_opens(5);
     live.fake.drop_connection();
     let fifth = live
-        .advance_until(|| live.fake.opens() >= base + 5, 400)
+        .advance_until(|| live.fake.opens() >= base + 5, 600)
         .await;
     assert!(
         fifth.is_some(),
@@ -1649,6 +1652,156 @@ async fn a_socket_that_says_hello_and_drops_does_not_buy_a_reconcile_per_connect
         passes <= bound,
         "{passes} reconcile passes in {} s of flapping (bound {bound})",
         elapsed_ms / 1000
+    );
+}
+
+/// A socket that says hello and drops at once, every time. A connection that
+/// did not stay up long enough to be called healthy (30 s) is a failure, so the
+/// backoff keeps climbing: 4, 8, 16, 32 s, then one try per five minutes. It
+/// does not start over at 2 s with every hello (which is one connection, one
+/// reconcile request and one `apps.connections.open` a minute, forever).
+///
+/// What bounds it. Twenty simulated minutes after the first drop. `Live::up`
+/// made open 1; the drop (up for no simulated time) is failure 1. Opens are also
+/// held to one a minute by the channel's own Tier-1 limiter, which moves the
+/// manual clock forward to the next free minute. Counting from the drop at
+/// clock D:
+///
+/// | open | when | what follows |
+/// |---|---|---|
+/// | 2 | D + 60 (4 s wait, then the limiter) | failure 2, waits 8 s |
+/// | 3 | D + 120 | failure 3, waits 16 s |
+/// | 4 | D + 180 | failure 4, waits 32 s |
+/// | 5 | D + 240 | failure 5, waits 300 s |
+/// | 6 | D + 540 | failure 6, waits 300 s |
+/// | 7 | D + 840 | |
+/// | 8 | D + 1140 | |
+///
+/// The first four opens are waited for by the limiter, which jumps the clock
+/// (180 s of the 240 in all); the rest is the test's own ticks. The 20 minutes
+/// of ticks therefore end at about D + 1380, and the ninth open (D + 1440) is
+/// out of reach. One open, one connection and one
+/// hello (one `GoLive`) per open: at most 8, and a spare one for an off-by-one
+/// in where the first failure is counted. Before this rule (the count restarted
+/// at every hello, so the wait was always 2 s) every open then waits for the limiter,
+/// which moves the clock a whole minute on its own: the 20 minutes of ticks buy
+/// hundreds of opens (240 measured on the engine as of #780, one per tick).
+#[tokio::test]
+async fn a_socket_that_greets_and_drops_at_once_escalates_to_the_slow_retry() {
+    let live = Live::up(standard().await).await;
+    live.fake.drop_after_hello(true);
+    live.fake.drop_connection();
+
+    // When (on the manual clock) each new open was first seen.
+    let mut seen = vec![live.clock.now_ms()];
+    let mut last = live.fake.opens();
+    for _ in 0..(20 * 60 / 5) {
+        live.tick(5).await;
+        let now = live.fake.opens();
+        for _ in last..now {
+            seen.push(live.clock.now_ms());
+        }
+        last = now;
+    }
+    real_ms(100).await;
+    let opens = live.fake.opens();
+    let connections = live.fake.connections();
+    assert!(
+        opens <= 9,
+        "{opens} opens in 20 simulated minutes of a socket that drops after every hello (at most 8 expected: the backoff 4/8/16/32 s then one try per 5 minutes, one open a minute at the most)"
+    );
+    assert!(
+        connections <= 9,
+        "{connections} connections (hellos) in 20 simulated minutes of a flapping socket"
+    );
+    assert!(
+        opens >= 5,
+        "only {opens} opens: the channel gave up instead of retrying slowly"
+    );
+    let widest = seen.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+    assert!(
+        widest >= 290_000,
+        "the longest gap between two opens was {} s: the slow retry (about 300 s) was never reached ({} opens)",
+        widest / 1000,
+        seen.len()
+    );
+}
+
+/// A connection that says `hello` and then goes silent is given up only after
+/// the read deadline (60 s), which is longer than `stable_after` (30 s). It was
+/// never seen alive after its `hello`, so it is a failure: the next try waits
+/// the second backoff step (4 s), not the first (2 s). Uptime is measured to the
+/// last frame read, not to when the silence was noticed.
+#[tokio::test]
+async fn a_connection_silent_since_its_hello_counts_as_a_failure_when_it_is_given_up() {
+    let live = Live::up(standard().await).await;
+    let base = live.fake.opens();
+    live.fake.silent_drop();
+    let off = live
+        .advance_until(|| live.state() == FredSourceState::LiveOff, 90)
+        .await;
+    assert!(
+        off.is_some(),
+        "a silent connection was not given up within 90 s (state {:?})",
+        live.state()
+    );
+    // The wait began at most one tick before LiveOff was seen. With the first
+    // step (2 s) the next open would come within these two ticks.
+    live.advance(2).await;
+    real_ms(60).await;
+    assert_eq!(
+        live.fake.opens(),
+        base,
+        "reconnected within 2 s of giving up a connection that was silent since its hello: it was taken for a healthy one"
+    );
+    assert!(
+        live.advance_until(|| live.fake.opens() == base + 1, 6)
+            .await
+            .is_some(),
+        "no reconnect within the second backoff step (opens {}, base {base})",
+        live.fake.opens()
+    );
+}
+
+/// The healthy case, as it is today: a connection that stayed up past
+/// `stable_after` (30 s) and then dropped is not a failure, so the first
+/// backoff step (2 s, no jitter in the rig) applies.
+#[tokio::test]
+async fn a_connection_up_past_stable_after_then_dropped_retries_after_the_first_backoff_step() {
+    let live = Live::up(standard().await).await;
+    // Well past 30 s of uptime, and past the one-open-a-minute limit so the
+    // limiter does not move the clock for the next open.
+    live.advance(61).await;
+    assert_eq!(live.state(), FredSourceState::Live);
+    let base = live.fake.opens();
+
+    live.fake.drop_connection();
+    // The channel tells the engine `LiveOff` just before it works out its wait:
+    // once the view says so, the wait started at this clock reading.
+    assert!(
+        until(|| live.state() == FredSourceState::LiveOff, 3_000).await,
+        "the drop was never seen (state {:?})",
+        live.state()
+    );
+    assert_eq!(
+        live.fake.opens(),
+        base,
+        "reconnected before any time passed"
+    );
+
+    live.advance(1).await;
+    real_ms(60).await;
+    assert_eq!(
+        live.fake.opens(),
+        base,
+        "reconnected after 1 s: the first backoff step is 2 s"
+    );
+
+    live.advance(1).await;
+    assert!(
+        until(|| live.fake.opens() == base + 1, 3_000).await,
+        "no reconnect 2 s after a healthy connection dropped (opens {}, base {base})",
+        live.fake.opens()
     );
 }
 

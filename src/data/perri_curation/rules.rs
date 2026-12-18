@@ -36,11 +36,16 @@
 //! Unknown is shown: a candidate with no facts is `needs_you`; an unreadable
 //! update type, ecosystem or commit author is `facts_missing`, not a hold.
 
+use chrono::{DateTime, Duration, Utc};
+
 use crate::data::{
     perri_activity::{ActivityFacts, MyLastVerdict},
     perri_curation::{
-        dependabot, AlsoReviewed, Curated, DependabotFacts, Ecosystem, QueueGroup, QueueReason,
-        UpdateType,
+        audit::{AuditCause, AuditEvent},
+        dependabot,
+        store::HiddenEntry,
+        validate, AlsoReviewed, Curated, DependabotFacts, Ecosystem, ManualState, QueueGroup,
+        QueueReason, UpdateType,
     },
     perri_queue::CiState,
     perri_queue_targeted::logins_match,
@@ -413,5 +418,168 @@ fn hold_lift_reason(
         Some(QueueReason::MentionedYou)
     } else {
         None
+    }
+}
+
+// ── the manual states ─────────────────────────────────────────────────────────
+
+/// How far "not yet" a group is: the higher wins when a manual state meets an
+/// automatic one (`ci_not_ready` > `held` > `deferred` > `ignored` >
+/// `awaiting_author`).
+fn not_yet_rank(group: QueueGroup) -> u8 {
+    match group {
+        QueueGroup::CiNotReady => 5,
+        QueueGroup::Held => 4,
+        QueueGroup::Deferred => 3,
+        QueueGroup::Ignored => 2,
+        QueueGroup::AwaitingAuthor => 1,
+        QueueGroup::NeedsYou | QueueGroup::BumpsReady | QueueGroup::Unknown => 0,
+    }
+}
+
+/// Fold a PR's manual state into what the automatic rules decided.  A held PR
+/// with failing checks shows as checks failing, the hold kept under it; a
+/// manual ignore on a PR the dependabot rule holds shows as held by rule.
+/// `shown_by_hand` lifts only `awaiting_author`.  A state this build does not
+/// know changes nothing.
+pub fn fold_manual(auto: Curated, entry: Option<&HiddenEntry>) -> Curated {
+    let Some(entry) = entry else {
+        return auto;
+    };
+    let (group, reason) = match entry.state {
+        ManualState::Held => (QueueGroup::Held, QueueReason::ManualHold),
+        ManualState::Deferred => (QueueGroup::Deferred, QueueReason::ManualDefer),
+        ManualState::Ignored => (QueueGroup::Ignored, QueueReason::ManualIgnore),
+        ManualState::ShownByHand if auto.group == QueueGroup::AwaitingAuthor => {
+            return Curated {
+                group: QueueGroup::NeedsYou,
+                reason: QueueReason::ShownByHand,
+                ..auto
+            };
+        }
+        ManualState::ShownByHand | ManualState::Unknown => return auto,
+    };
+    if not_yet_rank(auto.group) >= not_yet_rank(group) {
+        auto
+    } else {
+        Curated {
+            group,
+            reason,
+            ..auto
+        }
+    }
+}
+
+/// A review requested up to this long before a state was set counts as
+/// requested after it: the daemon's clock may run a little ahead of GitHub's.
+pub const REREQUEST_SKEW: Duration = Duration::minutes(2);
+
+/// What the daemon knows now about a PR that has a manual state.
+#[derive(Debug, Clone)]
+pub struct ResurfaceFacts<'a> {
+    pub now: DateTime<Utc>,
+    /// The PR's current head; empty when unknown.
+    pub head_sha: &'a str,
+    /// When a review was requested of me (or a team of mine), as far as the
+    /// timeline read knows (an older read's requests did happen too); `None`
+    /// is a request whose time could not be read.
+    pub requests: &'a [Option<DateTime<Utc>>],
+    /// When I was mentioned, as far as the timeline read knows; `None` is a
+    /// mention whose time could not be read.
+    pub mentions: &'a [Option<DateTime<Utc>>],
+    /// The timeline read describes the PR as it is now (read at its current
+    /// `updated_at`).
+    pub requests_fresh: bool,
+    /// The `review-requested:@me` search lists the PR.
+    pub listed_requested: bool,
+    /// The PR's `updated_at` now; `None` when unknown.  With a timeline read
+    /// that is not current, a PR that changed after the state was set may
+    /// hold a request or a mention the read has not seen.
+    pub updated_at: Option<DateTime<Utc>>,
+    /// The version a dependabot bump now moves to, when one can be read.
+    pub target_version: Option<&'a str>,
+}
+
+/// What a manual state does to its row now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualVerdict {
+    /// It places the row.
+    Applies,
+    /// It is kept, but a fact it depends on cannot be read: the row shows
+    /// where the automatic rules put it until the fact is known again.
+    InDoubt,
+    /// An event cleared it, audited as given.
+    Cleared(AuditEvent, AuditCause),
+}
+
+/// Judge a manual state against what is known now.  Doubt shows the row.
+///
+/// - A review requested after the state was set (the 2-minute margin of
+///   [`REREQUEST_SKEW`] included) clears any state.
+/// - A mention of me after the state was set (the same margin) clears a
+///   defer, an ignore and a hold.  An author reply, a dismissal and "ready for
+///   review again" do not.  A mention before the state does not count; one
+///   whose time cannot be read puts the state in doubt.
+/// - A `set_at` or `until` more than 30 days past now can only come from a
+///   clock that ran ahead: the state is expired (`clock_ahead`).
+/// - `until` passing clears it.
+/// - A new head clears an ignore or a defer that comes back on one (a stored
+///   head that was never known counts as old), and "shown by hand" (only
+///   against a stored head that was known: the daemon stores the head into a
+///   shown-by-hand state once it can read it).  A hold survives it.
+/// - A different target version clears a hold.
+/// - Otherwise a defer, ignore or hold is in doubt, and shows, while the
+///   PR's head is unknown (when it would come back on a new one), while the
+///   timeline read is not current and the review-requested search lists the
+///   PR or the PR changed after the state was set (or when it changed is
+///   unknown), while a request or a mention has a time that cannot be read,
+///   or while a dependabot hold's target version cannot be read.
+pub fn judge_manual(entry: &HiddenEntry, f: &ResurfaceFacts<'_>) -> ManualVerdict {
+    let since = entry.set_at.min(f.now) - REREQUEST_SKEW;
+    if f.requests.iter().flatten().any(|at| *at > since) {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::Rerequested);
+    }
+    let hides = matches!(
+        entry.state,
+        ManualState::Deferred | ManualState::Ignored | ManualState::Held
+    );
+    if hides && f.mentions.iter().flatten().any(|at| *at > since) {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::MentionedYou);
+    }
+    let cap = f.now + Duration::days(validate::MAX_UNTIL_DAYS);
+    let ahead = entry.set_at > cap || entry.until.is_some_and(|u| u > cap);
+    if ahead && entry.state != ManualState::ShownByHand {
+        return ManualVerdict::Cleared(AuditEvent::Expired, AuditCause::ClockAhead);
+    }
+    if entry.until.is_some_and(|u| f.now >= u) {
+        return ManualVerdict::Cleared(AuditEvent::Expired, AuditCause::Until);
+    }
+    let on_new_head = entry.resurface_on_new_head && entry.state != ManualState::Held;
+    // An empty stored head is not a change for "shown by hand": it only ever
+    // lifts a row, so clearing it on a guess would hide the row again.
+    let stored_known = !entry.head_sha.is_empty() || entry.state != ManualState::ShownByHand;
+    if on_new_head && stored_known && !f.head_sha.is_empty() && f.head_sha != entry.head_sha {
+        return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::NewHead);
+    }
+    let held = entry.state == ManualState::Held;
+    if held {
+        if let (Some(was), Some(now)) = (entry.target_version.as_deref(), f.target_version) {
+            if was != now {
+                return ManualVerdict::Cleared(AuditEvent::Resurfaced, AuditCause::TargetVersion);
+            }
+        }
+    }
+    // A read that is not current may have missed a request or a mention made
+    // since the state was set: GitHub moves `updated_at` on each of them.
+    let changed_since = f.updated_at.is_none_or(|at| at > since);
+    let doubt = (on_new_head && f.head_sha.is_empty())
+        || (!f.requests_fresh && (f.listed_requested || changed_since))
+        || (held && entry.target_version.is_some() && f.target_version.is_none())
+        || f.requests.iter().any(Option::is_none)
+        || f.mentions.iter().any(Option::is_none);
+    if hides && doubt {
+        ManualVerdict::InDoubt
+    } else {
+        ManualVerdict::Applies
     }
 }

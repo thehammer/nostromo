@@ -5,15 +5,27 @@
 //! travels on the wire; [`rules`] is the pure decision, [`dependabot`] reads a
 //! dependabot PR's title and branch, and [`revision`] numbers the result.
 //!
+//! The manual states (defer, ignore, hold, and "show in Needs you") live in
+//! [`store`], are checked by [`validate`], changed through [`handle`], logged
+//! in [`audit`] and timed by [`clock`]; [`import`] reads Perri's old ignore
+//! file once.
+//!
 //! Every enum is closed, `snake_case` on the wire, and decodes a word it does
 //! not know to `Unknown`, so an older client never fails on a newer daemon's
 //! frame.  Unknown is **shown**: a client treats a row it cannot place as one
 //! that needs the operator.
 
+pub mod audit;
+pub mod clock;
 pub mod dependabot;
+pub mod handle;
+pub mod import;
 pub mod revision;
 pub mod rules;
+pub mod store;
+pub mod validate;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Where a queue row sits.  `Deferred` and `Ignored` are produced only by the
@@ -58,6 +70,14 @@ pub enum QueueReason {
     ChecksRunning,
     /// A fact the rules need could not be read: shown, never held or offered.
     FactsMissing,
+    /// Held by a person or Perri (the row's `hidden` says who and why).
+    ManualHold,
+    /// Deferred by a person or Perri.
+    ManualDefer,
+    /// Ignored by a person or Perri.
+    ManualIgnore,
+    /// Waiting on the author, but shown in Needs you by hand for this head.
+    ShownByHand,
     #[default]
     #[serde(other)]
     Unknown,
@@ -177,6 +197,121 @@ pub struct QueueCuration {
     pub revision: u64,
     #[serde(default)]
     pub counts: QueueCounts,
+    /// "Imported n holds from Perri's notes", for 24 hours after the one-time
+    /// import of the ignore file.  Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_notice: Option<ImportNotice>,
+}
+
+/// How many lines of Perri's ignore file became live states, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportNotice {
+    pub imported: u32,
+    pub at: DateTime<Utc>,
+}
+
+/// A manual state on one PR.  One PR has at most one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualState {
+    /// Someone else has it, or later.
+    Deferred,
+    /// Not the operator's to review.
+    Ignored,
+    /// Parked on purpose; survives rebases.
+    Held,
+    /// "Show in Needs you" on a row waiting on its author: the automatic
+    /// `awaiting_author` is suppressed until the head changes.
+    ShownByHand,
+    /// A word this build does not know (a newer daemon's store or frame).
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ManualState {
+    /// The wire word.
+    pub fn word(self) -> &'static str {
+        match self {
+            ManualState::Deferred => "deferred",
+            ManualState::Ignored => "ignored",
+            ManualState::Held => "held",
+            ManualState::ShownByHand => "shown_by_hand",
+            ManualState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Who set a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetByKind {
+    /// The operator, from the Mac app (or, later, a device).
+    Operator,
+    /// Perri's session, over MCP.
+    Perri,
+    /// The daemon's own rule (the dependabot hold).
+    Rule,
+    /// The one-time import of Perri's ignore file.
+    Import,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who set a state: the kind, and a label (the Mac's or device's name for the
+/// operator, the focus tag for Perri, empty for a rule and the import).  It
+/// records who, it does not prove who.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct SetBy {
+    pub kind: SetByKind,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl SetBy {
+    pub fn operator(label: &str) -> Self {
+        SetBy {
+            kind: SetByKind::Operator,
+            label: label.to_owned(),
+        }
+    }
+
+    pub fn perri(tag: &str) -> Self {
+        SetBy {
+            kind: SetByKind::Perri,
+            label: tag.to_owned(),
+        }
+    }
+
+    pub fn rule() -> Self {
+        SetBy {
+            kind: SetByKind::Rule,
+            label: String::new(),
+        }
+    }
+
+    pub fn import() -> Self {
+        SetBy {
+            kind: SetByKind::Import,
+            label: String::new(),
+        }
+    }
+}
+
+/// What brings a hidden row back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resurface {
+    NewHead,
+    Until,
+    Rerequested,
+    TargetVersion,
+    AuthorActivity,
+    ChecksGreen,
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// What [`rules::curate`] decided for one row.

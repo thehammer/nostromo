@@ -1,0 +1,7 @@
+{
+  "type": "perri_queue_act_result",
+  "request_id": "req-1",
+  "outcome": "ok",
+  "revision": 8,
+  "group": "deferred"
+}
