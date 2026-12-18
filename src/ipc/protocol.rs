@@ -5891,9 +5891,10 @@ pub enum ServerMsg {
         tunnels: Vec<EnvTunnelListEntry>,
     },
     /// What a policy reload would load, for the operator app to confirm.
-    /// Closed facts only: ids, classes, access, labels, TTLs, launcher names
-    /// and whether each launcher's pin differs from the loaded policy's. Never
-    /// an account id, host, path or URL.
+    /// Closed facts only: ids, classes, access, labels, TTLs, launcher names,
+    /// whether each launcher's pin differs from the loaded policy's, and what
+    /// changed against the loaded policy in closed words. Never an account id,
+    /// role, host, path or URL.
     EnvPolicyPreview {
         preview_id: String,
         /// `loaded`, `absent` or `rejected`: what the file on disk is now.
@@ -5903,6 +5904,23 @@ pub enum ServerMsg {
         reason: Option<String>,
         tunnels: Vec<EnvPolicyPreviewTunnel>,
         launchers: Vec<EnvPolicyPreviewLauncher>,
+        /// What the daemon holds now (`loaded`, `absent` or `rejected`): what
+        /// the change marks compare against. Present whenever this daemon
+        /// sends change marks; an older daemon sends neither.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<String>,
+        /// Loaded tunnels the file no longer has (`change: removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_tunnels: Vec<EnvPolicyPreviewTunnel>,
+        /// Loaded launchers the file no longer has (`change: removed`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_launchers: Vec<EnvPolicyPreviewLauncher>,
+        /// The file's `watcher` setting, when it can be loaded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        watcher: Option<crate::env_access::policy::WatcherMode>,
+        /// Policy-wide settings that differ from the loaded policy's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        settings_changed: Vec<crate::env_access::policy::PolicySetting>,
     },
     /// The policy the daemon holds (`loaded`, `absent` or `rejected` with its
     /// `reason`). The reply to `env_policy_reload_confirm`; `refused` says why a
@@ -5937,6 +5955,16 @@ pub struct EnvPolicyPreviewTunnel {
     pub access: crate::env_access::Access,
     pub host_class: String,
     pub ttl_secs: u64,
+    /// The operator attests its database user can only SELECT (a staging read
+    /// tunnel with one opens without asking).
+    #[serde(default)]
+    pub read_only_db_user: bool,
+    /// Against the loaded policy; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::env_access::policy::EntryChange>,
+    /// What changed, when `change` is `changed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<crate::env_access::policy::TunnelAspect>,
 }
 
 /// One launcher in an `EnvPolicyPreview`.
@@ -5946,6 +5974,12 @@ pub struct EnvPolicyPreviewLauncher {
     pub tunnels: Vec<String>,
     /// Its pin differs from the loaded policy's (or it is new).
     pub hash_changed: bool,
+    /// Against the loaded policy; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<crate::env_access::policy::EntryChange>,
+    /// What changed, when `change` is `changed`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<crate::env_access::policy::LauncherAspect>,
 }
 
 /// How a satellite's uplink to its primary is secured, or why it is not up
