@@ -325,19 +325,51 @@ async fn main() -> Result<()> {
     // The root-owned policy is read now (and again only on a reload the
     // operator app confirms); tunnels an earlier run left are swept. Without an
     // audit log there is no broker, and every tunnel request is refused.
+    //
+    // Once the policy is loaded the tunnel watcher (G2w) starts: every second
+    // it kills SSM/ECS processes an agent session started outside the broker
+    // (or only reports them: under `watcher = "observe"`, and whenever there
+    // is no valid policy). It logs the mode it starts in.
+    let mut tunnel_watcher: Option<nostromo::env_access::WatcherHandle> = None;
+    let mut env_watcher_status: nostromo::mcp::state::EnvWatcherStatusSource = Arc::new(|| {
+        serde_json::to_value(nostromo::env_access::watcher::WatcherStatus::NOT_RUNNING)
+            .unwrap_or_default()
+    });
     match nostromo::approvals::audit::AuditLog::open(
         nostromo::approvals::ApprovalsPaths::resolve().dir(),
     ) {
         Ok(audit) => {
+            let audit: Arc<dyn nostromo::env_access::broker::AuditSink> = Arc::new(audit);
             let mut cfg = nostromo::env_access::BrokerConfig::new(
                 nostromo::env_access::PolicyLocation::from_env(),
                 nostromo::terminal::ecs::aws::AwsCliSource::from_config(&config.terminal),
                 nostromo::env_access::aws_profile::default_dir(),
-                Arc::new(audit),
+                Arc::clone(&audit),
             );
             cfg.focus = session_mgr.lock().unwrap().agent_tag_lookup();
             let broker = nostromo::env_access::EnvAccessBroker::start(cfg);
-            terminals.lock().unwrap().set_env_access(broker);
+            terminals
+                .lock()
+                .unwrap()
+                .set_env_access(Arc::clone(&broker));
+
+            let (ledger, mode, notify, status) = (
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+                Arc::clone(&broker),
+            );
+            env_watcher_status =
+                Arc::new(move || serde_json::to_value(status.watcher_status()).unwrap_or_default());
+            let watcher = nostromo::env_access::WatcherConfig::new(
+                Arc::new(move || ledger.ledgered_pids()),
+                Arc::new(move || mode.policy_state().policy().map(|p| p.watcher)),
+                session_mgr.lock().unwrap().agent_sessions(),
+                audit,
+                Arc::new(move |msg| notify.notify_operators(&msg)),
+            );
+            tunnel_watcher =
+                Some(Arc::new(nostromo::env_access::TunnelWatcher::new(watcher)).start());
         }
         Err(e) => warn!("env access: no audit log, so no tunnels: {e}"),
     }
@@ -1206,6 +1238,7 @@ async fn main() -> Result<()> {
 
             state.keep_awake = Some(keep_awake.clone());
             state.device_hub = Some(server.hub_slot());
+            state.env_watcher = Some(Arc::clone(&env_watcher_status));
 
             // The session manager reads the same bridge registry the MCP server
             // writes, so session lists and attaches can report "tools offline".
@@ -1389,7 +1422,11 @@ async fn main() -> Result<()> {
     // Release the power assertion first (the OS drops it at process exit anyway).
     keep_awake.release_now().await;
 
-    // Every environment tunnel closes with the daemon (SIGTERM, then SIGKILL).
+    // The tunnel watcher stops first, then every environment tunnel closes
+    // with the daemon (SIGTERM, then SIGKILL).
+    if let Some(watcher) = tunnel_watcher.take() {
+        watcher.stop();
+    }
     let env_access = terminals
         .lock()
         .unwrap_or_else(|e| e.into_inner())

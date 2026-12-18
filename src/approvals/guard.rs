@@ -31,6 +31,10 @@ use super::tmux_bin;
 /// What the agent is told when the guard blocks a call (verbatim, contract §5).
 pub const GUARD_MESSAGE: &str = "Blocked by Nostromo's production-shell guard: agents may not open or type into production shells. Give the user the command to run themselves.";
 
+/// What the agent is told when it tries to write the environment policy
+/// ([`RULE_POLICY_WRITE`]).
+pub const POLICY_WRITE_MESSAGE: &str = "Blocked by Nostromo's production-shell guard: agents may not change the environment policy. Ask the user.";
+
 /// What the agent is told when the guard itself could not run (fail closed).
 pub const FAIL_CLOSED_MESSAGE: &str =
     "Blocked by Nostromo's production-shell guard: the guard could not run, so this call was blocked.";
@@ -86,6 +90,18 @@ pub const RULE_TOOL_NAME: &str = "tool_name";
 pub const RULE_COMMAND: &str = "command";
 /// Rule id: tmux input aimed at (or possibly at) a remote pane.
 pub const RULE_TMUX_INPUT: &str = "tmux_input";
+/// Rule id: a file tool writes inside the environment policy's directory.
+pub const RULE_POLICY_WRITE: &str = "env_policy_write";
+
+/// What the agent is told for a block by `rule_id`: [`POLICY_WRITE_MESSAGE`]
+/// for [`RULE_POLICY_WRITE`], [`GUARD_MESSAGE`] for every other rule.
+pub fn block_message(rule_id: &str) -> &'static str {
+    if rule_id == RULE_POLICY_WRITE {
+        POLICY_WRITE_MESSAGE
+    } else {
+        GUARD_MESSAGE
+    }
+}
 
 /// The guard could not decide (a probe failed where the answer mattered).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -224,13 +240,26 @@ impl SystemPaneProbe {
     }
 }
 
-/// One `ps -axo pid=,ppid=,args=` snapshot of every process, bounded by
-/// [`PROBE_TIMEOUT`] and run with an empty environment. Shared by the pane
-/// probe and the environment-access launcher check.
+/// `(pid, ppid, args)` for every process: [`process_snapshot_grouped`] without
+/// the group. Shared by the pane probe and the environment-access launcher
+/// check.
 pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
+    Ok(process_snapshot_grouped()?
+        .into_iter()
+        .map(|(pid, ppid, _, args)| (pid, ppid, args))
+        .collect())
+}
+
+/// `(pid, ppid, pgid, args)` for every process.
+pub type GroupedProcessTable = Vec<(u32, u32, u32, String)>;
+
+/// One `ps -axo pid=,ppid=,pgid=,args=` snapshot of every process, bounded by
+/// [`PROBE_TIMEOUT`] and run with an empty environment. Used by the tunnel
+/// watcher, and by [`process_snapshot`] for everyone else.
+pub fn process_snapshot_grouped() -> Result<GroupedProcessTable, ProbeError> {
     let mut cmd = Command::new("/bin/ps");
     cmd.env_clear();
-    cmd.args(["-axo", "pid=,ppid=,args="]);
+    cmd.args(["-axo", "pid=,ppid=,pgid=,args="]);
     let out = run_with_timeout(&mut cmd, "ps")?;
     if !out.status.success() {
         return Err(ProbeError::Failed {
@@ -244,7 +273,8 @@ pub fn process_snapshot() -> Result<ProcessTable, ProbeError> {
             let mut it = line.split_whitespace();
             let pid = it.next()?.parse().ok()?;
             let ppid = it.next()?.parse().ok()?;
-            Some((pid, ppid, it.collect::<Vec<_>>().join(" ")))
+            let pgid = it.next()?.parse().ok()?;
+            Some((pid, ppid, pgid, it.collect::<Vec<_>>().join(" ")))
         })
         .collect())
 }
@@ -781,7 +811,10 @@ fn relative_target(target: &str) -> bool {
 
 /// Decide whether this tool call may run.
 ///
-/// 1. The tool name ([`RULE_TOOL_NAME`]).
+/// 1. The tool name ([`RULE_TOOL_NAME`]). A `Write`, `Edit`, `MultiEdit` or
+///    `NotebookEdit` whose `file_path` / `notebook_path` is inside the
+///    environment policy's directory ([`RULE_POLICY_WRITE`], see
+///    [`in_policy_dir`]).
 /// 2. Every `command` / `cmd` / `script` string, unless it only mentions a
 ///    marker as data ([`inert`]: `git commit -m "… ecs_connect …"`), with quotes and backslashes
 ///    deleted (so `bash -c`, `eval`, here-doc bodies and `e"c"s_connect` are
@@ -813,6 +846,9 @@ pub fn evaluate(payload: &HookPayload, probe: &dyn PaneProbe) -> Result<GuardVer
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"));
+    if let Some(verdict) = policy_write(payload, &cwd) {
+        return Ok(verdict);
+    }
     for raw in command_strings(&payload.tool_input) {
         if let Some(verdict) = evaluate_command(raw, &cwd, probe)? {
             return Ok(verdict);
@@ -828,6 +864,70 @@ struct Analysis {
     normalized: String,
     decoded: Vec<String>,
     texts: Vec<String>,
+}
+
+/// The file tools that write a file ([`RULE_POLICY_WRITE`]).
+const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// [`RULE_POLICY_WRITE`]: a file tool writing inside the environment policy's
+/// directory, on either platform.
+fn policy_write(payload: &HookPayload, cwd: &Path) -> Option<GuardVerdict> {
+    if !WRITE_TOOLS.contains(&payload.tool_name.as_str()) {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    ["file_path", "notebook_path"]
+        .iter()
+        .filter_map(|key| payload.tool_input.get(key).and_then(Value::as_str))
+        .any(|path| in_policy_dir(path, cwd, home.as_deref()))
+        .then(|| {
+            block(
+                RULE_POLICY_WRITE,
+                format!(
+                    "{} into the environment policy directory",
+                    payload.tool_name
+                ),
+            )
+        })
+}
+
+/// Is `path` inside the policy directory of either platform, after `~`
+/// expansion (with `home`), joining a relative path onto `cwd`, and resolving
+/// `.` and `..` lexically? Compared without case everywhere (macOS file
+/// systems usually ignore it; on Linux this only blocks more).
+pub fn in_policy_dir(path: &str, cwd: &Path, home: Option<&Path>) -> bool {
+    let expanded = match (path.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(path),
+    };
+    let parts = lexical_parts(&cwd.join(expanded));
+    [
+        crate::env_access::policy::MACOS_POLICY_PATH,
+        crate::env_access::policy::LINUX_POLICY_PATH,
+    ]
+    .iter()
+    .filter_map(|file| Path::new(file).parent())
+    .any(|dir| parts.starts_with(&lexical_parts(dir)))
+}
+
+/// The components of an absolute `path`, lower-cased, with `.` dropped and
+/// `..` taking one off (never above the root).
+fn lexical_parts(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut out: Vec<String> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(n) => out.push(n.to_string_lossy().to_lowercase()),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// What [`Analysis::marker`] found.
@@ -1967,11 +2067,16 @@ fn split_tmux_commands(words: &[Word]) -> Vec<Vec<Word>> {
 
 /// The hook's stdout on a block (contract §5).
 pub fn deny_output_json() -> String {
+    deny_output_json_for(RULE_COMMAND)
+}
+
+/// The hook's stdout on a block by `rule_id`, with [`block_message`]'s text.
+pub fn deny_output_json_for(rule_id: &str) -> String {
     serde_json::json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": GUARD_MESSAGE,
+            "permissionDecisionReason": block_message(rule_id),
         }
     })
     .to_string()

@@ -273,6 +273,40 @@ pub enum Event {
         facts: EnvTunnelFacts,
         reason: String,
     },
+    /// The tunnel watcher (G2w) killed an SSM/ECS process an agent session
+    /// started outside the broker. `kind`: `session_manager_plugin`,
+    /// `ssm_start_session`, `ecs_execute_command` or `ecs_run_task`;
+    /// `attribution`: `ancestry` or `env_marker`. Never a pid, argv, path or host.
+    EnvTunnelUnsanctionedKilled {
+        kind: String,
+        focus_tag: String,
+        attribution: String,
+    },
+    /// The watcher saw such a process and left it running: `attribution` is
+    /// `none` (nothing ties it to an agent session), or the session's
+    /// (`ancestry`, `env_marker`, with its `focus_tag`) under `watcher = "observe"`.
+    EnvTunnelUnsanctionedSeen {
+        kind: String,
+        attribution: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_tag: Option<String>,
+    },
+    /// The watcher tried to kill such a process and the signal failed.
+    /// `error`: `no_such_process`, `not_permitted`, `refused` or `other`.
+    EnvTunnelUnsanctionedKillFailed {
+        kind: String,
+        focus_tag: String,
+        attribution: String,
+        error: String,
+    },
+    /// The watcher was about to kill such a process, but it was no longer the
+    /// process it judged (gone, or its group, executable or start time
+    /// changed): nothing was signalled.
+    EnvTunnelUnsanctionedVanished {
+        kind: String,
+        focus_tag: String,
+        attribution: String,
+    },
 }
 
 /// The closed facts every tunnel audit event carries, as far as they are known
@@ -328,6 +362,10 @@ impl Event {
             Event::EnvTunnelRefused { .. } => "env_tunnel_refused",
             Event::EnvTunnelOpened { .. } => "env_tunnel_opened",
             Event::EnvTunnelClosed { .. } => "env_tunnel_closed",
+            Event::EnvTunnelUnsanctionedKilled { .. } => "env_tunnel_unsanctioned_killed",
+            Event::EnvTunnelUnsanctionedSeen { .. } => "env_tunnel_unsanctioned_seen",
+            Event::EnvTunnelUnsanctionedKillFailed { .. } => "env_tunnel_unsanctioned_kill_failed",
+            Event::EnvTunnelUnsanctionedVanished { .. } => "env_tunnel_unsanctioned_vanished",
         }
     }
 }

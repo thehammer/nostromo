@@ -1259,8 +1259,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // answers (Q2m: LocalOnly, dropped too), then the three manual-state
         // frames between a primary and a personal satellite (Q2b:
         // `perri_hidden_sync`, `perri_hidden_write_result`,
-        // `perri_hidden_history_resp`: SatelliteControl, never published)
-        163,
+        // `perri_hidden_history_resp`: SatelliteControl, never published),
+        // then `env_tunnel_unsanctioned` (G2w: the tunnel watcher's notice,
+        // LocalOnly, dropped too)
+        164,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );

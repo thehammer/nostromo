@@ -68,6 +68,11 @@ impl PeerBook {
         self.pids().get(&pid).cloned()
     }
 
+    /// Is a `claude` with this focus tag running now?
+    pub fn has_tag(&self, tag: &str) -> bool {
+        self.pids().values().any(|t| t == tag)
+    }
+
     pub fn observing(&self) -> bool {
         self.inner.observing.load(Ordering::Relaxed)
     }
@@ -153,6 +158,16 @@ fn message_len(value: &Value) -> usize {
         .get("attachment")
         .and_then(|a| a.get("prompt"))
         .map_or(0, text_len)
+}
+
+impl crate::env_access::watcher::AgentSessions for PeerBook {
+    fn tag_of_pid(&self, pid: u32) -> Option<String> {
+        self.tag_of(pid)
+    }
+
+    fn is_live_tag(&self, tag: &str) -> bool {
+        self.has_tag(tag)
+    }
 }
 
 #[cfg(test)]
