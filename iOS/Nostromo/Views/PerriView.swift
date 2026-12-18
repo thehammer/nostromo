@@ -168,7 +168,7 @@ struct PerriView: View {
                         Spacer()
                         Button("Dismiss") { self.notice = nil }.font(.callout)
                     }
-                    .accessibilityElement(children: .combine)
+                    .accessibilityElement(children: .contain)
                 }
             }
 

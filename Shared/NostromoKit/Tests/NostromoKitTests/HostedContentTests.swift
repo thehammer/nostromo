@@ -487,7 +487,7 @@ final class HostedContentTests: XCTestCase {
 
     // MARK: - Perri: read-only, and the header line
 
-    func testASectionWhoseStoreIsOffOrUnknownIsReadOnlyAndAHomeOrReplicaOneIsNot() throws {
+    func testASatelliteSectionIsWritableOnlyWhenItsStoreIsReplica() throws {
         func section(_ curation: PerriQueueCuration?) throws -> PerriHostSection {
             let state = HostedPerriState(queue: [item("acme/web", 1, group: .needsYou)], curation: curation)
             return try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
@@ -496,7 +496,16 @@ final class HostedContentTests: XCTestCase {
         XCTAssertTrue(try section(curation(store: .off)).isReadOnly, "a work Mac shows the queue and changes nothing")
         XCTAssertTrue(try section(nil).isReadOnly, "a frame that says nothing about its store is not written to")
         XCTAssertFalse(try section(curation(store: .replica)).isReadOnly)
-        XCTAssertFalse(try section(curation(store: .home)).isReadOnly)
+        XCTAssertTrue(try section(curation(store: .home)).isReadOnly, "a satellite that keeps its own states is not written to from here")
+    }
+
+    func testASatelliteWithAMissingOrUnknownStoreIsReadOnly() throws {
+        for json in [#"{"revision":1,"counts":{}}"#, #"{"revision":1,"counts":{},"store":"mystery"}"#] {
+            let decoded = try JSONDecoder().decode(PerriQueueCuration.self, from: Data(json.utf8))
+            let state = HostedPerriState(queue: [item("acme/web", 1, group: .needsYou)], curation: decoded)
+            let section = try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
+            XCTAssertTrue(section.isReadOnly, json)
+        }
     }
 
     func testTheHeaderLineComesFromTheHostsOwnCountsWhenItSentThem() throws {

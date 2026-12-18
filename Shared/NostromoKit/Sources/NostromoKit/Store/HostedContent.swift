@@ -176,9 +176,10 @@ public struct PerriHostSection: Identifiable, Equatable {
     public var id: String { host.id }
     public var isLastKnown: Bool { !host.connected }
 
-    /// A work Mac's queue (pseudonymous repositories, its hidden states not shared), or one that says
-    /// nothing about its store: shown, never written to.
-    public var isReadOnly: Bool { (curation?.store ?? .off) == .off }
+    /// Writes are signed for the primary, so a satellite's row takes one only when the primary keeps that
+    /// satellite's states (`replica`). A work Mac (`off`), a satellite that keeps its own states (`home`) and
+    /// one that says nothing or something unknown about its store are shown, never written to.
+    public var isReadOnly: Bool { curation?.store != .replica }
 
     /// The rows in their blocks, in the fixed order; a block with no rows is left out.
     public var groups: [PerriHostGroup] {
