@@ -46,6 +46,7 @@ final class QueryListOrderingTests: XCTestCase {
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         let socketErrno = errno
+        SocketSafety.disableSigPipe(fd)
         listenFd = fd                       // assign before throwing so tearDown closes it
         guard fd >= 0 else { throw SetUpFailure(description: "socket failed, errno \(socketErrno)") }
 
@@ -75,6 +76,7 @@ final class QueryListOrderingTests: XCTestCase {
             guard let self else { return }
             let conn = Darwin.accept(listening, nil, nil)
             if conn >= 0 {
+                SocketSafety.disableSigPipe(conn)
                 // A client that never writes must fail a test, not hang the suite.
                 var timeout = timeval(tv_sec: 10, tv_usec: 0)
                 setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))

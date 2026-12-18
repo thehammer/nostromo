@@ -3183,6 +3183,48 @@ async fn a_change_between_two_requests(kind: &str, withhold: impl Fn(&Satellite,
         kobe.tags_of(&rest),
         "only {kind} left"
     );
+    // A satellite's published frames (its registry among them) leave paced, 40
+    // a second, and its routed replies are not paced, so a registry it filtered
+    // before the change can reach the phone after the second reply: sent before
+    // the change, read after it. The change makes the satellite publish its
+    // registry again. The first registry of kobe's that lists the rest and no
+    // longer names the session was filtered after the change, and every frame
+    // published before it has arrived by then (one queue, in order): from that
+    // frame on, nothing may name the session. Before it, a routed reply may not
+    // either, and nothing may name a kind that is never shared.
+    let rest_tags = kobe.tags_of(&rest);
+    let is_settled = |v: &Value| {
+        v["type"] == "focus_registry_updated"
+            && v["host"] == "kobe"
+            && !names_tag(v, &target.tag)
+            && rest_tags.iter().all(|t| names_tag(v, t))
+    };
+    phone
+        .next_matching("kobe's registry published after the change", |m| {
+            is_settled(&serde_json::to_value(m).unwrap())
+        })
+        .await;
+    let settled = from
+        + raw_json(&phone.raw[from..])
+            .iter()
+            .position(is_settled)
+            .expect("the registry just read is in the raw record");
+    assert_frames_clean(
+        &phone.raw[from..settled],
+        &kobe.secrets_of(&Satellite::NEVER),
+    );
+    let replies: Vec<String> = phone.raw[from..settled]
+        .iter()
+        .filter(|f| {
+            let v: Value = serde_json::from_str(f).unwrap();
+            matches!(
+                v["type"].as_str(),
+                Some("session_list_resp" | "focus_list_resp")
+            )
+        })
+        .cloned()
+        .collect();
+    assert_frames_clean(&replies, &[target.marker.clone(), target.tag.clone()]);
     // Everything the phone is sent afterwards, a focus list and a ping later.
     phone
         .send(&ClientMsg::FocusList {
@@ -3196,7 +3238,7 @@ async fn a_change_between_two_requests(kind: &str, withhold: impl Fn(&Satellite,
         .await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     phone.sync().await;
-    let after: Vec<String> = phone.raw[from..].to_vec();
+    let after: Vec<String> = phone.raw[settled..].to_vec();
     assert_frames_clean(&after, &[target.marker.clone(), target.tag.clone()]);
 }
 

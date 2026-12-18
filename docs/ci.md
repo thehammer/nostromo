@@ -294,6 +294,59 @@ reasons). If attempt 2 fails the same way with no test failure it is still capac
 more at most (`gh run rerun <id> --failed`), and if that fails too, report it instead of spending more
 macOS runners.
 
+### Known flakes in `Rust tests`
+
+`Rust tests` has no retries (`.config/nextest.toml`), and that stays: a retried pass hides the race.
+When a test passes on a re-run, find the race. Panics at `tests/support/ws_rig.rs` (`timed out
+waiting for …` in `Conn::pull`) come from the 5 s per-frame `READ_TIMEOUT`. The wait is usually for
+a frame that was never going to come, not for a slow one. Read the `unread so far` list first.
+
+**The 2026-12-17 cluster (fixed).** Three races, all in the tests, none in the daemon. Measured in
+the RWX sandbox (4 vCPU, like the runner), with the binaries looped while the whole suite ran
+alongside as load:
+
+- `act_images::switching_device_messages_off_or_ending_the_session_deletes_a_queued_picture`:
+  `Refused(FocusClosed)` where `Queued` was expected. The cause was the rig's `App::set_gate`, copied
+  in `act_world.rs`, `act_images_world.rs` and `act_questions.rs`. The daemon re-sends the operator app
+  the current gates on every switch, as they stood *before* the switch. The helper left that frame
+  unread, and the next `set_gate(true)` matched it at once and returned before the satellite had
+  reopened. The device message sent next raced the reopen. The helpers now drop old gate frames
+  before switching. Under load (12 nextest threads plus 4 busy loops) this failed in 4 of 6
+  iterations before the fix and 0 of 15 after.
+  `act_images::the_rigs_switch_returns_only_once_the_satellite_has_switched` is the guard. It fails
+  every time against the old helper.
+- `approval_cards_privacy` (any test that runs `scenario`): `timed out waiting for an approval card`,
+  with only two `ApprovalPending` frames unread. (Their `devices_may_answer: false` means nothing:
+  every device copy has its push facts stripped.) The cause was the test's `attach()`. It sent
+  `FocusList` and `SessionAttach` back to back, but the primary routes an attach only for a focus
+  the host has already published to it. It learns that from the host's published registry and from
+  the `FocusList` answer. When the attach got there first, the primary refused it (`stays_on_host`). `phone_record()` swallowed the
+  refusal, so the phone had no attach, no transcript and no card. Sending the attach first
+  reproduces the CI failure exactly (fails at ~6 s with the same unread list). `attach()` now waits
+  for the list's answer, and `scenario` checks that every paired device's attach took, so a refused
+  attach can't pass the "was sent no canary" tests by default.
+- `session_sharing_privacy::a_session_kept_on_the_mac_between_two_requests…` and
+  `…_marked_restricted_between_two_requests…`: a `focus_registry_updated` that still named the kept
+  session reached the phone after the keep. This is privacy-shaped, and it is not a leak. A
+  satellite's published frames leave in order but paced, 40 a second (`PUBLISH_SPACING`), and its
+  routed replies are not paced. So a registry filtered *before* the keep can reach the phone after
+  the second reply. With the pacing slowed to 300 ms, the frames that named the session were all
+  filtered before the keep started, and the one filtered after it listed the session under an opaque
+  id. Load turned this up 1 time in 25 iterations. The test counted every frame read after the keep
+  as sent after it. It now starts its "after" window at the satellite's first registry that no
+  longer names the session but still lists the rest (filtered after the keep: every frame
+  published before it has arrived by then). Before that frame, routed replies are still held to the
+  rule, and no frame may name a kind that is never shared. Two mutations prove it still catches a
+  leak: with a daemon that replays the registry as it was filtered before the keep, it fails 6 of 6
+  runs, and with the old window and slowed pacing it fails every run.
+
+Neither a longer `READ_TIMEOUT` nor a nextest `test-group` would have fixed any of these: each wait
+was for a frame that was never sent, or the frame was in the window by design. The guards are the
+self-test above, the attach check in `scenario` and the publish barrier in
+`a_change_between_two_requests`. When writing a test against the rig, wait for the frame that
+proves the step happened (the reply to *this* request, the snapshot of *this* attach, a frame
+published after the change), never for one that only looks like it.
+
 ### The Swift jobs
 
 - **Three gates.** `mac` gates the shards and the `Swift tests (Mac app)` aggregate, `kit` gates NostromoKit,

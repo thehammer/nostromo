@@ -377,6 +377,7 @@ extension MotherBrokerClientTests {
     fileprivate func qbListen(at path: String) -> Int32? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
+        SocketSafety.disableSigPipe(fd)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = path.utf8CString
