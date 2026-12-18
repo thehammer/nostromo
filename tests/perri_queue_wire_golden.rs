@@ -20,9 +20,7 @@ use nostromo::data::perri_curation::{
 };
 use nostromo::data::perri_queue::{CiState, HiddenFacts, PrQueueItem, PrQueueSnapshot};
 use nostromo::ipc::perri_state::build_perri_state;
-use nostromo::ipc::protocol::{
-    ClientMsg, PaneContentWire, PerriQueueVerb, PrListItem, ServerMsg,
-};
+use nostromo::ipc::protocol::{ClientMsg, PaneContentWire, PerriQueueVerb, PrListItem, ServerMsg};
 
 const FRAME: &str = "frame-perri-state-curated.json";
 const PANE_FRAME: &str = "frame-perri-pane-pr-list.json";
@@ -892,7 +890,10 @@ fn the_pane_pr_list_carries_the_manual_state_and_matches_its_golden() {
     let have = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!("{PANE_FRAME} is missing ({e}); generate it with UPDATE_GOLDEN=1 cargo test --test perri_queue_wire_golden")
     });
-    assert_eq!(have, want, "{PANE_FRAME} no longer matches what the daemon serialises");
+    assert_eq!(
+        have, want,
+        "{PANE_FRAME} no longer matches what the daemon serialises"
+    );
     let msg: ServerMsg = serde_json::from_str(&have).unwrap();
     let ServerMsg::PaneContent {
         content: PaneContentWire::PrList { items, .. },
@@ -904,7 +905,10 @@ fn the_pane_pr_list_carries_the_manual_state_and_matches_its_golden() {
     assert_eq!(items[0].state, None, "a Needs you row has no manual state");
     assert_eq!(items[1].state, Some(ManualState::Deferred));
     assert_eq!(items[2].state, Some(ManualState::Held));
-    assert!(!have.contains("\"state\": null"), "an absent state is omitted");
+    assert!(
+        !have.contains("\"state\": null"),
+        "an absent state is omitted"
+    );
 }
 
 #[test]

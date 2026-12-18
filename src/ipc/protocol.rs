@@ -12,8 +12,8 @@ use crate::{
     agent_bus::ActivityEvent,
     data::{
         perri_curation::{
-            AlsoReviewed, Ecosystem, ManualState, MyVerdict, QueueCuration, QueueGroup, QueueReason,
-            Resurface, SetBy, UpdateType,
+            AlsoReviewed, Ecosystem, ManualState, MyVerdict, QueueCuration, QueueGroup,
+            QueueReason, Resurface, SetBy, UpdateType,
         },
         perri_pr::PrSnapshot,
         perri_queue::{CiState, PrQueueItem},
