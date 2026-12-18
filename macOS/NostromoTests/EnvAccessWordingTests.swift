@@ -980,7 +980,15 @@ final class EnvAccessSheetFitnessTests: XCTestCase {
             .joined(separator: "\n")
     }
 
-    private func sheet() throws -> String { try app("UI/EnvAccess/TunnelConfirmPresenter.swift") }
+    /// The presenter and the sheet it builds (two files: the sheet also compiles into the test target).
+    private func sheet() throws -> String {
+        try app("UI/EnvAccess/TunnelConfirmPresenter.swift") + "\n" + app("UI/EnvAccess/EnvTunnelConfirmSheet.swift")
+    }
+
+    /// The policy sheet's window and its SwiftUI view.
+    private func policySheet() throws -> String {
+        try app("UI/EnvAccess/EnvPolicySheet.swift") + "\n" + app("UI/EnvAccess/EnvPolicyView.swift")
+    }
 
     private func body(of function: String, in code: String) throws -> String {
         let start = try XCTUnwrap(code.range(of: function), "\(function) not found")
@@ -1091,12 +1099,12 @@ final class EnvAccessSheetFitnessTests: XCTestCase {
             let code = try String(contentsOf: url, encoding: .utf8)
             if code.contains("approve: true") || code.contains(".open(requestId:") { urls.append(url.lastPathComponent) }
         }
-        XCTAssertEqual(Set(urls), ["EnvAccessStore.swift", "TunnelConfirmPresenter.swift"],
+        XCTAssertEqual(Set(urls), ["EnvAccessStore.swift", "EnvTunnelConfirmSheet.swift"],
                        "only the store sends an approval, and only the confirm sheet asks it to")
     }
 
     func testLoadNeedsAHumanGestureAndActsOnTheDrawnPreview() throws {
-        let code = try app("UI/EnvAccess/EnvPolicySheet.swift")
+        let code = try policySheet()
         let load = try XCTUnwrap(code.range(of: #"Button("Load") {"#))
         let tail = String(code[load.upperBound...].prefix(300))
         let gestureAt = try XCTUnwrap(tail.range(of: "gesture()")?.lowerBound, tail)
@@ -1112,7 +1120,7 @@ final class EnvAccessSheetFitnessTests: XCTestCase {
     /// Backstop for `EnvPolicySheetLayoutTests` (which measures the buttons): the preview list scrolls and
     /// Load and Keep Current are not inside what scrolls.
     func testThePreviewListScrollsAndLoadAndKeepCurrentAreOutsideIt() throws {
-        let code = try app("UI/EnvAccess/EnvPolicySheet.swift")
+        let code = try policySheet()
         let start = try XCTUnwrap(code.range(of: "ScrollView {"), "the policy sheet scrolls its lists")
         var depth = 1
         var end = start.upperBound

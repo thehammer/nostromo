@@ -1143,6 +1143,10 @@
 		EA000000000000000000A004 /* EnvPolicySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F004 /* EnvPolicySheet.swift */; };
 		EA000000000000000000T001 /* EnvAccessWire.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F001 /* EnvAccessWire.swift */; };
 		EA000000000000000000T002 /* EnvAccessStore.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F002 /* EnvAccessStore.swift */; };
+		EA000000000000000000A008 /* EnvTunnelConfirmSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */; };
+		EA000000000000000000A009 /* EnvPolicyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F009 /* EnvPolicyView.swift */; };
+		EA000000000000000000T008 /* EnvTunnelConfirmSheet.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */; };
+		EA000000000000000000T009 /* EnvPolicyView.swift in TestSources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F009 /* EnvPolicyView.swift */; };
 		EA000000000000000000T005 /* EnvAccessWireTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F005 /* EnvAccessWireTests.swift */; };
 		EA000000000000000000T006 /* EnvAccessWordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F006 /* EnvAccessWordingTests.swift */; };
 		EA000000000000000000T007 /* EnvAccessSheetLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */; };
@@ -1939,6 +1943,8 @@
 		EA000000000000000000F002 /* EnvAccessStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessStore.swift; sourceTree = "<group>"; };
 		EA000000000000000000F003 /* TunnelConfirmPresenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelConfirmPresenter.swift; sourceTree = "<group>"; };
 		EA000000000000000000F004 /* EnvPolicySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvPolicySheet.swift; sourceTree = "<group>"; };
+		EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvTunnelConfirmSheet.swift; sourceTree = "<group>"; };
+		EA000000000000000000F009 /* EnvPolicyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvPolicyView.swift; sourceTree = "<group>"; };
 		EA000000000000000000F005 /* EnvAccessWireTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWireTests.swift; sourceTree = "<group>"; };
 		EA000000000000000000F006 /* EnvAccessWordingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessWordingTests.swift; sourceTree = "<group>"; };
 		EA000000000000000000F007 /* EnvAccessSheetLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvAccessSheetLayoutTests.swift; sourceTree = "<group>"; };
@@ -2943,6 +2949,8 @@
 			children = (
 				EA000000000000000000F003 /* TunnelConfirmPresenter.swift */,
 				EA000000000000000000F004 /* EnvPolicySheet.swift */,
+				EA000000000000000000F008 /* EnvTunnelConfirmSheet.swift */,
+				EA000000000000000000F009 /* EnvPolicyView.swift */,
 			);
 			path = EnvAccess;
 			sourceTree = "<group>";
@@ -3081,6 +3089,8 @@
 				EA000000000000000000A002 /* EnvAccessStore.swift in Sources */,
 				EA000000000000000000A003 /* TunnelConfirmPresenter.swift in Sources */,
 				EA000000000000000000A004 /* EnvPolicySheet.swift in Sources */,
+				EA000000000000000000A008 /* EnvTunnelConfirmSheet.swift in Sources */,
+				EA000000000000000000A009 /* EnvPolicyView.swift in Sources */,
 				TP000000000000000000A014 /* ToastAction.swift in Sources */,
 				TP000000000000000000A015 /* TerminalChromeModel.swift in Sources */,
 				TP000000000000000000A016 /* IdleCountdownModel.swift in Sources */,
@@ -3432,6 +3442,8 @@
 				TP000000000000000000T013 /* RemoteShellStore.swift in TestSources */,
 				EA000000000000000000T001 /* EnvAccessWire.swift in TestSources */,
 				EA000000000000000000T002 /* EnvAccessStore.swift in TestSources */,
+				EA000000000000000000T008 /* EnvTunnelConfirmSheet.swift in TestSources */,
+				EA000000000000000000T009 /* EnvPolicyView.swift in TestSources */,
 				TP000000000000000000T014 /* ToastAction.swift in TestSources */,
 				TP000000000000000000T015 /* TerminalChromeModel.swift in TestSources */,
 				TP000000000000000000T016 /* IdleCountdownModel.swift in TestSources */,
