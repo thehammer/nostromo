@@ -217,8 +217,11 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
     }
 }
 
-/// What the app switcher photographs while the app is not active: the app's name and nothing from
-/// a focus (no title, no conversation, no pane).
+/// An overlay over this screen's own content while the app is not active (so the app switcher's
+/// snapshot shows the app's name instead of the conversation or a pane). It covers this view only:
+/// not the navigation bar title (the focus's label) and not a presented sheet (the activity sheet,
+/// the card's full-screen reader). It is also up whenever the scene is inactive for any reason
+/// (the Face ID prompt, Control Center, Notification Center).
 private struct FocusSnapshotCover: View {
     var body: some View {
         ZStack {
@@ -251,11 +254,12 @@ struct DynamicFocusView: View {
         let layout = store.focusLayouts[tag] ?? FocusLayoutModel.initial
         let region = store.focusRegionStates[tag] ?? FocusRegionState()
         let pr = store.focusPR(host: nil, tag: tag)
+        ObservesHeld(transcript: store.transcriptStore(for: tag)) { held in
         FocusScreenFrame(
             label: label,
             layout: layout,
             region: region,
-            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber),
+            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: held),
             showActivitySheet: $showActivitySheet,
             activityModel: activityModel,
             onSelect: { regionPath, paneId in
@@ -274,6 +278,7 @@ struct DynamicFocusView: View {
                     }
             }
         )
+        }
         // The paired machine's own content, as the Queue tab reports it (never per tab).
         .reportsScreen(.list(hosts: [], includesPrimary: true))
         .onDisappear { seen.stop() }
@@ -343,6 +348,15 @@ struct DynamicFocusView: View {
             onEndVisible: { seen.endOnScreen = $0 }
         )
     }
+}
+
+/// Re-renders its content when the focus's held state changes: the screen's own body does not
+/// observe the transcript store, and the PR line must go while the focus is held.
+private struct ObservesHeld<Content: View>: View {
+    @ObservedObject var transcript: TranscriptStore
+    @ViewBuilder let content: (_ held: Bool) -> Content
+
+    var body: some View { content(transcript.held != nil) }
 }
 
 /// The paired machine's header: the same look as another Mac's chat header. The host, the status,

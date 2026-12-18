@@ -42,6 +42,7 @@ FOCUS_VIEW = os.path.join(VIEWS, "DynamicFocusView.swift")
 FOCUS_LIST = os.path.join(VIEWS, "FocusListView.swift")
 QUEUE_LIST = os.path.join(VIEWS, "MergedQueueList.swift")
 TAB_PLAN = os.path.join(KIT, "Layout", "TabPlan.swift")
+RULES = os.path.join(KIT, "UI", "FocusScreenRules.swift")
 
 
 def _read(path):
@@ -225,11 +226,42 @@ def _app_files():
     return out
 
 
+def routing_violations(list_source):
+    """11. A tapped row names its Mac: host is nil ONLY for the primary (the paired machine), so another
+    Mac's row never opens the paired machine's screen."""
+    code = code_of(list_source)
+    found = re.findall(r"FocusScreenSelection\(\s*host:\s*([^,]*?),", code)
+    expected = "section.host.isPrimary ? nil : section.host.name"
+    if len(found) != 1:
+        return ["expected exactly one FocusScreenSelection( built in the list, found %d" % len(found)]
+    if normalise(found[0]) != expected:
+        return ["the selection's host is not `%s`: %s" % (expected, found[0])]
+    return []
+
+
+def chat_shown_tree_violations(rules_source):
+    """12. `FocusChatShown.isShown` walks the region TREE (every tab entry, nested groups included); it is
+    never computed from the flat `plan.regions` list, which counts only single-pane tabs."""
+    code = code_of(rules_source)
+    start = code.find("enum FocusChatShown")
+    if start < 0:
+        return ["FocusChatShown is missing"]
+    end = balanced(code, code.index("{", start))
+    body = code[start:end]
+    out = []
+    if re.search(r"\.regions\b(?!\()", body.replace("case .regions", "")):
+        out.append("FocusChatShown reads the flat region list")
+    if "RegionNode" not in body or ".tabbed" not in body:
+        out.append("FocusChatShown does not walk the region tree")
+    return out
+
+
 CHAT = _read(CHAT_VIEW)
 FOCUS = _read(FOCUS_VIEW)
 LIST = _read(FOCUS_LIST)
 QUEUE = _read(QUEUE_LIST)
 PLAN = _read(TAB_PLAN)
+RULES_SRC = _read(RULES)
 
 
 class RealTreeTests(unittest.TestCase):
@@ -266,6 +298,12 @@ class RealTreeTests(unittest.TestCase):
 
     def test_a_routed_focus_never_reads_the_primarys_layouts(self):
         self.assertEqual(routed_layout_violations(CHAT), [])
+
+    def test_another_macs_row_never_opens_the_paired_machines_screen(self):
+        self.assertEqual(routing_violations(LIST), [])
+
+    def test_chat_shown_walks_the_region_tree(self):
+        self.assertEqual(chat_shown_tree_violations(RULES_SRC), [])
 
 
 # --------------------------------------------------------------------------
@@ -383,6 +421,18 @@ class BiteTests(unittest.TestCase):
     def test_routed_focus_bites_when_it_reads_the_primarys_layouts(self):
         self.assertTrue(routed_layout_violations(_mutate(CHAT, "            layout: nil,", "            layout: store.focusLayouts[tag],")))
         self.assertTrue(routed_layout_violations(CHAT + "\nlet r = store.focusRegionStates[tag]\n"))
+
+    # 11
+    def test_routing_bites_when_the_host_is_always_nil(self):
+        self.assertTrue(routing_violations(_mutate(LIST, "FocusScreenSelection(host: section.host.isPrimary ? nil : section.host.name,", "FocusScreenSelection(host: nil,")))
+        self.assertTrue(routing_violations(_mutate(LIST, "FocusScreenSelection(host: section.host.isPrimary ? nil : section.host.name", "FocusScreenSelection(host: section.host.isPrimary ? section.host.name : nil")))
+
+    # 12
+    def test_chat_shown_bites_when_computed_from_the_flat_list(self):
+        flat = _mutate(RULES_SRC, "guard replCount(in: root) == 1 else { return false }",
+                       "return plan.regions.contains { $0.paneIds.contains(chatPaneId) }\n            guard replCount(in: root) == 1 else { return false }")
+        self.assertTrue(chat_shown_tree_violations(flat))
+        self.assertTrue(chat_shown_tree_violations(_mutate(RULES_SRC, ".tabbed", ".other", count=99)))
 
     def test_comments_naming_the_forbidden_things_are_not_violations(self):
         self.assertEqual(routed_layout_violations(CHAT + "\n// never focusLayouts\n"), [])

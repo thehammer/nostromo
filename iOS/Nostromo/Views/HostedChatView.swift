@@ -124,7 +124,7 @@ private struct HostedChatContent: View {
             label: label,
             layout: nil,
             region: FocusRegionState(),
-            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber),
+            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: isStaysOnHost),
             showActivitySheet: .constant(false),
             activityModel: ActivityStreamModel(),
             onSelect: { _, _ in },

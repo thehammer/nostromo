@@ -35,22 +35,52 @@ public enum FocusEntry: Equatable {
 }
 
 /// Whether the Chat tab is what he sees. No panes: yes. Compact strip: the compact region's frontmost
-/// is "repl". Regions: a region holding "repl" has "repl" frontmost. "repl" absent from every region:
-/// no (fail closed).
+/// is "repl". Regions: walked the way Hudson's `RegionContainer` draws them: "repl" is shown only if
+/// EVERY tab group on the path from the root to it has the tab that holds it in front (a tab entry may
+/// hold a nested split or tab group; hidden tabs stay alive at opacity 0, so only the selection says
+/// which one is in front). Anything the walk cannot resolve (no "repl", "repl" more than once, a tab
+/// group with no tabs or with two tabs of one id) is "not shown" (fail closed). A recorded selection
+/// that names no tab is resolved exactly as the drawing resolves it (the first tab), through the same
+/// `FocusRegionState.frontmostPane` call.
 public enum FocusChatShown {
+    static let chatPaneId = "repl"
+
     public static func isShown(plan: LayoutPlan?, region: FocusRegionState) -> Bool {
         guard let plan else { return true }
         switch plan {
         case .singleRegion(let entries):
             if entries.count <= 1 { return true }
             return region.frontmostPane(for: FocusRegionState.compactRegion,
-                                        available: entries.map(\.paneId), fallback: "repl") == "repl"
-        case .regions:
-            return plan.regions.contains { membership in
-                membership.paneIds.contains("repl")
-                    && region.frontmostPane(for: membership.path, available: membership.paneIds,
-                                            fallback: membership.paneIds.first ?? "") == "repl"
-            }
+                                        available: entries.map(\.paneId), fallback: chatPaneId) == chatPaneId
+        case .regions(let root):
+            guard replCount(in: root) == 1 else { return false }
+            return replIsInFront(in: root, region: region)
+        }
+    }
+
+    private static func replCount(in node: RegionNode) -> Int {
+        switch node {
+        case .bare(_, let paneId): return paneId == chatPaneId ? 1 : 0
+        case .split(_, let children, _): return children.reduce(0) { $0 + replCount(in: $1) }
+        case .tabbed(_, let tabs): return tabs.reduce(0) { $0 + replCount(in: $1.content) }
+        }
+    }
+
+    /// Precondition: "repl" is under `node` exactly once.
+    private static func replIsInFront(in node: RegionNode, region: FocusRegionState) -> Bool {
+        switch node {
+        case .bare(_, let paneId):
+            return paneId == chatPaneId
+        case .split(_, let children, _):
+            guard let holder = children.first(where: { replCount(in: $0) > 0 }) else { return false }
+            return replIsInFront(in: holder, region: region)
+        case .tabbed(let path, let tabs):
+            let ids = tabs.map(\.entry.paneId)
+            guard let holder = tabs.first(where: { replCount(in: $0.content) > 0 }) else { return false }
+            let front = region.frontmostPane(for: path, available: ids, fallback: ids.first ?? "")
+            guard !front.isEmpty, holder.entry.paneId == front,
+                  ids.filter({ $0 == front }).count == 1 else { return false }
+            return replIsInFront(in: holder.content, region: region)
         }
     }
 }
@@ -65,10 +95,11 @@ public enum FocusCardArea {
     }
 }
 
-/// The PR line: text only when the focus has a PR under review (difference 9), else nil.
+/// The PR line: text only as the conversation, when the focus has a PR under review (difference 9);
+/// nil while the focus is held, refused, or stays on its Mac.
 public enum FocusPRLine {
-    public static func text(repo: String?, number: Int?) -> String? {
-        guard repo != nil, number != nil else { return nil }
+    public static func text(repo: String?, number: Int?, held: Bool) -> String? {
+        guard !held, repo != nil, number != nil else { return nil }
         return FocusPRLabel.secondary(repo: repo, number: number, fallback: nil)
     }
 }

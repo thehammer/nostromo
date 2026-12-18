@@ -113,6 +113,100 @@ final class FocusScreenRulesTests: XCTestCase {
         XCTAssertFalse(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
     }
 
+    // MARK: - FocusChatShown: nested tab groups (every tab group on the path must have the tab in front)
+
+    private func front(_ paneId: String, in path: String, _ region: inout FocusRegionState) {
+        region.select(paneId: paneId, regionPath: path, contentVersion: 0)
+    }
+
+    // (a) a region with two tabs: a nested split (its tab is named by its first leaf, "a") and "repl".
+    private var nestedTabBesideRepl: PaneTree { tabs([split([leaf("a"), leaf("b")]), leaf("repl")]) }
+
+    func testANestedTabInFrontMeansChatIsNotShownEvenThoughReplIsInTheFlatList() {
+        let p = plan(nestedTabBesideRepl, .regular)
+        var region = FocusRegionState()
+        front("a", in: RegionPath.root, &region)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region))
+        // Nothing selected: the drawing shows the first tab, the nested one.
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+    }
+
+    func testReplTabInFrontBesideANestedTabIsShown() {
+        var region = FocusRegionState()
+        front("repl", in: RegionPath.root, &region)
+        XCTAssertTrue(FocusChatShown.isShown(plan: plan(nestedTabBesideRepl, .regular), region: region))
+    }
+
+    // (b) "repl" inside a nested split under an OUTER tab ("repl" names that tab: its first leaf).
+    private var replInsideNestedSplit: PaneTree { tabs([split([leaf("repl"), leaf("x")]), leaf("y")]) }
+
+    func testReplInsideANestedSplitIsNotShownWhileTheOuterTabIsNotInFront() {
+        let p = plan(replInsideNestedSplit, .regular)
+        var region = FocusRegionState()
+        front("y", in: RegionPath.root, &region)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region))
+    }
+
+    func testReplInsideANestedSplitIsShownWhileItsOuterTabIsInFront() {
+        let p = plan(replInsideNestedSplit, .regular)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+        var region = FocusRegionState()
+        front("repl", in: RegionPath.root, &region)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: region))
+    }
+
+    // Deeper: outer tabs [ inner tabs [ split[p, q], split[repl, r] ], z ].
+    private var deeplyNested: PaneTree {
+        tabs([tabs([split([leaf("p"), leaf("q")]), split([leaf("repl"), leaf("r")])]), leaf("z")])
+    }
+
+    func testDeepNestingNeedsEveryGroupOnThePathInFront() {
+        let p = plan(deeplyNested, .regular)
+        let inner = RegionPath.tabChild(RegionPath.root, 0)
+        var region = FocusRegionState()
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region), "inner group shows its first tab")
+        front("repl", in: inner, &region)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: region), "both groups select the way to repl")
+        front("z", in: RegionPath.root, &region)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region), "the outer group is elsewhere")
+        front("p", in: RegionPath.root, &region)
+        front("q", in: inner, &region)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region), "the inner selection names no tab")
+    }
+
+    func testReplAbsentFromANestedLayoutFailsClosed() {
+        let p = plan(tabs([split([leaf("a"), leaf("b")]), leaf("c")]), .regular)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+        XCTAssertFalse(FocusChatShown.isShown(plan: plan(leaf("a"), .regular), region: FocusRegionState()))
+    }
+
+    func testReplTwiceFailsClosed() {
+        let p = plan(tabs([leaf("repl"), split([leaf("repl"), leaf("a")])]), .regular)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: FocusRegionState()))
+    }
+
+    func testASelectionNamingNoTabIsResolvedAsTheDrawingResolvesIt() {
+        var region = FocusRegionState()
+        front("ghost", in: RegionPath.root, &region)
+        // The drawing falls back to the first tab, so Chat is in front only when the first tab holds it.
+        XCTAssertTrue(FocusChatShown.isShown(plan: plan(tabs([leaf("repl"), leaf("a")]), .regular), region: region))
+        XCTAssertFalse(FocusChatShown.isShown(plan: plan(nestedTabBesideRepl, .regular), region: region))
+    }
+
+    func testASingleReplLeafAtRegularWidthAndAnEmptyStripAreShown() {
+        XCTAssertTrue(FocusChatShown.isShown(plan: plan(leaf("repl"), .regular), region: FocusRegionState()))
+        XCTAssertTrue(FocusChatShown.isShown(plan: .singleRegion([]), region: FocusRegionState()))
+    }
+
+    func testTheCompactStripStillFlattensNestedTabs() {
+        let p = plan(replInsideNestedSplit, .compact)
+        var region = FocusRegionState()
+        front("y", in: FocusRegionState.compactRegion, &region)
+        XCTAssertFalse(FocusChatShown.isShown(plan: p, region: region))
+        front("repl", in: FocusRegionState.compactRegion, &region)
+        XCTAssertTrue(FocusChatShown.isShown(plan: p, region: region))
+    }
+
     // MARK: - FocusCardArea
 
     private let areas: [CGRect] = [
@@ -158,14 +252,19 @@ final class FocusScreenRulesTests: XCTestCase {
     // MARK: - FocusPRLine
 
     func testNoNumberMeansNoPRLine() {
-        XCTAssertNil(FocusPRLine.text(repo: "Carefeed/admin-portal", number: nil))
-        XCTAssertNil(FocusPRLine.text(repo: nil, number: nil))
+        XCTAssertNil(FocusPRLine.text(repo: "Carefeed/admin-portal", number: nil, held: false))
+        XCTAssertNil(FocusPRLine.text(repo: nil, number: nil, held: false))
+        XCTAssertNil(FocusPRLine.text(repo: nil, number: nil, held: true))
     }
 
-    func testANumberGivesTheLabel() {
-        XCTAssertEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42),
+    func testANumberGivesTheLabelWhileTheConversationIsLive() {
+        XCTAssertEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42, held: false),
                        FocusPRLabel.secondary(repo: "Carefeed/admin-portal", number: 42, fallback: nil))
-        XCTAssertNotEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42), FocusPRLabel.noPR)
+        XCTAssertNotEqual(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42, held: false), FocusPRLabel.noPR)
+    }
+
+    func testAHeldOrStaysOnItsMacFocusShowsNoPRLineEvenWithAPR() {
+        XCTAssertNil(FocusPRLine.text(repo: "Carefeed/admin-portal", number: 42, held: true))
     }
 
     // MARK: - The tab words
