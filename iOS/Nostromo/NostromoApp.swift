@@ -310,6 +310,13 @@ struct ContentView: View {
         queuePath = NavigationPath([ApprovalChatTarget(host: host, tag: tag, label: label)])
     }
 
+    /// The Perri tab's badge: the pull requests in Needs you, once each however many Macs list them.
+    private var perriBadge: Int {
+        TabBadges.perri(
+            primaryQueue: store.showsPrimary(primaryName: HostNames.primary) ? store.perriQueue : nil,
+            sections: store.perriSections(primaryName: HostNames.primary))
+    }
+
     private var tabs: some View {
         TabView(selection: $selection) {
             SessionsTab()
@@ -318,15 +325,21 @@ struct ContentView: View {
 
             QueueTab(path: $queuePath)
                 .tag(Tab.queue)
-                .tabItem { Label("Queue", systemImage: "tray.full") }
+                .tabItem {
+                    Label("Queue", systemImage: "tray.full")
+                        .accessibilityLabel(TabBadges.queueLabel(count: waitingCount))
+                        .help(TabBadges.queueLabel(count: waitingCount))
+                }
                 .badge(waitingCount)
 
             PerriTab()
                 .tag(Tab.perri)
-                .tabItem { Label("Perri", systemImage: "checkmark.seal") }
-                .badge(TabBadges.perri(
-                    primaryQueue: store.showsPrimary(primaryName: HostNames.primary) ? store.perriQueue : nil,
-                    sections: store.perriSections(primaryName: HostNames.primary)))
+                .tabItem {
+                    Label("Perri", systemImage: "checkmark.seal")
+                        .accessibilityLabel(TabBadges.perriLabel(count: perriBadge))
+                        .help(TabBadges.perriLabel(count: perriBadge))
+                }
+                .badge(perriBadge)
 
             FredTab()
                 .tag(Tab.fred)

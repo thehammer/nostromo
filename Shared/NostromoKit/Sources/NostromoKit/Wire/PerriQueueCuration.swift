@@ -375,25 +375,36 @@ public enum PerriMirrorState: String, Codable, Equatable, CaseIterable {
     }
 }
 
+/// Where a Mac keeps the queue's hidden states. Mirrors `curation.store` (`home | replica | off`). A
+/// frame without the field is `home` (a daemon that has no sharing), and a word this build does not
+/// know is `home` too: it is only ever read to hide write actions, and a refused write is worded, so
+/// the safe reading of an unknown word is the one that still tells the person why.
+public enum PerriQueueStore: String, Equatable {
+    case home, replica, off
+}
+
 /// The queue's counts and a revision that moves only when the curated result does. Mirrors `QueueCuration`.
 public struct PerriQueueCuration: Decodable, Equatable {
     public let revision: Int
     public let counts: QueueCounts
     public let importNotice: PerriImportNotice?
     public let mirror: PerriMirrorState
+    /// Where this Mac's hidden states live. `off` is a work Mac: it shows the queue and changes nothing.
+    public let store: PerriQueueStore
 
     public init(
         revision: Int, counts: QueueCounts, importNotice: PerriImportNotice? = nil,
-        mirror: PerriMirrorState = .live
+        mirror: PerriMirrorState = .live, store: PerriQueueStore = .home
     ) {
         self.revision = revision
         self.counts = counts
         self.importNotice = importNotice
         self.mirror = mirror
+        self.store = store
     }
 
     enum CodingKeys: String, CodingKey {
-        case revision, counts, mirror
+        case revision, counts, mirror, store
         case importNotice = "import_notice"
     }
 
@@ -403,6 +414,7 @@ public struct PerriQueueCuration: Decodable, Equatable {
         counts       = (try? c.decode(QueueCounts.self, forKey: .counts)) ?? QueueCounts()
         importNotice = try? c.decode(PerriImportNotice.self, forKey: .importNotice)
         mirror       = (try? c.decode(PerriMirrorState.self, forKey: .mirror)) ?? .live
+        store        = (try? c.decode(String.self, forKey: .store)).flatMap(PerriQueueStore.init(rawValue:)) ?? .home
     }
 }
 

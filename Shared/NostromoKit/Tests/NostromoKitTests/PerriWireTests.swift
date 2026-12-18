@@ -112,7 +112,7 @@ final class PerriWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .perriState(let tag, let queue, let current) = msg else {
+        guard case .perriState(let tag, let queue, let current, _, _) = msg else {
             XCTFail("Expected .perriState, got \(msg)")
             return
         }
@@ -161,7 +161,7 @@ final class PerriWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .perriState(let tag, let queue, let current) = msg else {
+        guard case .perriState(let tag, let queue, let current, _, _) = msg else {
             XCTFail("Expected .perriState, got \(msg)")
             return
         }
@@ -270,7 +270,7 @@ final class PerriWireTests: XCTestCase {
         """.data(using: .utf8)!
 
         let msg = ServerMsg.decode(from: json)
-        guard case .perriState(let tag, let queue, let current) = msg else {
+        guard case .perriState(let tag, let queue, let current, _, _) = msg else {
             XCTFail("Expected .perriState, got \(msg)")
             return
         }

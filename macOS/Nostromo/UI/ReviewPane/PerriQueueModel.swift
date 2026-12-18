@@ -8,51 +8,9 @@ import NostromoKit
 //
 // Pure: no view, no clock and no zone of its own (callers pass `now` and the zone).
 
-// MARK: - Sections
+// MARK: - Blocks
 
-/// One block of the pane, in the order the pane draws them. Deferred and ignored share one block.
-enum PerriQueueSection: String, CaseIterable, Equatable {
-    case needsYou, bumpsReady, awaitingAuthor, held, parked, checks
-
-    /// The sections in the order the pane draws them.
-    static let order: [PerriQueueSection] = [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks]
-
-    /// The section a row goes in. A row with no group (an older daemon) or one this build does not
-    /// know needs the operator: it is shown, never put in a collapsed block. The daemon does the same.
-    static func of(_ group: QueueGroup?) -> PerriQueueSection {
-        switch group {
-        case .bumpsReady?:                return .bumpsReady
-        case .awaitingAuthor?:            return .awaitingAuthor
-        case .held?:                      return .held
-        case .deferred?, .ignored?:       return .parked
-        case .ciNotReady?:                return .checks
-        case .needsYou?, .unknown?, nil:  return .needsYou
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .needsYou:       return PerriQueueWording.groupTitle(.needsYou)
-        case .bumpsReady:     return PerriQueueWording.groupTitle(.bumpsReady)
-        case .awaitingAuthor: return PerriQueueWording.groupTitle(.awaitingAuthor)
-        case .held:           return PerriQueueWording.groupTitle(.held)
-        case .parked:         return PerriQueueWording.groupTitle(.deferred)
-        case .checks:         return PerriQueueWording.groupTitle(.ciNotReady)
-        }
-    }
-
-    /// Needs you is the list the operator works; every other block is collapsible.
-    var isCollapsible: Bool { self != .needsYou }
-
-    /// A row in this block is one the operator can still act on with Defer, Ignore or Hold.
-    var allowsParking: Bool { self == .needsYou || self == .bumpsReady }
-
-    /// A row in this block has a state the operator can lift ("Show in Needs you").
-    var allowsShowInNeedsYou: Bool { self == .awaitingAuthor || self == .held || self == .parked }
-
-    /// A hidden block's rows carry who set the state and when it comes back.
-    var isHidden: Bool { self != .needsYou && self != .bumpsReady }
-}
+// `PerriQueueSection` (the order, the block a row goes in, what each block allows) is Kit's, shared with the phone.
 
 /// One drawn block: a section and its rows.
 struct PerriQueueBlock: Identifiable, Equatable {
@@ -113,114 +71,6 @@ final class PerriGroupOpenModel: ObservableObject {
     func hasClosed(among sections: [PerriQueueSection]) -> Bool {
         sections.contains { !isOpen($0) }
     }
-}
-
-// MARK: - Row text
-
-/// What one row says, in words. Built from the daemon's facts; nothing here is a raw wire word.
-struct PerriQueueRowText: Equatable {
-    let title: String
-    let subtitle: String
-    let chip: String
-    /// "Patch · npm" on a dependabot row.
-    let bump: String?
-    /// Who parked a hidden row and when it comes back; nil on a row in Needs you or Bumps ready.
-    let hiddenLine: String?
-    /// The note a person or Perri typed, on a hidden row.
-    let note: String?
-    /// The whole row for VoiceOver.
-    let spoken: String
-    let section: PerriQueueSection
-
-    static let unknownGroupChip = "In another group"
-
-    /// The facts as the wording reads them, with the Mac's two rules: an unknown or missing group is
-    /// Needs you, and a note the daemon wrote for a rule (the chip in words) is not a typed note.
-    static func facts(_ item: PrListItemModel) -> PerriQueueRowFacts {
-        var facts = item.queueFacts
-        facts.group = PerriQueueSection.group(of: item.group)
-        if item.setBy?.kind == .rule { facts.note = "" }
-        return facts
-    }
-
-    init(_ item: PrListItemModel, now: Date, zone: TimeZone) {
-        let facts = Self.facts(item)
-        section = PerriQueueSection.of(item.group)
-        title = item.title
-        subtitle = "\(item.repo) #\(item.number) • \(item.author)"
-        chip = item.group == .unknown ? Self.unknownGroupChip : PerriQueueWording.chip(facts, now: now)
-        bump = PerriQueueWording.bump(facts)
-        if section.isHidden {
-            let line = PerriQueueWording.hiddenLine(facts, now: now, zone: zone)
-            hiddenLine = line.isEmpty ? nil : line
-            note = PerriQueueWording.note(facts)
-        } else {
-            hiddenLine = nil
-            note = nil
-        }
-        spoken = Self.spoken(item: item, facts: facts, chip: chip, bump: bump, section: section,
-                             hiddenLine: hiddenLine, note: note)
-    }
-
-    private static func spoken(
-        item: PrListItemModel, facts: PerriQueueRowFacts, chip: String, bump: String?,
-        section: PerriQueueSection, hiddenLine: String?, note: String?
-    ) -> String {
-        var first = "Pull request \(item.number), \(item.title), in \(item.repo)"
-        if !item.author.isEmpty { first += " by \(item.author)" }
-        var parts = [first, chip]
-        if let bump { parts.append(bump) }
-        switch item.ciState {
-        case .success: parts.append("checks passing")
-        case .failure: parts.append("checks failing")
-        case .pending: parts.append("checks running")
-        case .unknown: break
-        }
-        if let hiddenLine { parts.append(hiddenLine) }
-        if let note { parts.append(note) }
-        return parts.joined(separator: ". ") + "."
-    }
-}
-
-extension PerriQueueSection {
-    /// The group a row is worded as: its own, or Needs you when it has none this build knows.
-    static func group(of group: QueueGroup?) -> QueueGroup {
-        switch group {
-        case nil, .unknown?: return .needsYou
-        case let known?:     return known
-        }
-    }
-
-    /// What an empty Needs you list says.
-    static let emptyNeedsYou = "Nothing needs you"
-
-    /// "Waiting on author, 5 pull requests, collapsed" (or "expanded").
-    func spokenHeader(count: Int, open: Bool) -> String {
-        "\(title), \(count) \(count == 1 ? "pull request" : "pull requests"), \(open ? "expanded" : "collapsed")"
-    }
-}
-
-// MARK: - What a row offers
-
-enum PerriQueueActionPolicy {
-    /// The actions a row in `section` offers. With the store off (a work Mac) none that writes is
-    /// offered; History is a read and a Checks row offers only that.
-    static func actions(in section: PerriQueueSection, store: PerriQueueStore) -> [PerriQueueAction] {
-        var out: [PerriQueueAction] = []
-        if store != .off {
-            if section.allowsParking { out += [.deferPR, .ignore, .hold] }
-            if section.allowsShowInNeedsYou { out.append(.showInNeedsYou) }
-        }
-        out.append(.history)
-        return out
-    }
-
-    /// The write actions only (the hover buttons).
-    static func writes(in section: PerriQueueSection, store: PerriQueueStore) -> [PerriQueueAction] {
-        actions(in: section, store: store).filter { $0 != .history }
-    }
-
-    static let workMacFooter = "This is a work Mac: hidden states live on your main Mac."
 }
 
 // MARK: - Errors, in words
@@ -347,115 +197,19 @@ enum PerriQueueHistoryWording {
     }
 }
 
-// MARK: - The reason sheet's fields
+// MARK: - The reason sheet's frame
 
-/// What the Defer, Ignore and Hold sheet holds, and what it will send.
-struct PerriQueueActionDraft: Equatable {
-    enum Kind: Equatable { case deferPR, ignore, hold }
-
-    static let reasonLimit = 140
-    static let personLimit = 39
-    static let defaultUntilDays = 7
-    static let maxUntilDays = 30
-    static let placeholder = "A short note about the PR (no patient or customer details)"
-
-    let kind: Kind
-    private(set) var reason = ""
-    /// True once `setReason` has dropped a hidden or unusual character.
-    private(set) var reasonWasCleaned = false
-    private(set) var person = ""
-    /// Defer and Hold: whether a date is set. Defer starts with one (7 days); Hold without.
-    var hasUntil: Bool
-    var until: Date
-    /// Ignore: "Come back when the code changes".
-    var comesBackOnNewCode = true
-
-    init(kind: Kind, now: Date, calendar: Calendar) {
-        self.kind = kind
-        hasUntil = kind == .deferPR
-        until = calendar.date(byAdding: .day, value: Self.defaultUntilDays, to: now) ?? now
-    }
-
-    // MARK: Fields
-
-    /// Sets the note as the daemon reads it (`src/data/perri_curation/validate.rs`): hidden characters are
-    /// dropped (see `isHidden`), and the note is capped at 140 Unicode scalars, not graphemes.
-    mutating func setReason(_ raw: String) {
-        let kept = raw.unicodeScalars.filter { !Self.isHidden($0) }
-        if kept.count != raw.unicodeScalars.count { reasonWasCleaned = true }
-        var scalars = String.UnicodeScalarView()
-        scalars.append(contentsOf: kept.prefix(Self.reasonLimit))
-        reason = String(scalars)
-    }
-
-    /// What the daemon refuses in a note: `c.is_control() || is_hidden_char(c)`. That is every control
-    /// character (line breaks and tabs), `is_invisible` (`src/data/work/untrusted.rs`: format characters,
-    /// soft hyphen, variation selectors, the tag block, blank fillers) and the unusual spaces
-    /// (`is_unusual_space`, `src/approvals/display.rs`).
-    static func isHidden(_ s: Unicode.Scalar) -> Bool {
-        switch s.value {
-        case 0x00AD, 0x034F, 0x0600...0x0605, 0x061C, 0x06DD, 0x070F, 0x0890...0x0891, 0x08E2, 0x115F, 0x1160,
-             0x17B4...0x17B5, 0x180B...0x180F, 0x200B...0x200F, 0x2028, 0x2029, 0x202A...0x202E,
-             0x2060...0x206F, 0x2800, 0x3164, 0xFE00...0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0...0xFFFB,
-             0x110BD, 0x110CD, 0x13430...0x1343F, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A, 0xE0000...0xE0FFF:
-            return true
-        // Unusual spaces: no-break, Ogham, en/em/thin, narrow no-break, medium mathematical, ideographic.
-        case 0x00A0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000:
-            return true
-        default:
-            return s.properties.generalCategory == .control
-        }
-    }
-
-    /// Sets the person: only letters, digits and hyphens, at most 39, a leading `@` dropped.
-    mutating func setPerson(_ raw: String) {
-        let name = raw.hasPrefix("@") ? String(raw.dropFirst()) : raw
-        person = String(name.filter { Self.isPersonCharacter($0) }.prefix(Self.personLimit))
-    }
-
-    private static func isPersonCharacter(_ c: Character) -> Bool {
-        c.isASCII && (c.isLetter || c.isNumber || c == "-")
-    }
-
-    /// "23/140".
-    var counter: String { "\(reason.unicodeScalars.count)/\(Self.reasonLimit)" }
-
-    /// Shown under the note when text was cleaned up.
-    static let cleanedNotice = "Some invisible or unusual characters were removed"
-
-    /// The daemon needs a note, and 1 to 140 characters of it.
-    var canSubmit: Bool {
-        !reason.trimmingCharacters(in: .whitespaces).isEmpty && reason.unicodeScalars.count <= Self.reasonLimit
-    }
-
-    /// Tomorrow through 30 days from `now`: the daemon refuses a date that is not in the future or is
-    /// more than 30 days ahead.
-    static func untilRange(now: Date, calendar: Calendar) -> ClosedRange<Date> {
-        let start = calendar.startOfDay(for: now)
-        let tomorrow = calendar.date(byAdding: .day, value: 1, to: start) ?? now
-        let last = calendar.date(byAdding: .day, value: maxUntilDays, to: start) ?? now
-        return tomorrow...last
-    }
-
-    // MARK: The frame
-
+extension PerriQueueActionDraft {
     /// The one `perri_queue_act` this sheet sends. `until` is the picked day, in the Mac's zone.
     func request(requestId: String, repo: String, number: Int, calendar: Calendar, now: Date) -> ClientPerriQueueAct {
-        let verb: PerriQueueVerb = { switch kind { case .deferPR: return .deferPR; case .ignore: return .ignore; case .hold: return .hold } }()
-        var msg = ClientPerriQueueAct(requestId: requestId, op: verb, repo: repo, number: number,
-                                      reason: reason.trimmingCharacters(in: .whitespaces))
-        if kind == .deferPR, !person.isEmpty { msg.deferredTo = person }
-        if kind != .ignore, hasUntil {
-            let range = Self.untilRange(now: now, calendar: calendar)
-            msg.until = Self.dayString(min(max(until, range.lowerBound), range.upperBound), calendar: calendar)
-        }
-        if kind == .ignore { msg.untilHeadChanges = comesBackOnNewCode }
+        let change: PerriQueueActRequest = request(repo: repo, number: number, calendar: calendar, now: now)
+        var msg = ClientPerriQueueAct(requestId: requestId, op: change.op, repo: repo, number: number,
+                                      reason: change.reason)
+        msg.deferredTo = change.deferredTo
+        msg.until = change.until
+        msg.resurfaceOnNewHead = change.flags.resurfaceOnNewHead
+        msg.untilHeadChanges = change.flags.untilHeadChanges
         return msg
-    }
-
-    static func dayString(_ date: Date, calendar: Calendar) -> String {
-        let c = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
     }
 }
 

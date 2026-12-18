@@ -717,16 +717,17 @@ final class WebSocketClientTests: XCTestCase {
 
     // MARK: - The Act verbs (slice 4)
 
-    /// The seven verbs a paired device holding Act may send. Not network verbs: they are not in
+    /// The eight verbs a paired device holding Act may send. Not network verbs: they are not in
     /// `allowedTypes`, which stays the daemon's thirteen.
     private let actWireTypes = [
         "device_act_confirm", "device_act_send", "device_act_answer", "device_act_approve", "device_act_decide",
-        "device_act_stop", "device_act_status",
+        "device_act_perri_queue", "device_act_stop", "device_act_status",
     ]
 
-    func testTheActVerbsAreExactlyTheSevenTheDaemonHandlesForAPairedDevice() {
+    func testTheActVerbsAreExactlyTheEightTheDaemonHandlesForAPairedDevice() {
         XCTAssertEqual(OutboundPolicy.actDeviceTypes, Set(actWireTypes))
-        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 7)
+        XCTAssertEqual(OutboundPolicy.actDeviceTypes.count, 8)
+        XCTAssertTrue(OutboundPolicy.actDeviceTypes.contains("device_act_perri_queue"))
     }
 
     func testTheActVerbsAreApartFromTheNetworkVerbsAndThePushVerbs() {
@@ -770,6 +771,10 @@ final class WebSocketClientTests: XCTestCase {
         XCTAssertEqual(encodedType(client.encodeForSend(
             ClientDeviceActAnswer(host: "studio", tag: "cody-1", toolUseId: nil, turnId: "t7", blockIndex: 0,
                                   optionIndex: 0, optionLabel: "Yes", proof: proof))), "device_act_answer")
+        XCTAssertEqual(encodedType(client.encodeForSend(
+            ClientDeviceActPerriQueue(host: "studio", op: .hold, repo: "example-org/app", number: 102,
+                                      reason: "parked", deferredTo: nil, until: nil, resurfaceOnNewHead: nil,
+                                      untilHeadChanges: nil, proof: proof))), "device_act_perri_queue")
     }
 
     func testTheTransportReportsTheFeaturesOfTheWelcomeIncludingAct() async throws {

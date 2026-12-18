@@ -45,6 +45,7 @@ final class PerriQueueWireTests: XCTestCase {
         let covered: Set<String> = [
             "frame-perri-state-curated.json",
             "frame-perri-state-curated-replica.json",
+            "frame-perri-pane-pr-list.json",
             "frame-perri-queue-act.json",
             "frame-perri-queue-act-result.json",
             "frame-perri-queue-history.json",
@@ -74,7 +75,7 @@ final class PerriQueueWireTests: XCTestCase {
 
     // MARK: - Satellite replica
 
-    func test_aSatelliteReplicaFrameDecodesAsLiveAndIgnoresItsStoreWord() throws {
+    func test_aSatelliteReplicaFrameDecodesAsLiveAndSaysItsStoreIsAReplica() throws {
         let data = try fixture("frame-perri-state-curated-replica.json")
         let frame = try XCTUnwrap(PerriStateFrame.decode(from: data))
         XCTAssertEqual(frame.queue.map(\.number), [101, 102])
@@ -83,6 +84,7 @@ final class PerriQueueWireTests: XCTestCase {
         XCTAssertEqual(curation.revision, 7)
         XCTAssertEqual(curation.counts.held, 1)
         XCTAssertEqual(curation.mirror, .live, "no mirror word on the wire means live")
+        XCTAssertEqual(curation.store, .replica)
         if case .perriState = ServerMsg.decodeHosted(from: data).msg {} else {
             XCTFail("a replica frame must still be a .perriState")
         }
@@ -98,6 +100,7 @@ final class PerriQueueWireTests: XCTestCase {
             frame["curation"] = curation
             let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
             XCTAssertEqual(decoded.curation?.mirror, expected)
+            XCTAssertEqual(decoded.curation?.store, .home, "a store word this build does not know is home")
             XCTAssertEqual(decoded.queue.count, 2, "a mirror word never hides a visible row")
             XCTAssertEqual(decoded.queueHidden.count, 3)
         }
@@ -178,7 +181,7 @@ final class PerriQueueWireTests: XCTestCase {
 
     func test_theExistingPerriStateCaseStillDecodesTheCuratedFrame() throws {
         let data = try fixture("frame-perri-state-curated.json")
-        guard case .perriState(let tag, let queue, let current) = ServerMsg.decodeHosted(from: data).msg else {
+        guard case .perriState(let tag, let queue, let current, _, _) = ServerMsg.decodeHosted(from: data).msg else {
             return XCTFail("the curated frame must still be a .perriState")
         }
         XCTAssertEqual(tag, "f-00000000")
@@ -260,8 +263,12 @@ final class PerriQueueWireTests: XCTestCase {
         let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
         let facts = decoded.queue[0].queueFacts
         let now = date("2026-12-15T12:00:00Z")
-        XCTAssertEqual(PerriQueueWording.chip(facts, now: now), "Other")
-        XCTAssertEqual(PerriQueueWording.groupTitle(facts.group), "In another group")
+        XCTAssertEqual(PerriQueueWording.chip(facts, now: now), "Other", "the wording table words the unknown chip")
+        XCTAssertEqual(facts.group, .needsYou, "a group this build does not know needs the operator")
+        XCTAssertTrue(facts.groupWasUnknown)
+        let text = PerriQueueRowText(decoded.queue[0], now: now, zone: TimeZone(identifier: "America/Chicago")!)
+        XCTAssertEqual(text.chip, "In another group", "and the row says so rather than a raw word")
+        XCTAssertEqual(text.section, .needsYou)
     }
 
     // MARK: - Act and history
@@ -392,5 +399,135 @@ final class PerriQueueWireTests: XCTestCase {
         let content = try JSONDecoder().decode(PaneContentWire.self, from: Data(json.utf8))
         guard case .prList(let items) = content else { return XCTFail("expected .prList") }
         XCTAssertEqual(items.count, 1)
+    }
+
+    // MARK: - The queue's store
+
+    private func storeWord(_ word: String?, in file: String = "frame-perri-state-curated.json") throws -> PerriQueueStore? {
+        var frame = try object(try fixture(file))
+        var curation = try XCTUnwrap(frame["curation"] as? [String: Any])
+        if let word { curation["store"] = word } else { curation.removeValue(forKey: "store") }
+        frame["curation"] = curation
+        return PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame))?.curation?.store
+    }
+
+    func test_aFrameWithNoStoreWordIsHomeAndTheReplicaGoldenIsAReplica() throws {
+        XCTAssertEqual(try storeWord(nil), .home, "a daemon that has no sharing keeps its own states")
+        let curated = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated.json")))
+        XCTAssertEqual(curated.curation?.store, .home)
+        let replica = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated-replica.json")))
+        XCTAssertEqual(replica.curation?.store, .replica)
+    }
+
+    func test_theStoreWordsHomeReplicaAndOffAreReadAndAnyOtherWordIsHome() throws {
+        XCTAssertEqual(try storeWord("home"), .home)
+        XCTAssertEqual(try storeWord("replica"), .replica)
+        XCTAssertEqual(try storeWord("off"), .off)
+        XCTAssertEqual(try storeWord("quantum"), .home)
+        XCTAssertEqual(try storeWord(""), .home)
+    }
+
+    func test_aPrListsCurationCarriesTheStoreToo() throws {
+        let json = #"""
+        {"kind":"pr_list","items":[],"curation":{"revision":1,"counts":{},"store":"off"}}
+        """#
+        XCTAssertEqual(PrListPayload.decode(from: Data(json.utf8))?.curation?.store, .off)
+        let plain = #"{"kind":"pr_list","items":[],"curation":{"revision":1,"counts":{}}}"#
+        XCTAssertEqual(PrListPayload.decode(from: Data(plain.utf8))?.curation?.store, .home)
+    }
+
+    // MARK: - perri_state keeps the curated queue's parts
+
+    func test_theCuratedPerriStateCaseCarriesTheHiddenRowsAndTheCuration() throws {
+        let data = try fixture("frame-perri-state-curated.json")
+        guard case .perriState(_, let queue, _, let queueHidden, let curation) = ServerMsg.decodeHosted(from: data).msg else {
+            return XCTFail("the curated frame must be a .perriState")
+        }
+        XCTAssertEqual(queue.map(\.number), [101, 102])
+        XCTAssertEqual(queueHidden.map(\.number), [111, 121, 131])
+        XCTAssertEqual(queueHidden.map(\.group), [.awaitingAuthor, .held, .deferred])
+        XCTAssertEqual(curation?.revision, 7)
+        XCTAssertEqual(curation?.counts.needsYou, 2)
+        XCTAssertEqual(curation?.counts.awaitingAuthor, 1)
+        XCTAssertEqual(curation?.store, .home)
+    }
+
+    func test_theReplicaPerriStateCaseSaysItsStoreIsAReplica() throws {
+        let data = try fixture("frame-perri-state-curated-replica.json")
+        guard case .perriState(_, _, _, let queueHidden, let curation) = ServerMsg.decodeHosted(from: data).msg else {
+            return XCTFail("the replica frame must be a .perriState")
+        }
+        XCTAssertEqual(queueHidden.count, 3)
+        XCTAssertEqual(curation?.store, .replica)
+    }
+
+    func test_aPerriStateFromAnOlderDaemonHasNoHiddenRowsAndNoCuration() throws {
+        let json = #"""
+        {"type":"perri_state","tag":"perri","queue":[{"repo":"acme/web","number":42,"title":"feat",
+        "author":"alice","bucket":"requested","url":"https://example.com/42"}],"current":null}
+        """#
+        guard case .perriState(_, let queue, _, let queueHidden, let curation) = ServerMsg.decode(from: Data(json.utf8)) else {
+            return XCTFail("an older frame must still be a .perriState")
+        }
+        XCTAssertEqual(queue.map(\.number), [42])
+        XCTAssertEqual(queueHidden, [])
+        XCTAssertNil(curation)
+    }
+
+    func test_aMalformedHiddenListOrCurationNeverCostsTheVisibleRows() throws {
+        var frame = try object(try fixture("frame-perri-state-curated.json"))
+        frame["queue_hidden"] = "not a list"
+        frame["curation"] = "not an object"
+        guard case .perriState(_, let queue, _, let queueHidden, let curation) =
+                ServerMsg.decode(from: try JSONSerialization.data(withJSONObject: frame)) else {
+            return XCTFail("the frame must still be a .perriState")
+        }
+        XCTAssertEqual(queue.map(\.number), [101, 102])
+        XCTAssertEqual(queueHidden, [])
+        XCTAssertNil(curation)
+    }
+
+    // MARK: - The pane row's manual state
+
+    private func paneItems(_ file: String = "frame-perri-pane-pr-list.json") throws -> [PrListItemModel] {
+        let frame = try object(try fixture(file))
+        let content = try XCTUnwrap(frame["content"] as? [String: Any])
+        return try XCTUnwrap(PrListPayload.decode(from: try JSONSerialization.data(withJSONObject: content))).items
+    }
+
+    func test_thePaneGoldenRowsCarryTheirManualState() throws {
+        let items = try paneItems()
+
+        XCTAssertEqual(items.map(\.number), [101, 131, 125])
+        XCTAssertEqual(items.map(\.state), [nil, .deferred, .held])
+        XCTAssertEqual(items.map(\.group), [.needsYou, .deferred, .held])
+        XCTAssertEqual(items.map { $0.queueFacts.hiddenState }, [nil, .deferred, .held])
+    }
+
+    func test_aPaneRowFromAnOlderDaemonHasNoState() throws {
+        let json = #"""
+        {"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested","group":"held","chip":"manual_hold"}
+        """#
+        let row = try JSONDecoder().decode(PrListItemModel.self, from: Data(json.utf8))
+        XCTAssertNil(row.state)
+        XCTAssertNil(row.queueFacts.hiddenState)
+        XCTAssertEqual(row.group, .held)
+    }
+
+    func test_aStateWordThisBuildDoesNotKnowIsUnknownAndTheRowStillDecodes() throws {
+        let json = #"""
+        {"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested","group":"held","state":"frozen"}
+        """#
+        let row = try JSONDecoder().decode(PrListItemModel.self, from: Data(json.utf8))
+        XCTAssertEqual(row.state, .unknown)
+        XCTAssertEqual(row.queueFacts.hiddenState, .unknown)
+    }
+
+    func test_everyStateWordOfTheDaemonIsRead() throws {
+        for (word, expected) in [("deferred", ManualState.deferred), ("ignored", .ignored), ("held", .held),
+                                 ("shown_by_hand", .shownByHand)] {
+            let json = #"{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"requested","state":"\#(word)"}"#
+            XCTAssertEqual(try JSONDecoder().decode(PrListItemModel.self, from: Data(json.utf8)).state, expected, word)
+        }
     }
 }

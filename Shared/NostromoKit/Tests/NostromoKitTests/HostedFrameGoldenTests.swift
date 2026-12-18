@@ -42,7 +42,7 @@ final class HostedFrameGoldenTests: XCTestCase {
 
     private func perri(_ kind: String) throws -> (host: String?, tag: String, queue: [PrQueueItem], current: PrSnapshot?) {
         let frame = try hosted("perri_state", kind)
-        guard case let .perriState(tag, queue, current) = frame.msg else {
+        guard case let .perriState(tag, queue, current, _, _) = frame.msg else {
             XCTFail("perri_state.\(kind).json decoded as \(frame.msg)")
             throw FixtureProblem.wrongShape
         }
@@ -234,16 +234,16 @@ final class HostedFrameGoldenTests: XCTestCase {
         // payload comes out the same. (If decoding depended on what kind of host it was, a work
         // frame under a personal host's name would come out differently.)
         let work = try fixtureData("perri_state", "work")
-        guard case let .perriState(_, asKobe, _) = ServerMsg.decodeHosted(from: work).msg,
-              case let .perriState(_, asStudio, _) = ServerMsg.decodeHosted(from: try renamed(work, to: "studio")).msg
+        guard case let .perriState(_, asKobe, _, _, _) = ServerMsg.decodeHosted(from: work).msg,
+              case let .perriState(_, asStudio, _, _, _) = ServerMsg.decodeHosted(from: try renamed(work, to: "studio")).msg
         else { return XCTFail("perri_state did not decode") }
         XCTAssertEqual(ServerMsg.decodeHosted(from: try renamed(work, to: "studio")).host, "studio")
         XCTAssertEqual(asKobe, asStudio)
         XCTAssertEqual(asStudio.count, 3)
 
         let personal = try fixtureData("perri_state", "personal")
-        guard case let .perriState(_, asStudioAgain, _) = ServerMsg.decodeHosted(from: personal).msg,
-              case let .perriState(_, asKobeAgain, _) = ServerMsg.decodeHosted(from: try renamed(personal, to: "kobe")).msg
+        guard case let .perriState(_, asStudioAgain, _, _, _) = ServerMsg.decodeHosted(from: personal).msg,
+              case let .perriState(_, asKobeAgain, _, _, _) = ServerMsg.decodeHosted(from: try renamed(personal, to: "kobe")).msg
         else { return XCTFail("perri_state did not decode") }
         XCTAssertEqual(asStudioAgain, asKobeAgain)
         XCTAssertEqual(asKobeAgain.map(\.title), ["Add referral export", "Fix refund rounding", "Bump axios"],
@@ -310,7 +310,7 @@ final class HostedFrameGoldenTests: XCTestCase {
           {"repo":"r-a9c56c1a","number":2,"title":"","author":"","bucket":"requested","url":""}
         ]}
         """
-        guard case let .perriState(_, queue, _) = ServerMsg.decodeHosted(from: Data(json.utf8)).msg else {
+        guard case let .perriState(_, queue, _, _, _) = ServerMsg.decodeHosted(from: Data(json.utf8)).msg else {
             return XCTFail("expected perriState")
         }
         XCTAssertEqual(queue.map(\.number), [1, 2])

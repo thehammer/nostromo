@@ -279,7 +279,14 @@ def gating_violations(files):
             for m in re.finditer(r"\.swipeActions\([^)]*\) \{(.*?)\n\s*\}\n", code, re.S):
                 if "Approve" in m.group(1) and "if store.canMutate" not in m.group(1):
                     out.append("%s: an Approve swipe action is not behind `if store.canMutate`" % path)
-            if "actionsEnabled: store.canMutate" not in code:
+            if path.endswith("PerriView.swift"):
+                # The Perri tab draws its own row (the Kit's chip words); loading a PR by tap is the old
+                # Load PR action, and stays behind `canMutate` like the Approve swipe.
+                if "let canLoad = row.isPrimary && store.canMutate" not in code:
+                    out.append("%s: a row's tap-to-load is not limited to store.canMutate" % path)
+                if not re.search(r"onTapGesture \{ if canLoad \{ store\.perriLoadPr\(", code):
+                    out.append("%s: perriLoadPr is not behind canLoad" % path)
+            elif "actionsEnabled: store.canMutate" not in code:
                 out.append("%s: PerriPRRow rows do not receive actionsEnabled: store.canMutate" % path)
         if path.endswith("NostromoApp.swift"):
             if not re.search(r"readOnlyDecisions: Bool \{ !store\.canMutate \}", code):
@@ -399,11 +406,12 @@ class ActDeviceVerbPolicyTests(unittest.TestCase):
         self.assertEqual(act_list_violations(_read(PEER_RS), _read(WS_CLIENT)), [])
         self.assertEqual(swift_act_device_types(_read(WS_CLIENT)),
                          {"device_act_confirm", "device_act_send", "device_act_answer",
-                          "device_act_approve", "device_act_decide", "device_act_stop", "device_act_status"})
+                          "device_act_approve", "device_act_decide", "device_act_perri_queue",
+                          "device_act_stop", "device_act_status"})
 
     def test_the_rust_act_list_is_found_and_converted_to_wire_names(self):
         rust = rust_act_device_verbs(_read(PEER_RS))
-        self.assertEqual(len(rust), 7, "the seven verbs must have been found")
+        self.assertEqual(len(rust), 8, "the eight verbs must have been found")
         self.assertIn("device_act_send", rust)
         self.assertIn("device_act_status", rust)
 
@@ -549,8 +557,8 @@ class MutatingControlGatingPolicyTests(unittest.TestCase):
     def test_bites_when_a_gate_is_removed(self):
         files = self._files()
         cases = (
-            ("Views/PerriView.swift", "if store.canMutate {\n                                Button {", "if true {\n                                Button {"),
-            ("Views/PerriView.swift", "actionsEnabled: store.canMutate", "actionsEnabled: true"),
+            ("Views/PerriView.swift", "if store.canMutate && approvable {", "if true && approvable {"),
+            ("Views/PerriView.swift", "let canLoad = row.isPrimary && store.canMutate", "let canLoad = row.isPrimary"),
             ("NostromoApp.swift", "{ !store.canMutate }", "{ false }"),
         )
         for path, old, new in cases:

@@ -2,8 +2,9 @@
 //
 // What the phone's Queue tab lists and what its two badges count. The Queue tab lists every row but a
 // session's (those are the Sessions tab's); its badge is the "Waiting on you" count, the number the
-// primary computed for the app icon from `push_waiting`; the Perri badge is the PRs waiting for the
-// operator's review, each counted once however many Macs list it.
+// primary computed for the app icon from `push_waiting`; the Perri badge is the PRs the daemon put in
+// **Needs you** (never a bump that is ready, a PR waiting on its author, held, deferred, ignored or with
+// checks not ready), each counted once however many Macs list it, and never a work Mac's.
 
 import XCTest
 @testable import NostromoKit
@@ -24,19 +25,36 @@ final class TabBadgesTests: XCTestCase {
         row(id, kind: .job, host: host, state: state, needsYou: state == "awaiting")
     }
 
-    private func item(_ repo: String, _ number: Int, _ bucket: String) -> PrQueueItem {
-        PrQueueItem(repo: repo, number: number, title: "t", author: "a", bucket: bucket, newActivity: false,
-                    url: "https://github.com/\(repo)/pull/\(number)", ciState: .unknown, headSha: "sha")
+    private func item(_ repo: String, _ number: Int, _ group: QueueGroup?) -> PrQueueItem {
+        PrQueueItem(repo: repo, number: number, title: "t", author: "a", bucket: "needs_review", newActivity: false,
+                    url: "https://github.com/\(repo)/pull/\(number)", ciState: .unknown, headSha: "sha", group: group)
     }
 
-    private func hostedRow(_ host: String, _ repo: String, _ number: Int, _ bucket: String) -> HostedPerriRow {
-        HostedPerriRow(id: "\(host)|\(repo)#\(number)#\(bucket)", host: host, bucket: bucket, text: "t",
-                       secondary: nil, newActivity: false, ciState: .unknown, isPseudonymous: false, url: nil)
+    private struct Satellite {
+        let name: String
+        let egress: HostEgress
+        let queue: [PrQueueItem]
+        var hidden: [PrQueueItem] = []
     }
 
-    private func section(_ host: String, _ rows: [HostedPerriRow]) -> PerriHostSection {
-        PerriHostSection(host: HostEntry(name: host, egress: .personal, isPrimary: false, connected: true),
-                         title: host, lastKnownLabel: nil, rows: rows)
+    private func personal(_ name: String, _ queue: [PrQueueItem], hidden: [PrQueueItem] = []) -> Satellite {
+        Satellite(name: name, egress: .personal, queue: queue, hidden: hidden)
+    }
+
+    private func work(_ name: String, _ queue: [PrQueueItem], hidden: [PrQueueItem] = []) -> Satellite {
+        Satellite(name: name, egress: .work, queue: queue, hidden: hidden)
+    }
+
+    /// The sections the Perri tab draws for these satellites, built the way the app builds them.
+    private func sections(_ satellites: [Satellite]) -> [PerriHostSection] {
+        var hosts = [HostEntry(name: "Sendai", egress: .personal, isPrimary: true, connected: true)]
+        var state: [String: HostedPerriState] = [:]
+        for satellite in satellites {
+            hosts.append(HostEntry(name: satellite.name, egress: satellite.egress, isPrimary: false, connected: true))
+            state[satellite.name] = HostedPerriState(queue: satellite.queue, hidden: satellite.hidden)
+        }
+        return HostedPerri.sections(hostedPerri: state, hosts: hosts, scope: .all, includePrimary: true,
+                                    now: Date(timeIntervalSince1970: 1_797_336_000))
     }
 
     // MARK: Queue tab rows
@@ -110,39 +128,87 @@ final class TabBadgesTests: XCTestCase {
 
     // MARK: Perri badge
 
-    func testRequestedAndNeedsReviewPrsOnThePrimaryBothCount() {
-        let queue = [item("acme/web", 1, "requested"), item("acme/web", 2, "needs_review")]
+    func testEveryPrTheDaemonPutInNeedsYouOnThePrimaryCounts() {
+        let queue = [item("acme/web", 1, .needsYou), item("acme/web", 2, .needsYou)]
         XCTAssertEqual(TabBadges.perri(primaryQueue: queue, sections: []), 2)
     }
 
-    func testChangesRequestedAndDependabotPrsDoNotCount() {
-        let queue = [item("acme/web", 1, "changes_req"), item("acme/web", 2, "dependabot")]
-        let sections = [section("kobe", [hostedRow("kobe", "acme/web", 3, "changes_req"),
-                                         hostedRow("kobe", "acme/web", 4, "dependabot")])]
-        XCTAssertEqual(TabBadges.perri(primaryQueue: queue, sections: sections), 0)
+    func testNoOtherGroupEverCountsOnThePrimaryOrOnASatellite() {
+        let others: [QueueGroup] = [.bumpsReady, .awaitingAuthor, .held, .deferred, .ignored, .ciNotReady]
+        let queue = others.enumerated().map { item("acme/web", $0.offset + 1, $0.element) }
+        let satellite = personal("studio", others.enumerated().map { item("acme/api", $0.offset + 1, $0.element) },
+                                 hidden: others.enumerated().map { item("acme/cli", $0.offset + 1, $0.element) })
+
+        XCTAssertEqual(TabBadges.perri(primaryQueue: queue, sections: sections([satellite])), 0)
     }
 
-    func testAPrRequestedOnTwoMacsCountsOnce() {
-        let sections = [section("kobe", [hostedRow("kobe", "acme/web", 7, "requested")]),
-                        section("tokyo", [hostedRow("tokyo", "acme/web", 7, "requested")])]
-        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections), 1)
+    func testARowWithNoGroupOrAGroupThisBuildDoesNotKnowCountsBecauseItNeedsTheOperator() {
+        let queue = [item("acme/web", 1, nil), item("acme/web", 2, .unknown)]
+        XCTAssertEqual(TabBadges.perri(primaryQueue: queue, sections: []), 2)
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections([personal("studio", queue)])), 2)
     }
 
-    func testAPrOnThePrimaryAndOnASatelliteCountsOnce() {
-        let sections = [section("kobe", [hostedRow("kobe", "acme/web", 7, "needs_review")])]
-        XCTAssertEqual(TabBadges.perri(primaryQueue: [item("acme/web", 7, "requested")], sections: sections), 1)
+    func testTheOldBucketsNoLongerDecideWhatCounts() {
+        // `requested` and `needs_review` used to count; the daemon's group is what counts now.
+        let held = PrQueueItem(repo: "acme/web", number: 1, title: "t", author: "a", bucket: "requested",
+                               newActivity: false, url: "", ciState: .unknown, headSha: "", group: .held)
+        let waiting = PrQueueItem(repo: "acme/web", number: 2, title: "t", author: "a", bucket: "needs_review",
+                                  newActivity: false, url: "", ciState: .unknown, headSha: "", group: .awaitingAuthor)
+        let dependabot = PrQueueItem(repo: "acme/web", number: 3, title: "t", author: "a", bucket: "dependabot",
+                                     newActivity: false, url: "", ciState: .unknown, headSha: "", group: .needsYou)
+
+        XCTAssertEqual(TabBadges.perri(primaryQueue: [held, waiting, dependabot], sections: []), 1)
+    }
+
+    func testAPrInNeedsYouOnTwoPersonalMacsCountsOnce() {
+        let satellites = [personal("kobe", [item("acme/web", 7, .needsYou)]),
+                          personal("tokyo", [item("acme/web", 7, .needsYou)])]
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections(satellites)), 1)
+    }
+
+    func testAPrOnThePrimaryAndOnAPersonalSatelliteCountsOnce() {
+        let satellite = personal("kobe", [item("acme/web", 7, .needsYou)])
+        XCTAssertEqual(TabBadges.perri(primaryQueue: [item("acme/web", 7, .needsYou)],
+                                       sections: sections([satellite])), 1)
     }
 
     func testDifferentPrsOnDifferentMacsAllCount() {
-        let sections = [section("kobe", [hostedRow("kobe", "acme/web", 7, "requested")]),
-                        section("tokyo", [hostedRow("tokyo", "acme/api", 7, "requested"),
-                                          hostedRow("tokyo", "acme/web", 8, "needs_review")])]
-        XCTAssertEqual(TabBadges.perri(primaryQueue: [item("acme/web", 1, "requested")], sections: sections), 4)
+        let satellites = [personal("kobe", [item("acme/web", 7, .needsYou)]),
+                          personal("tokyo", [item("acme/api", 7, .needsYou), item("acme/web", 8, .needsYou)])]
+        XCTAssertEqual(TabBadges.perri(primaryQueue: [item("acme/web", 1, .needsYou)],
+                                       sections: sections(satellites)), 4)
+    }
+
+    func testAWorkMacsRowsNeverCountButAPersonalMacsDo() {
+        let satellites = [work("kobe", [item("r-a9c56c1a", 3, .needsYou), item("acme/web", 9, .needsYou)]),
+                          personal("studio", [item("acme/web", 8, .needsYou)])]
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections(satellites)), 1)
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections([satellites[0]])), 0)
+    }
+
+    func testAPrOnAWorkMacAndAPersonalMacCountsOnceFromThePersonalOne() {
+        let satellites = [work("kobe", [item("acme/web", 9, .needsYou)]),
+                          personal("studio", [item("acme/web", 9, .needsYou)])]
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections(satellites)), 1)
     }
 
     func testANilPrimaryQueueCountsOnlyTheSections() {
-        let sections = [section("kobe", [hostedRow("kobe", "acme/web", 7, "requested")])]
-        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections), 1)
+        let satellite = personal("kobe", [item("acme/web", 7, .needsYou)])
+        XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: sections([satellite])), 1)
         XCTAssertEqual(TabBadges.perri(primaryQueue: nil, sections: []), 0)
+    }
+
+    // MARK: Spoken labels
+
+    func testThePerriTabSaysHowManyPullRequestsNeedYourReview() {
+        XCTAssertEqual(TabBadges.perriLabel(count: 2), "Perri: 2 pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 1), "Perri: 1 pull request needs your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 0), "Perri: no pull requests need your review")
+        XCTAssertEqual(TabBadges.perriLabel(count: 14), "Perri: 14 pull requests need your review")
+    }
+
+    func testTheQueueTabSaysHowManyAreWaitingOnYou() {
+        XCTAssertEqual(TabBadges.queueLabel(count: 3), "Queue: 3 waiting on you")
+        XCTAssertEqual(TabBadges.queueLabel(count: 0), "Queue: 0 waiting on you")
     }
 }

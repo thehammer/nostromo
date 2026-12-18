@@ -40,7 +40,7 @@ final class HostedContentTests: XCTestCase {
     }
 
     private func perriState(_ kind: String) throws -> HostedPerriState {
-        guard case let .perriState(_, queue, current) = ServerMsg.decodeHosted(from: try fixture("perri_state", kind)).msg
+        guard case let .perriState(_, queue, current, _, _) = ServerMsg.decodeHosted(from: try fixture("perri_state", kind)).msg
         else {
             XCTFail("perri_state.\(kind).json did not decode as a perri_state frame")
             throw FixtureProblem.wrongShape
@@ -89,9 +89,13 @@ final class HostedContentTests: XCTestCase {
 
     private func item(_ repo: String, _ number: Int, bucket: String = "needs_review", title: String = "",
                       author: String = "", url: String = "", changed: Int? = nil,
-                      ci: CiState = .unknown) -> PrQueueItem {
+                      ci: CiState = .unknown, group: QueueGroup? = nil) -> PrQueueItem {
         PrQueueItem(repo: repo, number: number, title: title, author: author, bucket: bucket,
-                    newActivity: false, url: url, ciState: ci, headSha: "", changedLines: changed)
+                    newActivity: false, url: url, ciState: ci, headSha: "", changedLines: changed, group: group)
+    }
+
+    private func curation(store: PerriQueueStore, counts: QueueCounts = QueueCounts()) -> PerriQueueCuration {
+        PerriQueueCuration(revision: 3, counts: counts, store: store)
     }
 
     private func focusSections(primaryFocuses: [FocusMeta] = [],
@@ -386,12 +390,13 @@ final class HostedContentTests: XCTestCase {
         let section = try XCTUnwrap(sections.first)
         XCTAssertEqual(sections.count, 1)
         XCTAssertEqual(section.rows.map(\.text),
-                       ["PR #77 · small change · 3 waiting",
-                        "PR #4821 · medium change · 3 waiting",
+                       ["PR #4821 · medium change · 3 waiting",
+                        "PR #77 · small change · 3 waiting",
                         "PR #5 · large change · 3 waiting"],
-                       "Size words from changed_lines, three PRs waiting, in bucket order")
-        XCTAssertEqual(section.rows.map(\.bucket), ["requested", "needs_review", "dependabot"])
-        XCTAssertEqual(section.rows.map(\.secondary), ["r-36a621b5", "r-a9c56c1a", "r-a9c56c1a"],
+                       "Size words from changed_lines, three PRs waiting, in the order the host sent them")
+        XCTAssertEqual(section.rows.map(\.section), [.needsYou, .needsYou, .needsYou],
+                       "The frame names no group, so every row needs the operator")
+        XCTAssertEqual(section.rows.map(\.secondary), ["r-a9c56c1a", "r-36a621b5", "r-a9c56c1a"],
                        "The repository token is all there is to show")
         XCTAssertTrue(section.rows.allSatisfy { $0.isPseudonymous })
         XCTAssertTrue(section.rows.allSatisfy { $0.url == nil }, "A pseudonymous PR has nowhere to link to")
@@ -400,47 +405,137 @@ final class HostedContentTests: XCTestCase {
         XCTAssertTrue(section.rows.allSatisfy { $0.ciState == .unknown })
     }
 
-    func testPerriRowsAreGroupedUnderTheTabsBucketHeadingsInTheTabsOrder() throws {
-        let state = try perriState("work")
+    // MARK: - Perri: the daemon's groups, in the fixed block order
+
+    func testAFrameWithNoGroupPutsEveryRowInNeedsYouInTheOrderTheHostSent() throws {
+        let queue = [item("acme/web", 9, bucket: "dependabot", title: "nine"),
+                     item("acme/web", 4, bucket: "changes_req", title: "four"),
+                     item("acme/api", 4, bucket: "requested", title: "api four")]
+
+        let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
+
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou])
+        XCTAssertEqual(section.rows.map(\.text), ["nine", "four", "api four"],
+                       "No client re-grouping by bucket and no sorting by number")
+        XCTAssertEqual(section.needsYou.count, 3)
+    }
+
+    func testRowsAreBlockedInTheFixedOrderAndKeepTheHostsOrderWithinABlock() throws {
+        let queue = [
+            item("acme/web", 70, title: "checks", group: .ciNotReady),
+            item("acme/web", 60, title: "ignored", group: .ignored),
+            item("acme/web", 50, title: "held a", group: .held),
+            item("acme/web", 40, title: "deferred", group: .deferred),
+            item("acme/web", 30, title: "waiting", group: .awaitingAuthor),
+            item("acme/web", 20, title: "bump", group: .bumpsReady),
+            item("acme/web", 10, title: "needs b", group: .needsYou),
+            item("acme/web", 55, title: "held b", group: .held),
+            item("acme/web", 5, title: "needs a", group: .needsYou),
+        ]
+
+        let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
+
+        XCTAssertEqual(section.groups.map(\.section),
+                       [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks])
+        XCTAssertEqual(section.rows.map(\.text),
+                       ["needs b", "needs a", "bump", "waiting", "held a", "held b", "ignored", "deferred", "checks"],
+                       "Deferred and ignored share one block, in the host's order, and no block sorts by number")
+        XCTAssertEqual(section.groups.map(\.title),
+                       ["Needs you", "Bumps ready to approve together", "Waiting on author", "Held",
+                        "Deferred / ignored", "Checks failing or pending"])
+        XCTAssertEqual(section.groups.map { $0.rows.count }, [2, 1, 1, 2, 2, 1])
+    }
+
+    func testABlockWithNoRowsIsLeftOut() throws {
+        let queue = [item("acme/web", 1, group: .held), item("acme/web", 2, group: .needsYou)]
+
+        let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
+
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .held])
+    }
+
+    func testARowInAGroupThisBuildDoesNotKnowIsInNeedsYouAndNeverCollapsed() throws {
+        let queue = [item("acme/web", 1, title: "future", group: .unknown), item("acme/web", 2, title: "held", group: .held)]
+
+        let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
+
+        XCTAssertEqual(section.rows.map(\.text), ["future", "held"])
+        XCTAssertEqual(section.rows.map(\.section), [.needsYou, .held])
+    }
+
+    func testTheRowsThePrimaryKeepsOutOfNeedsYouAreListedBesideTheOnesItShows() throws {
+        // A satellite's `queue` holds Needs you and Bumps ready; `hidden` holds the rest.
+        let state = HostedPerriState(
+            queue: [item("acme/web", 1, title: "needs", group: .needsYou)],
+            hidden: [item("acme/web", 2, title: "waiting", group: .awaitingAuthor),
+                     item("acme/web", 3, title: "parked", group: .deferred)])
 
         let section = try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
 
-        XCTAssertEqual(section.groups.map(\.id), ["requested", "needs_review", "dependabot"])
-        XCTAssertEqual(section.groups.map(\.label), ["Requested", "Needs Review", "Dependabot"])
-        XCTAssertEqual(section.groups.map { $0.rows.count }, [1, 1, 1])
+        XCTAssertEqual(section.rows.map(\.text), ["needs", "waiting", "parked"])
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .awaitingAuthor, .parked])
     }
 
-    func testAllFourBucketsComeInOrderAndAnUnknownBucketComesLastUnderItsOwnHeading() throws {
-        let queue = [
-            item("acme/web", 9, bucket: "dependabot"),
-            item("acme/web", 8, bucket: "mystery"),
-            item("acme/web", 7, bucket: "changes_req"),
-            item("acme/web", 6, bucket: "needs_review"),
-            item("acme/web", 5, bucket: "requested"),
-            item("acme/api", 5, bucket: "requested"),
-            item("acme/web", 4, bucket: "requested"),
-        ]
+    func testAHostWhoseOnlyRowsAreHiddenStillHasASection() throws {
+        let state = HostedPerriState(queue: [], hidden: [item("acme/web", 2, title: "waiting", group: .awaitingAuthor)])
+
+        let sections = perriSections(["kobe": state], scope: .host("kobe"))
+
+        XCTAssertEqual(sections.map(\.host.name), ["kobe"])
+        XCTAssertTrue(try XCTUnwrap(sections.first).needsYou.isEmpty)
+    }
+
+    // MARK: - Perri: read-only, and the header line
+
+    func testASatelliteSectionIsWritableOnlyWhenItsStoreIsReplica() throws {
+        func section(_ curation: PerriQueueCuration?) throws -> PerriHostSection {
+            let state = HostedPerriState(queue: [item("acme/web", 1, group: .needsYou)], curation: curation)
+            return try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
+        }
+
+        XCTAssertTrue(try section(curation(store: .off)).isReadOnly, "a work Mac shows the queue and changes nothing")
+        XCTAssertTrue(try section(nil).isReadOnly, "a frame that says nothing about its store is not written to")
+        XCTAssertFalse(try section(curation(store: .replica)).isReadOnly)
+        XCTAssertTrue(try section(curation(store: .home)).isReadOnly, "a satellite that keeps its own states is not written to from here")
+    }
+
+    func testASatelliteWithAMissingOrUnknownStoreIsReadOnly() throws {
+        for json in [#"{"revision":1,"counts":{}}"#, #"{"revision":1,"counts":{},"store":"mystery"}"#] {
+            let decoded = try JSONDecoder().decode(PerriQueueCuration.self, from: Data(json.utf8))
+            let state = HostedPerriState(queue: [item("acme/web", 1, group: .needsYou)], curation: decoded)
+            let section = try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
+            XCTAssertTrue(section.isReadOnly, json)
+        }
+    }
+
+    func testTheHeaderLineComesFromTheHostsOwnCountsWhenItSentThem() throws {
+        let counts = QueueCounts(needsYou: 2, bumpsReady: 1, awaitingAuthor: 5, held: 5, deferred: 0, ignored: 0,
+                                 ciNotReady: 1)
+        // One row only: the counts, not the rows, are what the header says.
+        let state = HostedPerriState(queue: [item("acme/web", 1, group: .needsYou)],
+                                     curation: curation(store: .replica, counts: counts))
+
+        let section = try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first)
+
+        XCTAssertEqual(section.headerLine, "2 need you · 1 bump ready · 5 waiting on author · 5 held · 1 checks failing")
+    }
+
+    func testTheHeaderLineIsCountedFromTheRowsWhenTheHostSentNoCounts() throws {
+        let queue = [item("acme/web", 1, group: .needsYou),
+                     item("acme/web", 2, group: .needsYou),
+                     item("acme/web", 3, group: .bumpsReady),
+                     item("acme/web", 4, group: .awaitingAuthor),
+                     item("acme/web", 5, group: .held),
+                     item("acme/web", 6, group: .deferred),
+                     item("acme/web", 7, group: .ignored),
+                     item("acme/web", 8, group: .ciNotReady),
+                     item("acme/web", 9, group: nil)]
 
         let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
 
-        XCTAssertEqual(section.groups.map(\.id), ["requested", "needs_review", "changes_req", "dependabot", "other"])
-        XCTAssertEqual(section.groups.map(\.label), ["Requested", "Needs Review", "Changes Req", "Dependabot", "Other"])
-        let requested = try XCTUnwrap(section.groups.first)
-        XCTAssertEqual(requested.rows.map(\.secondary), ["acme/web", "acme/api", "acme/web"],
-                       "Within a bucket: #4 web, then #5 api, then #5 web")
-        XCTAssertEqual(section.rows.count, 7)
-    }
-
-    func testRowsWithinABucketAreOrderedByNumberThenRepository() throws {
-        let queue = [
-            item("acme/web", 5, bucket: "requested", title: "web five"),
-            item("acme/api", 5, bucket: "requested", title: "api five"),
-            item("acme/web", 4, bucket: "requested", title: "web four"),
-        ]
-
-        let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
-
-        XCTAssertEqual(section.rows.map(\.text), ["web four", "api five", "web five"])
+        XCTAssertEqual(section.headerLine,
+                       "3 need you · 1 bump ready · 1 waiting on author · 1 held · 2 deferred or ignored · 1 checks failing",
+                       "A row with no group counts as needing you")
     }
 
     func testTheWaitingCountIsEveryUniquePRInTheQueueNotTheBucket() throws {
@@ -468,17 +563,18 @@ final class HostedContentTests: XCTestCase {
 
         let section = try XCTUnwrap(perriSections(["studio": state], scope: .host("studio")).first)
 
-        XCTAssertEqual(section.rows.map(\.text), ["Fix refund rounding", "Add referral export", "Bump axios"])
+        XCTAssertEqual(section.rows.map(\.text), ["Add referral export", "Fix refund rounding", "Bump axios"],
+                       "In the order the host sent them")
         XCTAssertEqual(section.rows.map(\.secondary),
-                       ["carefeed/payments · bob", "carefeed/admin-portal · alice",
+                       ["carefeed/admin-portal · alice", "carefeed/payments · bob",
                         "carefeed/admin-portal · dependabot[bot]"])
         XCTAssertEqual(section.rows.map(\.url),
-                       [URL(string: "https://github.com/carefeed/payments/pull/77"),
-                        URL(string: "https://github.com/carefeed/admin-portal/pull/4821"),
+                       [URL(string: "https://github.com/carefeed/admin-portal/pull/4821"),
+                        URL(string: "https://github.com/carefeed/payments/pull/77"),
                         URL(string: "https://github.com/carefeed/admin-portal/pull/5")])
         XCTAssertTrue(section.rows.allSatisfy { !$0.isPseudonymous })
         XCTAssertTrue(section.rows.allSatisfy { $0.ciState == .success })
-        XCTAssertEqual(section.groups.map(\.id), ["requested", "needs_review", "dependabot"])
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou])
     }
 
     func testAnEmptyTitleBecomesTheFixedPhraseEvenForAPersonalHostAndATitleIsShownEvenForAPseudonymousRepo() throws {
@@ -566,7 +662,7 @@ final class HostedContentTests: XCTestCase {
 
     // MARK: - Perri: duplicates
 
-    func testADuplicateOfTheSameRepoNumberAndBucketCollapsesToOneRow() throws {
+    func testAPrAHostListsTwiceAppearsOnceAndTheCountIsOfDistinctPrs() throws {
         let queue = [item("acme/web", 1, bucket: "requested", title: ""),
                      item("acme/web", 1, bucket: "requested", title: ""),
                      item("acme/web", 2, bucket: "requested", title: "")]
@@ -578,15 +674,16 @@ final class HostedContentTests: XCTestCase {
         XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
     }
 
-    func testTheSamePRInTwoBucketsOrTheSameNumberInTwoReposStaysSeparate() throws {
+    func testAPrListedInTwoBucketsOrInQueueAndHiddenAppearsOnceAndTheSameNumberInTwoReposStaysSeparate() throws {
         let queue = [item("acme/web", 1, bucket: "requested", title: "a"),
                      item("acme/web", 1, bucket: "needs_review", title: "b"),
                      item("acme/api", 1, bucket: "requested", title: "c")]
+        let state = HostedPerriState(queue: queue, hidden: [item("acme/api", 1, title: "c again", group: .held)])
 
-        let rows = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first).rows
+        let rows = try XCTUnwrap(perriSections(["kobe": state], scope: .host("kobe")).first).rows
 
-        XCTAssertEqual(Set(rows.map(\.text)), ["a", "b", "c"])
-        XCTAssertEqual(Set(rows.map(\.id)).count, 3, "Distinct identities, so a list can show all three")
+        XCTAssertEqual(rows.map(\.text), ["a", "c"], "The first listing of a PR wins, whichever bucket or list it is in")
+        XCTAssertEqual(Set(rows.map(\.id)).count, 2, "Distinct identities, so a list can show both")
     }
 
     // MARK: - Perri: who is listed

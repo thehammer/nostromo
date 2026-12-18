@@ -64,6 +64,8 @@
 		B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0A1 /* ComposerImageTray.swift */; };
 		B1000000000000000000E0B2 /* ChatCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000E0B1 /* ChatCover.swift */; };
 		B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D012 /* OutgoingMessageRow.swift */; };
+		C5000000000000000000A004 /* PerriLinkCopy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A003 /* PerriLinkCopy.swift */; };
+		C5000000000000000000A002 /* PerriQueueActionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5000000000000000000A001 /* PerriQueueActionSheet.swift */; };
 		B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000004D01 /* ReplyMarkdownView.swift */; };
 		B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000D014 /* ApprovalStallCard.swift */; };
 		B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000F904 /* ApprovalReaderView.swift */; };
@@ -189,6 +191,8 @@
 		B1000000000000000000E0A1 /* ComposerImageTray.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerImageTray.swift; sourceTree = "<group>"; };
 		B1000000000000000000E0B1 /* ChatCover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatCover.swift; sourceTree = "<group>"; };
 		B1000000000000000000D012 /* OutgoingMessageRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutgoingMessageRow.swift; sourceTree = "<group>"; };
+		C5000000000000000000A003 /* PerriLinkCopy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriLinkCopy.swift; sourceTree = "<group>"; };
+		C5000000000000000000A001 /* PerriQueueActionSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerriQueueActionSheet.swift; sourceTree = "<group>"; };
 		B10000000000000000004D01 /* ReplyMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReplyMarkdownView.swift; sourceTree = "<group>"; };
 		B1000000000000000000D014 /* ApprovalStallCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalStallCard.swift; sourceTree = "<group>"; };
 		B1000000000000000000F904 /* ApprovalReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalReaderView.swift; sourceTree = "<group>"; };
@@ -309,6 +313,8 @@
 				B1000000000000000000E0A1 /* ComposerImageTray.swift */,
 				B1000000000000000000E0B1 /* ChatCover.swift */,
 				B1000000000000000000D012 /* OutgoingMessageRow.swift */,
+				C5000000000000000000A003 /* PerriLinkCopy.swift */,
+				C5000000000000000000A001 /* PerriQueueActionSheet.swift */,
 				B10000000000000000004D01 /* ReplyMarkdownView.swift */,
 				B1000000000000000000D014 /* ApprovalStallCard.swift */,
 				B1000000000000000000F904 /* ApprovalReaderView.swift */,
@@ -598,6 +604,8 @@
 				B1000000000000000000E0A2 /* ComposerImageTray.swift in Sources */,
 				B1000000000000000000E0B2 /* ChatCover.swift in Sources */,
 				B1000000000000000000D013 /* OutgoingMessageRow.swift in Sources */,
+				C5000000000000000000A004 /* PerriLinkCopy.swift in Sources */,
+				C5000000000000000000A002 /* PerriQueueActionSheet.swift in Sources */,
 				B10000000000000000004D02 /* ReplyMarkdownView.swift in Sources */,
 				B1000000000000000000D015 /* ApprovalStallCard.swift in Sources */,
 				B1000000000000000000F903 /* ApprovalReaderView.swift in Sources */,
