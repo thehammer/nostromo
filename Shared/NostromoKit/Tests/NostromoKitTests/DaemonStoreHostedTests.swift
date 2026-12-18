@@ -840,9 +840,12 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertEqual(storeB.hostedPerri, storeA.hostedPerri)
         XCTAssertEqual(storeB.hostedFocuses, storeA.hostedFocuses)
         XCTAssertTrue(storeB.hostedDecisions.isEmpty, "Decision text is memory only: a relaunch holds none")
-        XCTAssertEqual(storeB.approvalCounts, storeA.approvalCounts)
-        XCTAssertEqual(storeB.approvalCounts["kobe"], ["f-48a0007a": 2])
-        XCTAssertEqual(storeB.approvalCounts["studio"], ["cody-1a2b3c4d": 2])
+        // A cached approval count is never live (it was: `approvalCounts == storeA.approvalCounts`): the
+        // stale view shows the Queue rows, the live counts stay empty until a live frame.
+        XCTAssertTrue(storeB.approvalCounts.isEmpty)
+        let stale = storeB.mergedQueue(primaryName: primaryName).filter { $0.kind == .approval }
+        XCTAssertEqual(Set(stale.compactMap(\.host)), ["kobe", "studio"])
+        XCTAssertTrue(stale.allSatisfy { $0.isLastKnown })
         XCTAssertTrue(storeB.hasLastKnownContent)
 
         let perri = storeB.perriSections(primaryName: primaryName)
@@ -867,6 +870,84 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertTrue(storeB.hostedDecisions.isEmpty)
         XCTAssertEqual(storeB.hostedPerri["kobe"]?.queue.count, 3)
         XCTAssertEqual(storeB.hostedFocuses["studio"]?.count, 3)
+    }
+
+    // MARK: - Cached approval counts are never live
+
+    /// A cache holding the given satellite approval counts and nothing else, then a relaunched store on it
+    /// with the link still down.
+    private func relaunch(holding counts: [(host: String, tag: String, count: Int)])
+        async -> (DaemonStore, FakeDaemonTransport) {
+        let cacheA = makeCache()
+        let (storeA, transportA) = await makeStore(cache: cacheA)
+        for c in counts { await deliver(approvalFrame(host: c.host, tag: c.tag, count: c.count), via: transportA) }
+        withExtendedLifetime(storeA) { cacheA.flush() }
+        return await makeStore(cache: makeCache(), connect: false)
+    }
+
+    private func approvalRows(_ store: DaemonStore) -> [MergedQueueRow] {
+        store.mergedQueue(primaryName: primaryName).filter { $0.kind == .approval }
+    }
+
+    func testACachedHostedApprovalShowsOnlyInTheStaleViewAndIsGoneOnceLiveWithNoFrameForIt() async throws {
+        let (store, transport) = await relaunch(holding: [("kobe", "f-1", 1)])
+
+        XCTAssertTrue(store.isStale)
+        XCTAssertTrue(store.approvalCounts.isEmpty, "Cached is not live")
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 0)
+        XCTAssertTrue(store.needsYouCount.isEmpty, "No badge from a cached count")
+        XCTAssertEqual(approvalRows(store).count, 1, "The offline view still shows what it last knew")
+        XCTAssertTrue(approvalRows(store).allSatisfy { $0.isLastKnown })
+
+        await setLink(true, transport)   // the primary replays nothing for this tag: it holds none
+
+        XCTAssertFalse(store.isStale)
+        XCTAssertTrue(store.approvalCounts.isEmpty)
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 0)
+        XCTAssertTrue(approvalRows(store).isEmpty)
+        XCTAssertTrue(store.needsYouCount.values.allSatisfy { $0 == 0 })
+    }
+
+    func testAGenuinelyHeldApprovalComesBackAsALiveFrameAfterTheConnection() async throws {
+        let (store, transport) = await relaunch(holding: [("kobe", "f-1", 1)])
+        await setLink(true, transport)
+        XCTAssertTrue(approvalRows(store).isEmpty)
+
+        await deliver(approvalFrame(host: "kobe", tag: "f-1", count: 1), via: transport)   // the replay
+
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 1)
+        XCTAssertEqual(approvalRows(store).count, 1)
+        XCTAssertEqual(store.needsYouCount["kobe"], 1)
+    }
+
+    func testALiveZeroRemovesTheRowAndTheFirstConnectionDropsEveryCachedTag() async throws {
+        let (store, transport) = await relaunch(holding: [("kobe", "f-1", 1), ("kobe", "f-2", 2), ("studio", "f-3", 1)])
+        XCTAssertEqual(approvalRows(store).count, 3)
+        await setLink(true, transport)
+        await deliver(approvalFrame(host: "kobe", tag: "f-2", count: 2), via: transport)
+        XCTAssertEqual(approvalRows(store).count, 1, "Only the tag the Mac still holds")
+
+        await deliver(approvalFrame(host: "kobe", tag: "f-2", count: 0), via: transport)
+
+        XCTAssertTrue(approvalRows(store).isEmpty)
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 0)
+        XCTAssertEqual(store.approvalCount(host: "studio", tag: "f-3"), 0)
+
+        // Dropped for good: losing the link again does not bring the cached counts back.
+        await setLink(false, transport)
+        XCTAssertTrue(approvalRows(store).isEmpty)
+    }
+
+    func testThePrimarysOwnApprovalCountsAreUnaffectedByTheCache() async throws {
+        let (store, transport) = await relaunch(holding: [("kobe", "f-1", 1)])
+        await setLink(true, transport)
+
+        await deliver(approvalFrame(host: nil, tag: "f-9", count: 2), via: transport)
+
+        XCTAssertEqual(store.approvalCounts[""], ["f-9": 2])
+        XCTAssertEqual(store.approvalCount(host: nil, tag: "f-9"), 2)
+        XCTAssertEqual(approvalRows(store).count, 1)
+        XCTAssertEqual(store.approvalCount(host: "kobe", tag: "f-1"), 0)
     }
 
     func testAHostedCurrentPRSurvivesARelaunchAndLabelsItsFocus() async throws {

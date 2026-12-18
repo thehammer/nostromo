@@ -155,6 +155,11 @@ public final class DaemonStore: ObservableObject {
     /// Permission requests held per host and focus tag (`""` is the primary), from `approval_pending`.
     @Published public private(set) var approvalCounts: [String: [String: Int]] = [:]
 
+    /// A satellite's approval counts as the saved snapshot held them: last-known only, never live. They
+    /// show while the store is stale (offline) and go on the first live connection, because only a live
+    /// frame may say a prompt is held (the primary replays each held count to a connecting device).
+    @Published private var cachedApprovalCounts: [String: [String: Int]] = [:]
+
     /// Which Macs' content the Focuses, Perri and queue views show. Persisted (non-sensitive, per
     /// install). Use `effectiveScope(primaryName:)` to read it: it falls back to All when it names a
     /// host that is gone.
@@ -188,7 +193,7 @@ public final class DaemonStore: ObservableObject {
                          hostedJobs: hostedMotherJobs, hostedSessions: hostedSessions,
                          egress: hostEgress, primaryName: primaryName,
                          hostedDecisions: hostedDecisions,
-                         approvalCounts: approvalCounts,
+                         approvalCounts: shownApprovalCounts,
                          focusLabels: focusLabels(primaryName: primaryName),
                          answerHereFocuses: answerHereFocuses,
                          scope: displayScope(primaryName: primaryName),
@@ -201,6 +206,12 @@ public final class DaemonStore: ObservableObject {
     private var answerHereFocuses: Set<String> {
         guard deviceActStore.canAct else { return [] }
         return Set(approvalGates.filter { $0.value == .open }.keys)
+    }
+
+    /// The live counts, plus the cached satellite counts while the store is stale (last-known view).
+    private var shownApprovalCounts: [String: [String: Int]] {
+        guard isStale else { return approvalCounts }
+        return approvalCounts.merging(cachedApprovalCounts) { live, cached in cached.merging(live) { _, live in live } }
     }
 
     /// Permission requests a focus holds right now; `host` `nil` or `""` is the primary. The count is
@@ -227,7 +238,7 @@ public final class DaemonStore: ObservableObject {
     public func hostEntries(primaryName: String) -> [HostEntry] {
         let withContent = Set(hostedMotherJobs.keys).union(hostedSessions.keys).union(hostedFocuses.keys)
             .union(hostedPerri.keys).union(hostedDecisions.keys)
-            .union(approvalCounts.keys.filter { !$0.isEmpty })
+            .union(shownApprovalCounts.keys.filter { !$0.isEmpty })
         return hostRoster.entries(primaryName: primaryName, hostsWithContent: withContent,
                                   linkLive: (connected || isReconnectingQuietly) && !isStale)
     }
@@ -408,6 +419,7 @@ public final class DaemonStore: ObservableObject {
             || !hostedMotherJobs.isEmpty || !hostedSessions.isEmpty || !hostedFocuses.isEmpty
             || hostedPerri.values.contains { !$0.allRows.isEmpty } || !hostedDecisions.isEmpty
             || approvalCounts.contains { !$0.key.isEmpty && $0.value.values.contains { $0 > 0 } }
+            || cachedApprovalCounts.contains { $0.value.values.contains { $0 > 0 } }
     }
 
     /// Whether the Fred and Teri tabs should say "Mail, calendar and todos stay on your Mac in this
@@ -702,6 +714,8 @@ public final class DaemonStore: ObservableObject {
                     self?.isWiped = false
                     self?.isStale = false
                     self?.lastKnownAt = nil
+                    // A cached approval count is never live: from here only live frames build it.
+                    self?.cachedApprovalCounts = [:]
                     // The primary does not retain a satellite's decision requests, so one held
                     // from before this connection cannot be vouched for: it goes until a live
                     // frame says it is (still) there.
@@ -820,6 +834,7 @@ public final class DaemonStore: ObservableObject {
         hostEgress     = [:]
         needsYou       = [:]
         approvalCounts = [:]
+        cachedApprovalCounts = [:]
         needsYouCount  = [:]
     }
 
@@ -829,6 +844,11 @@ public final class DaemonStore: ObservableObject {
         guard let snapshot = cache?.load() else { return }
         for frame in snapshot.frames {
             let hosted = ServerMsg.decodeHosted(from: Data(frame.json.utf8))
+            if case .approvalPending(let tag, let count) = hosted.msg,
+               let host = hosted.host, HostName.isValid(host) {
+                cachedApprovalCounts[host, default: [:]][tag] = count
+                continue
+            }
             handle(hosted.msg, host: hosted.host)
         }
         motherJobsReceived = false   // cached, not live
