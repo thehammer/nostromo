@@ -108,6 +108,10 @@ public enum ActRefusalReason: String, Equatable {
     // Decision answers (`device_act_decide`).
     case decisionsOff = "decisions_off"
     case notPending = "not_pending"
+    // Changes to the Perri queue (`device_act_perri_queue`).
+    case perriOff = "perri_off"
+    case notFound = "not_found"
+    case noEffectOnChecks = "no_effect_on_checks"
     case unknown
 
     init(wire: String) { self = ActRefusalReason(rawValue: wire) ?? .unknown }

@@ -2523,6 +2523,9 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         ActRefusal::TooManyImages,
         ActRefusal::ImageTooLarge,
         ActRefusal::ImageUnreadable,
+        ActRefusal::PerriOff,
+        ActRefusal::NotFound,
+        ActRefusal::NoEffectOnChecks,
         ActRefusal::Unknown,
     ];
     // The names the daemon writes are serde's, not the ones above: check they agree.
@@ -2542,6 +2545,7 @@ fn the_device_activity_vocabulary_matches_the_committed_file() {
         nostromo::ipc::act::ActivityKind::RefusedAction,
         nostromo::ipc::act::ActivityKind::Status,
         nostromo::ipc::act::ActivityKind::AddedWatch,
+        nostromo::ipc::act::ActivityKind::ChangedReviewQueue,
     ]
     .iter()
     .map(|k| serde_json::to_value(k).unwrap())

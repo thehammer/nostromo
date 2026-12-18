@@ -8,7 +8,8 @@
     "answered_decision",
     "refused_action",
     "status",
-    "added_watch"
+    "added_watch",
+    "changed_review_queue"
   ],
   "reasons": [
     "not_act",
@@ -38,6 +39,9 @@
     "too_many_images",
     "image_too_large",
     "image_unreadable",
+    "perri_off",
+    "not_found",
+    "no_effect_on_checks",
     "unknown"
   ],
   "results": [

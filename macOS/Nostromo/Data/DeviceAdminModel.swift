@@ -151,6 +151,7 @@ enum DeviceAdminCopy {
         case "refused_action": return "Refused an action"
         case "status": return "Checked status"
         case "added_watch": return "Added an Apple Watch"
+        case "changed_review_queue": return "Changed the review queue"
         default: return kind
         }
     }
@@ -202,6 +203,9 @@ enum DeviceAdminCopy {
         "too_many_images": "too many pictures",
         "image_too_large": "picture too large",
         "image_unreadable": "picture could not be read",
+        "perri_off": "The review queue is not running on this Mac",
+        "not_found": "That pull request is not in the review queue",
+        "no_effect_on_checks": "The pull request is waiting on its checks, so there was nothing to change",
         "unknown": "a reason this version does not know",
     ]
 
