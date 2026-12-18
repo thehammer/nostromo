@@ -3932,10 +3932,12 @@ def parse_makefile(text):
 
 def makefile_parse_time_texts(text):
     """Makefile text that runs on EVERY `make` invocation, before any recipe: `$(shell ...)` and `!=`
-    outside recipes. An `include` is refused: this guard cannot follow it."""
+    outside recipes. An `include` is refused: this guard cannot follow it. The one exception is
+    `-include local.mk`, the optional, git-ignored per-machine override (signing identity): it is
+    never in the tree or in CI, so it cannot add a script reference."""
     texts = []
     for line in text.splitlines():
-        if re.match(r"^-?s?include\s", line):
+        if re.match(r"^-?s?include\s", line) and line.strip() != "-include local.mk":
             raise AssertionError(
                 "the Makefile includes another file (%s): this guard cannot follow it" % line.strip()
             )

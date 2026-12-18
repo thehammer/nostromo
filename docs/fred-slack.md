@@ -96,9 +96,9 @@ the item was created by a previous build of `nostromd`, macOS shows:
 > nostromd wants to use your confidential information stored in "dev.nostromo.fred.slack" in your
 > keychain.
 
-with **Always Allow**, **Deny** and **Allow**. `make install` signs `nostromd` ad hoc, so the item's
+with **Always Allow**, **Deny** and **Allow**. `make install` signs `nostromd` ad hoc by default, so the item's
 access list matches only the exact build that created it or was last allowed. The dialog can come back
-after each daemon update. **Always Allow** (it asks for the login password) answers it until the next
+after each daemon update. A stable signing identity stops that (README, "Keep Keychain trust across rebuilds"). **Always Allow** (it asks for the login password) answers it until the next
 update.
 
 **Deny** (or Cancel, or no UI available) gives `StoreError::Denied`. Slack then shows that it can't

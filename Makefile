@@ -1,5 +1,17 @@
 .PHONY: doctor build release install daemon-restart-guard test test-code-identity fmt-check python-test python-test-fast python-test-slow python-test-fast-par python-test-slow-par python-test-par python-test-linux python-test-macos-only gates-fast qa-selftest ci-remote clean daemon install-daemon uninstall-daemon install-daemon-linux uninstall-daemon-linux
 
+# Code-signing identity for the installed binaries (install, install-daemon, mac-install).
+# `-` is ad hoc: what CI, tests and any machine without a certificate use. For a stable identity
+# (Keychain trust that survives rebuilds) put `SIGN_IDENTITY := <certificate name>` in the untracked
+# local.mk; see README.md, "Keep Keychain trust across rebuilds". The include comes first so local.mk's value wins over `?=`;
+# a command-line SIGN_IDENTITY=... wins over both.
+-include local.mk
+SIGN_IDENTITY ?= -
+# A certificate signature is timestamped by Apple's server unless told otherwise; local installs
+# must work offline, so skip it for a real identity. Ad hoc signatures take no timestamp flag.
+SIGN_TIMESTAMP = $(if $(filter-out -,$(SIGN_IDENTITY)),--timestamp=none)
+export NOSTROMO_SIGN_IDENTITY = $(SIGN_IDENTITY)
+
 # Where cargo writes build output. If the dedicated build-scratch volume is mounted
 # (/Volumes/Scratch: an APFS volume Time Machine excludes, so its churn never pins
 # local snapshots on the system volume) builds go there, one directory per checkout so
@@ -22,6 +34,14 @@ release:
 install: release
 	@$(RESTART_GUARD)
 	cargo install --path .
+	@# cargo put an unsigned daemon back under the live symlink: sign it with the install identity
+	@# (staged to a new inode, then moved over, like install-daemon) or the Keychain prompts return.
+	@if command -v codesign >/dev/null 2>&1; then \
+	  d="$(HOME)/.cargo/bin/nostromd"; stage="$$d.new.$$$$"; rm -f "$$stage"; \
+	  if cp "$$d" "$$stage" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromd "$$stage" && mv "$$stage" "$$d"; then \
+	    echo "signed nostromd"; \
+	  else rm -f "$$stage"; echo "install: could not sign nostromd with the install identity" >&2; exit 1; fi; \
+	fi
 	@# `nostromo` is the device-management CLI. An old TUI binary of the same name may still sit in
 	@# ~/.cargo/bin on this Mac; the install above overwrites it with the CLI.
 	@echo "installed nostromd, nostromo (CLI), nostromo-mcp-bridge, nostromo-activity-hook, nostromo-guard, sensitive-text-scan, nostromo-google-auth to ~/.cargo/bin"
@@ -196,9 +216,9 @@ install-daemon: daemon
 	  if [ -z "$$bridge" ]; then if [ -e "$$bdest" ]; then bridge="$$bdest"; else bridge="$$(dirname "$$real")/nostromo-mcp-bridge"; fi; fi; \
 	  stage_daemon="$$real.new.$$$$"; stage_guard="$$guard.new.$$$$"; stage_bridge="$$bridge.new.$$$$"; \
 	  rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
-	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromd" "$$stage_daemon" && codesign --force -s - --identifier nostromd "$$stage_daemon" \
-	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-guard" "$$stage_guard" && codesign --force -s - --identifier nostromo-guard "$$stage_guard" \
-	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge" && codesign --force -s - --identifier nostromo-mcp-bridge "$$stage_bridge"; then :; \
+	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromd" "$$stage_daemon" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromd "$$stage_daemon" \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-guard" "$$stage_guard" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-guard "$$stage_guard" \
+	      && cp "$(NOSTROMO_TARGET_DIR)/release/nostromo-mcp-bridge" "$$stage_bridge" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo-mcp-bridge "$$stage_bridge"; then :; \
 	  else \
 	    rm -f "$$stage_daemon" "$$stage_guard" "$$stage_bridge"; \
 	    echo "install-daemon: could not copy and sign nostromd, nostromo-guard and nostromo-mcp-bridge; nothing was replaced" >&2; exit 1; \
@@ -218,7 +238,7 @@ install-daemon: daemon
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \
 	  cli="$$(dirname "$$real")/nostromo"; cdest="$(HOME)/.local/bin/nostromo"; stage_cli="$$cli.new.$$$$"; \
 	  rm -f "$$stage_cli"; \
-	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromo" "$$stage_cli" && codesign --force -s - --identifier nostromo "$$stage_cli" \
+	  if cp "$(NOSTROMO_TARGET_DIR)/release/nostromo" "$$stage_cli" && codesign --force -s "$(SIGN_IDENTITY)" $(SIGN_TIMESTAMP) --identifier nostromo "$$stage_cli" \
 	      && rm -f "$$cli" && mv "$$stage_cli" "$$cli" && { [ -e "$$cdest" ] || [ -L "$$cdest" ] || ln -s "$$cli" "$$cdest"; }; then \
 	    echo "Installed nostromo to $$cli"; \
 	  else \
@@ -567,7 +587,7 @@ mac-pin:
 ## Show how the installed app is signed and pinned, and fail unless the pin
 ## matches it.
 mac-verify-install:
-	@codesign -dv "$(INSTALLED)" 2>&1 | grep -E '^(Identifier|CodeDirectory|Signature)'
+	@codesign -dv "$(INSTALLED)" 2>&1 | grep -E '^(Identifier|CodeDirectory|Signature|Authority|TeamIdentifier)'
 	@echo "entitlements:"; codesign -d --entitlements - --xml "$(INSTALLED)" 2>/dev/null; echo
 	@echo "pin ($(OPERATOR_PIN)):"; cat "$(OPERATOR_PIN)"
 	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
