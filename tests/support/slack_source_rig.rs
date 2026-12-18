@@ -22,6 +22,7 @@ use nostromo::data::slack::limiter::Clock;
 use nostromo::data::slack::model::{Message, Ts};
 use nostromo::data::slack::source::{
     ClientFactory, ConversationSummary, SlackCommand, SlackConfig, SlackSource, SlackView,
+    MIN_LOOP_WAIT,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -326,7 +327,11 @@ impl Rig {
                 return;
             }
         }
-        panic!("the source never settled (state {:?})", self.state());
+        panic!(
+            "the source never settled: next_due() still 0 after 600 steps (state {:?}, {} s simulated)",
+            self.state(),
+            self.clock.now_ms() / 1_000
+        );
     }
 
     /// Step until the state is not `CatchingUp` (clock still). Capped.
@@ -420,7 +425,6 @@ struct SlackPaced<'a> {
     clock: &'a Clock,
     fake: &'a FakeSlack,
     rx: watch::Receiver<SlackView>,
-    published: usize,
     /// A run of zero-wait turns that began in `CatchingUp`. The view leaves
     /// `CatchingUp` once the priority conversations are read, but the engine
     /// goes on reading the rest in zero-wait chunks until the queue is empty,
@@ -437,12 +441,6 @@ impl Paced for SlackPaced<'_> {
         let before = self.clock.now_ms();
         self.src.step().await;
         self.step_took_time = self.clock.now_ms() > before;
-        // `step` always publishes; a publish is a `send_replace`, which marks
-        // the receiver changed (`has_changed` is once per step at most).
-        if self.rx.has_changed().unwrap_or(false) {
-            self.published += 1;
-            self.rx.borrow_and_update();
-        }
         if !self.due_now() {
             self.in_catch_up_run = false;
         } else if self.rx.borrow().input.status.state == FredSourceState::CatchingUp {
@@ -454,6 +452,10 @@ impl Paced for SlackPaced<'_> {
         self.src.loop_wait()
     }
 
+    fn floor(&self) -> Duration {
+        MIN_LOOP_WAIT
+    }
+
     fn due_now(&self) -> bool {
         self.src.next_due() == Duration::ZERO
     }
@@ -462,12 +464,14 @@ impl Paced for SlackPaced<'_> {
         Duration::from_millis(self.clock.now_ms())
     }
 
-    fn advance(&mut self, by: Duration) {
+    async fn advance(&mut self, by: Duration) {
         self.clock.advance(by);
     }
 
+    /// The engine's own count of views it sent (a watcher's `has_changed`
+    /// would see one per step at most).
     fn publishes(&mut self) -> usize {
-        self.published
+        self.src.publishes() as usize
     }
 
     fn requests(&mut self) -> usize {
@@ -486,14 +490,12 @@ impl Rig {
     /// budget's own `sim` is overridden by `sim`.
     pub async fn pace(&mut self, sim: Duration, budget: PacingBudget) -> PacingReport {
         let budget = PacingBudget { sim, ..budget };
-        let mut rx = self.rx.clone();
-        rx.borrow_and_update();
+        let rx = self.rx.clone();
         let mut paced = SlackPaced {
             src: &mut self.src,
             clock: &self.clock,
             fake: &self.fake,
             rx,
-            published: 0,
             in_catch_up_run: false,
             step_took_time: false,
         };

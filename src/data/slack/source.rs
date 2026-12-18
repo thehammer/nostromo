@@ -43,7 +43,20 @@ use super::model::{ConvKind, Conversation, Me, Message, Model, ReadCursor, Team,
 use super::rules;
 
 /// The shortest `run_loop` ever waits between two steps.
-pub const MIN_LOOP_WAIT: Duration = Duration::from_millis(1);
+///
+/// Commands and wakes are `select!`ed beside the sleep and never wait for it,
+/// so the floor only paces turns the engine's own timers ask for. Legitimate
+/// back-to-back turns (catch-up chunks of [`CATCH_UP_CHUNK`]) cost at most
+/// about 0.6 s extra for 100 conversations, while a deadline that is never
+/// advanced (a bug) is capped at 20 turns a second instead of 1000.
+pub const MIN_LOOP_WAIT: Duration = Duration::from_millis(50);
+
+/// How often the engine looks again when it has no client: not set up, signed
+/// out, or (unreachable today) `Active` without one.
+const NO_CLIENT_RECHECK: Duration = Duration::from_secs(60);
+
+/// The longest the heartbeat backs off after failed `auth.test`s in a row.
+const HEARTBEAT_BACKOFF_MAX: Duration = Duration::from_secs(10 * 60);
 
 const HOUR_SECS: u64 = 3_600;
 const DAY_SECS: u64 = 24 * HOUR_SECS;
@@ -313,7 +326,7 @@ pub enum SlackCommand {
     LiveOff(Option<LiveOffReason>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ConversationSummary {
     pub id: String,
     pub kind: ConvKind,
@@ -335,7 +348,7 @@ impl std::fmt::Debug for ConversationSummary {
 
 /// What the source publishes: its state, the conversations and the Needs-you
 /// input. S1d turns it into wire.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct SlackView {
     pub input: SlackInput,
     pub reason: Option<SignedOutReason>,
@@ -458,6 +471,11 @@ pub struct SlackSource {
     /// After a failed catch-up step, nothing is retried before this.
     catch_resume_at: u64,
     last_user_ok: u64,
+    /// The heartbeat is not sent before this, whatever `last_user_ok` says: it
+    /// moves when one is attempted (see [`heartbeat_due`](Self::heartbeat_due)).
+    next_heartbeat: u64,
+    /// Failed heartbeats in a row (any successful call resets it).
+    heartbeat_failures: u32,
     on_battery: bool,
     sweep_at: usize,
     /// The last unread DM / channel `refresh_unread` read (round robin).
@@ -470,6 +488,8 @@ pub struct SlackSource {
     wake: Option<watch::Receiver<u64>>,
     facts: FactBus,
     view_tx: watch::Sender<SlackView>,
+    /// Views actually sent on `view_tx` (see [`publishes`](Self::publishes)).
+    published: AtomicU64,
     progress: Arc<AtomicU64>,
 }
 
@@ -521,6 +541,8 @@ impl SlackSource {
             next_power: now,
             catch_resume_at: now,
             last_user_ok: now,
+            next_heartbeat: now,
+            heartbeat_failures: 0,
             on_battery: false,
             sweep_at: 0,
             info_cursor_dm: None,
@@ -531,6 +553,7 @@ impl SlackSource {
             wake,
             facts: FactBus::new(),
             view_tx: watch::channel(empty_view()).0,
+            published: AtomicU64::new(0),
             progress: Arc::new(AtomicU64::new(0)),
         };
         let view = src.build_view();
@@ -580,6 +603,13 @@ impl SlackSource {
         self.build_view()
     }
 
+    /// How many views this engine has sent to its watchers so far (the pacing
+    /// harness bounds it; a watcher's `changed()` cannot count more than one
+    /// per look).
+    pub fn publishes(&self) -> u64 {
+        self.published.load(Ordering::Relaxed)
+    }
+
     /// Goes up by one at each operator Retry (the live channel watches it).
     pub fn subscribe_retry(&self) -> watch::Receiver<u64> {
         self.retry.subscribe()
@@ -622,12 +652,16 @@ impl SlackSource {
         let now = self.clock.now_ms();
         let due = match self.phase {
             Phase::Starting => now,
-            Phase::NotSetUp | Phase::SignedOut(_) => now + 60_000,
+            Phase::NotSetUp | Phase::SignedOut(_) => now + ms(NO_CLIENT_RECHECK),
+            // `run_due` does nothing without a client, so none of the deadlines
+            // below would ever move: wait as a signed-out source does.
+            Phase::Active if self.client.is_none() => now + ms(NO_CLIENT_RECHECK),
             Phase::Active => {
                 if self.catching_up() {
                     self.catch_resume_at
                 } else {
-                    let due = (self.last_user_ok + ms(self.heartbeat_interval()))
+                    let due = self
+                        .heartbeat_due()
                         .min(self.next_power)
                         .min(self.next_emoji);
                     // Only the schedule `run_due` actually runs: in Reconcile no
@@ -797,10 +831,8 @@ impl SlackSource {
             return;
         }
         let now = self.clock.now_ms();
-        if now.saturating_sub(self.last_user_ok) >= ms(self.heartbeat_interval()) {
-            if let Err(e) = self.api(SlackMethod::AuthTest, &[]).await {
-                self.classify(&e);
-            }
+        if now >= self.heartbeat_due() {
+            self.run_heartbeat(now).await;
         }
         if now >= self.next_emoji {
             self.next_emoji = now + ms(self.timing.emoji_every);
@@ -1291,6 +1323,30 @@ impl SlackSource {
             self.timing.auth_heartbeat.max(self.timing.tick_battery)
         } else {
             self.timing.auth_heartbeat
+        }
+    }
+
+    /// When the next `auth.test` is due: one interval after the last successful
+    /// user call, and never before the deadline the last attempt set. `next_due`
+    /// and `run_due` both read it, so they cannot disagree.
+    fn heartbeat_due(&self) -> u64 {
+        (self.last_user_ok + ms(self.heartbeat_interval())).max(self.next_heartbeat)
+    }
+
+    /// One `auth.test`. Its deadline moves when it is attempted, not when it
+    /// succeeds (the network can be down for hours), and backs off while it
+    /// keeps failing: the interval doubled per failure in a row, at most
+    /// [`HEARTBEAT_BACKOFF_MAX`]. A refused sign-in still signs out (`api`).
+    async fn run_heartbeat(&mut self, now: u64) {
+        let interval = ms(self.heartbeat_interval());
+        self.next_heartbeat = now + interval;
+        if let Err(e) = self.api(SlackMethod::AuthTest, &[]).await {
+            let backoff = interval
+                .saturating_mul(1u64 << self.heartbeat_failures.min(16))
+                .min(ms(HEARTBEAT_BACKOFF_MAX));
+            self.next_heartbeat = now + backoff;
+            self.heartbeat_failures = self.heartbeat_failures.saturating_add(1);
+            self.classify(&e);
         }
     }
 
@@ -1853,6 +1909,9 @@ impl SlackSource {
         match r {
             Ok(_) => {
                 self.last_user_ok = self.clock.now_ms();
+                // Slack answers again: the heartbeat is back on its interval.
+                self.heartbeat_failures = 0;
+                self.next_heartbeat = 0;
                 self.progress.fetch_add(1, Ordering::Relaxed);
             }
             Err(SlackError::Auth(_)) => {
@@ -1994,8 +2053,24 @@ impl SlackSource {
         }
     }
 
+    /// Send the view to its watchers, only when it differs from the last one
+    /// sent: an idle step wakes nobody. The broadcaster's 30 s keep-alive
+    /// (`FRED_REBROADCAST` in `nostromd`) re-sends `fred_state` from the current
+    /// view on its own tick, whatever the engine does, so it does not need a
+    /// publish to fire.
     fn publish(&self) {
-        self.view_tx.send_replace(self.build_view());
+        let new = self.build_view();
+        let sent = self.view_tx.send_if_modified(|v| {
+            if *v != new {
+                *v = new;
+                true
+            } else {
+                false
+            }
+        });
+        if sent {
+            self.published.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     // ── local state ────────────────────────────────────────────────────────
@@ -2201,5 +2276,52 @@ fn empty_view() -> SlackView {
         me: None,
         me_user_id: None,
         conversations: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::client::SlackOptions;
+    use super::super::credentials::MemoryStore;
+    use super::*;
+
+    /// A source that never calls Slack: its factory is never reached.
+    fn source_without_a_client() -> SlackSource {
+        let factory: ClientFactory = Arc::new(|creds| {
+            SlackClient::new(
+                SlackOptions::for_tests("http://127.0.0.1:9").expect("loopback"),
+                creds,
+            )
+        });
+        let mut cfg = SlackConfig::new(Clock::manual());
+        cfg.power = PowerSource::fixed(false).0;
+        let (mut src, _rx) = SlackSource::new(Arc::new(MemoryStore::new()), factory, cfg);
+        // Not reachable through the public API (`load_credentials` sets both
+        // together and every path out of `Active` clears the client), but a
+        // source in this shape must wait, not spin.
+        src.phase = Phase::Active;
+        src.client = None;
+        src
+    }
+
+    /// `Active` without a client has nothing to run, and nothing it could run
+    /// would ever move a deadline, so it must report a real wait, never "now":
+    /// the loop would otherwise run at its floor for good.
+    #[tokio::test]
+    async fn an_active_source_without_a_client_waits_instead_of_reporting_due_now() {
+        let mut src = source_without_a_client();
+        assert!(
+            src.next_due() > Duration::ZERO,
+            "next_due() is zero for an Active source without a client"
+        );
+        assert!(src.loop_wait() >= MIN_LOOP_WAIT);
+
+        // A step with no time passing changes none of that.
+        src.step().await;
+        assert!(
+            src.next_due() > Duration::ZERO,
+            "next_due() is zero after a step of an Active source without a client"
+        );
+        assert!(src.loop_wait() >= MIN_LOOP_WAIT);
     }
 }

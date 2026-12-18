@@ -14,8 +14,10 @@
 //! * Every envelope with an `envelope_id` is acked before it is processed.
 //! * No frame (pings included) for the read deadline: the socket is dead.
 //! * Five failed reconnects in a row: one try every five minutes until Retry or
-//!   a wake, which reset the count. A drop after a healthy session and a wake
-//!   are not failures.
+//!   a wake, which reset the count. A drop after a session that stayed up
+//!   `stable_after` (30 s) and a wake are not failures; a connection that drops
+//!   sooner, `hello` or not, is one (a server that greets and drops at once
+//!   reaches the slow retry).
 //! * The socket URL carries a ticket and is never logged, nor is any error that
 //!   might quote it. Log lines carry closed words and counts only. It is also
 //!   parsed and checked before anything connects: `wss`, no userinfo, no port,
@@ -70,6 +72,9 @@ pub struct SocketTiming {
     pub jitter: f64,
     /// After five failures in a row: one try this often.
     pub slow_retry: Duration,
+    /// A connection that stayed up this long was healthy: its drop restarts
+    /// the backoff. One that dropped sooner counts as a failure.
+    pub stable_after: Duration,
     /// An envelope id (and a message ts) seen again within this is a duplicate.
     pub dedupe_ttl: Duration,
     /// An event that could not be queued (a flood) owes the engine one
@@ -93,6 +98,7 @@ impl Default for SocketTiming {
             backoff: [2, 4, 8, 16, 32].map(Duration::from_secs),
             jitter: 0.2,
             slow_retry: Duration::from_secs(5 * 60),
+            stable_after: Duration::from_secs(30),
             dedupe_ttl: Duration::from_secs(10 * 60),
             resync_gap: Duration::from_secs(5 * 60),
             manual_poll: Duration::from_millis(2),
@@ -405,7 +411,10 @@ impl Ctx {
             }
             match self.dial.clone().establish().await {
                 Ok(conn) => {
-                    failures = 0;
+                    // A `hello` is not health yet: a server that greets and drops
+                    // at once must still reach the slow retry. The count resets
+                    // only once a connection has stayed up (see `End::Dropped`).
+                    let up_at = self.clock.now_ms();
                     self.sent_off = None;
                     if self.cmd.send(SlackCommand::GoLive).await.is_err() {
                         close(conn).await;
@@ -414,18 +423,27 @@ impl Ctx {
                     info!("slack live channel up");
                     match self.serve(conn).await {
                         End::Wake => {
+                            failures = 0;
                             self.tell_off(None).await;
                             debug!("slack live channel closed for a wake");
                         }
                         End::Dropped => {
                             self.tell_off(None).await;
-                            debug!("slack live channel dropped");
-                            wait = Some(self.wait_after(0));
+                            let up_ms = self.clock.now_ms().saturating_sub(up_at);
+                            if up_ms >= self.timing.stable_after.as_millis() as u64 {
+                                // A healthy session ended: start the backoff over.
+                                failures = 0;
+                            } else {
+                                failures += 1;
+                            }
+                            debug!(failures, "slack live channel dropped");
+                            wait = Some(self.wait_after(failures));
                         }
                         End::LinkDisabled => {
                             self.tell_off(Some(LiveOffReason::SocketModeOff)).await;
                             info!(reason = "socket_mode_off", "slack live channel off");
                             self.park().await;
+                            failures = 0;
                         }
                         End::SignedOut => {}
                         End::EngineGone => return,
