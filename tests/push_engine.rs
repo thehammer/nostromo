@@ -4733,4 +4733,10 @@ async fn moving_a_review_between_needs_you_and_approved_replies_pushes_nothing_a
     );
     let (items, badge) = rig.waiting("dev-1");
     assert_eq!((items.len(), badge), (2, 2), "and nothing was withdrawn");
+
+    // While in approved replies it is still the same item: counted, not withdrawn.
+    rig.engine
+        .ingest(grouped_frame(vec![other], vec![replied]), t0 + secs(3700));
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2));
 }
