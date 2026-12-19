@@ -31,10 +31,27 @@ public func layoutPlan(
     width: WidthClass,
     content: [String: PaneContentWire] = [:]
 ) -> LayoutPlan {
-    Hudson.layoutPlan(
+    let plan = Hudson.layoutPlan(
         tree: tree,
         width: width,
         anchor: TabPlan.anchorPaneId,
         caption: { id in TabPlan.fallbackLabel(paneId: id, content: content[id]) }
     )
+    switch plan {
+    case .singleRegion(let entries): return .singleRegion(entries.map(TabPlan.chatLabelled))
+    case .regions(let node):         return .regions(chatLabelled(node))
+    }
+}
+
+private func chatLabelled(_ node: RegionNode) -> RegionNode {
+    switch node {
+    case .split(let direction, let children, let shares):
+        return .split(direction: direction, children: children.map(chatLabelled), shares: shares)
+    case .tabbed(let path, let tabs):
+        return .tabbed(path: path, tabs: tabs.map {
+            RegionTab(entry: TabPlan.chatLabelled($0.entry), content: chatLabelled($0.content))
+        })
+    case .bare:
+        return node
+    }
 }

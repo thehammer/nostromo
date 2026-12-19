@@ -1,7 +1,9 @@
 // Nostromo iOS — DynamicFocusView.swift
 //
-// Renders a focus's agent-authored pane tree on iOS (W5 — ios-curated-view-
-// parity rewrite).
+// The one focus screen's frame (`FocusScreenFrame`, shared by both hosts), the entry (`FocusScreen`)
+// and the paired machine's screen (`DynamicFocusView`): a focus's agent-authored pane tree on iOS (W5 —
+// ios-curated-view-parity rewrite) under the one frame of docs/prds/one-focus-screen.md. The first
+// tab is "Chat" (the conversation, `TranscriptView`); the title is always the focus's label.
 //
 // On iOS, real split views are impractical on a small screen, so the tree is
 // flattened "by meaning not geometry" into a single horizontal tab strip
@@ -62,209 +64,262 @@
 import SwiftUI
 import NostromoKit
 
-struct DynamicFocusView: View {
-    let tag:         String
-    let displayName: String
-    let agentName:   String
-    let viewName:    String
-    let client:      any DaemonTransport
+// MARK: - The entry
 
-    @EnvironmentObject var store: DaemonStore
-    /// Presents `ActivityStreamsSheet` (D5) — owned here, at the focus-view
-    /// level, rather than by `TranscriptView` or `PaneSurfaceView`, so it
-    /// survives a tab switch or rotation without disappearing underneath
-    /// the operator.
-    @State private var showActivitySheet = false
+/// The one destination for a personal focus: the paired machine's (`host == nil`) opens the screen
+/// with panes; another Mac's opens its chat on the same frame. Callers ask `FocusEntry` first; a
+/// built-in tag draws nothing here either (it never opens).
+struct FocusScreen: View {
+    let host: String?
+    let tag: String
+    let label: String
+
+    @EnvironmentObject private var store: DaemonStore
+
+    var body: some View {
+        if isBuiltInFocus(tag: tag, agentName: host == nil ? store.focuses[tag]?.agentName ?? "" : "") {
+            EmptyView()
+        } else if let host {
+            HostedChatView(host: host, tag: tag, label: label)
+        } else {
+            DynamicFocusView(tag: tag, label: label)
+        }
+    }
+}
+
+// MARK: - The frame
+
+/// The one frame both screens draw through: header, the PR line when there is a PR, then the tab
+/// strip (only when the focus has panes) over the content, whose Chat tab carries the bottom of Chat.
+/// This is the ONE file that reads the size class. The title is the focus's label on every tab.
+struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
+    let label: String
+    /// `nil`: no panes (every routed focus passes nil: it never reads the paired machine's layouts).
+    let layout: FocusLayoutModel?
+    let region: FocusRegionState
+    let prLine: String?
+    /// Whether `ActivityStreamsSheet` (D5) is up. The state is the screen's; the sheet is presented
+    /// HERE, at the frame, so it survives a tab switch or a rotation. Registered as a cover where a
+    /// chat's registry is in reach.
+    @Binding var showActivitySheet: Bool
+    let activityModel: ActivityStreamModel
+    let onSelect: (_ regionPath: String, _ paneId: String) -> Void
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let paneSurface: (String) -> PaneSurface
+    @ViewBuilder let chat: (_ chatShown: Bool) -> Chat
+
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.appCoverUp) private var appCoverUp
-    /// Tells the store when this focus's conversation end is on screen (the new-content marker clears then).
-    @State private var seen = SessionSeenReporter()
 
-    /// THE width read — the only one in the app (D1). Read here, mapped once
-    /// through `WidthClass`, and passed downward as a value; never re-read
-    /// further down the tree, and never consulted alongside anything about
-    /// the device.
+    /// THE width read — the only one in the app (D1). Read here, mapped once through `WidthClass`,
+    /// and passed downward as a value; never re-read further down the tree.
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     /// The region path used for the compact, single-strip presentation.
-    private static let regionPath = FocusRegionState.compactRegion
+    private static var regionPath: String { FocusRegionState.compactRegion }
 
-    /// `nil` (SwiftUI reporting no size class) and compact both mean
-    /// compact — the rule lives in `WidthClass.from(isRegular:)` so it is a
-    /// tested function rather than an inline `?? .compact` inside a view.
+    /// `nil` (SwiftUI reporting no size class) and compact both mean compact.
     private var width: WidthClass {
         WidthClass.from(isRegular: horizontalSizeClass.map { $0 == .regular })
     }
 
     var body: some View {
-        let layout = store.focusLayouts[tag] ?? FocusLayoutModel.initial
-        let plan   = layoutPlan(tree: layout.tree, width: width, content: layout.paneContent)
-
-        Group {
-            switch plan {
-            case .singleRegion(let entries):
-                if entries.count <= 1 {
-                    // Single pane: no tab chrome; identical to the previous
-                    // TranscriptView experience.
-                    transcriptView
-                } else {
-                    tabbedContent(plan: entries, layout: layout)
-                }
-            case .regions(let node):
-                regionContent(node: node, layout: layout)
-            }
+        let plan = layout.map { layoutPlan(tree: $0.tree, width: width, content: $0.paneContent) }
+        let chatShown = FocusChatShown.isShown(plan: plan, region: region)
+        VStack(spacing: 0) {
+            header()
+            if let prLine { PRLabelBar(text: prLine) }
+            content(plan: plan, chatShown: chatShown)
         }
-        .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
-                                                  coverUp: appCoverUp || showActivitySheet,
-                                                  contentLive: store.connected && replIsShown(plan)),
-                  initial: true) { _, inputs in
-            seen.follow(store.sessionActivity, key: SessionKey(host: "", tag: tag))
-            seen.inputs = inputs
-        }
-        .onDisappear { seen.stop() }
-        // Per-focus PR under review (W8) — a fixed-height top bar, present
-        // for every layout kind (single pane, tabbed strip, or regular-width
-        // regions) rather than threaded through each branch individually, so
-        // it can never be silently missing from one of them. Same "never
-        // absent, never changes height" contract as `activityTicker` below,
-        // mirrored at the opposite edge.
-        .safeAreaInset(edge: .top) { prLabelBar }
-        // Presented from the focus view — ABOVE the region hierarchy a
-        // width-class change tears down — so an open activity surface
-        // survives a rotation or a multitasking resize (W4 D5, W6 D5). A
-        // sheet presented from inside a region would vanish under the
-        // operator the instant the iPad turned; the L2 policy suite asserts
-        // structurally that none is.
+        .navigationTitle(label)
+        .navigationBarTitleDisplayMode(.inline)
+        // Presented from the frame — ABOVE the region hierarchy a width-class change tears down — so
+        // an open activity surface survives a rotation or a multitasking resize (W4 D5, W6 D5).
         .sheet(isPresented: $showActivitySheet) {
             ActivityStreamsSheet(model: activityModel)
         }
-        // D8: published downward as a VALUE so a surface renderer never has
-        // to re-read the size class. The sole intended consumer is the
-        // `pr_diff` renderer (W8), whose file-list-beside-hunks arrangement
-        // at regular width is a property of that renderer rather than of the
-        // region layout. Nothing else may read it — the L2 policy suite
-        // holds an explicit allowlist.
+        .chatCover(showActivitySheet)
+        // D8: published downward as a VALUE so a surface renderer never has to re-read the size class.
         .environment(\.nostromoWidthClass, width)
+        // The app switcher's snapshot is taken after `.inactive`, so anything but `.active` covers.
+        .overlay { if scenePhase != .active { FocusSnapshotCover() } }
     }
 
-    /// Whether the repl surface (the transcript) is what the operator is looking at. A regular-width
-    /// split is conservative: a hidden repl surface may still report geometry there, so it is not.
-    private func replIsShown(_ plan: LayoutPlan) -> Bool {
-        switch plan {
-        case .singleRegion(let entries):
-            if entries.count <= 1 { return true }
-            let region = store.focusRegionStates[tag] ?? FocusRegionState()
-            return region.frontmostPane(for: Self.regionPath, available: entries.map(\.paneId),
-                                        fallback: "repl") == "repl"
-        case .regions:
-            return false
+    @ViewBuilder
+    private func content(plan: LayoutPlan?, chatShown: Bool) -> some View {
+        if let layout, let plan {
+            switch plan {
+            case .singleRegion(let entries):
+                if entries.count <= 1 {
+                    chat(chatShown)
+                } else {
+                    tabbed(entries: entries, layout: layout, chatShown: chatShown)
+                }
+            case .regions(let node):
+                RegionContainerView(
+                    node:           node,
+                    region:         region,
+                    contentVersion: layout.paneContentVersion,
+                    reason:         { paneId in layout.paneAddress[paneId]?.reason },
+                    onSelect:       onSelect,
+                    surface:        { paneId in regionSurface(paneId, chatShown: chatShown) }
+                )
+            }
+        } else {
+            chat(chatShown)
         }
     }
 
-    // MARK: - Regular width: real regions (W6)
-
-    /// The daemon's splits as real, simultaneously-visible regions. The
-    /// arrangement comes entirely from `layoutPlan`; this view supplies only
-    /// the per-pane surfaces, which are the same ones the compact strip
-    /// renders.
-    private func regionContent(node: RegionNode, layout: FocusLayoutModel) -> some View {
-        let region = store.focusRegionStates[tag] ?? FocusRegionState()
-        return RegionContainerView(
-            node:           node,
-            region:         region,
-            contentVersion: layout.paneContentVersion,
-            reason:         { paneId in layout.paneAddress[paneId]?.reason },
-            onSelect:       { regionPath, paneId in
-                store.selectPane(tag: tag, regionPath: regionPath, paneId: paneId)
-            },
-            surface:        { paneId in paneContentView(for: paneId, layout: layout) }
-        )
-        .navigationTitle(displayName)
-        .navigationBarTitleDisplayMode(.inline)
+    /// One region's surface: Chat's container for `"repl"` (hidden from VoiceOver and touch while it is
+    /// not the region's frontmost), the pane's own surface otherwise.
+    @ViewBuilder
+    private func regionSurface(_ paneId: String, chatShown: Bool) -> some View {
+        if paneId == "repl" {
+            chat(chatShown)
+                .accessibilityHidden(!chatShown)
+                .allowsHitTesting(chatShown)
+        } else {
+            paneSurface(paneId)
+        }
     }
 
-    // MARK: - Multi-pane presentation
-
-    /// The tab strip plus its resident, visibility-toggled pane content —
-    /// only ever reached when `plan` has more than one entry (see `body`).
-    private func tabbedContent(plan: [TabPlanEntry], layout: FocusLayoutModel) -> some View {
-        let region    = store.focusRegionStates[tag] ?? FocusRegionState()
-        let available = plan.map(\.paneId)
-        let frontmost = region.frontmostPane(for: Self.regionPath, available: available, fallback: "repl")
-        let reason    = layout.paneAddress[frontmost]?.reason
-
+    /// The tab strip plus its resident, visibility-toggled content: the Chat container and each
+    /// pane's surface, all kept alive so scroll position and view-local state survive a tab switch.
+    private func tabbed(entries: [TabPlanEntry], layout: FocusLayoutModel, chatShown: Bool) -> some View {
+        let frontmost = region.frontmostPane(for: Self.regionPath, available: entries.map(\.paneId),
+                                             fallback: "repl")
         return VStack(spacing: 0) {
             TabStripView(
-                entries: plan,
+                entries: entries,
                 frontmostPaneId: frontmost,
-                reason: reason,
+                reason: layout.paneAddress[frontmost]?.reason,
                 isUnread: { paneId in
-                    region.isUnread(
-                        paneId: paneId, regionPath: Self.regionPath,
-                        contentVersion: layout.paneContentVersion[paneId] ?? 0
-                    )
+                    region.isUnread(paneId: paneId, regionPath: Self.regionPath,
+                                    contentVersion: layout.paneContentVersion[paneId] ?? 0)
                 },
-                onSelect: { paneId in
-                    store.selectPane(tag: tag, regionPath: Self.regionPath, paneId: paneId)
-                }
+                onSelect: { paneId in onSelect(Self.regionPath, paneId) }
             )
-
             ZStack {
-                ForEach(plan, id: \.paneId) { entry in
-                    paneContentView(for: entry.paneId, layout: layout)
-                        .opacity(entry.paneId == frontmost ? 1 : 0)
-                        .allowsHitTesting(entry.paneId == frontmost)
-                        .accessibilityHidden(entry.paneId != frontmost)
+                ForEach(entries, id: \.paneId) { entry in
+                    if entry.paneId == "repl" {
+                        chat(chatShown)
+                            .opacity(chatShown ? 1 : 0)
+                            .allowsHitTesting(chatShown)
+                            .accessibilityHidden(!chatShown)
+                    } else {
+                        paneSurface(entry.paneId)
+                            .opacity(entry.paneId == frontmost ? 1 : 0)
+                            .allowsHitTesting(entry.paneId == frontmost)
+                            .accessibilityHidden(entry.paneId != frontmost)
+                    }
                 }
             }
         }
-        .navigationTitle(plan.first(where: { $0.paneId == frontmost })?.label ?? displayName)
-        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// An overlay over this screen's own content while the app is not active (so the app switcher's
+/// snapshot shows the app's name instead of the conversation or a pane). It covers this view only:
+/// not the navigation bar title (the focus's label) and not a presented sheet (the activity sheet,
+/// the card's full-screen reader). It is also up whenever the scene is inactive for any reason
+/// (the Face ID prompt, Control Center, Notification Center).
+private struct FocusSnapshotCover: View {
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color(.systemBackground))
+            Text("Nostromo").font(.title2.weight(.semibold)).foregroundStyle(.secondary)
+        }
+        .ignoresSafeArea()
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - The paired machine's screen
+
+struct DynamicFocusView: View {
+    let tag:   String
+    let label: String
+
+    @EnvironmentObject var store: DaemonStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.appCoverUp) private var appCoverUp
+    /// Presents `ActivityStreamsSheet` from the frame; the ticker on a pane surface opens it.
+    @State private var showActivitySheet = false
+    /// Tells the store when this focus's conversation end is on screen (the new-content marker clears then).
+    @State private var seen = SessionSeenReporter()
+
+    private var agentName: String { store.focuses[tag]?.agentName ?? "" }
+    private var viewName: String { store.focuses[tag]?.displayName ?? "" }
+
+    var body: some View {
+        let layout = store.focusLayouts[tag] ?? FocusLayoutModel.initial
+        let region = store.focusRegionStates[tag] ?? FocusRegionState()
+        let pr = store.focusPR(host: nil, tag: tag)
+        ObservesHeld(transcript: store.transcriptStore(for: tag)) { held in
+        FocusScreenFrame(
+            label: label,
+            layout: layout,
+            region: region,
+            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: held),
+            showActivitySheet: $showActivitySheet,
+            activityModel: activityModel,
+            onSelect: { regionPath, paneId in
+                store.selectPane(tag: tag, regionPath: regionPath, paneId: paneId)
+            },
+            header: { PairedFocusHeader(transcript: store.transcriptStore(for: tag)) },
+            paneSurface: { paneId in paneContentView(for: paneId, layout: layout) },
+            chat: { chatShown in
+                transcriptView
+                    .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
+                                                              coverUp: appCoverUp || showActivitySheet,
+                                                              contentLive: store.connected && chatShown),
+                              initial: true) { _, inputs in
+                        seen.follow(store.sessionActivity, key: SessionKey(host: "", tag: tag))
+                        seen.inputs = inputs
+                    }
+            }
+        )
+        }
+        // The paired machine's own content, as the Queue tab reports it (never per tab).
+        .reportsScreen(.list(hosts: [], includesPrimary: true))
+        .onDisappear { seen.stop() }
     }
 
     // MARK: - Per-pane content
 
     @ViewBuilder
     private func paneContentView(for paneId: String, layout: FocusLayoutModel) -> some View {
-        if paneId == "repl" {
-            transcriptView
-        } else {
-            PaneSurfaceView(
-                tag:       tag,
-                paneId:    paneId,
-                content:   layout.paneContent[paneId],
-                freshness: layout.paneFreshness[paneId],
-                address:   layout.paneAddress[paneId],
-                saveScrollKey: { key in store.setScrollKey(tag: tag, paneId: paneId, key: key) },
-                restoreScroll: { range in
-                    store.scrollRestore(tag: tag, paneId: paneId, visibleRange: range)
-                },
-                saveDiffFileScrollKey: { file, key in
-                    store.setDiffFileScrollKey(tag: tag, paneId: paneId, file: file, key: key)
-                },
-                restoreDiffFileScrollKey: { file, range in
-                    store.diffFileScrollRestore(tag: tag, paneId: paneId, file: file, visibleRange: range)
-                },
-                saveSelectedDiffFile: { path, identity in
-                    store.setSelectedDiffFile(tag: tag, paneId: paneId, path: path, identity: identity)
-                },
-                restoreSelectedDiffFile: { identity in
-                    store.selectedDiffFile(tag: tag, paneId: paneId, identity: identity)
-                }
-            )
-            .environmentObject(store)
-            // Ambient activity (W4, D3): a plain bottom inset on non-repl
-            // surfaces, which have no input bar of their own to compose
-            // above. Re-hosted here after the W5 rewrite (D9) — every
-            // non-repl surface still carries the ticker.
-            .safeAreaInset(edge: .bottom) { activityTicker }
-        }
+        PaneSurfaceView(
+            tag:       tag,
+            paneId:    paneId,
+            content:   layout.paneContent[paneId],
+            freshness: layout.paneFreshness[paneId],
+            address:   layout.paneAddress[paneId],
+            saveScrollKey: { key in store.setScrollKey(tag: tag, paneId: paneId, key: key) },
+            restoreScroll: { range in
+                store.scrollRestore(tag: tag, paneId: paneId, visibleRange: range)
+            },
+            saveDiffFileScrollKey: { file, key in
+                store.setDiffFileScrollKey(tag: tag, paneId: paneId, file: file, key: key)
+            },
+            restoreDiffFileScrollKey: { file, range in
+                store.diffFileScrollRestore(tag: tag, paneId: paneId, file: file, visibleRange: range)
+            },
+            saveSelectedDiffFile: { path, identity in
+                store.setSelectedDiffFile(tag: tag, paneId: paneId, path: path, identity: identity)
+            },
+            restoreSelectedDiffFile: { identity in
+                store.selectedDiffFile(tag: tag, paneId: paneId, identity: identity)
+            }
+        )
+        .environmentObject(store)
+        // Ambient activity (W4, D3): a plain bottom inset on pane surfaces, which have no input bar.
+        .safeAreaInset(edge: .bottom) { activityTicker }
     }
 
     // MARK: - Ambient activity (ios-curated-view-parity W4)
 
-    /// This focus's assembled activity model — an empty (neutral "waiting")
-    /// model when nothing has arrived for this tag yet, never `nil`.
+    /// This focus's assembled activity model: an empty (neutral "waiting") model when nothing has
+    /// arrived for this tag yet, never `nil`.
     private var activityModel: ActivityStreamModel {
         store.activityModels[tag] ?? ActivityStreamModel()
     }
@@ -276,19 +331,6 @@ struct DynamicFocusView: View {
         )
     }
 
-    // MARK: - Per-focus PR under review (W8)
-
-    /// This focus's PR under review, or the explicit "no PR" string — never
-    /// empty, never absent. The PR always wins over any other candidate
-    /// (there's no session-summary/disambiguation fallback in a per-focus
-    /// view the way there is in the sidebar/focus-list row, so `fallback` is
-    /// always `nil` here).
-    private var prLabelBar: some View {
-        let pr = store.perriCurrentPr(for: tag)
-        let text = FocusPRLabel.secondary(repo: pr?.repo, number: pr?.prNumber, fallback: nil)
-        return PRLabelBar(text: text)
-    }
-
     // MARK: - Sub-views
 
     private var transcriptView: some View {
@@ -296,9 +338,8 @@ struct DynamicFocusView: View {
             tag:         tag,
             agentName:   agentName,
             viewName:    viewName,
-            // Owned by `DaemonStore`, not by the view (D5): a width-class
-            // change rebuilds this hierarchy, and a view-owned store would
-            // blank the transcript and re-request it from the daemon.
+            // Owned by `DaemonStore`, not by the view (D5): a width-class change rebuilds this
+            // hierarchy, and a view-owned store would blank the transcript and re-request it.
             store:       store.transcriptStore(for: tag),
             saveScrollKey: { key in store.setScrollKey(tag: tag, paneId: "repl", key: key) },
             restoreScroll: { range in
@@ -306,5 +347,56 @@ struct DynamicFocusView: View {
             },
             onEndVisible: { seen.endOnScreen = $0 }
         )
+    }
+}
+
+/// Re-renders its content when the focus's held state changes: the screen's own body does not
+/// observe the transcript store, and the PR line must go while the focus is held.
+private struct ObservesHeld<Content: View>: View {
+    @ObservedObject var transcript: TranscriptStore
+    @ViewBuilder let content: (_ held: Bool) -> Content
+
+    var body: some View { content(transcript.held != nil) }
+}
+
+/// The paired machine's header: the same look as another Mac's chat header. The host, the status,
+/// and, while there is no connection, the "Not current" lines. No Stop (decision 3).
+private struct PairedFocusHeader: View {
+    @ObservedObject var transcript: TranscriptStore
+    @EnvironmentObject private var store: DaemonStore
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text(HostNames.primary)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.secondary.opacity(0.18)))
+                if transcript.held == nil, store.connected,
+                   let status = HostedChatStatus.statusText(state: transcript.state, turns: transcript.turns,
+                                                            hasPendingDecision: false) {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
+                Spacer(minLength: 0)
+            }
+            if !store.connected {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let updated = store.lastKnownAt {
+                        Text(HostedChatCopy.notCurrent(lastUpdated: updated)).font(.caption.weight(.semibold))
+                    }
+                    Text(HostedChatCopy.noConnection).font(.caption)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
     }
 }

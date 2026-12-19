@@ -117,22 +117,21 @@ private struct HostedChatContent: View {
     }
 
     var body: some View {
-        Group {
-            if case .staysOnHost(let kept) = chat.phase {
-                staysCard(kept)
-            } else if chat.phase == .loading && chat.turns.isEmpty {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                // This gesture is an ancestor of every approval card in the view tree (it wraps the whole
-                // conversation). It runs no action: it only records that a finger is down (`dragging`). The
-                // policy scan allows exactly this and nothing else there. iOS 17 has no scroll-phase callback;
-                // a drag that starts on a button still counts, which errs toward "leave it alone".
-                conversation
-                    .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
-            }
-        }
-        .navigationTitle(label)
-        .navigationBarTitleDisplayMode(.inline)
+        let pr = store.focusPR(host: host, tag: tag)
+        // Another Mac's focus has no panes until its layout reaches the phone: `layout: nil`, never the
+        // paired machine's (a satellite's tag can equal a primary tag).
+        FocusScreenFrame(
+            label: label,
+            layout: nil,
+            region: FocusRegionState(),
+            prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: isStaysOnHost),
+            showActivitySheet: .constant(false),
+            activityModel: ActivityStreamModel(),
+            onSelect: { _, _ in },
+            header: { header },
+            paneSurface: { _ in EmptyView() },
+            chat: { shown in chatBody(shown) }
+        )
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -172,9 +171,6 @@ private struct HostedChatContent: View {
                 .chatCover(showingModeMenu)
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) { header }
-        // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
-        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         // The mode popover is registered here as well as on its toolbar button: toolbar content is hosted
         // outside the chat's own hierarchy, and a reporter that could not see `chatCovers` would silently
         // do nothing. This one is certainly inside the environment set on the next line.
@@ -185,13 +181,36 @@ private struct HostedChatContent: View {
         // may be photographed for the screenshot offer.
         .reportsScreen(.chat(host: host))
         .reportsPrompt(covers.anyUp)
+        .onDisappear { seen.stop() }
+    }
+
+    // MARK: - Chat (the Chat tab's content: the conversation and the bottom of Chat)
+
+    /// The conversation with its box (or the one line why not) pinned under it, on Chat only. `shown`
+    /// is the frame's `FocusChatShown`: false while a pane tab is in front.
+    private func chatBody(_ shown: Bool) -> some View {
+        Group {
+            if case .staysOnHost(let kept) = chat.phase {
+                staysCard(kept)
+            } else if chat.phase == .loading && chat.turns.isEmpty {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                // This gesture is an ancestor of every approval card in the view tree (it wraps the whole
+                // conversation). It runs no action: it only records that a finger is down (`dragging`). The
+                // policy scan allows exactly this and nothing else there. iOS 17 has no scroll-phase callback;
+                // a drag that starts on a button still counts, which errs toward "leave it alone".
+                conversation(chatShown: shown)
+                    .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
+            }
+        }
+        // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
+        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
         .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
-                                                  coverUp: seenCoverUp,
+                                                  coverUp: seenCoverUp || !shown,
                                                   contentLive: chat.phase == .live), initial: true) { _, inputs in
             seen.follow(store.sessionActivity, key: SessionKey(host: host, tag: tag))
             seen.inputs = inputs
         }
-        .onDisappear { seen.stop() }
     }
 
     // MARK: - Footer
@@ -446,7 +465,7 @@ private struct HostedChatContent: View {
         .padding(.bottom, 12)
     }
 
-    private var conversation: some View {
+    private func conversation(chatShown: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -498,9 +517,12 @@ private struct HostedChatContent: View {
             .onChange(of: dragging) { _, isDragging in
                 if !isDragging { refreshPlace(proxy) }
             }
+            // Handed an EMPTY area while Chat is not the tab he sees (the inner call is the chat's own rule,
+            // unchanged): a hidden card's end of text can never count as read.
             .environment(\.approvalVisibleArea,
-                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
-                                                        coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)))
+                         FocusCardArea.area(ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
+                                                                           coverUp: ChatCovers.coverUp(chat: covers.anyUp, app: appCoverUp)),
+                                            chatShown: chatShown))
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom { latestButton(proxy) }
             }
@@ -515,7 +537,7 @@ private struct HostedChatContent: View {
             // The approval card's own haptics, apart from the chat's: a card that becomes the current
             // one (a light tick, once per card), and this phone's own answer's outcome.
             .sensoryFeedback(trigger: actions.approvalFeedbackSnapshot(
-                currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: scenePhase == .active)) { old, new in
+                currentCardId: currentCardId, seenCardIds: seenCardIds, appActive: scenePhase == .active && chatShown)) { old, new in
                 switch ApprovalFeedback.event(from: old, to: new) {
                 case .arrival: return .selection
                 case .allowed: return .success

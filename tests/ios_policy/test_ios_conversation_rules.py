@@ -288,7 +288,8 @@ def scroll_path_violations(code, scrolls):
     `scrollToLatest` or the Latest button's function; both automatic `onChange` handlers go through
     `scrollToLatest`."""
     out = []
-    conv = _body_span(code, r"\bvar\s+conversation\s*:\s*some\s+View\s*\{")
+    conv = (_body_span(code, r"\bvar\s+conversation\s*:\s*some\s+View\s*\{")
+            or _body_span(code, r"\bfunc\s+conversation\s*\([^)]*\)\s*->\s*some\s+View\s*\{"))
     if conv is None:
         return ["the chat view has no `conversation`: the scan is stale"]
     body = code[conv[0]:conv[1]]
@@ -347,8 +348,9 @@ def chat_view_latest_violations(source):
     for m in sets:
         args = call_args(code, m.start() + len(".environment"))
         value = args.split(",", 1)[1] if "," in args else ""
-        if not re.match(r"\s*ApprovalEndVisibility\.cardArea\(", value):
-            out.append("approvalVisibleArea is set from %r, not ApprovalEndVisibility.cardArea(" % value.strip()[:50])
+        if not re.match(r"\s*FocusCardArea\.area\(\s*ApprovalEndVisibility\.cardArea\(", value):
+            out.append("approvalVisibleArea is set from %r, not FocusCardArea.area(ApprovalEndVisibility.cardArea("
+                       % value.strip()[:50])
     if len(re.findall(r"\bapprovalVisibleArea\b", code)) != len(sets):
         out.append("approvalVisibleArea is named outside the one .environment(...) that sets it")
     return out
@@ -451,7 +453,7 @@ struct BlockView: View {
 CHAT_VIEW_OK = r'''
 struct HostedChatView: View {
     private static let bottomID = "hosted-chat-bottom"
-    var body: some View { conversation }
+    var body: some View { conversation(chatShown: true) }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
         proxy.scrollTo(Self.bottomID, anchor: .bottom)
@@ -462,7 +464,7 @@ struct HostedChatView: View {
         Button("Latest") { withAnimation { proxy.scrollTo(Self.bottomID, anchor: .bottom) } }
     }
 
-    private var conversation: some View {
+    private func conversation(chatShown: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -478,7 +480,8 @@ struct HostedChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { visibleArea = $0 }
             .environment(\.approvalVisibleArea,
-                         ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom, coverUp: covers.anyUp))
+                         FocusCardArea.area(ApprovalEndVisibility.cardArea(chat: visibleArea, latestButtonShown: !atBottom,
+                                                                           coverUp: covers.anyUp), chatShown: chatShown))
             .sensoryFeedback(trigger: ChatFeedback.Snapshot(messages: actions.messages, stop: actions.stopProgress,
                                                             answers: actions.answerProgress)) { old, new in
                 switch ChatFeedback.event(from: old, to: new) {

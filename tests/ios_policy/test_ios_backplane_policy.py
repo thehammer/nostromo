@@ -685,22 +685,20 @@ def _block_end(code, open_index):
 
 
 def focus_list_routing_violations(source):
-    """`FocusListView`: the primary's client, transcript and navigation are named only inside the
-    `if section.host.isPrimary { ... }` branch. Everything outside it (the satellite's `else`, the
-    sheet it opens, the rest of the file) names none of them."""
+    """`FocusListView`, after the one focus screen (S1b): every personal focus opens ONE destination,
+    `FocusScreen(`, decided by `FocusEntry.destination(`; the `work` sheet (`HostedFocusSheet(`) survives for
+    `.workSheet`. The list names neither screen type directly, nor the primary's client or transcript, so a
+    satellite's row can never be wired to the primary's own machinery from here."""
     code = _strip_line_comments(source)
-    guards = list(PRIMARY_GUARD.finditer(code))
-    if len(guards) != 1:
-        return ["expected exactly one `if section.host.isPrimary {` branch, found %d" % len(guards)]
-    start = guards[0].end() - 1
-    end = _block_end(code, start)
-    if end < 0:
-        return ["the primary branch is not balanced"]
     out = []
-    if not PRIMARY_ONLY.search(code[start:end]):
-        out.append("the primary branch no longer opens the primary's focus: the scan is stale")
-    outside = code[:guards[0].start()] + code[end:]
-    out += ["%r outside the primary branch" % m.group(0) for m in PRIMARY_ONLY.finditer(outside)]
+    for needed in ("FocusScreen(", "FocusEntry.destination(", "HostedFocusSheet(", "case .workSheet"):
+        if needed not in code:
+            out.append("the focus list no longer names %r: the scan is stale" % needed)
+    for m in PRIMARY_ONLY.finditer(code):
+        out.append("%r named in the focus list" % m.group(0))
+    for banned in ("DynamicFocusView(", "HostedChatView("):
+        if banned in code:
+            out.append("%r named in the focus list: one destination is FocusScreen(" % banned)
     return out
 
 
@@ -737,36 +735,37 @@ class HostedContentReadOnlyPolicyTests(unittest.TestCase):
         ok = [("V.swift", "// Approve is hidden: the phone answers nothing\nlet approvalLine = 1\nlet x = 2")]
         self.assertEqual(answering_call_violations(ok), [])
 
-    def test_the_satellite_branch_of_the_focus_list_never_reaches_the_primarys_client(self):
+    def test_the_focus_list_has_one_destination_and_the_work_sheet_survives(self):
         self.assertEqual(focus_list_routing_violations(_read(FOCUS_LIST_VIEW)), [])
 
-    def test_bites_when_the_satellite_branch_is_routed_to_the_primarys_client(self):
+    def test_bites_when_the_focus_list_routes_around_the_one_destination(self):
         real = _read(FOCUS_LIST_VIEW)
-        routed = ("DynamicFocusView(tag: meta.tag, displayName: label, agentName: meta.agentName, "
-                  "viewName: meta.displayName, client: store.client)")
-        # (a) the satellite's Button now opens the primary's focus view
-        a = real.replace("let selection = HostedFocusSelection(", routed + "\n let selection = HostedFocusSelection(", 1)
+        # (a) a row opens the primary's screen directly
+        a = real.replace("FocusScreen(host: selection.host", "DynamicFocusView(tag: meta.tag, label: label); FocusScreen(host: selection.host", 1)
         self.assertNotEqual(a, real)
         self.assertTrue(focus_list_routing_violations(a))
-        # (b) only the client is reached from the satellite's sheet or elsewhere
-        b = real.replace("Button(\"Done\") { dismiss() }", "Button(\"Done\") { _ = store.client }", 1)
+        # (b) a satellite's row opens the chat directly
+        b = real.replace("FocusScreen(host: selection.host", "HostedChatView(host: selection.host, tag: t, label: l); FocusScreen(host: selection.host", 1)
         self.assertNotEqual(b, real)
         self.assertTrue(focus_list_routing_violations(b))
-        # (c) the guard is dropped, so every row (satellites too) takes the primary's route
-        c = real.replace("if section.host.isPrimary {", "if true {", 1)
+        # (c) the primary's client is reached from the list
+        c = real.replace("Button(\"Done\") { dismiss() }", "Button(\"Done\") { _ = store.client }", 1)
         self.assertNotEqual(c, real)
         self.assertTrue(focus_list_routing_violations(c))
-        # (d) the guard is inverted: the satellite's rows take the primary's route
-        d = real.replace("if section.host.isPrimary {", "if !section.host.isPrimary {", 1)
+        # (d) the work sheet is dropped
+        d = real.replace("HostedFocusSheet(selection: selection)", "EmptyView()", 1)
         self.assertNotEqual(d, real)
         self.assertTrue(focus_list_routing_violations(d))
-        # (e) a NavigationLink to the transcript in the satellite branch
-        e = real.replace("let selection = HostedFocusSelection(", "_ = NavigationLink(destination: TranscriptView())\n let selection = HostedFocusSelection(", 1)
+        # (e) the decision no longer comes from the Kit's rule
+        e = real.replace("FocusEntry.destination(", "somethingElse(", 1)
+        self.assertNotEqual(e, real)
         self.assertTrue(focus_list_routing_violations(e))
+        # (f) a NavigationLink to the transcript
+        f = real + "\nlet x = NavigationLink(destination: TranscriptView())\n"
+        self.assertTrue(focus_list_routing_violations(f))
 
-    def test_ignores_the_primary_branch_and_comments_in_the_satellite_branch(self):
-        ok = ("if section.host.isPrimary {\n NavigationLink { DynamicFocusView(client: store.client) } label: {}\n"
-              "} else {\n // not DynamicFocusView, not store.client\n Button {} label: {}\n}")
+    def test_ignores_comments_in_the_focus_list(self):
+        ok = _read(FOCUS_LIST_VIEW) + "\n// not DynamicFocusView(, not HostedChatView(, not store.client\n"
         self.assertEqual(focus_list_routing_violations(ok), [])
 
     def test_between_finds_and_bounds_a_region(self):

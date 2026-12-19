@@ -1076,7 +1076,8 @@ class RealTreeTests(unittest.TestCase):
         files = app_view_sources()
         tree = chat_tree(files)
         for name in ("HostedChatView.swift", "HostedChatComposer.swift", "ComposerAttachButton.swift",
-                     "OutgoingMessageRow.swift", "ApprovalCardView.swift", "TranscriptBlocks.swift"):
+                     "OutgoingMessageRow.swift", "ApprovalCardView.swift", "TranscriptBlocks.swift",
+                     "DynamicFocusView.swift"):  # the one focus screen's frame (activity sheet) is in the chat's tree
             self.assertIn(name, tree, "the tree walk is stale")
         self.assertEqual(cover_violations(files), [])
 
@@ -1220,6 +1221,8 @@ def screen_report_violations(sources):
         "PerriView.swift": r"\.reportsScreen\(VisibleScreen\.perri\(",
         "HostedChatView.swift": r"\.reportsScreen\(\.chat\(host:\s*host\)\)",
         "DeviceSettingsView.swift": r"\.reportsScreen\(\.settings\)",
+        # The paired machine's focus screen: its own content, as the Queue tab reports it; never per tab.
+        "DynamicFocusView.swift": r"\.reportsScreen\(\.list\(hosts:\s*\[\],\s*includesPrimary:\s*true\)\)",
     }
     out = []
     for name, pattern in wanted.items():
@@ -1964,8 +1967,8 @@ class BoxPlaceBitesTests(unittest.TestCase):
 
     def test_bites_when_the_composer_is_drawn_outside_the_footer(self):
         real = _read(CHAT_VIEW)
-        mutated = real.replace(".safeAreaInset(edge: .top, spacing: 0) { header }",
-                               ".safeAreaInset(edge: .top, spacing: 0) { header }\n        .overlay { HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress) }")
+        mutated = real.replace(".reportsPrompt(covers.anyUp)",
+                               ".reportsPrompt(covers.anyUp)\n        .overlay { HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress) }")
         self.assertNotEqual(mutated, real)
         self.assertTrue(box_place_violations(self.files(**{"HostedChatView.swift": mutated})))
         other = self.files(**{"TranscriptBlocks.swift": _read(BLOCKS) + "\nlet c = HostedChatComposer(actions: a, host: h, hostEgress: nil)\n"})

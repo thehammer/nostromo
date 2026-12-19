@@ -843,6 +843,11 @@ def check_pr_label_bar_wired_into_dynamic_focus_view(files):
     path, source = match if match else ("iOS/Nostromo/Views/DynamicFocusView.swift", "")
     if "PRLabelBar" not in source:
         violations.append((path, "DynamicFocusView.swift does not reference PRLabelBar"))
+    # One focus screen (S1b): the bar is the frame's, drawn only when the focus has a PR under review
+    # (no "No PR" line), once.
+    elif len(re.findall(r"PRLabelBar\(", source)) != 1 or not re.search(
+            r"if\s+let\s+prLine\s*\{\s*PRLabelBar\(text:\s*prLine\)\s*\}", source):
+        violations.append((path, "PRLabelBar is not drawn once, under `if let prLine`, in the frame"))
     return violations
 
 
@@ -2665,8 +2670,14 @@ class PRLabelBarWiredIntoDynamicFocusViewTests(unittest.TestCase):
         self.assertEqual(len(violations), 1)
 
     def test_passes_when_prlabelbar_is_still_referenced(self):
-        source = "private var prLabel: some View { PRLabelBar(repo: r, number: n) }"
+        source = "VStack { if let prLine { PRLabelBar(text: prLine) } }"
         self.assertEqual(check_pr_label_bar_wired_into_dynamic_focus_view([("DynamicFocusView.swift", source)]), [])
+
+    def test_bites_when_the_bar_is_drawn_without_a_pr(self):
+        # S1b: no "No PR" line: the bar is drawn only under `if let prLine`.
+        source = "VStack { PRLabelBar(text: prLine ?? \"No PR\") }"
+        violations = check_pr_label_bar_wired_into_dynamic_focus_view([("DynamicFocusView.swift", source)])
+        self.assertEqual(len(violations), 1)
 
 
 # --------------------------------------------------------------------------
