@@ -12,10 +12,10 @@ import AppKit
 // by raw-component arithmetic):
 //   - Bar bodies. The mock's rod is α 0.95 / 0.6 / 0.85 (B and C), which leaves the red bar (`needsYouNow`) at
 //     about 2.0:1 against the 3:1 floor for non-text. Now α 1.0 / 0.95 / 0.95: the red bar keeps 3.04:1 at worst
-//     (over A's active fill at its top), the others 3.3:1 or more. A's body ends at α 1.0, not the mock's 0.75.
+//     (over A's blocked fill at its top), the others 3.3:1 or more. A's body ends at α 1.0, not the mock's 0.75.
 //   - Fills. The mock's sheen starts at α 0.30 and A's tint at 0.26: `fgMuted` over the blocked (red) row fell
 //     to about 4.4:1, against 4.5:1. Now B and C's sheen starts at the flat alpha less 0.02 (0.14 blocked, 0.10
-//     active), A's tint at the flat alpha plus 0.06 (0.22, 0.18). C's glow is drawn behind a translucent
+//     active), A's tint at the flat alpha plus 0.03 (0.19, 0.15: `fgMuted` on a built-in's second line, over the active row, needs 0.155 or less). C's glow is drawn behind a translucent
 //     capsule, so it shows inside it as well: it is α 0.06, not the mock's 0.35.
 //   - The top highlight is a short sheen, at most 2.5 pt deep (the mock fades it over the whole height; the
 //     plan's 35% would reach the text).
@@ -202,7 +202,7 @@ enum SidebarRowStyleSpec {
     }
 
     private static func softGlossFill(bounds: CGRect, base: RGBA, flatAlpha: Double, k: Double) -> FillSpec {
-        let top = flatAlpha + 0.06, bottom = max(flatAlpha - 0.06, 0.02)
+        let top = flatAlpha + 0.03, bottom = max(flatAlpha - 0.06, 0.02)
         return FillSpec(
             shape: bounds, cornerRadius: 0,
             body: .vertical([Stop(location: 0, color: base.withAlpha(top)), Stop(location: 1, color: base.withAlpha(bottom))]),
