@@ -444,7 +444,7 @@ final class HostedContentTests: XCTestCase {
         XCTAssertEqual(section.groups.map(\.title),
                        ["Needs you", "Bumps ready to approve together", "Waiting on author", "Approved, replies", "Held",
                         "Deferred / ignored", "Checks failing or pending"])
-        XCTAssertEqual(section.groups.map { $0.rows.count }, [2, 1, 1, 2, 2, 1])
+        XCTAssertEqual(section.groups.map { $0.rows.count }, [2, 1, 1, 1, 2, 2, 1])
     }
 
     func testABlockWithNoRowsIsLeftOut() throws {
