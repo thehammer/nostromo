@@ -134,7 +134,7 @@ final class TabBadgesTests: XCTestCase {
     }
 
     func testNoOtherGroupEverCountsOnThePrimaryOrOnASatellite() {
-        let others: [QueueGroup] = [.bumpsReady, .awaitingAuthor, .held, .deferred, .ignored, .ciNotReady]
+        let others: [QueueGroup] = [.bumpsReady, .awaitingAuthor, .approvedReplies, .held, .deferred, .ignored, .ciNotReady]
         let queue = others.enumerated().map { item("acme/web", $0.offset + 1, $0.element) }
         let satellite = personal("studio", others.enumerated().map { item("acme/api", $0.offset + 1, $0.element) },
                                  hidden: others.enumerated().map { item("acme/cli", $0.offset + 1, $0.element) })

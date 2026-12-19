@@ -304,6 +304,21 @@ final class DaemonStoreHostedTests: XCTestCase {
         XCTAssertFalse(section.isReadOnly, "a replica takes a change")
     }
 
+    func testASatellitesApprovedRepliesRowIsDrawnInItsOwnBlockAfterWaitingOnAuthorAndCounted() async throws {
+        let (store, transport) = await makeStore(cache: makeCache())
+        await deliver(hostsFrame([("studio", "personal", nil)]), via: transport)
+
+        await deliver(curatedPerriFrame(host: "studio", queue: [groupedItem("acme/web", 1, group: "needs_you")],
+                                        hidden: [groupedItem("acme/web", 3, group: "approved_replies"),
+                                                 groupedItem("acme/web", 2, group: "awaiting_author")],
+                                        store: "replica"), via: transport)
+
+        let state = try XCTUnwrap(store.hostedPerri["studio"])
+        XCTAssertEqual(QueueCounts.of(state.queue + state.hidden).approvedReplies, 1)
+        let section = try XCTUnwrap(store.perriSections(primaryName: primaryName).first)
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .awaitingAuthor, .approvedReplies])
+    }
+
     func testAWorkSatellitesStoreOffMakesItsSectionReadOnly() async throws {
         let (store, transport) = await makeStore(cache: makeCache())
         await deliver(hostsFrame([("kobe", "work", nil)]), via: transport)

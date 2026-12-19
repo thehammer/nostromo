@@ -134,7 +134,7 @@ the grant id and challenge to confirm).
 and held decisions, across the primary and its satellites; that is what a snapshot carries, so the wrist count equals
 the phone's Queue count. It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
 Perri badge (`TabBadges.perri`), built from `perri_state`, which a snapshot does not carry. A watch that shows
-"0 needs you" says nothing about reviews waiting. No transcripts, pane content, approval cards, Fred, Teri, mail,
+"0 needs you" says nothing about reviews waiting. PRs the operator approved that only drew replies (the Perri queue's Approved, replies group) are in no badge or count. No transcripts, pane content, approval cards, Fred, Teri, mail,
 calendar or PR text. Nothing of a snapshot is logged: only a count of frames.
 
 ### `POST /v1/watch/attach`
