@@ -1578,12 +1578,19 @@ mod tests {
         // Exact tool names that are allowed to trip the heuristic, each with the
         // reason. Adding a name here is a deliberate review decision; a NEW
         // tool must not be silently allowed.
-        let allowed: &[(&str, &str)] = &[(
+        let allowed: &[(&str, &str)] = &[
+            (
+                "perri.list_pr_queue",
+                "lists pull requests in Perri's review queue; its `approved_replies` group is a PR \
+                 the operator approved on GitHub, not a permission or approval request",
+            ),
+            (
             "perri.record_verdict",
             "records Perri's code-review verdict on a PR head in a store; it answers no permission \
              or approval request and grants nothing (the merge verb reads the record, and is not \
              an MCP tool)",
-        )];
+        ),
+        ];
 
         let mut offenders = Vec::new();
         for d in tool_descriptors() {
