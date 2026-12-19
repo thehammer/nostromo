@@ -97,7 +97,37 @@ def guard_violations(files):
     return out
 
 
+def screen_flag_violations(chat_code, card_code, actions_code):
+    """Allow signs nothing after the screen was left, and the card restarts its tap guard on return."""
+    out = []
+    code = av.code_of(chat_code)
+    if not re.search(r"\.onChange\(of: shown, initial: true\)\s*\{[^}]*actions\.setScreenShown\(isShown\)", code):
+        out.append("the chat view does not feed actions.setScreenShown from the screen's shown state")
+    if not re.search(r"\.onDisappear\s*\{\s*actions\.setScreenShown\(false\)", code):
+        out.append("the chat view does not clear actions.setScreenShown on disappear")
+    if "cardReappeared" not in av.code_of(card_code):
+        out.append("the card does not restart the tap guard when the chat area comes back")
+    if not re.search(r"public private\(set\) var screenShown = false", av.code_of(actions_code)):
+        out.append("HostedChatActions.screenShown must default to false (fail closed)")
+    if not re.search(r"guard screenShown else", av.code_of(actions_code)):
+        out.append("recheckAfterFaceID does not refuse when the screen is not shown")
+    return out
+
+
+ACTIONS = os.path.join(KIT_SOURCES, "NostromoKit", "Act", "HostedChatActions.swift")
+
+
 class RealTreeTests(unittest.TestCase):
+    def test_the_screen_flag_is_wired_and_fails_closed(self):
+        self.assertEqual(screen_flag_violations(av._read(av.CHAT_VIEW), av._read(CARD_VIEW), av._read(ACTIONS)), [])
+
+    def test_screen_flag_scan_bites(self):
+        chat, card, acts = av._read(av.CHAT_VIEW), av._read(CARD_VIEW), av._read(ACTIONS)
+        self.assertTrue(screen_flag_violations(chat.replace("actions.setScreenShown(isShown)", ""), card, acts))
+        self.assertTrue(screen_flag_violations(chat, card.replace("cardReappeared", "x"), acts))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("guard screenShown else", "guard true else")))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("var screenShown = false", "var screenShown = true")))
+
     def test_a_full_card_is_built_only_for_the_current_stall(self):
         self.assertEqual(answerable_card_violations(av._read(av.CHAT_VIEW), av._read(av.STALL)), [])
         self.assertEqual(card_view_home_violations(swift_files(av.APP_DIR)), [])

@@ -67,7 +67,13 @@ struct ApprovalCardView: View {
             content(nowMs: actions.primaryNowMs)
         }
         .environment(\.layoutDirection, .leftToRight)
-        .onChange(of: visibleArea) { _, _ in endMoved() }
+        // The chat hands an empty area while it is hidden or covered: a second not yet up is dropped, and
+        // when it comes back the tap guard restarts (a read card stays read).
+        .onChange(of: visibleArea) { old, new in
+            if new.isEmpty { readGate.visibilityInterrupted(at: .now) }
+            else if old.isEmpty { readGate.cardReappeared(digest: model.localDigest, at: .now) }
+            endMoved()
+        }
         // The one-second read does not run in the background: leaving the foreground (or the card's
         // view going away) drops a second that was not up; coming back re-reads where the end is.
         .onChange(of: scenePhase) { _, phase in

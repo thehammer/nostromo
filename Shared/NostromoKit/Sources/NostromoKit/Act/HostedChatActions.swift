@@ -131,6 +131,10 @@ public final class HostedChatActions: ObservableObject {
     @Published public private(set) var sendInFlight = false
     @Published public private(set) var gateOpen = true
     @Published public private(set) var chatCurrent = true
+    /// Whether the screen that draws the cards is on screen. Set by the hosted chat view from its
+    /// appear/disappear. Fail closed: false until the view says otherwise, and Allow signs nothing
+    /// when it is false as Face ID returns.
+    public private(set) var screenShown = false
 
     public let host: String
     public let tag: String
@@ -367,6 +371,9 @@ public final class HostedChatActions: ObservableObject {
         imageLimitsWire = imageLimits
         imageTray.limits = self.imageLimits
     }
+
+    /// The hosted chat view tells whether the screen that draws the cards is on screen.
+    public func setScreenShown(_ shown: Bool) { screenShown = shown }
 
     public func update(chatCurrent: Bool, gateOpen: Bool) {
         if self.chatCurrent != chatCurrent { self.chatCurrent = chatCurrent }
@@ -695,6 +702,8 @@ public final class HostedChatActions: ObservableObject {
             if clock.createdAtMs() >= tapped.card.deadlineAtMs { return .refused(.timedOut) }
             return end == .approved ? .answeredElsewhere(by: host) : .refused(.notPending)
         }
+        // The person left the screen during Face ID: sign nothing.
+        guard screenShown else { return .refused(.requestChanged) }
         guard let source = approvalSource?() else { return .refused(.notPending) }
         guard let current = source.cards.first(where: { $0.cardId == id }) else { return .refused(.notPending) }
         guard current.cardDigest == tapped.card.cardDigest, current.nonce == tapped.card.nonce,

@@ -217,6 +217,9 @@ private struct HostedChatContent: View {
         // An agent's show waits while he types or a card is current (the box reports its focus up).
         .onChange(of: FocusHold.holding(composerFocused: composerFocused, cardCurrent: currentCardId != nil),
                   initial: true) { _, holding in context.setHold(holding) }
+        // Face ID that returns after the person left this screen signs nothing (`screenShown`).
+        .onChange(of: shown, initial: true) { _, isShown in actions.setScreenShown(isShown) }
+        .onDisappear { actions.setScreenShown(false) }
         .onChange(of: hasOpenQuestion) { _, open in
             if open { context.noteArrival() }
         }

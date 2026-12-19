@@ -289,6 +289,7 @@ final class ActRig {
                      drafts: ActDraftStore? = nil) async -> HostedChatActions {
         let actions = HostedChatActions(host: host, tag: tag, transport: transport, client: client,
                                         store: store, session: session, clock: clock, drafts: drafts)
+        actions.setScreenShown(true)
         await actPump()
         return actions
     }

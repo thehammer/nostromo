@@ -288,4 +288,24 @@ final class ApprovalCoverTests: XCTestCase {
         XCTAssertFalse(gate.isRead(digest: digest, at: at(1_000)))
         XCTAssertFalse(gate.isRead(digest: digest, at: at(5_000)))
     }
+
+    // MARK: - Horizontal
+
+    func testAMarkerBesideTheVisibleAreaOrTheTextBoxIsNotVisible() {
+        let area = CGRect(x: 0, y: 100, width: 400, height: 600)
+        let tb = CGRect(x: 0, y: 400, width: 400, height: 200)
+        func visible(_ x: CGFloat, area a: CGRect = area, box b: CGRect = tb) -> Bool {
+            ApprovalEndVisibility.endIsVisible(marker: CGRect(x: x, y: 580, width: 0, height: 0), textBox: b, visibleArea: a)
+        }
+        XCTAssertTrue(visible(200))
+        XCTAssertFalse(visible(-50))
+        XCTAssertFalse(visible(450))
+        XCTAssertTrue(visible(-1))
+        XCTAssertTrue(visible(401))
+        XCTAssertFalse(visible(-1.5))
+        XCTAssertFalse(visible(401.5))
+        // Inside the box but beside the visible area, and the reverse.
+        XCTAssertFalse(visible(50, area: CGRect(x: 100, y: 100, width: 300, height: 600)))
+        XCTAssertFalse(visible(50, box: CGRect(x: 100, y: 400, width: 300, height: 200)))
+    }
 }

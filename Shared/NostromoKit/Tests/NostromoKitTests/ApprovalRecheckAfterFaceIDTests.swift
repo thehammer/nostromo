@@ -100,6 +100,35 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
                       "nothing at all goes out: \(setup.rig.transport.sentTypes) \(what)", file: file, line: line)
     }
 
+    // MARK: - Screen left
+
+    func testLeavingTheScreenWhileFaceIDIsUpSignsAndSendsNothing() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.actions.setScreenShown(false)
+
+        await passFaceID(setup)
+
+        assertNothingTransmitted(setup, "after the screen was left during Face ID")
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.requestChanged))
+    }
+
+    func testAnActionsBoxNobodyMarkedShownSignsNothing() async throws {
+        let setup = try await makeSetup()
+        setup.actions.setScreenShown(false)
+        await tapAllowWithFaceIDUp(setup)
+        await passFaceID(setup)
+        assertNothingTransmitted(setup, "when the screen was never marked shown")
+    }
+
+    func testTheScreenStayingShownStillSigns() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        XCTAssertTrue(setup.actions.screenShown)
+        await passFaceID(setup)
+        XCTAssertEqual(approveFrames(setup).count, 1)
+    }
+
     // MARK: - Still current
 
     func testWhenTheCardIsStillCurrentAfterFaceIDAllowIsSignedAndSentExactlyOnce() async throws {
