@@ -1801,6 +1801,18 @@ fn never_absent_problems(c: &Combo) -> Vec<String> {
         (None, None) => problems.push(format!("absent, but not allow-listed {tag}")),
         (None, Some(_)) => {}
     }
+    // The one quiet derived group: only an approval at the known head, on fresh
+    // facts, with an author reply as the sole cause.
+    if let Some((QueueGroup::ApprovedReplies, reason)) = got {
+        let only_a_reply = c.moved == Moved::AuthorReplied
+            && c.facts == FactsCase::Verdict(MyLastVerdict::Approved)
+            && !c.facts_stale
+            && matches!(c.head, HeadCase::Same | HeadCase::PrUnknownFactsKnow)
+            && reason == QueueReason::AuthorReplied;
+        if !only_a_reply {
+            problems.push(format!("approved_replies without its conditions {tag}"));
+        }
+    }
     if let Some((_, reason)) = got {
         let claim = |what: &str| format!("false claim of {what} {tag}");
         match reason {
@@ -1977,6 +1989,8 @@ fn an_approval_at_the_head_on_fresh_facts_comes_back_when_anything_happens() {
         (Moved::Mentioned, Some(QueueReason::MentionedYou)),
         (Moved::DismissalFlag, Some(QueueReason::ReviewDismissed)),
         (Moved::ReadyAgain, Some(QueueReason::ReadyAgain)),
+        // The one cause that does not come back to Needs you: a reply alone
+        // moves an approved PR to the quiet Approved replies group.
         (Moved::AuthorReplied, Some(QueueReason::AuthorReplied)),
     ];
     assert_eq!(expected.len(), Moved::ALL.len());
@@ -1994,7 +2008,14 @@ fn an_approval_at_the_head_on_fresh_facts_comes_back_when_anything_happens() {
             let got = curate(&f, ME, &[MY_TEAM.to_owned()]).map(|c| (c.group, c.reason));
             assert_eq!(
                 got,
-                reason.map(|r| (QueueGroup::NeedsYou, r)),
+                reason.map(|r| {
+                    let group = if moved == Moved::AuthorReplied {
+                        QueueGroup::ApprovedReplies
+                    } else {
+                        QueueGroup::NeedsYou
+                    };
+                    (group, r)
+                }),
                 "{moved:?}, listed={listed}"
             );
         }
@@ -2091,4 +2112,274 @@ fn a_dismissal_the_facts_know_of_is_named_listed_or_not() {
             );
         }
     }
+}
+
+// ── Approved replies: approved here, and the author only replied since ──────
+
+const APPROVED_REPLIES_AUTHOR_REPLIED: Option<(QueueGroup, QueueReason)> =
+    Some((QueueGroup::ApprovedReplies, QueueReason::AuthorReplied));
+
+fn approved_and_replied() -> ActivityFacts {
+    let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+    a.author_responded = true;
+    a
+}
+
+#[test]
+fn an_approval_at_the_head_with_only_an_author_reply_since_is_approved_replies() {
+    let a = approved_and_replied();
+    for listed in [true, false] {
+        for head_sha in [HEAD, ""] {
+            let f = CandidateFacts {
+                activity: Some(&a),
+                listed,
+                reviewed_by_me: true,
+                head_sha,
+                ..base()
+            };
+            assert_eq!(
+                verdict(&f),
+                APPROVED_REPLIES_AUTHOR_REPLIED,
+                "listed={listed} head_sha={head_sha:?} (the facts know the head)"
+            );
+        }
+    }
+}
+
+#[test]
+fn approved_replies_keeps_what_other_reviewers_did() {
+    for (others_reviewed, others_requested_changes, want) in [
+        (false, false, AlsoReviewed::None),
+        (true, false, AlsoReviewed::Reviewed),
+        (true, true, AlsoReviewed::ChangesRequested),
+    ] {
+        let mut a = approved_and_replied();
+        a.others_reviewed = others_reviewed;
+        a.others_requested_changes = others_requested_changes;
+        let c = curate(
+            &CandidateFacts {
+                activity: Some(&a),
+                ..base()
+            },
+            ME,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c.group, QueueGroup::ApprovedReplies);
+        assert_eq!(c.also_reviewed, want);
+    }
+}
+
+#[test]
+fn any_cause_besides_a_reply_puts_an_approved_pr_back_in_needs_you_even_with_a_reply() {
+    type Tweak = fn(&mut ActivityFacts);
+    let causes: [(&str, Tweak, QueueReason); 5] = [
+        (
+            "mention",
+            |a| a.mentioned_me = true,
+            QueueReason::MentionedYou,
+        ),
+        (
+            "dismissal",
+            |a| a.review_dismissed = true,
+            QueueReason::ReviewDismissed,
+        ),
+        (
+            "ready again",
+            |a| a.ready_again = true,
+            QueueReason::ReadyAgain,
+        ),
+        (
+            "re-request of me",
+            |a| a.rerequested = true,
+            QueueReason::ReviewRequestedAgain,
+        ),
+        (
+            "re-request of my team",
+            |a| a.rerequested_teams = vec!["42".into()],
+            QueueReason::ReviewRequestedAgain,
+        ),
+    ];
+    for (label, tweak, reason) in causes {
+        for with_reply in [false, true] {
+            let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+            a.author_responded = with_reply;
+            tweak(&mut a);
+            let f = CandidateFacts {
+                activity: Some(&a),
+                ..base()
+            };
+            let got = curate(&f, ME, &["42".to_owned()]).map(|c| (c.group, c.reason));
+            assert_eq!(
+                got,
+                Some((QueueGroup::NeedsYou, reason)),
+                "{label}, with_reply={with_reply}"
+            );
+        }
+    }
+    // A pending request of me (not from the facts) is the same.
+    let a = approved_and_replied();
+    let f = CandidateFacts {
+        activity: Some(&a),
+        requested: true,
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::ReviewRequestedAgain))
+    );
+}
+
+#[test]
+fn a_new_head_beats_an_author_reply_on_an_approved_pr() {
+    // The PR's own head moved.
+    let a = approved_and_replied();
+    let f = CandidateFacts {
+        activity: Some(&a),
+        head_sha: "sha-moved",
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits))
+    );
+    // The facts' own head moved.
+    let mut a = approved_and_replied();
+    a.head_oid = "sha-moved".into();
+    let f = CandidateFacts {
+        activity: Some(&a),
+        head_sha: "",
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits))
+    );
+    // Approved at an older head: not the head I approved.
+    let mut a = reviewed(MyLastVerdict::Approved, "sha-older");
+    a.author_responded = true;
+    let f = CandidateFacts {
+        activity: Some(&a),
+        ..base()
+    };
+    assert_eq!(
+        verdict(&f),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits))
+    );
+}
+
+#[test]
+fn doubtful_facts_never_make_an_approved_reply_quiet() {
+    // Stale facts, with and without the coarse fallback saying the author replied.
+    for facts_reply in [false, true] {
+        for coarse in [false, true] {
+            for head_sha in [HEAD, ""] {
+                let mut a = reviewed(MyLastVerdict::Approved, HEAD);
+                a.author_responded = facts_reply;
+                let f = CandidateFacts {
+                    head_sha,
+                    coarse_author_responded: coarse,
+                    reviewed_by_me: true,
+                    ..stale(&a)
+                };
+                assert_eq!(
+                    verdict(&f).map(|v| v.0),
+                    Some(QueueGroup::NeedsYou),
+                    "stale facts, facts_reply={facts_reply} coarse={coarse} head_sha={head_sha:?}"
+                );
+            }
+        }
+    }
+    // The coarse fallback by itself, on stale facts that know the same head.
+    let a = reviewed(MyLastVerdict::Approved, HEAD);
+    let f = CandidateFacts {
+        coarse_author_responded: true,
+        reviewed_by_me: true,
+        ..stale(&a)
+    };
+    assert_eq!(verdict(&f), NEEDS_YOU_FACTS_MISSING);
+
+    // An unknown head: neither the PR's nor the facts' is known.
+    let mut a = approved_and_replied();
+    a.head_oid = String::new();
+    let f = CandidateFacts {
+        activity: Some(&a),
+        head_sha: "",
+        reviewed_by_me: true,
+        ..base()
+    };
+    assert_eq!(verdict(&f).map(|v| v.0), Some(QueueGroup::NeedsYou));
+
+    // Missing facts: an approval known only from the reviews API, with the
+    // author possibly having replied.
+    for coarse in [false, true] {
+        for listed in [false, true] {
+            let f = CandidateFacts {
+                my_review: Some(("APPROVED", Some("2026-12-14T10:00:00Z"))),
+                activity: None,
+                listed,
+                reviewed_by_me: true,
+                coarse_author_responded: coarse,
+                ..base()
+            };
+            assert_eq!(
+                verdict(&f).map(|v| v.0),
+                Some(QueueGroup::NeedsYou),
+                "no facts, coarse={coarse} listed={listed}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_author_reply_still_brings_back_a_pr_i_did_not_approve() {
+    for v in [
+        MyLastVerdict::ChangesRequested,
+        MyLastVerdict::Commented,
+        MyLastVerdict::Dismissed,
+    ] {
+        let mut a = reviewed(v, HEAD);
+        a.author_responded = true;
+        let f = CandidateFacts {
+            activity: Some(&a),
+            ..base()
+        };
+        let got = verdict(&f).unwrap();
+        assert_eq!(got.0, QueueGroup::NeedsYou, "{v:?}");
+        if v != MyLastVerdict::Dismissed {
+            assert_eq!(got.1, QueueReason::AuthorReplied, "{v:?}");
+        }
+    }
+}
+
+#[test]
+fn failing_checks_and_a_hold_still_outrank_an_approved_reply() {
+    let a = approved_and_replied();
+    let failing = CandidateFacts {
+        ci_state: CiState::Failure,
+        activity: Some(&a),
+        ..base()
+    };
+    assert_eq!(verdict(&failing).unwrap().0, QueueGroup::CiNotReady);
+    let held = CandidateFacts {
+        activity: Some(&a),
+        ..held_major()
+    };
+    assert_eq!(verdict(&held).unwrap().0, QueueGroup::Held);
+}
+
+#[test]
+fn a_quiet_approval_is_still_absent_and_a_reply_is_the_only_thing_that_changes_that() {
+    let quiet = reviewed(MyLastVerdict::Approved, HEAD);
+    let f = CandidateFacts {
+        activity: Some(&quiet),
+        ..base()
+    };
+    assert_eq!(verdict(&f), None);
+    let a = approved_and_replied();
+    let f = CandidateFacts {
+        activity: Some(&a),
+        ..base()
+    };
+    assert_eq!(verdict(&f), APPROVED_REPLIES_AUTHOR_REPLIED);
 }

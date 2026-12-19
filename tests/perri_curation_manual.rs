@@ -3708,3 +3708,152 @@ async fn an_import_whose_marker_cannot_be_saved_imports_nothing_and_runs_once_th
         .count();
     assert_eq!(imported_lines, 1, "imported exactly once");
 }
+
+// ── Approved replies and the manual states ───────────────────────────────────
+
+/// A is approved at its head, then its author (alice) commented: the rules
+/// place it in Approved replies.
+fn approve_a_and_let_the_author_reply(h: &mut Harness) {
+    let head = h.world.pr("A")["head"].as_str().unwrap().to_owned();
+    let p = h.world.pr("A");
+    p["reviews"] = json!([{"author": ME, "state": "APPROVED",
+                           "at": "2026-12-14T10:00:00Z", "commit": head}]);
+    p["search"] = json!(["reviewed"]);
+    p["updated_at"] = json!("2026-12-14T10:00:05Z");
+    h.world.push_timeline(
+        "A",
+        json!({"__typename": "IssueComment",
+               "author": {"login": "alice", "__typename": "User"},
+               "createdAt": "2026-12-14T20:00:00Z"}),
+    );
+}
+
+async fn harness_with_an_approved_reply() -> Harness {
+    let mut h = Harness::new().await;
+    approve_a_and_let_the_author_reply(&mut h);
+    let r = h.poll().await;
+    assert_eq!(
+        r.placed("A"),
+        Some((QueueGroup::ApprovedReplies, QueueReason::AuthorReplied))
+    );
+    assert!(!r.visible("A"));
+    h
+}
+
+#[tokio::test]
+async fn a_defer_an_ignore_and_a_hold_each_win_over_approved_replies() {
+    for (label, op, group, reason) in [
+        (
+            "defer",
+            defer(A, "later", None, None),
+            QueueGroup::Deferred,
+            QueueReason::ManualDefer,
+        ),
+        (
+            "ignore",
+            ignore(A, "not mine", None),
+            QueueGroup::Ignored,
+            QueueReason::ManualIgnore,
+        ),
+        (
+            "hold",
+            hold(A, "parked"),
+            QueueGroup::Held,
+            QueueReason::ManualHold,
+        ),
+    ] {
+        let mut h = harness_with_an_approved_reply().await;
+        let (applied, r) = h.ok(op);
+        assert!(applied.changed, "{label}");
+        assert_eq!(applied.row_group, group, "{label}");
+        assert_eq!(r.placed("A"), Some((group, reason)), "{label}");
+        assert_eq!(r.counts().approved_replies, 0, "{label}");
+        // Poll after poll, the manual state still wins.
+        for _ in 0..2 {
+            let r = h.poll().await;
+            assert_eq!(r.placed("A"), Some((group, reason)), "{label}");
+            assert_eq!(r.counts().approved_replies, 0, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unhide_on_an_approved_replies_row_changes_nothing() {
+    let mut h = harness_with_an_approved_reply().await;
+    let before = h.poll().await.revision();
+    let history = h.history(A).len();
+    let (applied, r) = h.ok(unhide(A));
+    assert!(!applied.changed, "nothing to show or clear");
+    assert_eq!(applied.row_group, QueueGroup::ApprovedReplies);
+    assert_eq!(applied.revision, Some(before));
+    assert_eq!(
+        r.placed("A"),
+        Some((QueueGroup::ApprovedReplies, QueueReason::AuthorReplied))
+    );
+    assert!(!r.visible("A"));
+    assert!(
+        h.caches.manual.store.get(REPO, A).is_none(),
+        "no state stored"
+    );
+    assert_eq!(h.history(A).len(), history);
+    // And it stays quiet afterwards.
+    let r = h.poll().await;
+    assert_eq!(r.counts().approved_replies, 1);
+    assert!(!r.visible("A"));
+}
+
+#[tokio::test]
+async fn unhiding_a_deferred_approved_replies_row_returns_it_to_approved_replies_not_needs_you() {
+    let mut h = harness_with_an_approved_reply().await;
+    h.ok(defer(A, "later", None, None));
+    let (applied, r) = h.ok(unhide(A));
+    assert!(applied.changed);
+    assert_eq!(applied.row_group, QueueGroup::ApprovedReplies);
+    assert_eq!(
+        r.placed("A"),
+        Some((QueueGroup::ApprovedReplies, QueueReason::AuthorReplied))
+    );
+    assert!(!r.visible("A"));
+    assert_eq!(r.counts().needs_you, 1, "only B");
+}
+
+#[tokio::test]
+async fn a_mention_after_a_manual_state_still_clears_it_and_shows_an_approved_pr() {
+    for (label, op) in [
+        ("defer", defer(A, "later", None, None)),
+        ("ignore", ignore(A, "not mine", None)),
+        ("hold", hold(A, "parked")),
+    ] {
+        let mut h = harness_with_an_approved_reply().await;
+        h.ok(op);
+        // The clock stands at START; this mention is after the state was set.
+        h.world.push_timeline(
+            "A",
+            json!({"__typename": "MentionedEvent",
+                   "actor": {"login": ME, "__typename": "User"},
+                   "createdAt": "2026-12-15T11:00:00Z"}),
+        );
+        h.world.pr("A")["updated_at"] = json!("2026-12-15T13:00:00Z");
+        let r = h.poll().await;
+        assert_eq!(
+            r.placed("A"),
+            Some((QueueGroup::NeedsYou, QueueReason::MentionedYou)),
+            "{label}"
+        );
+        assert!(r.visible("A"), "{label}");
+        assert!(h.caches.manual.store.get(REPO, A).is_none(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_head_clears_a_defer_on_an_approved_reply_and_the_row_is_new_commits() {
+    let mut h = harness_with_an_approved_reply().await;
+    h.ok(defer(A, "later", None, None));
+    h.world.pr("A")["head"] = json!("sha-a-next");
+    h.world.touch("A");
+    let r = h.poll().await;
+    assert_eq!(
+        r.placed("A"),
+        Some((QueueGroup::NeedsYou, QueueReason::NewCommits))
+    );
+}

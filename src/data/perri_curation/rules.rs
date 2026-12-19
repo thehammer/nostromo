@@ -242,6 +242,21 @@ pub fn curate(f: &CandidateFacts<'_>, me: &str, my_teams: &[String]) -> Option<C
     }
 
     // 6. Something happened since I last looked.
+    // Approved at the head I approved, fresh facts, and the author's reply is
+    // the only thing since: a quiet group, outside Needs you's count.  Every
+    // other cause outranks `AuthorReplied` inside `resurface_reason`; the
+    // coarse stale-facts fallback is doubtful and stays in Needs you.
+    if verdict == MyLastVerdict::Approved
+        && same_head
+        && facts_fresh
+        && resurface == Some(QueueReason::AuthorReplied)
+    {
+        return Some(Curated {
+            group: QueueGroup::ApprovedReplies,
+            reason: QueueReason::AuthorReplied,
+            also_reviewed,
+        });
+    }
     if let Some(reason) = resurface {
         return Some(needs_you(reason, also_reviewed));
     }
@@ -432,7 +447,7 @@ fn not_yet_rank(group: QueueGroup) -> u8 {
         QueueGroup::Held => 4,
         QueueGroup::Deferred => 3,
         QueueGroup::Ignored => 2,
-        QueueGroup::AwaitingAuthor => 1,
+        QueueGroup::AwaitingAuthor | QueueGroup::ApprovedReplies => 1,
         QueueGroup::NeedsYou | QueueGroup::BumpsReady | QueueGroup::Unknown => 0,
     }
 }

@@ -61,6 +61,10 @@ const H1: u64 = 121;
 const R1: u64 = 131;
 /// Added by the tests that need it: the operator approved it at its head.
 const APPROVED: u64 = 141;
+/// Approved at its head, and the author only replied since.
+const REPLIED: u64 = 142;
+/// Approved at its head, and I was mentioned since (a stronger cause).
+const MENTIONED: u64 = 143;
 
 /// A registered focus running Perri.
 const PERRI: &str = "perri-review";
@@ -113,6 +117,45 @@ impl World {
             }],
             "timeline": [], "commits": null
         }));
+    }
+
+    /// A PR the operator approved at its current head, with `timeline`
+    /// events after the approval.
+    fn add_approved_with_events(&mut self, number: u64, timeline: Vec<Value>) {
+        self.prs.push(json!({
+            "id": format!("P{number}"), "repo": REPO, "number": number, "author": "frank",
+            "author_type": "User", "title": format!("feat: approved {number}"),
+            "head_ref": format!("feature/approved-{number}"), "head": format!("sha-{number}"),
+            "updated_at": "2026-12-14T20:00:05Z",
+            "search": ["needs", "reviewed"], "ci": "success",
+            "reviews": [{
+                "author": ME, "state": "APPROVED",
+                "at": "2026-12-14T10:00:00Z", "commit": format!("sha-{number}")
+            }],
+            "timeline": timeline, "commits": null
+        }));
+    }
+
+    /// The operator approved REPLIED, then its author commented; and MENTIONED,
+    /// then someone mentioned the operator.
+    fn add_approved_then_replied_and_mentioned(&mut self) {
+        let user = |l: &str| json!({"login": l, "__typename": "User"});
+        self.add_approved_with_events(
+            REPLIED,
+            vec![
+                json!({"__typename": "IssueComment", "author": user("frank"),
+                        "createdAt": "2026-12-14T20:00:00Z"}),
+            ],
+        );
+        self.add_approved_with_events(
+            MENTIONED,
+            vec![
+                json!({"__typename": "IssueComment", "author": user("frank"),
+                       "createdAt": "2026-12-14T20:00:00Z"}),
+                json!({"__typename": "MentionedEvent", "actor": user(ME),
+                       "createdAt": "2026-12-14T20:00:01Z"}),
+            ],
+        );
     }
 
     async fn mount(&self, server: &MockServer) {
@@ -593,7 +636,7 @@ async fn get_state_carries_the_counts_and_the_revision_of_the_published_queue() 
         out["counts"],
         json!({
             "needs_you": 2, "bumps_ready": 0, "awaiting_author": 5,
-            "held": 5, "deferred": 0, "ignored": 0, "ci_not_ready": 1
+            "approved_replies": 0, "held": 5, "deferred": 0, "ignored": 0, "ci_not_ready": 1
         })
     );
     assert_eq!(out["queue_revision"], rig.revision());
@@ -1281,4 +1324,137 @@ async fn with_a_daemon_but_no_running_queue_the_change_tools_say_not_supported()
         ToolResult::Ok(content) => assert_eq!(parse(&content), json!([])),
         _ => panic!("list_hidden answers"),
     }
+}
+
+// ── Approved replies: approved at the head, the author only replied ─────────
+
+async fn rig_with_approved_replies() -> Rig {
+    let mut world = World::load();
+    world.add_approved_then_replied_and_mentioned();
+    Rig::with_world(world).await
+}
+
+#[tokio::test]
+async fn an_approved_pr_the_author_only_replied_on_is_not_in_the_default_list_or_the_needs_you_count(
+) {
+    let rig = rig_with_approved_replies().await;
+    let list = rig.perri("perri.list_pr_queue", json!({})).await;
+    assert!(
+        !numbers(&list).contains(&REPLIED),
+        "the default list is Needs you only: {list}"
+    );
+    let state = rig.perri("perri.get_state", json!({})).await;
+    // The mention is a stronger cause: that PR is in Needs you (2 fixture + 1).
+    assert_eq!(state["counts"]["needs_you"], 3, "{state}");
+    assert_eq!(state["counts"]["approved_replies"], 1, "{state}");
+    assert!(!numbers(&state["queue"]).contains(&REPLIED));
+    assert!(numbers(&state["queue"]).contains(&MENTIONED));
+}
+
+#[tokio::test]
+async fn include_hidden_lists_approved_replies_after_awaiting_author_and_before_held() {
+    let rig = rig_with_approved_replies().await;
+    let out = rig.perri("perri.list_pr_queue", every_row()).await;
+    let r = row(&out, REPLIED);
+    assert_eq!(r["group"], "approved_replies", "{r}");
+    assert_eq!(r["reason_code"], "approved_replies", "{r}");
+    assert_eq!(r["chip"], "author_replied", "{r}");
+    assert_eq!(r["my_last_verdict"], "approved", "{r}");
+    assert!(r["reason"].as_str().is_some_and(|s| !s.is_empty()), "{r}");
+    assert_eq!(r["set_by"]["kind"], "rule", "{r}");
+    assert_eq!(row(&out, MENTIONED)["group"], "needs_you");
+
+    let order = [
+        "needs_you",
+        "bumps_ready",
+        "awaiting_author",
+        "approved_replies",
+        "held",
+        "deferred",
+        "ignored",
+        "ci_not_ready",
+    ];
+    let rank = |g: &str| order.iter().position(|o| *o == g).unwrap();
+    let seen = groups(&out);
+    assert!(
+        seen.windows(2).all(|w| rank(&w[0]) <= rank(&w[1])),
+        "rows are not in the fixed group order: {seen:?}"
+    );
+    let at = |g: &str| seen.iter().position(|s| s == g).unwrap();
+    let last = |g: &str| seen.iter().rposition(|s| s == g).unwrap();
+    assert!(last("awaiting_author") < at("approved_replies"));
+    assert!(last("approved_replies") < at("held"));
+}
+
+#[tokio::test]
+async fn list_hidden_and_the_pane_carry_the_approved_replies_row_in_the_same_order() {
+    let rig = rig_with_approved_replies().await;
+    let hidden = rig.perri("perri.list_hidden", json!({})).await;
+    let seen: Vec<String> = hidden
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reason_code"].as_str().unwrap().to_owned())
+        .collect();
+    let mut expected = vec!["awaiting_author"; 5];
+    expected.push("approved_replies");
+    expected.extend(["held"; 5]);
+    expected.push("ci_not_ready");
+    assert_eq!(seen, expected);
+
+    let (items, curation) = rig.pane();
+    let pane: Vec<u64> = items
+        .iter()
+        .filter(|i| i.group != Some(nostromo::data::perri_curation::QueueGroup::NeedsYou))
+        .map(|i| i.number)
+        .collect();
+    assert_eq!(numbers(&hidden), pane);
+    let pane_row = items.iter().find(|i| i.number == REPLIED).unwrap();
+    assert_eq!(
+        pane_row.group,
+        Some(nostromo::data::perri_curation::QueueGroup::ApprovedReplies)
+    );
+    let curation = curation.expect("curation");
+    assert_eq!(curation["counts"]["approved_replies"], 1);
+    assert_eq!(curation["counts"]["needs_you"], 3);
+}
+
+#[tokio::test]
+async fn load_pr_says_an_approved_replied_pr_is_in_approved_replies() {
+    let rig = rig_with_approved_replies().await;
+    let r = rig
+        .perri(
+            "perri.load_pr",
+            json!({ "repo": REPO, "number": REPLIED, "highlights": "x" }),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["queue_status"]["group"], "approved_replies", "{r}");
+}
+
+#[tokio::test]
+async fn unhide_does_nothing_for_an_approved_replies_row_and_a_deferral_moves_it() {
+    let rig = rig_with_approved_replies().await;
+    let revision = rig.revision();
+    let r = rig
+        .perri("perri.unhide_pr", json!({ "repo": REPO, "pr": REPLIED }))
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["row"]["group"], "approved_replies", "{r}");
+    assert_eq!(
+        rig.revision(),
+        revision,
+        "an unhide that changes nothing moves no revision"
+    );
+    let all = rig.perri("perri.list_pr_queue", every_row()).await;
+    assert_eq!(row(&all, REPLIED)["group"], "approved_replies");
+    let list = rig.perri("perri.list_pr_queue", json!({})).await;
+    assert!(!numbers(&list).contains(&REPLIED));
+
+    let r = rig.perri("perri.defer_pr", args(REPLIED, "later")).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["row"]["group"], "deferred", "{r}");
+    let state = rig.perri("perri.get_state", json!({})).await;
+    assert_eq!(state["counts"]["approved_replies"], 0);
+    assert_eq!(state["counts"]["deferred"], 1);
 }

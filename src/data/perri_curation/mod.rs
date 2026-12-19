@@ -36,6 +36,9 @@ pub enum QueueGroup {
     NeedsYou,
     BumpsReady,
     AwaitingAuthor,
+    /// Approved at the current head, and the author only replied since: a
+    /// quiet group derived by rule on every poll (never a manual state).
+    ApprovedReplies,
     Held,
     Deferred,
     Ignored,
@@ -165,6 +168,8 @@ pub struct QueueCounts {
     #[serde(default)]
     pub awaiting_author: u32,
     #[serde(default)]
+    pub approved_replies: u32,
+    #[serde(default)]
     pub held: u32,
     #[serde(default)]
     pub deferred: u32,
@@ -180,6 +185,7 @@ impl QueueCounts {
             QueueGroup::NeedsYou | QueueGroup::Unknown => &mut self.needs_you,
             QueueGroup::BumpsReady => &mut self.bumps_ready,
             QueueGroup::AwaitingAuthor => &mut self.awaiting_author,
+            QueueGroup::ApprovedReplies => &mut self.approved_replies,
             QueueGroup::Held => &mut self.held,
             QueueGroup::Deferred => &mut self.deferred,
             QueueGroup::Ignored => &mut self.ignored,
