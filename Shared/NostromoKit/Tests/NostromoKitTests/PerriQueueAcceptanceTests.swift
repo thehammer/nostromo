@@ -44,6 +44,11 @@ final class PerriQueueAcceptanceTests: XCTestCase {
         (111...115).map { row($0, group: .awaitingAuthor, chip: .waitingChangesRequested) }
     }
 
+    /// Approved at this head, and the author has replied since: the daemon's `approved_replies` group.
+    private var approvedReplies: [PrQueueItem] {
+        [row(151, group: .approvedReplies, chip: .authorReplied)]
+    }
+
     private var held: [PrQueueItem] {
         let chips: [QueueReason] = [.heldRuleMajor, .heldRuleActions, .heldRuleOurCommits, .heldRuleUnknownUpdate]
         var rows = chips.enumerated().map { index, chip in
@@ -105,21 +110,21 @@ final class PerriQueueAcceptanceTests: XCTestCase {
     // MARK: - The day
 
     func testTheFirstFrameSaysTwoNeedYouAndTheBadgeSaysTwo() throws {
-        let rows = needsYou + waitingOnAuthor + held + [checksFailing]
+        let rows = needsYou + waitingOnAuthor + approvedReplies + held + [checksFailing]
 
-        try assertHeader("2 need you · 5 waiting on author · 5 held · 1 checks failing", rows)
+        try assertHeader("2 need you · 5 waiting on author · 1 approved with replies · 5 held · 1 checks failing", rows)
         try assertBadge(2, rows)
         XCTAssertEqual(TabBadges.perriLabel(count: 2), "Perri: 2 pull requests need your review")
     }
 
     func testTheRowsAreBlockedInTheDaemonsOrderAndTheCollapsedOnesCarryTheirSpokenHeaders() throws {
-        let rows = needsYou + waitingOnAuthor + held + [checksFailing]
+        let rows = needsYou + waitingOnAuthor + approvedReplies + held + [checksFailing]
 
         let section = try satelliteSection(rows)
 
-        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .awaitingAuthor, .held, .checks])
+        XCTAssertEqual(section.groups.map(\.section), [.needsYou, .awaitingAuthor, .approvedReplies, .held, .checks])
         XCTAssertEqual(section.groups.map { $0.rows.map(\.item.number) },
-                       [[101, 102], [111, 112, 113, 114, 115], [121, 122, 123, 124, 125], [131]])
+                       [[101, 102], [111, 112, 113, 114, 115], [151], [121, 122, 123, 124, 125], [131]])
         let waiting = try XCTUnwrap(section.groups.first { $0.section == .awaitingAuthor })
         XCTAssertEqual(waiting.section.spokenHeader(count: waiting.rows.count, open: false),
                        "Waiting on author, 5 pull requests, collapsed")
@@ -145,9 +150,10 @@ final class PerriQueueAcceptanceTests: XCTestCase {
         try assertHeader("2 need you · 5 waiting on author · 5 held · 2 checks failing", running)
         try assertBadge(2, running)
 
-        let green = needsYou + [bump(green: true)] + waitingOnAuthor + held + [checksFailing]
+        let green = needsYou + [bump(green: true)] + waitingOnAuthor + approvedReplies + held + [checksFailing]
 
-        try assertHeader("2 need you · 1 bump ready · 5 waiting on author · 5 held · 1 checks failing", green)
+        try assertHeader(
+            "2 need you · 1 bump ready · 5 waiting on author · 1 approved with replies · 5 held · 1 checks failing", green)
         try assertBadge(2, green)
         let r1 = try XCTUnwrap(green.first { $0.number == 141 })
         XCTAssertEqual(PerriQueueWording.bump(r1.queueFacts), "Patch · npm")
@@ -156,7 +162,7 @@ final class PerriQueueAcceptanceTests: XCTestCase {
         XCTAssertEqual(text.section, .bumpsReady)
         XCTAssertEqual(text.chip, "Bump ready")
         XCTAssertEqual(try satelliteSection(green).groups.map(\.section),
-                       [.needsYou, .bumpsReady, .awaitingAuthor, .held, .checks])
+                       [.needsYou, .bumpsReady, .awaitingAuthor, .approvedReplies, .held, .checks])
     }
 
     func testOnceBothPrsAreApprovedTheyLeaveNeedsYouAndTheBadgeIsZero() throws {

@@ -135,6 +135,7 @@ public enum PerriQueueWording {
             parts.append(counts.bumpsReady == 1 ? "1 bump ready" : "\(counts.bumpsReady) bumps ready")
         }
         if counts.awaitingAuthor > 0 { parts.append("\(counts.awaitingAuthor) waiting on author") }
+        if counts.approvedReplies > 0 { parts.append("\(counts.approvedReplies) approved with replies") }
         if counts.held > 0 { parts.append("\(counts.held) held") }
         let parked = counts.deferred + counts.ignored
         if parked > 0 { parts.append("\(parked) deferred or ignored") }
@@ -158,6 +159,7 @@ public enum PerriQueueWording {
                     : "\(counts.bumpsReady) bumps are ready to approve together")
         }
         if counts.awaitingAuthor > 0 { parts.append("\(counts.awaitingAuthor) waiting on the author") }
+        if counts.approvedReplies > 0 { parts.append("\(counts.approvedReplies) approved with replies since") }
         if counts.held > 0 { parts.append("\(counts.held) held") }
         let parked = counts.deferred + counts.ignored
         if parked > 0 { parts.append("\(parked) deferred or ignored") }
@@ -176,6 +178,7 @@ public enum PerriQueueWording {
         case .needsYou:           return "Needs you"
         case .bumpsReady:         return "Bumps ready to approve together"
         case .awaitingAuthor:     return "Waiting on author"
+        case .approvedReplies:    return "Approved, replies"
         case .held:               return "Held"
         case .deferred, .ignored: return "Deferred / ignored"
         case .ciNotReady:         return "Checks failing or pending"
@@ -238,6 +241,7 @@ public enum PerriQueueWording {
     public static func hiddenLine(_ row: PerriQueueRowFacts, now: Date, zone: TimeZone) -> String {
         let back = comesBack(row, zone: zone)
         guard let setBy = row.setBy else {
+            if row.group == .approvedReplies { return approvedLine(back) }
             guard let back else { return "" }
             return capitalised(back)
         }
@@ -253,6 +257,7 @@ public enum PerriQueueWording {
             // when the queue last placed the row, which tells nobody anything).
             switch row.group {
             case .awaitingAuthor: who = "Waiting on the author"
+            case .approvedReplies: who = "Approved at this commit"
             case .ciNotReady:     who = "Checks not ready"
             case .held:           who = "Held by rule"
             default:              who = "Placed by rule"
@@ -269,6 +274,11 @@ public enum PerriQueueWording {
         }
         if let back { line += " · \(back)" }
         return line
+    }
+
+    private static func approvedLine(_ back: String?) -> String {
+        guard let back else { return "Approved at this commit" }
+        return "Approved at this commit · \(back)"
     }
 
     /// "comes back on a new commit", "comes back 22 Dec", "comes back when the bump's version
@@ -298,6 +308,7 @@ public enum PerriQueueWording {
         if parts.isEmpty {
             switch row.group {
             case .awaitingAuthor: parts = ["when the author replies"]
+            case .approvedReplies: parts = ["on a new commit", "a mention", "a new review request"]
             case .ciNotReady:     parts = ["when checks pass"]
             default:              break
             }

@@ -42,6 +42,8 @@ enum PerriQueueFixtures {
             rows.append(row(n, group: "awaiting_author", chip: "waiting_changes_requested",
                             extra: ["reason": "Changes requested", "set_by": rule, "reason_code": "awaiting_author"]))
         }
+        // Approved at this head, and the author has replied since: the daemon's `approved_replies` group.
+        rows.append(row(141, group: "approved_replies", chip: "author_replied", extra: ["reason_code": "approved_replies"]))
         let held = ["held_rule_major", "held_rule_actions", "held_rule_our_commits", "held_rule_unknown_update"]
         for (i, chip) in held.enumerated() {
             rows.append(row(121 + i, group: "held", chip: chip,
@@ -59,7 +61,7 @@ enum PerriQueueFixtures {
     }
 
     static let counts: [String: Any] = [
-        "needs_you": 2, "bumps_ready": 0, "awaiting_author": 5, "held": 5, "deferred": 0, "ignored": 0, "ci_not_ready": 1,
+        "needs_you": 2, "bumps_ready": 0, "awaiting_author": 5, "approved_replies": 1, "held": 5, "deferred": 0, "ignored": 0, "ci_not_ready": 1,
     ]
 
     static func content(rows: [[String: Any]]? = nil, counts: [String: Any]? = nil, store: String? = nil,
@@ -101,7 +103,7 @@ final class PerriQueuePaneTests: XCTestCase {
 
     func testTheFrameDecodesAsCuratedContentWithAllRowsAndTheCounts() throws {
         let content = try PerriQueueFixtures.curated()
-        XCTAssertEqual(content.items.count, 13)
+        XCTAssertEqual(content.items.count, 14)
         XCTAssertEqual(content.info.curation.revision, 7)
         XCTAssertEqual(content.info.curation.counts.needsYou, 2)
         XCTAssertEqual(content.info.store, .home, "a frame with no store is the home store")
@@ -111,7 +113,7 @@ final class PerriQueuePaneTests: XCTestCase {
         let object: [String: Any] = ["kind": "pr_list", "items": PerriQueueFixtures.frameRows()]
         let wire = try JSONDecoder().decode(PaneContentWire.self, from: JSONSerialization.data(withJSONObject: object))
         guard case .prList(let items) = wire else { return XCTFail("\(wire)") }
-        XCTAssertEqual(items.count, 13)
+        XCTAssertEqual(items.count, 14)
     }
 
     func testTheStoreWordIsDecodedAndAnUnknownWordIsHome() throws {
@@ -126,9 +128,10 @@ final class PerriQueuePaneTests: XCTestCase {
         let content = try PerriQueueFixtures.curated()
         let layout = PerriQueueLayout(items: content.items)
         XCTAssertEqual(layout.rows(in: .needsYou).map(\.number), [101, 102])
-        XCTAssertEqual(layout.blocks.map(\.section), [.needsYou, .awaitingAuthor, .held, .checks],
+        XCTAssertEqual(layout.blocks.map(\.section), [.needsYou, .awaitingAuthor, .approvedReplies, .held, .checks],
                        "the fixed order; empty groups are not drawn")
         XCTAssertEqual(layout.rows(in: .awaitingAuthor).count, 5)
+        XCTAssertEqual(layout.rows(in: .approvedReplies).map(\.number), [141])
         XCTAssertEqual(layout.rows(in: .held).count, 5)
         XCTAssertEqual(layout.rows(in: .checks).map(\.number), [131])
         XCTAssertEqual(layout.blocks.flatMap(\.rows).map(\.number).sorted(), content.items.map(\.number).sorted(),
@@ -137,7 +140,7 @@ final class PerriQueuePaneTests: XCTestCase {
 
     func testTheHeaderLineReadsTheCounts() throws {
         let counts = try PerriQueueFixtures.curated().info.curation.counts
-        XCTAssertEqual(PerriQueueWording.headerLine(counts), "2 need you · 5 waiting on author · 5 held · 1 checks failing")
+        XCTAssertEqual(PerriQueueWording.headerLine(counts), "2 need you · 5 waiting on author · 1 approved with replies · 5 held · 1 checks failing")
     }
 
     func testTheAppDoesNotRegroupWhateverTheBucketSays() throws {
@@ -156,11 +159,12 @@ final class PerriQueuePaneTests: XCTestCase {
             PerriQueueFixtures.row(3, group: "deferred", chip: "manual_defer"),
             PerriQueueFixtures.row(4, group: "held", chip: "manual_hold"),
             PerriQueueFixtures.row(5, group: "awaiting_author", chip: "waiting_commented"),
+            PerriQueueFixtures.row(8, group: "approved_replies", chip: "author_replied"),
             PerriQueueFixtures.row(6, group: "bumps_ready", chip: "bump_ready"),
             PerriQueueFixtures.row(7, group: "needs_you", chip: "new_pr"),
         ]
         let layout = PerriQueueLayout(items: try PerriQueueFixtures.curated(rows: rows).items)
-        XCTAssertEqual(layout.blocks.map(\.section), [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks])
+        XCTAssertEqual(layout.blocks.map(\.section), [.needsYou, .bumpsReady, .awaitingAuthor, .approvedReplies, .held, .parked, .checks])
         XCTAssertEqual(layout.rows(in: .parked).map(\.number), [2, 3], "deferred and ignored share one group, in the daemon's order")
     }
 
@@ -171,7 +175,7 @@ final class PerriQueuePaneTests: XCTestCase {
         let layout = PerriQueueLayout(items: try PerriQueueFixtures.curated(rows: rows).items)
         XCTAssertTrue(layout.rows(in: .needsYou).isEmpty)
         XCTAssertEqual(PerriQueueSection.emptyNeedsYou, "Nothing needs you")
-        XCTAssertEqual(layout.blocks.map(\.section), [.awaitingAuthor, .held, .checks])
+        XCTAssertEqual(layout.blocks.map(\.section), [.awaitingAuthor, .approvedReplies, .held, .checks])
     }
 
     // MARK: Unknown group: shown, never hidden
@@ -306,6 +310,31 @@ final class PerriQueuePaneTests: XCTestCase {
         }
         XCTAssertEqual(PerriQueueActionPolicy.actions(in: .checks, store: .home), [.history])
         XCTAssertTrue(PerriQueueActionPolicy.writes(in: .checks, store: .home).isEmpty)
+    }
+
+    func testAnApprovedRepliesRowOffersDeferIgnoreHoldAndHistoryAndNeverShowInNeedsYou() {
+        XCTAssertEqual(PerriQueueActionPolicy.actions(in: .approvedReplies, store: .home), [.deferPR, .ignore, .hold, .history])
+        XCTAssertEqual(PerriQueueActionPolicy.writes(in: .approvedReplies, store: .home), [.deferPR, .ignore, .hold])
+        XCTAssertFalse(PerriQueueActionPolicy.actions(in: .approvedReplies, store: .replica).contains(.showInNeedsYou))
+    }
+
+    func testTheApprovedRepliesBlockIsCollapsedByDefaultAndRememberedUnderItsOwnKey() {
+        let defaults = PerriQueueFixtures.ephemeralDefaults()
+        let model = PerriGroupOpenModel(defaults: defaults)
+        XCTAssertTrue(PerriQueueSection.approvedReplies.isCollapsible)
+        XCTAssertFalse(model.isOpen(.approvedReplies))
+        model.set(.approvedReplies, open: true)
+        XCTAssertTrue(defaults.bool(forKey: "perriQueue.group.open.approvedReplies"))
+        XCTAssertTrue(PerriGroupOpenModel(defaults: defaults).isOpen(.approvedReplies))
+    }
+
+    func testAnApprovedRepliesRowSaysItWasApprovedAtThisCommitAndKeepsTheAuthorRepliedChip() throws {
+        let items = try PerriQueueFixtures.curated().items
+        let item = try XCTUnwrap(items.first { $0.number == 141 })
+        let text = PerriQueueRowText(item, now: PerriQueueFixtures.now, zone: PerriQueueFixtures.zone)
+        XCTAssertEqual(text.chip, "Author replied")
+        XCTAssertEqual(text.hiddenLine,
+                       "Approved at this commit · comes back on a new commit, a mention or a new review request")
     }
 
     func testTheStoreOffOffersNoWriteAnywhere() {

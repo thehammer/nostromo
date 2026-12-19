@@ -427,6 +427,7 @@ final class HostedContentTests: XCTestCase {
             item("acme/web", 50, title: "held a", group: .held),
             item("acme/web", 40, title: "deferred", group: .deferred),
             item("acme/web", 30, title: "waiting", group: .awaitingAuthor),
+            item("acme/web", 35, title: "approved", group: .approvedReplies),
             item("acme/web", 20, title: "bump", group: .bumpsReady),
             item("acme/web", 10, title: "needs b", group: .needsYou),
             item("acme/web", 55, title: "held b", group: .held),
@@ -436,14 +437,14 @@ final class HostedContentTests: XCTestCase {
         let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
 
         XCTAssertEqual(section.groups.map(\.section),
-                       [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks])
+                       [.needsYou, .bumpsReady, .awaitingAuthor, .approvedReplies, .held, .parked, .checks])
         XCTAssertEqual(section.rows.map(\.text),
-                       ["needs b", "needs a", "bump", "waiting", "held a", "held b", "ignored", "deferred", "checks"],
+                       ["needs b", "needs a", "bump", "waiting", "approved", "held a", "held b", "ignored", "deferred", "checks"],
                        "Deferred and ignored share one block, in the host's order, and no block sorts by number")
         XCTAssertEqual(section.groups.map(\.title),
-                       ["Needs you", "Bumps ready to approve together", "Waiting on author", "Held",
+                       ["Needs you", "Bumps ready to approve together", "Waiting on author", "Approved, replies", "Held",
                         "Deferred / ignored", "Checks failing or pending"])
-        XCTAssertEqual(section.groups.map { $0.rows.count }, [2, 1, 1, 2, 2, 1])
+        XCTAssertEqual(section.groups.map { $0.rows.count }, [2, 1, 1, 1, 2, 2, 1])
     }
 
     func testABlockWithNoRowsIsLeftOut() throws {
@@ -525,6 +526,7 @@ final class HostedContentTests: XCTestCase {
                      item("acme/web", 2, group: .needsYou),
                      item("acme/web", 3, group: .bumpsReady),
                      item("acme/web", 4, group: .awaitingAuthor),
+                     item("acme/web", 10, group: .approvedReplies),
                      item("acme/web", 5, group: .held),
                      item("acme/web", 6, group: .deferred),
                      item("acme/web", 7, group: .ignored),
@@ -534,7 +536,7 @@ final class HostedContentTests: XCTestCase {
         let section = try XCTUnwrap(perriSections(onePerriHost(queue), scope: .host("kobe")).first)
 
         XCTAssertEqual(section.headerLine,
-                       "3 need you · 1 bump ready · 1 waiting on author · 1 held · 2 deferred or ignored · 1 checks failing",
+                       "3 need you · 1 bump ready · 1 waiting on author · 1 approved with replies · 1 held · 2 deferred or ignored · 1 checks failing",
                        "A row with no group counts as needing you")
     }
 

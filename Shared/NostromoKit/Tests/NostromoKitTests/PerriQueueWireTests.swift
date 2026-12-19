@@ -125,16 +125,38 @@ final class PerriQueueWireTests: XCTestCase {
         XCTAssertEqual(curation.importNotice?.at, date("2026-12-15T08:30:00Z"))
     }
 
-    /// Q6b adds the `approved_replies` group to the Kit and replaces the `.unknown` assertion below.
-    func test_theApprovedRepliesGoldenDecodesWithItsRowAsUnknownAndTheOtherCountsIntact() throws {
+    func test_theApprovedRepliesGoldenDecodesItsGroupChipVerdictAndCount() throws {
         let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated-approved-replies.json")))
         XCTAssertEqual(frame.queue.map(\.number), [101])
+        XCTAssertEqual(frame.queue.map(\.group), [.needsYou])
         XCTAssertEqual(frame.queueHidden.map(\.number), [141])
-        XCTAssertEqual(frame.queueHidden.map(\.group), [.unknown])
+        let hidden = try XCTUnwrap(frame.queueHidden.first)
+        XCTAssertEqual(hidden.group, .approvedReplies)
+        XCTAssertEqual(hidden.chip, .authorReplied)
+        XCTAssertEqual(hidden.myLastVerdict, .approved)
+        XCTAssertEqual(hidden.myLastReviewedHead, "sha-141")
         let counts = try XCTUnwrap(frame.curation).counts
         XCTAssertEqual(counts.needsYou, 1)
+        XCTAssertEqual(counts.approvedReplies, 1)
         XCTAssertEqual(counts.awaitingAuthor, 0)
         XCTAssertEqual(counts.held, 0)
+    }
+
+    func test_aGroupWordNoBuildKnowsDecodesUnknownAndLandsInNeedsYou() throws {
+        var frame = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: try fixture("frame-perri-state-curated-approved-replies.json")) as? [String: Any])
+        var hidden = try XCTUnwrap(frame["queue_hidden"] as? [[String: Any]])
+        hidden[0]["group"] = "some_future_group"
+        frame["queue_hidden"] = hidden
+        let decoded = try XCTUnwrap(PerriStateFrame.decode(from: try JSONSerialization.data(withJSONObject: frame)))
+        XCTAssertEqual(decoded.queueHidden.map(\.group), [.unknown])
+        XCTAssertEqual(PerriQueueSection.of(decoded.queueHidden[0].group), .needsYou)
+    }
+
+    func test_countsWithoutTheApprovedRepliesKeyDecodeItAsZero() throws {
+        let counts = try JSONDecoder().decode(QueueCounts.self, from: Data(#"{"needs_you":2}"#.utf8))
+        XCTAssertEqual(counts.approvedReplies, 0)
+        XCTAssertEqual(counts.needsYou, 2)
     }
 
     func test_visibleRowsCarryTheirGroupChipAndNoHiddenFacts() throws {
