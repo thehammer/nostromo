@@ -1148,6 +1148,14 @@ pub fn classify_server_msg(msg: &ServerMsg) -> ServerClass<'_> {
         // answer (`may_receive` is false for every trust). It moves only as a
         // targeted write to one paired Act device, after the primary's checks.
         ServerMsg::DeviceDecisionCard { tag, .. } => ServerClass::ActCard(tag),
+        // A picture a Show asked for, or the reason it was not: the same
+        // class and the same answer (`may_receive` is false for every trust).
+        // It moves only as a targeted write to the one requesting paired
+        // iPhone or iPad, after the primary's re-checks. Reusing `ActCard`
+        // (not a sibling class) keeps every `may_receive` rule identical.
+        ServerMsg::VisualData { tag, .. } | ServerMsg::VisualUnavailable { tag, .. } => {
+            ServerClass::ActCard(tag)
+        }
         // The Mac's "Approvals from devices" switch: the operator app's alone.
         ServerMsg::DeviceApprovalsState { .. } | ServerMsg::DeviceDecisionsState { .. } => {
             ServerClass::LocalOnly
@@ -2011,6 +2019,9 @@ pub fn network_policy(msg: &ClientMsg) -> NetworkPolicy {
         | ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
+        // Agent visuals: a paired iPhone or iPad's Show, handled by
+        // `visual_relay::dispatch` for `(Paired, Some(device_id))` only.
+        | ClientMsg::VisualShow { .. }
         // An answer to a question is a signed action like the others; a device
         // has no verb that answers a tool-permission prompt.
         | ClientMsg::DeviceActAnswer { .. }
@@ -2125,6 +2136,7 @@ pub fn targets_sensitive_session(msg: &ClientMsg, tags: &SensitiveTags) -> bool 
         | ClientMsg::DeviceAcceptancesReport { .. }
         // A device's action names a focus on a satellite, which judges it
         // (`Forwarder::attach_allowed`); the query names none.
+        | ClientMsg::VisualShow { .. }
         | ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActStatus { .. }
@@ -4715,6 +4727,12 @@ mod tests {
             ClientMsg::EnvPolicyReloadConfirm {
                 preview_id: "p".into(),
             },
+            ClientMsg::VisualShow {
+                host: Some("kobe".into()),
+                tag: "coordinator".into(),
+                visual_id: "v_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
+                show_id: "s_3q2LxV0dQ6m8f1Zt4bKc9A".into(),
+            },
         ]
     }
 
@@ -4753,7 +4771,7 @@ mod tests {
     /// number, bump this, and add a fixture to `every_client_msg()`; the test below fails
     /// otherwise, so a verb can't be added to the Allowed arm of `network_policy` without the
     /// fixture list (and so the exactness test) covering it.
-    const CLIENT_MSG_VARIANTS: usize = 157;
+    const CLIENT_MSG_VARIANTS: usize = 158;
 
     /// Wildcard-free: a new `ClientMsg` variant does not compile until it gets an ordinal.
     fn ordinal(msg: &ClientMsg) -> usize {
@@ -4918,6 +4936,7 @@ mod tests {
             ClientMsg::PerriHiddenWrite { .. } => 154,
             ClientMsg::PerriHiddenHistory { .. } => 155,
             ClientMsg::DeviceActPerriQueue { .. } => 156,
+            ClientMsg::VisualShow { .. } => 157,
         }
     }
 
@@ -4985,8 +5004,9 @@ mod tests {
         // 154 with the Perri queue's two manual-state verbs (Q2m), the verified app's alone.
         // 156 with the satellite's two forwarded manual-state verbs (Q2b), carried on its uplink alone.
         // 157 with the device's signed Perri queue verb (Q2c), the Act hook's alone.
-        assert_eq!(CLIENT_MSG_VARIANTS, 157);
-        assert_eq!(every_client_msg().len(), 157);
+        // 158 with `VisualShow` (agent visuals V-S1), a paired iPhone or iPad's alone.
+        assert_eq!(CLIENT_MSG_VARIANTS, 158);
+        assert_eq!(every_client_msg().len(), 158);
     }
 
     #[test]

@@ -1,0 +1,55 @@
+{
+  "type": "session_turns",
+  "tag": "coordinator",
+  "turns": [
+    {
+      "id": "turn-7",
+      "user_input": "Show me the second icon sheet",
+      "timestamp": "2026-12-19T20:41:00Z",
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Here is the second sheet."
+        },
+        {
+          "kind": "tool_call",
+          "tool_name": "mcp__nostromo__nostromo_show_picture",
+          "input_summary": "Icon candidates, sheet 2 of 3",
+          "input_full": "{\n  \"description\": \"Twelve app icon variants on dark and light backgrounds, numbered 1 to 12\",\n  \"title\": \"Icon candidates, sheet 2 of 3\",\n  \"view_id\": \"coordinator\"\n}",
+          "tool_use_id": "toolu_01Pic",
+          "ts": "2026-12-19T20:41:06.400Z"
+        },
+        {
+          "kind": "tool_result",
+          "content": "{\"bytes\":419840,\"description\":\"Twelve app icon variants on dark and light backgrounds, numbered 1 to 12\",\"expires_at\":\"2026-12-20T20:41:07Z\",\"height\":1000,\"media_type\":\"image/jpeg\",\"message\":\"Offered to the operator's devices: 1600 × 1000, 410 KB, until 2:41 pm tomorrow.\",\"ok\":true,\"title\":\"Icon candidates, sheet 2 of 3\",\"visual_id\":\"v_3q2LxV0dQ6m8f1Zt4bKc9A\",\"width\":1600}",
+          "is_error": false,
+          "tool_use_id": "toolu_01Pic",
+          "ts": "2026-12-19T20:41:07.120Z"
+        },
+        {
+          "kind": "note",
+          "note_kind": "visual",
+          "text": "Picture shown to devices: Icon candidates, sheet 2 of 3",
+          "ts": "2026-12-19T20:41:07.120Z",
+          "visual": {
+            "visual_id": "v_3q2LxV0dQ6m8f1Zt4bKc9A",
+            "visual_kind": "picture",
+            "title": "Icon candidates, sheet 2 of 3",
+            "description": "Twelve app icon variants on dark and light backgrounds, numbered 1 to 12",
+            "media_type": "image/jpeg",
+            "width": 1600,
+            "height": 1000,
+            "bytes": 419840,
+            "expires_at": "2026-12-20T20:41:07Z"
+          }
+        },
+        {
+          "kind": "text",
+          "text": "Tap Show on your phone to see it."
+        }
+      ],
+      "is_complete": true
+    }
+  ],
+  "host": "kobe"
+}

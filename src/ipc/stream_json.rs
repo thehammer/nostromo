@@ -165,6 +165,14 @@ pub enum TurnBlock {
         note_kind: NoteKind,
         text: String,
         ts: chrono::DateTime<chrono::Utc>,
+        /// Only on `note_kind: "visual"`: the picture on offer. A `visual`
+        /// that does not decode is `None` (the block is a plain note).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::ipc::visual_wire::lenient_visual"
+        )]
+        visual: Option<crate::ipc::visual_wire::VisualOffer>,
     },
 }
 
@@ -2039,7 +2047,7 @@ fn short_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-fn pretty_json(v: &Value) -> String {
+pub(crate) fn pretty_json(v: &Value) -> String {
     // serde_json has no `preserve_order` feature enabled in this crate, so its
     // Map is a BTreeMap and keys serialise sorted — matching the Swift
     // `sortedKeys` behaviour.
@@ -2274,10 +2282,17 @@ impl SessionTranscript {
                 }
                 continue;
             }
+            // A visual note is derived from the picture tool's result, never
+            // read back from the ledger; a kind this build does not know has
+            // no meaning to draw.
+            if matches!(note.kind, NoteKind::Visual | NoteKind::Unknown) {
+                continue;
+            }
             let block = TurnBlock::Note {
                 note_kind: note.kind,
                 text: note.text.clone(),
                 ts: note.ts,
+                visual: None,
             };
             if note.after_prompt == 0 {
                 match self.turns.first_mut() {
@@ -2578,12 +2593,15 @@ impl SessionTranscript {
                     for mut b in blocks {
                         stamp_block(&mut b, ts, parent_tool_use_id.as_deref());
                         self.tool_index.note_block(&b);
-                        self.retained_bytes += block_bytes(&b);
-                        turn.blocks.push(b.clone());
-                        deltas.push(TurnDelta::BlockAppended {
-                            turn_id: turn_id.clone(),
-                            block: b,
-                        });
+                        let offer = self.tool_index.visual_note_for(&b);
+                        for block in std::iter::once(b).chain(offer) {
+                            self.retained_bytes += block_bytes(&block);
+                            turn.blocks.push(block.clone());
+                            deltas.push(TurnDelta::BlockAppended {
+                                turn_id: turn_id.clone(),
+                                block,
+                            });
+                        }
                     }
                 }
                 self.enforce_limits();
@@ -3278,6 +3296,39 @@ impl ToolIndex {
         }
     }
 
+    /// The visual note a successful `show_picture` result stands for, to put
+    /// right after it (a top-level block, whoever made the call). Derived,
+    /// never stored: a rebuilt transcript derives the same note in the same
+    /// place. A refusal, an error result, another tool's result and anything
+    /// malformed give none.
+    fn visual_note_for(&self, block: &TurnBlock) -> Option<TurnBlock> {
+        let TurnBlock::ToolResult {
+            content,
+            is_error: false,
+            tool_use_id: Some(id),
+            ts,
+            ..
+        } = block
+        else {
+            return None;
+        };
+        if !self.names.get(id).is_some_and(|n| crate::visuals::is_show_picture_tool(n)) {
+            return None;
+        }
+        let offer = crate::ipc::visual_wire::offer_from_tool_result(content)?;
+        // Without a stamp (a rebuild of a line with no timestamp) the offer
+        // time is what the store gave it: 24 hours before it expires.
+        let ts = ts.unwrap_or_else(|| {
+            offer.expires_at - chrono::Duration::seconds(crate::visuals::OFFER_TTL_SECS)
+        });
+        Some(TurnBlock::Note {
+            note_kind: NoteKind::Visual,
+            text: offer.note_text(),
+            ts,
+            visual: Some(offer),
+        })
+    }
+
     fn forget_blocks(&mut self, blocks: &[TurnBlock]) {
         for block in blocks {
             match block {
@@ -3549,6 +3600,10 @@ mod mother_tests;
 #[cfg(test)]
 #[path = "stream_json_batch_tests.rs"]
 mod batch_tests;
+
+#[cfg(test)]
+#[path = "stream_json_visual_tests.rs"]
+mod visual_tests;
 
 #[cfg(test)]
 #[path = "stream_json_wake_tests.rs"]
@@ -4991,6 +5046,7 @@ mod tests {
             note_kind: NoteKind::ModelChanged,
             text: "Model changed to Opus (from Sonnet) by you.".into(),
             ts: chrono::Utc::now(),
+            visual: None,
         });
 
         t.ingest_line(&user_event(serde_json::json!("hi")));

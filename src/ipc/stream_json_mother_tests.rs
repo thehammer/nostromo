@@ -117,6 +117,7 @@ fn note(text: &str) -> TurnBlock {
         note_kind: NoteKind::ModelChanged,
         text: text.to_owned(),
         ts: chrono::Utc::now(),
+        visual: None,
     }
 }
 

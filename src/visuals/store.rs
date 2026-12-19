@@ -176,6 +176,12 @@ impl VisualStore {
         (bytes.len() as u64 == meta.bytes).then_some((meta, bytes))
     }
 
+    /// [`Self::get`] for a picture of focus `tag` only: a Show of `visual_id`
+    /// under another tag finds nothing.
+    pub fn get_for(&self, tag: &str, visual_id: &str) -> Option<(VisualMeta, Vec<u8>)> {
+        self.get(visual_id).filter(|(meta, _)| meta.tag == tag)
+    }
+
     // ── internals ────────────────────────────────────────────────────────────
 
     fn now(&self) -> DateTime<Utc> {

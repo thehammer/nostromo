@@ -1,0 +1,33 @@
+{
+  "host": "kobe",
+  "tag": "coordinator",
+  "turns": [
+    {
+      "blocks": [
+        {
+          "kind": "note",
+          "note_kind": "visual",
+          "text": "Picture shown to devices: Icon candidates, sheet 2 of 3",
+          "ts": "2026-12-19T20:41:07.120Z",
+          "visual": {
+            "bytes": 419840,
+            "description": "Twelve app icon variants on dark and light backgrounds, numbered 1 to 12",
+            "expires_at": "2026-12-20T20:41:07Z",
+            "height": 1000,
+            "media_type": "image/jpeg",
+            "series": [],
+            "title": "Icon candidates, sheet 2 of 3",
+            "visual_id": "v_3q2LxV0dQ6m8f1Zt4bKc9A",
+            "visual_kind": "chart_v9",
+            "width": 1600
+          }
+        }
+      ],
+      "id": "turn-7",
+      "is_complete": true,
+      "timestamp": "2026-12-19T20:41:00Z",
+      "user_input": "Show me the second icon sheet"
+    }
+  ],
+  "type": "session_turns"
+}

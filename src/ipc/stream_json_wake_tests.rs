@@ -1209,6 +1209,7 @@ fn a_model_switch_note_on_an_unanswered_wake_does_not_split_it() {
         note_kind: NoteKind::ModelChanged,
         text: "to opus".into(),
         ts: chrono::Utc::now(),
+        visual: None,
     });
 
     t.ingest_line(&wake_line_at(
@@ -1408,6 +1409,7 @@ fn note_block(text: &str) -> TurnBlock {
         note_kind: NoteKind::ModelChanged,
         text: text.to_owned(),
         ts: chrono::Utc::now(),
+        visual: None,
     }
 }
 

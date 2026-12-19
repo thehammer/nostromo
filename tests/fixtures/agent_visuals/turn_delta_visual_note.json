@@ -1,0 +1,26 @@
+{
+  "type": "session_turn_delta",
+  "tag": "coordinator",
+  "delta": {
+    "delta": "block_appended",
+    "turn_id": "turn-7",
+    "block": {
+      "kind": "note",
+      "note_kind": "visual",
+      "text": "Picture shown to devices: Icon candidates, sheet 2 of 3",
+      "ts": "2026-12-19T20:41:07.120Z",
+      "visual": {
+        "visual_id": "v_3q2LxV0dQ6m8f1Zt4bKc9A",
+        "visual_kind": "picture",
+        "title": "Icon candidates, sheet 2 of 3",
+        "description": "Twelve app icon variants on dark and light backgrounds, numbered 1 to 12",
+        "media_type": "image/jpeg",
+        "width": 1600,
+        "height": 1000,
+        "bytes": 419840,
+        "expires_at": "2026-12-20T20:41:07Z"
+      }
+    }
+  },
+  "host": "kobe"
+}

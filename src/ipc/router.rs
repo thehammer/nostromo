@@ -17,7 +17,7 @@
 //!
 //! Nothing here logs frame content.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -38,6 +38,9 @@ use super::peer::{
 use super::protocol::{AttachRefusal, ClientMsg, HostInfo, HostUnavailableReason, ServerMsg};
 use super::uplink_wire::UplinkFrame;
 
+mod visual_routing;
+pub use visual_routing::{ShowAsk, ShowRoute};
+
 /// Outstanding routed requests one requesting connection may hold. Smaller than
 /// the per-host cap so one connection cannot take all of a host's slots.
 pub const MAX_OUTSTANDING_PER_REQUESTER: usize = 8;
@@ -45,6 +48,15 @@ pub const MAX_OUTSTANDING_PER_REQUESTER: usize = 8;
 pub const MAX_OUTSTANDING_PER_HOST: usize = 32;
 /// How long a single-answer request waits for its reply.
 const SINGLE_ANSWER_TTL: Duration = Duration::from_secs(10);
+/// How long a Show waits for its picture: the phone gives up at the same time.
+pub const VISUAL_SHOW_TTL: Duration = Duration::from_secs(15);
+/// How many recent `show_id`s the primary remembers, to refuse a replay.
+const RECENT_SHOWS_MAX: usize = 1024;
+/// How long a `show_id` is remembered.
+const RECENT_SHOWS_TTL: Duration = Duration::from_secs(15 * 60);
+/// The largest picture an offer can promise (W2): what a Show is checked
+/// against before it is routed.
+const VISUAL_WORST_CASE_BYTES: u64 = crate::visuals::MAX_DELIVERED_BYTES as u64;
 /// Routed attaches one requesting connection may start per second, sustained.
 /// An attach opens a live subscription on a satellite and costs it a snapshot,
 /// so a phone that loops on attach is slowed rather than served.
@@ -73,6 +85,9 @@ pub enum Verb {
     ActivitySnapshot,
     SessionAttach,
     SessionDetach,
+    /// A paired device's Show of an offered picture (agent visuals): one
+    /// request, one answer, bound to the device and the picture.
+    VisualShow,
 }
 
 fn verb_of(msg: &ClientMsg) -> Option<Verb> {
@@ -83,6 +98,7 @@ fn verb_of(msg: &ClientMsg) -> Option<Verb> {
         ClientMsg::ActivitySnapshotRequest { .. } => Verb::ActivitySnapshot,
         ClientMsg::SessionAttach { .. } => Verb::SessionAttach,
         ClientMsg::SessionDetach { .. } => Verb::SessionDetach,
+        ClientMsg::VisualShow { .. } => Verb::VisualShow,
         _ => return None,
     })
 }
@@ -96,7 +112,8 @@ pub fn client_host(msg: &ClientMsg) -> Option<&str> {
         | ClientMsg::SessionModelGet { host, .. }
         | ClientMsg::ActivitySnapshotRequest { host, .. }
         | ClientMsg::SessionAttach { host, .. }
-        | ClientMsg::SessionDetach { host, .. } => host.as_deref(),
+        | ClientMsg::SessionDetach { host, .. }
+        | ClientMsg::VisualShow { host, .. } => host.as_deref(),
         _ => None,
     }
 }
@@ -119,6 +136,17 @@ fn without_host(msg: ClientMsg) -> ClientMsg {
             approval_cards,
         },
         ClientMsg::SessionDetach { tag, .. } => ClientMsg::SessionDetach { tag, host: None },
+        ClientMsg::VisualShow {
+            tag,
+            visual_id,
+            show_id,
+            ..
+        } => ClientMsg::VisualShow {
+            host: None,
+            tag,
+            visual_id,
+            show_id,
+        },
         other => other,
     }
 }
@@ -145,7 +173,8 @@ fn tag_of(msg: &ClientMsg) -> Option<&str> {
         ClientMsg::SessionModelGet { tag, .. }
         | ClientMsg::ActivitySnapshotRequest { tag, .. }
         | ClientMsg::SessionAttach { tag, .. }
-        | ClientMsg::SessionDetach { tag, .. } => Some(tag),
+        | ClientMsg::SessionDetach { tag, .. }
+        | ClientMsg::VisualShow { tag, .. } => Some(tag),
         _ => None,
     }
 }
@@ -176,6 +205,8 @@ pub fn server_msg_host(msg: &ServerMsg) -> Option<Option<&str>> {
         | ServerMsg::FocusCreated { host, .. }
         | ServerMsg::DecisionRequest { host, .. }
         | ServerMsg::DeviceDecisionCard { host, .. }
+        | ServerMsg::VisualData { host, .. }
+        | ServerMsg::VisualUnavailable { host, .. }
         | ServerMsg::DecisionResolved { host, .. }
         | ServerMsg::ApprovalPending { host, .. }
         | ServerMsg::TrackerSummary { host, .. } => host.as_deref(),
@@ -227,6 +258,8 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PaneContent { tag, .. }
         | ServerMsg::DecisionRequest { tag, .. }
         | ServerMsg::DeviceDecisionCard { tag, .. }
+        | ServerMsg::VisualData { tag, .. }
+        | ServerMsg::VisualUnavailable { tag, .. }
         | ServerMsg::DecisionResolved { tag, .. }
         | ServerMsg::ApprovalRequest { tag, .. }
         | ServerMsg::ApprovalPreview { tag, .. }
@@ -764,6 +797,9 @@ pub fn reply_allowed(verb: Verb, msg: &ServerMsg) -> bool {
                 | ServerMsg::SessionApprovalCard { .. }
         ),
         Verb::SessionDetach => false,
+        // Answered only through `accept_visual_reply`, which re-checks the
+        // picture: never by this generic path.
+        Verb::VisualShow => false,
     }
 }
 
@@ -789,6 +825,10 @@ pub enum ReplyDrop {
     /// accepted by the host, or the card is not `card_safe`. Counted, never
     /// described.
     ApprovalCard,
+    /// A picture reply (`visual_data`) the primary does not relay: its
+    /// binding or content failed a check. The code names the check, never the
+    /// content.
+    Visual(&'static str),
 }
 
 // ── flood control ─────────────────────────────────────────────────────────────
@@ -919,6 +959,14 @@ struct Outstanding {
     /// Fired when the host says the attach's opening replay is queued
     /// ([`UplinkFrame::ReplayEnd`]); only a watch's one-shot attach waits.
     replay_end: Option<oneshot::Sender<()>>,
+    /// A Show: the picture and the tap this entry is bound to.
+    visual: Option<VisualBinding>,
+}
+
+/// What a routed Show may be answered with: nothing else is delivered.
+struct VisualBinding {
+    visual_id: String,
+    show_id: String,
 }
 
 #[derive(Default)]
@@ -930,6 +978,10 @@ struct Inner {
     published: HashMap<String, HashSet<String>>,
     /// Attach rate per requesting connection.
     attach_rate: HashMap<String, Bucket>,
+    /// Picture bytes delivered per device, with when (the Show allowance).
+    visual_bytes: HashMap<String, VecDeque<(Instant, u64)>>,
+    /// The `show_id`s seen lately, oldest first: a repeat is refused.
+    recent_shows: VecDeque<(String, Instant)>,
 }
 
 /// What the router did with a read that names a host.
@@ -1386,6 +1438,7 @@ impl Router {
                         approval_cards: wants_cards,
                         device_id: device_id.map(String::from),
                         replay_end,
+                        visual: None,
                     },
                 );
                 id
@@ -1411,6 +1464,11 @@ impl Router {
     pub fn drop_requester(&self, conn_key: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.attach_rate.remove(conn_key);
+        // A Show waiting for this connection is forgotten: a late picture
+        // finds no entry and is dropped.
+        inner
+            .out
+            .retain(|_, o| !(o.conn_key == conn_key && o.verb == Verb::VisualShow));
         let ids: Vec<String> = inner
             .out
             .iter()
@@ -1520,7 +1578,7 @@ impl Router {
             // verb table admits only the variants the verb produces, and the
             // network filter below (`outbound(Tcp)`) refuses every local-only,
             // admin and control class, so nothing it would refuse gets by.
-            if !reply_allowed(entry.verb, &msg) {
+            if entry.verb == Verb::VisualShow || !reply_allowed(entry.verb, &msg) {
                 return Err(ReplyDrop::WrongVariant);
             }
             if let Some(h) = server_msg_host(&msg) {

@@ -1592,6 +1592,7 @@ mod slice2 {
                         note_kind: NoteKind::StoppedFromDevice,
                         text: "Stopped from Ada's iPhone".into(),
                         ts: at(30, 12, 0),
+                        visual: None,
                     },
                 },
                 host: None,
