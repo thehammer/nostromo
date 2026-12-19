@@ -211,7 +211,8 @@ fn gather_focus(daemon: &DaemonMcpBackend, tag: &str) -> FocusFacts {
         .unwrap_or_default();
     let tags = mgr.sensitive_tags();
     let phi = {
-        let mut scope = PhiScope::new(daemon.visuals.phi_repos.clone());
+        let phi_repos = daemon.visuals.phi_repos.clone();
+        let mut scope = PhiScope::new(phi_repos);
         scope.refresh(&registry);
         scope.tag_is_phi(tag)
     };

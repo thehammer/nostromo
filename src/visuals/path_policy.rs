@@ -164,7 +164,8 @@ fn in_protected_repo(real: &Path, phi_repos: &[String]) -> bool {
     if phi_repos.is_empty() {
         return false;
     }
-    let scope = crate::ipc::uplink::PhiScope::new(phi_repos.to_vec());
+    let phi_repos = phi_repos.to_vec();
+    let scope = crate::ipc::uplink::PhiScope::new(phi_repos);
     let Some(repo_root) = real
         .ancestors()
         .skip(1)

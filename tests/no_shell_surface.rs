@@ -87,6 +87,11 @@ const SHELL_WRITE_CLASSIFICATION: &[(&str, ShellWrite, &str)] = &[
         Never,
         "an offer runs only on a person's gesture in the verified app, bound to the offering conversation",
     ),
+    (
+        "nostromo.show_picture",
+        Never,
+        "offers a picture file to the operator's devices; takes a path to read, never writes to a shell",
+    ),
     ("perri.load_pr", Never, "loads a PR"),
     ("perri.clear_current_pr", Never, "clears the current PR"),
     ("perri.set_selected_index", Never, "sets a selection"),
