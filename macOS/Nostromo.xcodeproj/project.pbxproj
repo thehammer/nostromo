@@ -250,7 +250,11 @@
 		AA0000020000000000000105 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000005 /* Theme.swift */; };
 		AA0000020000000000000106 /* TabBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000020000000000000006 /* TabBarView.swift */; };
 		NT0000000000000000000002 /* NavTabItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = NT0000000000000000000001 /* NavTabItem.swift */; };
+		SRS02B000000000000000000 /* SidebarRowStyleRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */; };
+		SRS01B000000000000000000 /* SidebarRowStyleSpec.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */; };
 		NT0000000000000000000003 /* NavTabItem.swift in TestSources */ = {isa = PBXBuildFile; fileRef = NT0000000000000000000001 /* NavTabItem.swift */; };
+		SRS02T000000000000000000 /* SidebarRowStyleRenderer.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */; };
+		SRS01T000000000000000000 /* SidebarRowStyleSpec.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */; };
 		SBA000000000000000000B01 /* SidebarModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F01 /* SidebarModel.swift */; };
 		SBA000000000000000000T01 /* SidebarModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F01 /* SidebarModel.swift */; };
 		SBA000000000000000000B02 /* SidebarContainerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = SBA000000000000000000F02 /* SidebarContainerView.swift */; };
@@ -1032,6 +1036,9 @@
 		TP000000000000000000T047 /* TerminalPaneHeaderViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F047 /* TerminalPaneHeaderViewTests.swift */; };
 		TP000000000000000000T048 /* IdleBannerViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F048 /* IdleBannerViewTests.swift */; };
 		TP000000000000000000T049 /* NeedsYouPillsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F049 /* NeedsYouPillsTests.swift */; };
+		SRS13T000000000000000000 /* SidebarRowStyleLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS13F000000000000000000 /* SidebarRowStyleLayoutTests.swift */; };
+		SRS12T000000000000000000 /* SidebarRowStyleSpecTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS12F000000000000000000 /* SidebarRowStyleSpecTests.swift */; };
+		SRS11T000000000000000000 /* SidebarRowStyleSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SRS11F000000000000000000 /* SidebarRowStyleSettingsTests.swift */; };
 		TP000000000000000000T050 /* SidebarTightRowsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F050 /* SidebarTightRowsTests.swift */; };
 		TP000000000000000000A018 /* FollowModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F018 /* FollowModel.swift */; };
 		TP000000000000000000T018 /* FollowModel.swift in TestSources */ = {isa = PBXBuildFile; fileRef = TP000000000000000000F018 /* FollowModel.swift */; };
@@ -1336,6 +1343,8 @@
 		AA0000020000000000000005 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		AA0000020000000000000006 /* TabBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TabBarView.swift; sourceTree = "<group>"; };
 		NT0000000000000000000001 /* NavTabItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavTabItem.swift; sourceTree = "<group>"; };
+		SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleRenderer.swift; sourceTree = "<group>"; };
+		SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleSpec.swift; sourceTree = "<group>"; };
 		SBA000000000000000000F01 /* SidebarModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarModel.swift; sourceTree = "<group>"; };
 		SBA000000000000000000F02 /* SidebarContainerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarContainerView.swift; sourceTree = "<group>"; };
 		SBA000000000000000000F03 /* SidebarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarController.swift; sourceTree = "<group>"; };
@@ -1917,6 +1926,9 @@
 		TP000000000000000000F047 /* TerminalPaneHeaderViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalPaneHeaderViewTests.swift; sourceTree = "<group>"; };
 		TP000000000000000000F048 /* IdleBannerViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleBannerViewTests.swift; sourceTree = "<group>"; };
 		TP000000000000000000F049 /* NeedsYouPillsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NeedsYouPillsTests.swift; sourceTree = "<group>"; };
+		SRS13F000000000000000000 /* SidebarRowStyleLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleLayoutTests.swift; sourceTree = "<group>"; };
+		SRS12F000000000000000000 /* SidebarRowStyleSpecTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleSpecTests.swift; sourceTree = "<group>"; };
+		SRS11F000000000000000000 /* SidebarRowStyleSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarRowStyleSettingsTests.swift; sourceTree = "<group>"; };
 		TP000000000000000000F050 /* SidebarTightRowsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarTightRowsTests.swift; sourceTree = "<group>"; };
 		TP000000000000000000F033 /* TerminalStoreMirrorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalStoreMirrorTests.swift; sourceTree = "<group>"; };
 		TP000000000000000000F034 /* FollowModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowModelTests.swift; sourceTree = "<group>"; };
@@ -2140,6 +2152,8 @@
 			isa = PBXGroup;
 			children = (
 				SBA000000000000000000F01 /* SidebarModel.swift */,
+				SRS01F000000000000000000 /* SidebarRowStyleSpec.swift */,
+				SRS02F000000000000000000 /* SidebarRowStyleRenderer.swift */,
 				SBA000000000000000000F02 /* SidebarContainerView.swift */,
 				SBA000000000000000000F03 /* SidebarController.swift */,
 				SBA000000000000000000F04 /* SidebarMenu.swift */,
@@ -2400,6 +2414,9 @@
 				TP000000000000000000F047 /* TerminalPaneHeaderViewTests.swift */,
 				TP000000000000000000F048 /* IdleBannerViewTests.swift */,
 				TP000000000000000000F049 /* NeedsYouPillsTests.swift */,
+				SRS13F000000000000000000 /* SidebarRowStyleLayoutTests.swift */,
+				SRS12F000000000000000000 /* SidebarRowStyleSpecTests.swift */,
+				SRS11F000000000000000000 /* SidebarRowStyleSettingsTests.swift */,
 				TP000000000000000000F050 /* SidebarTightRowsTests.swift */,
 				TP000000000000000000F033 /* TerminalStoreMirrorTests.swift */,
 				TP000000000000000000F034 /* FollowModelTests.swift */,
@@ -3282,6 +3299,8 @@
 				AA0000020000000000000105 /* Theme.swift in Sources */,
 				AA0000020000000000000106 /* TabBarView.swift in Sources */,
 				NT0000000000000000000002 /* NavTabItem.swift in Sources */,
+				SRS02B000000000000000000 /* SidebarRowStyleRenderer.swift in Sources */,
+				SRS01B000000000000000000 /* SidebarRowStyleSpec.swift in Sources */,
 				SBA000000000000000000B01 /* SidebarModel.swift in Sources */,
 				SBA000000000000000000B02 /* SidebarContainerView.swift in Sources */,
 				SBA000000000000000000B03 /* SidebarController.swift in Sources */,
@@ -3557,6 +3576,9 @@
 				TP000000000000000000T047 /* TerminalPaneHeaderViewTests.swift in Sources */,
 				TP000000000000000000T048 /* IdleBannerViewTests.swift in Sources */,
 				TP000000000000000000T049 /* NeedsYouPillsTests.swift in Sources */,
+				SRS13T000000000000000000 /* SidebarRowStyleLayoutTests.swift in Sources */,
+				SRS12T000000000000000000 /* SidebarRowStyleSpecTests.swift in Sources */,
+				SRS11T000000000000000000 /* SidebarRowStyleSettingsTests.swift in Sources */,
 				TP000000000000000000T050 /* SidebarTightRowsTests.swift in Sources */,
 				TP000000000000000000T033 /* TerminalStoreMirrorTests.swift in Sources */,
 				TP000000000000000000T034 /* FollowModelTests.swift in Sources */,
@@ -4001,6 +4023,8 @@
 				DP0000000000000000000015 /* AttentionRegistryTests.swift in Sources */,
 				DP0000000000000000000017 /* SidenavAttentionTests.swift in Sources */,
 				NT0000000000000000000003 /* NavTabItem.swift in TestSources */,
+				SRS02T000000000000000000 /* SidebarRowStyleRenderer.swift in TestSources */,
+				SRS01T000000000000000000 /* SidebarRowStyleSpec.swift in TestSources */,
 				SBA000000000000000000T01 /* SidebarModel.swift in TestSources */,
 				SBA000000000000000000T02 /* SidebarContainerView.swift in TestSources */,
 				SBA000000000000000000T03 /* SidebarController.swift in TestSources */,

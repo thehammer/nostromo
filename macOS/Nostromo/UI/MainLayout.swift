@@ -451,6 +451,7 @@ class MainLayout: NSView {
     /// toasts and approval cards keep their opaque fills.
     private func applyAppearance(_ resolved: ResolvedAppearance) {
         backdrop.apply(resolved)
+        tabBar.rowStyle = resolved.sidebarRowStyle
         let chrome = resolved.washColor(for: .chrome)
         paceBars.fill = chrome
         statusBar.setFill(chrome)
