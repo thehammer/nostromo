@@ -77,10 +77,11 @@ class TodaysConstantsTests(unittest.TestCase):
         self.assertEqual(runner.plan(), [
             ["cargo", "test", "--lib", "--no-fail-fast", "--", "data::google_client", "data::keep_awake",
              "data::slack", "env_access::watcher", "ipc::memory_pressure", "ipc::orphans", "ipc::peer_verify",
-             "ipc::task_output", "terminal::session"],
+             "ipc::task_output", "terminal::session", "visuals::encode", "visuals::path_policy"],
             ["cargo", "test", "--bin", "nostromd", "--no-fail-fast"],
             ["cargo", "test", "--no-fail-fast", "--test", "peer_code_identity_macos", "--", "--show-output"],
-            ["cargo", "test", "--no-fail-fast", "--test", "env_access_watcher", "--test", "run_orphan_sweep"],
+            ["cargo", "test", "--no-fail-fast", "--test", "agent_visuals_encode", "--test", "env_access_watcher",
+             "--test", "run_orphan_sweep"],
         ])
 
     def test_the_tunnel_watcher_integration_tests_run_on_macos(self):
