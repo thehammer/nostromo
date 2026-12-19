@@ -146,6 +146,7 @@ impl Env {
             tracker: Default::default(),
             terminals: TerminalAgentApi::new(Arc::clone(&d.terminals)),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         });
         Env {
             d,

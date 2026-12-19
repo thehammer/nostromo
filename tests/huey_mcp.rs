@@ -872,6 +872,7 @@ fn daemon_with(huey: Option<&HueySources>) -> Daemon {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     let mut state = McpSharedState::for_daemon(backend);
     if let Some(h) = huey {

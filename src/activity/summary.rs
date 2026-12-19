@@ -43,6 +43,11 @@ pub fn summarize(tool_name: &str, tool_input: &serde_json::Value) -> String {
         // An offered command and its note are shown on a card to the operator
         // alone: the feed gets only that the tool was called.
         other if other.ends_with("offer_command") => other.to_string(),
+        // A picture offer's path, title and description are for the operator's
+        // devices alone: the feed gets the tool's own name.
+        other if crate::visuals::is_show_picture_tool(other) => {
+            crate::visuals::SHOW_PICTURE_TOOL.to_string()
+        }
         other => fallback_summary(other, tool_input),
     };
     clip(&raw, MAX_SUMMARY_LEN)
@@ -297,6 +302,29 @@ mod tests {
             assert_eq!(out, tool);
             let out = summarize(tool, &json!({"command": CANARY, "terminal_id": CANARY}));
             assert_eq!(out, tool);
+        }
+    }
+
+    #[test]
+    fn a_picture_offer_shows_only_the_tools_name_never_its_path_title_or_description() {
+        const CANARY: &str = "zq7canary-ZQ7";
+        for tool in [
+            "nostromo.show_picture",
+            "mcp__nostromo__nostromo_show_picture",
+            "mcp__nostromo__nostromo.show_picture",
+        ] {
+            let input = json!({
+                "path": format!("/tmp/{CANARY}/shot.png"),
+                "title": CANARY,
+                "description": format!("a picture of {CANARY}"),
+                "view_id": CANARY,
+            });
+            let out = summarize(tool, &input);
+            assert_eq!(out, "nostromo.show_picture", "{tool}");
+            assert!(!out.contains(CANARY), "{tool}: {out}");
+            // Whatever the input holds, only the tool's own name is shown.
+            let out = summarize(tool, &json!({"path": CANARY}));
+            assert_eq!(out, "nostromo.show_picture", "{tool}");
         }
     }
 }

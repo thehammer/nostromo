@@ -109,6 +109,7 @@ fn setup_for(
     SatelliteSetup {
         host: name.to_string(),
         uplink: UplinkConfig {
+            share_pictures: true,
             url,
             token_path,
             egress,

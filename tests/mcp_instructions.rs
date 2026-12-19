@@ -85,6 +85,7 @@ fn harness(focuses: &[&str]) -> Harness {
         tracker: Arc::clone(&registry),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     });
     Harness {
         state,

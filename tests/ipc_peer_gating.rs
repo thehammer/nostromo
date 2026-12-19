@@ -1767,6 +1767,7 @@ fn mcp_state(h: &Harness) -> McpSharedState {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     })
 }
 
@@ -11655,6 +11656,7 @@ fn tracker_world(h: &Harness) -> TrackerWorld {
         tracker: Arc::clone(&registry),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     });
     TrackerWorld {
         _tmp: tmp,

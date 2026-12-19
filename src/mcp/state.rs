@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -136,6 +136,38 @@ pub struct PaneWritePolicy {
     pub work_egress: bool,
 }
 
+/// What `nostromo.show_picture` is judged against (agent visuals, V-S1).
+/// Read once at startup and never changed by a tool or a peer, like
+/// [`PaneWritePolicy`]. `Default` is the safe policy: refuse everything.
+#[derive(Clone)]
+pub struct VisualPolicy {
+    /// `[uplink] url` is set: this daemon is a satellite. False on the primary.
+    pub linked: bool,
+    pub egress: crate::ipc::devices::Egress,
+    pub share_transcripts: bool,
+    pub share_pictures: bool,
+    /// The resolved PHI list (`resolve_phi_repos`), as `PaneWritePolicy.phi_repos`.
+    pub phi_repos: Vec<String>,
+    /// The primary's last Welcome listed `agent_visuals_v1` and the uplink is
+    /// up. Nothing sets it in D1, so every call is refused `primary_not_ready`.
+    pub primary_shows_visuals: Arc<AtomicBool>,
+    pub store: Arc<crate::visuals::store::VisualStore>,
+}
+
+impl Default for VisualPolicy {
+    fn default() -> Self {
+        Self {
+            linked: false,
+            egress: crate::ipc::devices::Egress::Work,
+            share_transcripts: false,
+            share_pictures: false,
+            phi_repos: Vec::new(),
+            primary_shows_visuals: Arc::new(AtomicBool::new(false)),
+            store: Arc::new(crate::visuals::store::VisualStore::in_temp_dir()),
+        }
+    }
+}
+
 /// Backend for an MCP server hosted **inside `nostromd`**.
 ///
 /// The macOS app is a separate process talking to the daemon over IPC, so pane
@@ -171,6 +203,8 @@ pub struct DaemonMcpBackend {
     /// Which focuses a pane-writing tool may target, and how an author's
     /// audience is judged. `Default` is the safe policy: own focus only.
     pub pane_policy: PaneWritePolicy,
+    /// What `nostromo.show_picture` is judged against.
+    pub visuals: VisualPolicy,
 }
 
 // ── shared state ───────────────────────────────────────────────────────────────

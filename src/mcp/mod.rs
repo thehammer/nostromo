@@ -72,6 +72,6 @@ pub use server::McpServer;
 pub use socket::{daemon_socket_path, default_socket_path, write_bridge_mcp_config};
 pub use state::{
     DaemonMcpBackend, DaemonSources, McpSharedState, PaneWritePolicy, PerriDaemonState,
-    PtyIdentity, TicketRegistryState, ViewMeta,
+    PtyIdentity, TicketRegistryState, ViewMeta, VisualPolicy,
 };
 pub use tool_stats::ToolStats;

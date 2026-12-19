@@ -102,6 +102,7 @@ async fn net(allow_cross_focus: bool, dir: &Path) -> Net {
             allow_cross_focus,
             ..Default::default()
         },
+        visuals: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
     // What the daemon registers, so an attaching client is replayed its panes.

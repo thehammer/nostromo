@@ -687,6 +687,7 @@ fn setup(url: &str, pin: Option<&str>, token_path: &Path) -> SatelliteSetup {
     SatelliteSetup {
         host: HOST.to_string(),
         uplink: UplinkConfig {
+            share_pictures: true,
             url: url.to_string(),
             token_path: token_path.to_path_buf(),
             egress: Egress::Personal,

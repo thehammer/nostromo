@@ -153,6 +153,11 @@ const OUTPUT_CLASSIFICATION: &[(&str, OutputReach, &str)] = &[
         Never,
         "returns only ok, offer_id and expires_at: nothing about whether, when or how an offer ran, and no output",
     ),
+    (
+        "nostromo.show_picture",
+        Never,
+        "returns the offered picture's id, size and expiry or a refusal code: no terminal output; the file is a picture re-encoded by a separate process",
+    ),
     ("perri.load_pr", Never, "loads a PR"),
     ("perri.clear_current_pr", Never, "clears the current PR"),
     ("perri.set_selected_index", Never, "sets a selection"),

@@ -1769,12 +1769,28 @@ fn parse_content_block(b: &Value) -> Option<TurnBlock> {
                 }
             }
 
+            // A picture offer's path never enters a block: the summary is the
+            // title, the full input has no `path`, and there is no target.
+            let (input_summary, input_full, target) = if crate::visuals::is_show_picture_tool(name)
+            {
+                (
+                    crate::visuals::call_summary(&input),
+                    pretty_json(&crate::visuals::call_input_without_path(&input)),
+                    None,
+                )
+            } else {
+                (
+                    summarize(name, &input),
+                    pretty_json(&input),
+                    target_of(name, &input),
+                )
+            };
             Some(TurnBlock::ToolCall {
                 tool_name: name.to_string(),
-                input_summary: summarize(name, &input),
-                input_full: pretty_json(&input),
+                input_summary,
+                input_full,
                 tool_use_id: str_field(b, "id"),
-                target: target_of(name, &input),
+                target,
                 ts: None,
                 parent_tool_use_id: None,
             })
@@ -6733,5 +6749,105 @@ mod tests {
         t.set_live(true);
         t.ingest_line(&line);
         assert_eq!(t.snapshot()[0].image_count, 1);
+    }
+
+    // ── agent visuals: what the transcript carries of a picture offer (C6) ──────
+
+    const SHOW_PICTURE_SPELLINGS: [&str; 3] = [
+        "nostromo.show_picture",
+        "mcp__nostromo__nostromo_show_picture",
+        "mcp__nostromo__nostromo.show_picture",
+    ];
+
+    fn picture_call_line(tool: &str, input: serde_json::Value) -> String {
+        serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_pic", "name": tool, "input": input},
+        ]}})
+        .to_string()
+    }
+
+    fn picture_call_of(blocks: &[TurnBlock]) -> (String, String, Option<String>) {
+        match first_call(blocks) {
+            TurnBlock::ToolCall {
+                input_summary,
+                input_full,
+                target,
+                ..
+            } => (input_summary.clone(), input_full.clone(), target.clone()),
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_picture_offer_in_the_transcript_carries_its_title_and_never_its_path() {
+        for tool in SHOW_PICTURE_SPELLINGS {
+            // With a title: the summary is the title; the full input has no path and
+            // no key the tool does not define; there is no target.
+            let mut t = transcript_with_open_turn();
+            t.ingest_line(&picture_call_line(
+                tool,
+                serde_json::json!({
+                    "path": "/tmp/CANARY.png",
+                    "description": "d",
+                    "title": "T",
+                    "extra": "CANARY",
+                }),
+            ));
+            let blocks = only_turn_blocks(&t);
+            let (summary, full, target) = picture_call_of(&blocks);
+            assert_eq!(summary, "T", "{tool}");
+            assert_eq!(target, None, "{tool}");
+            let full: serde_json::Value = serde_json::from_str(&full).unwrap();
+            assert!(full.get("path").is_none(), "{tool}: {full}");
+            assert_eq!(full["title"], "T", "{tool}");
+            assert_eq!(full["description"], "d", "{tool}");
+            assert!(!full.to_string().contains("CANARY"), "{tool}: {full}");
+            // Nothing the transcript serialises names the path.
+            let wire = serde_json::to_string(&t.snapshot()).unwrap();
+            assert!(!wire.contains("CANARY"), "{tool}: {wire}");
+
+            // Without a title: the summary is "Picture".
+            let mut t = transcript_with_open_turn();
+            t.ingest_line(&picture_call_line(
+                tool,
+                serde_json::json!({"path": "/tmp/CANARY.png", "description": "d"}),
+            ));
+            let blocks = only_turn_blocks(&t);
+            let (summary, full, target) = picture_call_of(&blocks);
+            assert_eq!(summary, "Picture", "{tool}");
+            assert_eq!(target, None, "{tool}");
+            assert!(!full.contains("CANARY"), "{tool}: {full}");
+            let wire = serde_json::to_string(&t.snapshot()).unwrap();
+            assert!(!wire.contains("CANARY"), "{tool}: {wire}");
+        }
+    }
+
+    #[test]
+    fn a_picture_inside_another_tools_result_is_not_kept_only_its_text_is() {
+        let mut t = transcript_with_open_turn();
+        t.ingest_line(
+            &serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_shot", "name": "Screenshot", "input": {}},
+            ]}})
+            .to_string(),
+        );
+        t.ingest_line(
+            &serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_shot", "content": [
+                    {"type": "text", "text": "ok"},
+                    {"type": "image", "source": {"type": "base64",
+                        "media_type": "image/png", "data": "iVBORw0KGgo="}},
+                ]},
+            ]}})
+            .to_string(),
+        );
+        let blocks = only_turn_blocks(&t);
+        match first_result(&blocks) {
+            TurnBlock::ToolResult { content, .. } => assert_eq!(content, "ok"),
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        let wire = serde_json::to_string(&t.snapshot()).unwrap();
+        assert!(!wire.contains("iVBORw0KGgo"), "{wire}");
+        assert!(!wire.contains("\"image\""), "{wire}");
     }
 }

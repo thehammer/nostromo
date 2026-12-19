@@ -171,6 +171,7 @@ fn world_with(policy: PaneWritePolicy) -> World {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: policy,
+        visuals: Default::default(),
     };
     let mut state = McpSharedState::for_daemon(backend);
     // A source that needs no network: a seeded PR queue.
