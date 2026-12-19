@@ -1,0 +1,58 @@
+{
+  "type": "perri_state",
+  "tag": "f-00000000",
+  "queue": [
+    {
+      "repo": "example-org/app",
+      "number": 101,
+      "title": "PR 101",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": false,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/101",
+      "ci_state": "success",
+      "head_sha": "sha-101",
+      "is_bot": false,
+      "group": "needs_you",
+      "reason": "review_requested",
+      "also_reviewed": "none"
+    }
+  ],
+  "current": null,
+  "queue_hidden": [
+    {
+      "repo": "example-org/app",
+      "number": 141,
+      "title": "PR 141",
+      "author": "alice",
+      "bucket": "needs_review",
+      "new_activity": false,
+      "author_responded": true,
+      "others_reviewed": false,
+      "url": "https://github.com/example-org/app/pull/141",
+      "ci_state": "success",
+      "head_sha": "sha-141",
+      "is_bot": false,
+      "group": "approved_replies",
+      "reason": "author_replied",
+      "also_reviewed": "none",
+      "my_last_verdict": "approved",
+      "my_last_reviewed_head": "sha-141"
+    }
+  ],
+  "curation": {
+    "revision": 8,
+    "counts": {
+      "needs_you": 1,
+      "bumps_ready": 0,
+      "awaiting_author": 0,
+      "approved_replies": 1,
+      "held": 0,
+      "deferred": 0,
+      "ignored": 0,
+      "ci_not_ready": 0
+    }
+  }
+}

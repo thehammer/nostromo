@@ -2508,6 +2508,40 @@ fn the_metadata_shape_check_rejects_curation_text_and_oversize_numbers() {
     assert!(!is_uplink_metadata_shape(&frame(v)), "an oversize revision");
 }
 
+#[test]
+fn work_egress_keeps_an_approved_replies_row_and_caps_its_count() {
+    let row = json!({"repo": "example-org/app", "number": 7, "bucket": "needs_review",
+                     "title": mk("title"), "author": mk("author"), "url": mk("url"),
+                     "group": "approved_replies", "reason": "author_replied",
+                     "my_last_verdict": "approved",
+                     "my_last_reviewed_head": mk("reviewed_head")});
+    let msg = frame(json!({
+        "type": "perri_state", "tag": "perri", "host": HOST, "current": null,
+        "queue": [], "queue_hidden": [row],
+        "curation": {"revision": 3,
+                     "counts": {"needs_you": 1, "approved_replies": 4_000_000_000u64}}
+    }));
+    let out = redact_for_uplink_metadata(msg, &KEY).unwrap();
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(leaked(&json_of(&out)), Vec::<String>::new(), "{v}");
+    assert_eq!(v["queue_hidden"][0]["group"], "approved_replies");
+    assert_eq!(v["queue_hidden"][0]["reason"], "author_replied");
+    assert!(v["queue_hidden"][0].get("my_last_reviewed_head").is_none());
+    assert!(
+        v["curation"]["counts"]["approved_replies"]
+            .as_u64()
+            .unwrap()
+            <= 100_000,
+        "{v}"
+    );
+    assert!(is_uplink_metadata_shape(&out), "{v}");
+
+    // A frame whose approved_replies count is still oversize is not metadata.
+    let mut bad = serde_json::to_value(&out).unwrap();
+    bad["curation"]["counts"]["approved_replies"] = json!(4_000_000_000u64);
+    assert!(!is_uplink_metadata_shape(&frame(bad)), "an oversize count");
+}
+
 // ── Manual states on a work host's queue rows ────────────────────────────────
 
 fn perri_state_with_hidden() -> ServerMsg {

@@ -854,7 +854,7 @@ pub const MAX_ACTIVITY_READS_PER_POLL: usize = 40;
 pub struct Rendered {
     /// `needs_you` then `bumps_ready`, each in ledger order.
     pub visible: Vec<PrQueueItem>,
-    /// `awaiting_author`, `held`, `ci_not_ready` (and, from the manual states,
+    /// `awaiting_author`, `approved_replies`, `held`, `ci_not_ready` (and, from the manual states,
     /// `deferred` and `ignored`), in that order.
     pub hidden: Vec<PrQueueItem>,
     pub curation: QueueCuration,
@@ -1419,6 +1419,7 @@ pub fn render_items(
     ]);
     let hidden = pick(&[
         QueueGroup::AwaitingAuthor,
+        QueueGroup::ApprovedReplies,
         QueueGroup::Held,
         QueueGroup::CiNotReady,
         QueueGroup::Deferred,

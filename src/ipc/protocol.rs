@@ -755,7 +755,7 @@ pub struct PrListItem {
     /// The one reason chip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chip: Option<QueueReason>,
-    /// A hidden row's group word (`awaiting_author`, `held`, `deferred`,
+    /// A hidden row's group word (`awaiting_author`, `approved_replies`, `held`, `deferred`,
     /// `ignored`, `ci_not_ready`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<QueueGroup>,
@@ -7845,6 +7845,42 @@ mod tests {
                 mirror: Default::default(),
             }),
         });
+    }
+
+    #[test]
+    fn perri_state_round_trips_an_approved_replies_row_and_count() {
+        use crate::data::perri_curation::{QueueCounts, QueueCuration, QueueGroup, QueueReason};
+        use crate::data::perri_queue::PrQueueItem;
+        let hidden = PrQueueItem {
+            repo: "acme/web".into(),
+            number: 8,
+            group: Some(QueueGroup::ApprovedReplies),
+            reason: Some(QueueReason::AuthorReplied),
+            ..Default::default()
+        };
+        let msg = ServerMsg::PerriState {
+            tag: "perri".into(),
+            queue: vec![],
+            current: None,
+            jira_site: None,
+            host: None,
+            queue_unfetched: false,
+            queue_hidden: vec![hidden],
+            curation: Some(QueueCuration {
+                revision: 4,
+                counts: QueueCounts {
+                    approved_replies: 1,
+                    ..Default::default()
+                },
+                import_notice: None,
+                store: Default::default(),
+                mirror: Default::default(),
+            }),
+        };
+        let v = serde_json::to_value(&msg).unwrap();
+        assert_eq!(v["queue_hidden"][0]["group"], "approved_replies");
+        assert_eq!(v["curation"]["counts"]["approved_replies"], 1);
+        round_trip_server(msg);
     }
 
     #[test]

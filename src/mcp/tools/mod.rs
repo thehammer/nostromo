@@ -100,7 +100,7 @@ pub fn tool_descriptors() -> Vec<Value> {
         // pins both exclusions for exactly that reason.
         json!({
             "name": "perri.list_pr_queue",
-            "description": "Returns Perri's curated PR review queue. By default only the rows in Needs you (the list to work from), in the pane's order; pass include_hidden: true for every row, in the order needs_you, bumps_ready, awaiting_author, held, deferred, ignored, ci_not_ready. Each row carries `group`, `chip` (why it is there), my_last_verdict, my_last_reviewed_head, author_responded and others_reviewed; a row in a hidden group also carries reason_code, reason, set_by, set_at, deferred_to, until and resurface_on; a dependabot row carries update_type, ecosystem, ci_state and batch_ready. `new_activity` is deprecated: it equals `author_responded`. Fleet-wide: the queue is the same for every focus, so this takes no `view_id`. Errors: invalid_args (an unknown argument).",
+            "description": "Returns Perri's curated PR review queue. By default only the rows in Needs you (the list to work from), in the pane's order; pass include_hidden: true for every row, in the order needs_you, bumps_ready, awaiting_author, approved_replies (approved at the current head, the author only replied since: quiet, not counted in Needs you), held, deferred, ignored, ci_not_ready. Each row carries `group`, `chip` (why it is there), my_last_verdict, my_last_reviewed_head, author_responded and others_reviewed; a row in a hidden group also carries reason_code, reason, set_by, set_at, deferred_to, until and resurface_on; a dependabot row carries update_type, ecosystem, ci_state and batch_ready. `new_activity` is deprecated: it equals `author_responded`. Fleet-wide: the queue is the same for every focus, so this takes no `view_id`. Errors: invalid_args (an unknown argument).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1578,12 +1578,19 @@ mod tests {
         // Exact tool names that are allowed to trip the heuristic, each with the
         // reason. Adding a name here is a deliberate review decision; a NEW
         // tool must not be silently allowed.
-        let allowed: &[(&str, &str)] = &[(
+        let allowed: &[(&str, &str)] = &[
+            (
+                "perri.list_pr_queue",
+                "lists pull requests in Perri's review queue; its `approved_replies` group is a PR \
+                 the operator approved on GitHub, not a permission or approval request",
+            ),
+            (
             "perri.record_verdict",
             "records Perri's code-review verdict on a PR head in a store; it answers no permission \
              or approval request and grants nothing (the merge verb reads the record, and is not \
              an MCP tool)",
-        )];
+        ),
+        ];
 
         let mut offenders = Vec::new();
         for d in tool_descriptors() {

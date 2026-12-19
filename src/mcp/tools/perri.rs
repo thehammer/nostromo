@@ -24,10 +24,11 @@ use crate::data::perri_queue::{AbsentReason, PrQueueItem};
 use crate::mcp::state::McpSharedState;
 
 /// The groups, in the fixed order the list and the pane show them.
-pub const GROUP_ORDER: [QueueGroup; 7] = [
+pub const GROUP_ORDER: [QueueGroup; 8] = [
     QueueGroup::NeedsYou,
     QueueGroup::BumpsReady,
     QueueGroup::AwaitingAuthor,
+    QueueGroup::ApprovedReplies,
     QueueGroup::Held,
     QueueGroup::Deferred,
     QueueGroup::Ignored,
@@ -40,6 +41,7 @@ pub fn group_word(group: QueueGroup) -> &'static str {
         QueueGroup::NeedsYou | QueueGroup::Unknown => "needs_you",
         QueueGroup::BumpsReady => "bumps_ready",
         QueueGroup::AwaitingAuthor => "awaiting_author",
+        QueueGroup::ApprovedReplies => "approved_replies",
         QueueGroup::Held => "held",
         QueueGroup::Deferred => "deferred",
         QueueGroup::Ignored => "ignored",
@@ -53,6 +55,7 @@ fn chip_words(chip: QueueReason) -> &'static str {
     match chip {
         QueueReason::WaitingChangesRequested => "waiting on the author after your changes request",
         QueueReason::WaitingCommented => "waiting on the author after your comment",
+        QueueReason::AuthorReplied => "approved at this head; the author has replied since",
         QueueReason::HeldRuleMajor => "major version bump, held by rule",
         QueueReason::HeldRuleActions => "GitHub Actions bump, held by rule",
         QueueReason::HeldRuleOurCommits => "has our commits: needs someone else's approval",
@@ -71,6 +74,7 @@ fn is_hidden_group(group: QueueGroup) -> bool {
     matches!(
         group,
         QueueGroup::AwaitingAuthor
+            | QueueGroup::ApprovedReplies
             | QueueGroup::Held
             | QueueGroup::Deferred
             | QueueGroup::Ignored
@@ -333,6 +337,7 @@ pub fn get_state(state: &McpSharedState, tag: Option<&str>) -> Value {
         "needs_you": c.needs_you,
         "bumps_ready": c.bumps_ready,
         "awaiting_author": c.awaiting_author,
+        "approved_replies": c.approved_replies,
         "held": c.held,
         "deferred": c.deferred,
         "ignored": c.ignored,
@@ -425,7 +430,7 @@ mod tests {
     }
 
     /// Two rows the operator is asked about (one in Needs you, one a ready
-    /// bump) and five the queue keeps out of sight, given out of order.
+    /// bump) and six the queue keeps out of sight, given out of order.
     fn mixed_snapshot() -> PrQueueSnapshot {
         PrQueueSnapshot {
             items: vec![row(1, QueueGroup::NeedsYou), row(2, QueueGroup::BumpsReady)],
@@ -435,6 +440,7 @@ mod tests {
                 row(5, QueueGroup::CiNotReady),
                 row(6, QueueGroup::Held),
                 row(7, QueueGroup::Deferred),
+                row(8, QueueGroup::ApprovedReplies),
             ],
             ..Default::default()
         }
@@ -469,6 +475,7 @@ mod tests {
                 (1, "needs_you"),
                 (2, "bumps_ready"),
                 (4, "awaiting_author"),
+                (8, "approved_replies"),
                 (6, "held"),
                 (7, "deferred"),
                 (3, "ignored"),
@@ -517,6 +524,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "approved_replies",
                 "awaiting_author",
                 "bumps_ready",
                 "ci_not_ready",
@@ -539,6 +547,7 @@ mod tests {
                 needs_you: 1,
                 bumps_ready: 1,
                 awaiting_author: 1,
+                approved_replies: 1,
                 held: 1,
                 deferred: 1,
                 ignored: 1,
@@ -554,8 +563,8 @@ mod tests {
         assert_eq!(
             out["counts"],
             json!({
-                "needs_you": 1, "bumps_ready": 1, "awaiting_author": 1, "held": 1,
-                "deferred": 1, "ignored": 1, "ci_not_ready": 1
+                "needs_you": 1, "bumps_ready": 1, "awaiting_author": 1,
+                "approved_replies": 1, "held": 1, "deferred": 1, "ignored": 1, "ci_not_ready": 1
             })
         );
         assert_eq!(
@@ -587,6 +596,25 @@ mod tests {
         }
         assert_eq!(rows[0]["chip"], "waiting_changes_requested");
         assert_eq!(rows[1]["chip"], "checks_failing");
+    }
+
+    #[test]
+    fn an_approved_replies_row_is_hidden_by_default_and_says_why() {
+        let mut replied = row(8, QueueGroup::ApprovedReplies);
+        replied.reason = Some(QueueReason::AuthorReplied);
+        let state = state_with_queue(PrQueueSnapshot {
+            items: vec![row(1, QueueGroup::NeedsYou)],
+            hidden: vec![replied],
+            ..Default::default()
+        });
+        let default = list_pr_queue(&state, &Value::Null);
+        assert_eq!(numbers_and_groups(&default), [(1, "needs_you".to_owned())]);
+        let out = list_pr_queue(&state, &json!({ "include_hidden": true }));
+        let r = &out.as_array().unwrap()[1];
+        assert_eq!(r["group"], "approved_replies");
+        assert_eq!(r["reason_code"], "approved_replies");
+        assert_eq!(r["chip"], "author_replied");
+        assert!(r["reason"].as_str().is_some_and(|s| !s.is_empty()), "{r}");
     }
 
     #[test]

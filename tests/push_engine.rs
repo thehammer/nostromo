@@ -4694,3 +4694,49 @@ async fn moving_a_review_between_needs_you_and_awaiting_author_pushes_nothing_an
     let (items, badge) = rig.waiting("dev-1");
     assert_eq!((items.len(), badge), (2, 2));
 }
+
+#[tokio::test]
+async fn moving_a_review_between_needs_you_and_approved_replies_pushes_nothing_and_withdraws_nothing(
+) {
+    use nostromo::data::perri_curation::{QueueGroup, QueueReason};
+    let mut rig = Rig::new().await;
+    let t0 = base();
+    rig.register("dev-1", &token_a());
+    rig.start(&[], t0).await;
+
+    let w1 = requested(4821);
+    let replied = PrQueueItem {
+        group: Some(QueueGroup::ApprovedReplies),
+        reason: Some(QueueReason::AuthorReplied),
+        ..w1.clone()
+    };
+    let other = requested(4822);
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(1),
+    );
+    rig.engine.ingest(
+        grouped_frame(vec![other.clone()], vec![replied.clone()]),
+        t0 + secs(60),
+    );
+    rig.engine.ingest(
+        grouped_frame(vec![w1.clone(), other.clone()], vec![]),
+        t0 + secs(120),
+    );
+    for t in [1, 60, 120, 125, 600, 3600] {
+        rig.engine.step_at(t0 + secs(t)).await;
+    }
+    assert!(
+        rig.posts().await.is_empty(),
+        "no push for a row that only changed group: {:#?}",
+        rig.posts().await
+    );
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2), "and nothing was withdrawn");
+
+    // While in approved replies it is still the same item: counted, not withdrawn.
+    rig.engine
+        .ingest(grouped_frame(vec![other], vec![replied]), t0 + secs(3700));
+    let (items, badge) = rig.waiting("dev-1");
+    assert_eq!((items.len(), badge), (2, 2));
+}

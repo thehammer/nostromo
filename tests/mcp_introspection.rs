@@ -1000,3 +1000,19 @@ fn nostromo_ask_decision_must_be_listed_in_tool_descriptors() {
         "nostromo.ask_decision must be listed in tool_descriptors()"
     );
 }
+
+#[test]
+fn list_pr_queue_descriptor_names_approved_replies_between_awaiting_author_and_held() {
+    let descriptors = tools::tool_descriptors();
+    let d = descriptors
+        .iter()
+        .find(|d| d["name"] == "perri.list_pr_queue")
+        .expect("perri.list_pr_queue is listed");
+    let text = d["description"].as_str().unwrap();
+    let at = |w: &str| {
+        text.find(w)
+            .unwrap_or_else(|| panic!("{w} missing: {text}"))
+    };
+    assert!(at("awaiting_author") < at("approved_replies"), "{text}");
+    assert!(at("approved_replies") < at(", held,"), "{text}");
+}

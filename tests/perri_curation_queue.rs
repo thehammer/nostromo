@@ -423,6 +423,7 @@ async fn the_13_pr_queue_shows_exactly_a_and_b() {
             needs_you: 2,
             bumps_ready: 0,
             awaiting_author: 5,
+            approved_replies: 0,
             held: 5,
             deferred: 0,
             ignored: 0,
@@ -1509,4 +1510,168 @@ async fn approving_the_new_version_hides_it_and_a_rebase_comes_back_without_a_ch
     retarget_h1(&mut h, "3.0.0", "success", "2026-12-15T14:00:00Z");
     let r = h.poll().await;
     assert_eq!(r.placed("H1"), Some((Held, HeldRuleMajor)), "no chip");
+}
+
+// ── Approved replies: approved at this head, the author only replied since ──
+
+/// A is approved at its head (and out of GitHub's needs-review list).
+fn approve_a_at_its_head(h: &mut Harness) {
+    let head = h.world.pr("A")["head"].as_str().unwrap().to_owned();
+    let p = h.world.pr("A");
+    p["reviews"] = json!([{"author": ME, "state": "APPROVED",
+                           "at": "2026-12-14T10:00:00Z", "commit": head}]);
+    p["search"] = json!(["reviewed"]);
+    p["updated_at"] = json!("2026-12-14T10:00:05Z");
+}
+
+fn author_comment() -> Value {
+    json!({"__typename": "IssueComment",
+           "author": {"login": "alice", "__typename": "User"}, "createdAt": AFTER_REVIEW})
+}
+
+#[tokio::test]
+async fn an_approved_pr_the_author_only_replied_on_is_quiet_and_not_counted_in_needs_you() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    let r = h.poll().await;
+    assert!(r.row("A").is_none(), "quiet approval: absent");
+
+    h.world.push_timeline("A", author_comment());
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((ApprovedReplies, AuthorReplied)));
+    assert_eq!(r.visible_ids(), ["B"], "A is not on the Needs you list");
+    assert_eq!(r.counts().needs_you, 1);
+    assert_eq!(r.counts().approved_replies, 1);
+    assert_eq!(r.counts().awaiting_author, 5);
+    assert_eq!(r.snap.hidden.len(), 12);
+}
+
+#[tokio::test]
+async fn approved_replies_sit_in_the_hidden_list_after_awaiting_author_and_before_held() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    h.world.push_timeline("A", author_comment());
+    let r = h.poll().await;
+    let groups: Vec<QueueGroup> = r.snap.hidden.iter().map(|i| i.group.unwrap()).collect();
+    let first = groups.iter().position(|g| *g == ApprovedReplies).unwrap();
+    let last = groups.iter().rposition(|g| *g == ApprovedReplies).unwrap();
+    assert_eq!(first, last);
+    assert!(
+        groups[..first].iter().all(|g| *g == AwaitingAuthor),
+        "{groups:?}"
+    );
+    assert_eq!(first, 5, "after the five waiting rows");
+    assert!(groups[first + 1..].iter().all(|g| *g != AwaitingAuthor));
+    assert_eq!(groups[first + 1], Held, "{groups:?}");
+}
+
+#[tokio::test]
+async fn every_other_cause_after_an_approval_brings_the_pr_to_needs_you_with_its_reason() {
+    let user = |l: &str| json!({"login": l, "__typename": "User"});
+    let cases: Vec<(&str, Value, QueueReason)> = vec![
+        (
+            "I was mentioned",
+            json!({"__typename": "MentionedEvent", "actor": user(ME), "createdAt": AFTER_REVIEW}),
+            MentionedYou,
+        ),
+        (
+            "my review was dismissed",
+            json!({"__typename": "ReviewDismissedEvent", "createdAt": AFTER_REVIEW,
+                   "review": {"author": user(ME)}}),
+            ReviewDismissed,
+        ),
+        (
+            "it went from draft to ready",
+            json!({"__typename": "ReadyForReviewEvent", "actor": user("alice"), "createdAt": AFTER_REVIEW}),
+            ReadyAgain,
+        ),
+        (
+            "a review was requested of me again",
+            json!({"__typename": "ReviewRequestedEvent", "createdAt": AFTER_REVIEW,
+                   "requestedReviewer": {"__typename": "User", "login": ME}}),
+            ReviewRequestedAgain,
+        ),
+    ];
+    for (label, node, reason) in cases {
+        for with_reply in [false, true] {
+            let mut h = Harness::new().await;
+            approve_a_at_its_head(&mut h);
+            if with_reply {
+                h.world.push_timeline("A", author_comment());
+            }
+            h.world.push_timeline("A", node.clone());
+            let r = h.poll().await;
+            assert_eq!(
+                r.placed("A"),
+                Some((NeedsYou, reason)),
+                "{label}, with_reply={with_reply}"
+            );
+            assert_eq!(r.counts().approved_replies, 0, "{label}");
+            assert_eq!(r.counts().needs_you, 2, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_head_after_an_approved_reply_is_new_commits_in_needs_you() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    h.world.push_timeline("A", author_comment());
+    assert_eq!(
+        h.poll().await.placed("A"),
+        Some((ApprovedReplies, AuthorReplied))
+    );
+    h.world.pr("A")["head"] = json!("sha-a-next");
+    h.world.touch("A");
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((NeedsYou, NewCommits)));
+    assert_eq!(r.counts().approved_replies, 0);
+}
+
+#[tokio::test]
+async fn a_mention_after_an_approved_reply_moves_it_to_needs_you_on_the_next_poll() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    h.world.push_timeline("A", author_comment());
+    assert_eq!(
+        h.poll().await.placed("A"),
+        Some((ApprovedReplies, AuthorReplied))
+    );
+    h.world.push_timeline(
+        "A",
+        json!({"__typename": "MentionedEvent",
+               "actor": {"login": ME, "__typename": "User"}, "createdAt": "2026-12-14T21:00:00Z"}),
+    );
+    h.world.pr("A")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    let r = h.poll().await;
+    assert_eq!(r.placed("A"), Some((NeedsYou, MentionedYou)));
+}
+
+#[tokio::test]
+async fn an_approved_reply_does_not_stay_quiet_when_its_facts_can_no_longer_be_read() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    h.world.push_timeline("A", author_comment());
+    assert_eq!(
+        h.poll().await.placed("A"),
+        Some((ApprovedReplies, AuthorReplied))
+    );
+    // The PR moves again and every read fails: nothing can vouch for it.
+    h.world.pr("A")["updated_at"] = json!("2026-12-15T13:00:00Z");
+    h.world.no_facts = true;
+    let r = h.poll().await;
+    assert_eq!(r.placed("A").map(|p| p.0), Some(NeedsYou));
+    assert_eq!(r.counts().approved_replies, 0);
+}
+
+#[tokio::test]
+async fn an_unchanged_approved_reply_is_placed_again_without_moving_the_revision() {
+    let mut h = Harness::new().await;
+    approve_a_at_its_head(&mut h);
+    h.world.push_timeline("A", author_comment());
+    let first = h.poll().await;
+    let rev = first.snap.curation.unwrap().revision;
+    let second = h.poll().await;
+    assert_eq!(second.placed("A"), Some((ApprovedReplies, AuthorReplied)));
+    assert_eq!(second.snap.curation.unwrap().revision, rev);
 }

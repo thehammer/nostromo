@@ -142,7 +142,7 @@ Returns Perri's curated PR review queue (see [`docs/perri-queue.md`](../perri-qu
 - **Default**: only the rows in **Needs you** (`group: "needs_you"`), in the pane's order: the list to
   work from. This is what the operator sees under "Needs you".
 - `include_hidden: true`: every row, in the fixed group order `needs_you`, `bumps_ready`,
-  `awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready` (within a group, the queue's own
+  `awaiting_author`, `approved_replies`, `held`, `deferred`, `ignored`, `ci_not_ready` (within a group, the queue's own
   order). A session a network peer is steering is refused `include_hidden` (the hidden rows carry
   notes); the default list stays open to it.
 
@@ -156,7 +156,7 @@ The Mac pane's `pr_list` source is this same tool, but it always keeps **every**
   `held_rule_major`, ... the daemon's closed `QueueReason` set);
 - `my_last_verdict` (`approved` | `changes_requested` | `commented` | `none`),
   `my_last_reviewed_head`, `author_responded`, `others_reviewed` and `also_reviewed`;
-- on a row in a **hidden group** (`awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready`):
+- on a row in a **hidden group** (`awaiting_author`, `approved_replies`, `held`, `deferred`, `ignored`, `ci_not_ready`):
   `reason_code` (the group word), `reason` (the note a person or Perri typed; for an automatic row
   the chip in words, so it is never empty), `state` (the manual state, when one is set), `set_by`
   (`{ kind: operator | perri | rule | import, label }`), `set_at`, `deferred_to`, `until` and
@@ -237,8 +237,8 @@ predates the field." It is exposed through the same request-scoped accessor
 - `queue` — the **Needs you** list (what `perri.list_pr_queue` returns by default), which is
   **fleet-wide**: every focus sees the same queue. Only `current_pr` is per-focus.
 - `queue_revision` — the queue's revision (it moves only when the curated result does), or `null`
-  until the queue has published; `counts` — rows per group, the seven keys `needs_you`,
-  `bumps_ready`, `awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready` (all zero until the
+  until the queue has published; `counts` — rows per group, the eight keys `needs_you`,
+  `bumps_ready`, `awaiting_author`, `approved_replies`, `held`, `deferred`, `ignored`, `ci_not_ready` (all zero until the
   queue has published). They are the same numbers the app's header shows.
 
 - `review_rules` — the queue's review-rules path health, enums and counts only

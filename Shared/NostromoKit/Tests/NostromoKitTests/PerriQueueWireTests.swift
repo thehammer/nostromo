@@ -45,6 +45,7 @@ final class PerriQueueWireTests: XCTestCase {
         let covered: Set<String> = [
             "frame-perri-state-curated.json",
             "frame-perri-state-curated-replica.json",
+            "frame-perri-state-curated-approved-replies.json",
             "frame-perri-pane-pr-list.json",
             "frame-perri-queue-act.json",
             "frame-perri-queue-act-result.json",
@@ -122,6 +123,18 @@ final class PerriQueueWireTests: XCTestCase {
             QueueCounts(needsYou: 2, bumpsReady: 0, awaitingAuthor: 1, held: 1, deferred: 1, ignored: 0, ciNotReady: 0))
         XCTAssertEqual(curation.importNotice?.imported, 3)
         XCTAssertEqual(curation.importNotice?.at, date("2026-12-15T08:30:00Z"))
+    }
+
+    /// Q6b adds the `approved_replies` group to the Kit and replaces the `.unknown` assertion below.
+    func test_theApprovedRepliesGoldenDecodesWithItsRowAsUnknownAndTheOtherCountsIntact() throws {
+        let frame = try XCTUnwrap(PerriStateFrame.decode(from: try fixture("frame-perri-state-curated-approved-replies.json")))
+        XCTAssertEqual(frame.queue.map(\.number), [101])
+        XCTAssertEqual(frame.queueHidden.map(\.number), [141])
+        XCTAssertEqual(frame.queueHidden.map(\.group), [.unknown])
+        let counts = try XCTUnwrap(frame.curation).counts
+        XCTAssertEqual(counts.needsYou, 1)
+        XCTAssertEqual(counts.awaitingAuthor, 0)
+        XCTAssertEqual(counts.held, 0)
     }
 
     func test_visibleRowsCarryTheirGroupChipAndNoHiddenFacts() throws {

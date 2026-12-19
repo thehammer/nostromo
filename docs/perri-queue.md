@@ -12,6 +12,7 @@ the manual states (defer, ignore, hold; see [Manual states](#manual-states)).
 | `needs_you` | The operator should look at it. | `queue` |
 | `bumps_ready` | A dependabot PR with green checks that no rule holds: safe to approve in a sweep. | `queue` |
 | `awaiting_author` | The operator reviewed it at its current head and said something; it is the author's turn. | `queue_hidden` |
+| `approved_replies` | The operator approved it at its current head (fresh facts) and the author only replied or commented since. Derived by rule on every poll: not a manual state, `unhide` does nothing to it, and it is in no Needs-you count or badge. Any other cause (new head, mention, re-request, dismissal, ready again) returns it to `needs_you`. | `queue_hidden` |
 | `held` | A dependabot PR held on purpose, by rule (a changed target version shows as the reason `new_target_version`), or a PR held by hand. | `queue_hidden` |
 | `ci_not_ready` | Failing checks (any PR, unless a review is requested of the operator on a human's PR), or unfinished checks on a dependabot PR. Checks that could not be read are not red: on a bump that would be ready, that is `needs_you` (`facts_missing`); a held bump stays `held`. | `queue_hidden` |
 | `deferred`, `ignored` | Produced only by the manual states. | `queue_hidden` |
@@ -97,7 +98,9 @@ The order is the behaviour; `curate` in `rules.rs` is pure (no I/O, no clock).
    dismissed, the PR went from draft to ready, or a review was requested of
    the operator. The reason, in priority order: `review_requested_again`,
    `review_dismissed`, `mentioned_you`, `ready_again`, `new_commits`,
-   `author_replied`.
+   `author_replied`. An approval at the current head on fresh facts whose only
+   cause is `author_replied` goes to `approved_replies` instead (chip kept);
+   stale facts or the coarse fallback stay in `needs_you`.
 7. The newest review is a comment or a change request at the current head:
    `awaiting_author` (`waiting_commented` / `waiting_changes_requested`).
    `also_reviewed` says whether another human reviewed, or asked for changes,
@@ -221,7 +224,7 @@ with the focus tag; see `docs/mcp/tools.md`). The dependabot rule's holds carry
 
 ### Precedence
 
-`ci_not_ready` > `held` > `deferred` > `ignored` > `awaiting_author`. A held
+`ci_not_ready` > `held` > `deferred` > `ignored` > `awaiting_author` = `approved_replies`. A held
 PR with red checks shows as checks failing, its hold kept under it. A manual
 ignore on a PR the dependabot rule holds shows as held by rule, the ignore
 kept. A manual state on an approved PR (absent from the queue) or a draft

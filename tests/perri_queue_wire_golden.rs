@@ -23,6 +23,7 @@ use nostromo::ipc::perri_state::build_perri_state;
 use nostromo::ipc::protocol::{ClientMsg, PaneContentWire, PerriQueueVerb, PrListItem, ServerMsg};
 
 const FRAME: &str = "frame-perri-state-curated.json";
+const APPROVED_REPLIES_FRAME: &str = "frame-perri-state-curated-approved-replies.json";
 const PANE_FRAME: &str = "frame-perri-pane-pr-list.json";
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -257,6 +258,7 @@ fn every_enum_value_round_trips_through_snake_case() {
         QueueGroup::NeedsYou,
         QueueGroup::BumpsReady,
         QueueGroup::AwaitingAuthor,
+        QueueGroup::ApprovedReplies,
         QueueGroup::Held,
         QueueGroup::Deferred,
         QueueGroup::Ignored,
@@ -919,4 +921,136 @@ fn a_pane_row_from_an_older_daemon_without_state_decodes_to_none() {
     let newer = r#"{"repo":"a/b","number":1,"title":"t","author":"x","bucket":"held","ci_state":"success","state":"from_the_future"}"#;
     let item: PrListItem = serde_json::from_str(newer).unwrap();
     assert_eq!(item.state, Some(ManualState::Unknown));
+}
+
+// ── The approved_replies group ───────────────────────────────────────────────
+
+/// A queue whose only hidden row is an approved PR the author only replied on.
+fn approved_replies_snapshot() -> PrQueueSnapshot {
+    let replied = PrQueueItem {
+        my_last_verdict: Some(MyVerdict::Approved),
+        my_last_reviewed_head: Some("sha-141".into()),
+        author_responded: true,
+        ..row(141, QueueGroup::ApprovedReplies, QueueReason::AuthorReplied)
+    };
+    PrQueueSnapshot {
+        generated_at: Some("2026-12-15T09:00:00Z".parse().unwrap()),
+        items: vec![row(101, QueueGroup::NeedsYou, QueueReason::ReviewRequested)],
+        stale: false,
+        error: None,
+        review_rules: Default::default(),
+        hidden: vec![replied],
+        curation: Some(QueueCuration {
+            revision: 8,
+            counts: QueueCounts {
+                needs_you: 1,
+                approved_replies: 1,
+                ..Default::default()
+            },
+            import_notice: None,
+            store: Default::default(),
+            mirror: Default::default(),
+        }),
+        unlisted: Vec::new(),
+    }
+}
+
+#[test]
+fn the_approved_replies_frame_matches_its_committed_golden_file_byte_for_byte() {
+    let msg = build_perri_state("f-00000000", Some(&approved_replies_snapshot()), None, None);
+    golden(APPROVED_REPLIES_FRAME, &msg);
+}
+
+#[test]
+fn the_golden_approved_replies_frame_decodes_with_its_row_and_count_and_reencodes_identically() {
+    let text = std::fs::read_to_string(fixture_path(APPROVED_REPLIES_FRAME)).unwrap();
+    assert!(text.contains("\"group\": \"approved_replies\""), "{text}");
+    assert!(text.contains("\"approved_replies\": 1"), "{text}");
+    let msg: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &msg {
+        ServerMsg::PerriState {
+            queue,
+            queue_hidden,
+            curation,
+            ..
+        } => {
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue_hidden.len(), 1);
+            assert_eq!(queue_hidden[0].group, Some(QueueGroup::ApprovedReplies));
+            assert_eq!(queue_hidden[0].reason, Some(QueueReason::AuthorReplied));
+            assert_eq!(queue_hidden[0].number, 141);
+            let counts = curation.unwrap().counts;
+            assert_eq!((counts.needs_you, counts.approved_replies), (1, 1));
+        }
+        other => panic!("expected perri_state, got {other:?}"),
+    }
+    assert_eq!(rendered(&msg), text);
+}
+
+#[test]
+fn the_approved_replies_word_is_snake_case_and_a_neighbouring_new_word_is_unknown() {
+    assert_eq!(
+        serde_json::to_string(&QueueGroup::ApprovedReplies).unwrap(),
+        "\"approved_replies\""
+    );
+    assert_eq!(
+        serde_json::from_str::<QueueGroup>("\"approved_replies\"").unwrap(),
+        QueueGroup::ApprovedReplies
+    );
+    // A build older than this group reads the word as unknown; a build newer
+    // than this one decodes its own new words the same way.
+    assert_eq!(
+        serde_json::from_str::<QueueGroup>("\"approved_replies_later\"").unwrap(),
+        QueueGroup::Unknown
+    );
+    let row = r#"{"repo":"a/b","number":1,"title":"t","author":"x","url":"u",
+        "group":"approved_replies","reason":"author_replied"}"#;
+    let item: PrQueueItem = serde_json::from_str(row).unwrap();
+    assert_eq!(item.group, Some(QueueGroup::ApprovedReplies));
+}
+
+#[test]
+fn counts_from_a_daemon_before_the_group_read_it_as_zero_and_the_count_round_trips() {
+    let old: QueueCounts = serde_json::from_str(
+        r#"{"needs_you":2,"bumps_ready":0,"awaiting_author":1,"held":0,"deferred":0,"ignored":0,"ci_not_ready":0}"#,
+    )
+    .unwrap();
+    assert_eq!(old.approved_replies, 0);
+    let counts = QueueCounts {
+        approved_replies: 3,
+        ..Default::default()
+    };
+    let back: QueueCounts = serde_json::from_str(&serde_json::to_string(&counts).unwrap()).unwrap();
+    assert_eq!(back.approved_replies, 3);
+}
+
+#[test]
+fn a_replica_frame_with_a_stale_mirror_carries_the_approved_replies_row_and_count() {
+    use nostromo::data::perri_curation::MirrorState;
+    let mut snap = approved_replies_snapshot();
+    snap.curation = snap.curation.map(|c| QueueCuration {
+        store: StoreMode::Replica,
+        mirror: MirrorState::Stale,
+        ..c
+    });
+    let msg = build_perri_state("f-00000000", Some(&snap), None, None);
+    let text = rendered(&msg);
+    let back: ServerMsg = serde_json::from_str(&text).unwrap();
+    match &back {
+        ServerMsg::PerriState {
+            queue_hidden,
+            curation,
+            ..
+        } => {
+            let c = curation.unwrap();
+            assert_eq!(
+                (c.store, c.mirror),
+                (StoreMode::Replica, MirrorState::Stale)
+            );
+            assert_eq!(c.counts.approved_replies, 1);
+            assert_eq!(queue_hidden[0].group, Some(QueueGroup::ApprovedReplies));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rendered(&back), text);
 }
