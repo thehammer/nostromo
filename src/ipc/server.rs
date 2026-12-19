@@ -2921,7 +2921,7 @@ where
                 admitted.release();
             }
             if h.router().unregister(name, *conn_id) {
-                purge_host_retained(&retained, name, &broadcast_tx);
+                purge_host_retained(&retained, name);
                 h.host_disconnected(name);
             }
         }
@@ -8032,6 +8032,12 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> R
         _ => {}
     }
     if let Some(key) = retain_key(&msg) {
+        // A zero count for a key not held is nothing to remember: it is the
+        // announcement of a removal, and storing it would bring the key back.
+        if matches!(&msg, ServerMsg::ApprovalPending { count: 0, .. }) && !cache.contains_key(&key)
+        {
+            return out;
+        }
         // A satellite's frames are bounded per host: past the cap a new key
         // is not kept (an existing one is still replaced).
         if let Some(rest) = key.strip_prefix("host:") {
@@ -8039,16 +8045,21 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> R
             let held = cache.keys().filter(|k| k.starts_with(&prefix)).count();
             if held >= MAX_RETAINED_PER_HOST && !cache.contains_key(&key) {
                 // A held approval is never the frame dropped: it takes the
-                // place of a non-approval key (the first in key order; the
-                // cache keeps no insertion order).
+                // place of a per-focus frame. Never the focus list, the Mother
+                // keys or another approval.
                 let held_approval =
                     matches!(&msg, ServerMsg::ApprovalPending { count, .. } if *count > 0);
                 let victim = held_approval
                     .then(|| {
-                        let approvals = format!("{prefix}approvals:");
                         cache
                             .keys()
-                            .find(|k| k.starts_with(&prefix) && !k.starts_with(&approvals))
+                            .find(|k| {
+                                k.strip_prefix(&prefix).is_some_and(|rest| {
+                                    ["session_state:", "session_bridge:", "perri:", "tracker:"]
+                                        .iter()
+                                        .any(|kind| rest.starts_with(kind))
+                                })
+                            })
                             .cloned()
                     })
                     .flatten();
@@ -8114,20 +8125,16 @@ fn approval_zero(host: &str, tag: String) -> ServerMsg {
     }
 }
 
-/// Forget every retained frame a satellite published, and tell devices `0` for
-/// each held approval count that goes with it.
-pub(super) fn purge_host_retained(
-    retained: &RetainedCache,
-    host: &str,
-    tx: &broadcast::Sender<ServerMsg>,
-) {
+/// Forget every retained frame a satellite published. Devices are told nothing:
+/// a link drop is not an answer, and the push engine, which reads the same
+/// channel, must not see a count go to zero (it would withdraw the alert and
+/// alert again on reconnect).
+pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
     let prefix = format!("host:{host}:");
-    let zeroed = remove_retained(&mut retained.lock().unwrap(), |key| {
-        key.starts_with(&prefix)
-    });
-    for tag in zeroed {
-        let _ = tx.send(approval_zero(host, tag));
-    }
+    retained
+        .lock()
+        .unwrap()
+        .retain(|key, _| !key.starts_with(&prefix));
 }
 
 /// Retained frames kept for one satellite.
@@ -8161,7 +8168,7 @@ async fn retain_broadcasts(
     republish: tokio::sync::watch::Sender<u64>,
     tx: broadcast::Sender<ServerMsg>,
 ) {
-    // Hosts already warned about for hitting the cap.
+    // Hosts already warned about for hitting the cap on this connection.
     let mut warned: HashSet<String> = HashSet::new();
     let resync = Arc::new(Mutex::new(Resync::Idle));
     let bump = || republish.send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -8172,7 +8179,15 @@ async fn retain_broadcasts(
         tokio::select! {
             received = rx.recv() => match received {
                 Ok(msg) => {
-                    let done = apply_retention(&mut cache.lock().unwrap(), msg);
+                    let mut held = cache.lock().unwrap();
+                    // A host whose frames were purged (its link dropped) may be
+                    // warned about again on its next connection.
+                    warned.retain(|host| {
+                        let prefix = format!("host:{host}:");
+                        held.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
+                    });
+                    let done = apply_retention(&mut held, msg);
+                    drop(held);
                     for (host, tag) in done.zeroed {
                         let _ = tx.send(approval_zero(&host, tag));
                     }
@@ -9833,7 +9848,7 @@ mod satellite_retention_tests {
         assert_eq!(keys_of(&cache, "kobe"), 3);
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe", &broadcast::channel(8).0);
+        purge_host_retained(&retained, "kobe");
 
         let cache = retained.lock().unwrap();
         assert_eq!(keys_of(&cache, "kobe"), 0, "{:?}", cache.keys());
@@ -9845,7 +9860,7 @@ mod satellite_retention_tests {
         assert!(cache.contains_key("hosts"), "the daemon's own frames stay");
         drop(cache);
 
-        purge_host_retained(&retained, "never-connected", &broadcast::channel(8).0);
+        purge_host_retained(&retained, "never-connected");
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
     }
 
@@ -9994,37 +10009,151 @@ mod approval_zero_tests {
         }
     }
 
+    fn jobs(host: &str) -> ServerMsg {
+        ServerMsg::MotherJobs {
+            jobs: vec![],
+            host: Some(host.to_string()),
+        }
+    }
+
     fn zero_of(host: &str, tag: &str) -> (String, String) {
         (host.to_string(), tag.to_string())
     }
 
     #[test]
-    fn purging_a_host_zeroes_only_the_nonzero_counts() {
+    fn purging_a_host_removes_its_counts_and_announces_nothing() {
         let mut cache = BTreeMap::new();
         apply_retention(&mut cache, approvals("kobe", "cody-1", 1));
-        apply_retention(&mut cache, approvals("kobe", "cody-2", 0));
         apply_retention(&mut cache, approvals("other", "cody-3", 2));
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
-        let (tx, mut rx) = broadcast::channel(8);
 
-        purge_host_retained(&retained, "kobe", &tx);
+        purge_host_retained(&retained, "kobe");
 
-        let sent = rx.try_recv().unwrap();
-        assert!(
-            matches!(
-                &sent,
-                ServerMsg::ApprovalPending { tag, count: 0, host, devices_may_answer: false,
-                    agent_class: None, repo: None, repo_owner: None }
-                    if tag == "cody-1" && host.as_deref() == Some("kobe")
-            ),
-            "{sent:?}"
-        );
-        assert!(rx.try_recv().is_err(), "exactly one zero");
         let cache = retained.lock().unwrap();
         assert_eq!(
             cache.keys().collect::<Vec<_>>(),
             ["host:other:approvals:cody-3"]
         );
+    }
+
+    /// The real link-drop purge, with the broadcast channel feeding a real push
+    /// engine as in the daemon: a short drop sends nothing and withdraws nothing.
+    #[tokio::test]
+    async fn a_link_drop_purge_sends_the_push_engine_nothing() {
+        use crate::ipc::peer::PeerTrust;
+        use crate::push::wire::{HostClass, PushCapabilities, PushEnvironment};
+        use crate::push::{ApprovalEligibility, ConfigSource, PushEngine, APPROVAL_SEED_WINDOW};
+
+        struct Anyone;
+        impl ApprovalEligibility for Anyone {
+            fn may_answer(&self, _: &str, _: &str) -> bool {
+                true
+            }
+            fn session_shared(&self, _: &str, _: &str) -> bool {
+                true
+            }
+            fn host_settled(&self, _: &str) -> bool {
+                true
+            }
+            fn attached_with_cards(&self, _: &str, _: &str, _: &str) -> bool {
+                false
+            }
+        }
+
+        let relay = Arc::new(crate::push::transport::RecordingTransport::new());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = crate::config::PushConfig {
+            state_dir: Some(tmp.path().join("push")),
+            ..Default::default()
+        };
+        cfg.hosts.insert("sendai".into(), HostClass::Personal);
+        let source: ConfigSource = Arc::new(move || cfg.clone());
+        let engine = PushEngine::with_sender(
+            source,
+            "tokyo".into(),
+            None,
+            relay.clone(),
+            crate::push::SenderInfo::default(),
+        )
+        .expect("an engine");
+        engine.set_approval_eligibility(Arc::new(Anyone));
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.dispatch(
+            &ClientMsg::RegisterPush {
+                apns_token: "ab".repeat(32),
+                environment: PushEnvironment::Sandbox,
+                tz: "UTC".into(),
+                capabilities: PushCapabilities {
+                    approvals: true,
+                    ..Default::default()
+                },
+            },
+            PeerTrust::Paired,
+            Some("dev-1"),
+            &reply_tx,
+        );
+
+        let t0 = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+        let at = |n: i64| t0 + APPROVAL_SEED_WINDOW + chrono::Duration::seconds(5 + n);
+        engine.ingest(
+            ServerMsg::MotherJobs {
+                jobs: vec![],
+                host: Some("sendai".into()),
+            },
+            t0,
+        );
+        engine.step_at(t0).await;
+        engine.ingest(
+            ServerMsg::PerriState {
+                tag: "f-00000000".into(),
+                queue: vec![],
+                current: None,
+                jira_site: None,
+                host: Some("sendai".into()),
+                queue_unfetched: false,
+                queue_hidden: vec![],
+                curation: None,
+            },
+            t0,
+        );
+        engine.step_at(t0).await;
+        let ask = ServerMsg::ApprovalPending {
+            tag: "claudia-1".into(),
+            count: 1,
+            host: Some("sendai".into()),
+            devices_may_answer: true,
+            agent_class: Some(crate::push::wire::AgentClass::Claudia),
+            repo: None,
+            repo_owner: None,
+        };
+        engine.ingest(ask.clone(), at(0));
+        engine.step_at(at(31)).await;
+        assert_eq!(relay.sent().len(), 1, "the alert");
+
+        // The daemon's path: the frame is retained, the link drops, the purge runs.
+        let (tx, mut rx) = broadcast::channel(16);
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, ask.clone());
+        let retained: RetainedCache = Arc::new(Mutex::new(cache));
+        purge_host_retained(&retained, "sendai");
+        assert!(retained.lock().unwrap().is_empty());
+        drop(tx);
+        while let Ok(msg) = rx.try_recv() {
+            engine.ingest(msg, at(300));
+        }
+        for t in [301, 330, 600] {
+            engine.step_at(at(t)).await;
+        }
+        // The Mac is back, still holding the request.
+        engine.ingest(ask, at(302));
+        for t in [303, 330, 600, 900] {
+            engine.step_at(at(t)).await;
+        }
+        assert_eq!(relay.sent().len(), 1, "the alert only: {:#?}", relay.sent());
     }
 
     #[test]
@@ -10114,6 +10243,27 @@ mod approval_zero_tests {
             .values()
             .any(|m| matches!(m, ServerMsg::ApprovalPending { count, .. } if *count > 0));
         assert!(!replayed);
+        assert!(
+            !cache
+                .lock()
+                .unwrap()
+                .contains_key("host:kobe:approvals:gone"),
+            "the zero is not stored: {:?}",
+            cache.lock().unwrap().keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_zero_for_a_key_that_is_not_held_is_not_stored_but_replaces_a_held_one() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, approvals("kobe", "a", 0));
+        assert!(cache.is_empty());
+        apply_retention(&mut cache, approvals("kobe", "a", 2));
+        apply_retention(&mut cache, approvals("kobe", "a", 0));
+        assert!(matches!(
+            cache.get("host:kobe:approvals:a"),
+            Some(ServerMsg::ApprovalPending { count: 0, .. })
+        ));
     }
 
     fn fill(cache: &mut BTreeMap<String, ServerMsg>) {
@@ -10137,6 +10287,34 @@ mod approval_zero_tests {
     }
 
     #[test]
+    fn the_cap_evicts_a_per_focus_key_and_never_the_focus_list_mother_keys_or_approvals() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, registry("kobe", &["x"]));
+        apply_retention(&mut cache, approvals("kobe", "held-0", 1));
+        apply_retention(&mut cache, jobs("kobe"));
+        // Fill the rest with per-focus keys that sort after the protected ones.
+        let mut i = 0;
+        while cache.keys().filter(|k| k.starts_with("host:kobe:")).count() < MAX_RETAINED_PER_HOST {
+            apply_retention(&mut cache, session("kobe", &format!("s-{i}")));
+            i += 1;
+        }
+        for n in 1..=5 {
+            let done = apply_retention(&mut cache, approvals("kobe", &format!("held-{n}"), 1));
+            assert!(done.cap_refused.is_none());
+        }
+        assert!(cache.contains_key("host:kobe:focuses:"));
+        assert!(cache.contains_key("host:kobe:approvals:held-0"));
+        assert!(cache.keys().any(|k| k.starts_with("host:kobe:mother_jobs")));
+        for n in 1..=5 {
+            assert!(cache.contains_key(&format!("host:kobe:approvals:held-{n}")));
+        }
+        assert_eq!(
+            cache.keys().filter(|k| k.starts_with("host:kobe:")).count(),
+            MAX_RETAINED_PER_HOST
+        );
+    }
+
+    #[test]
     fn a_held_approval_never_evicts_another_approval_and_is_logged_instead() {
         let mut cache = BTreeMap::new();
         for i in 0..MAX_RETAINED_PER_HOST {
@@ -10155,7 +10333,7 @@ mod approval_zero_tests {
         let done = apply_retention(&mut cache, session("kobe", "new"));
         assert_eq!(done.cap_refused.as_deref(), Some("kobe"));
         let done = apply_retention(&mut cache, approvals("kobe", "zero", 0));
-        assert_eq!(done.cap_refused.as_deref(), Some("kobe"));
+        assert!(done.cap_refused.is_none(), "a zero is simply not stored");
         assert_eq!(cache.len(), MAX_RETAINED_PER_HOST);
         // An existing key is replaced, not refused.
         let done = apply_retention(&mut cache, session("kobe", "cody-0"));
