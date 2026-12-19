@@ -397,6 +397,16 @@ any line is imported: when it cannot be saved, nothing is imported (logged
 over states the operator has cleared. For 24 hours `curation` carries
 `import_notice: {imported, at}`.
 
+### Display in the apps
+
+The Mac app, iPhone and iPad show the group as a collapsed **Approved, replies** block after "Waiting on author".
+It is quiet: it adds nothing to any badge count. The header line gains "N approved with replies" only when the
+count is above 0. Its rows offer Defer, Ignore, Hold and History; they never offer "Show in Needs you" and never
+Approve (the PR is already approved at this head).
+
+**Older builds.** An app that does not know `approved_replies` reads these rows as "In another group" and lists them
+in Needs you. They count in that app's phone badge until it is updated.
+
 ### Wire
 
 - `ClientMsg::PerriQueueAct {request_id, op: defer|ignore|hold|unhide, repo,
@@ -417,6 +427,9 @@ An accepted Act iPhone or iPad can defer, ignore, hold or unhide a PR with the s
 as the Mac verb, and records it as set by the operator under the device's name. Face ID is asked for each change; a
 change for any host but the primary is refused `host_unreachable`. See
 [device-approvals.md](device-approvals.md), "`perri_queue`".
+
+The Approved, replies group appears in the same Perri queue view on iPhone and iPad, after "Waiting on author",
+and is collapsed by default.
 
 ## Revision
 
