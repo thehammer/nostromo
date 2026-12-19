@@ -302,8 +302,8 @@ class BitesTests(unittest.TestCase):
 
     def test_changed_package_byte_bites(self):
         for pkg in PKGS:
-            self.assertBites(check_same_source, pkg + "/Assets/halo.svg", _flip_last_byte,
-                             pkg + "/Assets/halo.svg differs")
+            self.assertBites(check_same_source, pkg + "/Assets/glow.svg", _flip_last_byte,
+                             pkg + "/Assets/glow.svg differs")
         self.assertBites(check_same_source, PKGS[1] + "/icon.json", lambda d: d + b" ", "icon.json differs")
 
     def test_changed_master_bites(self):
@@ -321,7 +321,7 @@ class BitesTests(unittest.TestCase):
 
     def test_unlisted_package_file_bites(self):
         with Clone() as c:
-            shutil.copy(_path(c.root, PKGS[0] + "/Assets/dot.svg"), _path(c.root, PKGS[0] + "/Assets/extra.svg"))
+            shutil.copy(_path(c.root, PKGS[0] + "/Assets/reticle.svg"), _path(c.root, PKGS[0] + "/Assets/extra.svg"))
             self.assertTrue(any(PKGS[0] + "/Assets/extra.svg is not in icon-manifest.json" in x
                                 for x in check_same_source(c.root)))
 
