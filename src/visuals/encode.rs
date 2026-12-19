@@ -421,7 +421,9 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
     if let Some(v) = std::env::var_os("NOSTROMO_VISUAL_ENCODE_MAX_BYTES") {
         command.env("NOSTROMO_VISUAL_ENCODE_MAX_BYTES", v);
     }
+    // Its own process group, so the kill below takes anything it started (`sips`) with it.
     let mut child = command
+        .process_group(0)
         .current_dir(work.path())
         .stdin(Stdio::from(source))
         .stdout(Stdio::piped())
@@ -429,6 +431,7 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| DECODE_FAILED)?;
+    let group = child.id();
     let mut stdout = child.stdout.take().ok_or(DECODE_FAILED)?;
     let limit = (cap + HEADER_LEN + 1) as u64;
 
@@ -446,6 +449,12 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
         Ok((out, status))
     };
     let outcome = tokio::time::timeout(CHILD_WALL_TIME, run).await;
+    // Unless the child exited and was reaped, kill its whole group, before `work` is removed.
+    if !matches!(outcome, Ok(Ok(_))) {
+        if let Some(pid) = group {
+            kill_group(pid);
+        }
+    }
     let result = match outcome {
         Ok(Ok((out, status))) => match status.code() {
             Some(0) => parse_child_output(&out, cap),
@@ -458,6 +467,16 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
     // Whatever happened, the child does not outlive the call.
     let _ = child.kill().await;
     result
+}
+
+/// SIGKILL every process in the group led by `pid` (the encoder and whatever it started).
+pub fn kill_group(pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            // SAFETY: killpg only sends a signal; a gone group is ESRCH, ignored.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
 }
 
 /// Check what the child wrote: header, media byte, the signature and header
@@ -598,5 +617,38 @@ mod tests {
         out.push(e.media.byte());
         out.extend_from_slice(&e.bytes);
         out
+    }
+
+    #[test]
+    fn kill_group_takes_the_grandchild_too() {
+        use std::os::unix::process::CommandExt;
+        // A shell in its own group that starts a long sleeper and prints its pid.
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(sh.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let sleeper: i32 = line.trim().parse().unwrap();
+        // SAFETY: signal 0 only probes.
+        assert_eq!(unsafe { libc::kill(sleeper, 0) }, 0, "sleeper is running");
+        kill_group(sh.id());
+        let _ = sh.wait();
+        let mut gone = false;
+        for _ in 0..100 {
+            // SAFETY: signal 0 only probes. A killed, orphaned sleeper is reaped by init.
+            if unsafe { libc::kill(sleeper, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "the sleeper outlived the group kill");
     }
 }

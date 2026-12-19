@@ -97,8 +97,9 @@ Decoding runs only in a separate, short-lived process found next to the `nostrom
   environment is empty; its working directory is a fresh 0700 folder the daemon removes on every exit path,
   the kill included. A refusal is its exit code, one byte, nothing else.
 - Limits set in the child before it reads: CPU 10 s, address space 1 GiB (Linux; macOS does not enforce
-  `RLIMIT_AS`, so the pixel cap and the decoder's limits bound memory there), file size 64 MiB, 16 descriptors,
-  no core files. The daemon kills it after 15 s. At most two run at once; a third call waits within the call's 20 s.
+  `RLIMIT_AS`, so there is no address-space limit there: the pixel cap and the decoder's limits bound memory,
+  and a huge-pixel source can peak around 1 GB per child, with two at once), file size 64 MiB, 16 descriptors,
+  no core files. The daemon runs it in its own process group and kills the whole group (so a `sips` it started dies too) after 15 s, before its folder is removed. At most two run at once; a third call waits within the call's 20 s.
 - stdout: `width u32 LE, height u32 LE, media byte (1 PNG, 2 JPEG), bytes`. The daemon reads at most 1 MiB + 9
   bytes and checks the signature and the header dimensions against the header it was given.
 - Pipeline: sniff by bytes (never the extension; an `acTL` chunk before `IDAT`, or a HEIC sequence brand, is
@@ -163,3 +164,11 @@ only a result's `text` items.
   in a session on Kobe ask the agent to show a PNG from its working tree and see Offered with size and expiry;
   ask it to show `~/.ssh/known_hosts` or a file in another repo and see `path_not_allowed`; set
   `share_pictures = false` in Kobe's `[uplink]`, restart its daemon, and see `pictures_off`.
+
+## Notes for D2
+
+- If Claude Code asks permission for `nostromo.show_picture`, the approval card shows the full tool input,
+  including the `path`.
+- A root (working folder or focus `project_path`) that is the home folder or contains it (`/` too) is ignored;
+  a no-codebase focus may show files from its own private folder under the spaces root, but not from a hidden
+  folder below it or from another focus's folder. A folder named for a protected repository is refused even without a `.git`.

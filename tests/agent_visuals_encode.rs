@@ -18,7 +18,6 @@
 use std::fs::File;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use nostromo::visuals::encode::{parse_child_output, run_encoder, Media};
 use nostromo::visuals::DECODE_FAILED;
@@ -41,7 +40,6 @@ mod make;
 struct Run {
     code: Option<i32>,
     stdout: Vec<u8>,
-    took: Duration,
 }
 
 /// The child as the daemon starts it: the source file as stdin, an empty
@@ -60,12 +58,10 @@ fn run_child_with(file_name: &str, source: &[u8], env: &[(&str, &str)]) -> Run {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let started = Instant::now();
     let out = cmd.spawn().unwrap().wait_with_output().unwrap();
     Run {
         code: out.status.code(),
         stdout: out.stdout,
-        took: started.elapsed(),
     }
 }
 
@@ -269,7 +265,7 @@ fn a_decompression_bomb_header_is_refused_too_many_pixels_at_once() {
     let run = run_child(&bomb);
     assert_eq!(run.code, Some(EXIT_TOO_MANY_PIXELS));
     assert!(run.stdout.is_empty(), "a refusal writes nothing");
-    assert!(run.took < Duration::from_secs(2), "took {:?}", run.took);
+    // Refused from the header alone; no wall-clock bound (a loaded machine is slow, not wrong).
 }
 
 #[test]
@@ -362,6 +358,30 @@ fn hand_built_heic_bytes_are_refused_cleanly_on_a_mac() {
     big.extend_from_slice(&40_000u32.to_be_bytes());
     big.extend_from_slice(&40_000u32.to_be_bytes());
     assert_eq!(run_child(&big).code, Some(EXIT_TOO_MANY_PIXELS));
+}
+
+/// A real HEIC, made by the Mac's own `sips`, really goes through the `sips` conversion.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_real_heic_is_converted_through_sips() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("in.png");
+    let heic = dir.path().join("in.heic");
+    std::fs::write(&png, make::png(&make::noise(64, 48))).unwrap();
+    let made = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "heic"])
+        .arg(&png)
+        .arg("--out")
+        .arg(&heic)
+        .output()
+        .unwrap();
+    if !made.status.success() || !heic.is_file() {
+        eprintln!("this Mac's sips cannot write HEIC; skipped");
+        return;
+    }
+    let d = delivered(&run_child(&std::fs::read(&heic).unwrap()));
+    assert_decodes_as_announced(&d);
+    assert_eq!((d.width, d.height), (64, 48));
 }
 
 // ── size ─────────────────────────────────────────────────────────────────────

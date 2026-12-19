@@ -27,6 +27,9 @@ pub struct PathContext {
     pub home: Option<PathBuf>,
     /// The resolved PHI repository list.
     pub phi_repos: Vec<String>,
+    /// The folder that holds every no-codebase focus's private folder. A root that is a
+    /// direct child of it is a focus's own private folder, exempt from the home dot-folder rule.
+    pub spaces_root: Option<PathBuf>,
 }
 
 impl PathContext {
@@ -46,6 +49,7 @@ impl PathContext {
             ],
             home: dirs_next::home_dir(),
             phi_repos,
+            spaces_root: crate::conversations::spaces_root(),
         }
     }
 }
@@ -113,33 +117,43 @@ pub fn open_for_show(raw: &str, ctx: &PathContext) -> Result<OpenedSource, Refus
 
 /// The allowed-root, hidden-folder and protected-repository rules, on the real path.
 pub fn judge_real_path(real: &Path, ctx: &PathContext) -> Result<(), Refusal> {
+    let home = ctx
+        .home
+        .as_ref()
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    let spaces = ctx
+        .spaces_root
+        .as_ref()
+        .and_then(|r| std::fs::canonicalize(r).ok());
+    // A root that is the home, or holds it (`/` included), would allow every plain folder in
+    // the home (Mail, Messages, Downloads...): it is not a root at all.
     let roots: Vec<PathBuf> = ctx
         .cwd
         .iter()
         .chain(ctx.project_path.iter())
         .chain(ctx.temp_roots.iter())
         .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| home.as_ref().is_none_or(|h| !h.starts_with(r)))
         .collect();
-    let home = ctx
-        .home
-        .as_ref()
-        .and_then(|h| std::fs::canonicalize(h).ok());
 
-    // The home's dot-directories are out whichever root matched.
-    if let Some(home) = &home {
-        if let Ok(rest) = real.strip_prefix(home) {
-            if first_component_is_hidden(rest) {
-                return Err(PATH_NOT_ALLOWED);
-            }
-        }
-    }
     // Strictly under one root, component-wise, with nothing hidden below it.
-    let allowed = roots.iter().any(|root| {
+    let Some(root) = roots.iter().find(|root| {
         real.strip_prefix(root)
             .is_ok_and(|rest| rest.components().count() > 0 && !any_component_is_hidden(rest))
-    });
-    if !allowed {
+    }) else {
         return Err(PATH_NOT_ALLOWED);
+    };
+    // The home's dot-directories are out whichever root matched, except below a focus's own
+    // private folder (a direct child of the spaces root), which lives in one.
+    let own_private_folder = spaces.as_ref().is_some_and(|s| root.parent() == Some(s));
+    if !own_private_folder {
+        if let Some(home) = &home {
+            if let Ok(rest) = real.strip_prefix(home) {
+                if first_component_is_hidden(rest) {
+                    return Err(PATH_NOT_ALLOWED);
+                }
+            }
+        }
     }
     if in_protected_repo(real, &ctx.phi_repos) {
         return Err(PROTECTED_FILE);
@@ -164,8 +178,11 @@ fn in_protected_repo(real: &Path, phi_repos: &[String]) -> bool {
     if phi_repos.is_empty() {
         return false;
     }
-    let phi_repos = phi_repos.to_vec();
-    let scope = crate::ipc::uplink::PhiScope::new(phi_repos);
+    let scope = crate::ipc::uplink::PhiScope::new(phi_repos.to_vec());
+    // A folder named for a PHI repository is protected with or without a `.git`.
+    if scope.path_is_phi(&real.to_string_lossy()) {
+        return true;
+    }
     let Some(repo_root) = real
         .ancestors()
         .skip(1)
@@ -239,6 +256,7 @@ mod tests {
             temp_roots: vec![],
             home: None,
             phi_repos: vec!["admin-portal".into()],
+            spaces_root: None,
         }
     }
 
@@ -352,6 +370,72 @@ mod tests {
             PROTECTED_FILE
         );
         assert!(open("ok-repo/x.png", &ctx(&r)).is_ok());
+    }
+
+    #[test]
+    fn a_phi_named_folder_without_a_git_is_protected() {
+        let r = rig();
+        put(&r.tree.join("admin-portal/out/x.png"), b"abc");
+        assert_eq!(
+            open("admin-portal/out/x.png", &ctx(&r)).unwrap_err(),
+            PROTECTED_FILE
+        );
+    }
+
+    #[test]
+    fn a_root_that_is_or_holds_the_home_is_no_root() {
+        let r = rig();
+        let home = r.tree.clone();
+        put(&home.join("Library/Messages/x.png"), b"abc");
+        put(&home.join("projects/x.png"), b"abc");
+        let mut c = ctx(&r);
+        c.home = Some(home.clone());
+        for root in [
+            home.clone(),
+            PathBuf::from("/"),
+            r.tree.parent().unwrap().into(),
+        ] {
+            c.cwd = Some(root);
+            assert_eq!(
+                open(home.join("Library/Messages/x.png").to_str().unwrap(), &c).unwrap_err(),
+                PATH_NOT_ALLOWED
+            );
+            assert_eq!(
+                open(home.join("projects/x.png").to_str().unwrap(), &c).unwrap_err(),
+                PATH_NOT_ALLOWED
+            );
+        }
+        // A root below the home still works.
+        c.cwd = Some(home.join("projects"));
+        assert!(open(home.join("projects/x.png").to_str().unwrap(), &c).is_ok());
+    }
+
+    #[test]
+    fn a_focus_shows_files_from_its_own_private_folder_only() {
+        let r = rig();
+        let home = r.tree.clone();
+        let spaces = home.join(".nostromo-spaces");
+        put(&spaces.join("mine/x.png"), b"abc");
+        put(&spaces.join("mine/.hidden/x.png"), b"abc");
+        put(&spaces.join("other/x.png"), b"abc");
+        let mut c = ctx(&r);
+        c.home = Some(home);
+        c.spaces_root = Some(spaces.clone());
+        c.cwd = Some(spaces.join("mine"));
+        assert!(open(spaces.join("mine/x.png").to_str().unwrap(), &c).is_ok());
+        for p in ["mine/.hidden/x.png", "other/x.png"] {
+            assert_eq!(
+                open(spaces.join(p).to_str().unwrap(), &c).unwrap_err(),
+                PATH_NOT_ALLOWED,
+                "{p}"
+            );
+        }
+        // Without the spaces root named, the home dot-folder rule still refuses it.
+        c.spaces_root = None;
+        assert_eq!(
+            open(spaces.join("mine/x.png").to_str().unwrap(), &c).unwrap_err(),
+            PATH_NOT_ALLOWED
+        );
     }
 
     #[test]

@@ -214,14 +214,15 @@ impl VisualStore {
             // A file that is gone, or whose size differs from the index, is gone.
             std::fs::metadata(&path).is_ok_and(|f| f.len() == m.bytes)
         });
-        // Stray picture and temporary files nothing in the index names.
+        // Stray picture and temporary files nothing in the index names. Anything else in the
+        // folder (it can be moved by an environment variable) is not ours to delete.
         if let Ok(read) = std::fs::read_dir(&self.dir) {
             for item in read.flatten() {
                 let name = item.file_name().to_string_lossy().to_string();
                 if name == INDEX_FILE || name == format!("{INDEX_FILE}.tmp") {
                     continue;
                 }
-                if !entries.iter().any(|m| m.file_name() == name) {
+                if is_ours(&name) && !entries.iter().any(|m| m.file_name() == name) {
                     let _ = std::fs::remove_file(item.path());
                 }
             }
@@ -297,6 +298,15 @@ pub fn is_well_formed_id(id: &str) -> bool {
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// A name this store writes: `<id>.png`, `<id>.jpg` or `<id>.tmp`.
+fn is_ours(name: &str) -> bool {
+    ["png", "jpg", "tmp"].iter().any(|ext| {
+        name.strip_suffix(ext)
+            .and_then(|s| s.strip_suffix('.'))
+            .is_some_and(is_well_formed_id)
     })
 }
 
@@ -393,11 +403,25 @@ mod tests {
         let clock = Arc::new(AtomicI64::new(1_800_000_000));
         let (_d, s) = store(&clock);
         let m = s.offer("t", 1, &pic(50)).unwrap();
-        std::fs::write(s.dir().join("stray.png"), b"x").unwrap();
+        let stray = format!("{}.png", "v_0123456789012345678901");
+        assert!(is_well_formed_id("v_0123456789012345678901"));
+        std::fs::write(s.dir().join(&stray), b"x").unwrap();
+        std::fs::write(s.dir().join("v_abcdefghijABCDEFGHIJ-_.tmp"), b"x").unwrap();
+        std::fs::write(s.dir().join("notes.txt"), b"keep").unwrap();
+        std::fs::write(s.dir().join("stray.png"), b"keep").unwrap();
         std::fs::write(s.dir().join(m.file_name()), b"short").unwrap();
         assert!(s.get(&m.visual_id).is_none());
         s.sweep();
-        assert!(!s.dir().join("stray.png").exists());
+        assert!(!s.dir().join(&stray).exists());
+        assert!(
+            s.dir().join("notes.txt").exists(),
+            "an unrelated file survives"
+        );
+        assert!(
+            s.dir().join("stray.png").exists(),
+            "so does a name that is no picture id"
+        );
+        assert!(!s.dir().join("v_abcdefghijABCDEFGHIJ-_.tmp").exists());
         assert!(s.lock().is_empty());
     }
 }

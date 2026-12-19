@@ -604,14 +604,20 @@ fn nothing_under_a_dot_directory_of_the_home_may_be_shown_and_roots_are_matched_
     let home = root.join("home");
     fs::create_dir_all(home.join(".ssh")).unwrap();
     fs::create_dir_all(home.join("projects")).unwrap();
-    // The temp root contains the home, so only the dot-directory rule can refuse.
-    let ctx = PathContext {
+    // A root that contains the home is no root: nothing in the home is shown through it.
+    let mut ctx = PathContext {
         cwd: None,
         project_path: None,
         temp_roots: vec![root.clone()],
         home: Some(home.clone()),
         phi_repos: Vec::new(),
+        spaces_root: None,
     };
+    assert_eq!(
+        judge_real_path(&home.join("projects/pic.png"), &ctx).map_err(|r| r.code),
+        Err("path_not_allowed")
+    );
+    ctx.temp_roots = vec![home.join("projects")];
     for hidden in [".ssh/id.png", ".aws/credentials.png", ".config/x/y.png"] {
         assert_eq!(
             judge_real_path(&home.join(hidden), &ctx).map_err(|r| r.code),
