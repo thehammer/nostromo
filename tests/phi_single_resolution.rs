@@ -168,11 +168,15 @@ fn a_phi_scope_is_built_only_by_the_satellite_forwarder_and_the_push_detail_from
             "ipc/server.rs",
             "ipc/uplink.rs",
             "mcp/tools/pane_scope.rs",
-            "push/detail.rs"
+            "mcp/tools/show_picture.rs",
+            "push/detail.rs",
+            "visuals/path_policy.rs"
         ],
         "a new place that builds a PhiScope must take its list from the config's resolution, \
          and be added here on purpose (`pane_scope.rs` judges an agent-authored pane's author \
-         with the satellite's resolved list, `PaneWritePolicy::phi_repos`; `server.rs` judges \
+         with the satellite's resolved list, `PaneWritePolicy::phi_repos`; `show_picture.rs` and \
+         `visuals/path_policy.rs` judge a picture's focus and file with that same list, \
+         `VisualPolicy::phi_repos`; `server.rs` judges \
          the primary's own decisions with the primary's resolved `[push]` list)"
     );
     for (rel, code) in &sources {

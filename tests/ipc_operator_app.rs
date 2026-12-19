@@ -124,6 +124,7 @@ fn mcp_state(env: &Env) -> McpSharedState {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     })
 }
 

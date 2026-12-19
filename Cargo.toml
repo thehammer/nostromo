@@ -35,6 +35,10 @@ name = "nostromo-huey-eval"
 path = "src/bin/nostromo_huey_eval.rs"
 
 [[bin]]
+name = "nostromo-visual-encode"
+path = "src/bin/nostromo_visual_encode.rs"
+
+[[bin]]
 name = "nostromo-guard"
 path = "src/bin/nostromo_guard.rs"
 
@@ -144,6 +148,10 @@ feed-rs = "2"
 unicode-normalization = "0.1.25"
 # Private scratch dir for the model catalogue probe.
 tempfile = "3"
+# Agent visuals (src/visuals): decode and re-encode a picture from its pixels
+# only, which is what strips its metadata. Pure Rust, PNG and JPEG codecs only
+# (no default features), pinned exactly; run only in `nostromo-visual-encode`.
+image = { version = "=0.25.6", default-features = false, features = ["png", "jpeg"] }
 
 # Verifies the code behind a socket peer by audit token (peer_verify). Both
 # were already in the lock graph (via native-tls); macOS only, so the Linux

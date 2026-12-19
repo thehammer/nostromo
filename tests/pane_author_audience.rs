@@ -123,6 +123,7 @@ async fn net_with(policy: PaneWritePolicy, registry: PaneRegistry) -> Net {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: policy,
+        visuals: Default::default(),
     };
     let mut state = McpSharedState::for_daemon(backend);
     let (queue_tx, queue_rx) = watch::channel(Some(queue_titled(QUEUE_TITLE)));

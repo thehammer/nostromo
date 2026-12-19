@@ -112,6 +112,7 @@ fn start_sat(url: String, token: &str, name: &str, timings: UplinkTimings) -> Sa
         SatelliteSetup {
             host: name.to_string(),
             uplink: UplinkConfig {
+                share_pictures: true,
                 url,
                 token_path,
                 egress: Egress::Personal,

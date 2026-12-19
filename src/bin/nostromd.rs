@@ -566,6 +566,41 @@ async fn main() -> Result<()> {
         );
     }
 
+    // ── Agent visuals policy (nostromo.show_picture) ──────────────────────────
+    // Read once from this config file, like the pane-write policy. Nothing
+    // here sets `primary_shows_visuals` yet (the wire lands in a later job), so
+    // every picture call is refused `primary_not_ready` until then.
+    let visual_policy = nostromo::mcp::VisualPolicy {
+        linked: satellite.is_some(),
+        egress: satellite
+            .as_ref()
+            .map_or(nostromo::ipc::devices::Egress::Work, |s| s.uplink.egress),
+        share_transcripts: satellite
+            .as_ref()
+            .is_some_and(|s| s.uplink.share_transcripts),
+        share_pictures: satellite.as_ref().is_some_and(|s| s.uplink.share_pictures),
+        phi_repos: satellite
+            .as_ref()
+            .map(|s| s.phi_repos.clone())
+            .unwrap_or_default(),
+        primary_shows_visuals: Default::default(),
+        store: Arc::new(nostromo::visuals::store::VisualStore::open(
+            nostromo::visuals::store::VisualStore::default_dir(),
+        )),
+    };
+    {
+        // Sweep expired pictures every hour (and at start, when it opened).
+        let store = Arc::clone(&visual_policy.store);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                let store = Arc::clone(&store);
+                let _ = tokio::task::spawn_blocking(move || store.sweep()).await;
+            }
+        });
+    }
+
     // ── IPC server (TCP — iOS / LAN clients) ──────────────────────────────────
     let mut tcp_addr = config.tcp_listen_addr();
     if satellite.is_some() && !tcp_addr.ip().is_loopback() {
@@ -1219,6 +1254,7 @@ async fn main() -> Result<()> {
                 tracker: Arc::clone(&tracker),
                 terminals: nostromo::terminal::TerminalAgentApi::new(Arc::clone(&terminals)),
                 pane_policy: pane_policy.clone(),
+                visuals: visual_policy.clone(),
             };
             let mut state = McpSharedState::for_daemon_with_sources(
                 backend,
@@ -2613,6 +2649,7 @@ mod tests {
             tracker: Default::default(),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         };
         let state = McpSharedState::for_daemon_with_sources(
             backend,

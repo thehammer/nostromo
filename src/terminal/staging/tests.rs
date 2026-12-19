@@ -1785,6 +1785,7 @@ impl Mcp {
                 tracker: Default::default(),
                 terminals: w.api.clone(),
                 pane_policy: Default::default(),
+                visuals: Default::default(),
             }),
             rt: tokio::runtime::Builder::new_current_thread()
                 .build()

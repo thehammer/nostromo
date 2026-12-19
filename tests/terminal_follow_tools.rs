@@ -1032,6 +1032,7 @@ impl Daemon {
             tracker: Default::default(),
             terminals: api.clone(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         };
         let mcp_sock = tmp.path().join("mcp.sock");
         let mcp = McpServer::bind(mcp_sock.clone(), McpSharedState::for_daemon(backend))

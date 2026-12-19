@@ -27,3 +27,4 @@ pub mod terminal;
 mod test_log;
 pub mod tracker;
 pub mod uplink_cli;
+pub mod visuals;

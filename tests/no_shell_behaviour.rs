@@ -180,6 +180,7 @@ impl World {
             tracker: Arc::clone(&registry),
             terminals: TerminalAgentApi::new(Arc::clone(&terminals)),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         });
         registry.set_caller_facts(
             TAG,

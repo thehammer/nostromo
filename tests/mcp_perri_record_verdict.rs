@@ -233,6 +233,7 @@ async fn harness(actions_wired: bool) -> Harness {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
     // The focuses that exist; `STRANGER` is not one of them.

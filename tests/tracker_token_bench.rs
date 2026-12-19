@@ -100,6 +100,7 @@ impl Fx {
             tracker: Arc::clone(&registry),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         });
         let fx = Fx {
             _tmp: tmp,

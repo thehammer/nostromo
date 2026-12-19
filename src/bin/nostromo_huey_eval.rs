@@ -473,6 +473,7 @@ async fn run_once(
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     let mut mcp_state = McpSharedState::for_daemon(backend);
     mcp_state.huey = Some(sources.handle.clone());
