@@ -38,6 +38,7 @@ Run with:
 """
 
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -69,7 +70,7 @@ ALLOWED_KEYS = {
     "hidden-specializations", "appearance", "solid", "supported-platforms", "circles", "squares",
 }
 APPEARANCES = {"tinted"}  # `clear` is rejected by ictool; light/dark are valid but not written
-SHADOW_KINDS = {"neutral", "layer-color"}
+SHADOW_KINDS = {"neutral", "layer-color", "none"}  # "none" is the star groups
 SVG_NS = "http://www.w3.org/2000/svg"
 
 # The review sheet, pinned as a literal so a layout change is a deliberate edit here. Computed from
@@ -78,6 +79,19 @@ SVG_NS = "http://www.w3.org/2000/svg"
 # + 272 (row 3, the generation-26 pair) + (256 + 16) (row 4, the real Mac 16 and 32 px fallbacks
 # at 8x and the iOS 120 px fallback at 2x) = 1544.
 SHEET_SIZE = (1648, 1544)
+
+# The layered icon is at most four groups (Icon Composer's limit; actool rejects a fifth), and the
+# starfield is pinned: layer -> (circle count, sha256 of the committed file). A star layer changes only by a
+# deliberate edit here, so a change of the generator's integer RNG or tier settings cannot slip through
+# by regenerating both the layers and the generator check.
+MAX_GROUPS = 4
+STAR_LAYERS = {
+    "stars-fg": (7, "39c5e9c6257107e4e34456b34aaf5c0ea377b073325a5727a1d2cdea2c9dfe63"),
+    "stars-near": (18, "36c5008da3eeb64e880849fae231f2fae63b6ef842bd2d1a7fb2b03c18a33abf"),
+    "stars-mid": (60, "54446a6f10b0a5ad02cece08ced768db44f8be48450e5e56fa022ea61cea5329"),
+    "stars-far": (150, "b1073b0e935b70315b4526430c10f5b6930d8095180846103e159a6bc54f1b47"),
+}
+FG_MIN_BRACKET_DISTANCE = 44  # px on the 1024 grid, from a bracket's centre line
 
 # Everything these checks read, relative to a repo root (what the bites tests clone).
 TREE = [SVG, TOOLS] + PKGS + [SHEET] + PBXPROJS
@@ -325,13 +339,17 @@ def _mark_kept(root, pkg):
                 if got.get(attr) != bracket.get(attr):
                     v.append("frame.svg bracket %s %r differs from the master's %r"
                              % (attr, got.get(attr), bracket.get(attr)))
-        dot, got_dot = _master_by_id(root, "dot"), _asset_by_id(root, pkg, "dot.svg", "dot")
-        if got_dot is None:
-            v.append("dot.svg has no #dot")
-        else:
-            for attr in ("cx", "cy", "r", "fill"):
-                if got_dot.get(attr) != dot.get(attr):
-                    v.append("dot.svg %s %r differs from the master's %r" % (attr, got_dot.get(attr), dot.get(attr)))
+        for ident, attrs in (("reticle", ("fill", "stroke", "stroke-width")),
+                             ("reticle-ring", ("cx", "cy", "r")),
+                             ("reticle-ticks", ("d", "stroke-linecap"))):
+            want_el, got_el = _master_by_id(root, ident), _asset_by_id(root, pkg, "reticle.svg", ident)
+            if got_el is None:
+                v.append("reticle.svg has no #%s" % ident)
+                continue
+            for attr in attrs:
+                if got_el.get(attr) != want_el.get(attr):
+                    v.append("reticle.svg #%s %s %r differs from the master's %r"
+                             % (ident, attr, got_el.get(attr), want_el.get(attr)))
         stops = [s.get("stop-color") for s in _master_by_id(root, "bg").iter("{%s}stop" % SVG_NS)]
         want = ["srgb:%.5f,%.5f,%.5f,1.00000" % tuple(int(c.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4))
                 for c in stops]
@@ -370,6 +388,101 @@ def _no_open_polyline(root, pkg):
 
 def check_no_open_polyline(root):
     return _per_copy(root, _no_open_polyline)
+
+
+def _groups(root, pkg):
+    try:
+        n = len(_json(root, pkg + "/icon.json").get("groups", []))
+    except (OSError, ValueError):
+        return ["icon.json is missing or not valid JSON"]
+    return ["icon.json has %d groups; Icon Composer allows %d and actool rejects more" % (n, MAX_GROUPS)] \
+        if n > MAX_GROUPS else []
+
+
+def check_group_limit(root):
+    return _per_copy(root, _groups)
+
+
+def _reticle_plain(root, pkg):
+    """The reticle is a ring and four ticks: no centre dot, no halo layer, nothing else in the layer."""
+    v = []
+    try:
+        doc = _json(root, pkg + "/icon.json")
+        names = {d["image-name"] for d in _walk_dicts(doc) if "image-name" in d}
+        for name in sorted(names):
+            if "halo" in name or name.startswith("dot"):
+                v.append("icon.json references %s: the reticle has no halo and no centre dot" % name)
+        for name in _asset_names(root, pkg):
+            if "halo" in name or name.startswith("dot"):
+                v.append("Assets/%s exists: the reticle has no halo and no centre dot" % name)
+        reticle = ET.fromstring(_bytes(root, pkg + "/Assets/reticle.svg"))
+        circles = list(reticle.iter("{%s}circle" % SVG_NS))
+        if [c.get("id") for c in circles] != ["reticle-ring"]:
+            v.append("reticle.svg has circles %s, want only reticle-ring" % [c.get("id") for c in circles])
+        for c in circles:
+            if c.get("r") is not None and float(c.get("r")) < 50:
+                v.append("reticle.svg has a circle of radius %s: that is a centre dot" % c.get("r"))
+    except (OSError, KeyError, ValueError, ET.ParseError) as exc:
+        v.append("could not read the reticle: %r" % exc)
+    return v
+
+
+def check_reticle_plain(root):
+    return _per_copy(root, _reticle_plain)
+
+
+def _bracket_centre_lines(root):
+    """The four brackets' one-segment centre lines on the 1024 grid, from the master (this module's own parser)."""
+    t = _flat(_master_by_id(root, "bracket").get("d"))
+    pts = [(t[i + 1], t[i + 2]) for i in range(0, len(t), 3)]
+    segs = []
+    for _ in range(4):
+        segs += list(zip(pts, pts[1:]))
+        pts = [(1024 - y, x) for x, y in pts]
+    return segs
+
+
+def _point_segment_distance(p, a, b):
+    (ax, ay), (bx, by) = a, b
+    t = max(0.0, min(1.0, ((p[0] - ax) * (bx - ax) + (p[1] - ay) * (by - ay)) / ((bx - ax) ** 2 + (by - ay) ** 2)))
+    return ((p[0] - ax - t * (bx - ax)) ** 2 + (p[1] - ay - t * (by - ay)) ** 2) ** 0.5
+
+
+def _stars(root, pkg):
+    v = []
+    try:
+        segs = _bracket_centre_lines(root)
+        for name, (count, digest) in STAR_LAYERS.items():
+            data = _bytes(root, "%s/Assets/%s.svg" % (pkg, name))
+            if hashlib.sha256(data).hexdigest() != digest:
+                v.append("%s.svg is not the pinned star layer: a star moved; if deliberate, update STAR_LAYERS" % name)
+            circles = list(ET.fromstring(data).iter("{%s}circle" % SVG_NS))
+            if len(circles) != count:
+                v.append("%s.svg has %d stars, want %d" % (name, len(circles), count))
+            if name == "stars-fg":
+                for c in circles:
+                    p = (float(c.get("cx")), float(c.get("cy")))
+                    near = min(_point_segment_distance(p, a, b) for a, b in segs)
+                    if near < FG_MIN_BRACKET_DISTANCE:
+                        v.append("stars-fg.svg star at %s is %.1f px from a bracket stroke, want at least %d"
+                                 % (p, near, FG_MIN_BRACKET_DISTANCE))
+    except (OSError, KeyError, ValueError, ET.ParseError) as exc:
+        v.append("could not check the stars: %r" % exc)
+    return v
+
+
+def check_stars(root):
+    return _per_copy(root, _stars)
+
+
+def check_stars_are_deterministic(root):
+    """Two runs of the generator's star code give the same layers."""
+    tools = _load_tools(root)
+    master = tools._load(_path(root, SVG))
+    for tier in sorted(STAR_LAYERS):
+        if tools.make_stars(tier, master) != tools.make_stars(tier, master):
+            return ["%s: two runs of make_stars differ" % tier]
+    return []
 
 
 def check_copies_identical(root):
@@ -491,6 +604,7 @@ def check_preview(root):
 
 
 ALL_CHECKS = [check_package_parses, check_assets, check_no_network, check_mark_kept, check_no_open_polyline,
+              check_group_limit, check_reticle_plain, check_stars, check_stars_are_deterministic,
               check_copies_identical, check_generator_reproduces_package, check_wired, check_preview]
 
 
@@ -555,45 +669,45 @@ class BitesTests(unittest.TestCase):
         self.assertBites(check_package_parses, PKGS[0], "not valid JSON")
 
     def test_assets_bites_on_missing_file(self):
-        os.remove(_path(self.root, PKGS[1] + "/Assets/dot.svg"))
-        self.assertBites(check_assets, PKGS[1], "dot.svg")
+        os.remove(_path(self.root, PKGS[1] + "/Assets/reticle.svg"))
+        self.assertBites(check_assets, PKGS[1], "reticle.svg")
 
     def test_assets_bites_on_unreferenced_file(self):
-        shutil.copy(_path(self.root, PKGS[0] + "/Assets/dot.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
+        shutil.copy(_path(self.root, PKGS[0] + "/Assets/reticle.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
         self.assertBites(check_assets, PKGS[0], "extra.svg")
 
     def test_assets_bites_on_path_in_name(self):
-        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace('"dot.svg"', '"../dot.svg"', 1))
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace('"reticle.svg"', '"../reticle.svg"', 1))
         self.assertBites(check_assets, "plain file name")
 
     def test_no_network_bites_on_remote_href(self):
-        self.edit(PKGS[0] + "/Assets/dot.svg",
+        self.edit(PKGS[0] + "/Assets/reticle.svg",
                   lambda t: t.replace("<circle", '<image href="https://example.com/x.png"/><circle', 1))
         self.assertBites(check_no_network, PKGS[0], "https://example.com")
 
     def test_no_network_bites_on_text(self):
-        self.edit(PKGS[1] + "/Assets/dot.svg", lambda t: t.replace("<circle", "<text>x</text><circle", 1))
+        self.edit(PKGS[1] + "/Assets/reticle.svg", lambda t: t.replace("<circle", "<text>x</text><circle", 1))
         self.assertBites(check_no_network, PKGS[1], "<text")
 
     def test_no_network_bites_on_external_url_ref(self):
-        self.edit(PKGS[1] + "/Assets/dot.svg",
-                  lambda t: t.replace('fill="#F5B23E"', 'fill="#F5B23E" filter="url(x.svg#f)"'))
+        self.edit(PKGS[1] + "/Assets/reticle.svg",
+                  lambda t: t.replace('stroke="#F5B23E"', 'stroke="#F5B23E" filter="url(x.svg#f)"'))
         self.assertBites(check_no_network, PKGS[1], "url(")
 
     # --- the mark is the master's, on each copy ---
 
     def test_mark_kept_bites_on_bracket_stroke_width(self):
-        self.edit(PKGS[1] + "/Assets/frame.svg", lambda t: t.replace('stroke-width="46"', 'stroke-width="40"'))
+        self.edit(PKGS[1] + "/Assets/frame.svg", lambda t: t.replace('stroke-width="12"', 'stroke-width="14"'))
         self.assertBites(check_mark_kept, PKGS[1], "stroke-width")
 
     def test_mark_kept_bites_on_bracket_caps(self):
         self.edit(PKGS[0] + "/Assets/frame.svg",
-                  lambda t: t.replace('stroke-linecap="round"', 'stroke-linecap="butt"'))
+                  lambda t: t.replace('stroke-linecap="square"', 'stroke-linecap="butt"'))
         self.assertBites(check_mark_kept, PKGS[0], "stroke-linecap")
 
     def test_mark_kept_bites_on_bracket_joins(self):
         self.edit(PKGS[0] + "/Assets/frame.svg",
-                  lambda t: t.replace('stroke-linejoin="round"', 'stroke-linejoin="miter"'))
+                  lambda t: t.replace('stroke-linejoin="miter"', 'stroke-linejoin="round"'))
         self.assertBites(check_mark_kept, PKGS[0], "stroke-linejoin")
 
     def test_mark_kept_bites_on_bracket_colour(self):
@@ -601,16 +715,27 @@ class BitesTests(unittest.TestCase):
         self.assertBites(check_mark_kept, PKGS[1], "bracket stroke ")
 
     def test_mark_kept_bites_on_bracket_geometry(self):
-        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("L 438 288", "L 430 288"))
+        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("L 366 216", "L 360 216"))
         self.assertBites(check_mark_kept, PKGS[0], "split into one-segment subpaths")
 
     def test_mark_kept_bites_on_an_unsplit_bracket(self):
-        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("M 288 288 L 438 288", "L 438 288"))
+        self.edit(PKGS[0] + "/Assets/frame.svg", lambda t: t.replace("M 216 216 L 366 216", "L 366 216"))
         self.assertBites(check_mark_kept, PKGS[0], "split into one-segment subpaths")
 
-    def test_mark_kept_bites_on_dot_radius(self):
-        self.edit(PKGS[1] + "/Assets/dot.svg", lambda t: t.replace('r="80"', 'r="70"'))
-        self.assertBites(check_mark_kept, PKGS[1], "dot.svg r")
+    def test_mark_kept_bites_on_reticle_ring_radius(self):
+        self.edit(PKGS[1] + "/Assets/reticle.svg", lambda t: t.replace('r="104"', 'r="100"'))
+        self.assertBites(check_mark_kept, PKGS[1], "#reticle-ring r")
+
+    def test_mark_kept_bites_on_reticle_ticks(self):
+        self.edit(PKGS[0] + "/Assets/reticle.svg", lambda t: t.replace("M 512 362 L 512 446", "M 512 362 L 512 450"))
+        self.assertBites(check_mark_kept, PKGS[0], "#reticle-ticks d")
+
+    def test_mark_kept_bites_on_reticle_colour_and_stroke(self):
+        self.edit(PKGS[0] + "/Assets/reticle.svg", lambda t: t.replace('stroke="#F5B23E"', 'stroke="#F5B23F"'))
+        self.assertBites(check_mark_kept, PKGS[0], "#reticle stroke")
+        self.restore(PKGS[0] + "/Assets/reticle.svg")
+        self.edit(PKGS[0] + "/Assets/reticle.svg", lambda t: t.replace('stroke-width="9"', 'stroke-width="10"'))
+        self.assertBites(check_mark_kept, PKGS[0], "#reticle stroke-width")
 
     def test_mark_kept_bites_on_gradient(self):
         self.edit(PKGS[0] + "/icon.json", lambda t: t.replace("0.07843", "0.17843"))
@@ -618,56 +743,106 @@ class BitesTests(unittest.TestCase):
 
     def test_mark_kept_expectation_follows_the_master(self):
         """The expected split is computed from the master's bracket, not remembered."""
-        self.edit(SVG, lambda t: t.replace("M 288 438 L 288 288 L 438 288", "M 288 440 L 288 288 L 440 288"))
+        self.edit(SVG, lambda t: t.replace("M 216 366 L 216 216 L 366 216", "M 216 368 L 216 216 L 368 216"))
         self.assertBites(check_mark_kept, "split into one-segment subpaths")
 
     # --- the chord trap ---
 
     def test_no_open_polyline_bites_on_the_masters_unsplit_bracket(self):
         self.edit(PKGS[0] + "/Assets/frame.svg",
-                  lambda t: t.replace("M 288 438 L 288 288 M 288 288 L 438 288", "M 288 438 L 288 288 L 438 288"))
+                  lambda t: t.replace("M 216 366 L 216 216 M 216 216 L 366 216", "M 216 366 L 216 216 L 366 216"))
         self.assertBites(check_no_open_polyline, PKGS[0], "frame.svg", "chord artifact")
 
     def test_no_open_polyline_bites_in_any_asset_of_either_copy(self):
-        self.edit(PKGS[1] + "/Assets/dot.svg",
+        self.edit(PKGS[1] + "/Assets/reticle.svg",
                   lambda t: t.replace("<circle", '<path d="M 1 1 L 2 2 L 3 1" fill="none" stroke="#fff"/><circle', 1))
-        self.assertBites(check_no_open_polyline, PKGS[1], "dot.svg", "chord artifact")
+        self.assertBites(check_no_open_polyline, PKGS[1], "reticle.svg", "chord artifact")
 
     def test_no_open_polyline_leaves_filled_paths_alone(self):
-        self.edit(PKGS[0] + "/Assets/dot.svg",
+        self.edit(PKGS[0] + "/Assets/reticle.svg",
                   lambda t: t.replace("<circle", '<path d="M 1 1 L 2 2 L 3 1" fill="#fff"/><circle', 1))
         self.assertEqual(check_no_open_polyline(self.root), [])
 
     # --- the copies and the generator ---
 
     def test_copies_identical_bites_on_an_edited_icon_json(self):
-        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace("0.4", "0.5", 1))
+        self.edit(PKGS[0] + "/icon.json", lambda t: t.replace('"opacity": 0.5', '"opacity": 0.6', 1))
         self.assertBites(check_copies_identical, "icon.json differs between the two copies")
 
     def test_copies_identical_bites_on_an_edited_asset(self):
-        self.edit(PKGS[1] + "/Assets/halo.svg", lambda t: t + "<!-- touched -->\n")
-        self.assertBites(check_copies_identical, "halo.svg differs between the two copies")
+        self.edit(PKGS[1] + "/Assets/glow.svg", lambda t: t + "<!-- touched -->\n")
+        self.assertBites(check_copies_identical, "glow.svg differs between the two copies")
 
     def test_copies_identical_bites_on_a_file_in_only_one_copy(self):
-        shutil.copy(_path(self.root, PKGS[0] + "/Assets/dot.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
+        shutil.copy(_path(self.root, PKGS[0] + "/Assets/reticle.svg"), _path(self.root, PKGS[0] + "/Assets/extra.svg"))
         self.assertBites(check_copies_identical, "extra.svg")
 
     def test_generator_bites_on_a_hand_edit_in_either_copy(self):
         for pkg in PKGS:
             with self.subTest(pkg=pkg):
-                self.edit(pkg + "/icon.json", lambda t: t.replace("0.4", "0.5", 1))
+                self.edit(pkg + "/icon.json", lambda t: t.replace('"opacity": 0.5', '"opacity": 0.6', 1))
                 self.assertBites(check_generator_reproduces_package, pkg + ": icon.json differs")
                 self.restore(pkg + "/icon.json")
 
     def test_generator_bites_on_master_change(self):
-        self.edit(SVG, lambda t: t.replace('stroke-width="46"', 'stroke-width="50"'))
+        self.edit(SVG, lambda t: t.replace('stroke-width="12"', 'stroke-width="14"'))
         self.assertBites(check_generator_reproduces_package, PKGS[0] + ": Assets/frame.svg differs",
                          PKGS[1] + ": Assets/frame.svg differs")
 
     def test_generator_bites_on_an_uncommitted_layer(self):
-        os.remove(_path(self.root, PKGS[1] + "/Assets/halo.svg"))
+        os.remove(_path(self.root, PKGS[1] + "/Assets/glow.svg"))
         self.assertBites(check_generator_reproduces_package, PKGS[1],
-                         "halo.svg is derived by the generator but not committed")
+                         "glow.svg is derived by the generator but not committed")
+
+    # --- groups, reticle, stars ---
+
+    def _add_group(self, pkg):
+        def fn(t):
+            doc = json.loads(t)
+            doc["groups"].append({"layers": [{"image-name": "glow.svg", "glass": False}],
+                                  "shadow": {"kind": "none", "opacity": 0}, "specular": False})
+            return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+        self.edit(pkg + "/icon.json", fn)
+
+    def test_group_limit_bites_on_a_fifth_group(self):
+        self._add_group(PKGS[1])
+        self.assertBites(check_group_limit, PKGS[1], "5 groups")
+
+    def test_group_limit_passes_on_four(self):
+        self.assertEqual(check_group_limit(self.root), [])
+
+    def test_reticle_plain_bites_on_a_centre_dot(self):
+        self.edit(PKGS[0] + "/Assets/reticle.svg",
+                  lambda t: t.replace("</g>", '<circle id="dot" cx="512" cy="512" r="80"/></g>'))
+        self.assertBites(check_reticle_plain, PKGS[0], "circles")
+
+    def test_reticle_plain_bites_on_a_small_ring(self):
+        self.edit(PKGS[1] + "/Assets/reticle.svg", lambda t: t.replace('r="104"', 'r="30"'))
+        self.assertBites(check_reticle_plain, PKGS[1], "centre dot")
+
+    def test_reticle_plain_bites_on_a_halo_layer(self):
+        shutil.copy(_path(self.root, PKGS[0] + "/Assets/glow.svg"), _path(self.root, PKGS[0] + "/Assets/halo.svg"))
+        self.assertBites(check_reticle_plain, PKGS[0], "halo.svg")
+
+    def test_stars_bite_on_a_moved_star(self):
+        self.edit(PKGS[0] + "/Assets/stars-mid.svg", lambda t: t.replace("<circle", '<circle data-x="1"', 1))
+        self.assertBites(check_stars, PKGS[0], "stars-mid.svg is not the pinned star layer")
+
+    def test_stars_bite_on_a_missing_star(self):
+        self.edit(PKGS[1] + "/Assets/stars-far.svg", lambda t: re.sub(r"<circle[^>]*/>\s*", "", t, count=1))
+        self.assertBites(check_stars, PKGS[1], "stars-far.svg has 149 stars")
+
+    def test_foreground_stars_bite_when_one_sits_on_a_bracket(self):
+        self.edit(PKGS[0] + "/Assets/stars-fg.svg",
+                  lambda t: re.sub(r'<circle cx="[^"]*" cy="[^"]*"', '<circle cx="216.0" cy="300.0"', t, count=1))
+        self.assertBites(check_stars, PKGS[0], "from a bracket stroke")
+
+    def test_stars_are_deterministic_bites_on_a_nondeterministic_generator(self):
+        self.edit(TOOLS, lambda t: t.replace("def make_stars(tier, master):\n",
+                                             "def make_stars(tier, master):\n    global _n\n    _n = globals().get('_n', 0) + 1\n", 1)
+                  .replace("    cfg = STAR_TIERS[tier]\n    rng = _Rng(cfg[\"seed\"])",
+                           "    cfg = STAR_TIERS[tier]\n    rng = _Rng(cfg[\"seed\"] + _n)", 1))
+        self.assertBites(check_stars_are_deterministic, "two runs")
 
     # --- wiring ---
 

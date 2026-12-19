@@ -3,19 +3,25 @@
   "design_generation": 27,
   "ictool": "{\"bundle-version\":\"143\",\"short-bundle-version\":\"27.2\"}",
   "outputs": {
-    "iOS/Nostromo/AppIcon.icon/Assets/dot-ring.svg": "f861073a297e598dbd521e4dccbf908ed4499e10bfd26148fbc42375f40e5b5c",
-    "iOS/Nostromo/AppIcon.icon/Assets/dot.svg": "56c5ec21b7e3465bbc5ef6f713edbfc30cd303b06a3f6b9745eaacb3dc3fd080",
-    "iOS/Nostromo/AppIcon.icon/Assets/frame.svg": "6a3351fa49289d0c669981754c480d7474813554aa504e2d1285b9ca7f4ca749",
-    "iOS/Nostromo/AppIcon.icon/Assets/halo.svg": "a505eab6f4c76ce2c95b08b1876e33365badc390805281e2f802540c5a127d7c",
-    "iOS/Nostromo/AppIcon.icon/icon.json": "3b4e7b82f6f4cc53d61e07a58ed25d348ffd27f12a73cfbd9e38fc6a403331c5",
-    "macOS/Nostromo/AppIcon.icon/Assets/dot-ring.svg": "f861073a297e598dbd521e4dccbf908ed4499e10bfd26148fbc42375f40e5b5c",
-    "macOS/Nostromo/AppIcon.icon/Assets/dot.svg": "56c5ec21b7e3465bbc5ef6f713edbfc30cd303b06a3f6b9745eaacb3dc3fd080",
-    "macOS/Nostromo/AppIcon.icon/Assets/frame.svg": "6a3351fa49289d0c669981754c480d7474813554aa504e2d1285b9ca7f4ca749",
-    "macOS/Nostromo/AppIcon.icon/Assets/halo.svg": "a505eab6f4c76ce2c95b08b1876e33365badc390805281e2f802540c5a127d7c",
-    "macOS/Nostromo/AppIcon.icon/icon.json": "3b4e7b82f6f4cc53d61e07a58ed25d348ffd27f12a73cfbd9e38fc6a403331c5",
-    "macOS/icon/nostromo-glyph.svg": "8056e3b4cba7ca96a26dd6d85219e5b4e79a86df85eac9a9c3a82e89d127dc92",
-    "macOS/icon/preview/glass-appearances.png": "08fddef832cc3896f8e941c809910f65b782a93189f72395d0c2959f331a8515"
+    "iOS/Nostromo/AppIcon.icon/Assets/frame.svg": "e7791dae563152f59d58f7eed069a043eea310e27f8656424a39ccf6be886ba1",
+    "iOS/Nostromo/AppIcon.icon/Assets/glow.svg": "f9a395bfb455685f26ee88a3620079aa80c7325cfd9dd2cce841fdb541e0f939",
+    "iOS/Nostromo/AppIcon.icon/Assets/reticle.svg": "d42069f2c7650e6daf23e13cdb5569a2824c49953d9cd9a912286841c68ac383",
+    "iOS/Nostromo/AppIcon.icon/Assets/stars-far.svg": "b1073b0e935b70315b4526430c10f5b6930d8095180846103e159a6bc54f1b47",
+    "iOS/Nostromo/AppIcon.icon/Assets/stars-fg.svg": "39c5e9c6257107e4e34456b34aaf5c0ea377b073325a5727a1d2cdea2c9dfe63",
+    "iOS/Nostromo/AppIcon.icon/Assets/stars-mid.svg": "54446a6f10b0a5ad02cece08ced768db44f8be48450e5e56fa022ea61cea5329",
+    "iOS/Nostromo/AppIcon.icon/Assets/stars-near.svg": "36c5008da3eeb64e880849fae231f2fae63b6ef842bd2d1a7fb2b03c18a33abf",
+    "iOS/Nostromo/AppIcon.icon/icon.json": "984c52ee635be1fc11acdbbd57a74d32726bf6c624eb6108dafe4f231a56a448",
+    "macOS/Nostromo/AppIcon.icon/Assets/frame.svg": "e7791dae563152f59d58f7eed069a043eea310e27f8656424a39ccf6be886ba1",
+    "macOS/Nostromo/AppIcon.icon/Assets/glow.svg": "f9a395bfb455685f26ee88a3620079aa80c7325cfd9dd2cce841fdb541e0f939",
+    "macOS/Nostromo/AppIcon.icon/Assets/reticle.svg": "d42069f2c7650e6daf23e13cdb5569a2824c49953d9cd9a912286841c68ac383",
+    "macOS/Nostromo/AppIcon.icon/Assets/stars-far.svg": "b1073b0e935b70315b4526430c10f5b6930d8095180846103e159a6bc54f1b47",
+    "macOS/Nostromo/AppIcon.icon/Assets/stars-fg.svg": "39c5e9c6257107e4e34456b34aaf5c0ea377b073325a5727a1d2cdea2c9dfe63",
+    "macOS/Nostromo/AppIcon.icon/Assets/stars-mid.svg": "54446a6f10b0a5ad02cece08ced768db44f8be48450e5e56fa022ea61cea5329",
+    "macOS/Nostromo/AppIcon.icon/Assets/stars-near.svg": "36c5008da3eeb64e880849fae231f2fae63b6ef842bd2d1a7fb2b03c18a33abf",
+    "macOS/Nostromo/AppIcon.icon/icon.json": "984c52ee635be1fc11acdbbd57a74d32726bf6c624eb6108dafe4f231a56a448",
+    "macOS/icon/nostromo-glyph.svg": "572bd1ec98fa13b0359149502a17c5ec2919011e828ad27e76297141f457f195",
+    "macOS/icon/preview/glass-appearances.png": "117445ea423537c1a850c8f2ea506bffda76a235caf14b1dc4a067c89360b68d"
   },
   "source": "macOS/icon/nostromo-icon.svg",
-  "source_sha256": "bf6f4a92b9661f881423e1674ac1ade7f0396caa763a28cc57d505480652ba6a"
+  "source_sha256": "74ccd0a9cab17a8f817dbc11cea5bafe9243bdf34263ecb4d7a7f27a7e29dc6d"
 }

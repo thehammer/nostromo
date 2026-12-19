@@ -2,9 +2,10 @@
 # build-icon.sh — regenerate every icon file from the one source, nostromo-icon.svg.
 #
 # Writes (repo-relative):
-#   iOS/Nostromo/AppIcon.icon/                   layered Icon Composer package (icon.json + Assets/*.svg)
+#   iOS/Nostromo/AppIcon.icon/                   layered Icon Composer package (icon.json + Assets/*.svg: frame,
+#                                                reticle, four star layers, nebula glow; four groups, the format's limit)
 #   macOS/Nostromo/AppIcon.icon/                 byte-identical copy (each app builds from its own directory)
-#   macOS/icon/nostromo-glyph.svg                one-colour glyph
+#   macOS/icon/nostromo-glyph.svg                one-colour glyph (brackets and reticle)
 #   macOS/icon/preview/glass-appearances.png     review sheet: six renditions, small sizes, generation 26, real fallbacks
 #   macOS/icon/icon-manifest.json                source + output sha256 (checked by tests/ios_policy)
 #   macOS/icon/build/                            ictool exports, actool output, scratch (gitignored)

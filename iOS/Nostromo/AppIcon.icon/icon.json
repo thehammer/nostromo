@@ -9,6 +9,10 @@
     {
       "layers": [
         {
+          "glass": false,
+          "image-name": "stars-fg.svg"
+        },
+        {
           "fill-specializations": [
             {
               "appearance": "tinted",
@@ -18,31 +22,8 @@
             }
           ],
           "glass": true,
-          "image-name": "dot.svg"
+          "image-name": "reticle.svg"
         },
-        {
-          "glass": false,
-          "image-name": "dot-ring.svg"
-        },
-        {
-          "glass": false,
-          "hidden-specializations": [
-            {
-              "appearance": "tinted",
-              "value": true
-            }
-          ],
-          "image-name": "halo.svg"
-        }
-      ],
-      "shadow": {
-        "kind": "layer-color",
-        "opacity": 0.5
-      },
-      "specular": true
-    },
-    {
-      "layers": [
         {
           "glass": true,
           "image-name": "frame.svg"
@@ -52,11 +33,50 @@
         "kind": "neutral",
         "opacity": 0.5
       },
-      "specular": true,
-      "translucency": {
-        "enabled": true,
-        "value": 0.4
-      }
+      "specular": true
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "stars-near.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "stars-mid.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false
+    },
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "stars-far.svg"
+        },
+        {
+          "glass": false,
+          "image-name": "glow.svg"
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "specular": false
     }
   ],
   "supported-platforms": {

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <g id="reticle" fill="none" stroke="#F5B23E" stroke-width="9">
+    <circle id="reticle-ring" cx="512" cy="512" r="104" />
+    <path id="reticle-ticks" stroke-linecap="butt" d="M 512 362 L 512 446 M 662 512 L 578 512 M 512 662 L 512 578 M 362 512 L 446 512" />
+  </g>
+</svg>

@@ -1,17 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Nostromo app icon — "HUD for AI".
-  Four HUD corner-brackets framing a glowing focal node (the focused agent).
-  Original art (no Alien-franchise imagery). The four brackets are ONE path
-  rotated 0/90/180/270° about the exact canvas center (512,512), so the frame
-  is mathematically symmetric — perfectly squared, not eyeballed.
-  Master is 1024×1024. It is the ONE source: icon_tools.py derives every variant
-  (iOS light/dark/tinted, Mac grid, small sizes, glyph) by id, so keep the ids.
+  Four thin HUD corner-brackets framing a targeting reticle (the focused agent), over a starfield.
+  Original art (no Alien-franchise imagery). The four brackets are ONE path rotated 0/90/180/270°
+  about the exact canvas center (512,512), so the frame is mathematically symmetric.
+  Master is 1024×1024. It is the ONE source for the mark: icon_tools.py derives every output
+  (the layered AppIcon.icon packages, the one-colour glyph) by id, so keep the ids. The starfield
+  (seeds, counts, sizes) and the nebula are not drawn here: they live in icon_tools.py (STAR_TIERS,
+  glow) because they are generated, not designed by hand.
   Parameters a variant changes, all in one place each:
     #bg-rect      background x/y/width/height/rx (corner radius, inset)
-    #bracket      stroke-width (bracket weight) and stroke (colour)
-    #frame        filter (bracket glow)
-    #node-halo, #dot, #dot-ring   the focal node's parts
+    #bracket      path (corner at 216 px from the canvas edge, arm length 150), stroke-width, stroke
+    #reticle      ring radius (104), tick span (150 to 66 from the centre), stroke-width 9, stroke
+  The reticle has no centre dot and no halo.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
@@ -19,22 +20,10 @@
       <stop offset="0" stop-color="#141B22"/>
       <stop offset="1" stop-color="#080B0E"/>
     </linearGradient>
-    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0"    stop-color="#F5B23E" stop-opacity="0.55"/>
-      <stop offset="0.55" stop-color="#F5B23E" stop-opacity="0.18"/>
-      <stop offset="1"    stop-color="#F5B23E" stop-opacity="0"/>
-    </radialGradient>
-    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="7" result="b"/>
-      <feMerge>
-        <feMergeNode in="b"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-    <!-- One top-left corner bracket; arm length 150, square corner at (288,288). -->
-    <path id="bracket" d="M 288 438 L 288 288 L 438 288"
-          fill="none" stroke="#34E2C2" stroke-width="46"
-          stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- One top-left corner bracket; arm length 150, square corner at (216,216), square caps, sharp join. -->
+    <path id="bracket" d="M 216 366 L 216 216 L 366 216"
+          fill="none" stroke="#34E2C2" stroke-width="12"
+          stroke-linecap="square" stroke-linejoin="miter"/>
   </defs>
 
   <g id="art">
@@ -42,16 +31,18 @@
     <rect id="bg-rect" x="0" y="0" width="1024" height="1024" rx="229" ry="229" fill="url(#bg)"/>
 
     <!-- HUD frame: identical bracket rotated about the exact center → perfect symmetry -->
-    <g id="frame" filter="url(#glow)">
+    <g id="frame">
       <use href="#bracket"/>
       <use href="#bracket" transform="rotate(90 512 512)"/>
       <use href="#bracket" transform="rotate(180 512 512)"/>
       <use href="#bracket" transform="rotate(270 512 512)"/>
     </g>
 
-    <!-- focal node (the focused agent) -->
-    <circle id="node-halo" cx="512" cy="512" r="172" fill="url(#halo)"/>
-    <circle id="dot" cx="512" cy="512" r="80" fill="#F5B23E" filter="url(#glow)"/>
-    <circle id="dot-ring" cx="512" cy="512" r="80" fill="none" stroke="#FFE6B0" stroke-width="6" opacity="0.7"/>
+    <!-- targeting reticle (the focused agent): a thin ring and four ticks that cross it, no centre dot -->
+    <g id="reticle" fill="none" stroke="#F5B23E" stroke-width="9">
+      <circle id="reticle-ring" cx="512" cy="512" r="104"/>
+      <path id="reticle-ticks" stroke-linecap="butt"
+            d="M 512 362 L 512 446 M 662 512 L 578 512 M 512 662 L 512 578 M 362 512 L 446 512"/>
+    </g>
   </g>
 </svg>

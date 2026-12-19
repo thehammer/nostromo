@@ -1,0 +1,38 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <circle cx="202.5" cy="111.0" r="4.50" fill="#CFF7EE" fill-opacity="0.75" />
+  <path d="M 188.1 111.0 L 216.9 111.0 M 202.5 96.6 L 202.5 125.4" stroke="#CFF7EE" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="112.8" cy="277.1" r="4.50" fill="#CFF7EE" fill-opacity="0.97" />
+  <path d="M 98.4 277.1 L 127.2 277.1 M 112.8 262.7 L 112.8 291.5" stroke="#CFF7EE" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="135.7" cy="570.4" r="4.50" fill="#FFFFFF" fill-opacity="0.92" />
+  <path d="M 121.3 570.4 L 150.1 570.4 M 135.7 556.0 L 135.7 584.8" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="189.9" cy="548.5" r="4.50" fill="#FFFFFF" fill-opacity="0.76" />
+  <path d="M 175.5 548.5 L 204.3 548.5 M 189.9 534.1 L 189.9 562.9" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="517.5" cy="768.6" r="4.50" fill="#FFFFFF" fill-opacity="0.84" />
+  <path d="M 503.1 768.6 L 531.9 768.6 M 517.5 754.2 L 517.5 783.0" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="75.9" cy="743.2" r="4.50" fill="#DCEBFF" fill-opacity="0.90" />
+  <path d="M 61.5 743.2 L 90.3 743.2 M 75.9 728.8 L 75.9 757.6" stroke="#DCEBFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="287.7" cy="806.0" r="4.50" fill="#CFF7EE" fill-opacity="0.76" />
+  <path d="M 273.3 806.0 L 302.1 806.0 M 287.7 791.6 L 287.7 820.4" stroke="#CFF7EE" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="854.7" cy="149.6" r="6.00" fill="#FFF1D0" fill-opacity="0.82" />
+  <path d="M 835.5 149.6 L 873.9 149.6 M 854.7 130.4 L 854.7 168.8" stroke="#FFF1D0" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="428.4" cy="86.5" r="3.00" fill="#CFF7EE" fill-opacity="0.76" />
+  <circle cx="973.1" cy="887.6" r="4.50" fill="#CFF7EE" fill-opacity="0.74" />
+  <path d="M 958.7 887.6 L 987.5 887.6 M 973.1 873.2 L 973.1 902.0" stroke="#CFF7EE" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="102.1" cy="554.9" r="6.00" fill="#FFFFFF" fill-opacity="0.89" />
+  <path d="M 82.9 554.9 L 121.3 554.9 M 102.1 535.7 L 102.1 574.1" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="721.1" cy="273.8" r="4.50" fill="#CFF7EE" fill-opacity="0.85" />
+  <path d="M 706.7 273.8 L 735.5 273.8 M 721.1 259.4 L 721.1 288.2" stroke="#CFF7EE" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="158.6" cy="229.9" r="4.50" fill="#FFFFFF" fill-opacity="0.99" />
+  <path d="M 144.2 229.9 L 173.0 229.9 M 158.6 215.5 L 158.6 244.3" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="127.3" cy="628.0" r="4.50" fill="#FFFFFF" fill-opacity="0.86" />
+  <path d="M 112.9 628.0 L 141.7 628.0 M 127.3 613.6 L 127.3 642.4" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="877.3" cy="341.7" r="4.50" fill="#FFFFFF" fill-opacity="0.95" />
+  <path d="M 862.9 341.7 L 891.7 341.7 M 877.3 327.3 L 877.3 356.1" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="695.2" cy="750.6" r="6.00" fill="#DCEBFF" fill-opacity="0.93" />
+  <path d="M 676.0 750.6 L 714.4 750.6 M 695.2 731.4 L 695.2 769.8" stroke="#DCEBFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="209.9" cy="757.6" r="4.50" fill="#FFFFFF" fill-opacity="0.92" />
+  <path d="M 195.5 757.6 L 224.3 757.6 M 209.9 743.2 L 209.9 772.0" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+  <circle cx="496.9" cy="43.7" r="4.50" fill="#DCEBFF" fill-opacity="0.97" />
+  <path d="M 482.5 43.7 L 511.3 43.7 M 496.9 29.3 L 496.9 58.1" stroke="#DCEBFF" stroke-opacity="0.45" stroke-width="1.6" stroke-linecap="round" />
+</svg>
