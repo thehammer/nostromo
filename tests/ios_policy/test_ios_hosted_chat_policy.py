@@ -320,7 +320,7 @@ ACTIONS_MEMBER = re.compile(r"\bactions\.(\w+)")
 ACTIONS_ALLOWED = {
     "HostedChatView.swift": {"stop", "answer", "answerInFlight", "canSend", "stopProgress", "answerProgress",
                              "messages", "isUnlocking", "primaryServesAct", "keepsCard", "approvalFeedbackSnapshot",
-                             "setScreenShown"},
+                             "setScreenShown", "removeScreen"},
     "HostedChatComposer.swift": {"send", "draft", "sendInFlight", "isUnlocking", "imageTray", "trayProblem",
                                 "sourceHostLine", "outgoingText"},
     # The picture tray (Remove is the only control) and the attach button (picture in, never a send).

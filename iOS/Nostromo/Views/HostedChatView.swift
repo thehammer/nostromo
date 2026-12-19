@@ -86,6 +86,8 @@ private struct HostedChatContent: View {
     /// The chat's own visible frame (the header, the composer and the keyboard are outside it): what
     /// an approval card's end of text must be inside to count as on screen.
     @State private var visibleArea = CGRect.null
+    /// This view's own registration with `actions` for the screen-shown signal.
+    @State private var screenToken = UUID()
     /// Whether anything this chat presents (the attach popover, the Photos picker, a dialog) covers
     /// it: while one is up the cards are handed an empty area, so their read gate does not run.
     @StateObject private var covers = ChatCovers()
@@ -217,9 +219,11 @@ private struct HostedChatContent: View {
         // An agent's show waits while he types or a card is current (the box reports its focus up).
         .onChange(of: FocusHold.holding(composerFocused: composerFocused, cardCurrent: currentCardId != nil),
                   initial: true) { _, holding in context.setHold(holding) }
-        // Face ID that returns after the person left this screen signs nothing (`screenShown`).
-        .onChange(of: shown, initial: true) { _, isShown in actions.setScreenShown(isShown) }
-        .onDisappear { actions.setScreenShown(false) }
+        // Face ID that returns after the person left this screen signs nothing. This view registers its
+        // own token and removes only that one, so another view's stale disappear cannot hide it.
+        .onChange(of: shown, initial: true) { _, isShown in actions.setScreenShown(isShown, token: screenToken) }
+        .onAppear { actions.setScreenShown(shown, token: screenToken) }
+        .onDisappear { actions.removeScreen(token: screenToken) }
         .onChange(of: hasOpenQuestion) { _, open in
             if open { context.noteArrival() }
         }

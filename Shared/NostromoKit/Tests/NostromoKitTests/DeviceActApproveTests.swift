@@ -510,6 +510,7 @@ final class DeviceActApproveTests: XCTestCase {
         let table: [(ActRefusalReason, ApprovalDenyOnly?, String)] = [
             (.approvalsOff, nil, "Approvals from devices are off on kobe"),
             (.requestChanged, nil, "This request changed: look again"),
+            (.screenLeft, nil, "You left this screen, so nothing was sent. Open it again to answer."),
             (.timedOut, nil, "Timed out on kobe"),
             (.expired, nil, "Expired: not sent within 1 minute"),
             (.denyOnly, .secret, "Contains something that looks like a secret: Allow it on kobe"),

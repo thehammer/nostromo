@@ -101,16 +101,24 @@ def screen_flag_violations(chat_code, card_code, actions_code):
     """Allow signs nothing after the screen was left, and the card restarts its tap guard on return."""
     out = []
     code = av.code_of(chat_code)
-    if not re.search(r"\.onChange\(of: shown, initial: true\)\s*\{[^}]*actions\.setScreenShown\(isShown\)", code):
-        out.append("the chat view does not feed actions.setScreenShown from the screen's shown state")
-    if not re.search(r"\.onDisappear\s*\{\s*actions\.setScreenShown\(false\)", code):
-        out.append("the chat view does not clear actions.setScreenShown on disappear")
-    if "cardReappeared" not in av.code_of(card_code):
-        out.append("the card does not restart the tap guard when the chat area comes back")
-    if not re.search(r"public private\(set\) var screenShown = false", av.code_of(actions_code)):
-        out.append("HostedChatActions.screenShown must default to false (fail closed)")
-    if not re.search(r"guard screenShown else", av.code_of(actions_code)):
-        out.append("recheckAfterFaceID does not refuse when the screen is not shown")
+    if not re.search(r"\.onChange\(of: shown, initial: true\)\s*\{[^}]*actions\.setScreenShown\(isShown, token: screenToken\)", code):
+        out.append("the chat view does not feed actions.setScreenShown from the screen's shown state with its own token")
+    if not re.search(r"\.onAppear\s*\{\s*actions\.setScreenShown\(shown, token: screenToken\)", code):
+        out.append("the chat view does not register its token on appear")
+    if not re.search(r"\.onDisappear\s*\{\s*actions\.removeScreen\(token: screenToken\)", code):
+        out.append("the chat view does not remove only its own token on disappear")
+    if re.search(r"setScreenShown\(false", code):
+        out.append("the chat view must never set the shared flag false; it removes its own token")
+    if "FocusCardArea.transition" not in av.code_of(card_code) or "cardReappeared" not in av.code_of(card_code):
+        out.append("the card does not call FocusCardArea.transition to restart the tap guard when the chat area comes back")
+    if not re.search(r"private var screenTokens: \[UUID: Bool\] = \[:\]", av.code_of(actions_code)):
+        out.append("HostedChatActions must start with no screen registered (fail closed)")
+    if not re.search(r"var screenShown: Bool \{ screenTokens\.values\.contains\(true\) \}", av.code_of(actions_code)):
+        out.append("screenShown must be 'some registered token is shown'")
+    if not re.search(r"guard screenShown, screenLeftCount == screenLeftAtTap else", av.code_of(actions_code)):
+        out.append("recheckAfterFaceID does not refuse when the screen is not shown or was left since the tap")
+    if not re.search(r"answer == \.allowOnce, !screenShown", av.code_of(actions_code)):
+        out.append("answerApproval does not refuse Allow before Face ID when no screen is shown")
     return out
 
 
@@ -123,10 +131,15 @@ class RealTreeTests(unittest.TestCase):
 
     def test_screen_flag_scan_bites(self):
         chat, card, acts = av._read(av.CHAT_VIEW), av._read(CARD_VIEW), av._read(ACTIONS)
-        self.assertTrue(screen_flag_violations(chat.replace("actions.setScreenShown(isShown)", ""), card, acts))
+        self.assertTrue(screen_flag_violations(chat.replace("actions.setScreenShown(isShown, token: screenToken)", ""), card, acts))
+        self.assertTrue(screen_flag_violations(chat.replace("actions.removeScreen(token: screenToken)", "actions.setScreenShown(false, token: screenToken)"), card, acts))
+        self.assertTrue(screen_flag_violations(chat.replace("actions.setScreenShown(shown, token: screenToken)", ""), card, acts))
+        self.assertTrue(screen_flag_violations(chat, card.replace("FocusCardArea.transition", "x"), acts))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("screenLeftCount == screenLeftAtTap", "true")))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("answer == .allowOnce, !screenShown", "false")))
         self.assertTrue(screen_flag_violations(chat, card.replace("cardReappeared", "x"), acts))
-        self.assertTrue(screen_flag_violations(chat, card, acts.replace("guard screenShown else", "guard true else")))
-        self.assertTrue(screen_flag_violations(chat, card, acts.replace("var screenShown = false", "var screenShown = true")))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("guard screenShown, screenLeftCount", "guard true, screenLeftCount")))
+        self.assertTrue(screen_flag_violations(chat, card, acts.replace("[UUID: Bool] = [:]", "[UUID: Bool] = [UUID(): true]")))
 
     def test_a_full_card_is_built_only_for_the_current_stall(self):
         self.assertEqual(answerable_card_violations(av._read(av.CHAT_VIEW), av._read(av.STALL)), [])

@@ -105,6 +105,8 @@ public enum ActRefusalReason: String, Equatable {
     case requestChanged = "request_changed"
     case timedOut = "timed_out"
     case denyOnly = "deny_only"
+    /// Local only (the host never says it): the person left the screen while Face ID was up.
+    case screenLeft = "screen_left"
     // Decision answers (`device_act_decide`).
     case decisionsOff = "decisions_off"
     case notPending = "not_pending"

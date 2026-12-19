@@ -105,20 +105,70 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
     func testLeavingTheScreenWhileFaceIDIsUpSignsAndSendsNothing() async throws {
         let setup = try await makeSetup()
         await tapAllowWithFaceIDUp(setup)
-        setup.actions.setScreenShown(false)
+        setup.actions.setScreenShown(false, token: setup.rig.rigScreenToken)
 
         await passFaceID(setup)
 
         assertNothingTransmitted(setup, "after the screen was left during Face ID")
-        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.requestChanged))
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.screenLeft))
     }
 
-    func testAnActionsBoxNobodyMarkedShownSignsNothing() async throws {
+    /// Allow is refused at the tap, with no Face ID asked and nothing sent or shown.
+    private func assertAllowRefusedAtTheTap(_ setup: Setup, _ what: String,
+                                            file: StaticString = #filePath, line: UInt = #line) async {
+        XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .allowOnce), .unavailable,
+                       "Allow \(what)", file: file, line: line)
+        await actSettle()
+        XCTAssertEqual(setup.rig.authenticator.callCount, 0, "Face ID was asked \(what)", file: file, line: line)
+        XCTAssertNil(setup.actions.approvalProgress[cardId], "nothing is shown on the card \(what)", file: file, line: line)
+        assertNothingTransmitted(setup, what, file: file, line: line)
+    }
+
+    func testAnActionsBoxNobodyMarkedShownRefusesAllowAtTheTapWithoutAskingForFaceID() async throws {
         let setup = try await makeSetup()
-        setup.actions.setScreenShown(false)
-        await tapAllowWithFaceIDUp(setup)
-        await passFaceID(setup)
-        assertNothingTransmitted(setup, "when the screen was never marked shown")
+        setup.actions.setScreenShown(false, token: setup.rig.rigScreenToken)
+        XCTAssertFalse(setup.actions.screenShown)
+        await assertAllowRefusedAtTheTap(setup, "when the only screen says it is not shown")
+    }
+
+    func testWithNoScreenRegisteredAtAllAllowIsRefusedAtTheTapWithoutAskingForFaceID() async throws {
+        let setup = try await makeSetup()
+        setup.actions.removeScreen(token: setup.rig.rigScreenToken)
+        XCTAssertFalse(setup.actions.screenShown, "nothing registered fails closed")
+        await assertAllowRefusedAtTheTap(setup, "when no screen is registered")
+    }
+
+    func testABrandNewActionsBoxWithNoScreenRegisteredRefusesAllowAtTheTap() async throws {
+        let rig = ActRig()
+        rig.putAtAct(hostsAccepted: [host])
+        let actions = HostedChatActions(host: host, tag: "cody-1", transport: rig.transport, client: rig.client,
+                                        store: rig.store, session: rig.session, clock: rig.clock, drafts: nil)
+        await actPump()
+        actions.update(chatCurrent: true, gateOpen: true)
+        let source = ApprovalSourceBox()
+        let card = try ApprovalCardFixtures.model(try cardObject())
+        source.show(card)
+        source.install(on: actions)
+        XCTAssertFalse(actions.screenShown, "fail closed: false until a view says otherwise")
+
+        await assertAllowRefusedAtTheTap(Setup(rig: rig, actions: actions, source: source, card: card),
+                                         "on a box no view ever registered with")
+    }
+
+    func testDenyWithNoScreenShownIsUnchangedAndStillSends() async throws {
+        for hide in ["not shown", "removed"] {
+            let setup = try await makeSetup()
+            if hide == "removed" {
+                setup.actions.removeScreen(token: setup.rig.rigScreenToken)
+            } else {
+                setup.actions.setScreenShown(false, token: setup.rig.rigScreenToken)
+            }
+
+            XCTAssertEqual(setup.actions.answerApproval(card: setup.card, answer: .deny), .started, hide)
+            await actEventually("the deny is sent (\(hide))") { setup.actions.approvalProgress[self.cardId] == .sent(.deny) }
+            XCTAssertEqual(approveFrames(setup).count, 1, hide)
+            XCTAssertEqual(approveFrames(setup).first?["answer"] as? String, "deny", hide)
+        }
     }
 
     func testTheScreenStayingShownStillSigns() async throws {
@@ -127,6 +177,105 @@ final class ApprovalRecheckAfterFaceIDTests: XCTestCase {
         XCTAssertTrue(setup.actions.screenShown)
         await passFaceID(setup)
         XCTAssertEqual(approveFrames(setup).count, 1)
+    }
+
+    func testLeavingAndComingBackWhileFaceIDIsUpStillSignsAndSendsNothing() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.actions.setScreenShown(false, token: setup.rig.rigScreenToken)
+        setup.actions.setScreenShown(true, token: setup.rig.rigScreenToken)
+        XCTAssertTrue(setup.actions.screenShown, "the screen is back by the time Face ID returns")
+
+        await passFaceID(setup)
+
+        assertNothingTransmitted(setup, "after the screen was left and came back during Face ID")
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.screenLeft))
+    }
+
+    func testAViewReplacedByANewOneWhileFaceIDIsUpSignsAndSendsNothing() async throws {
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.actions.removeScreen(token: setup.rig.rigScreenToken)
+        setup.actions.setScreenShown(true, token: UUID())
+        XCTAssertTrue(setup.actions.screenShown, "a new view shows the cards by the time Face ID returns")
+
+        await passFaceID(setup)
+
+        assertNothingTransmitted(setup, "after the view was replaced during Face ID")
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .refused(.screenLeft))
+    }
+
+    func testOneOfTwoViewsGoingAwayBeforeTheTapStillLetsAllowSignOnce() async throws {
+        for how in ["hidden", "removed"] {
+            let setup = try await makeSetup()
+            let other = UUID()
+            setup.actions.setScreenShown(true, token: other)
+            if how == "hidden" {
+                setup.actions.setScreenShown(false, token: other)
+            } else {
+                setup.actions.removeScreen(token: other)
+            }
+            XCTAssertTrue(setup.actions.screenShown, how)
+
+            await tapAllowWithFaceIDUp(setup)
+            await passFaceID(setup)
+
+            XCTAssertEqual(setup.actions.approvalProgress[cardId], .sent(.allowOnce), how)
+            XCTAssertEqual(approveFrames(setup).count, 1, how)
+        }
+    }
+
+    func testAStaleRemoveOfAnOldViewDoesNotHideTheNewOne() async throws {
+        let setup = try await makeSetup()
+        let newView = UUID()
+        setup.actions.setScreenShown(true, token: newView)
+        setup.actions.removeScreen(token: setup.rig.rigScreenToken)   // the old view's late disappear
+        XCTAssertTrue(setup.actions.screenShown, "the new view still shows the cards")
+
+        await tapAllowWithFaceIDUp(setup)
+        await passFaceID(setup)
+
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .sent(.allowOnce))
+        XCTAssertEqual(approveFrames(setup).count, 1)
+    }
+
+    func testRemovingOrHidingATokenThatWasNeverShownIsHarmlessEvenDuringFaceID() async throws {
+        let setup = try await makeSetup()
+        setup.actions.removeScreen(token: UUID())
+        let neverShown = UUID()
+        setup.actions.setScreenShown(false, token: neverShown)
+        XCTAssertTrue(setup.actions.screenShown)
+
+        await tapAllowWithFaceIDUp(setup)
+        setup.actions.removeScreen(token: UUID())
+        setup.actions.removeScreen(token: neverShown)
+        setup.actions.setScreenShown(false, token: UUID())
+        await passFaceID(setup)
+
+        XCTAssertEqual(setup.actions.approvalProgress[cardId], .sent(.allowOnce))
+        XCTAssertEqual(approveFrames(setup).count, 1)
+    }
+
+    func testLeavingTheScreenHasItsOwnReasonAndPlainWordsDistinctFromARequestThatChanged() async throws {
+        XCTAssertNotEqual(ActRefusalReason.screenLeft, .requestChanged)
+
+        let setup = try await makeSetup()
+        await tapAllowWithFaceIDUp(setup)
+        setup.actions.setScreenShown(false, token: setup.rig.rigScreenToken)
+        await passFaceID(setup)
+
+        let shown = try XCTUnwrap(setup.actions.approvalStatusText(cardId: cardId, denyOnly: nil))
+        XCTAssertEqual(shown, ActCopy.approvalScreenLeft)
+        XCTAssertNotEqual(shown, ActCopy.approvalChanged, "leaving the screen does not say the request changed")
+        let words = ActCopy.approvalRefusal(.screenLeft, host: host, device: "Ada's iPhone", denyOnly: nil)
+        XCTAssertEqual(words, shown)
+        XCTAssertFalse(words.trimmingCharacters(in: .whitespaces).isEmpty)
+        XCTAssertFalse(words.contains("_"), "no raw code reaches the screen: \(words)")
+        XCTAssertFalse(words.contains(ActRefusalReason.screenLeft.rawValue), words)
+        for jargon in ["token", "error", "refused", "nonce", "digest", "screenLeft"] {
+            XCTAssertFalse(words.localizedCaseInsensitiveContains(jargon), "no '\(jargon)' in: \(words)")
+        }
+        XCTAssertNil(words.rangeOfCharacter(from: .decimalDigits), "no codes or numbers: \(words)")
     }
 
     // MARK: - Still current

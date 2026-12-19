@@ -283,13 +283,16 @@ final class ActRig {
         await actPump()
     }
 
+    /// The token the rig's chat view registers under.
+    let rigScreenToken = UUID()
+
     /// A `HostedChatActions` on this rig. Lets the run loop turn so the transport's first `connected`
     /// value (delivered one hop later) has arrived before the test acts.
     func makeActions(host: String = "studio", tag: String = "cody-1",
                      drafts: ActDraftStore? = nil) async -> HostedChatActions {
         let actions = HostedChatActions(host: host, tag: tag, transport: transport, client: client,
                                         store: store, session: session, clock: clock, drafts: drafts)
-        actions.setScreenShown(true)
+        actions.setScreenShown(true, token: rigScreenToken)
         await actPump()
         return actions
     }
