@@ -51,6 +51,7 @@ public enum HostedChatCopy {
 
     public static func hostUnreachable(_ host: String) -> String { "\(host) is not reachable" }
     public static let noConnection = "No connection to Nostromo"
+    public static let reconnecting = "Reconnecting…"
     public static func noAnswer(_ host: String) -> String { "\(host) did not answer" }
     public static func busy(_ host: String) -> String { "\(host) is busy. Try again in a moment." }
     public static func earlierOnHost(_ host: String) -> String { "Earlier messages stay on \(host)." }

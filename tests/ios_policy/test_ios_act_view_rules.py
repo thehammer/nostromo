@@ -238,6 +238,7 @@ def button_around(code, index):
 
 
 OK_GATE = re.compile(r"(?<![!=<>])==\s*\.ok\b")
+BOX_GATE = re.compile(r"\bkind\s*(?<![!=<>])==\s*\.(?:box|suspendedBox)\b")
 
 
 # --------------------------------------------------------------------------
@@ -305,8 +306,17 @@ def composer_gating_violations(source):
     uses = calls(code, "HostedChatComposer")
     if not uses:
         return ["the chat view draws no HostedChatComposer: the scan is stale"]
-    return ["HostedChatComposer is drawn outside an `== .ok` branch" for use in uses
-            if not any(OK_GATE.search(h) for h in enclosing_headers(code, use))]
+    out = ["HostedChatComposer is drawn outside an `== .ok` branch" for use in uses
+           if not any(OK_GATE.search(h) or BOX_GATE.search(h) for h in enclosing_headers(code, use))]
+    # The box is drawn for `.box` and, with its Send off, for `.suspendedBox` (the quiet reconnect): both
+    # come only from the Kit's `QuietReconnect.footer(` of the device's own `canSend`, never from a
+    # test of a View-tier or refused state.
+    if any(BOX_GATE.search(h) for use in uses for h in enclosing_headers(code, use)):
+        if not re.search(r"let\s+availability\s*=\s*actions\.canSend\b", code):
+            out.append("the box's availability is not actions.canSend")
+        if not re.search(r"let\s+kind\s*=\s*QuietReconnect\.footer\(\s*availability:\s*availability\s*,", code):
+            out.append("the box is not picked by QuietReconnect.footer(availability:")
+    return out
 
 
 def notice_violations(source):
@@ -371,8 +381,8 @@ def composer_violations(source):
     button = button_around(code, sends[0])
     if not button:
         return ["actions.send( is not inside a Button"]
-    if not re.search(r"\.disabled\(\s*!sendEnabled\s*\)", button):
-        out.append("the Send button is not disabled by sendEnabled")
+    if not re.search(r"\.disabled\(\s*!sendEnabled\s*\|\|\s*suspended\s*\)", button):
+        out.append("the Send button is not disabled by sendEnabled or suspended")
     definition = re.search(r"let sendEnabled\s*=\s*ComposerRules\.sendEnabled\((.*?)\)\s*\n", code, re.S)
     if not definition:
         out.append("sendEnabled is not ComposerRules.sendEnabled(...)")
@@ -940,7 +950,7 @@ def box_place_violations(files):
                 out.append("HostedChatComposer( is drawn outside the footer property")
         if not re.search(r"\bHostedChatComposer\s*\(", view[prop.end():body_end]):
             out.append("the footer property does not draw the composer: the scan is stale")
-        uses = [m for m in re.finditer(r"\bfooter\b", view) if m.start() != prop.start() + len("var ")]
+        uses = [m for m in re.finditer(r"(?<!QuietReconnect\.)\bfooter\b", view) if m.start() != prop.start() + len("var ")]
         inset = re.compile(r"\.safeAreaInset\(\s*edge:\s*\.bottom\b[^)]*\)\s*\{\s*footer\s*\}")
         if len(uses) != 1 or not inset.search(view):
             out.append("`footer` is used other than once as .safeAreaInset(edge: .bottom, ...) { footer }")
@@ -1434,21 +1444,25 @@ class ConversationGestureBitesTests(unittest.TestCase):
 class ComposerGatingBitesTests(unittest.TestCase):
     def test_bites_when_the_composer_is_drawn_regardless_of_can_send(self):
         real = _read(CHAT_VIEW)
-        mutated = real.replace("if availability == .ok {", "if true {")
+        mutated = real.replace("if kind == .box {", "if true {")
         self.assertNotEqual(mutated, real)
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_moves_out_of_the_branch(self):
-        mutated = mutate(CHAT_VIEW, "        let availability = actions.canSend\n        if availability == .ok {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        }",
-                         "        let availability = actions.canSend\n        HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        if availability == .ok {\n        }")
+        mutated = mutate(CHAT_VIEW, "        if kind == .box {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        }",
+                         "        HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,\n                               onFocusChange: { composerFocused = $0 })\n        if kind == .box {\n        }")
         self.assertTrue(composer_gating_violations(mutated))
 
     def test_bites_when_the_composer_is_in_the_else_branch_or_the_test_is_inverted(self):
         real = _read(CHAT_VIEW)
-        self.assertTrue(composer_gating_violations(real.replace("if availability == .ok {", "if availability != .ok {")))
+        self.assertTrue(composer_gating_violations(real.replace("if kind == .box {", "if kind != .box {")))
+        # A box drawn for any state the Kit refuses (.watch, .noAct, .notAccepted, .focusClosed) bites.
+        for refused in (".watch", ".noAct", ".focusClosed", ".notAccepted(host: host)"):
+            self.assertTrue(composer_gating_violations(
+                real.replace("} else if kind == .suspendedBox {", "} else if availability == %s {" % refused)), refused)
         self.assertTrue(composer_gating_violations(
-            real.replace("availability == .ok {\n            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        } else if",
-                         "availability == .ok {\n        } else if availability == .watch { HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)\n        } else if")))
+            real.replace("let kind = QuietReconnect.footer(availability: availability,",
+                         "let kind = QuietReconnect.footer(availability: .ok,")))
 
     def test_bites_on_a_notice_that_loses_the_phase_or_the_serves_act_flag(self):
         real = _read(CHAT_VIEW)
@@ -1542,7 +1556,7 @@ class QuestionBitesTests(unittest.TestCase):
 class ComposerBitesTests(unittest.TestCase):
     def test_bites_on_a_send_that_is_never_disabled(self):
         real = _read(COMPOSER)
-        old = ".disabled(!sendEnabled)"
+        old = ".disabled(!sendEnabled || suspended)"
         self.assertIn(old, real)
         self.assertTrue(composer_violations(real.replace(old, "")))
         self.assertTrue(composer_violations(real.replace(old, ".disabled(false)")))

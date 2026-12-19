@@ -14,6 +14,7 @@ struct HostedChatView: View {
     let host: String
     let tag: String
     let label: String
+    var arrival: FocusArrival = .sessionsRow
 
     @EnvironmentObject private var store: DaemonStore
     @Environment(\.scenePhase) private var scenePhase
@@ -32,7 +33,7 @@ struct HostedChatView: View {
         Group {
             if let chat, let actions {
                 HostedChatContent(chat: chat, actions: actions, actStore: store.deviceActStore,
-                                  host: host, tag: tag, label: label, hostEgress: store.hostEgress[host],
+                                  host: host, tag: tag, label: label, arrival: arrival, hostEgress: store.hostEgress[host],
                                   hasPendingDecision: (store.hostedDecisions[host] ?? []).contains { $0.tag == tag })
                     // A new store (after a wipe or another window's chat) is a new view, so
                     // its scroll position and state start clean.
@@ -68,6 +69,7 @@ private struct HostedChatContent: View {
     let host: String
     let tag: String
     let label: String
+    let arrival: FocusArrival
     /// What the host last said it may do with content (nil: never heard from, treated as work).
     let hostEgress: HostEgress?
     let hasPendingDecision: Bool
@@ -97,6 +99,8 @@ private struct HostedChatContent: View {
     /// Cards this screen has already had as the current one: a card that comes back (a reconnect, a
     /// re-attach) is not new, so it earns no tick. Only ids; no request text.
     @State private var seenCardIds: Set<String> = []
+    /// Whether the message box has focus (an agent's show is held while he types).
+    @State private var composerFocused = false
     @State private var marker = ConversationScroll.LatestMarker()
     @EnvironmentObject private var store: DaemonStore
     /// Tells the store when this session's end is on screen (the new-content marker clears then).
@@ -122,15 +126,19 @@ private struct HostedChatContent: View {
         // paired machine's (a satellite's tag can equal a primary tag).
         FocusScreenFrame(
             label: label,
+            tag: tag,
+            arrival: arrival,
+            cardCurrent: currentCardId != nil,
+            questionOpen: hasOpenQuestion,
             layout: nil,
             region: FocusRegionState(),
             prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: isStaysOnHost),
             showActivitySheet: .constant(false),
             activityModel: ActivityStreamModel(),
             onSelect: { _, _ in },
-            header: { header },
+            header: { context in header(context) },
             paneSurface: { _ in EmptyView() },
-            chat: { shown in chatBody(shown) }
+            chat: { context in chatBody(context) }
         )
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -188,8 +196,9 @@ private struct HostedChatContent: View {
 
     /// The conversation with its box (or the one line why not) pinned under it, on Chat only. `shown`
     /// is the frame's `FocusChatShown`: false while a pane tab is in front.
-    private func chatBody(_ shown: Bool) -> some View {
-        Group {
+    private func chatBody(_ context: FocusChatContext) -> some View {
+        let shown = context.shown
+        return Group {
             if case .staysOnHost(let kept) = chat.phase {
                 staysCard(kept)
             } else if chat.phase == .loading && chat.turns.isEmpty {
@@ -199,12 +208,18 @@ private struct HostedChatContent: View {
                 // conversation). It runs no action: it only records that a finger is down (`dragging`). The
                 // policy scan allows exactly this and nothing else there. iOS 17 has no scroll-phase callback;
                 // a drag that starts on a button still counts, which errs toward "leave it alone".
-                conversation(chatShown: shown)
+                conversation(context: context)
                     .simultaneousGesture(DragGesture().updating($dragging) { _, state, _ in state = true })
             }
         }
         // The box (or the reason there is none) is pinned to the bottom and rides above the keyboard.
         .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        // An agent's show waits while he types or a card is current (the box reports its focus up).
+        .onChange(of: FocusHold.holding(composerFocused: composerFocused, cardCurrent: currentCardId != nil),
+                  initial: true) { _, holding in context.setHold(holding) }
+        .onChange(of: hasOpenQuestion) { _, open in
+            if open { context.noteArrival() }
+        }
         .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
                                                   coverUp: seenCoverUp || !shown,
                                                   contentLive: chat.phase == .live), initial: true) { _, inputs in
@@ -218,8 +233,13 @@ private struct HostedChatContent: View {
     @ViewBuilder
     private var footer: some View {
         let availability = actions.canSend
-        if availability == .ok {
-            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress)
+        let kind = QuietReconnect.footer(availability: availability, quiet: store.isReconnectingQuietly)
+        if kind == .box {
+            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress,
+                               onFocusChange: { composerFocused = $0 })
+        } else if kind == .suspendedBox {
+            HostedChatComposer(actions: actions, host: host, hostEgress: hostEgress, suspended: true,
+                               onFocusChange: { composerFocused = $0 })
         } else if let notice = ComposerNotice.text(for: availability, phase: chat.phase,
                                                    deviceName: actStore.deviceName, host: host,
                                                    actDisabledReason: actStore.actDisabledReason,
@@ -245,7 +265,7 @@ private struct HostedChatContent: View {
 
     // MARK: - Header
 
-    private var header: some View {
+    private func header(_ context: FocusChatContext) -> some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Text(host)
@@ -258,10 +278,7 @@ private struct HostedChatContent: View {
                                                             hasPendingDecision: hasPendingDecision,
                                                             waitingStallHost: waitingStall ? host : nil,
                                                             hasOpenQuestion: hasOpenQuestion) {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.updatesFrequently)
+                    statusLine(status, goToChat: context.goToChat)
                 }
                 Spacer(minLength: 0)
                 if showsStop {
@@ -273,7 +290,7 @@ private struct HostedChatContent: View {
                     Text(progress).font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if case .notCurrent(let reason) = chat.phase {
+            if case .notCurrent(let reason) = chat.phase, isNotCurrent {
                 banner(reason)
             }
         }
@@ -281,6 +298,25 @@ private struct HostedChatContent: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity)
         .background(.bar)
+    }
+
+    /// The status line. While it speaks of a prompt or a question waiting on him it is a 44 pt button
+    /// that shows Chat; the screen never changes tab by itself.
+    @ViewBuilder
+    private func statusLine(_ status: String, goToChat: @escaping () -> Void) -> some View {
+        let text = Text(status)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.updatesFrequently)
+        if FocusHeaderLink.goesToChat(waitingStall: waitingStall, questionOpen: hasOpenQuestion) {
+            Button(action: goToChat) {
+                text.frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows the chat")
+        } else {
+            text
+        }
     }
 
     private func banner(_ reason: HostedChatStore.NotCurrentReason) -> some View {
@@ -412,9 +448,12 @@ private struct HostedChatContent: View {
                                 stallCount: chat.stalls.count, messageCount: actions.messages.count)
     }
 
+    /// Dim and "Not current" lines: the phase is not current, except while the link comes back quietly
+    /// from no connection (criterion 26a).
     private var isNotCurrent: Bool {
-        if case .notCurrent = chat.phase { return true }
-        return false
+        guard case .notCurrent(let reason) = chat.phase else { return false }
+        return QuietReconnect.showsNotCurrent(notCurrent: true, reasonIsNoConnection: reason == .noConnection,
+                                              quiet: store.isReconnectingQuietly)
     }
 
     /// The one automatic scroll to the newest content: now, and once more on the next main-queue turn, after
@@ -465,8 +504,9 @@ private struct HostedChatContent: View {
         .padding(.bottom, 12)
     }
 
-    private func conversation(chatShown: Bool) -> some View {
-        ScrollViewReader { proxy in
+    private func conversation(context: FocusChatContext) -> some View {
+        let chatShown = context.shown
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text(HostedChatCopy.earlierOnHost(host))
@@ -549,6 +589,9 @@ private struct HostedChatContent: View {
             .onChange(of: currentCardId, initial: true) { _, id in
                 if let id { seenCardIds.insert(id) }
             }
+            .onChange(of: currentCardId) { old, new in
+                if let new, new != old { context.noteArrival() }
+            }
             .opacity(isNotCurrent ? 0.55 : 1)
             .onChange(of: chat.lastUpdated) { _, _ in
                 if atBottom { scrollToLatest(proxy) }
@@ -579,6 +622,7 @@ private struct HostedChatContent: View {
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
                     marker.contentArrived(atBottom: false)
                 }
+                if ConversationScroll.appended(from: old, to: new) { context.noteArrival() }
                 if atBottom { scrollToLatest(proxy) }
             }
         }

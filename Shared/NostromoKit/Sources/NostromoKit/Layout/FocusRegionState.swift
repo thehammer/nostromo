@@ -106,24 +106,38 @@ public struct FocusRegionState: Equatable {
     /// tab choice. `focusedPane`, when non-nil and present in `available`,
     /// always wins afterward, regardless of classification — a deliberate
     /// show takes focus within its own region unconditionally.
+    ///
+    /// `holding` (one focus screen, decision 16): while he types or a card is current an agent's show
+    /// does not move the frontmost pane. The pane the show would have brought forward is marked unread
+    /// in this region, exactly as a content push to a hidden tab is, and nothing else changes.
     public mutating func apply(
         change: LayoutChange,
         regionPath: String,
         treeActivePaneId: String?,
         focusedPane: String?,
-        available: [String]
+        available: [String],
+        holding: Bool = false
     ) {
+        var target: String?
         switch change {
         case .identical, .contentOnly:
             break
         case .activeTabOnly, .tabMembership, .splitTopology:
             if let treeActivePaneId, available.contains(treeActivePaneId) {
-                frontmostPane[regionPath] = treeActivePaneId
+                target = treeActivePaneId
             }
         }
         if let focusedPane, available.contains(focusedPane) {
-            frontmostPane[regionPath] = focusedPane
+            target = focusedPane
         }
+        guard let target else { return }
+        if holding {
+            if frontmostPane[regionPath] != target {
+                readState[regionPath, default: [:]][target] = .knownButNeverViewed
+            }
+            return
+        }
+        frontmostPane[regionPath] = target
     }
 
     /// The operator tapping a tab: `paneId` becomes frontmost for

@@ -41,7 +41,7 @@ struct FocusListView: View {
         }
         .appCover(hostedSelection != nil)
         .navigationDestination(item: $focusScreen) { selection in
-            FocusScreen(host: selection.host, tag: selection.tag, label: selection.label)
+            FocusScreen(host: selection.host, tag: selection.tag, label: selection.label, arrival: .sessionsRow)
         }
     }
 

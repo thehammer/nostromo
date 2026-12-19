@@ -73,6 +73,8 @@ struct FocusScreen: View {
     let host: String?
     let tag: String
     let label: String
+    /// How he got here: a Queue "Needs you" row puts Chat in front (decision 7).
+    var arrival: FocusArrival = .sessionsRow
 
     @EnvironmentObject private var store: DaemonStore
 
@@ -80,10 +82,35 @@ struct FocusScreen: View {
         if isBuiltInFocus(tag: tag, agentName: host == nil ? store.focuses[tag]?.agentName ?? "" : "") {
             EmptyView()
         } else if let host {
-            HostedChatView(host: host, tag: tag, label: label)
+            HostedChatView(host: host, tag: tag, label: label, arrival: arrival)
         } else {
-            DynamicFocusView(tag: tag, label: label)
+            DynamicFocusView(tag: tag, label: label, arrival: arrival)
         }
+    }
+}
+
+// MARK: - What the frame hands Chat
+
+/// What the frame tells the Chat container and the header: whether Chat is the tab he sees, and the
+/// three things Chat may ask of the frame. None of them selects a tab by itself except `goToChat`,
+/// which is only ever called from a button he taps.
+struct FocusChatContext {
+    let shown: Bool
+    /// Something arrived on Chat (a reply, a question, a card): dots Chat's tab while it is hidden.
+    let noteArrival: () -> Void
+    /// Shows Chat (the header's status line).
+    let goToChat: () -> Void
+    /// Whether an agent's show may move the frontmost tab now (the box has focus or a card is current).
+    let setHold: (Bool) -> Void
+}
+
+private struct FocusChatShownKey: EnvironmentKey { static let defaultValue = true }
+
+extension EnvironmentValues {
+    /// Whether Chat is the tab he sees (the frame sets it on the Chat container).
+    var focusChatShown: Bool {
+        get { self[FocusChatShownKey.self] }
+        set { self[FocusChatShownKey.self] = newValue }
     }
 }
 
@@ -94,6 +121,13 @@ struct FocusScreen: View {
 /// This is the ONE file that reads the size class. The title is the focus's label on every tab.
 struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
     let label: String
+    /// The focus's tag, for the tab selection, the show hold and the open-tab rule (paired screen only).
+    let tag: String
+    let arrival: FocusArrival
+    /// A card this phone may answer is current / a question is open (the routed screen's; the paired
+    /// machine's focuses have neither in slice 1).
+    let cardCurrent: Bool
+    let questionOpen: Bool
     /// `nil`: no panes (every routed focus passes nil: it never reads the paired machine's layouts).
     let layout: FocusLayoutModel?
     let region: FocusRegionState
@@ -104,11 +138,14 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
     @Binding var showActivitySheet: Bool
     let activityModel: ActivityStreamModel
     let onSelect: (_ regionPath: String, _ paneId: String) -> Void
-    @ViewBuilder let header: () -> Header
+    @ViewBuilder let header: (FocusChatContext) -> Header
     @ViewBuilder let paneSurface: (String) -> PaneSurface
-    @ViewBuilder let chat: (_ chatShown: Bool) -> Chat
+    @ViewBuilder let chat: (FocusChatContext) -> Chat
 
     @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject private var store: DaemonStore
+    /// Chat's dot: something arrived on Chat while another tab was in front.
+    @State private var chatDot = ChatTabDot()
 
     /// THE width read — the only one in the app (D1). Read here, mapped once through `WidthClass`,
     /// and passed downward as a value; never re-read further down the tree.
@@ -125,12 +162,27 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
     var body: some View {
         let plan = layout.map { layoutPlan(tree: $0.tree, width: width, content: $0.paneContent) }
         let chatShown = FocusChatShown.isShown(plan: plan, region: region)
+        let context = FocusChatContext(
+            shown: chatShown,
+            noteArrival: { chatDot.arrived(chatShown: chatShown) },
+            goToChat: { goToChat(plan: plan) },
+            setHold: { holding in
+                // Only the paired machine's focuses have a layout; a routed focus's hold is never
+                // written into the primary's tag space.
+                if layout != nil { store.setFocusHold(tag: tag, holding: holding) }
+            })
         VStack(spacing: 0) {
-            header()
+            header(context)
             if let prLine { PRLabelBar(text: prLine) }
-            content(plan: plan, chatShown: chatShown)
+            content(plan: plan, context: context)
         }
         .navigationTitle(label)
+        .onChange(of: chatShown, initial: true) { _, shown in
+            if shown { chatDot.chatShown() }
+        }
+        // The open-tab rule: once per appearance (decision 7).
+        .task(id: tag) { applyOpenTab(plan: plan, chatShown: chatShown) }
+        .onDisappear { if layout != nil { store.setFocusHold(tag: tag, holding: false) } }
         .navigationBarTitleDisplayMode(.inline)
         // Presented from the frame — ABOVE the region hierarchy a width-class change tears down — so
         // an open activity surface survives a rotation or a multitasking resize (W4 D5, W6 D5).
@@ -144,15 +196,40 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
         .overlay { if scenePhase != .active { FocusSnapshotCover() } }
     }
 
+    /// The status line's way back to Chat. One of only three places the frame selects a tab (the
+    /// strip's `onSelect`, this, and the open-tab rule); an arrival never does.
+    private func goToChat(plan: LayoutPlan?) {
+        for selection in FocusChatShown.selections(plan: plan) {
+            store.selectPane(tag: tag, regionPath: selection.regionPath, paneId: selection.paneId)
+        }
+    }
+
+    /// The tab in front when the screen opens. The paired machine's screen only: a routed focus has
+    /// no layout and always shows Chat.
+    private func applyOpenTab(plan: LayoutPlan?, chatShown: Bool) {
+        guard let layout, let plan else { return }
+        let before = store.focusScreenOpened(tag: tag)
+        let available = layout.tree.paneIds
+        let current = region.frontmostPane(for: Self.regionPath, available: available, fallback: "repl")
+        let front = FocusOpenTab.initial(cardCurrent: cardCurrent, questionOpen: questionOpen,
+                                         arrival: arrival, openedBefore: before,
+                                         lastFront: current, available: available)
+        if front == "repl" {
+            if !chatShown { goToChat(plan: plan) }
+        } else if case .singleRegion = plan, front != current {
+            store.selectPane(tag: tag, regionPath: Self.regionPath, paneId: front)
+        }
+    }
+
     @ViewBuilder
-    private func content(plan: LayoutPlan?, chatShown: Bool) -> some View {
+    private func content(plan: LayoutPlan?, context: FocusChatContext) -> some View {
         if let layout, let plan {
             switch plan {
             case .singleRegion(let entries):
                 if entries.count <= 1 {
-                    chat(chatShown)
+                    chatSurface(context)
                 } else {
-                    tabbed(entries: entries, layout: layout, chatShown: chatShown)
+                    tabbed(entries: entries, layout: layout, context: context)
                 }
             case .regions(let node):
                 RegionContainerView(
@@ -161,20 +238,26 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
                     contentVersion: layout.paneContentVersion,
                     reason:         { paneId in layout.paneAddress[paneId]?.reason },
                     onSelect:       onSelect,
-                    surface:        { paneId in regionSurface(paneId, chatShown: chatShown) }
+                    surface:        { paneId in regionSurface(paneId, context: context) }
                 )
             }
         } else {
-            chat(chatShown)
+            chatSurface(context)
         }
+    }
+
+    /// The Chat container, told whether Chat is shown (the composer drops its focus when it is not).
+    private func chatSurface(_ context: FocusChatContext) -> some View {
+        chat(context).environment(\.focusChatShown, context.shown)
     }
 
     /// One region's surface: Chat's container for `"repl"` (hidden from VoiceOver and touch while it is
     /// not the region's frontmost), the pane's own surface otherwise.
     @ViewBuilder
-    private func regionSurface(_ paneId: String, chatShown: Bool) -> some View {
+    private func regionSurface(_ paneId: String, context: FocusChatContext) -> some View {
+        let chatShown = context.shown
         if paneId == "repl" {
-            chat(chatShown)
+            chatSurface(context)
                 .accessibilityHidden(!chatShown)
                 .allowsHitTesting(chatShown)
         } else {
@@ -184,7 +267,8 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
 
     /// The tab strip plus its resident, visibility-toggled content: the Chat container and each
     /// pane's surface, all kept alive so scroll position and view-local state survive a tab switch.
-    private func tabbed(entries: [TabPlanEntry], layout: FocusLayoutModel, chatShown: Bool) -> some View {
+    private func tabbed(entries: [TabPlanEntry], layout: FocusLayoutModel, context: FocusChatContext) -> some View {
+        let chatShown = context.shown
         let frontmost = region.frontmostPane(for: Self.regionPath, available: entries.map(\.paneId),
                                              fallback: "repl")
         return VStack(spacing: 0) {
@@ -193,7 +277,8 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
                 frontmostPaneId: frontmost,
                 reason: layout.paneAddress[frontmost]?.reason,
                 isUnread: { paneId in
-                    region.isUnread(paneId: paneId, regionPath: Self.regionPath,
+                    if paneId == "repl" { return chatDot.shows }
+                    return region.isUnread(paneId: paneId, regionPath: Self.regionPath,
                                     contentVersion: layout.paneContentVersion[paneId] ?? 0)
                 },
                 onSelect: { paneId in onSelect(Self.regionPath, paneId) }
@@ -201,7 +286,7 @@ struct FocusScreenFrame<Header: View, PaneSurface: View, Chat: View>: View {
             ZStack {
                 ForEach(entries, id: \.paneId) { entry in
                     if entry.paneId == "repl" {
-                        chat(chatShown)
+                        chatSurface(context)
                             .opacity(chatShown ? 1 : 0)
                             .allowsHitTesting(chatShown)
                             .accessibilityHidden(!chatShown)
@@ -238,6 +323,7 @@ private struct FocusSnapshotCover: View {
 struct DynamicFocusView: View {
     let tag:   String
     let label: String
+    var arrival: FocusArrival = .sessionsRow
 
     @EnvironmentObject var store: DaemonStore
     @Environment(\.scenePhase) private var scenePhase
@@ -257,6 +343,10 @@ struct DynamicFocusView: View {
         ObservesHeld(transcript: store.transcriptStore(for: tag)) { held in
         FocusScreenFrame(
             label: label,
+            tag: tag,
+            arrival: arrival,
+            cardCurrent: false,
+            questionOpen: false,
             layout: layout,
             region: region,
             prLine: FocusPRLine.text(repo: pr?.repo, number: pr?.prNumber, held: held),
@@ -265,13 +355,13 @@ struct DynamicFocusView: View {
             onSelect: { regionPath, paneId in
                 store.selectPane(tag: tag, regionPath: regionPath, paneId: paneId)
             },
-            header: { PairedFocusHeader(transcript: store.transcriptStore(for: tag)) },
+            header: { _ in PairedFocusHeader(transcript: store.transcriptStore(for: tag)) },
             paneSurface: { paneId in paneContentView(for: paneId, layout: layout) },
-            chat: { chatShown in
-                transcriptView
+            chat: { context in
+                transcriptView(onArrival: context.noteArrival)
                     .onChange(of: SessionSeenReporter.Inputs(sceneActive: scenePhase == .active,
                                                               coverUp: appCoverUp || showActivitySheet,
-                                                              contentLive: store.connected && chatShown),
+                                                              contentLive: store.connected && context.shown),
                               initial: true) { _, inputs in
                         seen.follow(store.sessionActivity, key: SessionKey(host: "", tag: tag))
                         seen.inputs = inputs
@@ -333,7 +423,7 @@ struct DynamicFocusView: View {
 
     // MARK: - Sub-views
 
-    private var transcriptView: some View {
+    private func transcriptView(onArrival: @escaping () -> Void) -> some View {
         TranscriptView(
             tag:         tag,
             agentName:   agentName,
@@ -345,7 +435,8 @@ struct DynamicFocusView: View {
             restoreScroll: { range in
                 store.scrollRestore(tag: tag, paneId: "repl", visibleRange: range)
             },
-            onEndVisible: { seen.endOnScreen = $0 }
+            onEndVisible: { seen.endOnScreen = $0 },
+            onArrival: onArrival
         )
     }
 }
@@ -365,6 +456,12 @@ private struct PairedFocusHeader: View {
     @ObservedObject var transcript: TranscriptStore
     @EnvironmentObject private var store: DaemonStore
 
+    /// The "Not current" lines: not while the link is coming back quietly (criterion 26a).
+    private var notCurrent: Bool {
+        QuietReconnect.showsNotCurrent(notCurrent: !store.connected, reasonIsNoConnection: true,
+                                       quiet: store.isReconnectingQuietly)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
@@ -373,7 +470,7 @@ private struct PairedFocusHeader: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.secondary.opacity(0.18)))
-                if transcript.held == nil, store.connected,
+                if transcript.held == nil, !notCurrent,
                    let status = HostedChatStatus.statusText(state: transcript.state, turns: transcript.turns,
                                                             hasPendingDecision: false) {
                     Text(status)
@@ -383,7 +480,7 @@ private struct PairedFocusHeader: View {
                 }
                 Spacer(minLength: 0)
             }
-            if !store.connected {
+            if notCurrent {
                 VStack(alignment: .leading, spacing: 2) {
                     if let updated = store.lastKnownAt {
                         Text(HostedChatCopy.notCurrent(lastUpdated: updated)).font(.caption.weight(.semibold))

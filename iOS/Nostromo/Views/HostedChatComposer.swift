@@ -13,6 +13,7 @@
 
 import SwiftUI
 import NostromoKit
+import GameController
 
 struct HostedChatComposer: View {
     @ObservedObject var actions: HostedChatActions
@@ -20,7 +21,15 @@ struct HostedChatComposer: View {
     /// What the host last said it may do with content: pictures are offered only on a personal one.
     let hostEgress: HostEgress?
 
+    /// A quiet reconnect (criterion 26a): the box keeps its draft and stays editable, Send and attach
+    /// are off and the caption says "Reconnecting…". The Kit refuses a send anyway; this only draws it.
+    var suspended: Bool = false
+    /// Reports the box's focus up, so the frame can hold an agent's show while he types.
+    var onFocusChange: (Bool) -> Void = { _ in }
+
     @FocusState private var focused: Bool
+    /// Whether Chat is the tab he sees (set by the frame on the Chat container).
+    @Environment(\.focusChatShown) private var chatShown
     /// What the phone says about a picture it could not take, until the next one is.
     @State private var attachNotice: String?
 
@@ -37,6 +46,7 @@ struct HostedChatComposer: View {
             ComposerImageTray(actions: actions)
             HStack(alignment: .bottom, spacing: 8) {
                 ComposerAttachButton(actions: actions, hostEgress: hostEgress, notice: $attachNotice)
+                    .disabled(suspended)
                 TextField("Message", text: $actions.draft, axis: .vertical)
                     .lineLimit(1...6)
                     .textFieldStyle(.roundedBorder)
@@ -50,10 +60,12 @@ struct HostedChatComposer: View {
                 }
                 // ⌘Return belongs to this box: another field in the window must not trigger it.
                 .keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: .command) : nil)
-                .disabled(!sendEnabled)
+                .disabled(!sendEnabled || suspended)
             }
             HStack {
-                if let note = ComposerRules.note(for: outgoing, host: host) {
+                if suspended {
+                    Text(HostedChatCopy.reconnecting).foregroundStyle(.secondary)
+                } else if let note = ComposerRules.note(for: outgoing, host: host) {
                     Text(note).foregroundStyle(.red)
                 } else if let attachNotice {
                     Text(attachNotice).foregroundStyle(.red)
@@ -69,8 +81,23 @@ struct HostedChatComposer: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity)
         .background(.bar)
+        .onChange(of: focused) { _, isFocused in onFocusChange(isFocused) }
+        // Leaving Chat puts the keyboard away and returning does not raise it (criterion 15); with a
+        // hardware keyboard attached, showing Chat focuses the box: no on-screen keyboard appears (19).
+        .onChange(of: chatShown) { _, shown in
+            if !shown {
+                focused = false
+            } else if HardwareKeyboard.isAttached {
+                focused = true
+            }
+        }
         .onChange(of: attachNotice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice).post() }
         }
     }
+}
+
+/// Whether a hardware keyboard is attached (an iPad with a keyboard). The one place this is read.
+private enum HardwareKeyboard {
+    static var isAttached: Bool { GCKeyboard.coalesced != nil }
 }
