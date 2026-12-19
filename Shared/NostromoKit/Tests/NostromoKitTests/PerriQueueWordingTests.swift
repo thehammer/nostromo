@@ -33,6 +33,38 @@ final class PerriQueueWordingTests: XCTestCase {
             "2 need you · 3 bumps ready · 5 waiting on author · 5 held · 1 checks failing")
     }
 
+    func test_headerLineAndSpokenHeaderMentionApprovedWithRepliesOnlyAboveZero() {
+        XCTAssertEqual(
+            PerriQueueWording.headerLine(QueueCounts(needsYou: 1, awaitingAuthor: 2, approvedReplies: 1, held: 3)),
+            "1 needs you · 2 waiting on author · 1 approved with replies · 3 held")
+        XCTAssertEqual(
+            PerriQueueWording.headerLine(QueueCounts(approvedReplies: 4)), "0 need you · 4 approved with replies")
+        XCTAssertFalse(PerriQueueWording.headerLine(QueueCounts(needsYou: 1)).contains("approved"))
+        XCTAssertEqual(
+            PerriQueueWording.headerSpoken(QueueCounts(needsYou: 1, awaitingAuthor: 2, approvedReplies: 2), revision: 1),
+            "1 pull request needs you, 2 waiting on the author and 2 approved with replies since.")
+        XCTAssertFalse(PerriQueueWording.headerSpoken(QueueCounts(needsYou: 1), revision: 1).contains("approved"))
+    }
+
+    func test_anApprovedRepliesRowSaysItWasApprovedAtThisCommitAndWhatBringsItBack() {
+        let want = "Approved at this commit · comes back on a new commit, a mention or a new review request"
+        let noHidden = row(group: .approvedReplies, chip: .authorReplied)
+        XCTAssertNil(noHidden.setBy)
+        XCTAssertEqual(PerriQueueWording.hiddenLine(noHidden, now: now, zone: zone), want)
+        var byRule = noHidden
+        byRule.setBy = PerriSetBy(kind: .rule)
+        byRule.setAt = ago(3_600)
+        XCTAssertEqual(PerriQueueWording.hiddenLine(byRule, now: now, zone: zone), want)
+    }
+
+    func test_anApprovedRepliesChipStaysAuthorRepliedWithTheAlsoReviewedSuffix() {
+        XCTAssertEqual(
+            PerriQueueWording.chip(row(group: .approvedReplies, chip: .authorReplied), now: now), "Author replied")
+        XCTAssertEqual(
+            PerriQueueWording.chip(row(group: .approvedReplies, chip: .authorReplied, alsoReviewed: .reviewed), now: now),
+            "Author replied + also reviewed by someone else")
+    }
+
     func test_headerLineLeavesOutZeroGroupsButAlwaysShowsNeedsYou() {
         XCTAssertEqual(PerriQueueWording.headerLine(QueueCounts()), "0 need you")
         XCTAssertEqual(PerriQueueWording.headerLine(QueueCounts(held: 2)), "0 need you · 2 held")
@@ -83,6 +115,7 @@ final class PerriQueueWordingTests: XCTestCase {
             .needsYou: "Needs you",
             .bumpsReady: "Bumps ready to approve together",
             .awaitingAuthor: "Waiting on author",
+            .approvedReplies: "Approved, replies",
             .held: "Held",
             .deferred: "Deferred / ignored",
             .ignored: "Deferred / ignored",

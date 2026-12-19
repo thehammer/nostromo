@@ -12,10 +12,10 @@ import Foundation
 
 /// One block of the list, in the order it is drawn. Deferred and ignored share one block.
 public enum PerriQueueSection: String, CaseIterable, Equatable {
-    case needsYou, bumpsReady, awaitingAuthor, held, parked, checks
+    case needsYou, bumpsReady, awaitingAuthor, approvedReplies, held, parked, checks
 
     /// The sections in the order they are drawn.
-    public static let order: [PerriQueueSection] = [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks]
+    public static let order: [PerriQueueSection] = [.needsYou, .bumpsReady, .awaitingAuthor, .approvedReplies, .held, .parked, .checks]
 
     /// The section a row goes in. A row with no group (an older daemon) or one this build does not
     /// know needs the operator: it is shown, never put in a collapsed block. The daemon does the same.
@@ -23,6 +23,7 @@ public enum PerriQueueSection: String, CaseIterable, Equatable {
         switch group {
         case .bumpsReady?:                return .bumpsReady
         case .awaitingAuthor?:            return .awaitingAuthor
+        case .approvedReplies?:           return .approvedReplies
         case .held?:                      return .held
         case .deferred?, .ignored?:       return .parked
         case .ciNotReady?:                return .checks
@@ -43,6 +44,7 @@ public enum PerriQueueSection: String, CaseIterable, Equatable {
         case .needsYou:       return PerriQueueWording.groupTitle(.needsYou)
         case .bumpsReady:     return PerriQueueWording.groupTitle(.bumpsReady)
         case .awaitingAuthor: return PerriQueueWording.groupTitle(.awaitingAuthor)
+        case .approvedReplies: return PerriQueueWording.groupTitle(.approvedReplies)
         case .held:           return PerriQueueWording.groupTitle(.held)
         case .parked:         return PerriQueueWording.groupTitle(.deferred)
         case .checks:         return PerriQueueWording.groupTitle(.ciNotReady)
@@ -53,7 +55,7 @@ public enum PerriQueueSection: String, CaseIterable, Equatable {
     public var isCollapsible: Bool { self != .needsYou }
 
     /// A row in this block is one the operator can still act on with Defer, Ignore or Hold.
-    public var allowsParking: Bool { self == .needsYou || self == .bumpsReady }
+    public var allowsParking: Bool { self == .needsYou || self == .bumpsReady || self == .approvedReplies }
 
     /// A row in this block has a state the operator can lift ("Show in Needs you").
     public var allowsShowInNeedsYou: Bool { self == .awaitingAuthor || self == .held || self == .parked }
@@ -304,7 +306,7 @@ extension QueueCounts {
     public static func of(_ items: [PrQueueItem]) -> QueueCounts {
         func n(_ g: QueueGroup) -> Int { items.filter { PerriQueueSection.group(of: $0.group) == g }.count }
         return QueueCounts(needsYou: n(.needsYou), bumpsReady: n(.bumpsReady), awaitingAuthor: n(.awaitingAuthor),
-                           held: n(.held), deferred: n(.deferred), ignored: n(.ignored), ciNotReady: n(.ciNotReady))
+                           approvedReplies: n(.approvedReplies), held: n(.held), deferred: n(.deferred), ignored: n(.ignored), ciNotReady: n(.ciNotReady))
     }
 }
 

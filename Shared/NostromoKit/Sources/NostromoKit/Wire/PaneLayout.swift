@@ -68,7 +68,7 @@ public struct PrListItemModel: Decodable, Identifiable, Equatable {
     public let group:       QueueGroup?
     /// The one reason chip.
     public let chip:        QueueReason?
-    /// A hidden row's group word (`awaiting_author`, `held`, `deferred`, `ignored`, `ci_not_ready`).
+    /// A hidden row's group word (`awaiting_author`, `approved_replies`, `held`, `deferred`, `ignored`, `ci_not_ready`).
     public let reasonCode:  QueueGroup?
     /// A hidden row's manual state (`deferred`, `ignored`, `held`, `shown_by_hand`); absent on a row no one
     /// parked by hand and from a daemon that does not say.

@@ -193,7 +193,7 @@ final class PerriQueueModelTests: XCTestCase {
 
     func test_everyGroupGoesInItsBlockAndDeferredAndIgnoredShareOne() {
         let expected: [(QueueGroup?, PerriQueueSection)] = [
-            (.needsYou, .needsYou), (.bumpsReady, .bumpsReady), (.awaitingAuthor, .awaitingAuthor), (.held, .held),
+            (.needsYou, .needsYou), (.bumpsReady, .bumpsReady), (.awaitingAuthor, .awaitingAuthor), (.approvedReplies, .approvedReplies), (.held, .held),
             (.deferred, .parked), (.ignored, .parked), (.ciNotReady, .checks),
             (.unknown, .needsYou), (nil, .needsYou),
         ]
@@ -211,7 +211,7 @@ final class PerriQueueModelTests: XCTestCase {
     }
 
     func test_theBlocksAreDrawnInTheFixedOrder() {
-        XCTAssertEqual(PerriQueueSection.order, [.needsYou, .bumpsReady, .awaitingAuthor, .held, .parked, .checks])
+        XCTAssertEqual(PerriQueueSection.order, [.needsYou, .bumpsReady, .awaitingAuthor, .approvedReplies, .held, .parked, .checks])
         XCTAssertEqual(Set(PerriQueueSection.order), Set(PerriQueueSection.allCases), "no block is left out of the order")
     }
 
@@ -225,6 +225,7 @@ final class PerriQueueModelTests: XCTestCase {
         XCTAssertEqual(PerriQueueSection.needsYou.title, "Needs you")
         XCTAssertEqual(PerriQueueSection.bumpsReady.title, "Bumps ready to approve together")
         XCTAssertEqual(PerriQueueSection.awaitingAuthor.title, "Waiting on author")
+        XCTAssertEqual(PerriQueueSection.approvedReplies.title, "Approved, replies")
         XCTAssertEqual(PerriQueueSection.held.title, "Held")
         XCTAssertEqual(PerriQueueSection.parked.title, "Deferred / ignored")
         XCTAssertEqual(PerriQueueSection.checks.title, "Checks failing or pending")
@@ -234,6 +235,8 @@ final class PerriQueueModelTests: XCTestCase {
     func test_aBlocksSpokenHeaderSaysItsCountAndWhetherItIsOpen() {
         XCTAssertEqual(PerriQueueSection.awaitingAuthor.spokenHeader(count: 5, open: false),
                        "Waiting on author, 5 pull requests, collapsed")
+        XCTAssertEqual(PerriQueueSection.approvedReplies.spokenHeader(count: 2, open: false),
+                       "Approved, replies, 2 pull requests, collapsed")
         XCTAssertEqual(PerriQueueSection.held.spokenHeader(count: 1, open: true), "Held, 1 pull request, expanded")
         XCTAssertEqual(PerriQueueSection.checks.spokenHeader(count: 0, open: false),
                        "Checks failing or pending, 0 pull requests, collapsed")
@@ -250,6 +253,19 @@ final class PerriQueueModelTests: XCTestCase {
                                [.deferPR, .ignore, .hold, .history])
             }
         }
+    }
+
+    func test_anApprovedRepliesRowOffersDeferIgnoreHoldAndHistoryButNeverShowInNeedsYou() {
+        for store in [PerriQueueStore.home, .replica] {
+            XCTAssertEqual(PerriQueueActionPolicy.writes(in: .approvedReplies, store: store), [.deferPR, .ignore, .hold])
+            XCTAssertEqual(PerriQueueActionPolicy.actions(in: .approvedReplies, store: store),
+                           [.deferPR, .ignore, .hold, .history])
+        }
+        XCTAssertEqual(PerriQueueActionPolicy.writes(in: .approvedReplies, store: .off), [])
+        XCTAssertEqual(PerriQueueActionPolicy.actions(in: .approvedReplies, store: .off), [.history])
+        XCTAssertFalse(PerriQueueSection.approvedReplies.allowsShowInNeedsYou)
+        XCTAssertTrue(PerriQueueSection.approvedReplies.isHidden)
+        XCTAssertTrue(PerriQueueSection.approvedReplies.isCollapsible)
     }
 
     func test_awaitingHeldAndParkedRowsOfferShowInNeedsYou() {

@@ -18,6 +18,7 @@ public enum QueueGroup: String, Codable, Equatable, CaseIterable {
     case needsYou        = "needs_you"
     case bumpsReady      = "bumps_ready"
     case awaitingAuthor  = "awaiting_author"
+    case approvedReplies = "approved_replies"
     case held
     case deferred
     case ignored
@@ -303,18 +304,20 @@ public struct QueueCounts: Decodable, Equatable {
     public let needsYou: Int
     public let bumpsReady: Int
     public let awaitingAuthor: Int
+    public let approvedReplies: Int
     public let held: Int
     public let deferred: Int
     public let ignored: Int
     public let ciNotReady: Int
 
     public init(
-        needsYou: Int = 0, bumpsReady: Int = 0, awaitingAuthor: Int = 0, held: Int = 0,
+        needsYou: Int = 0, bumpsReady: Int = 0, awaitingAuthor: Int = 0, approvedReplies: Int = 0, held: Int = 0,
         deferred: Int = 0, ignored: Int = 0, ciNotReady: Int = 0
     ) {
         self.needsYou = needsYou
         self.bumpsReady = bumpsReady
         self.awaitingAuthor = awaitingAuthor
+        self.approvedReplies = approvedReplies
         self.held = held
         self.deferred = deferred
         self.ignored = ignored
@@ -326,6 +329,7 @@ public struct QueueCounts: Decodable, Equatable {
         case needsYou       = "needs_you"
         case bumpsReady     = "bumps_ready"
         case awaitingAuthor = "awaiting_author"
+        case approvedReplies = "approved_replies"
         case ciNotReady     = "ci_not_ready"
     }
 
@@ -334,6 +338,7 @@ public struct QueueCounts: Decodable, Equatable {
         needsYou       = (try? c.decode(Int.self, forKey: .needsYou)) ?? 0
         bumpsReady     = (try? c.decode(Int.self, forKey: .bumpsReady)) ?? 0
         awaitingAuthor = (try? c.decode(Int.self, forKey: .awaitingAuthor)) ?? 0
+        approvedReplies = (try? c.decode(Int.self, forKey: .approvedReplies)) ?? 0
         held           = (try? c.decode(Int.self, forKey: .held)) ?? 0
         deferred       = (try? c.decode(Int.self, forKey: .deferred)) ?? 0
         ignored        = (try? c.decode(Int.self, forKey: .ignored)) ?? 0
