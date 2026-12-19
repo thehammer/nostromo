@@ -96,6 +96,7 @@ fn daemon_over(dir: &Path, registry: PaneRegistry) -> Daemon {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: PaneWritePolicy::default(),
+        visuals: Default::default(),
     };
     Daemon {
         state: McpSharedState::for_daemon(backend),

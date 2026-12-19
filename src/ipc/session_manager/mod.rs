@@ -1030,6 +1030,13 @@ impl SessionManager {
         Some(turns)
     }
 
+    /// How many prompts `tag`'s transcript has ingested (`None`: no such
+    /// session). The counted turn a picture offer belongs to.
+    pub fn transcript_prompt_count(&self, tag: &str) -> Option<u64> {
+        let session = self.sessions.get(tag)?;
+        Some(lock_recover(&session.shared.transcript).prompt_count())
+    }
+
     /// The texts of the messages a person typed on the Mac that wait in
     /// `tag`'s queue (not yet a turn in the transcript).
     pub fn queued_typed_texts(&self, tag: &str) -> Vec<String> {

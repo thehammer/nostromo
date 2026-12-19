@@ -248,6 +248,7 @@ impl Primary {
             tracker: Default::default(),
             terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         });
         Primary {
             rig,

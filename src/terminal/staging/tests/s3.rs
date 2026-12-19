@@ -245,6 +245,7 @@ fn mcp_state(w: &World, asker: &Asker) -> McpSharedState {
         tracker: Default::default(),
         terminals: w.api.clone(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     })
 }
 

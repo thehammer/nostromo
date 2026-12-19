@@ -885,6 +885,7 @@ mod tests {
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         };
         (McpSharedState::for_daemon(backend), broadcast_tx)
     }
@@ -1307,6 +1308,7 @@ mod tests {
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         };
         let state = McpSharedState::for_daemon(backend);
 
@@ -2156,6 +2158,7 @@ mod tests {
             tracker: Default::default(),
             terminals: crate::terminal::TerminalAgentApi::in_memory(),
             pane_policy: Default::default(),
+            visuals: Default::default(),
         };
         let state = McpSharedState::for_daemon(backend);
 

@@ -47,6 +47,7 @@ fn make_daemon_state() -> Harness {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     Harness {
         state: McpSharedState::for_daemon(backend),

@@ -344,6 +344,7 @@ fn setup_for(name: &str, url: String, token_path: PathBuf, egress: Egress) -> Sa
     SatelliteSetup {
         host: name.to_string(),
         uplink: UplinkConfig {
+            share_pictures: true,
             url,
             token_path,
             egress,

@@ -138,6 +138,7 @@ fn make_daemon_state_with(tracker: Arc<nostromo::tracker::TrackerRegistry>) -> H
         tracker,
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     Harness {
         state: McpSharedState::for_daemon(backend),

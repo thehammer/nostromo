@@ -65,6 +65,7 @@ fn fixture(delays: &[Duration]) -> Fixture {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     });
     state.bridge_heal_delays = Arc::from(delays);
     let log = dir.path().join("control.log");

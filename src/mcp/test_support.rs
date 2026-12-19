@@ -62,6 +62,7 @@ pub(crate) fn daemon_test_state_with_tickets(tickets: TicketRegistryState) -> Da
         tracker: Default::default(),
         terminals: crate::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     let state = McpSharedState::for_daemon(backend);
 

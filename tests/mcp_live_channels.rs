@@ -77,6 +77,7 @@ async fn harness_with_feed(feed: JobsFeed) -> Harness {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     };
     let (queue_tx, queue_rx) = watch::channel(None);
     let (_pr_tx, pr_rx) = watch::channel(nostromo::data::perri_pr::no_prs());

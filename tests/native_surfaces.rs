@@ -100,6 +100,7 @@ fn spawn_in(tmp: TempDir, store: Option<serde_json::Value>) -> Daemon {
         tracker: Default::default(),
         terminals: nostromo::terminal::TerminalAgentApi::in_memory(),
         pane_policy: Default::default(),
+        visuals: Default::default(),
     });
     Daemon {
         socket_path,

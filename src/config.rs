@@ -204,6 +204,11 @@ pub struct UplinkConfig {
     /// Default true. False refuses every attach with `stays_on_host`.
     #[serde(default = "default_true")]
     pub share_transcripts: bool,
+    /// Answer `visual_show` and accept `nostromo.show_picture` on this Mac.
+    /// Default true on a personal Mac (operator decision V4, working default).
+    /// Charts are not affected.
+    #[serde(default = "default_true")]
+    pub share_pictures: bool,
     /// The primary's key pin (`sha256/<43 base64url>`), from `nostromo tls
     /// show` on the primary via `nostromo uplink secure` or `uplink pair
     /// --pin`. With a pin the uplink is `wss://` only (see
@@ -284,6 +289,7 @@ impl Default for UplinkConfig {
             // A local narrowing: `full` narrows nothing.
             device_admin: crate::ipc::devices::SatelliteAdmin::Full,
             share_transcripts: true,
+            share_pictures: true,
             pin: None,
         }
     }
@@ -2106,6 +2112,28 @@ sendai = "personal"
                 resolved.iter().map(|o| o.to_ascii_lowercase()).collect();
             assert_eq!(lower.len(), resolved.len(), "no repeats: {resolved:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod share_pictures_tests {
+    use super::*;
+
+    fn uplink(toml: &str) -> UplinkConfig {
+        toml::from_str::<Config>(toml).unwrap().uplink.unwrap()
+    }
+
+    #[test]
+    fn an_absent_share_pictures_key_means_on() {
+        let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\n");
+        assert!(up.share_pictures);
+        assert!(UplinkConfig::default().share_pictures);
+    }
+
+    #[test]
+    fn share_pictures_false_parses() {
+        let up = uplink("[uplink]\nurl = \"ws://primary:47101\"\nshare_pictures = false\n");
+        assert!(!up.share_pictures);
     }
 }
 

@@ -31,6 +31,7 @@ pub mod remote_shell;
 pub mod render_state;
 pub mod set_pane;
 pub mod show;
+pub mod show_picture;
 pub mod teri;
 pub mod terminal;
 pub mod terminal_follow;
@@ -832,6 +833,8 @@ pub fn tool_descriptors() -> Vec<Value> {
         }),
         // ── the curated view surface (W5 — curated-agent-views) ──────────────
         show::descriptor(),
+        // ── agent visuals (V-S1): a picture offered to the operator's devices ──
+        show_picture::descriptor(),
         // ── render-state visibility (W1) ──────────────────────────────────────
         json!({
             "name": "nostromo.get_render_state",
@@ -934,6 +937,8 @@ fn is_network_withheld_tool(name: &str) -> bool {
         || name == READ_TERMINAL_SCREEN_TOOL
         || name == TERMINAL_STAGING_TOOL
         || name == OFFER_COMMAND_TOOL
+        // Pixels from this Mac never move on a network peer's say.
+        || name == crate::visuals::SHOW_PICTURE_TOOL
         // Perri's verdict gates a merge: never recorded on a network peer's say.
         || name == RECORD_VERDICT_TOOL
         // What Perri's queue keeps out of sight is the operator's business: never on a network peer's say.
@@ -1446,6 +1451,12 @@ async fn dispatch_inner(
         "nostromo.show" => {
             let args = arguments.cloned().unwrap_or_default();
             show::show(state, &args, pty_id).await
+        }
+
+        // ── agent visuals (V-S1) ────────────────────────────────────────────────
+        "nostromo.show_picture" => {
+            let args = arguments.cloned().unwrap_or_default();
+            show_picture::show_picture(state, &args, pty_id).await
         }
 
         // ── agent tracker ─────────────────────────────────────────────────────
