@@ -133,7 +133,11 @@ pub fn judge_real_path(real: &Path, ctx: &PathContext) -> Result<(), Refusal> {
         .chain(ctx.project_path.iter())
         .chain(ctx.temp_roots.iter())
         .filter_map(|r| std::fs::canonicalize(r).ok())
-        .filter(|r| home.as_ref().is_none_or(|h| !h.starts_with(r)))
+        .filter(|r| match &home {
+            Some(h) => !h.starts_with(r),
+            // No home to compare with: a filesystem root could still hold it.
+            None => r.parent().is_some(),
+        })
         .collect();
 
     // Strictly under one root, component-wise, with nothing hidden below it.
@@ -408,6 +412,22 @@ mod tests {
         // A root below the home still works.
         c.cwd = Some(home.join("projects"));
         assert!(open(home.join("projects/x.png").to_str().unwrap(), &c).is_ok());
+    }
+
+    #[test]
+    fn an_unresolvable_home_still_drops_the_filesystem_root() {
+        let r = rig();
+        put(&r.tree.join("x.png"), b"abc");
+        let mut c = ctx(&r);
+        assert!(c.home.is_none());
+        c.cwd = Some(PathBuf::from("/"));
+        assert_eq!(
+            open(r.tree.join("x.png").to_str().unwrap(), &c).unwrap_err(),
+            PATH_NOT_ALLOWED
+        );
+        // A real root still works without a home.
+        c.cwd = Some(r.tree.clone());
+        assert!(open(r.tree.join("x.png").to_str().unwrap(), &c).is_ok());
     }
 
     #[test]

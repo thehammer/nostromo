@@ -15,6 +15,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -407,6 +408,10 @@ pub fn encoder_path() -> Option<PathBuf> {
 /// child itself (missing, killed, late, garbled output) is `decode_failed`.
 pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
     let bin = encoder_path().ok_or(DECODE_FAILED)?;
+    run_child(&bin, source).await
+}
+
+async fn run_child(bin: &Path, source: std::fs::File) -> Result<Encoded, Refusal> {
     let cap = delivered_cap();
     // A fresh private folder (mode 0700), removed when `work` drops: on every
     // exit path, including the kill below.
@@ -432,6 +437,10 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
         .spawn()
         .map_err(|_| DECODE_FAILED)?;
     let group = child.id();
+    // Declared after `child`, so on any drop (the 15 s timeout, the caller's own bound, a
+    // cancelled task) it kills the group while the encoder is still unreaped and its pid
+    // cannot have been reused.
+    let guard = GroupGuard(AtomicU32::new(group.unwrap_or(0)));
     let mut stdout = child.stdout.take().ok_or(DECODE_FAILED)?;
     let limit = (cap + HEADER_LEN + 1) as u64;
 
@@ -446,20 +455,24 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
             return Err(DECODE_FAILED);
         }
         let status = child.wait().await.map_err(|_| DECODE_FAILED)?;
+        // Reaped: the pid may be reused from here on, so the guard must not signal it.
+        guard.0.store(0, Ordering::SeqCst);
         Ok((out, status))
     };
     let outcome = tokio::time::timeout(CHILD_WALL_TIME, run).await;
     // Unless the child exited and was reaped, kill its whole group, before `work` is removed.
-    if !matches!(outcome, Ok(Ok(_))) {
-        if let Some(pid) = group {
-            kill_group(pid);
-        }
-    }
+    guard.fire();
     let result = match outcome {
         Ok(Ok((out, status))) => match status.code() {
             Some(0) => parse_child_output(&out, cap),
             Some(code) => Err(Refusal::from_exit_code(code)),
-            None => Err(DECODE_FAILED),
+            None => {
+                // Killed by a signal: its group may still hold what it started.
+                if let Some(pid) = group {
+                    kill_group(pid);
+                }
+                Err(DECODE_FAILED)
+            }
         },
         Ok(Err(refusal)) => Err(refusal),
         Err(_) => Err(DECODE_FAILED),
@@ -467,6 +480,25 @@ pub async fn run_encoder(source: std::fs::File) -> Result<Encoded, Refusal> {
     // Whatever happened, the child does not outlive the call.
     let _ = child.kill().await;
     result
+}
+
+/// Kills the encoder's process group on drop unless disarmed (the encoder was reaped).
+struct GroupGuard(AtomicU32);
+
+impl GroupGuard {
+    fn fire(&self) {
+        // 0 is disarmed (and `kill_group` never signals group 0 or 1 anyway).
+        let pid = self.0.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            kill_group(pid);
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        self.fire();
+    }
 }
 
 /// SIGKILL every process in the group led by `pid` (the encoder and whatever it started).
@@ -650,5 +682,43 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(gone, "the sleeper outlived the group kill");
+    }
+
+    #[tokio::test]
+    async fn dropping_run_child_mid_run_kills_the_group_before_the_folder_goes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        let stub = dir.path().join("stub.sh");
+        // Records its working folder and a grandchild sleeper's pid, then waits.
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho \"$!\" > {r}.tmp\npwd >> {r}.tmp\nmv {r}.tmp {r}\nwait\n",
+                r = record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let source = std::fs::File::open("/dev/null").unwrap();
+        // The caller's own bound, shorter than the child.
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(1500), run_child(&stub, source)).await;
+        assert!(outcome.is_err(), "the bound fired while the child ran");
+        let text = std::fs::read_to_string(&record).expect("the stub ran");
+        let mut lines = text.lines();
+        let sleeper: i32 = lines.next().unwrap().parse().unwrap();
+        let work = PathBuf::from(lines.next().unwrap());
+        assert!(!work.exists(), "the folder is removed on cancellation");
+        let mut gone = false;
+        for _ in 0..100 {
+            // SAFETY: signal 0 only probes. A killed, orphaned sleeper is reaped by init.
+            if unsafe { libc::kill(sleeper, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "the grandchild outlived the cancelled call");
     }
 }
