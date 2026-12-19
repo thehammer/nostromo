@@ -263,6 +263,7 @@ impl Server {
             tx.subscribe(),
             Arc::clone(&retained),
             republish.clone(),
+            tx.clone(),
         ));
         let held_mother_jobs: HeldMotherJobs = Arc::new(Mutex::new(HashSet::new()));
         tokio::spawn(track_held_mother_jobs(
@@ -2920,7 +2921,7 @@ where
                 admitted.release();
             }
             if h.router().unregister(name, *conn_id) {
-                purge_host_retained(&retained, name);
+                purge_host_retained(&retained, name, &broadcast_tx);
                 h.host_disconnected(name);
             }
         }
@@ -7985,13 +7986,16 @@ fn retained_matching(
 /// Update the retained cache for one broadcast frame: remember the latest
 /// frame per key, and forget what the source says is gone — a group that
 /// reports no items, and every group of a source that is no longer configured.
-fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
+///
+/// Returns what the caller must tell devices (see [`Retention`]).
+fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) -> Retention {
+    let mut out = Retention::default();
     match &msg {
         ServerMsg::WorkSnapshot { items, .. } if items.is_empty() => {
             if let Some(key) = retain_key(&msg) {
                 cache.remove(&key);
             }
-            return;
+            return out;
         }
         ServerMsg::WorkSourceStatus { status } if status.state == SourceState::NotConfigured => {
             let prefix = format!("work:{}:", status.source.as_str());
@@ -8009,9 +8013,9 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
             let listed: std::collections::HashSet<&str> =
                 focuses.iter().map(|f| f.tag.as_str()).collect();
             let prefix = format!("host:{host}:");
-            cache.retain(|key, _| {
+            out.zeroed = remove_retained(cache, |key| {
                 let Some(rest) = key.strip_prefix(&prefix) else {
-                    return true;
+                    return false;
                 };
                 let mut parts = rest.splitn(2, ':');
                 let (kind, tag) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -8019,8 +8023,11 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
                     kind,
                     "perri" | "session_state" | "session_bridge" | "approvals" | "tracker"
                 );
-                !per_focus || listed.contains(tag) || crate::ipc::peer::is_builtin_focus(tag, "")
-            });
+                per_focus && !listed.contains(tag) && !crate::ipc::peer::is_builtin_focus(tag, "")
+            })
+            .into_iter()
+            .map(|tag| (host.clone(), tag))
+            .collect();
         }
         _ => {}
     }
@@ -8031,20 +8038,96 @@ fn apply_retention(cache: &mut BTreeMap<String, ServerMsg>, msg: ServerMsg) {
             let prefix = format!("host:{}:", rest.split(':').next().unwrap_or(""));
             let held = cache.keys().filter(|k| k.starts_with(&prefix)).count();
             if held >= MAX_RETAINED_PER_HOST && !cache.contains_key(&key) {
-                return;
+                // A held approval is never the frame dropped: it takes the
+                // place of a non-approval key (the first in key order; the
+                // cache keeps no insertion order).
+                let held_approval =
+                    matches!(&msg, ServerMsg::ApprovalPending { count, .. } if *count > 0);
+                let victim = held_approval
+                    .then(|| {
+                        let approvals = format!("{prefix}approvals:");
+                        cache
+                            .keys()
+                            .find(|k| k.starts_with(&prefix) && !k.starts_with(&approvals))
+                            .cloned()
+                    })
+                    .flatten();
+                match victim {
+                    Some(victim) => {
+                        cache.remove(&victim);
+                    }
+                    None => {
+                        out.cap_refused =
+                            Some(prefix.trim_end_matches(':')["host:".len()..].to_string());
+                        return out;
+                    }
+                }
             }
         }
         cache.insert(key, msg);
     }
+    out
 }
 
-/// Forget every retained frame a satellite published.
-pub(super) fn purge_host_retained(retained: &RetainedCache, host: &str) {
+/// What [`apply_retention`] leaves for its caller to act on.
+#[derive(Default)]
+struct Retention {
+    /// (host, tag) pairs whose retained approvals frame, last saying a count
+    /// above zero, was removed: devices must be told `0`.
+    zeroed: Vec<(String, String)>,
+    /// The host whose new key was refused at [`MAX_RETAINED_PER_HOST`].
+    cap_refused: Option<String>,
+}
+
+/// Remove every retained key `drop_key` selects. Returns the tags of the removed
+/// `approvals` keys whose last frame had a count above zero.
+fn remove_retained(
+    cache: &mut BTreeMap<String, ServerMsg>,
+    drop_key: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut zeroed = Vec::new();
+    cache.retain(|key, msg| {
+        if !drop_key(key) {
+            return true;
+        }
+        if let ServerMsg::ApprovalPending { tag, count, .. } = msg {
+            if *count > 0 {
+                zeroed.push(tag.clone());
+            }
+        }
+        false
+    });
+    zeroed
+}
+
+/// The frame that tells devices a (host, tag) no longer holds any approval.
+/// Sent through the broadcast channel like every other frame.
+fn approval_zero(host: &str, tag: String) -> ServerMsg {
+    ServerMsg::ApprovalPending {
+        tag,
+        count: 0,
+        host: Some(host.to_string()),
+        devices_may_answer: false,
+        agent_class: None,
+        repo: None,
+        repo_owner: None,
+    }
+}
+
+/// Forget every retained frame a satellite published, and tell devices `0` for
+/// each held approval count that goes with it.
+pub(super) fn purge_host_retained(
+    retained: &RetainedCache,
+    host: &str,
+    tx: &broadcast::Sender<ServerMsg>,
+) {
     let prefix = format!("host:{host}:");
-    retained
-        .lock()
-        .unwrap()
-        .retain(|key, _| !key.starts_with(&prefix));
+    let zeroed = remove_retained(&mut retained.lock().unwrap(), |key| {
+        key.starts_with(&prefix)
+    });
+    for tag in zeroed {
+        let _ = tx.send(approval_zero(host, tag));
+    }
 }
 
 /// Retained frames kept for one satellite.
@@ -8076,7 +8159,10 @@ async fn retain_broadcasts(
     mut rx: broadcast::Receiver<ServerMsg>,
     cache: RetainedCache,
     republish: tokio::sync::watch::Sender<u64>,
+    tx: broadcast::Sender<ServerMsg>,
 ) {
+    // Hosts already warned about for hitting the cap.
+    let mut warned: HashSet<String> = HashSet::new();
     let resync = Arc::new(Mutex::new(Resync::Idle));
     let bump = || republish.send_modify(|generation| *generation = generation.wrapping_add(1));
     // The end of the gap after the last bump, and whether a bump waits for it.
@@ -8085,10 +8171,21 @@ async fn retain_broadcasts(
     loop {
         tokio::select! {
             received = rx.recv() => match received {
-                Ok(msg) => apply_retention(&mut cache.lock().unwrap(), msg),
+                Ok(msg) => {
+                    let done = apply_retention(&mut cache.lock().unwrap(), msg);
+                    for (host, tag) in done.zeroed {
+                        let _ = tx.send(approval_zero(&host, tag));
+                    }
+                    if let Some(host) = done.cap_refused {
+                        if warned.insert(host.clone()) {
+                            warn!(host = %host, cap = MAX_RETAINED_PER_HOST, "satellite is at its retained-frame cap; new frames are not kept");
+                        }
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!("retained-message cache lagged {n} broadcast messages; clearing it and refreshing the sources");
                     cache.lock().unwrap().clear();
+                    warned.clear();
                     let now = tokio::time::Instant::now();
                     pending = now < gap_ends;
                     if !pending {
@@ -9736,7 +9833,7 @@ mod satellite_retention_tests {
         assert_eq!(keys_of(&cache, "kobe"), 3);
         let retained: RetainedCache = Arc::new(Mutex::new(cache));
 
-        purge_host_retained(&retained, "kobe");
+        purge_host_retained(&retained, "kobe", &broadcast::channel(8).0);
 
         let cache = retained.lock().unwrap();
         assert_eq!(keys_of(&cache, "kobe"), 0, "{:?}", cache.keys());
@@ -9748,7 +9845,7 @@ mod satellite_retention_tests {
         assert!(cache.contains_key("hosts"), "the daemon's own frames stay");
         drop(cache);
 
-        purge_host_retained(&retained, "never-connected");
+        purge_host_retained(&retained, "never-connected", &broadcast::channel(8).0);
         assert_eq!(retained.lock().unwrap().len(), 2, "nothing else went");
     }
 
@@ -9851,6 +9948,221 @@ mod satellite_retention_tests {
         assert_eq!(keys_of(&cache, "sendai"), 2);
         assert_eq!(keys_of(&cache, "kobe2"), 1);
         assert_eq!(keys_of(&cache, "kobe"), 512);
+    }
+}
+
+#[cfg(test)]
+mod approval_zero_tests {
+    //! A retained approvals count that is removed without its source saying so
+    //! is announced as `0`; the cap never drops a held approval.
+
+    use super::*;
+    use crate::ipc::stream_json::SessionState;
+
+    fn approvals(host: &str, tag: &str, count: u32) -> ServerMsg {
+        ServerMsg::ApprovalPending {
+            tag: tag.to_string(),
+            count,
+            host: Some(host.to_string()),
+            devices_may_answer: false,
+            agent_class: None,
+            repo: None,
+            repo_owner: None,
+        }
+    }
+
+    fn session(host: &str, tag: &str) -> ServerMsg {
+        ServerMsg::SessionState {
+            tag: tag.to_string(),
+            state: SessionState::Idle,
+            host: Some(host.to_string()),
+        }
+    }
+
+    fn registry(host: &str, tags: &[&str]) -> ServerMsg {
+        ServerMsg::FocusRegistryUpdated {
+            focuses: tags
+                .iter()
+                .map(|t| {
+                    serde_json::from_value(serde_json::json!({
+                        "tag": t, "display_name": "d", "agent_name": "cody", "is_built_in": false,
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            host: Some(host.to_string()),
+        }
+    }
+
+    fn zero_of(host: &str, tag: &str) -> (String, String) {
+        (host.to_string(), tag.to_string())
+    }
+
+    #[test]
+    fn purging_a_host_zeroes_only_the_nonzero_counts() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, approvals("kobe", "cody-1", 1));
+        apply_retention(&mut cache, approvals("kobe", "cody-2", 0));
+        apply_retention(&mut cache, approvals("other", "cody-3", 2));
+        let retained: RetainedCache = Arc::new(Mutex::new(cache));
+        let (tx, mut rx) = broadcast::channel(8);
+
+        purge_host_retained(&retained, "kobe", &tx);
+
+        let sent = rx.try_recv().unwrap();
+        assert!(
+            matches!(
+                &sent,
+                ServerMsg::ApprovalPending { tag, count: 0, host, devices_may_answer: false,
+                    agent_class: None, repo: None, repo_owner: None }
+                    if tag == "cody-1" && host.as_deref() == Some("kobe")
+            ),
+            "{sent:?}"
+        );
+        assert!(rx.try_recv().is_err(), "exactly one zero");
+        let cache = retained.lock().unwrap();
+        assert_eq!(
+            cache.keys().collect::<Vec<_>>(),
+            ["host:other:approvals:cody-3"]
+        );
+    }
+
+    #[test]
+    fn a_registry_update_zeroes_a_dropped_tags_held_approvals_only() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, approvals("kobe", "gone", 3));
+        apply_retention(&mut cache, approvals("kobe", "gone-zero", 0));
+        apply_retention(&mut cache, approvals("kobe", "listed", 1));
+        apply_retention(&mut cache, approvals("kobe", "perri", 1));
+        apply_retention(&mut cache, approvals("other", "gone", 1));
+        apply_retention(&mut cache, session("kobe", "gone"));
+        apply_retention(&mut cache, session("kobe", "gone-zero"));
+
+        let done = apply_retention(&mut cache, registry("kobe", &["listed"]));
+
+        assert_eq!(done.zeroed, [zero_of("kobe", "gone")]);
+        assert!(!cache.contains_key("host:kobe:approvals:gone"));
+        assert!(!cache.contains_key("host:kobe:session_state:gone"));
+        assert!(cache.contains_key("host:kobe:approvals:listed"));
+        assert!(
+            cache.contains_key("host:kobe:approvals:perri"),
+            "built-in stays"
+        );
+        assert!(cache.contains_key("host:other:approvals:gone"));
+    }
+
+    #[test]
+    fn a_registry_update_dropping_only_other_kinds_of_frames_zeroes_nothing() {
+        let mut cache = BTreeMap::new();
+        apply_retention(&mut cache, session("kobe", "gone"));
+        apply_retention(
+            &mut cache,
+            ServerMsg::PerriState {
+                tag: "gone".into(),
+                queue: vec![],
+                current: None,
+                jira_site: None,
+                host: Some("kobe".into()),
+                queue_unfetched: false,
+                queue_hidden: vec![],
+                curation: None,
+            },
+        );
+        let done = apply_retention(&mut cache, registry("kobe", &[]));
+        assert!(done.zeroed.is_empty());
+        assert_eq!(
+            cache.keys().collect::<Vec<_>>(),
+            ["host:kobe:focuses:"],
+            "the per-focus frames went; only the registry itself is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_zero_reaches_a_subscriber_through_the_broadcast_channel_and_is_not_replayed_as_a_count(
+    ) {
+        let (tx, mut device) = broadcast::channel::<ServerMsg>(16);
+        let cache: RetainedCache = Arc::new(Mutex::new(BTreeMap::new()));
+        let (republish, _) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(retain_broadcasts(
+            tx.subscribe(),
+            Arc::clone(&cache),
+            republish,
+            tx.clone(),
+        ));
+        tx.send(approvals("kobe", "gone", 2)).unwrap();
+        tx.send(registry("kobe", &[])).unwrap();
+
+        let mut zero = None;
+        for _ in 0..4 {
+            let m = tokio::time::timeout(std::time::Duration::from_secs(5), device.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(&m, ServerMsg::ApprovalPending { count: 0, .. }) {
+                zero = Some(m);
+                break;
+            }
+        }
+        let zero = zero.expect("a zero was broadcast");
+        assert!(matches!(&zero, ServerMsg::ApprovalPending { tag, host, .. }
+            if tag == "gone" && host.as_deref() == Some("kobe")));
+        task.abort();
+        // A late device is never replayed the removed count.
+        let replayed = cache
+            .lock()
+            .unwrap()
+            .values()
+            .any(|m| matches!(m, ServerMsg::ApprovalPending { count, .. } if *count > 0));
+        assert!(!replayed);
+    }
+
+    fn fill(cache: &mut BTreeMap<String, ServerMsg>) {
+        for i in 0..MAX_RETAINED_PER_HOST {
+            apply_retention(cache, session("kobe", &format!("cody-{i}")));
+        }
+    }
+
+    #[test]
+    fn a_held_approval_past_the_cap_evicts_a_non_approval_key() {
+        let mut cache = BTreeMap::new();
+        fill(&mut cache);
+        let done = apply_retention(&mut cache, approvals("kobe", "held", 1));
+        assert!(done.cap_refused.is_none());
+        assert!(cache.contains_key("host:kobe:approvals:held"));
+        let kobe = cache.keys().filter(|k| k.starts_with("host:kobe:")).count();
+        assert_eq!(kobe, MAX_RETAINED_PER_HOST);
+        assert!(cache
+            .keys()
+            .any(|k| k.starts_with("host:kobe:session_state:")));
+    }
+
+    #[test]
+    fn a_held_approval_never_evicts_another_approval_and_is_logged_instead() {
+        let mut cache = BTreeMap::new();
+        for i in 0..MAX_RETAINED_PER_HOST {
+            apply_retention(&mut cache, approvals("kobe", &format!("t-{i}"), 1));
+        }
+        let done = apply_retention(&mut cache, approvals("kobe", "extra", 1));
+        assert_eq!(done.cap_refused.as_deref(), Some("kobe"));
+        assert!(!cache.contains_key("host:kobe:approvals:extra"));
+        assert_eq!(cache.len(), MAX_RETAINED_PER_HOST);
+    }
+
+    #[test]
+    fn a_non_approval_or_zero_key_past_the_cap_is_refused_and_existing_keys_still_replace() {
+        let mut cache = BTreeMap::new();
+        fill(&mut cache);
+        let done = apply_retention(&mut cache, session("kobe", "new"));
+        assert_eq!(done.cap_refused.as_deref(), Some("kobe"));
+        let done = apply_retention(&mut cache, approvals("kobe", "zero", 0));
+        assert_eq!(done.cap_refused.as_deref(), Some("kobe"));
+        assert_eq!(cache.len(), MAX_RETAINED_PER_HOST);
+        // An existing key is replaced, not refused.
+        let done = apply_retention(&mut cache, session("kobe", "cody-0"));
+        assert!(done.cap_refused.is_none());
+        // Another host is unaffected.
+        let done = apply_retention(&mut cache, approvals("sendai", "t", 1));
+        assert!(done.cap_refused.is_none());
     }
 }
 
@@ -10264,7 +10576,12 @@ mod retain_republish_tests {
             let (tx, rx) = broadcast::channel::<ServerMsg>(2);
             let cache: RetainedCache = Arc::new(Mutex::new(BTreeMap::new()));
             let (republish, generation) = tokio::sync::watch::channel(0u64);
-            let task = tokio::spawn(retain_broadcasts(rx, Arc::clone(&cache), republish));
+            let task = tokio::spawn(retain_broadcasts(
+                rx,
+                Arc::clone(&cache),
+                republish,
+                tx.clone(),
+            ));
             Rig {
                 tx,
                 cache,
