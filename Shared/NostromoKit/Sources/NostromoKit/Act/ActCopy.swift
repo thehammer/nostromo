@@ -178,6 +178,7 @@ extension ActCopy {
     public static let approvalExpired = "Expired: not sent within 1 minute"
     public static let approvalNotPending = "This request is no longer waiting"
     public static let approvalChanged = "This request changed: look again"
+    public static let approvalScreenLeft = "You left this screen, so nothing was sent. Open it again to answer."
     public static let textNotSent = "The text of this request was not sent to this device"
     public static let readToAllow = "Scroll to the end of the text to allow it"
 
@@ -227,6 +228,7 @@ extension ActCopy {
         switch reason {
         case .approvalsOff:   return approvalsOff(host: host)
         case .requestChanged: return approvalChanged
+        case .screenLeft:     return approvalScreenLeft
         case .timedOut:       return timedOut(host: host)
         case .expired:        return approvalExpired
         case .clockSkew:      return clockOff(host: host)

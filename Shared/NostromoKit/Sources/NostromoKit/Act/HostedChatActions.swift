@@ -131,6 +131,15 @@ public final class HostedChatActions: ObservableObject {
     @Published public private(set) var sendInFlight = false
     @Published public private(set) var gateOpen = true
     @Published public private(set) var chatCurrent = true
+    /// Each chat view that draws this focus's cards registers its own token with whether it is shown.
+    /// The screen is shown when at least one registered token is shown, so a stale disappear from an old
+    /// view (a rebuilt chat area, a replaced store) or another window leaving cannot hide a live one.
+    /// Fail closed: nothing registered means not shown.
+    private var screenTokens: [UUID: Bool] = [:]
+    /// Goes up whenever a shown screen stops being shown or its token is removed. `answerApproval`
+    /// records it at the tap; if it moved by the time Face ID returns, nothing is signed.
+    public private(set) var screenLeftCount = 0
+    public var screenShown: Bool { screenTokens.values.contains(true) }
 
     public let host: String
     public let tag: String
@@ -368,6 +377,18 @@ public final class HostedChatActions: ObservableObject {
         imageTray.limits = self.imageLimits
     }
 
+    /// A hosted chat view (by its own token) tells whether the screen that draws the cards is on screen.
+    public func setScreenShown(_ shown: Bool, token: UUID) {
+        if screenTokens[token] == true, !shown { screenLeftCount += 1 }
+        screenTokens[token] = shown
+    }
+
+    /// A hosted chat view went away: only its own token goes.
+    public func removeScreen(token: UUID) {
+        if screenTokens[token] == true { screenLeftCount += 1 }
+        screenTokens[token] = nil
+    }
+
     public func update(chatCurrent: Bool, gateOpen: Bool) {
         if self.chatCurrent != chatCurrent { self.chatCurrent = chatCurrent }
         if self.gateOpen != gateOpen { self.gateOpen = gateOpen }
@@ -553,13 +574,16 @@ public final class HostedChatActions: ObservableObject {
         // Only the current card is answerable, Allow or Deny: refused with nothing signed, sent or shown.
         guard approvalCurrentCardId?() == cardId else { return .unavailable }
         guard canSend == .ok, card.gate == .open else { return .unavailable }
+        // Allow asks for Face ID: not when no screen shows the card.
+        if answer == .allowOnce, !screenShown { return .unavailable }
         if answer == .allowOnce, !card.allowAvailable(atMs: clock.createdAtMs()) { return .unavailable }
         guard approvalProgress[cardId]?.isInFlight != true else { return .busy }
         approvalProgress[cardId] = .authenticating
         let drop: @MainActor () -> Void = { [weak self] in self?.clearAuthenticating(cardId) }
         switch answer {
         case .allowOnce:
-            Task { @MainActor [weak self] in await self?.allow(card: card) }
+            let leftAtTap = screenLeftCount
+            Task { @MainActor [weak self] in await self?.allow(card: card, screenLeftAtTap: leftAtTap) }
         case .deny:
             session.perform({ [weak self] signer in
                 guard let self else { return }
@@ -651,7 +675,7 @@ public final class HostedChatActions: ObservableObject {
     }
 
     /// Allow: a fresh authentication, a signer for that context alone, one signature, then both are dropped.
-    private func allow(card: ApprovalCardModel) async {
+    private func allow(card: ApprovalCardModel, screenLeftAtTap: Int) async {
         let cardId = card.card.cardId
         guard let context = await session.authenticateForAllow(reason: card.faceIDReason) else {
             clearAuthenticating(cardId)
@@ -665,7 +689,7 @@ public final class HostedChatActions: ObservableObject {
         // Face ID takes seconds: what was tapped may be gone, replaced, closed or out of time by now.
         // Sign nothing unless the store's CURRENT card is this very card and the gate is open, and say
         // plainly what happened.
-        if let outcome = recheckAfterFaceID(card) {
+        if let outcome = recheckAfterFaceID(card, screenLeftAtTap: screenLeftAtTap) {
             approvalProgress[cardId] = outcome
             return
         }
@@ -689,12 +713,14 @@ public final class HostedChatActions: ObservableObject {
     /// stall ended): answered elsewhere, timed out or withdrawn. Then the store's current card: gone,
     /// another card (a different digest or nonce, or now Deny-only), the gate closed (each value with
     /// its own words), or its time ran out on the synced clock.
-    func recheckAfterFaceID(_ tapped: ApprovalCardModel) -> ApprovalChoiceState? {
+    func recheckAfterFaceID(_ tapped: ApprovalCardModel, screenLeftAtTap: Int) -> ApprovalChoiceState? {
         let id = tapped.card.cardId
         if let end = approvalStallEnd?(id) {
             if clock.createdAtMs() >= tapped.card.deadlineAtMs { return .refused(.timedOut) }
             return end == .approved ? .answeredElsewhere(by: host) : .refused(.notPending)
         }
+        // The person left the screen during Face ID (even if they came back): sign nothing.
+        guard screenShown, screenLeftCount == screenLeftAtTap else { return .refused(.screenLeft) }
         guard let source = approvalSource?() else { return .refused(.notPending) }
         guard let current = source.cards.first(where: { $0.cardId == id }) else { return .refused(.notPending) }
         guard current.cardDigest == tapped.card.cardDigest, current.nonce == tapped.card.nonce,

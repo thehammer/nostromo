@@ -249,6 +249,61 @@ final class FocusScreenRulesTests: XCTestCase {
         XCTAssertEqual(FocusCardArea.area(covered, chatShown: true), .zero)
     }
 
+    // MARK: - FocusCardArea.transition (what a change of area means for the read gate)
+
+    private let emptyAreas: [(String, CGRect)] = [
+        ("null", .null), ("infinite", .infinite), ("zero", .zero),
+        ("zero width", CGRect(x: 0, y: 0, width: 0, height: 100)),
+        ("zero height", CGRect(x: 10, y: 10, width: 400, height: 0)),
+    ]
+    private let shownAreas: [(String, CGRect)] = [
+        ("chat", CGRect(x: 0, y: 100, width: 400, height: 600)),
+        ("offset chat", CGRect(x: -10, y: -10, width: 50, height: 50)),
+    ]
+
+    func testChatComingBackFromAnyEmptyAreaRestartsTheTapGuard() {
+        for (e, empty) in emptyAreas {
+            for (s, shown) in shownAreas {
+                XCTAssertEqual(FocusCardArea.transition(from: empty, to: shown), .chatCameBack, "\(e) -> \(s)")
+            }
+        }
+    }
+
+    func testChatGoingToAnyEmptyAreaInterruptsTheGate() {
+        for (s, shown) in shownAreas {
+            for (e, empty) in emptyAreas {
+                XCTAssertEqual(FocusCardArea.transition(from: shown, to: empty), .interrupted, "\(s) -> \(e)")
+            }
+        }
+    }
+
+    func testAChangeBetweenTwoShownAreasMeansNothingToTheGate() {
+        for (a, from) in shownAreas {
+            for (b, to) in shownAreas {
+                XCTAssertEqual(FocusCardArea.transition(from: from, to: to), FocusCardArea.Transition.none, "\(a) -> \(b)")
+            }
+        }
+        XCTAssertEqual(FocusCardArea.transition(from: CGRect(x: 0, y: 0, width: 400, height: 600),
+                                                to: CGRect(x: 0, y: 0, width: 400, height: 300)), FocusCardArea.Transition.none,
+                       "a smaller but still visible area (keyboard up) is not an interruption")
+    }
+
+    func testAChangeBetweenTwoEmptyAreasMeansNothingToTheGate() {
+        for (a, from) in emptyAreas {
+            for (b, to) in emptyAreas {
+                XCTAssertEqual(FocusCardArea.transition(from: from, to: to), FocusCardArea.Transition.none, "\(a) -> \(b)")
+            }
+        }
+    }
+
+    func testAHiddenChatAreaFromTheRulesCountsAsEmptyForTheTransition() {
+        let real = CGRect(x: 0, y: 100, width: 400, height: 600)
+        XCTAssertEqual(FocusCardArea.transition(from: FocusCardArea.area(real, chatShown: true),
+                                                to: FocusCardArea.area(real, chatShown: false)), .interrupted)
+        XCTAssertEqual(FocusCardArea.transition(from: FocusCardArea.area(real, chatShown: false),
+                                                to: FocusCardArea.area(real, chatShown: true)), .chatCameBack)
+    }
+
     // MARK: - FocusPRLine
 
     func testNoNumberMeansNoPRLine() {

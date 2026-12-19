@@ -52,6 +52,14 @@ public struct ReadToEndGate: Equatable {
         appearedAt = now
     }
 
+    /// The chat showing this card came back after it was hidden or covered: the one-second tap guard
+    /// starts again for the CURRENT digest. A read card stays read and a started second is untouched
+    /// (the card calls `visibilityInterrupted` when the area goes away). A different digest does nothing.
+    public mutating func cardReappeared(digest: String, at now: ContinuousClock.Instant) {
+        guard digest == self.digest else { return }
+        appearedAt = now
+    }
+
     /// The scroll view reported its geometry (whether or not the end is visible yet): the end can be observed.
     public mutating func geometryReported(digest: String) {
         guard digest == self.digest else { return }

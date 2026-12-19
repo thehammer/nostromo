@@ -35,6 +35,39 @@ final class ReadToEndGateTests: XCTestCase {
     /// A moment `seconds` after `t0`.
     private func after(_ seconds: Double) -> ContinuousClock.Instant { t0 + .milliseconds(Int(seconds * 1000)) }
 
+    // MARK: - Chat came back
+
+    func testReturningToChatRestartsTheTapGuardEvenWhenTheEndWasVisible() {
+        var gate = appeared()
+        gate.endBecameVisible(digest: "d1", at: after(0))
+        XCTAssertTrue(gate.hasBeenShownLongEnough(digest: "d1", at: after(2)))
+        gate.cardReappeared(digest: "d1", at: after(5))
+        XCTAssertFalse(gate.hasBeenShownLongEnough(digest: "d1", at: after(5.5)))
+        XCTAssertTrue(gate.hasBeenShownLongEnough(digest: "d1", at: after(6)))
+    }
+
+    func testReturningToChatNeverUnreadsAReadCard() {
+        var gate = appeared()
+        gate.endBecameVisible(digest: "d1", at: after(0))
+        gate.endLeftScreen(digest: "d1", at: after(2))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(3)))
+        gate.cardReappeared(digest: "d1", at: after(4))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(4)))
+    }
+
+    func testReturningToChatKeepsAStartedSecond() {
+        var gate = appeared()
+        gate.endBecameVisible(digest: "d1", at: after(0))
+        gate.cardReappeared(digest: "d1", at: after(0.5))
+        XCTAssertTrue(gate.isRead(digest: "d1", at: after(1)))
+    }
+
+    func testReturningToChatForAnotherDigestChangesNothing() {
+        var gate = appeared()
+        gate.cardReappeared(digest: "other", at: after(5))
+        XCTAssertTrue(gate.hasBeenShownLongEnough(digest: "d1", at: after(1)))
+    }
+
     // MARK: - Read
 
     func testTheEndMustStayVisibleForASecondBeforeTheCardIsRead() {

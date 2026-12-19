@@ -126,6 +126,29 @@ public enum FocusCardArea {
     public static func area(_ chatArea: CGRect, chatShown: Bool) -> CGRect {
         chatShown ? chatArea : .zero
     }
+
+    /// What a change of the card's area means for the read gate.
+    public enum Transition: Equatable {
+        /// Chat came back (empty to non-empty): the one-second tap guard restarts.
+        case chatCameBack
+        /// Chat went away (non-empty to empty): a second not yet up is dropped.
+        case interrupted
+        /// Nothing the gate cares about.
+        case none
+    }
+
+    /// A null, infinite or empty area is "no Chat on screen".
+    public static func isEmpty(_ area: CGRect) -> Bool {
+        area.isNull || area.isInfinite || area.isEmpty
+    }
+
+    public static func transition(from old: CGRect, to new: CGRect) -> Transition {
+        switch (isEmpty(old), isEmpty(new)) {
+        case (true, false):  return .chatCameBack
+        case (false, true):  return .interrupted
+        default:             return .none
+        }
+    }
 }
 
 /// The PR line: text only as the conversation, when the focus has a PR under review (difference 9);

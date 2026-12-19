@@ -23,6 +23,7 @@ public enum ApprovalEndVisibility {
         guard !textBox.isEmpty else { return false }
         func inside(_ box: CGRect) -> Bool {
             marker.minY >= box.minY - 1 && marker.minY <= box.maxY + 1
+                && marker.minX >= box.minX - 1 && marker.minX <= box.maxX + 1
         }
         return inside(textBox) && inside(visibleArea)
     }
