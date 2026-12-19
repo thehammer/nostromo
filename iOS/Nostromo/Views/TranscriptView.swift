@@ -29,6 +29,8 @@ struct TranscriptView: View {
     let restoreScroll: (ClosedRange<Int>?) -> ScrollRestore
     /// Whether the end of the conversation is on screen (the new-content marker clears then).
     let onEndVisible: (Bool) -> Void
+    /// New content arrived (a turn, a block, a message): the frame dots Chat's tab while it is hidden.
+    var onArrival: () -> Void = {}
 
     @EnvironmentObject private var daemon: DaemonStore
     @Environment(\.scenePhase) private var scenePhase
@@ -314,6 +316,7 @@ struct TranscriptView: View {
                 if ConversationScroll.showsDot(from: old, to: new, atBottom: atBottom) {
                     marker.contentArrived(atBottom: false)
                 }
+                if ConversationScroll.appended(from: old, to: new) { onArrival() }
                 if atBottom { scrollToLatest(proxy) }
             }
         }

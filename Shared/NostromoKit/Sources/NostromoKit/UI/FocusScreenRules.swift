@@ -58,6 +58,39 @@ public enum FocusChatShown {
         }
     }
 
+    /// One tab selection that puts Chat in front.
+    public struct Selection: Equatable, Sendable {
+        public let regionPath: String
+        public let paneId: String
+    }
+
+    /// The selections that bring Chat in front: one per tab group on the path to "repl" (the same
+    /// walk as `isShown`). Empty when there is no layout, nothing to select, or the walk cannot
+    /// resolve "repl" (fail closed: no selection).
+    public static func selections(plan: LayoutPlan?) -> [Selection] {
+        guard let plan else { return [] }
+        switch plan {
+        case .singleRegion(let entries):
+            guard entries.contains(where: { $0.paneId == chatPaneId }) else { return [] }
+            return [Selection(regionPath: FocusRegionState.compactRegion, paneId: chatPaneId)]
+        case .regions(let root):
+            guard replCount(in: root) == 1 else { return [] }
+            return path(to: root)
+        }
+    }
+
+    private static func path(to node: RegionNode) -> [Selection] {
+        switch node {
+        case .bare: return []
+        case .split(_, let children, _):
+            guard let holder = children.first(where: { replCount(in: $0) > 0 }) else { return [] }
+            return path(to: holder)
+        case .tabbed(let tabbedPath, let tabs):
+            guard let holder = tabs.first(where: { replCount(in: $0.content) > 0 }) else { return [] }
+            return [Selection(regionPath: tabbedPath, paneId: holder.entry.paneId)] + path(to: holder.content)
+        }
+    }
+
     private static func replCount(in node: RegionNode) -> Int {
         switch node {
         case .bare(_, let paneId): return paneId == chatPaneId ? 1 : 0
@@ -110,5 +143,74 @@ public enum FocusPRLine {
 public enum AppearScroll {
     public static func scrollsToEnd(restorePendingOrJustRan: Bool, wasFollowing: Bool, fingerDown: Bool) -> Bool {
         wasFollowing && !restorePendingOrJustRan && !fingerDown
+    }
+}
+
+/// How he arrived at the focus screen. Only `.queueRow` forces Chat today; slice 3 adds notifications.
+public enum FocusArrival: Equatable, Sendable { case sessionsRow, queueRow }
+
+/// Which tab is in front when the focus screen opens (decision 7, criterion 17).
+public enum FocusOpenTab {
+    static let chatPaneId = "repl"
+
+    /// The pane id to put in front when the screen opens ("repl" is Chat). A stall this phone cannot
+    /// answer is not `cardCurrent`: it does not override the last tab.
+    public static func initial(cardCurrent: Bool, questionOpen: Bool, arrival: FocusArrival,
+                               openedBefore: Bool, lastFront: String?, available: [String]) -> String {
+        if cardCurrent || questionOpen || arrival == .queueRow || !openedBefore { return chatPaneId }
+        if let lastFront, available.contains(lastFront) { return lastFront }
+        return chatPaneId
+    }
+}
+
+/// Whether an agent's show may move the frontmost tab now (decision 16, invariant 17).
+public enum FocusHold {
+    public static func holding(composerFocused: Bool, cardCurrent: Bool) -> Bool {
+        composerFocused || cardCurrent
+    }
+}
+
+/// Chat's dot: something arrived on Chat while it was hidden; showing Chat clears it. Holds no text
+/// and no ids.
+public struct ChatTabDot: Equatable, Sendable {
+    public private(set) var shows: Bool
+
+    public init() { shows = false }
+
+    public mutating func arrived(chatShown: Bool) {
+        if !chatShown { shows = true }
+    }
+
+    public mutating func chatShown() {
+        shows = false
+    }
+}
+
+/// Which status lines are a way back to Chat.
+public enum FocusHeaderLink {
+    public static func goesToChat(waitingStall: Bool, questionOpen: Bool) -> Bool {
+        waitingStall || questionOpen
+    }
+}
+
+/// The quiet reconnect (criterion 26a): for a few seconds after returning to the app, while the link
+/// comes back, the screen does not dim and the box stays with its draft but cannot send.
+public enum QuietReconnect {
+    /// Show the "Not current" lines and dim: never while the link is coming back quietly from no
+    /// connection; otherwise exactly when the screen is not current.
+    public static func showsNotCurrent(notCurrent: Bool, reasonIsNoConnection: Bool, quiet: Bool) -> Bool {
+        notCurrent && !(reasonIsNoConnection && quiet)
+    }
+
+    public enum Footer: Equatable, Sendable { case box, suspendedBox, notice }
+
+    /// `.box` when `availability == .ok`; `.suspendedBox` when it is `.notCurrent` and `quiet`; else
+    /// `.notice` (today's line).
+    public static func footer(availability: SendAvailability, quiet: Bool) -> Footer {
+        switch availability {
+        case .ok: return .box
+        case .notCurrent: return quiet ? .suspendedBox : .notice
+        case .watch, .notAccepted, .focusClosed, .noAct: return .notice
+        }
     }
 }

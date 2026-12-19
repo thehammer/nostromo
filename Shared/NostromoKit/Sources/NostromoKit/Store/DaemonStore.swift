@@ -93,6 +93,10 @@ public final class DaemonStore: ObservableObject {
     /// content-version bump, and a frontmost-pane refresh so a push to the
     /// visible tab is never marked unread).
     @Published public private(set) var focusRegionStates: [String: FocusRegionState] = [:]
+    /// Tags whose focus screen holds agent shows (see `setFocusHold`) and tags opened this run
+    /// (see `focusScreenOpened`). Not published.
+    private var focusHolds: Set<String> = []
+    private var focusScreensOpened: Set<String> = []
 
     /// Per-focus transcript stores, and per-(focus, pane) scroll-restore
     /// keys (W6 — ios-curated-view-parity, D5). Deliberately NOT
@@ -638,6 +642,17 @@ public final class DaemonStore: ObservableObject {
         focusRegionStates[tag] = region
     }
 
+    /// While he types in a focus's box or a card is current, an agent's show must not move that
+    /// focus's frontmost tab (one focus screen, decision 16). Not published: nothing draws from it.
+    public func setFocusHold(tag: String, holding: Bool) {
+        if holding { focusHolds.insert(tag) } else { focusHolds.remove(tag) }
+    }
+
+    /// Whether `tag`'s focus screen had been opened before this run (then records that it is now).
+    public func focusScreenOpened(tag: String) -> Bool {
+        !focusScreensOpened.insert(tag).inserted
+    }
+
     /// Request a full ambient-activity snapshot for `tag` (D8). Rate-limited
     /// to one outstanding request per tag so a burst of gaps on a cellular
     /// link cannot produce a request storm — a constraint macOS's `AppStore`
@@ -883,6 +898,8 @@ public final class DaemonStore: ObservableObject {
         clearLastKnownContent()
         focusLayouts = [:]
         focusRegionStates = [:]
+        focusHolds = []
+        focusScreensOpened = []
         motherPeeks = [:]
         fredMailbox = nil
         fredCalendar = nil
@@ -1215,7 +1232,8 @@ public final class DaemonStore: ObservableObject {
                         ? tree.resolvedActivePaneId
                         : LayoutRegions.activePane(forRegion: membership.path, in: tree),
                     focusedPane: focusedPane,
-                    available: membership.paneIds
+                    available: membership.paneIds,
+                    holding: focusHolds.contains(tag)
                 )
             }
             // Region state for a path or pane the new tree no longer
@@ -1534,6 +1552,8 @@ extension DaemonStore {
     private func dropFocusContent(tag: String) {
         focusLayouts[tag] = nil
         focusRegionStates[tag] = nil
+        focusHolds.remove(tag)
+        focusScreensOpened.remove(tag)
         scrollKeys[tag] = nil
         activityModels[tag] = nil
         pendingActivitySnapshotRequests.remove(tag)

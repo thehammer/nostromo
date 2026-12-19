@@ -83,10 +83,19 @@ def chat_shown_violations(source):
     out = []
     if len(re.findall(r"\bFocusChatShown\.isShown\(", code)) != 1:
         out.append("expected exactly one FocusChatShown.isShown( call")
+    # The frame hands Chat one `FocusChatContext` whose `shown` IS `chatShown`, and calls `chat(` in one
+    # place (`chatSurface`), which every Chat container goes through.
+    if not re.search(r"FocusChatContext\(\s*shown:\s*chatShown,", code):
+        out.append("the context handed to Chat does not carry shown: chatShown")
     calls = re.findall(r"(?<![\w.])chat\(([^)]*)\)", code)
-    if len(calls) < 3:
-        out.append("the frame no longer calls chat( in its three places: the scan is stale")
-    out += ["chat(%s) is not handed chatShown" % a for a in calls if a.strip() != "chatShown"]
+    if len(calls) != 1:
+        out.append("the frame no longer calls chat( in exactly one place (chatSurface): the scan is stale")
+    out += ["chat(%s) is not handed the context" % a for a in calls if a.strip() != "context"]
+    surfaces = re.findall(r"(?<![\w.])chatSurface\(([^)]*)\)", code)
+    if len(surfaces) < 4:  # the definition plus the three places
+        out.append("the frame no longer draws Chat in its three places: the scan is stale")
+    out += ["chatSurface(%s) is not handed the context" % a for a in surfaces
+            if a.strip() not in ("context", "_ context: FocusChatContext")]
     if code.count(".accessibilityHidden(!chatShown)") != 2:
         out.append("the hidden Chat is not hidden from accessibility in both containers")
     if code.count(".allowsHitTesting(chatShown)") != 2:
@@ -330,7 +339,7 @@ class BiteTests(unittest.TestCase):
 
     # 2
     def test_chat_shown_bites_when_the_strip_hands_chat_true(self):
-        self.assertTrue(chat_shown_violations(_mutate(FOCUS, "chat(chatShown)", "chat(true)")))
+        self.assertTrue(chat_shown_violations(_mutate(FOCUS, "shown: chatShown,", "shown: true,")))
 
     def test_chat_shown_bites_when_voiceover_can_still_reach_the_hidden_chat(self):
         self.assertTrue(chat_shown_violations(_mutate(FOCUS, ".accessibilityHidden(!chatShown)", "")))
@@ -344,8 +353,8 @@ class BiteTests(unittest.TestCase):
     # 3
     def test_card_bites_when_drawn_in_the_frames_header_slot(self):
         files = _app_files()
-        files[FOCUS_VIEW] = _mutate(FOCUS, "header()\n",
-                                    "header()\n            ApprovalCardView(model: m, actions: a, position: nil)\n")
+        files[FOCUS_VIEW] = _mutate(FOCUS, "header(context)\n",
+                                    "header(context)\n            ApprovalCardView(model: m, actions: a, position: nil)\n")
         self.assertTrue(card_drawn_in_one_place_violations(files))
 
     def test_card_bites_when_drawn_outside_the_stall_loop(self):

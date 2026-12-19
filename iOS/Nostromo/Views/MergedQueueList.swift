@@ -65,7 +65,7 @@ struct MergedQueueList: View {
             if isBuiltInFocus(tag: tag, agentName: row.host == nil ? store.focuses[tag]?.agentName ?? "" : "") {
                 label(row)
             } else if row.host != nil || store.focuses[tag] != nil {
-                NavigationLink { FocusScreen(host: row.host, tag: tag, label: row.text) } label: { label(row) }
+                NavigationLink { FocusScreen(host: row.host, tag: tag, label: row.text, arrival: .queueRow) } label: { label(row) }
             } else {
                 label(row)
             }
