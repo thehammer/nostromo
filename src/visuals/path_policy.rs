@@ -159,7 +159,7 @@ pub fn judge_real_path(real: &Path, ctx: &PathContext) -> Result<(), Refusal> {
             }
         }
     }
-    if in_protected_repo(real, &ctx.phi_repos) {
+    if in_protected_repo(real, ctx.phi_repos.clone()) {
         return Err(PROTECTED_FILE);
     }
     Ok(())
@@ -178,11 +178,11 @@ fn any_component_is_hidden(p: &Path) -> bool {
 }
 
 /// Is the file inside a git repository (or worktree) named by the PHI list?
-fn in_protected_repo(real: &Path, phi_repos: &[String]) -> bool {
+fn in_protected_repo(real: &Path, phi_repos: Vec<String>) -> bool {
     if phi_repos.is_empty() {
         return false;
     }
-    let scope = crate::ipc::uplink::PhiScope::new(phi_repos.to_vec());
+    let scope = crate::ipc::uplink::PhiScope::new(phi_repos);
     // A folder named for a PHI repository is protected with or without a `.git`.
     if scope.path_is_phi(&real.to_string_lossy()) {
         return true;
