@@ -118,18 +118,18 @@ final class DaemonStoreFocusHoldTests: XCTestCase {
 
     // MARK: - Resets
 
-    func testAWipeResetsTheHoldAndTheOpenedRecord() async {
+    /// A wiped store ignores later frames (so a held show cannot be observed afterwards): what a wipe
+    /// resets is observable only for the record of opens.
+    func testAWipeForgetsWhichFocusScreensWereOpened() async {
         let (store, transport) = await makeStore()
         await showing(store, transport, tag: tag)
         store.setFocusHold(tag: tag, holding: true)
-        _ = store.focusScreenOpened(tag: tag)
+        XCTAssertFalse(store.focusScreenOpened(tag: tag))
+        XCTAssertTrue(store.focusScreenOpened(tag: tag))
 
         store.wipeAll()
-        await showing(store, transport, tag: tag)
-        await deliver(.focusLayout(tag: tag, tree: tree, focusedPane: "b"), to: transport)
 
-        XCTAssertEqual(front(store, tag), "b", "no hold survives a wipe")
-        XCTAssertFalse(store.focusScreenOpened(tag: tag), "nor the record of an open")
+        XCTAssertFalse(store.focusScreenOpened(tag: tag), "the record of an open does not survive a wipe")
     }
 
     func testARefusalResetsTheHoldAndTheOpenedRecordOfThatFocusOnly() async {
