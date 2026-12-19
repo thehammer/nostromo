@@ -12,6 +12,11 @@ final class QueueTabDedupeTests: XCTestCase {
 
     // MARK: Helpers
 
+    /// Host and device names come wrapped in bidi isolates; compare the visible text.
+    private static func plain(_ text: String) -> String {
+        String(text.unicodeScalars.filter { $0.properties.generalCategory != .format })
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func job(_ id: String) -> MotherJob { MotherJob(id: id, state: "running", title: "A title") }
@@ -97,7 +102,7 @@ final class QueueTabDedupeTests: XCTestCase {
         let list = WaitingList.make(waiting: [], departed: departed, now: now)
         XCTAssertEqual(list.count, 0)
         XCTAssertEqual(list.ended.count, 1)
-        XCTAssertEqual(list.ended.first?.how, "Answered from iPhone")
+        XCTAssertEqual(list.ended.first?.how.map(Self.plain), "Answered from iPhone")
     }
 
     // MARK: - (d) A decision the Waiting list does not hold
@@ -107,7 +112,7 @@ final class QueueTabDedupeTests: XCTestCase {
         let shown = TabBadges.queueTabRows(all, shown: [], primaryHostName: "Sendai")
         let row = shown.first { $0.kind == .decision }
         XCTAssertNotNil(row)
-        XCTAssertEqual(row?.footnote, "Answer it on kobe")
+        XCTAssertEqual(row?.footnote.map(Self.plain), "Answer it on kobe")
     }
 
     func testADifferentDecisionInTheWaitingListDoesNotHideThisOne() {
