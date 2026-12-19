@@ -10,9 +10,29 @@ import Foundation
 
 public enum TabBadges {
 
-    /// Every row but a session's.
-    public static func queueTabRows(_ rows: [MergedQueueRow]) -> [MergedQueueRow] {
-        rows.filter { $0.kind != .session }
+    /// Every row but a session's, and none that the "Waiting on you" list already shows.
+    ///
+    /// `shown` is `push_waiting` plus each departed item (a decision answered there must not flash back as a
+    /// "Needs you" row while its `decision_resolved` is in flight); `nil` (no push model, legacy transport)
+    /// drops nothing. A decision row goes when a shown decision has its request id. An approval row with a
+    /// focus tag goes when a shown approval has the same tag and host (a row with no host is the primary's
+    /// own, `primaryHostName`). A work host's approval row has no tag and stays. Jobs always stay.
+    public static func queueTabRows(_ rows: [MergedQueueRow], shown: [PushWaitingItemWire]? = nil,
+                                    primaryHostName: String? = nil) -> [MergedQueueRow] {
+        rows.filter { row in
+            if row.kind == .session { return false }
+            guard let shown else { return true }
+            switch row.kind {
+            case .decision:
+                guard let id = row.requestId else { return true }
+                return !shown.contains { $0.kind == .decision && $0.requestId == id }
+            case .approval:
+                guard let tag = row.tag, let host = row.host ?? primaryHostName else { return true }
+                return !shown.contains { $0.kind == .approval && $0.tag == tag && $0.host == host }
+            case .job, .session:
+                return true
+            }
+        }
     }
 
     /// The Queue tab's badge: "Waiting on you", which is the app icon's badge (the same items, counted by

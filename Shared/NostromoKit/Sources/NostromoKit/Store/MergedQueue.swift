@@ -51,13 +51,15 @@ public struct MergedQueueRow: Identifiable, Equatable {
     public var statusLine: String? = nil
     /// What the Mac's list orders a job by: `startedAt ?? createdAt` (never `finishedAt`).
     public var listDate: Date? = nil
+    /// A decision row's request id (`nil` for every other kind): what the Queue tab matches against `push_waiting`.
+    public var requestId: String? = nil
 
     public static func == (a: MergedQueueRow, b: MergedQueueRow) -> Bool {
         a.id == b.id && a.hostBadge == b.hostBadge && a.text == b.text && a.needsYou == b.needsYou
             && a.isMetadataOnly == b.isMetadataOnly && a.recency == b.recency
             && a.footnote == b.footnote && a.isLastKnown == b.isLastKnown
             && a.lastKnownLabel == b.lastKnownLabel && a.jobState == b.jobState && a.listDate == b.listDate
-            && a.tag == b.tag && a.statusLine == b.statusLine
+            && a.tag == b.tag && a.statusLine == b.statusLine && a.requestId == b.requestId
     }
 }
 
@@ -174,7 +176,7 @@ public enum MergedQueue {
         return MergedQueueRow(id: "\(host)|decision|\(decision.requestId)", kind: .decision, host: host,
                               hostBadge: nil, isMetadataOnly: false, needsYou: true, text: text, recency: nil,
                               job: nil, session: nil, footnote: answerLine(host: host, metadataOnly: metadataOnly),
-                              isLastKnown: false, lastKnownLabel: nil)
+                              isLastKnown: false, lastKnownLabel: nil, requestId: decision.requestId)
     }
 
     /// The permission requests a focus holds: only a count. A personal host's or the primary's row is
@@ -224,13 +226,15 @@ extension MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: isLastKnown, lastKnownLabel: lastKnownLabel,
-                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate,
+                       requestId: requestId)
     }
 
     fileprivate func with(lastKnown: Bool, label: String?) -> MergedQueueRow {
         MergedQueueRow(id: id, kind: kind, host: host, hostBadge: hostBadge, isMetadataOnly: isMetadataOnly,
                        needsYou: needsYou, text: text, recency: recency, job: job, session: session,
                        footnote: footnote, isLastKnown: lastKnown, lastKnownLabel: label,
-                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate)
+                       jobState: jobState, tag: tag, statusLine: statusLine, listDate: listDate,
+                       requestId: requestId)
     }
 }

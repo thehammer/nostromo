@@ -15,6 +15,7 @@
 import Foundation
 import Combine
 import SwiftUI
+import os
 
 @MainActor
 public final class DaemonStore: ObservableObject {
@@ -188,6 +189,8 @@ public final class DaemonStore: ObservableObject {
     /// (`"mother_jobs"`, `"perri"`, ...). A list shows `MissedUpdatesNotice.text` while its topic is
     /// here; `refreshMissedUpdates()` is the pull-to-refresh that clears them.
     @Published public private(set) var missedUpdates: Set<String> = []
+    /// Where `missedUpdates` comes from: a gap's last number per topic, cleared by a newer full snapshot.
+    private var missedMarks = MissedUpdatesMarks()
 
     /// What each host last reported it may do with content. Kept after the host disconnects, so its
     /// last-known rows keep their shape; a host never heard from is treated as `work`.
@@ -808,6 +811,7 @@ public final class DaemonStore: ObservableObject {
                 if let raw = frame.raw { self?.cache?.record(host: frame.host, raw: raw) }
                 self?.noteRefusal(frame)
                 self?.handle(frame.msg, host: frame.host)
+                self?.noteSnapshot(frame)
             }
             .store(in: &cancellables)
     }
@@ -881,6 +885,7 @@ public final class DaemonStore: ObservableObject {
     /// Pull to refresh after a `gap`: start the subscription over (fresh snapshots, no replay) and
     /// forget the notices.
     public func refreshMissedUpdates() {
+        missedMarks.reset()
         missedUpdates = []
         client.refreshNow()
     }
@@ -894,6 +899,7 @@ public final class DaemonStore: ObservableObject {
         client.resetResume()
         isWiped = true
         drawnReports = [:]
+        missedMarks.reset()
         missedUpdates = []
         approvalGates = [:]
         cache?.wipe()
@@ -1006,6 +1012,21 @@ public final class DaemonStore: ObservableObject {
         default:
             break
         }
+    }
+
+    /// A full snapshot the primary just sent makes its topic current again, so a gap's notice for it goes. Runs
+    /// after `handle` has applied the frame. Only the frames that replace the whole list count: not
+    /// `mother_await_detected` or `mother_notice_state`, which share the Mother topic, and not a satellite's.
+    private func noteSnapshot(_ frame: HostedServerMsg) {
+        guard frame.host == nil, let raw = frame.raw else { return }
+        let topic: String
+        switch frame.msg {
+        case .motherJobs: topic = "mother_jobs"
+        case .perriState: topic = "perri"
+        default: return
+        }
+        missedMarks.noteSnapshot(topic: topic, seq: SeqWire.topicSeq(from: raw)?.seq)
+        if missedUpdates != missedMarks.topics { missedUpdates = missedMarks.topics }
     }
 
     /// Only LIVE lists move the marks: frames replayed from the cache (`hydrateFromCache`) run before any
@@ -1157,9 +1178,12 @@ public final class DaemonStore: ObservableObject {
         case .approvalPending(let tag, let count):
             refreshNeedsYouApprovals(host: "", tag: tag, count: count)
 
-        case .gap(let topic, _, _, _, let reason):
+        case .gap(let topic, _, let from, let to, let reason):
+            Logger(subsystem: "com.hammer.nostromo.kit", category: "DaemonStore")
+                .info("gap topic=\(topic, privacy: .public) reason=\(String(describing: reason), privacy: .public) from=\(from, privacy: .public) to=\(to, privacy: .public)")
             // A daemon restart came with the snapshots that replace the list: nothing to warn of.
-            if reason.mayHaveMissedUpdates { missedUpdates.insert(topic) }
+            missedMarks.noteGap(topic: topic, to: to, reason: reason)
+            missedUpdates = missedMarks.topics
 
         case .hosts(let list):
             let valid = list.filter { HostName.isValid($0.name) }

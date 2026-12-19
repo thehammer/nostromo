@@ -19,3 +19,27 @@ public enum MissedUpdatesNotice {
         !topics.isDisjoint(with: missed)
     }
 }
+
+/// The topics a `gap` marked, each with the highest number the gap covered. A full snapshot of a topic with a
+/// higher number replaces what the gap lost, so it clears the mark. Pure.
+public struct MissedUpdatesMarks: Equatable, Sendable {
+    private var gapTo: [String: UInt64] = [:]
+
+    public init() {}
+
+    public var topics: Set<String> { Set(gapTo.keys) }
+
+    /// A daemon restart came with the snapshots that replace the list: nothing to warn of.
+    public mutating func noteGap(topic: String, to: UInt64, reason: GapReason) {
+        guard reason.mayHaveMissedUpdates else { return }
+        gapTo[topic] = max(gapTo[topic] ?? 0, to)
+    }
+
+    /// A full-replacement frame of `topic`. One with no number cannot be ordered against the gap, so it leaves the mark.
+    public mutating func noteSnapshot(topic: String, seq: UInt64?) {
+        guard let seq, let to = gapTo[topic], seq > to else { return }
+        gapTo.removeValue(forKey: topic)
+    }
+
+    public mutating func reset() { gapTo = [:] }
+}

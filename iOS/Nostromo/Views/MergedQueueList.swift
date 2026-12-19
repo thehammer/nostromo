@@ -15,12 +15,36 @@ import SwiftUI
 import NostromoKit
 
 struct MergedQueueList: View {
-    @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
 
     var body: some View {
+        // The "Waiting on you" section is observed through its own model, so the dedupe against it re-renders
+        // when `push.waiting` changes (`AppSession` does not publish that).
+        if let push = session.push {
+            ObservingQueue(push: push)
+        } else {
+            MergedQueueContent(waiting: nil, departed: nil)
+        }
+    }
+
+    private struct ObservingQueue: View {
+        @ObservedObject var push: PushModel
+
+        var body: some View { MergedQueueContent(waiting: push.waiting, departed: push.departed) }
+    }
+}
+
+/// `waiting` and `departed` are what "Waiting on you" shows (`nil`: no push model), so the rows here leave
+/// those items out.
+private struct MergedQueueContent: View {
+    @EnvironmentObject var store: DaemonStore
+    @EnvironmentObject var session: AppSession
+    let waiting: [PushWaitingItemWire]?
+    let departed: [PushDepartedItem]?
+
+    var body: some View {
         // Sessions of every Mac are the Sessions tab's; this list is jobs, approvals and decisions.
-        let rows = TabBadges.queueTabRows(store.mergedQueue(primaryName: HostNames.primary, includeSessions: false))
+        let rows = store.queueTabRows(primaryName: HostNames.primary, waiting: waiting, departed: departed)
         content(rows)
             .toolbar { ToolbarItem(placement: .topBarLeading) { HostScopePicker() } }
             // A row with no host is the primary's own.

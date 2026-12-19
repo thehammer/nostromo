@@ -269,4 +269,13 @@ extension DaemonStore {
             decisionEnding: { [self] requestId in decisionEndings[requestId] },
             primaryAddress: primaryAddress)
     }
+
+    /// The Queue tab's rows: the merged queue without sessions, and without what `waiting` and `departed`
+    /// (the `push_waiting` list and its recently ended items) already show. `nil` for both means no push model.
+    public func queueTabRows(primaryName: String, waiting: [PushWaitingItemWire]?,
+                             departed: [PushDepartedItem]?) -> [MergedQueueRow] {
+        let shown = waiting.map { $0 + (departed ?? []).map(\.item) }
+        return TabBadges.queueTabRows(mergedQueue(primaryName: primaryName, includeSessions: false),
+                                      shown: shown, primaryHostName: decisionActions.primaryHostName)
+    }
 }
