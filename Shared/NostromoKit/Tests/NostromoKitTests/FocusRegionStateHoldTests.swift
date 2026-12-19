@@ -23,7 +23,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
 
     func testAHeldShowLeavesTheFrontmostPaneAndMarksTheNamedPaneUnread() {
         var state = chatInFront()
-        state.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: "a", focusedPane: "b",
+        state.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: "a", focusedPane: "b",
                     available: available, holding: true)
         XCTAssertEqual(front(state), "repl")
         XCTAssertTrue(state.isUnread(paneId: "b", regionPath: region, contentVersion: 1))
@@ -33,7 +33,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
 
     func testAHeldShowThatNamesThePaneThroughTheTreeAloneMarksItUnread() {
         var state = chatInFront()
-        state.apply(change: .tabMembership, regionPath: region, treeActivePaneId: "a", focusedPane: nil,
+        state.apply(change: .tabMembership(paths: ["root"]), regionPath: region, treeActivePaneId: "a", focusedPane: nil,
                     available: available, holding: true)
         XCTAssertEqual(front(state), "repl")
         XCTAssertTrue(state.isUnread(paneId: "a", regionPath: region, contentVersion: 1))
@@ -42,13 +42,13 @@ final class FocusRegionStateHoldTests: XCTestCase {
     func testNotHoldingTheShowBringsThePaneForwardAsToday() {
         var held = chatInFront()
         var free = chatInFront()
-        free.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: "a", focusedPane: "b", available: available)
+        free.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: "a", focusedPane: "b", available: available)
         XCTAssertEqual(front(free), "b")
         var explicit = chatInFront()
-        explicit.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: "a", focusedPane: "b",
+        explicit.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: "a", focusedPane: "b",
                        available: available, holding: false)
         XCTAssertEqual(explicit, free)
-        held.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: "a", focusedPane: "b",
+        held.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: "a", focusedPane: "b",
                    available: available, holding: true)
         XCTAssertNotEqual(held, free)
     }
@@ -66,7 +66,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
     func testAHeldShowForThePaneAlreadyInFrontMarksNothing() {
         var state = chatInFront()
         let before = state
-        state.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: "repl", focusedPane: "repl",
+        state.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: "repl", focusedPane: "repl",
                     available: available, holding: true)
         XCTAssertEqual(state, before)
     }
@@ -74,7 +74,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
     func testAShowForAPaneNotInTheRegionDoesNothingHeldOrNot() {
         var state = chatInFront()
         let before = state
-        state.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: nil, focusedPane: "elsewhere",
+        state.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: nil, focusedPane: "elsewhere",
                     available: available, holding: true)
         XCTAssertEqual(state, before)
     }
@@ -85,7 +85,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
         state.select(paneId: "c", regionPath: "1", contentVersion: 1)
         let left = ["repl", "a"], right = ["c", "d"]
         for (path, panes) in [("0", left), ("1", right)] {
-            state.apply(change: .activeTabOnly, regionPath: path, treeActivePaneId: nil, focusedPane: "d",
+            state.apply(change: .activeTabOnly(paths: ["root"]), regionPath: path, treeActivePaneId: nil, focusedPane: "d",
                         available: panes, holding: true)
         }
         XCTAssertEqual(front(state, "0", left), "repl")
@@ -96,7 +96,7 @@ final class FocusRegionStateHoldTests: XCTestCase {
 
     func testSelectingTheHeldPaneClearsItsMark() {
         var state = chatInFront()
-        state.apply(change: .activeTabOnly, regionPath: region, treeActivePaneId: nil, focusedPane: "b",
+        state.apply(change: .activeTabOnly(paths: ["root"]), regionPath: region, treeActivePaneId: nil, focusedPane: "b",
                     available: available, holding: true)
         state.select(paneId: "b", regionPath: region, contentVersion: 1)
         XCTAssertEqual(front(state), "b")
