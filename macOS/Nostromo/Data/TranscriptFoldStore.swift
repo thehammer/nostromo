@@ -220,7 +220,7 @@ final class TranscriptFoldStore {
 
     // MARK: - Private state
 
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "TranscriptFoldStore")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "TranscriptFoldStore")
 
     /// The file this store persists to (internal: tests assert the shared one lives in `NostromoHome`).
     let fileURL: URL

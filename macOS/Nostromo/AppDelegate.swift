@@ -4,11 +4,13 @@ import NostromoKit
 import UserNotifications
 import os
 
-private let appLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "AppDelegate")
+private let appLog = Logger(subsystem: "dev.nostromo.mac", category: "AppDelegate")
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMenuActions {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // First: copy preferences from the pre-rename defaults domain before anything reads them.
+        LegacyDefaultsMigration.runForRealApp()
         // Before any connection to the daemon: its `Hello` names this build (`scripts/build-identity.sh`).
         BuildIdentity.report(BuildIdentity(infoDictionary: Bundle.main.infoDictionary))
         AppAppearance.apply(to: NSApplication.shared)
@@ -304,7 +306,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, MainMe
     // MARK: - Terminal
 
     /// The real app's bundle id: the one build that must never show QA-only controls.
-    private static let realBundleIdentifier = "com.hammer.nostromo"
+    private static let realBundleIdentifier = "dev.nostromo.mac"
 
     private var isQAInstance: Bool { Bundle.main.bundleIdentifier != Self.realBundleIdentifier }
 

@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "diagnostics")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "diagnostics")
 
 /// Reports what the transcript is actually costing, without a debugger.
 ///

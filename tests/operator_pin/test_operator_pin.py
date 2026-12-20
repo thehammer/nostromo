@@ -57,8 +57,8 @@ CHECKS = os.path.join(REPO_ROOT, "scripts", "lib", "operator-app-checks.sh")
 INSTALL = os.path.join(REPO_ROOT, "scripts", "install-operator-app.sh")
 MAKEFILE = os.path.join(REPO_ROOT, "Makefile")
 
-IDENTIFIER = "com.hammer.nostromo"
-QA_IDENTIFIER = "com.hammer.nostromo.qa"
+IDENTIFIER = "dev.nostromo.mac"
+QA_IDENTIFIER = "dev.nostromo.mac.qa"
 EXECUTABLE = "Nostromo"
 MARKER_ENV = "OPERATOR_PIN_TEST_MARKER"
 
@@ -355,7 +355,7 @@ class SignOperatorAppTests(_Scratch):
         self.assertIn("com.example.other", r.stderr, "the refusal should name the identifier")
 
     def test_refuses_an_identifier_that_only_starts_like_nostromo(self):
-        for ident in ("com.hammer.nostromo.evil", "com.hammer.nostromoqa", "com.hammer"):
+        for ident in ("dev.nostromo.mac.evil", "dev.nostromo.macqa", "dev.nostromo"):
             with self.subTest(ident=ident):
                 r = self.sign(self.make_app(identifier=ident))
                 self.assertRefused(r, f"identifier {ident}")
@@ -543,7 +543,7 @@ class WriteOperatorPinTests(_Scratch):
 
     # -- refusals: the pin is not written, and an existing one is untouched --
 
-    PREVIOUS = b"# previous pin\nidentifier com.hammer.nostromo\ncdhash " + b"0" * 40 + b"\n"
+    PREVIOUS = b"# previous pin\nidentifier dev.nostromo.mac\ncdhash " + b"0" * 40 + b"\n"
 
     def seed_previous_pin(self):
         os.makedirs(self.pin_dir, exist_ok=True)

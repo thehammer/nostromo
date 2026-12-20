@@ -3,7 +3,7 @@ import Combine
 import os
 import NostromoKit
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "chat")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "chat")
 
 // MARK: - SessionHealth
 

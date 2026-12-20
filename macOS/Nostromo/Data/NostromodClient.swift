@@ -3,7 +3,7 @@ import Combine
 import os
 import NostromoKit
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "ipc")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "ipc")
 
 // MARK: - Wire types (ClientMsg outbound)
 
@@ -983,7 +983,7 @@ class NostromodClient {
     /// Whether the "not verified as the operator" error was logged already.
     private var loggedNoOperatorNonce = false
     private let socketPath: String
-    private let q = DispatchQueue(label: "com.hammer.nostromo.ipc", qos: .utility)
+    private let q = DispatchQueue(label: "dev.nostromo.mac.ipc", qos: .utility)
     private var reconnectDelay: TimeInterval = 1.0
     private let encoder = JSONEncoder()
     private let decoder: JSONDecoder = {
@@ -2141,7 +2141,7 @@ class NostromodClient {
 
     /// The most input bytes a terminal frame carries and still goes out on the calling thread.
     static let terminalInlineInputBytes = 4096
-    private let terminalWriteQueue = DispatchQueue(label: "com.hammer.nostromo.ipc.terminal-write", qos: .userInitiated)
+    private let terminalWriteQueue = DispatchQueue(label: "dev.nostromo.mac.ipc.terminal-write", qos: .userInitiated)
     private let terminalWritesLock = NSLock()
     /// Terminal frames queued on `terminalWriteQueue` and not yet written. Guarded by `terminalWritesLock`.
     private var terminalWritesPending = 0

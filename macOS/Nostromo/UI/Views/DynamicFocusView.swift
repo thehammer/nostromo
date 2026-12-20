@@ -7,7 +7,7 @@ import NostromoKit
 /// Counts, ids, kinds and geometry only — never pane content. A `pr_list`
 /// carries repo names and PR titles and must not reach the system log.
 /// See `docs/diagnostics.md` for how to read this category's timeline.
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "panes")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "panes")
 
 /// Renders a focus's agent-authored pane tree as nested NSSplitViews (plus, as
 /// of W1 — curated-agent-views, `TabRegionView` for any `PaneTree.tabs` node).

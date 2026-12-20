@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "files")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "files")
 
 /// Polls the flat files that nostromd and Bishop write on a 5-second timer.
 ///

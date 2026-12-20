@@ -4,7 +4,7 @@ import NostromoKit
 import os
 import SwiftUI
 
-private let layoutLog = Logger(subsystem: "com.hammer.nostromo", category: "layout")
+private let layoutLog = Logger(subsystem: "dev.nostromo.mac", category: "layout")
 
 /// Root content view — vertical nav sidebar (left), content area (right of sidebar),
 /// pace bars (just above status bar), status bar (bottom of content area).

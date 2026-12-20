@@ -22,7 +22,7 @@ SCRIPTS = ("terminal-remote.sh", "terminal-local.sh", "terminal-hazard.sh")
 # refusal tests above run on), but they stop their instance the same way and share the not-visible early exit, so
 # the isolation-guard reporting is held for all five.
 VISIBILITY_SCRIPTS = SCRIPTS + ("terminal-follow.sh", "terminal-staging.sh")
-MARKERS = ("FIXTURE:x", "WAKE:basic:/tmp/x", "com.hammer.nostromo.qa", "/tmp/nostromo-qa-1234", "cody-qa-x", "qa-approvals")
+MARKERS = ("FIXTURE:x", "WAKE:basic:/tmp/x", "dev.nostromo.mac.qa", "/tmp/nostromo-qa-1234", "cody-qa-x", "qa-approvals")
 
 STUB = """#!/bin/sh
 echo "$0 $*" >> "$STUB_LOG"
@@ -170,7 +170,7 @@ class TerminalScriptSourceTest(unittest.TestCase):
         lib = self.read("lib", "qa-visible.sh")
         self.assertRegex(lib, r"(?m)^qa_refuse_real_model\(\)")
         self.assertRegex(lib, r"(?m)^qa_refuse_dirty_real_home\(\)")
-        for marker in (r"FIXTURE:", r"WAKE:basic:", r"com\.hammer\.nostromo\.qa", r"nostromo-qa-", r"cody-qa-", r"qa-approvals"):
+        for marker in (r"FIXTURE:", r"WAKE:basic:", r"dev\.nostromo\.mac\.qa", r"nostromo-qa-", r"cody-qa-", r"qa-approvals"):
             self.assertIn(marker, lib)
 
     def test_each_script_calls_both_guards_before_it_starts_anything(self):

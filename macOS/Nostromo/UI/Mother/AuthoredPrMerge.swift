@@ -12,7 +12,7 @@ import os
 // daemon enforces every rule again (a human approved, checks are green, Perri approved the exact head the row
 // showed). There is exactly one verb, no admin path and no other way to a merge.
 
-private let mergeLog = Logger(subsystem: "com.hammer.nostromo", category: "authored-prs")
+private let mergeLog = Logger(subsystem: "dev.nostromo.mac", category: "authored-prs")
 
 // MARK: - Transport
 

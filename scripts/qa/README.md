@@ -94,14 +94,14 @@ approvals dir. If only the isolation guard failed, the app is already gone, so y
 `~/.nostromo/approvals/audit-YYYY-MM-DD.jsonl` whenever real agent traffic asks for an approval during a run.
 Append-only growth of such a file (and a new dated `audit-*.jsonl`) does not fail the guard. Any other change in
 `~/.nostromo/approvals/` does (a changed prefix, a shrink, a deleted audit file, any other new or changed file), and so
-does an appended line that mentions the QA root path, `FIXTURE:` or the bundle id `com.hammer.nostromo.qa`.
+does an appended line that mentions the QA root path, `FIXTURE:` or the bundle id `dev.nostromo.mac.qa`.
 The snapshot keeps only each file's length and a SHA-256 of its bytes, never its content, and a failure names the
 file and the kind of marker, never the line.
 
 **The app's home.** The clone resolves `~/.nostromo` through `NostromoHome` (`macOS/Nostromo/Data/NostromoHome.swift`),
 not `FileManager.homeDirectoryForCurrentUser`, which ignores `HOME` (the system user database decides) and once let
 the clone write its focus and placement log into the user's real `~/.nostromo`. The script sets
-`NOSTROMO_QA_HOME=<qa_root>/home`; the helper honours it only for the bundle id `com.hammer.nostromo.qa` and only for
+`NOSTROMO_QA_HOME=<qa_root>/home`; the helper honours it only for the bundle id `dev.nostromo.mac.qa` and only for
 an existing absolute directory, so the real app can never be redirected by its environment.
 The guard also scans the other top-level `~/.nostromo/*.json` and `~/.nostromo/logs/*.log` files that changed during
 the run: a change fails only if the new bytes mention the QA root path, `FIXTURE:`, the QA bundle id, `cody-qa-` or
@@ -113,7 +113,7 @@ the run: a change fails only if the new bytes mention the QA root path, `FIXTURE
 The socket is **opt-in** and the scripts never enable it. If it is off they print how to turn it on
 yourself and exit 2:
 
-    defaults write com.hammer.nostromo AppControlEnabled -bool true   # then relaunch Nostromo
+    defaults write dev.nostromo.mac AppControlEnabled -bool true   # then relaunch Nostromo
 
     scripts/qa/teri-fred-smoke.sh
     QA_SCREEN=Sceptre scripts/qa/teri-fred-smoke.sh     # the window on that display
@@ -275,4 +275,4 @@ Every refusal fails closed: what cannot be checked is refused. `scripts/qa/tests
 
 ## Window visibility and the isolation guard's `defaults` check
 
-A freshly launched QA window is briefly invisible, so every script that needs a visible window waits for it (up to 45 s) before reporting INCONCLUSIVE; the terminal scripts share `lib/qa-visible.sh`. The isolation guard (`qa-instance.sh stop`) treats a changed `defaults export com.hammer.nostromo` like the user's other state files: the real app rewrites its preferences during a run, so a change fails the guard only when the export carries a QA marker (QA root path, QA bundle id, `cody-qa-`, the run's temp directory name, `.nostromo-qa-root`). Otherwise it prints `NOTE: real app wrote its preferences during the run; no QA marker found`. Marker kinds are reported, never the export's content.
+A freshly launched QA window is briefly invisible, so every script that needs a visible window waits for it (up to 45 s) before reporting INCONCLUSIVE; the terminal scripts share `lib/qa-visible.sh`. The isolation guard (`qa-instance.sh stop`) treats a changed `defaults export dev.nostromo.mac` like the user's other state files: the real app rewrites its preferences during a run, so a change fails the guard only when the export carries a QA marker (QA root path, QA bundle id, `cody-qa-`, the run's temp directory name, `.nostromo-qa-root`). Otherwise it prints `NOTE: real app wrote its preferences during the run; no QA marker found`. Marker kinds are reported, never the export's content.

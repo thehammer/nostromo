@@ -311,7 +311,7 @@ make install-daemon
 
 This builds `nostromd` and the `nostromo` CLI in release mode, copies them to
 `~/.local/bin`, writes a launchd plist to
-`~/Library/LaunchAgents/com.hammer.nostromd.plist`, and bootstraps it so it
+`~/Library/LaunchAgents/dev.nostromo.nostromd.plist`, and bootstraps it so it
 starts at login.
 
 ### Keep Keychain trust across rebuilds
@@ -384,7 +384,7 @@ tail -f ~/.cache/nostromd/log/stdout.log
 tail -f ~/.cache/nostromd/log/stderr.log
 
 # launchctl status (macOS)
-launchctl print gui/$(id -u)/com.hammer.nostromd
+launchctl print gui/$(id -u)/dev.nostromo.nostromd
 
 # systemd status (Linux)
 systemctl --user status nostromd

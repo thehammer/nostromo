@@ -25,8 +25,8 @@ final class WindowPlacementLog {
 
     private let fileURL: URL
     private let maxBytes: Int
-    private let queue = DispatchQueue(label: "com.hammer.nostromo.window-placement-log")
-    private let osLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "WindowPlacement")
+    private let queue = DispatchQueue(label: "dev.nostromo.mac.window-placement-log")
+    private let osLog = Logger(subsystem: "dev.nostromo.mac", category: "WindowPlacement")
     private let formatter = ISO8601DateFormatter()
 
     init(fileURL: URL, maxBytes: Int = WindowPlacementLog.defaultMaxBytes) {

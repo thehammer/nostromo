@@ -10,8 +10,8 @@ import os
 /// why a call that took three and a half minutes and a call that took three
 /// milliseconds were indistinguishable from the timeline, and why diagnosing
 /// the 2026-09-09 beachball needed a live `sample` of the running process.
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "transcript")
-private let signposter = OSSignposter(subsystem: "com.hammer.nostromo", category: "transcript")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "transcript")
+private let signposter = OSSignposter(subsystem: "dev.nostromo.mac", category: "transcript")
 
 // MARK: - ReplView
 

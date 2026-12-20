@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "terminal")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "terminal")
 
 /// How long a typed key takes to show up: from the key going down in a terminal view to the first
 /// output after it being fed to that view. In-process and on demand, like `IPCLatencyStats`: nothing

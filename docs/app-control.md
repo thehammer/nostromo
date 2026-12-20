@@ -8,11 +8,11 @@ a script or an agent instead of a human watching the screen.
 
 The socket can click anything in the app, so it is **opt-in**:
 
-    defaults write com.hammer.nostromo AppControlEnabled -bool true   # then relaunch
+    defaults write dev.nostromo.mac AppControlEnabled -bool true   # then relaunch
     # or, for one launch:  open --env NOSTROMO_APP_CONTROL=1 /Applications/Nostromo.app
 
 It listens at `~/.nostromo/app-control.sock` (mode 0600, owner only). Turn it
-off with `defaults delete com.hammer.nostromo AppControlEnabled`.
+off with `defaults delete dev.nostromo.mac AppControlEnabled`.
 
 ## Why events go through `sendEvent`
 
@@ -189,7 +189,7 @@ at all) is in [`operator-app-trust.md`](operator-app-trust.md).
 
 **QA-only switch.** An isolated QA build may accept synthetic input on those
 controls when it is launched with `NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1` **and**
-its bundle id is not `com.hammer.nostromo`. The user's app never honours it.
+its bundle id is not `dev.nostromo.mac`. The user's app never honours it.
 
 ## Task windows are out of reach
 
@@ -204,7 +204,7 @@ that hides terminal pixels (see "Screenshots hide terminals"). The only live sig
 
 A terminal's screen is read through `nostromo.read_terminal_screen` only (it needs a follow and
 is redacted by the daemon). A picture of the window would bypass that, so `screenshot` does not
-show terminal pixels in the real app (`com.hammer.nostromo`, where
+show terminal pixels in the real app (`dev.nostromo.mac`, where
 `SyntheticInputGate.allowsSynthetic` is false):
 
 - Every terminal pane's body (everything under its header: the terminal, a mirror's clipped
@@ -241,7 +241,7 @@ show terminal pixels in the real app (`com.hammer.nostromo`, where
 - If a terminal's area cannot be placed in the capture (not in the window, no finite frame, a capture
   that does not match its window), the screenshot is **refused** with `screenshot refused: ...`, and
   nothing is written.
-- A QA build (`NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1`, bundle id other than `com.hammer.nostromo`)
+- A QA build (`NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1`, bundle id other than `dev.nostromo.mac`)
   gets the unchanged picture, so `terminal-local.sh`-style QA still sees what the terminal drew.
 
 `screenshot` is the only app-control command that returns pixels or image data (`paste --image` and
@@ -270,14 +270,14 @@ coordinates and from there to pixels (scale from the image size, y flipped, roun
 ## Isolated QA instance
 
 `scripts/qa/qa-instance.sh start [--no-synthetic]` (also `env`, `status`, `stop`) launches a worktree
-`nostromd` and a clone of the app (`com.hammer.nostromo.qa`, signed and pinned like the operator app)
+`nostromd` and a clone of the app (`dev.nostromo.mac.qa`, signed and pinned like the operator app)
 under a temp `HOME`, with its own sockets, the fake CLI (`scripts/qa/fake-claude`) and the guard binary.
 It never touches the user's app, daemon or `~/.nostromo`. The clone's control socket is
 `$QA_ROOT/app-control.sock`: `NOSTROMO_APP_CONTROL_SOCKET` (read by `AppControlServer`) or
 `bin/nostromo-app --socket PATH` select it. `start` launches the clone with
 `NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT=1` unless `--no-synthetic`. An isolation guard compares the user's
 `~/.nostromo/{focuses,daemon-panes,daemon-sessions,daemon-terminals}.json`, `approvals/` (file list and
-sizes), `app-control.sock` inode, `defaults export com.hammer.nostromo` and the user's `nostromd`/Nostromo
+sizes), `app-control.sock` inode, `defaults export dev.nostromo.mac` and the user's `nostromd`/Nostromo
 pids before `start` and after `stop`, and `stop` exits non-zero if anything changed.
 `scripts/qa/approvals-qa-smoke.sh` (also `terminal-qa-smoke.sh`) proves it end to end. It needs a
 logged-in, awake display: not headless, not CI.

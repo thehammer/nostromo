@@ -35,7 +35,7 @@ operator_app_archs() {
 # Exit non-zero unless <app>'s signature verifies (`codesign --verify --strict`)
 # and every architecture slice of it is signed with the
 # hardened runtime, carries no forbidden entitlement, and has the identifier
-# com.hammer.nostromo or com.hammer.nostromo.qa.
+# dev.nostromo.mac or dev.nostromo.mac.qa.
 assert_operator_app() {
   local app=$1 info ents id arch archs ent
   [ -d "$app" ] || operator_app_fail "$app is not an app bundle"
@@ -43,8 +43,8 @@ assert_operator_app() {
   info=$(codesign -dv "$app" 2>&1) || operator_app_fail "$app is not signed: $info"
   id=$(sed -n 's/^Identifier=//p' <<<"$info")
   case "$id" in
-    com.hammer.nostromo | com.hammer.nostromo.qa) ;;
-    *) operator_app_fail "$app has identifier '$id', not com.hammer.nostromo or com.hammer.nostromo.qa" ;;
+    dev.nostromo.mac | dev.nostromo.mac.qa) ;;
+    *) operator_app_fail "$app has identifier '$id', not dev.nostromo.mac or dev.nostromo.mac.qa" ;;
   esac
   archs=$(operator_app_archs "$app")
   [ -n "$archs" ] || operator_app_fail "$app: lipo reports no architectures"

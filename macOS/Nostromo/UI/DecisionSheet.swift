@@ -1,7 +1,7 @@
 import AppKit
 import os
 
-private let sheetLog = Logger(subsystem: "com.hammer.nostromo", category: "decisions")
+private let sheetLog = Logger(subsystem: "dev.nostromo.mac", category: "decisions")
 
 /// A daemon-driven decision modal: an agent poses a question with a fixed set
 /// of choices, and this sheet returns the operator's pick (or an explicit

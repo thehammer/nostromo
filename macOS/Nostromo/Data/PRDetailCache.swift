@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "prDetailCache")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "prDetailCache")
 
 /// Bounds `AppStore.prDetailCache`'s retention of `PRDetail` (which carries
 /// the full unified diff text) with an LRU eviction policy.

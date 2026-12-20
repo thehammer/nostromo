@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import os
 
-private let envLog = Logger(subsystem: "com.hammer.nostromo", category: "env-access")
+private let envLog = Logger(subsystem: "dev.nostromo.mac", category: "env-access")
 
 /// The single app-wide owner of the database-tunnel confirm sheet.
 ///

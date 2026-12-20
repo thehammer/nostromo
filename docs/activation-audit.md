@@ -8,10 +8,10 @@ external logger `scripts/debug/space-watch.sh` (`~/.nostromo-debug/space-watch.l
 ## Where the lines go
 
 - `~/.nostromo/logs/window-placement.log`, scope `[activation]`
-- unified log, subsystem `com.hammer.nostromo.mac`, category `WindowPlacement`, info level
+- unified log, subsystem `dev.nostromo.mac`, category `WindowPlacement`, info level
 
 ```
-log show --last 1h --predicate 'subsystem == "com.hammer.nostromo.mac"' | grep -i activation
+log show --last 1h --predicate 'subsystem == "dev.nostromo.mac"' | grep -i activation
 ```
 
 ## Line format

@@ -123,7 +123,7 @@ final class TurnPayloadStore {
     /// older dispatch.
     private var inFlight: [UUID: Int] = [:]
     private var nextDispatchStamp = 0
-    private let queue = DispatchQueue(label: "com.hammer.nostromo.payload", qos: .utility)
+    private let queue = DispatchQueue(label: "dev.nostromo.mac.payload", qos: .utility)
 
     /// Registers `ids` to a new dispatch and returns its stamp.
     private func beginCompaction(of ids: [UUID]) -> Int {

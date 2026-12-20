@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "perri-view")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "perri-view")
 
 // MARK: - CiState display extensions (AppKit colours live here, not in Models.swift)
 

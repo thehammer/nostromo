@@ -22,10 +22,10 @@ final class AppearanceStore: ObservableObject {
     /// Under XCTest (the test bundle, or the app a test hosts) a throwaway suite, so no test reads or
     /// writes the operator's real setting.
     static let shared = AppearanceStore(defaults: NostromoHome.isRunningUnderTests
-        ? UserDefaults(suiteName: "com.hammer.nostromo.tests.appearance.\(ProcessInfo.processInfo.processIdentifier)") ?? .standard
+        ? UserDefaults(suiteName: "dev.nostromo.mac.tests.appearance.\(ProcessInfo.processInfo.processIdentifier)") ?? .standard
         : .standard)
 
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "settings")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "settings")
 
     @Published private(set) var settings: AppearanceSettings
     @Published private(set) var resolved: ResolvedAppearance

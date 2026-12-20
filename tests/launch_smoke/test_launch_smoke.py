@@ -2074,7 +2074,7 @@ class GeometryJudgedPaneCountTests(unittest.TestCase):
 # Process-snapshot isolation invariant: no nostromd/mother/claude process
 # started during a run. Per the same discipline `_warn_if_isolation_broken`
 # already applies to the focuses.json hash and the
-# `defaults export com.hammer.nostromo` domain, this is a third isolation
+# `defaults export dev.nostromo.mac` domain, this is a third isolation
 # invariant — WARNING-only, never a verdict input, and NOT a new GATE/REACH
 # detector (the plan caps verdict detectors at 4 GATE + 3 REACH). Only the
 # pure parsing/diffing logic is tested here; the impure `ps` invocation and
@@ -2249,7 +2249,7 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         )
         bundle_id_of, calls = self._recording_bundle_id_of({})
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertIsNone(result)
@@ -2266,10 +2266,10 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
             "  800 /Applications/Nostromo.app/Contents/MacOS/Nostromo\n"
         )
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            "/Applications/Nostromo.app/Contents/MacOS/Nostromo": "com.hammer.nostromo",
+            "/Applications/Nostromo.app/Contents/MacOS/Nostromo": "dev.nostromo.mac",
         })
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertIsNone(result)
@@ -2281,10 +2281,10 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         )
         text = f"  PID COMMAND\n  900 {clone_path}\n"
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            clone_path: "com.hammer.nostromo.smoke",
+            clone_path: "dev.nostromo.mac.smoke",
         })
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertEqual(result, 900)
@@ -2293,10 +2293,10 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         clone_path = "/tmp/x/Nostromo.app/Contents/MacOS/Nostromo"
         text = f"  PID COMMAND\n  111 {clone_path}\n"
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            clone_path: "com.hammer.nostromo.smoke",
+            clone_path: "dev.nostromo.mac.smoke",
         })
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=111, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=111, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertIsNone(result)
@@ -2306,7 +2306,7 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         text = f"  PID COMMAND\n  222 {clone_path}\n"
         bundle_id_of, _calls = self._recording_bundle_id_of({})  # Info.plist unreadable -> None
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertIsNone(result)
@@ -2329,10 +2329,10 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         clone_path = "/tmp/x/Nostromo.app/Contents/MacOS/Nostromo"
         text = f"  PID COMMAND\n\n   \n  333 {clone_path}\n"
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            clone_path: "com.hammer.nostromo.smoke",
+            clone_path: "dev.nostromo.mac.smoke",
         })
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertEqual(result, 333)
@@ -2341,11 +2341,11 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
         clone_path = "/tmp/x/Nostromo.app/Contents/MacOS/Nostromo"
         text = f"  PID COMMAND\n  notapid {clone_path}\n  444 {clone_path}\n"
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            clone_path: "com.hammer.nostromo.smoke",
+            clone_path: "dev.nostromo.mac.smoke",
         })
         try:
             result = launch_smoke.nostromo_pid_from_ps_output(
-                text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+                text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
                 bundle_id_of=bundle_id_of,
             )
         except Exception as e:  # noqa: BLE001 - the contract says this must never raise
@@ -2361,11 +2361,11 @@ class NostromoPidFromPsOutputTests(unittest.TestCase):
             f"  556 {clone_path_b}\n"
         )
         bundle_id_of, _calls = self._recording_bundle_id_of({
-            clone_path_a: "com.hammer.nostromo.smoke",
-            clone_path_b: "com.hammer.nostromo.smoke",
+            clone_path_a: "dev.nostromo.mac.smoke",
+            clone_path_b: "dev.nostromo.mac.smoke",
         })
         result = launch_smoke.nostromo_pid_from_ps_output(
-            text, exclude_pid=999, clone_bundle_id="com.hammer.nostromo.smoke",
+            text, exclude_pid=999, clone_bundle_id="dev.nostromo.mac.smoke",
             bundle_id_of=bundle_id_of,
         )
         self.assertEqual(result, 555)

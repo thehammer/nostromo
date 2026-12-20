@@ -32,7 +32,7 @@ qa_wait_visible() {
 # sourcing this file. Each fails CLOSED: anything it cannot check is a refusal.
 
 # The marker kinds a QA run leaves behind (the same list the isolation guard and approvals-card.sh use).
-QA_MARKER_PATTERN='FIXTURE:|WAKE:basic:|com\.hammer\.nostromo\.qa|nostromo-qa-|cody-qa-|qa-approvals'
+QA_MARKER_PATTERN='FIXTURE:|WAKE:basic:|dev\.nostromo\.mac\.qa|nostromo-qa-|cody-qa-|qa-approvals'
 QA_ROOT_MARKER=".nostromo-qa-root"
 
 # NOSTROMO_QA_CLAUDE_BIN makes qa-instance.sh hand a real CLI to the QA daemon: tokens would be spent.

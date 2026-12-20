@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "pane-blank")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "pane-blank")
 
 /// What `PaneRenderWatch` needs to know about a transcript pane. `ReplView` is the only conformer.
 protocol PaneRenderSubject: TranscriptDiagnostics.Reporting {

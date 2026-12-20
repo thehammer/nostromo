@@ -50,7 +50,7 @@ install: release
 	    echo "note: ~/.local/bin/nostromo and ~/.cargo/bin/nostromo differ; PATH resolves $$(command -v nostromo) first"; \
 	  fi
 	@# Restart the daemon if it's registered with launchd so the new binary takes effect.
-	@launchctl kickstart -k "gui/$$(id -u)/com.hammer.nostromd" 2>/dev/null && echo "nostromd restarted" || echo "nostromd not registered with launchd (skipping restart)"
+	@launchctl kickstart -k "gui/$$(id -u)/dev.nostromo.nostromd" 2>/dev/null && echo "nostromd restarted" || echo "nostromd not registered with launchd (skipping restart)"
 
 test:
 	cargo test
@@ -245,26 +245,39 @@ install-daemon: daemon
 	    rm -f "$$stage_cli"; \
 	    echo "install-daemon: warning: could not install the nostromo CLI; the daemon is installed" >&2; \
 	  fi
+	@# Migration: com.hammer.nostromd is the pre-rename label. Boot it out and drop its plist so
+	@# only one nostromd agent is ever registered.
+	@if launchctl print "gui/$$(id -u)/com.hammer.nostromd" >/dev/null 2>&1; then \
+		launchctl bootout "gui/$$(id -u)/com.hammer.nostromd" 2>/dev/null || true; \
+		for i in $$(seq 1 20); do \
+			launchctl print "gui/$$(id -u)/com.hammer.nostromd" >/dev/null 2>&1 || break; \
+			sleep 0.25; \
+		done; \
+	fi
+	rm -f "$(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
 	sed \
 		-e 's|__PREFIX__|$(HOME)/.local|g' \
 		-e 's|__HOME__|$(HOME)|g' \
-		dist/launchd/com.hammer.nostromd.plist \
-		> "$(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
-	@echo "Installed plist to $(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
-	@launchctl bootout "gui/$$(id -u)/com.hammer.nostromd" 2>/dev/null || true
+		dist/launchd/dev.nostromo.nostromd.plist \
+		> "$(HOME)/Library/LaunchAgents/dev.nostromo.nostromd.plist"
+	@echo "Installed plist to $(HOME)/Library/LaunchAgents/dev.nostromo.nostromd.plist"
+	@launchctl bootout "gui/$$(id -u)/dev.nostromo.nostromd" 2>/dev/null || true
 	@# bootout is asynchronous — the service keeps tearing down after the command
 	@# returns. Bootstrapping immediately races it and fails with "Input/output
 	@# error" (5). Poll until the old instance is fully unloaded (max ~5s) first.
 	@for i in $$(seq 1 20); do \
-		launchctl print "gui/$$(id -u)/com.hammer.nostromd" >/dev/null 2>&1 || break; \
+		launchctl print "gui/$$(id -u)/dev.nostromo.nostromd" >/dev/null 2>&1 || break; \
 		sleep 0.25; \
 	done
-	launchctl bootstrap "gui/$$(id -u)" "$(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
-	@echo "nostromd loaded — check status with: launchctl print gui/$$(id -u)/com.hammer.nostromd"
+	launchctl bootstrap "gui/$$(id -u)" "$(HOME)/Library/LaunchAgents/dev.nostromo.nostromd.plist"
+	@echo "nostromd loaded — check status with: launchctl print gui/$$(id -u)/dev.nostromo.nostromd"
 
 ## Unload and remove the nostromd launchd agent and binary.
 uninstall-daemon:
 	@$(RESTART_GUARD)
+	launchctl bootout "gui/$$(id -u)/dev.nostromo.nostromd" 2>/dev/null || true
+	rm -f "$(HOME)/Library/LaunchAgents/dev.nostromo.nostromd.plist"
+	@# com.hammer.nostromd is the pre-rename label.
 	launchctl bootout "gui/$$(id -u)/com.hammer.nostromd" 2>/dev/null || true
 	rm -f "$(HOME)/Library/LaunchAgents/com.hammer.nostromd.plist"
 	@dest="$(HOME)/.local/bin/nostromd"; real=$$(readlink "$$dest" 2>/dev/null || echo "$$dest"); \

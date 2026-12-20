@@ -3,8 +3,8 @@ import Foundation
 import NostromoKit
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "loadharness")
-private let signposter = OSSignposter(subsystem: "com.hammer.nostromo", category: "loadharness")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "loadharness")
+private let signposter = OSSignposter(subsystem: "dev.nostromo.mac", category: "loadharness")
 
 /// Drives the real transcript code path with synthetic traffic, so the numeric
 /// acceptance criteria can be measured on a real app with a real window and a

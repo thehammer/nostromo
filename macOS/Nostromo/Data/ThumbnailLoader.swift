@@ -21,7 +21,7 @@ enum ThumbnailLoader {
     /// Points of the chip this thumbnail fills.
     static let chipSize: CGFloat = 36
 
-    private static let queue = DispatchQueue(label: "com.hammer.nostromo.thumbnail",
+    private static let queue = DispatchQueue(label: "dev.nostromo.mac.thumbnail",
                                              qos: .userInitiated)
 
     /// Decode `url` to a thumbnail no larger than `size` points at `scale`, off

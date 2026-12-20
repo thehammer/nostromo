@@ -12,8 +12,8 @@ import AppKit
 
 final class SyntheticInputGateTests: MouseQueueTestCase {
 
-    private let userApp = "com.hammer.nostromo"
-    private let qaApp = "com.hammer.nostromo.qa"
+    private let userApp = "dev.nostromo.mac"
+    private let qaApp = "dev.nostromo.mac.qa"
     private let flag = "NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT"
 
     private func realEvent() -> NSEvent {

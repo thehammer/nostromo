@@ -12,7 +12,7 @@ import os
 // Start and send, Unlink) first asks `HumanGesture`: input synthesised by the app-control socket, an
 // Accessibility press or a stale event does nothing, and is logged by code only.
 
-private let handoffLog = Logger(subsystem: "com.hammer.nostromo", category: "authored-prs")
+private let handoffLog = Logger(subsystem: "dev.nostromo.mac", category: "authored-prs")
 
 // MARK: - Human gesture
 

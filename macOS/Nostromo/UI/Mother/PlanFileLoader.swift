@@ -152,7 +152,7 @@ final class PlanFileLoader {
     private let reader: Reader
     private let scheduler: PlanReloadScheduler
     private let readQueue: DispatchQueue
-    private let watchQueue = DispatchQueue(label: "com.hammer.nostromo.plan-watch", qos: .utility)
+    private let watchQueue = DispatchQueue(label: "dev.nostromo.mac.plan-watch", qos: .utility)
     /// Events are coalesced over this long before a reload.
     let debounce: TimeInterval
     private var source: DispatchSourceFileSystemObject?

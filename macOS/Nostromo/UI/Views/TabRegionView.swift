@@ -8,7 +8,7 @@ import os
 /// and the clipped caption shipped unnoticed. Keep these lines even though
 /// the bug is fixed — they're the only way the next regression here is
 /// diagnosable from the timeline instead of a screenshot.
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "panes")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "panes")
 
 /// Pins a child into a container so that the child can never make its window taller.
 ///

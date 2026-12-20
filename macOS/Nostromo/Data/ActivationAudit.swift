@@ -5,7 +5,7 @@ import os
 /// plus the system events around them (activation, Space and screen changes). No behaviour.
 ///
 /// Lines go to the placement log (`~/.nostromo/logs/window-placement.log`, scope `activation`) and
-/// the unified log (subsystem `com.hammer.nostromo.mac`, category `WindowPlacement`). Correlate
+/// the unified log (subsystem `dev.nostromo.mac`, category `WindowPlacement`). Correlate
 /// by timestamp with `scripts/debug/space-watch.sh`; see `docs/activation-audit.md`.
 ///
 /// Privacy: the line carries the call-site reason, flags, display UUIDs and window counts/states

@@ -28,7 +28,7 @@ final class RatioPersistencePolicyTests: XCTestCase {
     // MARK: 1. The regression case: the operator's actual corrupted value
 
     func testTheObservedCollapsedRatio977022MustNeverBePersisted() {
-        // The literal value read straight off `defaults read com.hammer.nostromo`
+        // The literal value read straight off `defaults read dev.nostromo.mac`
         // for the corrupted operator whose report started this fix: the detail
         // region had collapsed to a near-zero-width pane, and because that
         // ratio had already been written to disk, it outranked every

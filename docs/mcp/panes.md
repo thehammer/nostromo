@@ -348,7 +348,7 @@ Two things guard that state so it can't strand the operator:
   fails this check (or whose element count no longer matches the split's
   child count) is discarded the next time that split is built rather than
   applied. If a focus's detail region ever renders at implausible width, look
-  at `defaults read com.hammer.nostromo` for a `nostromo.dynlayout.*` key
+  at `defaults read dev.nostromo.mac` for a `nostromo.dynlayout.*` key
   before suspecting the daemon's tree.
 
 ### Client rendering (iOS): two presentations, one width test

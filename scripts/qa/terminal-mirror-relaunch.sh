@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of terminal slice 1e (mirroring across windows, app relaunch, daemon stopped) in the ISOLATED QA
-# instance only: a worktree nostromd plus a com.hammer.nostromo.qa clone of the app, started and stopped by
+# instance only: a worktree nostromd plus a dev.nostromo.mac.qa clone of the app, started and stopped by
 # qa-instance.sh. Never the user's app, daemon or ~/.nostromo. Only the QA clone and the QA daemon are killed or
 # restarted, each by the pid recorded in $QA_ROOT/state.json (lib/terminal_restart.py checks it is still the process
 # the instance started).

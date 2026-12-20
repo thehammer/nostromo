@@ -75,5 +75,5 @@ enum SyntheticInputGate {
         return environment["NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT"] == "1"
     }
 
-    private static let userAppBundleIdentifier = "com.hammer.nostromo"
+    private static let userAppBundleIdentifier = "dev.nostromo.mac"
 }

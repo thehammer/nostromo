@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of agent follow in the Mac app (slice 3c) in the ISOLATED QA instance only: a worktree nostromd
-# plus a com.hammer.nostromo.qa clone of the app, started and stopped by qa-instance.sh. Never the user's
+# plus a dev.nostromo.mac.qa clone of the app, started and stopped by qa-instance.sh. Never the user's
 # app, daemon or ~/.nostromo, and never real AWS (tests/fixtures/fake-aws behind a wrapper, fake ECS
 # vocabulary). The QA daemon's sessions run the approvals fake CLI, so what the daemon delivers into a focus
 # is visible as a collapsed 3e block in the transcript with no real agent.

@@ -5,13 +5,13 @@ import NostromoKit
 import os
 import UserNotifications
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "store")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "store")
 /// Shared with `DynamicFocusView.swift`'s render-path logging (same
 /// subsystem/category there) so `log show --predicate 'category == "panes"'`
 /// reads as one timeline: FocusLayout/PaneContent frame arrival here,
 /// reconcile/content-push/layout on the render side. Counts, ids, kinds and
 /// geometry only — never pane content.
-private let panesLog = Logger(subsystem: "com.hammer.nostromo", category: "panes")
+private let panesLog = Logger(subsystem: "dev.nostromo.mac", category: "panes")
 
 /// Shared observable state for the whole app.
 ///

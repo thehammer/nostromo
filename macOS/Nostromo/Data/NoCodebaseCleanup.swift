@@ -17,7 +17,7 @@ import os
 enum NoCodebaseCleanup {
     typealias Trasher = (URL) throws -> Void
 
-    private static let log = Logger(subsystem: "com.nostromo.mac", category: "NoCodebaseCleanup")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "NoCodebaseCleanup")
 
     /// A folder younger than this is never trashed: it may be one a Create or a resume has just made, not yet
     /// known to a focus or to the daemon.

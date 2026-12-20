@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated QA instance: a worktree `nostromd` plus a cloned `com.hammer.nostromo.qa` app.
+"""Isolated QA instance: a worktree `nostromd` plus a cloned `dev.nostromo.mac.qa` app.
 
     scripts/qa/qa-instance.sh [start [--no-synthetic]] | env | status | focus | stop   (see that script)
 
@@ -22,8 +22,8 @@ import tempfile
 import time
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
-QA_BUNDLE_ID = "com.hammer.nostromo.qa"
-USER_BUNDLE_ID = "com.hammer.nostromo"
+QA_BUNDLE_ID = "dev.nostromo.mac.qa"
+USER_BUNDLE_ID = "dev.nostromo.mac"
 SYNTHETIC_ENV = "NOSTROMO_QA_ALLOW_SYNTHETIC_INPUT"
 ROOT_MARKER = ".nostromo-qa-root"
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of command staging in the Mac app (slice S1b) in the ISOLATED QA instance only: a worktree nostromd
-# plus a com.hammer.nostromo.qa clone of the app, started and stopped by qa-instance.sh. Never the user's app,
+# plus a dev.nostromo.mac.qa clone of the app, started and stopped by qa-instance.sh. Never the user's app,
 # daemon or ~/.nostromo. NOT run by the agent that wrote it: the user runs it on a logged-in, awake display.
 #
 #   scripts/qa/terminal-staging.sh [--skip-gate]

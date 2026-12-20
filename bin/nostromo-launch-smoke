@@ -1250,7 +1250,7 @@ FIXTURES = {
 DEFAULT_FIXTURE = "split"
 FIXTURE_FRAMES_PATH = os.path.join(FIXTURE_DIR, FIXTURES[DEFAULT_FIXTURE])
 PS_TIME_AWK = os.path.join(REPO_ROOT, "macOS", "scripts", "ps-time-seconds.awk")
-CLONE_BUNDLE_ID = "com.hammer.nostromo.smoke"
+CLONE_BUNDLE_ID = "dev.nostromo.mac.smoke"
 CLONE_PLIST = os.path.expanduser(f"~/Library/Preferences/{CLONE_BUNDLE_ID}.plist")
 FOCUSES_JSON = os.path.expanduser("~/.nostromo/focuses.json")
 DIAGNOSTIC_REPORTS_DIR = os.path.expanduser("~/Library/Logs/DiagnosticReports")
@@ -1517,7 +1517,7 @@ def nostromo_pid_from_ps_output(text, *, exclude_pid, clone_bundle_id,
 
 # ── isolation invariant: no nostromd/mother/claude process started ─────────
 # A third isolation invariant alongside the focuses.json hash and the
-# `defaults export com.hammer.nostromo` domain (see `_isolation_snapshot` /
+# `defaults export dev.nostromo.mac` domain (see `_isolation_snapshot` /
 # `_warn_if_isolation_broken` below) — WARNING-only, never a verdict input.
 # This is NOT a fifth detector: the plan fixes the verdict set at 3 REACH +
 # 4 GATE, and "did the operator's machine stay undisturbed" is a distinct
@@ -1780,13 +1780,13 @@ def _child_env(socket_path, broker_socket_path, diag_path):
 
 
 def _isolation_snapshot(tools):
-    """(focuses.json hash, `defaults export com.hammer.nostromo`, monitored
+    """(focuses.json hash, `defaults export dev.nostromo.mac`, monitored
     process snapshot) — the operator-state baseline `run()` takes once
     before launch and compares again after teardown, via
     `_warn_if_isolation_broken`."""
     return (
         _file_hash(FOCUSES_JSON),
-        _defaults_export("com.hammer.nostromo"),
+        _defaults_export("dev.nostromo.mac"),
         _process_snapshot(tools),
     )
 
@@ -1802,7 +1802,7 @@ def _warn_if_isolation_broken(before, after):
     if focuses_before != focuses_after:
         _log("WARNING: ~/.nostromo/focuses.json changed during this run — isolation failure")
     if defaults_before != defaults_after:
-        _log("WARNING: `defaults export com.hammer.nostromo` changed during this run "
+        _log("WARNING: `defaults export dev.nostromo.mac` changed during this run "
              "— the clone's UserDefaults domain leaked into the operator's — isolation failure")
     for pid, name in new_monitored_processes(processes_before, processes_after):
         _log(f"WARNING: process '{name}' (pid {pid}) started during this run — isolation "
@@ -1998,8 +1998,8 @@ def _file_hash(path):
 def _defaults_export(domain):
     """`defaults export <domain> -`, or None if the domain doesn't exist or
     the tool isn't available. Used to assert the operator's real
-    `com.hammer.nostromo` UserDefaults domain is byte-identical before and
-    after a run — the clone lives entirely under `com.hammer.nostromo.smoke`
+    `dev.nostromo.mac` UserDefaults domain is byte-identical before and
+    after a run — the clone lives entirely under `dev.nostromo.mac.smoke`
     and must never touch this one."""
     try:
         result = subprocess.run(

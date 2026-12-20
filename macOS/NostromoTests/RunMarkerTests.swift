@@ -5,8 +5,8 @@ import XCTest
 
 final class RunMarkerTests: XCTestCase {
 
-    private let realBundleID = "com.hammer.nostromo"
-    private let qaBundleID = "com.hammer.nostromo.qa"
+    private let realBundleID = "dev.nostromo.mac"
+    private let qaBundleID = "dev.nostromo.mac.qa"
 
     private var dir: URL!
     private var started: [RunMarker] = []

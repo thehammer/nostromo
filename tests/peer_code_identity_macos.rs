@@ -185,18 +185,18 @@ const GET_TASK_ALLOW_ENTITLEMENTS: &str = r#"<?xml version="1.0" encoding="UTF-8
 
 /// The signed helper binaries, built once per test process.
 struct Helpers {
-    /// `-i com.hammer.nostromo -o runtime`: the one the tests pin.
+    /// `-i dev.nostromo.mac -o runtime`: the one the tests pin.
     pinned: PathBuf,
     /// Another build (another cdhash), `-i com.example.unpinned -o runtime`.
     unpinned: PathBuf,
-    /// Another build, signed `-i com.hammer.nostromo -o runtime` as the main
+    /// Another build, signed `-i dev.nostromo.mac -o runtime` as the main
     /// executable of `Nostromo.app` whose `Info.plist` claims the app's id.
     fake_bundle_exe: PathBuf,
-    /// Another build, `-i com.hammer.nostromo` without the hardened runtime.
+    /// Another build, `-i dev.nostromo.mac` without the hardened runtime.
     no_runtime: PathBuf,
-    /// Another build, `-i com.hammer.nostromo -o runtime` + `get-task-allow`.
+    /// Another build, `-i dev.nostromo.mac -o runtime` + `get-task-allow`.
     get_task_allow: PathBuf,
-    /// Another build (another cdhash), `-i com.hammer.nostromo -o runtime`:
+    /// Another build (another cdhash), `-i dev.nostromo.mac -o runtime`:
     /// passes every code check except being the pinned cdhash. Stands for an
     /// attacker's own client signed with the app's identifier.
     impostor: PathBuf,
