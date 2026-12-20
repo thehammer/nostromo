@@ -142,8 +142,12 @@ engine runs the **same single filter** a phone's list goes through, for the watc
 * **approval items are always eligible by capability** (a watch build decodes the `approval` kind);
 * the **notification kind switches** are those of the watch's *companion*, the phone whose
   code paired it, when that phone has a push registration. The wrist count then equals that phone's app-icon badge at
-  the same moment (one difference, by design: while a host's uplink is down the phone keeps the approvals it already
-  tracked from it, but the watch, which has no such history, is told none from that host until it settles). Without a companion (a Mac-minted code, a revoked phone, a phone that never registered for push) the
+  the same moment for every item the watch itself may see. Differences, by design: while a host's uplink is down the
+  phone keeps the approvals it already tracked from it, but the watch, which has no such history, is told none from that
+  host until it settles; approvals count for the watch only once it holds Act **and** the host's last report accepts it,
+  so a read-only watch, or a host that does not accept it, shows fewer approvals than the phone (which always holds
+  Act); and an old phone build with approvals switched off counts fewer than the watch (the watch is forced to
+  approvals on). Without a companion (a Mac-minted code, a revoked phone, a phone that never registered for push) the
   defaults a fresh phone registration gets apply.
 
 The companion is recorded on the watch's `devices.json` record as `companion` (the phone's device id; absent for a Mac
@@ -159,7 +163,8 @@ the frame is omitted and the watch shows "–". Item fields are the phone's: `it
 **What the wrist count covers.** The phone's app-icon badge (Queue + Sessions tab badges) is the count of the primary's
 `push_waiting` list for that phone (`TabBadges.queue(waiting:)`); the snapshot's `push_waiting.badge` is that count
 computed for the watch as above, so the wrist count equals the phone's app-icon badge (Queue + Sessions tab badges) at
-the same moment. It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
+the same moment for every item the watch itself may see (see the differences above: a read-only watch or a host that
+does not accept it shows fewer approvals, and a host whose uplink is down is not counted). It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
 Perri badge (`TabBadges.perri`), built from `perri_state`, which a snapshot does not carry. A watch that shows
 "0 needs you" says nothing about reviews waiting. PRs the operator approved that only drew replies (the Perri queue's Approved, replies group) are in no badge or count. No transcripts, pane content, approval cards, Fred, Teri, mail,
 calendar or PR text. Nothing of a snapshot is logged: only a count of frames.

@@ -168,7 +168,12 @@ pub const WATCH_SNAPSHOT_FRAMES: &[&str] = &[
     "device_act_offer",
     // "Waiting on you", computed for this watch by the push engine (never taken
     // from the snapshot session, which has no push registration): appended
-    // last, exactly once, so the wrist count is the phone's app-icon badge.
+    // last, exactly once, so the wrist count is the phone's app-icon badge for
+    // every item the watch itself may see. Approvals count only once the watch
+    // holds Act and the host's last report accepts it, so a read-only watch, or
+    // a host that does not accept it, shows fewer than the phone; a host whose
+    // uplink is down is not counted; an old phone build with approvals off
+    // counts fewer than the watch (forced to approvals on).
     "push_waiting",
 ];
 
@@ -1622,8 +1627,11 @@ async fn snapshot(
             registry.companion_of(device_id).as_deref(),
             chrono::Utc::now(),
         );
-        if let Ok(frame) = serde_json::to_value(&waiting) {
-            frames.push(frame);
+        match serde_json::to_value(&waiting) {
+            Ok(frame) => frames.push(frame),
+            Err(e) => {
+                warn!(device = %device_id, error = %e, "watch push_waiting frame not serialisable; omitted")
+            }
         }
     }
     // Counts only: never a frame's content.
