@@ -10,7 +10,7 @@
 // the Sessions badge by construction; without one (the legacy transport, push off) the store's own lists
 // (`pendingDecisions`, `hostedDecisions`, `approvalCounts`) stand in. Items that match no row (generic, no
 // tag, a host with no section in the current scope) are kept in `other`, so none is lost: the Sessions tab
-// draws them under "Other Macs".
+// draws them under "Also needs you".
 
 import Foundation
 
@@ -86,7 +86,7 @@ public struct SessionNeedsYou: Equatable {
 
     /// The needs of each row: live decisions, then the approval, then an ended line.
     public let byRow: [Key: [Need]]
-    /// Session items that match no row, for "Other Macs".
+    /// Session items that match no row, for "Also needs you".
     public let other: [WaitingList.Row]
 
     public var isEmpty: Bool { byRow.isEmpty && other.isEmpty }
@@ -146,7 +146,7 @@ public struct SessionNeedsYou: Equatable {
 
     /// What the store itself holds: the primary's `pendingDecisions` (by tag), each satellite's
     /// `hostedDecisions` and every host's `approvalCounts`. Approvals carry no item to route, so they say
-    /// how many wait and offer no Answer control.
+    /// how many wait and offer no Answer control; as an `other` row they carry the "Answer it on ..." footnote.
     public static func make(pendingDecisions: [PendingDecision], hostedDecisions: [String: [HostedDecision]],
                             approvalCounts: [String: [String: Int]], primaryName: String?,
                             rows: Set<Key>) -> SessionNeedsYou {
@@ -214,7 +214,8 @@ public struct SessionNeedsYou: Equatable {
         if case .decision(let id) = need.kind { kind = .decision; requestId = id } else { kind = .approval }
         return WaitingList.Row(id: need.id, itemRef: need.itemRef, kind: kind, host: host, agent: nil,
                                title: title.isEmpty ? ReasonPhrases.decisionWaiting : title, since: nil, deadline: nil,
-                               requestId: requestId, tag: tag, footnote: need.footnote)
+                               requestId: requestId, tag: tag,
+                               footnote: need.footnote ?? (need.canAnswerHere ? nil : ReasonPhrases.answerOn(host: host.isEmpty ? nil : host)))
     }
 }
 

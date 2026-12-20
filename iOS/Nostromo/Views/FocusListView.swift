@@ -8,7 +8,7 @@
 //
 // The Sessions tab is the home of a session that needs the operator (`TabBadges.home`): its row says
 // "Decision waiting" or the approval count, and carries an Answer button when this phone may answer
-// (`SessionNeedsYou`). A needing item that matches no row is listed under "Other Macs", never dropped.
+// (`SessionNeedsYou`). A needing item that matches no row is listed under "Also needs you", never dropped.
 
 import SwiftUI
 import NostromoKit
@@ -16,7 +16,6 @@ import NostromoKit
 struct FocusListView: View {
     @EnvironmentObject var store: DaemonStore
     @EnvironmentObject var session: AppSession
-
     /// A satellite's focus the operator tapped: read-only, so it opens a small card, not the focus.
     @State private var hostedSelection: HostedFocusSelection?
     /// A personal focus the operator tapped: opens the one focus screen.
@@ -54,12 +53,17 @@ struct FocusListView: View {
 
     private func focusList(_ sections: [FocusHostSection]) -> some View {
         // The clock lets a "Just answered" line expire without a frame from the primary.
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            focusList(sections, needsYou: needsYou(for: sections, now: context.date), now: context.date)
+        // The push model is observed (`PushObserved`), so "Decision waiting" and Answer come and go at once.
+        PushObserved(push: session.push) { waiting, departed in
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                focusList(sections, needsYou: needsYou(for: sections, waiting: waiting, departed: departed, now: context.date),
+                          now: context.date)
+            }
         }
     }
 
-    private func needsYou(for sections: [FocusHostSection], now: Date) -> SessionNeedsYou {
+    private func needsYou(for sections: [FocusHostSection], waiting: [PushWaitingItemWire]?,
+                          departed: [PushDepartedItem], now: Date) -> SessionNeedsYou {
         var keys = Set<SessionNeedsYou.Key>()
         for section in sections {
             for case .focus(let meta, _, _, _) in section.rows {
@@ -67,7 +71,7 @@ struct FocusListView: View {
             }
         }
         return store.sessionNeedsYou(
-            waiting: session.push?.waiting, departed: session.push?.departed ?? [], rows: keys,
+            waiting: waiting, departed: departed, rows: keys,
             primaryAddress: ConnectionSettings.lastAddress, now: now)
     }
 
@@ -77,8 +81,8 @@ struct FocusListView: View {
                 Section {
                     ForEach(needsYou.other) { row in otherRow(row, now: now) }
                 } header: {
-                    Text("Other Macs \(needsYou.other.count)")
-                        .accessibilityLabel("Other Macs, \(needsYou.other.count) need you")
+                    Text("Also needs you \(needsYou.other.count)")
+                        .accessibilityLabel("Also needs you, \(needsYou.other.count)")
                         .accessibilityAddTraits(.isHeader)
                 }
             }
@@ -257,6 +261,30 @@ struct FocusListView: View {
                 .multilineTextAlignment(.center)
         }
         .padding()
+    }
+}
+
+// MARK: - PushObserved
+
+/// Draws `content` from the push model's lists and again whenever they change. With no push model (the
+/// legacy transport) the lists are `nil` and `[]`, and the store's own lists stand in.
+private struct PushObserved<Content: View>: View {
+    let push: PushModel?
+    @ViewBuilder let content: ([PushWaitingItemWire]?, [PushDepartedItem]) -> Content
+
+    var body: some View {
+        if let push {
+            Observing(push: push, content: content)
+        } else {
+            content(nil, [])
+        }
+    }
+
+    private struct Observing: View {
+        @ObservedObject var push: PushModel
+        let content: ([PushWaitingItemWire]?, [PushDepartedItem]) -> Content
+
+        var body: some View { content(push.waiting, push.departed) }
     }
 }
 

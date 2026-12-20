@@ -782,7 +782,9 @@ def app_cover_scope(files, root="HostedChatView"):
         host): a view a modifier presents or draws is above or beside the chat as much as the modifier is;
     (c) BESIDE THE CHAT: pragmatic, not general: the view types named in `ContentView`'s `body` before
         `tabs` (its VStack of banners above the tab view, which stay on screen beside a pushed chat), and
-        transitively the view types those name (ActAlarmBanner -> WithdrawButton)."""
+        transitively the view types those name (ActAlarmBanner -> WithdrawButton);
+    (d) the Queue tab's root view and its list: two levels of view types named by the view that owns the
+        `NavigationStack(path:` the chat is pushed onto."""
     spans, codes = _type_spans(files)
     text = {t: codes[f][s:e] for t, (f, s, e, _p) in spans.items()}
     words = {t: set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", x)) for t, x in text.items()}
@@ -817,6 +819,24 @@ def app_cover_scope(files, root="HostedChatView"):
                 continue
             scope.add(t)
             queue += [n for n in words[t] & set(spans) if n != root and n != t and n not in scope]
+    # (d) THE PUSHING STACK: a view that owns a `NavigationStack(path:` pushes the chat onto it, so its
+    #     root view and that view's list (QueueTab -> MotherQueueView -> MergedQueueList) are on screen
+    #     around the chat. Two levels, and never a `NavigationLink`'s destination: a pushed detail is replaced by
+    #     the chat, not beside it.
+    def named_outside_links(t):
+        code = text[t]
+        while True:
+            m = re.search(r"\bNavigationLink\b[^{(]*[({]", code)
+            if not m:
+                break
+            code = code[:m.start()] + " " + code[_group_extent(code, m.end() - 1):]
+        return set(re.findall(r"(?<![\w.])[A-Za-z_]\w*", code)) & set(spans)
+
+    level = {n for t in sorted(scope) if re.search(r"\bNavigationStack\s*\(\s*path\s*:", text[t])
+             for n in named_outside_links(t) if n != root and n != t}
+    for _ in range(2):
+        scope |= level
+        level = {n for t in level for n in named_outside_links(t) if n != root and n != t} - scope
     scope.discard(root)
     return sorted((spans[t][0], t, spans[t][1], spans[t][2]) for t in scope)
 

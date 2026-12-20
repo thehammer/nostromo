@@ -16,6 +16,7 @@ import Combine
 private final class QuietTransport: DaemonTransport {
     let connectedSubject = CurrentValueSubject<Bool, Never>(false)
     let frames = PassthroughSubject<HostedServerMsg, Never>()
+    var primaryHostName: String?
     var connected: Bool { connectedSubject.value }
     var connectedPublisher: AnyPublisher<Bool, Never> { connectedSubject.eraseToAnyPublisher() }
     var framePublisher: AnyPublisher<HostedServerMsg, Never> { frames.eraseToAnyPublisher() }
@@ -277,5 +278,46 @@ final class OneHomePerItemTests: XCTestCase {
 
         let noRow = store.sessionNeedsYou(waiting: nil, departed: [], rows: [], primaryAddress: nil, now: now)
         XCTAssertEqual(noRow.other.count, 1, "with no row to draw it on, it is kept for Other Macs")
+    }
+
+    // MARK: (k) A fallback approval is never answerable; the paired Mac's name set
+
+    func testAFallbackApprovalWithNoRowIsKeptWithAnAnswerFootnoteSoNoAnswerButtonShows() async {
+        let (store, transport) = await makeStore()
+        await deliver(#"{"type":"approval_pending","host":"tokyo","tag":"t2","count":2}"#, via: transport)
+        let needs = store.sessionNeedsYou(waiting: nil, departed: [], rows: [], primaryAddress: nil, now: now)
+        XCTAssertEqual(needs.other.count, 1)
+        let row = needs.other[0]
+        XCTAssertEqual(row.kind, .approval)
+        XCTAssertEqual(row.footnote, ReasonPhrases.answerOn(host: "tokyo"),
+                       "the Answer button keys on `footnote == nil`, so there must be a footnote")
+    }
+
+    func testAnAnswerableFallbackDecisionWithNoRowKeepsNoFootnote() async {
+        let (store, transport) = await makeStore()
+        await deliver(#"{"type":"decision_request","host":"tokyo","tag":"t2","request_id":"R2","prompt":"Ship it?","choices":[],"you_may_answer":true}"#,
+                      via: transport)
+        let needs = store.sessionNeedsYou(waiting: nil, departed: [], rows: [], primaryAddress: nil, now: now)
+        XCTAssertEqual(needs.other.count, 1)
+        XCTAssertNil(needs.other[0].footnote)
+        XCTAssertEqual(needs.other[0].target, .decision(host: "tokyo", requestId: "R2"))
+    }
+
+    func testADecisionFrameNamingThePairedMacIsHeldAsThePrimarysOwnAndOpensTheDecisionSheet() async {
+        let (store, transport) = await makeStore()
+        transport.primaryHostName = "kobe"
+        await deliver(#"{"type":"decision_request","host":"kobe","tag":"t1","request_id":"R1","prompt":"Deploy?","choices":[],"you_may_answer":true}"#,
+                      via: transport)
+        XCTAssertEqual(store.pendingDecisions.map(\.requestId), ["R1"],
+                       "the primary's own path: the decision sheet presents it automatically")
+        XCTAssertNil(store.hostedDecisions["kobe"])
+
+        await deliver(#"{"type":"decision_resolved","host":"kobe","tag":"t1","request_id":"R1","resolution":"answered"}"#, via: transport)
+        XCTAssertTrue(store.pendingDecisions.isEmpty)
+
+        await deliver(#"{"type":"decision_request","host":"tokyo","tag":"t2","request_id":"R2","prompt":"Ship?","choices":[],"you_may_answer":true}"#,
+                      via: transport)
+        XCTAssertEqual(store.hostedDecisions["tokyo"]?.map(\.requestId), ["R2"], "another Mac stays a satellite")
+        XCTAssertTrue(store.pendingDecisions.isEmpty)
     }
 }
