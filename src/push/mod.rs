@@ -208,9 +208,11 @@ impl Eligible {
     }
 
     /// Is `w` an approval `device_id` could answer on a host that is settled,
-    /// but that the host does not publish (a sensitive focus is held from
-    /// devices by its Mac)? The only reason [`Self::reachable`] refuses it that
-    /// a voice answer may count (as a private item, never named).
+    /// but whose session the host does not publish? That is a sensitive focus
+    /// (held from devices by its Mac), but also any session not published for
+    /// another reason, such as sharing just turned off; counting it leaks
+    /// nothing. The only reason [`Self::reachable`] refuses it that a voice
+    /// answer may count (as a private item, never named).
     fn withheld_as_sensitive(&self, w: &Waiting, caps: PushCapabilities, device_id: &str) -> bool {
         match &w.key {
             ItemKey::Approval { host, tag } => {
@@ -833,9 +835,29 @@ impl PushEngine {
             .cloned()
             .collect();
         let withheld_sensitive_approvals = enabled_waiting(&withheld, &prefs, now).len();
+        let sensitive = self.sensitive.lock().unwrap().clone();
+        let items = enabled
+            .iter()
+            .map(|w| {
+                let mut item = VoiceWaitingItem::of(w);
+                item.sensitive = match &w.key {
+                    ItemKey::Decision { .. } => st
+                        .texts
+                        .get(&w.key)
+                        .and_then(|t| t.tag())
+                        .is_some_and(|tag| sensitive.tag_is_sensitive(tag)),
+                    ItemKey::Approval { tag, .. } => sensitive.tag_is_sensitive(tag),
+                    ItemKey::Mother { job_id, .. } | ItemKey::Attention { job_id, .. } => {
+                        sensitive.job_is_sensitive(job_id)
+                    }
+                    ItemKey::Review { .. } => false,
+                };
+                item
+            })
+            .collect();
         VoiceWaiting {
             badge: enabled.len() as u32,
-            items: enabled.iter().map(VoiceWaitingItem::of).collect(),
+            items,
             withheld_sensitive_approvals,
         }
     }
@@ -2627,6 +2649,63 @@ mod tests {
                 assert_eq!((badge, items.len()), (0, 0));
             }
             other => panic!("push_waiting expected: {other:?}"),
+        }
+    }
+
+    /// A decision on a registered sensitive tag, and a Mother job queued from a
+    /// work item, are marked sensitive in the voice list whatever their agent;
+    /// an ordinary decision is not.
+    #[test]
+    fn a_voice_item_on_a_sensitive_tag_or_job_is_marked_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        register(&engine, "phone-1", "ab");
+        let now = Utc::now();
+        engine.ingest(decision_frame("req-plain"), now);
+        let before = engine.voice_waiting("phone-1", now);
+        assert_eq!(before.items.len(), 1, "control");
+        assert!(
+            !before.items[0].sensitive,
+            "control: not on a sensitive tag"
+        );
+        let tags = SensitiveTags::in_memory();
+        tags.mark_tag("t");
+        tags.mark_job("20261126T100000Z-0a1b2c3d");
+        engine.set_sensitive_tags(tags);
+        let after = engine.voice_waiting("phone-1", now);
+        assert_eq!(after.items.len(), 1, "still counted");
+        assert!(after.items[0].sensitive, "{after:?}");
+        assert_eq!(after.badge, 1);
+
+        // A Mother job registered as sensitive, and one that is not.
+        let job = |id: &str| -> crate::mother::MotherJob {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "state": "awaiting", "paused_reason": "user",
+                "paused_at": now.to_rfc3339(), "title": "t", "repo": "r",
+            }))
+            .unwrap()
+        };
+        engine.ingest(
+            ServerMsg::MotherJobs {
+                jobs: vec![
+                    job("20261126T100000Z-0a1b2c3d"),
+                    job("20261126T100000Z-0a1b2c3e"),
+                ],
+                host: None,
+            },
+            now,
+        );
+        let voice = engine.voice_waiting("phone-1", now);
+        let mothers: Vec<_> = voice
+            .items
+            .iter()
+            .filter(|i| i.kind == PushKind::Mother)
+            .collect();
+        assert_eq!(mothers.len(), 2, "both counted: {voice:?}");
+        for m in mothers {
+            let id = m.join.as_deref().unwrap();
+            assert_eq!(m.sensitive, id.ends_with('d'), "{id}");
         }
     }
 }

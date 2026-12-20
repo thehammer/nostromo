@@ -26,11 +26,11 @@ is 20 requests a minute per device (`429` with `Retry-After`). A summary that ca
 ## V3 Request
 
 `{"v":1,"day_start_ms":<int>}`. `day_start_ms` is the phone's local midnight in epoch milliseconds (the primary does not
-know the phone's time zone); missing or negative means "now minus 24 hours". Unknown keys are ignored.
+know the phone's time zone); missing or negative means "now minus 24 hours"; a value in the future is capped at now. Unknown keys are ignored.
 
 ## V4 Response
 
-`200`, `profile: "voice"`, `badge`, `not_in_badge`, `mother`, `activity`, `stale_hosts` and three groups, spoken in this
+`200`, `profile: "voice"`, `badge`, `complete`, `not_in_badge`, `mother`, `activity`, `stale_hosts` and three groups, spoken in this
 order and coloured as the Mac colours them:
 
 | Group | Colour | Holds |
@@ -43,8 +43,8 @@ An item is `{kind, reason, host?, work, agent?, name?, private?, approvals?, sin
 `session_problem`, `mother_job`, `review`, `decision`; `reason` is a code, never text. `agent` is the asking agent's
 class code (`mother`, `perri`, `claudia`, `other`), for a decision or approval on a personal host. `name` is spoken only
 for a personal host, a focus label (or `<Agent> in <Repo>`) or a Mother job title, each redacted and at most 60
-characters; a decision and a review never carry one. A **private** item (a sensitive focus, or a decision asked by a
-sensitive agent) has no host, no agent and no name, and is still counted. A work host's items never have a name or an
+characters; a decision and a review never carry one. A **private** item (an item on a sensitive focus, whatever its
+agent: the sensitive registry, Fred or Teri; a Mother job queued from a work item; a decision asked by Fred or Teri) has no host, no agent and no name, and is still counted. A work host's items never have a name or an
 agent.
 
 Items are ordered longest-waiting first in each group. At most 12 items are sent across the three groups together, in
@@ -53,6 +53,10 @@ spoken order (`now`, then `waiting`, then `decisions`); `count` is always the tr
 `mother` holds `running` and `queued` counts over every host the device sees, `held` (awaiting or needing the
 operator) and `failed_today` (failed at or after `day_start_ms`). `activity` counts sessions working and Mother jobs
 running. `stale_hosts` lists satellites in the device registry that are not connected, with `last_seen_ms`.
+
+`complete` is `false` exactly when `badge` is `null` and `true` otherwise. When it is `false` the needs-me groups
+(`now`, `waiting`, `decisions`) are **partial**: with no push engine the primary's own decisions and a satellite's are not
+in the view. An app must not say "nothing needs you" then; it says the Mac can't tell right now.
 
 ## The badge identity
 
@@ -68,6 +72,10 @@ now.count + waiting.count + decisions.count == badge + not_in_badge.problems + n
 The two named differences: **sessions with a problem** (red on the Mac, never a notification item) and **private
 approvals** (an approval on a sensitive focus is withheld from the device's list, so it is not on the badge, but is
 counted as a private focus).
+
+Two things the groups do not count today. A phone with no push registration has default capabilities (no approvals), so
+it hears no approvals, consistent with its empty badge. A session that crashed on a sensitive focus (not Fred or Teri)
+is not counted: the device's view drops that session, so there is nothing to count, and the omission leaks nothing.
 
 ## V5 No side effects
 

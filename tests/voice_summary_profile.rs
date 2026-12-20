@@ -49,6 +49,7 @@ const ROOT_KEYS: &[&str] = &[
     "waiting",
     "decisions",
     "badge",
+    "complete",
     "not_in_badge",
     "mother",
     "activity",
@@ -391,6 +392,7 @@ fn waiting_of(fixture: &Value) -> VoiceWaiting {
                 approvals: i["approvals"].as_u64().unwrap_or(0) as u32,
                 reason: i["reason"].as_str().map(static_reason),
                 join: i["join"].as_str().map(str::to_string),
+                sensitive: i["sensitive"].as_bool().unwrap_or(false),
             })
             .collect(),
     }

@@ -39,6 +39,9 @@ pub struct VoiceWaitingItem {
     pub reason: Option<&'static str>,
     /// Join key only: a Mother job's id, or an approval's focus tag.
     pub join: Option<String>,
+    /// The item sits on a sensitive focus (the sensitive registry): a voice
+    /// answer counts it as private, with no host and no agent.
+    pub sensitive: bool,
 }
 
 impl VoiceWaitingItem {
@@ -65,6 +68,7 @@ impl VoiceWaitingItem {
             approvals,
             reason,
             join,
+            sensitive: false,
         }
     }
 }

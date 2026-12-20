@@ -136,6 +136,7 @@ fn w_approval(
         approvals,
         reason: None,
         join: Some(tag.into()),
+        sensitive: false,
     }
 }
 
@@ -148,6 +149,7 @@ fn w_decision(host: &str, agent: AgentClass, since: Option<DateTime<Utc>>) -> Vo
         approvals: 0,
         reason: None,
         join: None,
+        sensitive: false,
     }
 }
 
@@ -160,6 +162,7 @@ fn w_review(host: &str, since: Option<DateTime<Utc>>) -> VoiceWaitingItem {
         approvals: 0,
         reason: None,
         join: None,
+        sensitive: false,
     }
 }
 
@@ -177,6 +180,7 @@ fn w_mother(
         approvals: 0,
         reason: Some(reason),
         join: Some(job_id.into()),
+        sensitive: false,
     }
 }
 
@@ -978,6 +982,7 @@ fn the_badge_is_the_waiting_lists_own_badge() {
     let mut w = waiting(vec![w_review("kobe", Some(at(9, 0)))]);
     w.badge = 7;
     let s = summarize(&view, Some(w));
+    assert!(s.complete, "an engine answered");
     assert_eq!(s.badge, Some(7), "never recounted from the groups");
 }
 
@@ -1065,6 +1070,10 @@ fn without_a_push_engine_the_badge_is_null_and_the_groups_come_from_the_view() {
     ];
     let s = summarize(&view, None);
     assert_eq!(s.badge, None, "no engine, no badge: null, never 0");
+    assert!(
+        !s.complete,
+        "the needs-me groups are partial without an engine"
+    );
     assert_eq!(s.now.count, 1, "{s:#?}");
     assert_eq!(s.now.items[0].kind, ItemKind::Approval);
     assert_eq!(s.now.items[0].name.as_deref(), Some("PORT-12"));
@@ -1335,6 +1344,7 @@ fn waiting_from_parity(fixture: &Value) -> (VoiceWaiting, u32) {
                 other => panic!("a reason this fixture does not use: {other}"),
             }),
             join: fact["join"].as_str().map(str::to_string),
+            sensitive: false,
         });
     }
     let badge = frame["badge"].as_u64().unwrap() as u32;
@@ -1408,4 +1418,60 @@ fn the_summary_agrees_with_what_the_phones_own_screens_count_from_the_same_view(
         .count();
     assert_eq!(reviews, n("perri"), "Perri: reviews");
     assert_identity(&s);
+}
+
+fn sensitive(mut w: VoiceWaitingItem) -> VoiceWaitingItem {
+    w.sensitive = true;
+    w
+}
+
+#[test]
+fn an_item_on_a_sensitive_focus_or_job_is_private_whatever_its_agent_and_is_counted() {
+    let view = vec![
+        hosts(&[("kobe", "personal")]),
+        focuses(Some("kobe"), &[("secret-focus", Some("SEED-LABEL"))]),
+    ];
+    let s = summarize(
+        &view,
+        Some(waiting(vec![
+            sensitive(w_decision("kobe", AgentClass::Claudia, Some(at(10, 0)))),
+            sensitive(w_decision("kobe", AgentClass::Perri, Some(at(10, 1)))),
+            sensitive(w_decision("kobe", AgentClass::Other, Some(at(10, 2)))),
+            sensitive(w_approval(
+                "kobe",
+                "secret-focus",
+                AgentClass::Claudia,
+                Some(at(10, 3)),
+                1,
+            )),
+            sensitive(w_mother("kobe", "job-s", "user", Some(at(9, 0)))),
+        ])),
+    );
+    assert_eq!((s.now.count, s.waiting.count, s.decisions.count), (1, 1, 3));
+    for item in s
+        .now
+        .items
+        .iter()
+        .chain(&s.waiting.items)
+        .chain(&s.decisions.items)
+    {
+        assert_eq!(item.private, Some(true), "{item:?}");
+        assert_eq!((&item.host, &item.agent, &item.name), (&None, &None, &None));
+    }
+    let text = serde_json::to_string(&s).unwrap();
+    assert!(!text.contains("SEED-") && !text.contains("kobe"), "{text}");
+    assert_identity(&s);
+}
+
+#[test]
+fn a_future_day_start_is_capped_at_now_so_failed_today_is_not_emptied() {
+    let view = vec![
+        hosts(&[("kobe", "personal")]),
+        jobs(
+            Some("kobe"),
+            vec![failed_job("job-f", "T", "2026-12-14T12:00:00Z")],
+        ),
+    ];
+    let s = build(&view, None, &[], LOCAL, Some(ms(now()) + 86_400_000), now());
+    assert_eq!(s.mother.failed_today.count, 1, "{s:#?}");
 }

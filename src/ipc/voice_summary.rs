@@ -58,6 +58,10 @@ pub struct VoiceSummary {
     pub decisions: Group<Item>,
     /// `null` when the primary runs no push engine.
     pub badge: Option<u32>,
+    /// `false` exactly when `badge` is `null`: with no push engine the needs-me
+    /// groups are partial (the primary's own decisions and a satellite's are
+    /// not in the view), so an app must not say nothing needs the user.
+    pub complete: bool,
     pub not_in_badge: NotInBadge,
     pub mother: MotherSummary,
     pub activity: Activity,
@@ -145,7 +149,7 @@ pub struct StaleHost {
 /// wrote (only [`VOICE_VIEW_FRAMES`] are read); `waiting` is the device's
 /// waiting list when the primary runs a push engine, else `None`;
 /// `local_host` labels the primary's own items; `day_start_ms` is the phone's
-/// local midnight (`None` or negative: `now` minus 24 h).
+/// local midnight (`None` or negative: `now` minus 24 h; a future value is capped at `now`).
 pub fn build(
     view: &[Value],
     waiting: Option<VoiceWaiting>,
@@ -155,9 +159,11 @@ pub fn build(
     now: DateTime<Utc>,
 ) -> VoiceSummary {
     let world = World::read(view, local_host);
-    let day_start = day_start_ms
-        .filter(|ms| *ms >= 0)
-        .unwrap_or_else(|| (now - Duration::hours(24)).timestamp_millis());
+    let day_start = day_start_ms.filter(|ms| *ms >= 0).map_or_else(
+        || (now - Duration::hours(24)).timestamp_millis(),
+        // A midnight in the future must not empty `failed_today`.
+        |ms| ms.min(now.timestamp_millis()),
+    );
 
     let badge = waiting.as_ref().map(|w| w.badge);
     let (waiting_items, private_approvals) = match waiting {
@@ -200,6 +206,7 @@ pub fn build(
         waiting: waiting_g,
         decisions: decisions_g,
         badge,
+        complete: badge.is_some(),
         not_in_badge,
         activity: Activity {
             sessions_working: world.sessions_working(),
@@ -418,6 +425,7 @@ impl World {
                 approvals: *count,
                 reason: None,
                 join: Some(tag.clone()),
+                sensitive: false,
             });
         }
         for ((host, _), agent) in &self.decisions {
@@ -429,6 +437,7 @@ impl World {
                 approvals: 0,
                 reason: None,
                 join: None,
+                sensitive: false,
             });
         }
         out
@@ -445,8 +454,9 @@ impl World {
             PushKind::Review => (ItemKind::Review, "review"),
             PushKind::Mother => (ItemKind::MotherJob, w.reason.unwrap_or("needs_you")),
         };
-        // An asking agent that is Fred or Teri makes the item private.
-        if is_sensitive_agent(w.agent) && !work {
+        // An asking agent that is Fred or Teri, or a sensitive focus or job,
+        // makes the item private.
+        if (w.sensitive || is_sensitive_agent(w.agent)) && !work {
             let mut item = private_item(kind, reason);
             item.since_ms = since_ms;
             return item;
