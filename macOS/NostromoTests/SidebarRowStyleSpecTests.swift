@@ -364,14 +364,16 @@ final class SidebarRowStyleSpecTests: XCTestCase {
                         // Then the white highlight, where the label's top edge is, measured down from the fill's top.
                         var highlightAlpha = 0.0
                         if let sheen = fill.highlight {
-                            let down = Double(fill.shape.maxY - band.labelTop)
+                            // The text band, as in S-10: the label frame inset 4 pt (cap-height), since the frame itself reaches the
+                            // row's top edge on a built-in row.
+                            let down = Double(fill.shape.maxY - (band.labelTop - 4))
                             highlightAlpha = alpha(of: sheen, at: min(max(down / Double(fill.shape.height), 0), 1))
                             surface = surface.under(Spec.RGBA(r: 1, g: 1, b: 1, a: highlightAlpha))
                         }
 
                         for (name, colour) in texts {
                             let ratio = colour.contrast(with: surface)
-                            figures.append("\(at): \(name) \(f2(ratio)):1 (highlight alpha \(String(format: "%.3f", highlightAlpha)) at label top)")
+                            figures.append("\(at): \(name) \(f2(ratio)):1 (highlight alpha \(String(format: "%.3f", highlightAlpha)) at the text band's top)")
                             XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) is \(f2(ratio)):1: \(at)")
                         }
                     }
