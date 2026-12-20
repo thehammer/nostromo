@@ -2125,9 +2125,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             two.requirement(),
-            format!(
-                "identifier \"dev.nostromo.mac\" and (cdhash H\"{H1}\" or cdhash H\"{H2}\")"
-            )
+            format!("identifier \"dev.nostromo.mac\" and (cdhash H\"{H1}\" or cdhash H\"{H2}\")")
         );
     }
 

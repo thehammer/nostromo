@@ -1,7 +1,7 @@
 import XCTest
 
 /// The one-time copy of preferences from the pre-rename defaults domain. Uses throwaway suites only; the
-/// real `com.hammer.nostromo` and `dev.nostromo.mac` domains are never touched.
+/// real legacy personal-prefix and `dev.nostromo.mac` domains are never touched.
 final class LegacyDefaultsMigrationTests: XCTestCase {
     private var currentName = ""
     private var legacyName = ""
