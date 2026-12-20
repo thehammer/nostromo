@@ -38,13 +38,10 @@ pub(super) fn clean_name(name: &str) -> String {
 /// `Satellite` is kept so the match is exhaustive; a satellite is not in the
 /// Act roster today, so this arm is not expected to be reached.
 fn kind_label(kind: DeviceKind) -> Option<&'static str> {
-    match kind {
-        DeviceKind::Iphone => Some("iPhone"),
-        DeviceKind::Ipad => Some("iPad"),
-        // A watch sends no message, and a kind this daemon does not know is
-        // never named as a sender.
-        DeviceKind::Satellite | DeviceKind::Watch | DeviceKind::Unknown => None,
-    }
+    // A watch sends no message, and a kind this daemon does not know is never
+    // named as a sender.
+    let rules = kind.rules();
+    rules.may_send_messages.then_some(rules.label)
 }
 
 /// The source line for a message of `kind`; `None` unless a paired device sent it.

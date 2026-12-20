@@ -340,7 +340,7 @@ pub fn deny_only_for(kind: DeviceKind, req: &ApprovalRequestWire) -> Option<Deny
     if let Some(why) = phone_deny_only(req, &extras) {
         return Some(why);
     }
-    if kind == DeviceKind::Watch
+    if kind.rules().wrist_limits
         && over_wrist_limit(&WristView {
             tool_name: &req.tool_name,
             has_preview: req.preview.is_some(),

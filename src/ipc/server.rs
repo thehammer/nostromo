@@ -2646,6 +2646,18 @@ where
                             replay_messages(&mut writer, frames).await;
                             continue;
                         }
+                        // A read-only kind (an Apple TV, an unknown kind) is
+                        // refused every verb but reading, before any dispatch.
+                        if trust == PeerTrust::Paired {
+                            let read_only_kind = origin
+                                .ws_device()
+                                .zip(hub.get())
+                                .and_then(|(id, h)| h.registry().kind_of(id));
+                            if read_only_kind.is_some_and(|k| !crate::ipc::peer::kind_allows(k, &msg)) {
+                                let _ = targeted_tx.send(network_refusal_reply(&msg));
+                                continue;
+                            }
+                        }
                         // A `DecisionAnswer` from the operator app is checked
                         // here, where awaiting is possible: the nonce, then a
                         // fresh look at the peer. The dispatch below applies it

@@ -44,7 +44,7 @@ use tracing::{debug, info, warn};
 
 use super::codec::{read_frame, write_frame};
 use super::device_hub::DeviceHub;
-use super::devices::{DeviceKind, PairRefusedReason, TokenCheck};
+use super::devices::{KindTransport, PairRefusedReason, TokenCheck};
 use super::peer::{refuse_for_network, PeerTrust};
 use super::protocol::{AttachRefusal, ClientMsg, ServerMsg, Topic};
 use super::router::Routed;
@@ -703,7 +703,7 @@ async fn handle(
             return Some(Reply::error(401, why));
         }
     };
-    if hub.registry().kind_of(&id) != Some(DeviceKind::Watch) {
+    if hub.registry().kind_of(&id).map(|k| k.rules().transport) != Some(KindTransport::WatchHttp) {
         // This surface is for watches only.
         return Some(Reply::error(403, "not_a_watch"));
     }

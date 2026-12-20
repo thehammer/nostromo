@@ -117,13 +117,7 @@ fn last_seen(d: &DeviceSummary, now: DateTime<Utc>) -> String {
 }
 
 fn kind_name(d: &DeviceSummary) -> &'static str {
-    match d.kind {
-        crate::ipc::devices::DeviceKind::Iphone => "iPhone",
-        crate::ipc::devices::DeviceKind::Ipad => "iPad",
-        crate::ipc::devices::DeviceKind::Watch => "Apple Watch",
-        crate::ipc::devices::DeviceKind::Satellite => "Mac",
-        crate::ipc::devices::DeviceKind::Unknown => "Device",
-    }
+    d.kind.rules().label
 }
 
 /// Whether a device's token is secure: `Secure` (minted or replaced over TLS

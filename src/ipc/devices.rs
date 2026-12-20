@@ -42,6 +42,12 @@ pub enum DeviceKind {
     Watch,
     /// A managed Mac that dials out to this daemon (W10).
     Satellite,
+    /// An Apple TV showing the dashboard. Reserved: it can be listed and
+    /// revoked and nothing else until its own slices turn on a transport. Its
+    /// tier is fixed at View and every state-changing verb is refused (a rule,
+    /// not a missing button).
+    #[serde(rename = "appletv")]
+    AppleTv,
     /// A kind a newer daemon adds. It may be listed and revoked and nothing
     /// else: never a phone, never sent a card, never able to hold Act or to be
     /// replaced by a pairing.
@@ -49,34 +55,140 @@ pub enum DeviceKind {
     Unknown,
 }
 
+/// How a kind reaches the daemon. Admission on the WebSocket listener and on
+/// `/v1/watch/*` reads this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindTransport {
+    /// The paired WebSocket listener (a phone, an iPad).
+    WebSocket,
+    /// The watch's HTTP surface, `/v1/watch/*`.
+    WatchHttp,
+    /// The satellite's uplink.
+    Uplink,
+    /// No transport: the kind is admitted nowhere.
+    None,
+}
+
+/// Everything the daemon decides from a device's kind, in one place. No kind is
+/// decided anywhere else: add a kind by adding a row to [`DeviceKind::rules`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindRules {
+    /// Shown in device lists, revocable, last-seen, and shown a tier.
+    pub listed: bool,
+    /// May be raised to Act.
+    pub may_hold_act: bool,
+    /// Which door the kind comes in by.
+    pub transport: KindTransport,
+    /// May mint a watch pairing code.
+    pub may_mint_watch_pairing: bool,
+    /// May be sent approval cards.
+    pub may_receive_approval_cards: bool,
+    /// Refused every state-changing verb whatever its tier (see
+    /// `peer::kind_allows`).
+    pub read_only: bool,
+    /// A wrist: narrower approval limits, never answers a decision, no queue edits.
+    pub wrist_limits: bool,
+    /// May send messages (and pictures) to a session, and is named as the sender.
+    pub may_send_messages: bool,
+    /// May answer an open decision.
+    pub may_answer_decisions: bool,
+    /// The word the CLI and the Mac use for the kind.
+    pub label: &'static str,
+}
+
 impl DeviceKind {
+    /// The one table of what each kind may do. Exhaustive: a new kind does not
+    /// compile until it has a row.
+    pub const fn rules(self) -> KindRules {
+        const BASE: KindRules = KindRules {
+            listed: false,
+            may_hold_act: false,
+            transport: KindTransport::None,
+            may_mint_watch_pairing: false,
+            may_receive_approval_cards: false,
+            read_only: false,
+            wrist_limits: false,
+            may_send_messages: false,
+            may_answer_decisions: false,
+            label: "Device",
+        };
+        match self {
+            DeviceKind::Iphone => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPhone",
+                ..BASE
+            },
+            DeviceKind::Ipad => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WebSocket,
+                may_mint_watch_pairing: true,
+                may_receive_approval_cards: true,
+                may_send_messages: true,
+                may_answer_decisions: true,
+                label: "iPad",
+                ..BASE
+            },
+            DeviceKind::Watch => KindRules {
+                listed: true,
+                may_hold_act: true,
+                transport: KindTransport::WatchHttp,
+                may_receive_approval_cards: true,
+                wrist_limits: true,
+                label: "Apple Watch",
+                ..BASE
+            },
+            DeviceKind::Satellite => KindRules {
+                transport: KindTransport::Uplink,
+                label: "Mac",
+                ..BASE
+            },
+            // Transport `None` until the TV's own slice 1 gives it one.
+            DeviceKind::AppleTv => KindRules {
+                listed: true,
+                read_only: true,
+                label: "Apple TV",
+                ..BASE
+            },
+            DeviceKind::Unknown => KindRules {
+                read_only: true,
+                ..BASE
+            },
+        }
+    }
+
     pub fn is_satellite(self) -> bool {
-        self == DeviceKind::Satellite
+        matches!(self.rules().transport, KindTransport::Uplink)
     }
 
-    /// A phone, an iPad or a watch: listed, revocable, last-seen, read through
-    /// the sharing rules. Never a satellite and never an unknown kind.
+    /// Listed, revocable and last-seen (a phone, an iPad, a watch, an Apple TV).
+    /// Never a satellite and never an unknown kind.
     pub fn is_device(self) -> bool {
-        matches!(
-            self,
-            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
-        )
+        self.rules().listed
     }
 
-    /// May a device of this kind be raised to Act? A phone, an iPad or a watch
-    /// (the watch's grant is the phone's, with its own key).
+    /// May a device of this kind be raised to Act?
     pub fn can_hold_act(self) -> bool {
-        matches!(
-            self,
-            DeviceKind::Iphone | DeviceKind::Ipad | DeviceKind::Watch
-        )
+        self.rules().may_hold_act
     }
 
-    /// A phone or an iPad: the kinds that hold a WebSocket session, that a
-    /// WebSocket `Pair` makes, and that may mint a watch pairing. Never a
-    /// watch (HTTP only), a satellite or an unknown kind.
+    /// A kind that holds a WebSocket session (a phone, an iPad).
     pub fn is_phone_or_ipad(self) -> bool {
-        matches!(self, DeviceKind::Iphone | DeviceKind::Ipad)
+        matches!(self.rules().transport, KindTransport::WebSocket)
+    }
+
+    /// A kind the WebSocket listener admits: a phone, an iPad or a satellite.
+    fn holds_session(self) -> bool {
+        matches!(
+            self.rules().transport,
+            KindTransport::WebSocket | KindTransport::Uplink
+        )
     }
 }
 
@@ -961,7 +1073,7 @@ impl DeviceRegistry {
             .iter_mut()
             .find(|d| d.id == id && d.active())
             .ok_or_else(|| anyhow::anyhow!("no active device"))?;
-        if !(rec.kind.is_phone_or_ipad() || rec.kind.is_satellite()) {
+        if !rec.kind.holds_session() {
             anyhow::bail!("this kind of device cannot rotate its token");
         }
         let replaced = rec.pending.replace(PendingToken {
@@ -1063,7 +1175,7 @@ impl DeviceRegistry {
         state
             .devices
             .iter()
-            .any(|d| d.id == phone && d.active() && d.kind.is_phone_or_ipad())
+            .any(|d| d.id == phone && d.active() && d.kind.rules().may_mint_watch_pairing)
             .then(|| phone.to_string())
     }
 
@@ -1168,7 +1280,7 @@ impl DeviceRegistry {
         // Only a phone, an iPad or a satellite holds a WebSocket session. A
         // watch speaks HTTP only (`watch_http`), and a kind this daemon does
         // not know is never admitted as a phone.
-        if !d.kind.is_phone_or_ipad() && !d.kind.is_satellite() {
+        if !d.kind.holds_session() {
             return None;
         }
         Some(d.kind.is_satellite().then(|| SatelliteInfo {
@@ -1359,11 +1471,9 @@ impl DeviceRegistry {
     pub fn match_proof(&self, challenge: &str, code: &str, proof: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
         let mut matched = None;
-        for rec in state
-            .devices
-            .iter()
-            .filter(|d| d.active() && d.kind.is_device())
-        {
+        for rec in state.devices.iter().filter(|d| {
+            d.active() && d.kind.is_device() && d.kind.rules().transport != KindTransport::None
+        }) {
             let Ok(key) = URL_SAFE_NO_PAD.decode(&rec.token_hash) else {
                 continue;
             };
@@ -1521,7 +1631,7 @@ impl DeviceRegistry {
             RevokeError::Ambiguous => ActGrantError::Ambiguous,
             _ => ActGrantError::Unknown,
         })?;
-        if !state.devices[idx].kind.is_device() {
+        if !state.devices[idx].kind.can_hold_act() {
             return Err(ActGrantError::NotADevice);
         }
         let id = state.devices[idx].id.clone();

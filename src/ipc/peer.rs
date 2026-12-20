@@ -1751,6 +1751,29 @@ pub fn satellite_allowed(msg: &ClientMsg) -> bool {
     )
 }
 
+/// May a paired device of `kind` send `msg`? Consulted for every message from
+/// a `Paired` peer with a device id, before any other dispatch. A kind that is
+/// not `read_only` is allowed everything (its verbs are judged where they were
+/// always judged); a `read_only` kind may subscribe, read the lists and
+/// unpair itself, and is refused every other verb whatever its tier: every
+/// answer, action, send, interrupt, control, attach, `device_act_*` and
+/// device-admin request. Default-deny: a new verb is refused for a read-only
+/// kind until it is listed here.
+pub fn kind_allows(kind: crate::ipc::devices::DeviceKind, msg: &ClientMsg) -> bool {
+    if !kind.rules().read_only {
+        return true;
+    }
+    matches!(
+        msg,
+        ClientMsg::Hello { .. }
+            | ClientMsg::Subscribe { .. }
+            | ClientMsg::Ping
+            | ClientMsg::SessionList { .. }
+            | ClientMsg::FocusList { .. }
+            | ClientMsg::DeviceUnpairSelf
+    )
+}
+
 /// May a peer of this trust defer, ignore, hold or unhide a PR in the Perri
 /// queue, or read a PR's manual-state history (`PerriQueueAct`,
 /// `PerriQueueHistory`)?  The verified Mac app only: it is recorded as the
