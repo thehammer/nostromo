@@ -1,0 +1,11 @@
+{
+  "type": "welcome",
+  "protocol_version": 4,
+  "daemon_pid": 4242,
+  "features": [
+    "hosts",
+    "uplink",
+    "act",
+    "agent_visuals_v1"
+  ]
+}

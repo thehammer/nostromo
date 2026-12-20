@@ -29,6 +29,14 @@ pub enum NoteKind {
     SentFromDevice,
     /// An Act device stopped the turn ("Stopped from iPhone").
     StoppedFromDevice,
+    /// The offer of a picture an agent showed (`TurnBlock::Note.visual`).
+    /// Derived from the picture tool's result at ingest; never written to the
+    /// ledger.
+    Visual,
+    /// A note kind a newer daemon sent. Never written, never shown as anything
+    /// but a quiet marker.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One ledger line.

@@ -484,6 +484,67 @@ pub struct Forwarder {
     publish_topics: Option<Vec<Topic>>,
     /// Answer routed transcript reads (`[uplink] share_transcripts`).
     share_transcripts: bool,
+    /// The picture store and `[uplink] share_pictures`; `None` answers every
+    /// Show `pictures_off` (agent visuals).
+    visuals: Option<VisualAccess>,
+}
+
+/// What a Show is answered from.
+struct VisualAccess {
+    share_pictures: bool,
+    store: Arc<crate::visuals::store::VisualStore>,
+}
+
+/// What a satellite needs to show pictures (agent visuals): handed to the
+/// uplink by `Server::set_uplink_visuals`.
+#[derive(Clone)]
+pub struct UplinkVisuals {
+    /// Raised while the primary's latest Welcome lists `agent_visuals_v1` and
+    /// the uplink is up; the picture tool refuses `primary_not_ready` otherwise.
+    pub primary_shows_visuals: Arc<std::sync::atomic::AtomicBool>,
+    pub store: Arc<crate::visuals::store::VisualStore>,
+    /// `[uplink] share_pictures`.
+    pub share_pictures: bool,
+}
+
+/// What `Forwarder::visual_plan` decided about a Show.
+pub(super) enum VisualPlan {
+    /// No answer at all (a host that answers nothing).
+    Silent,
+    /// Answered without touching the store.
+    Answer(Box<ServerMsg>),
+    /// Read the picture of `real_tag` from the store (blocking I/O).
+    Lookup {
+        store: Arc<crate::visuals::store::VisualStore>,
+        real_tag: String,
+    },
+}
+
+/// Lowers the C1 flag whenever a session ends, however it ends.
+struct VisualsFlagGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
+
+impl VisualsFlagGuard {
+    fn new(visuals: Option<&UplinkVisuals>) -> Self {
+        let flag = visuals.map(|v| Arc::clone(&v.primary_shows_visuals));
+        if let Some(f) = &flag {
+            f.store(false, Ordering::SeqCst);
+        }
+        Self(flag)
+    }
+
+    fn raise(&self) {
+        if let Some(f) = &self.0 {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for VisualsFlagGuard {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            f.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Forwarder {
@@ -503,7 +564,22 @@ impl Forwarder {
             phi: PhiScope::new(phi_repos),
             publish_topics,
             share_transcripts: true,
+            visuals: None,
         }
+    }
+
+    /// Give the forwarder what it answers a Show from (`[uplink] share_pictures`
+    /// and the store). Without it every Show is `pictures_off`.
+    pub fn with_visuals(
+        mut self,
+        share_pictures: bool,
+        store: Arc<crate::visuals::store::VisualStore>,
+    ) -> Self {
+        self.visuals = Some(VisualAccess {
+            share_pictures,
+            store,
+        });
+        self
     }
 
     /// The registry a forwarder on a host of `egress` judges sessions by: what
@@ -730,6 +806,92 @@ impl Forwarder {
         })
     }
 
+    /// The one frame a Show's answer travels in: a `visual_data` or
+    /// `visual_unavailable`, stamped with this host. The generic [`Self::reply`]
+    /// never carries one (`may_receive` withholds both). Personal hosts only.
+    pub fn visual_reply(&self, msg: ServerMsg) -> Option<ServerMsg> {
+        if !self.is_personal() {
+            return None;
+        }
+        match msg {
+            ServerMsg::VisualData {
+                tag,
+                visual_id,
+                show_id,
+                media_type,
+                width,
+                height,
+                data,
+                ..
+            } => Some(ServerMsg::VisualData {
+                host: Some(self.host.clone()),
+                tag,
+                visual_id,
+                show_id,
+                media_type,
+                width,
+                height,
+                data,
+            }),
+            ServerMsg::VisualUnavailable {
+                tag,
+                visual_id,
+                show_id,
+                reason,
+                ..
+            } => Some(ServerMsg::VisualUnavailable {
+                host: Some(self.host.clone()),
+                tag,
+                visual_id,
+                show_id,
+                reason,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What a Show of `visual_id` in focus `tag` comes to, in order: a work
+    /// host answers nothing; a focus a device may not read (shareable, not
+    /// kept, not PHI, not built-in, transcripts on) is `kept`; `[uplink]
+    /// share_pictures = false` is `pictures_off`; otherwise the store is read.
+    pub(super) fn visual_plan(&self, tag: &str, visual_id: &str, show_id: &str) -> VisualPlan {
+        use crate::ipc::visual_wire::VisualUnavailableReason as Why;
+        if !self.is_personal() {
+            return VisualPlan::Silent;
+        }
+        let no = |reason| {
+            VisualPlan::Answer(Box::new(ServerMsg::VisualUnavailable {
+                host: Some(self.host.clone()),
+                tag: tag.to_string(),
+                visual_id: visual_id.to_string(),
+                show_id: show_id.to_string(),
+                reason,
+            }))
+        };
+        let Ok(real_tag) = self.read_decision(tag) else {
+            return no(Why::Kept);
+        };
+        match &self.visuals {
+            Some(v) if v.share_pictures => VisualPlan::Lookup {
+                store: Arc::clone(&v.store),
+                real_tag,
+            },
+            _ => no(Why::PicturesOff),
+        }
+    }
+
+    /// [`Self::visual_plan`] run to its end: the frame a Show is answered with
+    /// (blocking: it reads the store).
+    pub fn visual_answer(&self, tag: &str, visual_id: &str, show_id: &str) -> Option<ServerMsg> {
+        match self.visual_plan(tag, visual_id, show_id) {
+            VisualPlan::Silent => None,
+            VisualPlan::Answer(msg) => Some(*msg),
+            VisualPlan::Lookup { store, real_tag } => Some(visual_from_store(
+                &self.host, &store, &real_tag, tag, visual_id, show_id,
+            )),
+        }
+    }
+
     /// The refusal for a routed attach of `tag` that [`Self::attach_allowed`]
     /// said no to: `stays_on_host`, with why when a device may be told. A
     /// protected repo or a built-in gets none.
@@ -781,14 +943,15 @@ impl Forwarder {
             ClientMsg::SessionModelGet { tag, .. }
             | ClientMsg::ActivitySnapshotRequest { tag, .. }
             | ClientMsg::SessionAttach { tag, .. }
-            | ClientMsg::SessionDetach { tag, .. } => Some(tag.as_str()),
+            | ClientMsg::SessionDetach { tag, .. }
+            | ClientMsg::VisualShow { tag, .. } => Some(tag.as_str()),
             _ => None,
         };
         tag.is_none_or(|t| self.phi.tag_is_shareable(t))
     }
 }
 
-/// Is `msg` one of the six reads the primary may route to a satellite?
+/// Is `msg` one of the six reads (or a Show) the primary may route to a satellite?
 fn is_routable_read(msg: &ClientMsg) -> bool {
     matches!(
         msg,
@@ -798,7 +961,45 @@ fn is_routable_read(msg: &ClientMsg) -> bool {
             | ClientMsg::ActivitySnapshotRequest { .. }
             | ClientMsg::SessionAttach { .. }
             | ClientMsg::SessionDetach { .. }
+            | ClientMsg::VisualShow { .. }
     )
+}
+
+/// The answer to a Show from the store: the picture as it was stored, or
+/// `expired` when this Mac no longer holds it for `real_tag` (blocking).
+fn visual_from_store(
+    host: &str,
+    store: &crate::visuals::store::VisualStore,
+    real_tag: &str,
+    tag: &str,
+    visual_id: &str,
+    show_id: &str,
+) -> ServerMsg {
+    use crate::ipc::act::images::ImageMediaType;
+    use base64::Engine;
+    let Some((meta, bytes)) = store.get_for(real_tag, visual_id) else {
+        return ServerMsg::VisualUnavailable {
+            host: Some(host.to_string()),
+            tag: tag.to_string(),
+            visual_id: visual_id.to_string(),
+            show_id: show_id.to_string(),
+            reason: crate::ipc::visual_wire::VisualUnavailableReason::Expired,
+        };
+    };
+    ServerMsg::VisualData {
+        host: Some(host.to_string()),
+        tag: tag.to_string(),
+        visual_id: visual_id.to_string(),
+        show_id: show_id.to_string(),
+        media_type: if meta.media_type == ImageMediaType::Png.as_str() {
+            ImageMediaType::Png
+        } else {
+            ImageMediaType::Jpeg
+        },
+        width: meta.width,
+        height: meta.height,
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    }
 }
 
 // ── the tag key ───────────────────────────────────────────────────────────────
@@ -1974,6 +2175,8 @@ pub(super) struct Env {
     /// file itself still says `ws://` a restart does not help. `None` (tests):
     /// always "restart".
     pub(super) config_path: Option<std::path::PathBuf>,
+    /// The picture store and flag of agent visuals (`None`: no pictures).
+    pub(super) visuals: Option<UplinkVisuals>,
 }
 
 /// The deadline on every step of dialling, talking to and dropping the primary.
@@ -2520,6 +2723,10 @@ fn spawn_with_clock(env: Env, clock: Clock) {
         env.setup.uplink.publish_topics.clone(),
     )
     .with_share_transcripts(env.setup.uplink.share_transcripts);
+    let forwarder = match &env.visuals {
+        Some(v) => forwarder.with_visuals(v.share_pictures, Arc::clone(&v.store)),
+        None => forwarder,
+    };
     let shared = Arc::new(Mutex::new(Shared::new(
         forwarder,
         Arc::downgrade(&env.relay),
@@ -3195,6 +3402,9 @@ async fn dial(env: &Env, transport: &UplinkTransport, token: &str) -> Result<Ws,
 
 async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) -> SessionEnd {
     let t = env.timings;
+    // Down on entry and on every way out; up only while this session's primary
+    // lists `agent_visuals_v1` (the picture tool's `primary_not_ready`).
+    let visuals_flag = VisualsFlagGuard::new(env.visuals.as_ref());
     let transport = match env.setup.uplink.transport() {
         Ok(t) => t,
         Err(e) => return SessionEnd::Failed(format!("{e:#}")),
@@ -3303,6 +3513,12 @@ async fn run_session(env: &Env, shared: &Arc<Mutex<Shared>>, live: &Liveness) ->
     if !features.iter().any(|f| f == FEATURE_UPLINK) {
         close_bounded(ws, t.close).await;
         return SessionEnd::NoUplink;
+    }
+    if features
+        .iter()
+        .any(|f| f == crate::ipc::protocol::FEATURE_AGENT_VISUALS)
+    {
+        visuals_flag.raise();
     }
     // A satellite publishes; the only thing it follows is the device list.
     let subscribe = UplinkFrame::Client {
@@ -3941,6 +4157,76 @@ fn handle_request(
     handle_request_from(env, shared, routed, out, personal, id, msg, None, false);
 }
 
+/// Answer a routed Show with exactly one `visual_data` or `visual_unavailable`
+/// under the request's `id` (or nothing, from a host that answers nothing).
+/// The log line carries the focus tag, the picture's id and a size or a reason:
+/// never the bytes, a file name or a path.
+fn answer_show(
+    env: &Env,
+    shared: &Arc<Mutex<Shared>>,
+    out: &mpsc::Sender<UplinkFrame>,
+    id: String,
+    tag: &str,
+    visual_id: &str,
+    show_id: &str,
+) {
+    let registry = env.dispatch.focus_registry();
+    let (plan, host) = {
+        let mut sh = lock_shared(shared);
+        sh.forwarder.refresh_registry(&registry);
+        (
+            sh.forwarder.visual_plan(tag, visual_id, show_id),
+            sh.forwarder.host().to_string(),
+        )
+    };
+    let out = out.clone();
+    let shared = Arc::clone(shared);
+    let deliver = move |msg: ServerMsg| {
+        let Some(msg) = lock_shared(&shared).forwarder.visual_reply(msg) else {
+            return;
+        };
+        match &msg {
+            ServerMsg::VisualData {
+                tag,
+                visual_id,
+                data,
+                ..
+            } => info!(
+                tag = %tag,
+                visual_id = %visual_id,
+                bytes = data.len() / 4 * 3,
+                "visual_show answered"
+            ),
+            ServerMsg::VisualUnavailable {
+                tag,
+                visual_id,
+                reason,
+                ..
+            } => info!(
+                tag = %tag,
+                visual_id = %visual_id,
+                reason = ?reason,
+                "visual_show answered"
+            ),
+            _ => {}
+        }
+        let _ = out.try_send(UplinkFrame::Reply { id, msg });
+    };
+    match plan {
+        VisualPlan::Silent => {}
+        VisualPlan::Answer(msg) => deliver(*msg),
+        VisualPlan::Lookup { store, real_tag } => {
+            let (tag, visual_id, show_id) =
+                (tag.to_string(), visual_id.to_string(), show_id.to_string());
+            tokio::task::spawn_blocking(move || {
+                deliver(visual_from_store(
+                    &host, &store, &real_tag, &tag, &visual_id, &show_id,
+                ));
+            });
+        }
+    }
+}
+
 /// Run one routed read, from paired device `device_id` when the primary names one.
 #[allow(clippy::too_many_arguments)]
 fn handle_request_from(
@@ -3969,6 +4255,18 @@ fn handle_request_from(
     // is too long to be an id of ours).
     if id.is_empty() || id.len() > MAX_ROUTED_ID {
         note_dropped("a routed request with an unusable id");
+        return;
+    }
+    // A Show opens no routed peer and holds no `live` slot: one answer, built
+    // here (the store is read off the runtime's threads).
+    if let ClientMsg::VisualShow {
+        tag,
+        visual_id,
+        show_id,
+        ..
+    } = &msg
+    {
+        answer_show(env, shared, out, id, tag, visual_id, show_id);
         return;
     }
     let msg_for_flags = msg.clone();
@@ -5215,6 +5513,194 @@ mod tests {
             vec!["admin-portal".into(), "referral-monitor".into()],
             None,
         )
+    }
+
+    // ── agent visuals: a Show on the satellite ───────────────────────────────
+
+    fn picture_store() -> (
+        tempfile::TempDir,
+        Arc<crate::visuals::store::VisualStore>,
+        crate::visuals::store::VisualMeta,
+    ) {
+        use crate::visuals::encode::{Encoded, Media};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::visuals::store::VisualStore::open(
+            dir.path().join("v"),
+        ));
+        let meta = store
+            .offer(
+                "coordinator",
+                1,
+                &Encoded {
+                    width: 2,
+                    height: 2,
+                    media: Media::Png,
+                    bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+                },
+            )
+            .unwrap();
+        (dir, store, meta)
+    }
+
+    fn show_forwarder(
+        egress: Egress,
+        share: bool,
+        store: &Arc<crate::visuals::store::VisualStore>,
+    ) -> Forwarder {
+        let mut f = forwarder(egress)
+            .with_share_transcripts(true)
+            .with_visuals(share, Arc::clone(store));
+        f.refresh_registry(&[
+            focus("coordinator", "/code/blog"),
+            focus("cody-phi", "/code/admin-portal"),
+        ]);
+        f
+    }
+
+    const SHOW_ID: &str = "s_3q2LxV0dQ6m8f1Zt4bKc9A";
+
+    fn reason(msg: Option<ServerMsg>) -> crate::ipc::visual_wire::VisualUnavailableReason {
+        match msg {
+            Some(ServerMsg::VisualUnavailable { reason, host, .. }) => {
+                assert_eq!(host.as_deref(), Some("kobe"));
+                reason
+            }
+            other => panic!("expected visual_unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_show_is_answered_with_the_stored_picture_stamped_with_this_host() {
+        let (_d, store, meta) = picture_store();
+        let f = show_forwarder(Egress::Personal, true, &store);
+        match f.visual_answer("coordinator", &meta.visual_id, SHOW_ID) {
+            Some(ServerMsg::VisualData {
+                host,
+                tag,
+                visual_id,
+                show_id,
+                media_type,
+                width,
+                height,
+                data,
+            }) => {
+                assert_eq!(host.as_deref(), Some("kobe"));
+                assert_eq!(
+                    (tag.as_str(), visual_id.as_str(), show_id.as_str()),
+                    ("coordinator", meta.visual_id.as_str(), SHOW_ID)
+                );
+                assert_eq!(media_type, crate::ipc::act::images::ImageMediaType::Png);
+                assert_eq!((width, height), (2, 2));
+                assert_eq!(data, "iVBORwECAwQ=");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_show_says_why_not_in_order_kept_then_pictures_off_then_expired() {
+        use crate::ipc::visual_wire::VisualUnavailableReason as Why;
+        let (_d, store, meta) = picture_store();
+        // A focus in a protected repository, an unknown one and an opaque id: kept.
+        let f = show_forwarder(Egress::Personal, true, &store);
+        for tag in ["cody-phi", "never-heard-of", "focus-0123abcd"] {
+            assert_eq!(
+                reason(f.visual_answer(tag, &meta.visual_id, SHOW_ID)),
+                Why::Kept,
+                "{tag}"
+            );
+        }
+        // Kept is judged before the picture switch.
+        let off = show_forwarder(Egress::Personal, false, &store);
+        assert_eq!(
+            reason(off.visual_answer("cody-phi", &meta.visual_id, SHOW_ID)),
+            Why::Kept
+        );
+        assert_eq!(
+            reason(off.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::PicturesOff
+        );
+        // A picture this Mac does not hold for that focus: expired.
+        let f = show_forwarder(Egress::Personal, true, &store);
+        assert_eq!(
+            reason(f.visual_answer("coordinator", "v_AAAAAAAAAAAAAAAAAAAAAA", SHOW_ID)),
+            Why::Expired
+        );
+        // A picture of another focus is not handed out under this one.
+        let mut f2 = show_forwarder(Egress::Personal, true, &store);
+        f2.refresh_registry(&[
+            focus("coordinator", "/code/blog"),
+            focus("other", "/code/blog"),
+        ]);
+        assert_eq!(
+            reason(f2.visual_answer("other", &meta.visual_id, SHOW_ID)),
+            Why::Expired
+        );
+        // No transcripts shared: kept.
+        let no_transcripts =
+            show_forwarder(Egress::Personal, true, &store).with_share_transcripts(false);
+        assert_eq!(
+            reason(no_transcripts.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::Kept
+        );
+        // A forwarder with no picture access answers pictures_off.
+        let mut bare = forwarder(Egress::Personal);
+        bare.refresh_registry(&[focus("coordinator", "/code/blog")]);
+        assert_eq!(
+            reason(bare.visual_answer("coordinator", &meta.visual_id, SHOW_ID)),
+            Why::PicturesOff
+        );
+    }
+
+    #[test]
+    fn a_work_host_answers_no_show_and_the_generic_reply_never_carries_one() {
+        let (_d, store, meta) = picture_store();
+        let work = show_forwarder(Egress::Work, true, &store);
+        assert!(work
+            .visual_answer("coordinator", &meta.visual_id, SHOW_ID)
+            .is_none());
+        let f = show_forwarder(Egress::Personal, true, &store);
+        let data = f
+            .visual_answer("coordinator", &meta.visual_id, SHOW_ID)
+            .unwrap();
+        assert!(
+            f.reply(data.clone()).is_none(),
+            "the generic reply path carries no picture"
+        );
+        assert!(f.visual_reply(data.clone()).is_some());
+        assert!(work.visual_reply(data).is_none());
+        assert!(f.visual_reply(ServerMsg::Pong).is_none());
+    }
+
+    #[test]
+    fn a_show_is_a_routable_read_for_a_shareable_focus_only() {
+        let (_d, store, _meta) = picture_store();
+        let f = show_forwarder(Egress::Personal, true, &store);
+        let show = |tag: &str| ClientMsg::VisualShow {
+            host: None,
+            tag: tag.into(),
+            visual_id: "v_AAAAAAAAAAAAAAAAAAAAAA".into(),
+            show_id: SHOW_ID.into(),
+        };
+        assert!(is_routable_read(&show("coordinator")));
+        assert!(f.request_allowed(&show("coordinator")));
+        assert!(!f.request_allowed(&show("cody-phi")));
+    }
+
+    #[test]
+    fn the_flag_is_down_on_entry_and_after_every_exit() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let visuals = UplinkVisuals {
+            primary_shows_visuals: Arc::clone(&flag),
+            store: picture_store().1,
+            share_pictures: true,
+        };
+        let guard = VisualsFlagGuard::new(Some(&visuals));
+        assert!(!flag.load(Ordering::SeqCst));
+        guard.raise();
+        assert!(flag.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     fn job(id: &str, repo: &str) -> serde_json::Value {
@@ -7419,6 +7905,7 @@ mod tests {
                 relay: UplinkRelay::new(SatelliteAdmin::Full),
                 timings: UplinkTimings::default(),
                 config_path: None,
+                visuals: None,
             };
             let (out, out_rx) = mpsc::channel(OUT_QUEUE);
             Self {

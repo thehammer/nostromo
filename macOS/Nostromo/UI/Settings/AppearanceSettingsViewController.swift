@@ -45,6 +45,7 @@ final class AppearanceSettingsViewController: NSViewController {
     let systemMaterialButton = NSButton(radioButtonWithTitle: "System material", target: nil, action: nil)
     let customColourButton = NSButton(radioButtonWithTitle: "Custom colour", target: nil, action: nil)
     let colorWell: NSColorWell = BackdropColorWell(style: .default)
+    let sidebarRowStylePopUp = NSPopUpButton()
     let restoreButton = NSButton(title: "Restore Defaults", target: nil, action: nil)
     /// One line per note, hidden when there are none.
     let notesLabel = NSTextField(wrappingLabelWithString: "")
@@ -74,10 +75,15 @@ final class AppearanceSettingsViewController: NSViewController {
     static func notes(for resolved: ResolvedAppearance) -> [String] {
         var lines: [String] = []
         if resolved.dimmedFurther { lines.append("Dimmed further to keep text readable.") }
+        let flatRows = resolved.settings.sidebarRowStyle != .flat
         switch resolved.opaqueReason {
         case .none:               break
-        case .reduceTransparency: lines.append("Reduce Transparency is on: panes are drawn opaque.")
-        case .increaseContrast:   lines.append("Increase Contrast is on: panes are drawn opaque.")
+        case .reduceTransparency:
+            lines.append("Reduce Transparency is on: panes are drawn opaque.")
+            if flatRows { lines.append("Reduce Transparency is on: sidebar rows are drawn flat.") }
+        case .increaseContrast:
+            lines.append("Increase Contrast is on: panes are drawn opaque.")
+            if flatRows { lines.append("Increase Contrast is on: sidebar rows are drawn flat.") }
         }
         if resolved.settings.paneOpacity < 1 {
             for kind in PaneKind.allCases where resolved.opaqueForSpeed.contains(kind) {
@@ -110,6 +116,13 @@ final class AppearanceSettingsViewController: NSViewController {
         colorWell.target = self
         colorWell.action = #selector(colorChosen(_:))
         colorWell.setAccessibilityLabel("Custom backdrop colour")
+        for style in SidebarRowStyle.allCases {
+            sidebarRowStylePopUp.addItem(withTitle: style.title)
+            sidebarRowStylePopUp.lastItem?.representedObject = style.rawValue
+        }
+        sidebarRowStylePopUp.target = self
+        sidebarRowStylePopUp.action = #selector(sidebarRowStyleChosen(_:))
+        sidebarRowStylePopUp.setAccessibilityLabel("Sidebar rows")
         restoreButton.target = self
         restoreButton.action = #selector(restoreDefaults(_:))
         notesLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -122,6 +135,7 @@ final class AppearanceSettingsViewController: NSViewController {
             [Self.rowLabel("Backdrop dim"), NSStackView(views: [backdropDimSlider, backdropDimLabel])],
             [Self.rowLabel("Backdrop"), Self.column([systemMaterialButton, customColourButton])],
             [Self.rowLabel("Colour"), colorWell],
+            [Self.rowLabel("Sidebar rows"), sidebarRowStylePopUp],
             [NSGridCell.emptyContentView, restoreButton],
         ])
         grid.column(at: 0).xPlacement = .trailing
@@ -201,6 +215,11 @@ final class AppearanceSettingsViewController: NSViewController {
         store.setCustomColor(sender.color.usingColorSpace(.sRGB) ?? sender.color)
     }
 
+    @objc private func sidebarRowStyleChosen(_ sender: NSPopUpButton) {
+        guard let raw = sender.selectedItem?.representedObject as? String, let style = SidebarRowStyle(rawValue: raw) else { return }
+        store.setSidebarRowStyle(style)
+    }
+
     @objc private func restoreDefaults(_ sender: Any?) {
         endColourEditing()
         store.restoreDefaults()
@@ -218,6 +237,10 @@ final class AppearanceSettingsViewController: NSViewController {
         systemMaterialButton.state = custom ? .off : .on
         customColourButton.state = custom ? .on : .off
         colorWell.isEnabled = custom
+        // The stored choice, not the drawn one: under an accessibility override the rows are flat and a note says so.
+        if let index = sidebarRowStylePopUp.itemArray.firstIndex(where: { $0.representedObject as? String == settings.sidebarRowStyle.rawValue }) {
+            sidebarRowStylePopUp.selectItem(at: index)
+        }
         // Not while the colour is being picked: setting the well's colour back could nudge what the panel shows.
         let current = AppearanceRGB((colorWell.color.usingColorSpace(.sRGB) ?? colorWell.color))
         if !Self.close(current, settings.customColor) { colorWell.color = settings.customColor.nsColor }

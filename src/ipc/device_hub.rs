@@ -1448,6 +1448,18 @@ impl DeviceHub {
         });
     }
 
+    /// May `device_id` be shown a picture right now: an active record that is
+    /// an iPhone or an iPad (agent visuals).
+    pub fn may_be_shown_pictures(&self, device_id: &str) -> bool {
+        matches!(
+            self.registry.standing(device_id),
+            Some(super::devices::DeviceStanding::Active)
+        ) && self
+            .registry
+            .kind_of(device_id)
+            .is_some_and(super::act::images::kind_may_send_pictures)
+    }
+
     /// The primary's router of device actions.
     pub fn act_router(&self) -> &super::act::primary::ActRouter {
         &self.act

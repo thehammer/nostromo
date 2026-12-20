@@ -567,9 +567,10 @@ async fn main() -> Result<()> {
     }
 
     // ── Agent visuals policy (nostromo.show_picture) ──────────────────────────
-    // Read once from this config file, like the pane-write policy. Nothing
-    // here sets `primary_shows_visuals` yet (the wire lands in a later job), so
-    // every picture call is refused `primary_not_ready` until then.
+    // Read once from this config file, like the pane-write policy. The flag
+    // `primary_shows_visuals` is raised by the uplink while the primary's
+    // Welcome lists `agent_visuals_v1`; down, every picture call is refused
+    // `primary_not_ready`.
     let visual_policy = nostromo::mcp::VisualPolicy {
         linked: satellite.is_some(),
         egress: satellite
@@ -800,6 +801,11 @@ async fn main() -> Result<()> {
         if let Ok(path) = nostromo::config::default_config_path() {
             server.set_uplink_config_path(path);
         }
+        server.set_uplink_visuals(nostromo::ipc::uplink::UplinkVisuals {
+            primary_shows_visuals: Arc::clone(&visual_policy.primary_shows_visuals),
+            store: Arc::clone(&visual_policy.store),
+            share_pictures: setup.uplink.share_pictures,
+        });
         server.bind_uplink(
             setup,
             nostromo::config::default_uplink_tag_key_path(),

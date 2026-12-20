@@ -3,7 +3,7 @@
 //! primary for a session it hosts itself.
 //!
 //! The verbs that read a conversation are `SessionAttach`,
-//! `ActivitySnapshotRequest` and `SessionModelGet` ([`conversation_read_tag`]).
+//! `ActivitySnapshotRequest`, `SessionModelGet` and `VisualShow` ([`conversation_read_tag`]).
 //! In order:
 //!
 //! 1. An opaque id is mapped back to the tag it stands for, to decide and to
@@ -64,7 +64,8 @@ pub fn conversation_read_tag(msg: &ClientMsg) -> Option<&str> {
     match msg {
         ClientMsg::SessionAttach { tag, .. }
         | ClientMsg::ActivitySnapshotRequest { tag, .. }
-        | ClientMsg::SessionModelGet { tag, .. } => Some(tag),
+        | ClientMsg::SessionModelGet { tag, .. }
+        | ClientMsg::VisualShow { tag, .. } => Some(tag),
         _ => None,
     }
 }

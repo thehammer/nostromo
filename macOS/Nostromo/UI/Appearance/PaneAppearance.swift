@@ -11,6 +11,20 @@ enum BackdropSource: String, Codable {
     case customColor
 }
 
+/// How the Mac sidebar draws a focus row's fill and leading bars. Four whole styles, never mixed.
+enum SidebarRowStyle: String, Codable, CaseIterable {
+    case flat, softGloss, frostedPill, liquidCapsule
+
+    var title: String {
+        switch self {
+        case .flat:          return "Flat"
+        case .softGloss:     return "Soft gloss"
+        case .frostedPill:   return "Frosted pill"
+        case .liquidCapsule: return "Liquid capsule"
+        }
+    }
+}
+
 /// sRGB components 0...1, always opaque.
 struct AppearanceRGB: Codable, Equatable {
     var r: Double
@@ -47,6 +61,7 @@ struct AppearanceSettings: Codable, Equatable {
     var backdropDim: Double
     var backdrop: BackdropSource
     var customColor: AppearanceRGB
+    var sidebarRowStyle: SidebarRowStyle = .flat
 
     static let paneOpacityRange = 0.50...1.00
     static let backdropDimRange = 0.00...1.00
@@ -54,13 +69,40 @@ struct AppearanceSettings: Codable, Equatable {
     /// The scratch app's warm grey is the custom colour, so switching source for the first time looks close
     /// to what the operator judged.
     static let defaults = AppearanceSettings(paneOpacity: 0.70, backdropDim: 0.70, backdrop: .systemMaterial,
-                                             customColor: AppearanceRGB(r: 0.16, g: 0.13, b: 0.11))
+                                             customColor: AppearanceRGB(r: 0.16, g: 0.13, b: 0.11),
+                                             sidebarRowStyle: .flat)
+
+    init(paneOpacity: Double, backdropDim: Double, backdrop: BackdropSource, customColor: AppearanceRGB,
+         sidebarRowStyle: SidebarRowStyle = .flat) {
+        self.paneOpacity = paneOpacity
+        self.backdropDim = backdropDim
+        self.backdrop = backdrop
+        self.customColor = customColor
+        self.sidebarRowStyle = sidebarRowStyle
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case paneOpacity, backdropDim, backdrop, customColor, sidebarRowStyle
+    }
+
+    /// Tolerant of the style: JSON saved before it existed, or by a later build with a style this one does not
+    /// know, decodes as Flat and keeps every other field.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        paneOpacity = try c.decode(Double.self, forKey: .paneOpacity)
+        backdropDim = try c.decode(Double.self, forKey: .backdropDim)
+        backdrop = try c.decode(BackdropSource.self, forKey: .backdrop)
+        customColor = try c.decode(AppearanceRGB.self, forKey: .customColor)
+        let raw = try? c.decodeIfPresent(String.self, forKey: .sidebarRowStyle)
+        sidebarRowStyle = raw.flatMap { SidebarRowStyle(rawValue: $0) } ?? .flat
+    }
 
     func clamped() -> AppearanceSettings {
         AppearanceSettings(paneOpacity: min(max(paneOpacity, Self.paneOpacityRange.lowerBound), Self.paneOpacityRange.upperBound),
                            backdropDim: min(max(backdropDim, Self.backdropDimRange.lowerBound), Self.backdropDimRange.upperBound),
                            backdrop: backdrop,
-                           customColor: customColor.clamped())
+                           customColor: customColor.clamped(),
+                           sidebarRowStyle: sidebarRowStyle)
     }
 }
 
@@ -190,6 +232,9 @@ struct ResolvedAppearance: Equatable {
     /// The backdrop dim actually drawn, after the floor.
     let drawnDim: Double
     let dimmedFurther: Bool
+    /// The sidebar row style actually drawn: Flat whenever Reduce Transparency or Increase Contrast is on,
+    /// else the stored choice.
+    let sidebarRowStyle: SidebarRowStyle
 
     var isOpaque: Bool { opaqueReason != .none }
 
@@ -208,11 +253,12 @@ struct ResolvedAppearance: Equatable {
         let reason: OpaqueReason = reduceTransparency ? .reduceTransparency : (increaseContrast ? .increaseContrast : .none)
         guard reason == .none else {
             return ResolvedAppearance(settings: s, opaqueReason: reason, opaqueForSpeed: opaqueForSpeed,
-                                      drawnDim: s.backdropDim, dimmedFurther: false)
+                                      drawnDim: s.backdropDim, dimmedFurther: false, sidebarRowStyle: .flat)
         }
         let translucent = PaneKind.allCases.filter { !opaqueForSpeed.contains($0) }
         let drawn = LegibilityFloor.drawnDim(for: s, kinds: translucent, backdropColor: LegibilityFloor.backdropColor(for: s))
         return ResolvedAppearance(settings: s, opaqueReason: .none, opaqueForSpeed: opaqueForSpeed,
-                                  drawnDim: drawn, dimmedFurther: drawn > s.backdropDim + 1e-6)
+                                  drawnDim: drawn, dimmedFurther: drawn > s.backdropDim + 1e-6,
+                                  sidebarRowStyle: s.sidebarRowStyle)
     }
 }

@@ -19,6 +19,15 @@ class TabBarView: NSView {
     private var cancellables = Set<AnyCancellable>()
     private var items: [String: NavTabItem] = [:]   // keyed by focus.id
 
+    /// How focus rows draw their fill and bars. Applied in place to every row (never a rebuild) and to rows
+    /// created later.
+    var rowStyle: SidebarRowStyle = .flat {
+        didSet {
+            guard rowStyle != oldValue else { return }
+            for item in items.values { item.rowStyle = rowStyle }
+        }
+    }
+
     /// The focuses last passed to `setFocuses` — remembered so a
     /// `perriDetailByTag` change (a PR loading/clearing in some focus) can
     /// rebuild the same rows with fresh labels, without waiting for
@@ -428,6 +437,7 @@ class TabBarView: NSView {
 
             case .focus(let focus, let label, let secondary, let indented):
                 let item = NavTabItem(focus: focus, label: label, secondary: secondary, indented: indented)
+                item.rowStyle = rowStyle
                 item.onTap = { [weak self] in self?.onSwitch?(focus) }
                 item.onBadgeTap = { [weak self] in
                     self?.onSwitch?(focus)

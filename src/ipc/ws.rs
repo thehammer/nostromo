@@ -896,6 +896,22 @@ impl UplinkSession {
                     router.drops.unadmitted.fetch_add(1, Ordering::Relaxed);
                     return Inbound::Done;
                 }
+                // A picture, or the reason there is none: the one reply that is
+                // checked again before it goes anywhere (`accept_visual_reply`).
+                if matches!(
+                    msg,
+                    ServerMsg::VisualData { .. } | ServerMsg::VisualUnavailable { .. }
+                ) {
+                    if let Err(why) =
+                        router.accept_visual_reply(&self.record, &id, msg, now, &|device| {
+                            hub.may_be_shown_pictures(device)
+                        })
+                    {
+                        router.drops.reply.fetch_add(1, Ordering::Relaxed);
+                        router.note_drop(&name, "visual_reply", &format!("{why:?}"));
+                    }
+                    return Inbound::Done;
+                }
                 if let Err(why) = router.accept_routed_reply_for(
                     &self.record,
                     &id,
