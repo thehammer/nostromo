@@ -285,6 +285,7 @@ _FIXTURES_NOT_READ_BY_SWIFT = frozenset(
         "slack",
         "terminal_text",
         "transcript",
+        "voice",
         "watch",
     )
 )

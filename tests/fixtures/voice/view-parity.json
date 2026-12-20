@@ -1,0 +1,81 @@
+{
+  "comment": "One view as a phone holds it, push_waiting included, and what each of the phone's own screens counts from it: Sessions (decisions and approvals), Queue (Mother items), Perri (reviews), the app-icon badge. engine_facts is what the push engine knows that the frame does not carry (the join keys and Mother reasons), by item_ref.",
+  "now": "2026-12-14T12:00:00Z",
+  "local_host": "tokyo",
+  "day_start_ms": 1797228000000,
+  "engine_facts": {
+    "withheld_sensitive_approvals": 1,
+    "items": {
+      "0000000000000001": {"join": "cody-1", "approvals": 2},
+      "0000000000000002": {"join": "cody-3", "approvals": 1},
+      "0000000000000003": {},
+      "0000000000000004": {"join": "job-1", "reason": "user"},
+      "0000000000000005": {"join": "job-2", "reason": "needs_you"},
+      "0000000000000006": {}
+    }
+  },
+  "expect": {
+    "sessions": 3,
+    "queue": 2,
+    "perri": 1,
+    "badge": 6,
+    "now": 4,
+    "waiting": 3,
+    "decisions": 1,
+    "problems": 1,
+    "private": 1
+  },
+  "view": [
+    {"type": "welcome", "features": ["ws"]},
+    {
+      "type": "hosts",
+      "hosts": [
+        {"name": "kobe", "egress": "personal", "connected_since": "2026-12-14T07:00:00Z", "last_seen": "2026-12-14T11:59:00Z"}
+      ]
+    },
+    {
+      "type": "mother_jobs",
+      "host": "kobe",
+      "jobs": [
+        {"id": "job-1", "state": "awaiting", "title": "Port the importer", "paused_reason": "user", "paused_at": "2026-12-14T09:00:00Z"},
+        {"id": "job-2", "state": "awaiting", "title": "Tidy the exporter", "paused_at": "2026-12-14T09:10:00Z"}
+      ]
+    },
+    {
+      "type": "session_list_resp",
+      "host": "kobe",
+      "sessions": [
+        {"tag": "cody-1", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "awaiting_permission"},
+        {"tag": "cody-3", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": true, "remote_control": false, "state": "awaiting_permission"},
+        {"tag": "cody-9", "agent_name": "cody", "view_name": "Cody", "session_id": null, "alive": false, "remote_control": false, "state": "crashed", "last_problem": "crash_loop_guard"}
+      ]
+    },
+    {
+      "type": "focus_list_resp",
+      "host": "kobe",
+      "focuses": [
+        {"tag": "cody-1", "agent_name": "cody", "display_name": "Cody", "is_built_in": false, "label": "PORT-12"},
+        {"tag": "cody-3", "agent_name": "cody", "display_name": "Cody", "is_built_in": false, "label": "PORT-14"},
+        {"tag": "cody-9", "agent_name": "cody", "display_name": "Cody", "is_built_in": false, "label": "PORT-19"}
+      ]
+    },
+    {"type": "approval_pending", "host": "kobe", "tag": "cody-1", "count": 2, "devices_may_answer": true, "agent_class": "claudia"},
+    {"type": "approval_pending", "host": "kobe", "tag": "cody-3", "count": 1, "devices_may_answer": true, "agent_class": "claudia"},
+    {
+      "type": "decision_request", "host": "kobe", "tag": "claudia", "request_id": "r1", "agent_class": "claudia",
+      "prompt": "Which database?", "choices": [{"id": "a", "label": "Postgres"}, {"id": "b", "label": "SQLite"}]
+    },
+    {
+      "type": "push_waiting",
+      "badge": 6,
+      "items": [
+        {"item_ref": "0000000000000001", "kind": "approval", "host": "kobe", "may_answer": true, "agent_class": "claudia", "since": "2026-12-14T10:00:00Z", "tag": "cody-1"},
+        {"item_ref": "0000000000000002", "kind": "approval", "host": "kobe", "may_answer": true, "agent_class": "claudia", "since": "2026-12-14T10:05:00Z", "tag": "cody-3"},
+        {"item_ref": "0000000000000003", "kind": "decision", "host": "kobe", "may_answer": true, "agent_class": "claudia", "since": "2026-12-14T10:10:00Z", "request_id": "r1"},
+        {"item_ref": "0000000000000004", "kind": "mother", "host": "kobe", "ref": "Job job-1", "since": "2026-12-14T09:00:00Z"},
+        {"item_ref": "0000000000000005", "kind": "mother", "host": "kobe", "ref": "Job job-2", "since": "2026-12-14T09:10:00Z"},
+        {"item_ref": "0000000000000006", "kind": "review", "host": "kobe", "ref": "PR #4821", "since": "2026-12-14T09:30:00Z"}
+      ]
+    }
+  ]
+}
