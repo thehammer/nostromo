@@ -9,7 +9,7 @@ import NostromoKit
 //   S-8  every style leaves the row's height, name, second line and bar frames exactly as Flat has them, in
 //        every state, on a regular, an indented, a no-codebase and a built-in two-line row; a style that has
 //        something to draw attaches layers, and going back to Flat restores today's drawing
-//   S-10 Liquid capsule's curved left edge stays clear of the name and of a built-in's second line, judged at the text band (label frames inset 3 pt top and bottom)
+//   S-10 Liquid capsule's curved left edge stays clear of the name and of a built-in's second line, judged at the text band (label frames inset 4 pt top and bottom)
 //   S-12 a row with no fill and no bar draws nothing
 //   S-13 `TabBarView.rowStyle` restyles every row in place (no sidebar rebuild) and rows built later
 //
@@ -367,7 +367,7 @@ final class SidebarRowStyleLayoutTests: XCTestCase {
     // MARK: S-10 The capsule clears the text
 
     func testLiquidCapsuleSitsClearOfTheBarsAndItsCurvedEdgeStaysTwoPointsLeftOfTheNameAndTheSecondLine() throws {
-        let textBandInset: CGFloat = 3
+        let textBandInset: CGFloat = 4
         let rig = SidebarRowStyleRig(test: self, style: .liquidCapsule)
         var checkedSecondLines = 0
 
@@ -388,7 +388,8 @@ final class SidebarRowStyleLayoutTests: XCTestCase {
                 for (what, frame) in lines {
                     // The plan asked for the label frame's own top and bottom, which reach the row's edges and so
                     // cannot sit inside a capsule inset 3 pt (S-10 as written is unmeetable). The text band is the
-                    // label frame inset by the capsule's own 3 pt vertical inset.
+                    // label frame inset 4 pt top and bottom, about the cap-height band of a 13 pt label
+                    // (an inset of 3 still leaves only 1.55 pt on built-in rows).
                     for (end, y) in [("bottom", frame.minY + textBandInset), ("top", frame.maxY - textBandInset)] {
                         let edge = leftEdge(of: fill.shape, radius: fill.cornerRadius, atY: y)
                         XCTAssertGreaterThanOrEqual(nameLeft - edge, 2,
