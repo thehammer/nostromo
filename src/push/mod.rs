@@ -532,6 +532,12 @@ impl PushEngine {
     /// Ask the eligibility about every registered device and every held
     /// approval session, with no engine lock held while it answers.
     fn eligible_now(&self) -> Eligible {
+        self.eligible_now_with(None)
+    }
+
+    /// [`Self::eligible_now`], also asked about `extra`: a device with no push
+    /// registration (a watch) that is still told a waiting list.
+    fn eligible_now_with(&self, extra: Option<&str>) -> Eligible {
         let (devices, sessions, decision_hosts) = {
             let st = self.state.lock().unwrap();
             let sessions: Vec<(String, String)> = st.approvals.keys().cloned().collect();
@@ -541,7 +547,13 @@ impl PushEngine {
                 .filter(|d| !d.local)
                 .map(|d| d.host.clone())
                 .collect();
-            (st.devices.ids(), sessions, decision_hosts)
+            let mut devices = st.devices.ids();
+            if let Some(extra) = extra {
+                if !devices.iter().any(|d| d == extra) {
+                    devices.push(extra.to_string());
+                }
+            }
+            (devices, sessions, decision_hosts)
         };
         let mut out = Eligible::default();
         if let Some(registry) = &self.registry {
@@ -744,6 +756,35 @@ impl PushEngine {
     /// What `PushDetail` answers `device_id` at `now`.
     pub fn detail_at(&self, device_id: &str, item_ref: &str, now: DateTime<Utc>) -> ServerMsg {
         self.detail_for(device_id, item_ref, now)
+    }
+
+    /// `push_waiting` for a **watch**, which has no push registration: the same
+    /// single filter as a phone's, with the watch's own id for every sharing
+    /// and eligibility check, approvals always eligible by capability, and the
+    /// kind switches of its `companion` phone when that phone has a push
+    /// record, else a fresh registration's defaults. Read-only: nothing is put in the live map or the sent log.
+    pub fn waiting_for_watch(
+        &self,
+        watch_id: &str,
+        companion: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> ServerMsg {
+        let eligible = self.eligible_now_with(Some(watch_id));
+        let mut st = self.state.lock().unwrap();
+        let waiting = self.waiting(&mut st, now);
+        let prefs = companion
+            .and_then(|c| st.devices.get(c))
+            .map(|d| d.prefs.clone())
+            .unwrap_or_default();
+        // The companion's tracked-items schedule is deliberately not used: it
+        // records what *that phone* was told while a host is away, which is no
+        // evidence about what this watch may see. While a host is unsettled the
+        // watch is told no approval from it (never more than it may see).
+        let caps = PushCapabilities {
+            approvals: true,
+            ..Default::default()
+        };
+        waiting_msg_with(&st, &waiting, watch_id, &eligible, now, &prefs, caps, None)
     }
 
     fn waiting_for(&self, device_id: &str, now: DateTime<Utc>) -> ServerMsg {
@@ -1700,14 +1741,33 @@ fn waiting_msg(
         .get(device_id)
         .map(|d| (d.prefs.clone(), d.capabilities))
         .unwrap_or_default();
-    let reachable = device_waiting(
+    waiting_msg_with(
+        st,
         waiting,
-        caps,
         device_id,
         eligible,
+        now,
+        &prefs,
+        caps,
         st.schedules.get(device_id),
-    );
-    let enabled = enabled_waiting(&reachable, &prefs, now);
+    )
+}
+
+/// [`waiting_msg`] with the settings given: `device_id` is whose sharing and
+/// eligibility apply, the rest is whose switches and schedule.
+#[allow(clippy::too_many_arguments)]
+fn waiting_msg_with(
+    st: &State,
+    waiting: &[Waiting],
+    device_id: &str,
+    eligible: &Eligible,
+    now: DateTime<Utc>,
+    prefs: &PushPrefs,
+    caps: PushCapabilities,
+    schedule: Option<&DeviceSchedule>,
+) -> ServerMsg {
+    let reachable = device_waiting(waiting, caps, device_id, eligible, schedule);
+    let enabled = enabled_waiting(&reachable, prefs, now);
     let items = enabled
         .iter()
         .map(|w| {
@@ -2281,6 +2341,94 @@ mod tests {
             loads.load(Ordering::SeqCst),
             0,
             "inside the interval nothing is re-read"
+        );
+    }
+
+    /// What a device was last given, and the sent log, as they are now: the two
+    /// stores a watch's read must leave exactly as it found them.
+    fn live_and_sent(engine: &PushEngine) -> (Vec<(String, String, DateTime<Utc>)>, String) {
+        let st = engine.state.lock().unwrap();
+        let live = st
+            .live
+            .iter()
+            .map(|(id, l)| (id.clone(), l.last.clone(), l.at))
+            .collect();
+        (live, format!("{:?}", st.sent))
+    }
+
+    /// A watch has no push registration and is never told anything on its own:
+    /// reading its list is not a delivery. It must not become a "device the
+    /// engine has told" (the live map), nor leave a line in the sent log.
+    #[test]
+    fn reading_a_watchs_waiting_list_leaves_the_live_map_and_the_sent_log_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = pc(dir.path());
+        let engine = test_engine(Arc::new(move || cfg.clone())).expect("engine");
+        let (reply, _rx) = mpsc::unbounded_channel();
+        engine.dispatch(
+            &ClientMsg::RegisterPush {
+                apns_token: "ab".repeat(32),
+                environment: wire::PushEnvironment::Sandbox,
+                tz: "UTC".into(),
+                capabilities: wire::PushCapabilities {
+                    approvals: true,
+                    ..Default::default()
+                },
+            },
+            PeerTrust::Paired,
+            Some("phone-1"),
+            &reply,
+        );
+        let now = Utc::now();
+        engine.ingest(decision_frame("req-1"), now);
+        // The phone was given its list (the live map holds it), and one line is
+        // in the sent log: both are non-empty, so "unchanged" means something.
+        let phone_list = engine.waiting_at("phone-1", now);
+        {
+            let mut st = engine.state.lock().unwrap();
+            let push_id = st
+                .devices
+                .get("phone-1")
+                .expect("registered")
+                .push_id
+                .clone();
+            st.sent.append(
+                SentLine {
+                    ts: now,
+                    push_id,
+                    kind: "decision".into(),
+                    host: "local".into(),
+                    title: "t".into(),
+                    body: "b".into(),
+                    outcome: wire::PushOutcome::DeliveredToApple,
+                },
+                now,
+            );
+        }
+        let before = live_and_sent(&engine);
+        assert_eq!(before.0.len(), 1, "control: the phone's list was recorded");
+
+        for companion in [Some("phone-1"), None, Some("a-phone-that-is-gone")] {
+            let list = engine.waiting_for_watch("watch-1", companion, now);
+            // It did read the waiting set (the decision), not nothing.
+            match (&list, &phone_list) {
+                (
+                    ServerMsg::PushWaiting { badge, .. },
+                    ServerMsg::PushWaiting {
+                        badge: phone_badge, ..
+                    },
+                ) => assert_eq!(badge, phone_badge, "{companion:?}"),
+                other => panic!("push_waiting expected: {other:?}"),
+            }
+            // Later too: a read well past the live gap changes nothing either.
+            engine.waiting_for_watch("watch-1", companion, now + ChronoDuration::hours(1));
+        }
+
+        let after = live_and_sent(&engine);
+        assert_eq!(before, after);
+        assert!(
+            !after.0.iter().any(|(id, ..)| id == "watch-1"),
+            "the watch became a device the engine has told"
         );
     }
 }

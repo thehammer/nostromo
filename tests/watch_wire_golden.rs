@@ -289,6 +289,18 @@ fn snapshot_frames() -> Vec<ServerMsg> {
             "challenge": "challenge-000000000000000000000000000000000",
             "expires_at": "2026-11-30T12:10:00Z",
         })),
+        // "Waiting on you", computed for the watch: last, exactly once.
+        frame(json!({
+            "type": "push_waiting", "badge": 2,
+            "items": [
+                {"item_ref": "0123456789abcdef", "kind": "approval", "host": "kobe",
+                 "may_answer": true, "agent_class": "claudia", "tag": "cody-1",
+                 "since": "2026-12-14T10:00:00Z"},
+                {"item_ref": "fedcba9876543210", "kind": "decision", "host": "kobe",
+                 "may_answer": true, "agent_class": "claudia", "request_id": "req-1",
+                 "since": "2026-12-14T10:01:00Z"},
+            ],
+        })),
     ]
 }
 
@@ -329,6 +341,9 @@ fn the_snapshot_answer_is_committed_with_a_frame_of_every_listed_type() {
             "the committed snapshot has no {listed}"
         );
     }
+    // `push_waiting` is exactly one, and last.
+    assert_eq!(seen.iter().filter(|t| *t == "push_waiting").count(), 1);
+    assert_eq!(seen.last().map(String::as_str), Some("push_waiting"));
 }
 
 /// What a watch's attach carries for a held request on a Mac: the focus's gate,

@@ -29,6 +29,8 @@ use rig::*;
 #[path = "support/watch_rig.rs"]
 mod watch;
 use watch::*;
+#[path = "support/watch_waiting.rs"]
+mod waiting;
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -209,6 +211,7 @@ fn the_watch_list_is_exactly_what_the_store_needs_and_names_no_text_bearing_fram
             "focus_registry_updated",
             "hosts",
             "mother_jobs",
+            "push_waiting",
             "session_list_resp",
         ]
     );
@@ -904,4 +907,268 @@ async fn an_empty_primary_still_answers_a_snapshot_with_the_two_lists() {
     for ty in &types {
         assert!(WATCH_SNAPSHOT_FRAMES.contains(&ty.as_str()), "{ty}");
     }
+}
+
+// ── "Waiting on you": the push engine's list, computed for the watch ──────────
+//
+// A watch has no push registration, so its snapshot session never holds a
+// `push_waiting`. The primary computes one for it: the filter a phone's list
+// goes through, under the watch's own id, with the settings of the phone that
+// paired it (its companion) or the defaults. The yardstick is that companion's
+// own list, read from the engine at the same instant.
+
+struct Waiter {
+    rig: Rig,
+    /// Kept so the satellite stays connected.
+    _sat: RawSat,
+    engine: Arc<nostromo::push::PushEngine>,
+    phone: ActPhone,
+    watch: Minted,
+}
+
+/// A primary with the engine; a personal satellite holding one approval a device
+/// may answer; an Act phone the satellite accepts; and a watch (Act, and accepted
+/// by the satellite when `watch_accepted`) paired from that phone's code when
+/// `companion`, from a Mac's otherwise.
+async fn waiter(companion: bool, watch_accepted: bool, holds: bool) -> Waiter {
+    let rig = Rig::new().await;
+    let engine = waiting::start_engine(&rig);
+    let mut sat = RawSat::connect(&rig, waiting::SAT, Egress::Personal).await;
+    let phone = act_phone(&rig, "iPhone");
+    waiting::register_for_push(&engine, &phone.minted.device_id);
+    let watch = waiting::paired_watch(&rig, companion.then_some(phone.minted.device_id.as_str()));
+    waiting::take_to_act(&rig, &watch.device_id);
+
+    waiting::publishes_sessions(&mut sat, &[waiting::TAG]).await;
+    let mut accepted = vec![phone.minted.device_id.as_str()];
+    if watch_accepted {
+        accepted.push(watch.device_id.as_str());
+    }
+    waiting::accepts(&rig, &mut sat, &accepted).await;
+    if holds {
+        waiting::holds_approval(&mut sat, waiting::TAG, 1).await;
+        waiting::wait_for_items(&engine, &phone.minted.device_id, 1).await;
+    }
+    Waiter {
+        rig,
+        _sat: sat,
+        engine,
+        phone,
+        watch,
+    }
+}
+
+impl Waiter {
+    async fn watch_list(&self) -> Value {
+        let frames = snapshot_frames(self.rig.ws_port, &self.watch.token).await;
+        let found = waiting::push_waiting_frames(&frames);
+        assert_eq!(found.len(), 1, "exactly one push_waiting: {frames:?}");
+        found[0].clone()
+    }
+
+    /// The companion's own list, as the engine tells the phone.
+    fn phone_list(&self) -> Value {
+        let msg = self
+            .engine
+            .waiting_at(&self.phone.minted.device_id, Utc::now());
+        serde_json::to_value(msg).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_wrist_count_is_the_companion_phones_own_waiting_badge_with_the_same_items() {
+    let w = waiter(true, true, true).await;
+    let phone = w.phone_list();
+    assert_eq!(
+        phone["badge"], 1,
+        "control: the phone is told of the approval"
+    );
+
+    let watch = w.watch_list().await;
+    assert_eq!(watch["type"], "push_waiting");
+    assert_eq!(watch["badge"], phone["badge"], "{watch} vs {phone}");
+    assert_eq!(waiting::refs_of(&watch), waiting::refs_of(&phone));
+    assert_eq!(waiting::kinds_of(&watch), vec!["approval"]);
+    assert_eq!(
+        watch["items"].as_array().unwrap().len() as u64,
+        watch["badge"].as_u64().unwrap(),
+        "the badge counts the items listed"
+    );
+}
+
+#[tokio::test]
+async fn the_snapshot_ends_with_exactly_one_push_waiting_with_items_and_without() {
+    for holds in [true, false] {
+        let w = waiter(true, true, holds).await;
+        let frames = snapshot_frames(w.rig.ws_port, &w.watch.token).await;
+        let types = types_of(&frames);
+        assert_eq!(
+            types.iter().filter(|t| *t == "push_waiting").count(),
+            1,
+            "holds={holds}: {types:?}"
+        );
+        assert_eq!(
+            types.last().map(String::as_str),
+            Some("push_waiting"),
+            "holds={holds}: {types:?}"
+        );
+        let last = frames.last().unwrap();
+        assert_eq!(last["badge"], u32::from(holds), "holds={holds}");
+        // Everything before it is still what the watch list allows.
+        for ty in &types {
+            assert!(WATCH_SNAPSHOT_FRAMES.contains(&ty.as_str()), "{ty}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_primary_without_the_push_engine_adds_no_push_waiting() {
+    let rig = Rig::new().await;
+    assert!(rig.server.hub_slot().push().is_none(), "control: no engine");
+    let watch = mint_watch(&rig, "Watch");
+    let frames = snapshot_frames(rig.ws_port, &watch.token).await;
+    assert!(
+        waiting::push_waiting_frames(&frames).is_empty(),
+        "a count was invented with no engine to count: {frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_companions_kind_switches_apply_to_the_watch() {
+    use nostromo::push::wire::{PushKinds, PushPrefs};
+    let w = waiter(true, true, true).await;
+    // A held decision of the primary's own: the phone and the watch are both told.
+    w.rig.server.broadcast(waiting::primary_decision("req-1"));
+    waiting::wait_for_items(&w.engine, &w.phone.minted.device_id, 2).await;
+
+    let all_on = w.watch_list().await;
+    assert_eq!(all_on["badge"], 2, "{all_on}");
+    assert_eq!(waiting::kinds_of(&all_on), vec!["approval", "decision"]);
+    assert_eq!(waiting::refs_of(&all_on), waiting::refs_of(&w.phone_list()));
+
+    // The phone's owner turns decisions off: the wrist count drops them, as the
+    // phone's badge does.
+    waiting::set_prefs(
+        &w.engine,
+        &w.phone.minted.device_id,
+        PushPrefs {
+            kinds: PushKinds {
+                decision: false,
+                ..PushKinds::default()
+            },
+            ..PushPrefs::default()
+        },
+    );
+    let phone = w.phone_list();
+    assert_eq!(phone["badge"], 1, "control: the phone dropped it: {phone}");
+    let no_decisions = w.watch_list().await;
+    assert_eq!(no_decisions["badge"], phone["badge"], "{no_decisions}");
+    assert_eq!(waiting::kinds_of(&no_decisions), vec!["approval"]);
+    assert_eq!(waiting::refs_of(&no_decisions), waiting::refs_of(&phone));
+
+    // And approvals too.
+    waiting::set_prefs(
+        &w.engine,
+        &w.phone.minted.device_id,
+        PushPrefs {
+            kinds: PushKinds {
+                decision: false,
+                approval: false,
+                ..PushKinds::default()
+            },
+            ..PushPrefs::default()
+        },
+    );
+    let nothing = w.watch_list().await;
+    assert_eq!(nothing["badge"], 0, "{nothing}");
+    assert!(nothing["items"].as_array().unwrap().is_empty(), "{nothing}");
+}
+
+#[tokio::test]
+async fn a_watch_with_no_companion_counts_approvals_and_every_kind_on() {
+    use nostromo::push::wire::{PushKinds, PushPrefs};
+    let w = waiter(false, true, true).await;
+    w.rig.server.broadcast(waiting::primary_decision("req-1"));
+    waiting::wait_for_items(&w.engine, &w.phone.minted.device_id, 2).await;
+    // Some other phone has switched decisions off: it is not this watch's.
+    let other = w.rig.mint_device("Someone else's iPhone");
+    waiting::register_for_push(&w.engine, &other.device_id);
+    waiting::set_prefs(
+        &w.engine,
+        &other.device_id,
+        PushPrefs {
+            kinds: PushKinds {
+                decision: false,
+                approval: false,
+                ..PushKinds::default()
+            },
+            ..PushPrefs::default()
+        },
+    );
+
+    let watch = w.watch_list().await;
+    assert_eq!(watch["badge"], 2, "{watch}");
+    assert_eq!(waiting::kinds_of(&watch), vec!["approval", "decision"]);
+}
+
+#[tokio::test]
+async fn a_companion_that_is_revoked_or_never_registered_leaves_the_watch_on_defaults() {
+    use nostromo::ipc::devices::RevokedBy;
+    use nostromo::push::wire::{PushKinds, PushPrefs};
+
+    // Revoked: its switches no longer speak for the watch.
+    let w = waiter(true, true, true).await;
+    w.rig.server.broadcast(waiting::primary_decision("req-1"));
+    waiting::wait_for_items(&w.engine, &w.phone.minted.device_id, 2).await;
+    waiting::set_prefs(
+        &w.engine,
+        &w.phone.minted.device_id,
+        PushPrefs {
+            kinds: PushKinds {
+                decision: false,
+                approval: false,
+                ..PushKinds::default()
+            },
+            ..PushPrefs::default()
+        },
+    );
+    assert_eq!(
+        w.watch_list().await["badge"],
+        0,
+        "control: the switches apply"
+    );
+    w.rig
+        .registry
+        .revoke(&w.phone.minted.device_id, RevokedBy::Operator)
+        .unwrap();
+    let after = w.watch_list().await;
+    assert_eq!(
+        after["badge"], 2,
+        "a revoked phone's switches still apply: {after}"
+    );
+
+    // Never registered for push: there is no record to take settings from.
+    let rig = Rig::new().await;
+    let engine = waiting::start_engine(&rig);
+    let mut sat = RawSat::connect(&rig, waiting::SAT, Egress::Personal).await;
+    let silent_phone = act_phone(&rig, "iPhone that never registered");
+    let watch = waiting::paired_watch(&rig, Some(&silent_phone.minted.device_id));
+    waiting::take_to_act(&rig, &watch.device_id);
+    waiting::publishes_sessions(&mut sat, &[waiting::TAG]).await;
+    waiting::accepts(&rig, &mut sat, &[watch.device_id.as_str()]).await;
+    waiting::holds_approval(&mut sat, waiting::TAG, 1).await;
+    // (No phone to poll: the watch's own list is what the engine holds for it.)
+    rig.server.broadcast(waiting::primary_decision("req-1"));
+    Rig::wait_until(
+        "the engine to hold the approval for the watch",
+        || match engine.waiting_for_watch(&watch.device_id, None, Utc::now()) {
+            ServerMsg::PushWaiting { items, .. } => items.len() >= 2,
+            _ => false,
+        },
+    )
+    .await;
+    let frames = snapshot_frames(rig.ws_port, &watch.token).await;
+    let list = waiting::push_waiting_frames(&frames);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["badge"], 2, "{}", list[0]);
 }

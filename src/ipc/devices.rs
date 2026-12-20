@@ -320,6 +320,11 @@ struct DeviceRecord {
     /// tokens and flagged (`old_token_seen_at`), never auto-revoked.
     superseded: Vec<String>,
     old_token_seen_at: Option<DateTime<Utc>>,
+    /// A watch only: the phone whose code paired it (`None` for a Mac code).
+    /// Its push settings are the watch's "Waiting on you" settings. Never
+    /// cleared by revoking that phone: a revoked or missing companion reads as
+    /// "use defaults". An older daemon rewriting `devices.json` drops it.
+    companion: Option<String>,
 }
 
 /// How many replaced token hashes a record remembers.
@@ -364,6 +369,8 @@ struct RecordWire {
     superseded_token_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old_token_seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    companion: Option<String>,
 }
 
 impl From<RecordWire> for DeviceRecord {
@@ -392,6 +399,7 @@ impl From<RecordWire> for DeviceRecord {
             token_secured: w.token_secured,
             superseded: w.superseded_token_hashes,
             old_token_seen_at: w.old_token_seen_at,
+            companion: w.companion,
         }
     }
 }
@@ -422,6 +430,7 @@ impl From<DeviceRecord> for RecordWire {
             token_secured: r.token_secured,
             superseded_token_hashes: r.superseded,
             old_token_seen_at: r.old_token_seen_at,
+            companion: r.companion,
         }
     }
 }
@@ -1025,6 +1034,61 @@ impl DeviceRegistry {
         replace_device: Option<&str>,
         secure: bool,
     ) -> Result<Redeemed> {
+        self.redeem_record(name, kind, admin, egress, replace_device, secure, None)
+    }
+
+    /// A watch paired from a phone's code (`companion` = that phone's device
+    /// id) or a Mac's (`None`).
+    pub fn redeem_watch(&self, companion: Option<&str>, secure: bool) -> Result<Redeemed> {
+        self.redeem_record(
+            WATCH_NAME,
+            DeviceKind::Watch,
+            None,
+            None,
+            None,
+            secure,
+            companion,
+        )
+    }
+
+    /// The phone a watch was paired through, while that phone is still active.
+    /// The one lookup: a revoked, missing or non-phone companion is `None`.
+    pub fn companion_of(&self, watch_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let watch = state
+            .devices
+            .iter()
+            .find(|d| d.id == watch_id && d.kind == DeviceKind::Watch)?;
+        let phone = watch.companion.as_deref()?;
+        state
+            .devices
+            .iter()
+            .any(|d| d.id == phone && d.active() && d.kind.is_phone_or_ipad())
+            .then(|| phone.to_string())
+    }
+
+    /// The raw `companion` field of a record, revoked or not (diagnostics, tests).
+    pub fn companion_recorded(&self, device_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)?
+            .companion
+            .clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn redeem_record(
+        &self,
+        name: &str,
+        kind: DeviceKind,
+        admin: Option<SatelliteAdmin>,
+        egress: Option<Egress>,
+        replace_device: Option<&str>,
+        secure: bool,
+        companion: Option<&str>,
+    ) -> Result<Redeemed> {
         let token = random_token();
         let now = Utc::now();
         // A watch's name is the daemon's, whatever the client sent.
@@ -1072,6 +1136,9 @@ impl DeviceRegistry {
                 token_secured: secure,
                 superseded: Vec::new(),
                 old_token_seen_at: None,
+                companion: (kind == DeviceKind::Watch)
+                    .then(|| companion.map(str::to_string))
+                    .flatten(),
             });
             self.save(&state)?;
             (device_id, final_name, replaced)

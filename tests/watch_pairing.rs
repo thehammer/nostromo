@@ -1289,3 +1289,171 @@ async fn at_most_six_refusals_a_minute_are_logged_per_phone_and_the_phone_is_tol
     assert_eq!(refusal_of(&mut conn, &msg, &id).await, ActRefusal::BadProof);
     assert_eq!(logged(&phone), 7, "the allowance did not come back");
 }
+
+// ── whose watch it is: the companion ─────────────────────────────────────────
+//
+// A watch paired from a phone's code remembers that phone: the phone's push
+// settings are the watch's "Waiting on you" settings. A watch paired from a
+// Mac's code has none. The record is `devices.json`'s `companion`, written only
+// for a watch.
+
+/// The records of `devices.json` as the file holds them (not the registry's view).
+fn device_records_on_disk(rig: &Rig) -> Vec<Value> {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&rig.registry_path).unwrap())
+        .expect("devices.json is JSON");
+    file["devices"].as_array().expect("devices").clone()
+}
+
+fn record_on_disk(rig: &Rig, device_id: &str) -> Value {
+    device_records_on_disk(rig)
+        .into_iter()
+        .find(|r| r["id"] == device_id)
+        .unwrap_or_else(|| panic!("no record {device_id} in devices.json"))
+}
+
+/// Pair a watch with a code `phone` asked for; the watch's device id.
+async fn pair_through(rig: &Rig, phone: &ActPhone) -> String {
+    let mut conn = rig.device(&phone.minted.token, &[], vec![]).await;
+    let code = get_code(&mut conn, phone).await;
+    let resp = http_pair(rig.ws_port, &code.code, "Watch").await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    resp.json()["device_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_watch_paired_with_a_phones_code_is_that_phones_companion_and_the_file_says_so() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let other = act_phone(&rig, "Other iPhone");
+    let watch = pair_through(&rig, &phone).await;
+
+    assert_eq!(
+        rig.registry.companion_of(&watch).as_deref(),
+        Some(phone.minted.device_id.as_str())
+    );
+    assert_eq!(
+        rig.registry.companion_recorded(&watch).as_deref(),
+        Some(phone.minted.device_id.as_str())
+    );
+    assert_eq!(
+        record_on_disk(&rig, &watch)["companion"],
+        json!(phone.minted.device_id)
+    );
+
+    // Another phone's watch is its own: the pairing did not touch the other phone's
+    // records, and the second watch answers to the second phone only.
+    let watch_two = pair_through(&rig, &other).await;
+    assert_eq!(
+        rig.registry.companion_of(&watch_two).as_deref(),
+        Some(other.minted.device_id.as_str())
+    );
+    assert_eq!(
+        rig.registry.companion_of(&watch).as_deref(),
+        Some(phone.minted.device_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn an_ipad_that_asks_for_the_code_is_a_companion_too() {
+    let rig = Rig::new().await;
+    let r = rig
+        .registry
+        .redeem("iPad", DeviceKind::Ipad, None, None)
+        .unwrap();
+    let key = DeviceKey::new();
+    grant_act_in_registry(&rig, &r.device_id, &key);
+    let ipad = ActPhone {
+        minted: Minted {
+            device_id: r.device_id,
+            token: r.token,
+            name: r.name,
+        },
+        key,
+    };
+    let watch = pair_through(&rig, &ipad).await;
+    assert_eq!(
+        rig.registry.companion_of(&watch).as_deref(),
+        Some(ipad.minted.device_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_watch_paired_with_a_macs_code_has_no_companion_and_the_file_has_no_field() {
+    let rig = Rig::new().await;
+    let mut admin = rig.unix(vec![], false).await;
+    let pairing = admin.pair_start(Some("Kitchen")).await;
+    let resp = http_pair(rig.ws_port, &pairing.code, "Watch").await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let watch = resp.json()["device_id"].as_str().unwrap().to_string();
+
+    assert_eq!(rig.registry.companion_of(&watch), None);
+    assert_eq!(rig.registry.companion_recorded(&watch), None);
+    let record = record_on_disk(&rig, &watch);
+    assert!(
+        record.get("companion").is_none(),
+        "a Mac-paired watch has no companion field: {record}"
+    );
+}
+
+#[tokio::test]
+async fn phone_and_ipad_records_never_carry_a_companion_not_even_an_empty_one() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let ipad = rig
+        .registry
+        .redeem("iPad", DeviceKind::Ipad, None, None)
+        .unwrap();
+    // A watch is paired too, so the file has a companion somewhere to find.
+    let watch = pair_through(&rig, &phone).await;
+    assert!(record_on_disk(&rig, &watch).get("companion").is_some());
+
+    for id in [&phone.minted.device_id, &ipad.device_id] {
+        assert_eq!(rig.registry.companion_recorded(id), None, "{id}");
+        assert_eq!(rig.registry.companion_of(id), None, "{id}");
+        let record = record_on_disk(&rig, id);
+        assert!(
+            record.get("companion").is_none(),
+            "a phone or iPad record carries `companion`: {record}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_companion_survives_a_restart_of_the_daemon() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let watch = pair_through(&rig, &phone).await;
+
+    let reloaded = nostromo::ipc::devices::DeviceRegistry::load(&rig.registry_path)
+        .expect("the file loads again");
+    assert_eq!(
+        reloaded.companion_of(&watch).as_deref(),
+        Some(phone.minted.device_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn once_the_phone_is_revoked_the_watch_has_no_companion_but_the_record_still_names_it() {
+    let rig = Rig::new().await;
+    let phone = act_phone(&rig, "iPhone");
+    let watch = pair_through(&rig, &phone).await;
+    assert!(rig.registry.companion_of(&watch).is_some(), "control");
+
+    rig.registry
+        .revoke(&phone.minted.device_id, RevokedBy::Operator)
+        .unwrap();
+
+    assert_eq!(
+        rig.registry.companion_of(&watch),
+        None,
+        "a revoked phone's settings are not applied to the watch"
+    );
+    assert_eq!(
+        rig.registry.companion_recorded(&watch).as_deref(),
+        Some(phone.minted.device_id.as_str()),
+        "revoking the phone does not rewrite the watch's record"
+    );
+    // And an id that is not a watch has no companion at all.
+    assert_eq!(rig.registry.companion_of("not-a-device"), None);
+    assert_eq!(rig.registry.companion_of(&phone.minted.device_id), None);
+}

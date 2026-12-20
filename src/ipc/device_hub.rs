@@ -529,14 +529,7 @@ impl DeviceHub {
             .lock()
             .unwrap()
             .take_watch(code, Instant::now())?;
-        let redeemed = match self.registry.redeem_with_transport(
-            super::devices::WATCH_NAME,
-            DeviceKind::Watch,
-            None,
-            None,
-            None,
-            secure,
-        ) {
+        let redeemed = match self.registry.redeem_watch(taken.watch_for(), secure) {
             Ok(r) => r,
             Err(e) => {
                 warn!("could not save a new device: {e:#}");

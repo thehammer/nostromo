@@ -128,11 +128,43 @@ phrases; withheld sessions stay agent and host only. A frame type not on `WATCH_
 `mother_jobs`, `session_list_resp`, `focus_list_resp`, `focus_registry_updated`, `approval_pending`,
 `decision_request` and `decision_resolved` (a satellite's only), `hosts`, and the watch's own `device_act_state` and,
 while a raise waits for its confirm, `device_act_offer` (what a phone is told right after `Welcome`; the watch needs
-the grant id and challenge to confirm).
+the grant id and challenge to confirm), and `push_waiting` (below). A watch ignores any frame type it does not know.
 
-**What the wrist count covers.** The phone's Queue "Needs you" count (`TabBadges.queue`) is built from jobs, approvals
-and held decisions, across the primary and its satellites; that is what a snapshot carries, so the wrist count equals
-the phone's Queue count. It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
+**`push_waiting`: "Waiting on you".** The snapshot ends with exactly one `push_waiting {items, badge}` frame
+(`badge == items.len()`), appended after the session's frames: the push engine's list for **this watch**. The phone's
+app-icon badge (Queue + Sessions tab badges) is the count of its own `push_waiting` list, and a watch has no push
+registration, so asking the engine as a device would give the wrong list (no approvals, default switches). Instead the
+engine runs the **same single filter** a phone's list goes through, for the watch:
+
+* every sharing and eligibility check uses **the watch's own device id**, so the watch is never told more than the
+  watch may see; an item the companion phone may see but the watch may not is absent, and a work host's items keep
+  the phone's redaction;
+* **approval items are always eligible by capability** (a watch build decodes the `approval` kind);
+* the **notification kind switches** are those of the watch's *companion*, the phone whose
+  code paired it, when that phone has a push registration. The wrist count then equals that phone's app-icon badge at
+  the same moment for every item the watch itself may see. Differences, by design: while a host's uplink is down the
+  phone keeps the approvals it already tracked from it, but the watch, which has no such history, is told none from that
+  host until it settles; approvals count for the watch only once it holds Act **and** the host's last report accepts it,
+  so a read-only watch, or a host that does not accept it, shows fewer approvals than the phone (which always holds
+  Act); and an old phone build with approvals switched off counts fewer than the watch (the watch is forced to
+  approvals on). Without a companion (a Mac-minted code, a revoked phone, a phone that never registered for push) the
+  defaults a fresh phone registration gets apply.
+
+The companion is recorded on the watch's `devices.json` record as `companion` (the phone's device id; absent for a Mac
+code and for every phone, iPad and satellite). Revoking the phone does not revoke the watch and does not clear the
+field; a revoked or missing companion reads as "use defaults". An older daemon that rewrites `devices.json` drops the
+field, and the watch then falls back to the defaults.
+
+Computing the list is read-only for the push engine: it does not enter the engine's live map (which drives live pushes
+to open connections) and does not touch the sent log. When push is not running a phone is answered nothing either, so
+the frame is omitted and the watch shows "–". Item fields are the phone's: `item_ref`, `kind`, `host` (a host label),
+`ref?`, `may_answer?`, `agent_class?`, `since?`, `deadline?`, `request_id?`, `tag?`.
+
+**What the wrist count covers.** The phone's app-icon badge (Queue + Sessions tab badges) is the count of the primary's
+`push_waiting` list for that phone (`TabBadges.queue(waiting:)`); the snapshot's `push_waiting.badge` is that count
+computed for the watch as above, so the wrist count equals the phone's app-icon badge (Queue + Sessions tab badges) at
+the same moment for every item the watch itself may see (see the differences above: a read-only watch or a host that
+does not accept it shows fewer approvals, and a host whose uplink is down is not counted). It does **not** cover Perri: PRs waiting for the operator's review are the phone's separate
 Perri badge (`TabBadges.perri`), built from `perri_state`, which a snapshot does not carry. A watch that shows
 "0 needs you" says nothing about reviews waiting. PRs the operator approved that only drew replies (the Perri queue's Approved, replies group) are in no badge or count. No transcripts, pane content, approval cards, Fred, Teri, mail,
 calendar or PR text. Nothing of a snapshot is logged: only a count of frames.
