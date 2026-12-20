@@ -102,7 +102,7 @@ final class QueueTabDedupeTests: XCTestCase {
         let list = WaitingList.make(waiting: [], departed: departed, now: now)
         XCTAssertEqual(list.count, 0)
         XCTAssertEqual(list.ended.count, 1)
-        XCTAssertEqual(list.ended.first?.how.map(Self.plain), "Answered from iPhone")
+        XCTAssertEqual(list.ended.first.map { Self.plain($0.how) }, "Answered from iPhone")
     }
 
     // MARK: - (d) A decision the Waiting list does not hold
