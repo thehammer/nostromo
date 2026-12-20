@@ -74,6 +74,12 @@ final class AppearanceStore: ObservableObject {
         apply(next)
     }
 
+    func setSidebarRowStyle(_ style: SidebarRowStyle) {
+        var next = settings
+        next.sidebarRowStyle = style
+        apply(next)
+    }
+
     /// Stores the colour's own components, alpha dropped.
     func setCustomColor(_ color: NSColor) {
         var next = settings

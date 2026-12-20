@@ -144,6 +144,11 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     /// Exposed for tests.
     var drawnFill: CGColor? { layer?.backgroundColor }
     var drawnBars: [(isHidden: Bool, color: CGColor?)] { bars.map { ($0.isHidden, $0.layer?.backgroundColor) } }
+    /// The row style being drawn, and the last spec handed to the renderer (`nil` under Flat). Exposed for tests.
+    var drawnRowStyle: SidebarRowStyle { rowStyle }
+    private(set) var drawnSpec: SidebarRowStyleSpec.Row?
+    /// How many style layer containers are attached to the row and its bars (0 under Flat). Exposed for tests.
+    var attachedStyleContainerCount: Int { drawnSpec == nil ? 0 : renderer.attachedContainerCount }
     var secondaryVisible: Bool { secondaryLabel.map { !$0.isHidden } ?? false }
     /// Second-line text currently shown (built-in rows only: a regular focus row has no second line).
     var secondaryText: String? { secondaryLabel?.stringValue }
@@ -195,6 +200,15 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
     var isActive: Bool = false {
         didSet { updateAppearance() }
     }
+
+    /// How the fill and the bars are drawn. Set in place (never through a rebuild): the row redraws itself.
+    var rowStyle: SidebarRowStyle = .flat {
+        didSet {
+            guard rowStyle != oldValue else { return }
+            updateAppearance()
+        }
+    }
+    private lazy var renderer = SidebarRowStyleRenderer()
 
     /// An outstanding request (e.g. a pending decision) is waiting on this focus.
     var needsAttention: Bool = false {
@@ -555,6 +569,7 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
 
     override func layout() {
         super.layout()
+        if rowStyle != .flat { drawRowStyle() }   // the layers follow the row's bounds
         // The badges start after the label and end before the sweater dot, the pill and the attention
         // dot; what does not fit is cut off (the last badge first).
         guard !badgeBoxes.isEmpty else { return }
@@ -565,6 +580,12 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         let width = min(badgesWidth, limit - x)
         badgeClip.isHidden = width < 4
         badgeClip.frame = NSRect(x: x, y: label.frame.midY - Self.badgeHeight / 2, width: max(0, width), height: Self.badgeHeight)
+    }
+
+    /// `CGColor`s do not track the appearance by themselves: redraw when it changes.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if rowStyle != .flat { drawRowStyle() }
     }
 
     private static func makeEnvironmentBadge(_ name: String) -> NSView {
@@ -690,12 +711,23 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
         needsLayout = true
     }
 
+    /// Hands the renderer what the style draws for the row's state and size, if that changed.
+    private func drawRowStyle() {
+        guard let layer else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) != .aqua
+        let spec = SidebarRowStyleSpec.row(style: rowStyle, highlight: highlight, bounds: bounds, isDark: isDark)
+        guard spec != drawnSpec else { return }
+        drawnSpec = spec
+        renderer.apply(spec, rowLayer: layer, barHosts: bars.compactMap(\.layer))
+    }
+
     private func updateAppearance() {
         let style = highlight
+        let flat = rowStyle == .flat
         for (index, bar) in bars.enumerated() {
             let color = style.slots[index]
             bar.isHidden = color == nil
-            bar.layer?.backgroundColor = color?.cgColor
+            bar.layer?.backgroundColor = flat ? color?.cgColor : nil
         }
         let half = style.activityExtent == .half
         if half {
@@ -705,7 +737,16 @@ class NavTabItem: NSView, NSGestureRecognizerDelegate {
             NSLayoutConstraint.deactivate(activityBarHalf)
             NSLayoutConstraint.activate(activityBarFull)
         }
-        layer?.backgroundColor = (style.fill ?? .clear).cgColor
+        if flat {
+            layer?.backgroundColor = (style.fill ?? .clear).cgColor
+            if drawnSpec != nil {
+                drawnSpec = nil
+                renderer.apply(nil, rowLayer: layer!, barHosts: bars.compactMap(\.layer))
+            }
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            drawRowStyle()
+        }
 
         // An attributed string overrides the label's lineBreakMode, so carry truncation here.
         let para = NSMutableParagraphStyle()
