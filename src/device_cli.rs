@@ -959,6 +959,35 @@ mod tests {
     }
 
     #[test]
+    fn an_apple_tv_is_listed_as_an_apple_tv_on_the_view_tier() {
+        let now = Utc::now();
+        let mut tv = summary("Living Room", DeviceKind::AppleTv);
+        tv.tier = Some(crate::ipc::act::ActTier::Watch);
+        assert_eq!(kind_name(&tv), "Apple TV");
+        let text = format_device_list(&[tv], &[], false, now);
+        let row = text.lines().find(|l| l.contains("Living Room")).unwrap();
+        assert!(row.contains("Apple TV"), "{text}");
+        assert!(
+            !row.contains("Apple Watch") && !row.contains("iPhone") && !row.contains("Mac"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_kind_is_named_the_way_the_cli_always_has() {
+        for (kind, name) in [
+            (DeviceKind::Iphone, "iPhone"),
+            (DeviceKind::Ipad, "iPad"),
+            (DeviceKind::Watch, "Apple Watch"),
+            (DeviceKind::Satellite, "Mac"),
+            (DeviceKind::AppleTv, "Apple TV"),
+            (DeviceKind::Unknown, "Device"),
+        ] {
+            assert_eq!(kind_name(&summary("x", kind)), name, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_satellite_cannot_be_raised_and_the_cli_names_the_kinds_that_can_hold_act() {
         assert_eq!(
             admin_error_text("not_a_device"),

@@ -5091,6 +5091,102 @@ mod tests {
         }
     }
 
+    /// The only verbs a read-only kind (an Apple TV, a kind this daemon does not
+    /// know) may send: subscribe, read the lists, unpair itself. Written out
+    /// independently of [`kind_allows`].
+    const READ_ONLY_KIND_ALLOWED: &[&str] = &[
+        "Hello",
+        "Subscribe",
+        "Ping",
+        "SessionList",
+        "FocusList",
+        "DeviceUnpairSelf",
+    ];
+
+    /// Verbs a read-only kind must be refused, named so a rename of the allow
+    /// list cannot quietly widen them.
+    const READ_ONLY_KIND_REFUSED: &[&str] = &[
+        "DecisionAnswer",
+        "MotherAction",
+        "PerriAction",
+        "SessionInterrupt",
+        "SessionControl",
+        "SessionAttach",
+        "SessionSend",
+        "DeviceActAnswer",
+        "DeviceActApprove",
+        "DeviceActConfirm",
+        "DeviceActDecide",
+        "DeviceActPerriQueue",
+        "DeviceActSend",
+        "DeviceActStatus",
+        "DeviceActStop",
+        "DeviceActPairWatch",
+        "DeviceActAccept",
+        "DeviceRevoke",
+        "DeviceList",
+        "DeviceSetTier",
+        "DeviceSetAdmin",
+        "DevicePairStart",
+        "DevicePairCancel",
+        "DeviceRotateToken",
+    ];
+
+    #[test]
+    fn an_apple_tv_and_an_unknown_kind_may_only_subscribe_read_the_lists_and_unpair_themselves() {
+        use crate::ipc::devices::DeviceKind;
+        let msgs = every_client_msg();
+        let names: Vec<String> = msgs.iter().map(variant_name).collect();
+        for name in READ_ONLY_KIND_ALLOWED.iter().chain(READ_ONLY_KIND_REFUSED) {
+            assert!(
+                names.iter().any(|n| n == name),
+                "no fixture for {name}: the lists above name a verb that does not exist"
+            );
+        }
+        for kind in [DeviceKind::AppleTv, DeviceKind::Unknown] {
+            let mut allowed: Vec<String> = msgs
+                .iter()
+                .filter(|m| kind_allows(kind, m))
+                .map(variant_name)
+                .collect();
+            allowed.sort();
+            let mut expected: Vec<String> = READ_ONLY_KIND_ALLOWED
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            expected.sort();
+            assert_eq!(
+                allowed, expected,
+                "{kind:?}: a new verb must default to refused for a read-only kind"
+            );
+            for msg in &msgs {
+                let name = variant_name(msg);
+                if READ_ONLY_KIND_REFUSED.contains(&name.as_str()) {
+                    assert!(!kind_allows(kind, msg), "{kind:?} must be refused {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_phone_an_ipad_a_watch_and_a_satellite_are_refused_nothing_by_the_kind_gate() {
+        use crate::ipc::devices::DeviceKind;
+        for kind in [
+            DeviceKind::Iphone,
+            DeviceKind::Ipad,
+            DeviceKind::Watch,
+            DeviceKind::Satellite,
+        ] {
+            for msg in every_client_msg() {
+                assert!(
+                    kind_allows(kind, &msg),
+                    "{kind:?} was refused {}",
+                    variant_name(&msg)
+                );
+            }
+        }
+    }
+
     /// The only verbs a satellite may send, written out independently of
     /// [`satellite_allowed`].
     const SATELLITE_ALLOWED: &[&str] = &[
