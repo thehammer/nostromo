@@ -304,14 +304,20 @@ impl World {
         // Hosts first: every other frame's work flag reads them.
         for frame in view.iter().rev() {
             if frame_type(frame) == Some("hosts") {
-                w.hosts = list::<Value>(frame, "hosts")
-                    .iter()
-                    .filter_map(|h| {
-                        let name = h.get("name")?.as_str()?;
-                        let work = h.get("egress").and_then(Value::as_str) != Some("personal");
-                        Some((host_label(name).to_string(), work))
-                    })
-                    .collect();
+                // Two hosts that fall to one label (a name not in the allowed
+                // shape) cannot be told apart: the label is then work, so
+                // nothing about either is named or attributed. A satellite
+                // named like the primary is refused at admission.
+                for h in list::<Value>(frame, "hosts") {
+                    let Some(name) = h.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let work = h.get("egress").and_then(Value::as_str) != Some("personal");
+                    w.hosts
+                        .entry(host_label(name).to_string())
+                        .and_modify(|seen| *seen = true)
+                        .or_insert(work);
+                }
                 break;
             }
         }

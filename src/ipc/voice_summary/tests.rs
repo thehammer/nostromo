@@ -1351,9 +1351,10 @@ fn waiting_from_parity(fixture: &Value) -> (VoiceWaiting, u32) {
 
 #[test]
 fn the_summary_agrees_with_what_the_phones_own_screens_count_from_the_same_view() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../../tests/fixtures/voice/view-parity.json"))
-            .expect("view-parity.json");
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/voice/view-parity.json"
+    ))
+    .expect("view-parity.json");
     let view: Vec<Value> = fixture["view"].as_array().unwrap().clone();
     let (w, badge) = waiting_from_parity(&fixture);
     let s = build(
