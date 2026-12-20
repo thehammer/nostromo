@@ -4,11 +4,11 @@ import Foundation
 /// reaches the user's state on disk (`~/.nostromo`, `~/.mother`, `~/.claude`, `~/Library/Application Support`).
 ///
 /// `FileManager.homeDirectoryForCurrentUser` comes from the system user database and ignores the
-/// `HOME` a launcher sets, so the isolated QA clone (`com.hammer.nostromo.qa`) used to write into the
+/// `HOME` a launcher sets, so the isolated QA clone (`dev.nostromo.mac.qa`) used to write into the
 /// user's real `~/.nostromo`. Every path under `~/.nostromo` is built from `NostromoHome.current`.
 ///
 /// Only the QA bundle id can be redirected (by `NOSTROMO_QA_HOME`, an absolute path of an existing
-/// directory). The real app (`com.hammer.nostromo`) gets the real home whatever the environment says,
+/// directory). The real app (`dev.nostromo.mac`) gets the real home whatever the environment says,
 /// so a stray variable can never move the user's state.
 ///
 /// Under XCTest every path here resolves into a per-process temporary directory (`testHome`), removed when the
@@ -17,7 +17,7 @@ import Foundation
 /// place that detects XCTest is `isRunningUnderTests`. A policy test (`tests/state_path_policy`) fails when source
 /// outside this file builds a `.nostromo` path or asks the system for the home directory.
 enum NostromoHome {
-    static let qaBundleID = "com.hammer.nostromo.qa"
+    static let qaBundleID = "dev.nostromo.mac.qa"
     static let qaHomeEnvKey = "NOSTROMO_QA_HOME"
 
     /// Pure rule behind `current`; env, bundle id, real home and whether this is a test run are injected so

@@ -120,7 +120,7 @@ warning that names the entry's index and the problem.
 Then restart `nostromd`:
 
 ```sh
-launchctl kickstart -k "gui/$(id -u)/com.hammer.nostromd"
+launchctl kickstart -k "gui/$(id -u)/dev.nostromo.nostromd"
 ```
 
 ## 6. Sign in each account

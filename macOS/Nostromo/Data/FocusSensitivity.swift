@@ -115,7 +115,7 @@ final class FocusSensitivity: FocusSensitivityProviding {
         var tags: [String]
     }
 
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "FocusSensitivity")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "FocusSensitivity")
 
     private var marksURL: URL? { marksDirectory?.appendingPathComponent(Self.marksFileName) }
 

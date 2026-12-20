@@ -21,7 +21,7 @@ macOS ▸ Debug menu (⌘⇧-prefixed shortcuts throughout — the app reserves 
 ## The `panes` log category
 
 `DynamicFocusView.swift` and `AppStore.swift` share one `os.Logger` category,
-`com.hammer.nostromo` / `panes`, covering the whole path from the daemon's
+`dev.nostromo.mac` / `panes`, covering the whole path from the daemon's
 `FocusLayout`/`PaneContent` broadcasts through to a pane's own layout passes:
 
 - `AppStore` logs every `.focusLayout` frame (tag, live pane ids, how many
@@ -72,7 +72,7 @@ to the log.**
 To read the timeline for the most recent launch:
 
 ```
-log show --predicate 'subsystem == "com.hammer.nostromo" AND category == "panes"' --last 5m --debug
+log show --predicate 'subsystem == "dev.nostromo.mac" AND category == "panes"' --last 5m --debug
 ```
 
 Drop `--debug` (or use `--info`) to see only the `.error`-level tripwire
@@ -221,7 +221,7 @@ If a pass looks unhealthy (real content, real gutter, but the text view
 wasn't capable of painting it), the app:
 
 1. Logs one line to the `codepane` log category (subsystem
-   `com.hammer.nostromo`), rate-limited to once per distinct verdict per
+   `dev.nostromo.mac`), rate-limited to once per distinct verdict per
    pane.
 2. Attempts a one-shot recovery (re-asserts the text container's width and the
    text view's minimum height from the clip view, forces layout, requests a
@@ -246,7 +246,7 @@ healthy, or for pulling numbers off one that already looks wrong.
 To read the log directly:
 
 ```sh
-log stream --predicate 'subsystem == "com.hammer.nostromo" AND category == "codepane"'
+log stream --predicate 'subsystem == "dev.nostromo.mac" AND category == "codepane"'
 ```
 
 Note this is a **separate** log category from `panes` above — `codepane` is
@@ -255,11 +255,11 @@ the broader daemon-to-view pipeline every pane kind goes through.
 
 ## The `transcript` log category
 
-`ReplView.swift`'s own category, `com.hammer.nostromo` / `transcript`, for
+`ReplView.swift`'s own category, `dev.nostromo.mac` / `transcript`, for
 the cost of laying a turn out.
 
 ```sh
-log show --predicate 'subsystem == "com.hammer.nostromo" AND category == "transcript"' \
+log show --predicate 'subsystem == "dev.nostromo.mac" AND category == "transcript"' \
   --last 1h --info
 ```
 
@@ -351,7 +351,7 @@ A third category on the same subsystem, for the wire decoders in
 `Shared/NostromoKit/Sources/NostromoKit/Wire/PaneLayout.swift`.
 
 ```sh
-log show --predicate 'subsystem == "com.hammer.nostromo" AND category == "wire"' \
+log show --predicate 'subsystem == "dev.nostromo.mac" AND category == "wire"' \
   --last 1h --info
 ```
 
@@ -514,7 +514,7 @@ clean quit. When the next launch finds one left behind, it logs one line to the 
 the user:
 
 ```
-log show --predicate 'subsystem == "com.hammer.nostromo.mac"' --last 1d | grep "did not exit cleanly"
+log show --predicate 'subsystem == "dev.nostromo.mac"' --last 1d | grep "did not exit cleanly"
 ```
 
 ```
@@ -533,7 +533,7 @@ previous run did not exit cleanly (started 2026-12-17T12:00:00Z, version 1.0 (42
 
 Only those four signals are recorded, by a handler that stores the number and re-raises the signal with its default
 action, so the app dies exactly as it would have without it. The marker is per bundle id, so the QA clone
-(`com.hammer.nostromo.qa`) and the real app never read each other's. Started time is UTC.
+(`dev.nostromo.mac.qa`) and the real app never read each other's. Started time is UTC.
 
 ## Window placement log (`~/.nostromo/logs/window-placement.log`)
 

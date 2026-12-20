@@ -17,7 +17,7 @@ path).
    daemon reads the peer's audit token (`LOCAL_PEERTOKEN`) and asks the
    Security framework for the running code **by that token**, never by pid or
    path. The code must satisfy the requirement built from the pin file,
-   `identifier "com.hammer.nostromo" and (cdhash H"<arm64>" or cdhash H"<x86_64>")`,
+   `identifier "dev.nostromo.mac" and (cdhash H"<arm64>" or cdhash H"<x86_64>")`,
    and the kernel's status flags for it must show a valid signature under the
    hardened runtime, **enforced** by the kernel (`CS_HARD`, `CS_KILL` and
    `CS_ENFORCEMENT`), with no `get-task-allow` and no debugger attached.
@@ -42,7 +42,7 @@ path).
    peer or from a file. This exists because the pin file alone proves nothing
    about *which* binary is meant: it is a user-writable file naming a cdhash,
    so without it a same-uid process could compile any client, sign it
-   `-i com.hammer.nostromo -o runtime`, write its cdhash into the pin and be
+   `-i dev.nostromo.mac -o runtime`, write its cdhash into the pin and be
    "the app". What an `Info.plist` beside the executable says doesn't matter
    either way.
 3. **The nonce.** Only a connection verified as the operator app gets an
@@ -117,7 +117,7 @@ disabled or runtime not enforced: operator app cannot answer`.
 `get-task-allow` (so Xcode can attach), aren't pinned and don't run from the
 installed path, so the daemon refuses their claim. That is intended: answer
 decisions from the installed app. A QA daemon (`NOSTROMO_QA_DAEMON=1`) reads
-the pin next to its own socket and also accepts `com.hammer.nostromo.qa`; since
+the pin next to its own socket and also accepts `dev.nostromo.mac.qa`; since
 the QA app does not live at `/Applications/Nostromo.app`, start that daemon with
 `NOSTROMO_OPERATOR_APP_PATH=<path to the QA app's executable>`.
 
@@ -171,7 +171,7 @@ pass on its cdhash.
 **Directory-swap race (closed).** The first version of the path binding read
 the peer's path, ran the code check, then canonicalised the stored path string
 against the live filesystem. An attacker with no admin rights could sign a
-client `-i com.hammer.nostromo -o runtime`, pin its cdhash, run it from
+client `-i dev.nostromo.mac -o runtime`, pin its cdhash, run it from
 `~/x/Nostromo` and keep `renamex_np(RENAME_SWAP)`-ing `~/x` with a symlink to
 `/Applications/Nostromo.app/Contents/MacOS`; whenever the canonicalisation
 landed while the symlink was in place, the client was "the installed app"
@@ -261,7 +261,7 @@ pin, restore it afterwards with `make mac-pin`.
    ```sh
    work=$(mktemp -d)
    cc -o "$work/client" client.c
-   codesign --force -s - -o runtime -i com.hammer.nostromo "$work/client"
+   codesign --force -s - -o runtime -i dev.nostromo.mac "$work/client"
    codesign -dvvv "$work/client" 2>&1 | sed -n 's/^CDHash=//p'   # its cdhash
    ```
 

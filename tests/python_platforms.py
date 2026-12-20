@@ -11,6 +11,7 @@ run-and-skipped there: a skipped test is a vacuously passing test. Standard libr
 # or "<suite dir>::*" for a whole suite. Value: the reason, required.
 MACOS_ONLY = {
     "tests/operator_pin::*": "builds Mach-O apps and runs codesign, lipo and csrutil; checks the mac install recipes",
+    "tests/restart_guard::test_launch_agent_rename.LaunchAgentMigrationTests": "asserts the darwin `install-daemon` / `uninstall-daemon` launchd recipes; on Linux the Makefile aliases these names to the `-linux` recipes",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_stages_signs_and_moves_the_bridge_after_the_other_checks": "macOS install-daemon recipe (codesign); skipUnless(darwin)",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_never_copies_the_bridge_over_its_destination_in_place": "macOS install-daemon recipe (codesign); skipUnless(darwin)",
     "tests/restart_guard::test_restart_guard.MakefileWiringTests.test_install_daemon_runs_the_guard_after_the_build": "asserts the darwin `install-daemon` / `uninstall-daemon` recipe; on Linux the Makefile aliases these names to the `-linux` recipes",

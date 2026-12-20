@@ -6,7 +6,7 @@ import os
 /// that drops something it could not understand must say so somewhere, or the
 /// operator has no way to tell a client that discarded data from a daemon that
 /// never sent any.
-private let wireLog = Logger(subsystem: "com.hammer.nostromo", category: "wire")
+private let wireLog = Logger(subsystem: "dev.nostromo.mac", category: "wire")
 
 // MARK: - QuickAction
 

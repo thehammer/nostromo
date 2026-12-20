@@ -67,10 +67,10 @@ use tracing::warn;
 use super::peer::PeerTrust;
 
 /// The Nostromo app's bundle identifier.
-pub const APP_BUNDLE_ID: &str = "com.hammer.nostromo";
+pub const APP_BUNDLE_ID: &str = "dev.nostromo.mac";
 /// The isolated QA instance's bundle identifier. Accepted only when the daemon
 /// runs in QA mode (`NOSTROMO_QA_DAEMON=1`).
-pub const QA_BUNDLE_ID: &str = "com.hammer.nostromo.qa";
+pub const QA_BUNDLE_ID: &str = "dev.nostromo.mac.qa";
 /// The `Hello.client_kind` the Mac app sends.
 pub const MAC_APP_CLIENT_KIND: &str = "mac_app";
 /// The pin file's name, next to the daemon's socket.
@@ -521,7 +521,7 @@ pub fn claim_diagnostic(
 ///
 /// ```text
 /// # comment
-/// identifier com.hammer.nostromo
+/// identifier dev.nostromo.mac
 /// cdhash <40 hex>      (one line per architecture slice)
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1212,7 +1212,7 @@ mod tests {
         // A sibling Info.plist must not be mistaken for a bundle's.
         fs::write(
             dir.path().join("Info.plist"),
-            xml_plist("<key>CFBundleIdentifier</key><string>com.hammer.nostromo</string>"),
+            xml_plist("<key>CFBundleIdentifier</key><string>dev.nostromo.mac</string>"),
         )
         .unwrap();
         assert_eq!(bundle_id_for_exe(&exe), None);
@@ -1262,7 +1262,7 @@ mod tests {
         make_app(
             dir.path(),
             Some(&xml_plist(
-                "<key>CFBundleIdentifier</key><string>com.hammer.nostromo</string>",
+                "<key>CFBundleIdentifier</key><string>dev.nostromo.mac</string>",
             )),
         );
         let helper = dir.path().join("Fake.app/Contents/Resources/tool");
@@ -1318,11 +1318,11 @@ mod tests {
             ("pinned other".into(), Some(pinned("com.example.other"))),
             (
                 "pinned app-prefixed".into(),
-                Some(pinned("com.hammer.nostromo.evil")),
+                Some(pinned("dev.nostromo.mac.evil")),
             ),
             (
                 "pinned app-suffix".into(),
-                Some(pinned("xcom.hammer.nostromo")),
+                Some(pinned("xdev.nostromo.mac")),
             ),
             (
                 "pinned upper-cased app".into(),
@@ -2022,27 +2022,27 @@ mod tests {
     #[test]
     fn a_pin_with_comments_blank_lines_and_one_cdhash_parses() {
         let text = format!(
-            "# written by make mac-install\n\n   \nidentifier com.hammer.nostromo\n  # arm64\n  cdhash {H1}  \n\n"
+            "# written by make mac-install\n\n   \nidentifier dev.nostromo.mac\n  # arm64\n  cdhash {H1}  \n\n"
         );
         let pin = OperatorPin::parse(&text).unwrap();
-        assert_eq!(pin.identifier(), "com.hammer.nostromo");
+        assert_eq!(pin.identifier(), "dev.nostromo.mac");
         assert_eq!(pin.cdhashes(), [H1.to_string()]);
     }
 
     #[test]
     fn a_pin_with_two_cdhashes_keeps_both_in_order_and_lower_cases_them() {
         let text = format!(
-            "cdhash {}\nidentifier com.hammer.nostromo.qa\ncdhash {H2}\n",
+            "cdhash {}\nidentifier dev.nostromo.mac.qa\ncdhash {H2}\n",
             H1.to_ascii_uppercase()
         );
         let pin = OperatorPin::parse(&text).unwrap();
-        assert_eq!(pin.identifier(), "com.hammer.nostromo.qa");
+        assert_eq!(pin.identifier(), "dev.nostromo.mac.qa");
         assert_eq!(pin.cdhashes(), [H1.to_string(), H2.to_string()]);
     }
 
     #[test]
     fn a_malformed_pin_is_a_bad_pin() {
-        let id = "identifier com.hammer.nostromo";
+        let id = "identifier dev.nostromo.mac";
         let ok = format!("cdhash {H1}");
         let cases: Vec<(&str, String)> = vec![
             ("empty", String::new()),
@@ -2077,27 +2077,27 @@ mod tests {
             ),
             (
                 "identifier with a quote",
-                format!("identifier com.hammer\"nostromo\n{ok}\n"),
+                format!("identifier dev.nostromo\"mac\n{ok}\n"),
             ),
             (
                 "identifier closing the quote",
-                format!("identifier com.hammer.nostromo\")or(anchor\n{ok}\n"),
+                format!("identifier dev.nostromo.mac\")or(anchor\n{ok}\n"),
             ),
             (
                 "quoted identifier with a space",
-                format!("identifier \"com.hammer nostromo\"\n{ok}\n"),
+                format!("identifier \"dev.nostromo mac\"\n{ok}\n"),
             ),
             (
                 "identifier with a backslash",
-                format!("identifier com\\hammer\n{ok}\n"),
+                format!("identifier dev\\nostromo\n{ok}\n"),
             ),
             (
                 "identifier with parentheses",
-                format!("identifier com.hammer.(nostromo)\n{ok}\n"),
+                format!("identifier dev.nostromo.(mac)\n{ok}\n"),
             ),
             (
                 "key upper-cased",
-                format!("IDENTIFIER com.hammer.nostromo\n{ok}\n"),
+                format!("IDENTIFIER dev.nostromo.mac\n{ok}\n"),
             ),
         ];
         for (what, text) in cases {
@@ -2112,22 +2112,20 @@ mod tests {
     #[test]
     fn a_pins_requirement_names_the_identifier_and_every_cdhash() {
         let one =
-            OperatorPin::parse(&format!("identifier com.hammer.nostromo\ncdhash {H1}\n")).unwrap();
+            OperatorPin::parse(&format!("identifier dev.nostromo.mac\ncdhash {H1}\n")).unwrap();
         assert_eq!(
             one.requirement(),
-            format!("identifier \"com.hammer.nostromo\" and (cdhash H\"{H1}\")")
+            format!("identifier \"dev.nostromo.mac\" and (cdhash H\"{H1}\")")
         );
 
         let two = OperatorPin::parse(&format!(
-            "identifier com.hammer.nostromo\ncdhash {}\ncdhash {H2}\n",
+            "identifier dev.nostromo.mac\ncdhash {}\ncdhash {H2}\n",
             H1.to_ascii_uppercase()
         ))
         .unwrap();
         assert_eq!(
             two.requirement(),
-            format!(
-                "identifier \"com.hammer.nostromo\" and (cdhash H\"{H1}\" or cdhash H\"{H2}\")"
-            )
+            format!("identifier \"dev.nostromo.mac\" and (cdhash H\"{H1}\" or cdhash H\"{H2}\")")
         );
     }
 
@@ -2136,8 +2134,8 @@ mod tests {
     fn a_pins_requirement_compiles_as_a_code_requirement() {
         use security_framework::os::macos::code_signing::SecRequirement;
         for text in [
-            format!("identifier com.hammer.nostromo\ncdhash {H1}\n"),
-            format!("identifier com.hammer.nostromo.qa\ncdhash {H1}\ncdhash {H2}\n"),
+            format!("identifier dev.nostromo.mac\ncdhash {H1}\n"),
+            format!("identifier dev.nostromo.mac.qa\ncdhash {H1}\ncdhash {H2}\n"),
         ] {
             let req = OperatorPin::parse(&text).unwrap().requirement();
             assert!(
@@ -2156,7 +2154,7 @@ mod tests {
     }
 
     fn good_pin_text() -> String {
-        format!("identifier com.hammer.nostromo\ncdhash {H1}\n")
+        format!("identifier dev.nostromo.mac\ncdhash {H1}\n")
     }
 
     #[test]
@@ -2195,7 +2193,7 @@ mod tests {
     #[test]
     fn loading_a_malformed_unreadable_or_non_file_pin_is_a_bad_pin() {
         let dir = tempfile::tempdir().unwrap();
-        let malformed = write_pin(dir.path(), 0o600, "identifier com.hammer.nostromo\n");
+        let malformed = write_pin(dir.path(), 0o600, "identifier dev.nostromo.mac\n");
         assert_eq!(OperatorPin::load(&malformed), Err(UnverifiedReason::BadPin));
 
         let dir = tempfile::tempdir().unwrap();

@@ -583,7 +583,7 @@ def check_daemon_liveness(ctx):
             "verify this is macOS and /bin/launchctl exists",
         )
 
-    label = "gui/{}/com.hammer.nostromd".format(ctx["uid"])
+    label = "gui/{}/dev.nostromo.nostromd".format(ctx["uid"])
     parsed, running, pid = _launchctl_daemon_state(launchctl, label)
 
     if not parsed:
@@ -593,7 +593,7 @@ def check_daemon_liveness(ctx):
                 name,
                 STATUS_INCONCLUSIVE,
                 "ps unavailable and launchctl output unparseable — cannot determine daemon liveness",
-                "run `launchctl print gui/$(id -u)/com.hammer.nostromd` manually",
+                "run `launchctl print gui/$(id -u)/dev.nostromo.nostromd` manually",
             )
         running, pid = _ps_daemon_state(ps_path)
 
@@ -602,7 +602,7 @@ def check_daemon_liveness(ctx):
             name,
             STATUS_FAIL,
             "nostromd is not running",
-            "daemon not running — check `launchctl print gui/$(id -u)/com.hammer.nostromd` "
+            "daemon not running — check `launchctl print gui/$(id -u)/dev.nostromo.nostromd` "
             "and re-run `make install-daemon` if unloaded",
         )
 
@@ -687,7 +687,7 @@ def check_ipc_channel(ctx):
         return CheckResult(
             name, STATUS_FAIL, "socket present but connect failed: {}".format(e),
             "socket present but not responding — daemon may be wedged; consider "
-            "`launchctl kickstart -k gui/$(id -u)/com.hammer.nostromd`",
+            "`launchctl kickstart -k gui/$(id -u)/dev.nostromo.nostromd`",
         )
 
     try:
@@ -705,7 +705,7 @@ def check_ipc_channel(ctx):
                     welcome.get("type")
                 ),
                 "socket present but not responding — daemon may be wedged; consider "
-                "`launchctl kickstart -k gui/$(id -u)/com.hammer.nostromd`",
+                "`launchctl kickstart -k gui/$(id -u)/dev.nostromo.nostromd`",
             )
         daemon_pid = welcome.get("daemon_pid")
         ctx["ipc_sessions"] = _fetch_session_list(sock)
@@ -714,7 +714,7 @@ def check_ipc_channel(ctx):
         return CheckResult(
             name, STATUS_FAIL, "socket present but not responding: {}".format(e),
             "socket present but not responding — daemon may be wedged; consider "
-            "`launchctl kickstart -k gui/$(id -u)/com.hammer.nostromd`",
+            "`launchctl kickstart -k gui/$(id -u)/dev.nostromo.nostromd`",
         )
     finally:
         try:

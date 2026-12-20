@@ -122,7 +122,7 @@ final class DecisionCoordinator {
     private let afterDelay: (TimeInterval, @escaping () -> Void) -> Void
     /// How long "Answered from <device>" stays up before the sheet closes.
     static let answeredFromDeviceSeconds: TimeInterval = 2
-    private let log = Logger(subsystem: "com.hammer.nostromo", category: "decisions")
+    private let log = Logger(subsystem: "dev.nostromo.mac", category: "decisions")
 
     /// One sheet, the window it is on, and a token so a stale completion
     /// (the sheet was retargeted or finished first) is recognisable.

@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "terminal")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "terminal")
 
 /// A view that shows one terminal's bytes (`TerminalPaneHostView`; tests pass fakes).
 /// Main thread only. Nothing here imports SwiftTerm.

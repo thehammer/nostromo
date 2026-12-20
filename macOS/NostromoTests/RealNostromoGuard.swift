@@ -67,7 +67,7 @@ enum RealNostromoGuard {
 
     /// True when the operator's real Nostromo app is running (its bundle id, not a QA clone or a test host).
     static var realAppIsRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.hammer.nostromo").isEmpty
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "dev.nostromo.mac").isEmpty
     }
 
     private static var baseline: [String: String]?

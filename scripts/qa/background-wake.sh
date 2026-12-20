@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live check of background wake turns (BA6a-BA6c) in the ISOLATED QA instance only: a worktree daemon plus the
-# cloned com.hammer.nostromo.qa app, a temp HOME and the fake CLI (no model, no tokens). Never the user's app,
+# cloned dev.nostromo.mac.qa app, a temp HOME and the fake CLI (no model, no tokens). Never the user's app,
 # daemon or sessions. Needs a logged-in, awake display.
 #
 #   scripts/qa/background-wake.sh
@@ -44,7 +44,7 @@ fi
 # A real focuses.json that already carries a QA marker is the leftover of an earlier breach: refuse, by file
 # name only (never the content).
 real_focuses="$HOME/.nostromo/focuses.json"
-if [ -f "$real_focuses" ] && grep -qE 'FIXTURE:|WAKE:basic:|com\.hammer\.nostromo\.qa|nostromo-qa-|cody-qa-|qa-approvals' "$real_focuses"; then
+if [ -f "$real_focuses" ] && grep -qE 'FIXTURE:|WAKE:basic:|dev\.nostromo\.mac\.qa|nostromo-qa-|cody-qa-|qa-approvals' "$real_focuses"; then
   echo "REFUSING TO RUN: $real_focuses already carries a QA marker (FIXTURE:, WAKE:basic:, the QA bundle id, a QA root path, cody-qa-, qa-approvals)." >&2
   echo "A QA run once wrote into your real ~/.nostromo. Remove the QA entries from that file, then run again." >&2
   exit 2

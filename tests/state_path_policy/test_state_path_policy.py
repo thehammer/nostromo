@@ -42,7 +42,7 @@ FORBIDDEN = {
     "/Users/ literal": r'"/Users/',
     '"~/.nostromo': r'"~/\.nostromo',
 }
-# A path component `.nostromo` / `.mother` / `.claude` inside a string literal ("com.hammer.nostromo" is a
+# A path component `.nostromo` / `.mother` / `.claude` inside a string literal ("dev.nostromo.mac" is a
 # bundle id, not a path; `~/.claude/...` is text shown to the operator: Swift never expands a `~`, and
 # `expandingTildeInPath` is forbidden above).
 NOSTROMO_LITERAL = re.compile(r'"[^"\n]*(?<![A-Za-z0-9_])(?<!~/)\.(?:nostromo|mother|claude)(?=["/])')

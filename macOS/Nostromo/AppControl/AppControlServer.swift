@@ -3,7 +3,7 @@ import ApplicationServices
 import os
 import NostromoKit
 
-private let ctlLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "AppControl")
+private let ctlLog = Logger(subsystem: "dev.nostromo.mac", category: "AppControl")
 
 /// A local control socket that lets a script (or an agent) drive the real app —
 /// click, type, press keys, drop files, dump the view tree, take a window
@@ -13,7 +13,7 @@ private let ctlLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "App
 /// `NOSTROMO_APP_CONTROL=1` is in the environment or the `AppControlEnabled`
 /// default is true:
 ///
-///     defaults write com.hammer.nostromo AppControlEnabled -bool true
+///     defaults write dev.nostromo.mac AppControlEnabled -bool true
 ///
 /// The socket lives at `~/.nostromo/app-control.sock`, mode 0600 (owner only).
 /// Events are *synthesised and sent through `NSWindow.sendEvent`*, so they take
@@ -39,7 +39,7 @@ final class AppControlServer {
     }
 
     private var listenFD: Int32 = -1
-    private let queue = DispatchQueue(label: "com.hammer.nostromo.appcontrol", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "dev.nostromo.mac.appcontrol", attributes: .concurrent)
     private weak var appDelegate: AppDelegate?
 
     func startIfEnabled(appDelegate: AppDelegate) {

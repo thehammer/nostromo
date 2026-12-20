@@ -2,7 +2,7 @@ import AppKit
 import NostromoKit
 import os
 
-private let signInLog = Logger(subsystem: "com.hammer.nostromo", category: "claude-login")
+private let signInLog = Logger(subsystem: "dev.nostromo.mac", category: "claude-login")
 
 // CL2: the "Claude needs you to sign in" card for one focus.
 //

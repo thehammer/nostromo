@@ -1,7 +1,7 @@
 import AppKit
 import os
 
-private let codePaneLog = Logger(subsystem: "com.hammer.nostromo", category: "codepane")
+private let codePaneLog = Logger(subsystem: "dev.nostromo.mac", category: "codepane")
 
 /// The line-addressable code renderer: a gutter, scroll-to-line, and marked
 /// ranges, shared by the `code` and `diff` content kinds (W2 —

@@ -307,7 +307,7 @@ sudo."
   to `uplink-token.previous` (0600), the empty marker `uplink-token.secured` (0600), the new token to `uplink-token`
   (temp file and rename, 0600), then `[uplink] url` (`wss://…`) and `pin`. It prints `Secured: the primary's key 4F2A
   91C3 7B10 E5D2 (…)`, `Token replaced; it becomes the only one when nostromd restarts` and the restart command
-  (`launchctl kickstart -k gui/<uid>/com.hammer.nostromd`). It opens no second connection: the running daemon still
+  (`launchctl kickstart -k gui/<uid>/dev.nostromo.nostromd`). It opens no second connection: the running daemon still
   holds the old token, and the new one is promoted when the restarted daemon first connects over `wss://`. A refusal
   or a wrong pin changes nothing on disk and says why in words; a mistyped code counts as a wrong try against every
   open code on the primary (5 lock them out); `rate_limited` means try again within the hour (if it keeps happening,

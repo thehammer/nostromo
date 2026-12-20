@@ -2,7 +2,7 @@ import AppKit
 import NostromoKit
 import os
 
-private let winLog = Logger(subsystem: "com.hammer.nostromo.mac", category: "NostromoWindow")
+private let winLog = Logger(subsystem: "dev.nostromo.mac", category: "NostromoWindow")
 
 /// The main application window. Acts as its own NSWindowDelegate so it can
 /// enforce the "always full-screen" constraint without bouncing through AppDelegate.

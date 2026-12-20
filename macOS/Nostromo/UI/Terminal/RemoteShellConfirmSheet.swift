@@ -1,7 +1,7 @@
 import AppKit
 import os
 
-private let sheetLog = Logger(subsystem: "com.hammer.nostromo", category: "terminal")
+private let sheetLog = Logger(subsystem: "dev.nostromo.mac", category: "terminal")
 
 /// "Connect to PRODUCTION": the one place a production shell opens.
 ///

@@ -3,7 +3,7 @@ import Combine
 import NostromoKit
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "broker")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "broker")
 
 // MARK: - Protocol constants
 
@@ -211,7 +211,7 @@ class MotherBrokerClient {
     private let pendingLock = NSLock()
     private var pending:     [String: PendingCommand] = [:]
     private let socketPath:  String
-    private let q = DispatchQueue(label: "com.hammer.nostromo.broker", qos: .utility)
+    private let q = DispatchQueue(label: "dev.nostromo.mac.broker", qos: .utility)
     private var reconnectDelay: TimeInterval = 1.0
     private let capsLock = NSLock()
     private var _advertisedCaps: [String] = []

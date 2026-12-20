@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of the approval card (AP2a) in the ISOLATED QA instance only: a worktree daemon plus the
-# cloned com.hammer.nostromo.qa app, a temp HOME, the fake CLI. Never the user's app, daemon or sessions.
+# cloned dev.nostromo.mac.qa app, a temp HOME, the fake CLI. Never the user's app, daemon or sessions.
 #
 #   scripts/qa/approvals-card.sh [--no-synthetic] [FIXTURE ...]     (default fixtures: simple_rm heredoc_300 bidi)
 #
@@ -101,7 +101,7 @@ fi
 # once wrote into the user's own ~/.nostromo). Starting on top of it would compound it: refuse, by file
 # name only (never the content).
 real_focuses="$HOME/.nostromo/focuses.json"
-if [ -f "$real_focuses" ] && grep -qE 'FIXTURE:|com\.hammer\.nostromo\.qa|nostromo-qa-|cody-qa-|qa-approvals' "$real_focuses"; then
+if [ -f "$real_focuses" ] && grep -qE 'FIXTURE:|dev\.nostromo\.mac\.qa|nostromo-qa-|cody-qa-|qa-approvals' "$real_focuses"; then
   echo "REFUSING TO RUN: $real_focuses already carries a QA marker (FIXTURE:, the QA bundle id, a QA root path, cody-qa-, qa-approvals)." >&2
   echo "A QA run once wrote into your real ~/.nostromo. Remove the QA entries from that file, then run again." >&2
   exit 2

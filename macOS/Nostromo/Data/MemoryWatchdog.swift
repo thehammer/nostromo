@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "watchdog")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "watchdog")
 
 /// Notices the app's own runaway growth, tells the operator, and sheds retained
 /// content before the OS starts killing applications.

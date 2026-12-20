@@ -4,7 +4,7 @@ import os
 // The tunnel confirm sheet and the gesture checks of Open and Load. Kept apart from
 // `TunnelConfirmPresenter` (which needs the app's windows and stores) so the test target compiles them.
 
-private let envLog = Logger(subsystem: "com.hammer.nostromo", category: "env-access")
+private let envLog = Logger(subsystem: "dev.nostromo.mac", category: "env-access")
 
 /// The gesture checks of the two controls that loosen environment access: Open on the tunnel confirm
 /// sheet and Load on the policy sheet. Both are `HumanGesture.permit` with synthetic input never allowed,

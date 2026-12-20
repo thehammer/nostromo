@@ -26,7 +26,7 @@ qa_require_socket() {
       echo "app-control is not reachable, so there is nothing to test."
       echo "  ${err%%$'\n'*}"
       echo "The socket is opt-in; this script will not turn it on. To enable it yourself:"
-      echo "  defaults write com.hammer.nostromo AppControlEnabled -bool true   # then relaunch Nostromo"
+      echo "  defaults write dev.nostromo.mac AppControlEnabled -bool true   # then relaunch Nostromo"
       echo "(see docs/app-control.md)"
     } >&2
     exit 2

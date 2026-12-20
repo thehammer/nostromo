@@ -2144,7 +2144,7 @@ async fn uplink_secure_replaces_the_token_over_tls_keeps_the_old_one_as_previous
     );
     assert!(
         text.lines()
-            .any(|l| l.contains("launchctl kickstart -k") && l.contains("com.hammer.nostromd")),
+            .any(|l| l.contains("launchctl kickstart -k") && l.contains("dev.nostromo.nostromd")),
         "{text}"
     );
     assert!(

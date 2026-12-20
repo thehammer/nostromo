@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of the remote-pane hazard treatment (slice 2d) in the ISOLATED QA instance only: a worktree nostromd
-# plus a com.hammer.nostromo.qa clone of the app (qa-instance.sh). Never the user's app, daemon or ~/.nostromo,
+# plus a dev.nostromo.mac.qa clone of the app (qa-instance.sh). Never the user's app, daemon or ~/.nostromo,
 # and never real AWS: the daemon's `aws` is tests/fixtures/fake-aws, its vocabulary tests/fixtures/ecs.
 #
 #   scripts/qa/terminal-hazard.sh

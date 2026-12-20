@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of the terminal pane (slice 1d) in the ISOLATED QA instance only: a worktree nostromd plus a
-# com.hammer.nostromo.qa clone of the app, started and stopped by qa-instance.sh. Never the user's app,
+# dev.nostromo.mac.qa clone of the app, started and stopped by qa-instance.sh. Never the user's app,
 # daemon or ~/.nostromo.
 #
 #   scripts/qa/terminal-local.sh [--skip-negative]
@@ -216,7 +216,7 @@ echo "== latency: 200 typed characters =="
 ctl type "$(printf 'a%.0s' $(seq 1 200))" >/dev/null
 sleep 2
 ctl key u --mod ctrl >/dev/null   # clear the line
-latency="$(/usr/bin/log show --last 3m --style compact --predicate "subsystem == \"com.hammer.nostromo\" AND category == \"terminal\" AND processImagePath CONTAINS \"$root\"" 2>/dev/null | grep 'terminal latency' | tail -1 || true)"
+latency="$(/usr/bin/log show --last 3m --style compact --predicate "subsystem == \"dev.nostromo.mac\" AND category == \"terminal\" AND processImagePath CONTAINS \"$root\"" 2>/dev/null | grep 'terminal latency' | tail -1 || true)"
 if [ -n "$latency" ]; then
   echo "LATENCY: ${latency#*terminal latency}"
 else

@@ -5,8 +5,8 @@ import XCTest
 
 final class NostromoHomeTests: XCTestCase {
 
-    private let qaBundleID = "com.hammer.nostromo.qa"
-    private let realBundleID = "com.hammer.nostromo"
+    private let qaBundleID = "dev.nostromo.mac.qa"
+    private let realBundleID = "dev.nostromo.mac"
     private let envKey = "NOSTROMO_QA_HOME"
     private let realHome = URL(fileURLWithPath: "/Users/someone-real", isDirectory: true)
 
@@ -135,9 +135,9 @@ final class MotherDaemonStartDecisionTests: XCTestCase {
     }
 
     func testOnlyTheExactQABundleIDIsTheQAInstance() {
-        XCTAssertTrue(NostromoHome.isQAInstance(bundleID: "com.hammer.nostromo.qa"))
-        XCTAssertFalse(NostromoHome.isQAInstance(bundleID: "com.hammer.nostromo"))
-        XCTAssertFalse(NostromoHome.isQAInstance(bundleID: "com.hammer.nostromo.qa2"))
+        XCTAssertTrue(NostromoHome.isQAInstance(bundleID: "dev.nostromo.mac.qa"))
+        XCTAssertFalse(NostromoHome.isQAInstance(bundleID: "dev.nostromo.mac"))
+        XCTAssertFalse(NostromoHome.isQAInstance(bundleID: "dev.nostromo.mac.qa2"))
         XCTAssertFalse(NostromoHome.isQAInstance(bundleID: nil))
     }
 }

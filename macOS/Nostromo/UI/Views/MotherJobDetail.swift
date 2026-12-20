@@ -8,7 +8,7 @@ import os
 // so the Mac logic tests (which compile no AppStore) can drive it directly: everything the
 // detail needs from the app goes through `MotherJobDetailHost`.
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "mother-detail")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "mother-detail")
 
 // MARK: - JobViewSwitch
 

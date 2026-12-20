@@ -3,7 +3,7 @@
 
 The socket is opt-in (it can click anything in the app). Enable it with
 
-    defaults write com.hammer.nostromo AppControlEnabled -bool true
+    defaults write dev.nostromo.mac AppControlEnabled -bool true
 
 (or launch with NOSTROMO_APP_CONTROL=1) and relaunch the app. Coordinates are
 window-content points with a TOP-LEFT origin, i.e. what a screenshot shows.

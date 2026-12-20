@@ -135,7 +135,7 @@ final class ReviewTabContentView: NSView {
 /// native overlays. Logs at most the host and an event name (SR7).
 final class ReviewTabController: NSObject, WKNavigationDelegate, WKUIDelegate {
 
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "ReviewPane")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "ReviewPane")
 
     let tab: ReviewTab
     let webView: ReviewWebView

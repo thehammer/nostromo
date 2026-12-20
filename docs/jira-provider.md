@@ -30,7 +30,7 @@ is out of scope for this view.
 ## Credentials
 
 `nostromd` normally runs as a launchd user agent (see the `install-daemon`
-Makefile target and `dist/launchd/com.hammer.nostromd.plist`), which means it
+Makefile target and `dist/launchd/dev.nostromo.nostromd.plist`), which means it
 does **not** inherit the shell environment where `~/.claude/credentials/.env`
 is normally sourced. Resolution order, checked once at daemon startup:
 

@@ -113,16 +113,16 @@ class CloneBuildTests(unittest.TestCase):
 
 class PlistTests(unittest.TestCase):
     def test_clone_gets_the_qa_bundle_id_and_keeps_everything_else(self):
-        info = {"CFBundleIdentifier": "com.hammer.nostromo", "CFBundleName": "Nostromo", "LSUIElement": True}
+        info = {"CFBundleIdentifier": "dev.nostromo.mac", "CFBundleName": "Nostromo", "LSUIElement": True}
         out = qa.rewrite_clone_plist(info)
-        self.assertEqual(out["CFBundleIdentifier"], "com.hammer.nostromo.qa")
+        self.assertEqual(out["CFBundleIdentifier"], "dev.nostromo.mac.qa")
         self.assertEqual(out["CFBundleName"], "Nostromo")
         self.assertIs(out["LSUIElement"], True)
 
     def test_input_plist_is_not_mutated(self):
-        info = {"CFBundleIdentifier": "com.hammer.nostromo", "X": 1}
+        info = {"CFBundleIdentifier": "dev.nostromo.mac", "X": 1}
         qa.rewrite_clone_plist(info)
-        self.assertEqual(info, {"CFBundleIdentifier": "com.hammer.nostromo", "X": 1})
+        self.assertEqual(info, {"CFBundleIdentifier": "dev.nostromo.mac", "X": 1})
 
 
 PS = """  PID COMMAND
@@ -224,7 +224,7 @@ class SnapshotTests(unittest.TestCase):
         secret = "SECRET-VALUE"
         for text, kind in (
             ("{ path = \"%s/home\"; x = %s; }" % (qa_root, secret), "the QA root path"),
-            ("{ id = \"com.hammer.nostromo.qa\"; x = %s; }" % secret, "the QA bundle id"),
+            ("{ id = \"dev.nostromo.mac.qa\"; x = %s; }" % secret, "the QA bundle id"),
             ("{ tag = \"cody-qa-1234\"; x = %s; }" % secret, "QA focus tag"),
             ("{ dir = \"nostromo-qa.AbC123\"; x = %s; }" % secret, "temp directory name"),
             ("{ f = \".nostromo-qa-root\"; x = %s; }" % secret, "root marker file name"),
@@ -518,7 +518,7 @@ class ApprovalsAuditIsolationTests(unittest.TestCase):
         self.assertNotIn(b"WAKE:", qa.qa_markers().values())
 
     def test_appended_line_carrying_a_qa_marker_is_a_problem_that_does_not_echo_the_line(self):
-        markers = [self.qa_root + "/home/x", "FIXTURE:simple_rm", "com.hammer.nostromo.qa"]
+        markers = [self.qa_root + "/home/x", "FIXTURE:simple_rm", "dev.nostromo.mac.qa"]
         for m in markers:
             with self.subTest(marker=m):
                 self.setUp()
@@ -540,7 +540,7 @@ class ApprovalsAuditIsolationTests(unittest.TestCase):
         self.assertEqual(self.problems(), [])
 
     def test_new_dated_audit_file_with_qa_marker_is_a_problem(self):
-        for m in [self.qa_root, "FIXTURE:simple_rm", "com.hammer.nostromo.qa"]:
+        for m in [self.qa_root, "FIXTURE:simple_rm", "dev.nostromo.mac.qa"]:
             with self.subTest(marker=m):
                 self.setUp()
                 self.write("approvals/audit-2026-10-20.jsonl", '{"cmd":"%s"}\n' % m)
@@ -1128,7 +1128,7 @@ eval "$(sed -n '/^fixture_command() {/,/^for fixture in/p' "$repo/scripts/qa/app
 
 MARKER_KINDS = {
     "fixture": "FIXTURE:simple_rm",
-    "bundle": "com.hammer.nostromo.qa",
+    "bundle": "dev.nostromo.mac.qa",
     "qa_root": "/tmp/nostromo-qa-abc123/home",
     "cody_tag": "cody-qa-xyz",
     "title": "qa-approvals",
@@ -1229,7 +1229,7 @@ class StateFileGuardTests(unittest.TestCase):
                 self.assertNoLeak(probs)
 
     def test_a_marker_already_in_the_old_bytes_is_not_blamed_on_the_run(self):
-        self.write(self.LOG, "old com.hammer.nostromo.qa line\n")
+        self.write(self.LOG, "old dev.nostromo.mac.qa line\n")
         self.before = self.snap()
         self.write(self.LOG, "clean new line\n", "a")
         self.assertClean()
@@ -1266,7 +1266,7 @@ class StateFileGuardTests(unittest.TestCase):
         self.write("foo.txt", "x")
         self.write("logs/x.txt", "x")
         self.before = self.snap()
-        self.write("foo.txt", "com.hammer.nostromo.qa " + self.SECRET)
+        self.write("foo.txt", "dev.nostromo.mac.qa " + self.SECRET)
         self.write("logs/x.txt", "FIXTURE: " + self.SECRET)
         self.assertNotIn("foo.txt", self.before["state_files"])
         self.assertNotIn("logs/x.txt", self.before["state_files"])
@@ -1288,7 +1288,7 @@ class RealFocusesRefusalTests(unittest.TestCase):
             return r, path
 
     def test_a_real_focuses_json_carrying_any_qa_marker_is_refused_before_anything_starts(self):
-        for marker in ("FIXTURE:", "com.hammer.nostromo.qa", "nostromo-qa-", "cody-qa-", "qa-approvals"):
+        for marker in ("FIXTURE:", "dev.nostromo.mac.qa", "nostromo-qa-", "cody-qa-", "qa-approvals"):
             with self.subTest(marker=marker):
                 r, path = self.run_with_focuses('{"title":"%s %s"}' % (self.SECRET, marker))
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)

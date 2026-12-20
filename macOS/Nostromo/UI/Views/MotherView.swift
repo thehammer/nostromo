@@ -4,7 +4,7 @@ import NostromoKit
 import SwiftUI
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "mother-view")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "mother-view")
 
 // MARK: - Mock data (layout dev aid — replaced by live AppStore data on arrival)
 

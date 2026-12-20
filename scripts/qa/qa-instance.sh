@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Isolated QA instance: a worktree nostromd plus a cloned com.hammer.nostromo.qa app, with a temp
+# Isolated QA instance: a worktree nostromd plus a cloned dev.nostromo.mac.qa app, with a temp
 # HOME, its own sockets and the fake CLI. Never touches the user's app, daemon or ~/.nostromo.
 #
 #   scripts/qa/qa-instance.sh start [--no-synthetic]   build, launch, print QA_ROOT and the socket export

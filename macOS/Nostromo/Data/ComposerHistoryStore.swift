@@ -148,7 +148,7 @@ final class ComposerHistoryStore {
 
     // MARK: Private
 
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "ComposerHistoryStore")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "ComposerHistoryStore")
 
     private struct FileFormat: Codable {
         var version: Int

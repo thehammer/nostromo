@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live QA of the remote-shell confirmation flow (slice 2c) in the ISOLATED QA instance only: a worktree
-# nostromd plus a com.hammer.nostromo.qa clone of the app, started and stopped by qa-instance.sh. Never the
+# nostromd plus a dev.nostromo.mac.qa clone of the app, started and stopped by qa-instance.sh. Never the
 # user's app, daemon or ~/.nostromo, and never real AWS: the daemon's `aws` is tests/fixtures/fake-aws behind
 # a tiny wrapper that reads its mode from a file, and its vocabulary is tests/fixtures/ecs (fake clusters).
 #

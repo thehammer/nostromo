@@ -7,7 +7,7 @@ final class ShortcutSettings: ObservableObject {
     static let shared = ShortcutSettings(defaults: .standard)
     static let showSidebarKey = "nostromo.settings.showSidebarShortcut"
     private static let noneMarker = "none"
-    private static let log = Logger(subsystem: "com.hammer.nostromo.mac", category: "settings")
+    private static let log = Logger(subsystem: "dev.nostromo.mac", category: "settings")
 
     @Published private(set) var showSidebar: KeyShortcut?
 

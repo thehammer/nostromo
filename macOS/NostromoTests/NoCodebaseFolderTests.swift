@@ -113,8 +113,8 @@ final class NoCodebaseFolderTests: XCTestCase {
 
     // MARK: Where the root is
 
-    private let realBundle = "com.hammer.nostromo"
-    private let qaBundle = "com.hammer.nostromo.qa"
+    private let realBundle = "dev.nostromo.mac"
+    private let qaBundle = "dev.nostromo.mac.qa"
 
     func testTheDefaultRootIsNostromoSpacesUnderHome() {
         XCTAssertEqual(NoCodebaseFolder.defaultDirectoryName, ".nostromo-spaces",
@@ -137,7 +137,7 @@ final class NoCodebaseFolderTests: XCTestCase {
 
     func testAStrayEnvironmentVariableNeverMovesTheRealAppsRoot() {
         let h = URL(fileURLWithPath: "/Users/x", isDirectory: true)
-        for bundle in [realBundle, nil, "com.hammer.nostromo.qa.evil"] as [String?] {
+        for bundle in [realBundle, nil, "dev.nostromo.mac.qa.evil"] as [String?] {
             XCTAssertEqual(NoCodebaseFolder.root(env: ["NOSTROMO_SPACES_ROOT": "/tmp/spaces"], bundleID: bundle,
                                                  realHome: h).path,
                            "/Users/x/.nostromo-spaces", "bundle \(bundle ?? "nil")")

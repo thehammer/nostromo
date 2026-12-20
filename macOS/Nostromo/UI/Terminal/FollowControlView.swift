@@ -1,7 +1,7 @@
 import AppKit
 import os
 
-private let followLog = Logger(subsystem: "com.hammer.nostromo", category: "terminal")
+private let followLog = Logger(subsystem: "dev.nostromo.mac", category: "terminal")
 
 /// What the header's Follow badge opens: the invite form for a pane nobody follows (and for a Move), or
 /// the manage buttons for one that is followed or paused. Everything it says and offers comes from

@@ -260,12 +260,12 @@ pub fn config_problem_line(problem: crate::config::edit::UplinkEditProblem, path
     format!("Nothing was changed: {why}, then run this again.")
 }
 
-/// `launchctl kickstart -k gui/<uid>/com.hammer.nostromd`: how this Mac's
+/// `launchctl kickstart -k gui/<uid>/dev.nostromo.nostromd`: how this Mac's
 /// daemon is restarted (its launchd label, `dist/launchd`).
 pub fn restart_command() -> String {
     // SAFETY: getuid cannot fail and has no preconditions.
     let uid = unsafe { libc::getuid() };
-    format!("launchctl kickstart -k gui/{uid}/com.hammer.nostromd")
+    format!("launchctl kickstart -k gui/{uid}/dev.nostromo.nostromd")
 }
 
 /// The words for a refusal of `DeviceRotateToken` (one per reason in

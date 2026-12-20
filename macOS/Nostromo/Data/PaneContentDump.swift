@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-private let log = Logger(subsystem: "com.hammer.nostromo", category: "panedump")
+private let log = Logger(subsystem: "dev.nostromo.mac", category: "panedump")
 
 /// Raw `pane_content` frame capture, gated by `NOSTROMO_PANE_DUMP=1`
 /// (diagnostics job: `.claude/plans/instrument-code-pane-render-diagnostics.md`).

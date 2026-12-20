@@ -2,7 +2,7 @@ import AppKit
 import os
 import NostromoKit
 
-private let cardLog = Logger(subsystem: "com.hammer.nostromo", category: "approvals")
+private let cardLog = Logger(subsystem: "dev.nostromo.mac", category: "approvals")
 
 // AP2a: the approval card: one permission request, shown exactly, with the human's answers.
 //
