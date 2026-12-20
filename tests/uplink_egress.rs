@@ -1263,8 +1263,10 @@ fn every_server_msg_variant_is_named_in_the_uplink_redaction_match() {
         // then `env_tunnel_unsanctioned` (G2w: the tunnel watcher's notice,
         // LocalOnly, dropped too), then the two agent-visuals frames
         // (`visual_data`, `visual_unavailable`: a Show's answer to one paired
-        // device, dropped on the work path)
-        166,
+        // device, dropped on the work path), then the three Apple TV pairing
+        // frames (`device_tv_requests_resp`, `device_tv_approve_resp`,
+        // `device_tv_requests_changed`: LocalOnly, dropped too)
+        169,
         "ServerMsg gained or lost a variant: decide whether it may leave a work host, \
          add it to redact_for_uplink_metadata, then update this count"
     );
