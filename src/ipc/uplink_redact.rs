@@ -793,6 +793,9 @@ pub fn redact_for_uplink_metadata(
         | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
+        | ServerMsg::DeviceTvRequestsResp { .. }
+        | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
         | ServerMsg::DeviceAdminError { .. }

@@ -1,0 +1,13 @@
+{
+  "state": "approved",
+  "device_id": "dev_abcdefghijkl",
+  "token": "cGxhY2Vob2xkZXItdHYtdG9rZW4tZm9yLWdvbGRlbiE",
+  "primary": {
+    "name": "Example Mac",
+    "port": 8443,
+    "addresses": [
+      "192.0.2.10"
+    ]
+  },
+  "pin": "sha256/cGxhY2Vob2xkZXItdGxzLWtleS1oYXNoLTMyLWJ5dGU"
+}

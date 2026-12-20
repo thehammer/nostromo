@@ -1,0 +1,6 @@
+{
+  "type": "device_tv_approve_resp",
+  "request_id": "req-4",
+  "ok": false,
+  "error": "wrong_code"
+}

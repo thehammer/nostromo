@@ -92,17 +92,28 @@ pub const ATTACH_LEASE: Duration = Duration::from_secs(120);
 /// The most attaches one watch holds open at once; a new focus past it closes
 /// the one the watch asked for longest ago.
 pub const MAX_LEASES_PER_WATCH: usize = 4;
+/// Pairing starts one source address may make in a minute.
+pub const TV_PAIR_START_PER_MINUTE: usize = 20;
+/// Pairing polls one source address may make in a minute: a TV polls about
+/// once a second, and up to three requests are open at once.
+pub const TV_PAIR_POLL_PER_MINUTE: usize = 240;
+/// Authenticated requests one Apple TV may make in a minute.
+pub const TV_REQUESTS_PER_MINUTE: usize = 90;
 /// The longest host name and focus tag an attach names, in bytes.
 const MAX_NAME_BYTES: usize = 255;
 
 /// The path prefixes routed as HTTP (an `Upgrade` still goes to the WebSocket):
-/// the watch's and the voice summary's.
-const HTTP_PREFIXES: [&str; 2] = ["/v1/watch/", "/v1/voice/"];
+/// the watch's, the voice summary's and the Apple TV's.
+const HTTP_PREFIXES: [&str; 3] = ["/v1/watch/", "/v1/voice/", "/v1/tv/"];
 const PATH_PAIR: &str = "/v1/watch/pair";
 const PATH_SNAPSHOT: &str = "/v1/watch/snapshot";
 const PATH_ATTACH: &str = "/v1/watch/attach";
 const PATH_ACT: &str = "/v1/watch/act";
 const PATH_VOICE_SUMMARY: &str = "/v1/voice/summary";
+const PATH_TV_PAIR_START: &str = "/v1/tv/pair/start";
+const PATH_TV_PAIR_POLL: &str = "/v1/tv/pair/poll";
+const PATH_TV_UNPAIR: &str = "/v1/tv/unpair";
+// `/v1/tv/wall` is reserved: it answers 404 until the wall route lands.
 
 /// The frame types an attach keeps: what a phone's routed attach with
 /// `approval_cards` is sent about the focus's held requests and questions, and
@@ -332,6 +343,12 @@ pub enum Budget {
     Act,
     /// A voice summary: [`VOICE_REQUESTS_PER_MINUTE`].
     Voice,
+    /// An Apple TV asking to pair, counted per source address.
+    TvPairStart,
+    /// An Apple TV polling a pairing, counted per source address.
+    TvPairPoll,
+    /// An authenticated Apple TV request: [`TV_REQUESTS_PER_MINUTE`].
+    Tv,
 }
 
 impl Budget {
@@ -340,6 +357,9 @@ impl Budget {
             Self::Read => REQUESTS_PER_MINUTE,
             Self::Act => ACT_REQUESTS_PER_MINUTE,
             Self::Voice => VOICE_REQUESTS_PER_MINUTE,
+            Self::TvPairStart => TV_PAIR_START_PER_MINUTE,
+            Self::TvPairPoll => TV_PAIR_POLL_PER_MINUTE,
+            Self::Tv => TV_REQUESTS_PER_MINUTE,
         }
     }
 }
@@ -490,14 +510,14 @@ fn bearer(head: &Head) -> Result<Option<&str>, Reply> {
 // ── responses ─────────────────────────────────────────────────────────────────
 
 /// A response to write: a status and a JSON body.
-struct Reply {
+pub(super) struct Reply {
     status: u16,
     body: Value,
     retry_after: Option<u64>,
 }
 
 impl Reply {
-    fn ok(body: Value) -> Self {
+    pub(super) fn ok(body: Value) -> Self {
         Self {
             status: 200,
             body,
@@ -505,7 +525,7 @@ impl Reply {
         }
     }
 
-    fn error(status: u16, error: &str) -> Self {
+    pub(super) fn error(status: u16, error: &str) -> Self {
         Self {
             status,
             body: json!({ "error": error }),
@@ -513,7 +533,7 @@ impl Reply {
         }
     }
 
-    fn too_many(retry_after: u64) -> Self {
+    pub(super) fn too_many(retry_after: u64) -> Self {
         Self {
             status: 429,
             body: json!({ "error": "rate_limited" }),
@@ -661,7 +681,14 @@ async fn handle(
     }
     if !matches!(
         head.target.as_str(),
-        PATH_PAIR | PATH_SNAPSHOT | PATH_ATTACH | PATH_ACT | PATH_VOICE_SUMMARY
+        PATH_PAIR
+            | PATH_SNAPSHOT
+            | PATH_ATTACH
+            | PATH_ACT
+            | PATH_VOICE_SUMMARY
+            | PATH_TV_PAIR_START
+            | PATH_TV_PAIR_POLL
+            | PATH_TV_UNPAIR
     ) {
         return Some(Reply::error(404, "not_found"));
     }
@@ -695,7 +722,27 @@ async fn handle(
         return Some(reply);
     }
 
-    // Everything else: a watch's token. An address already over the unauthenticated
+    if matches!(head.target.as_str(), PATH_TV_PAIR_START | PATH_TV_PAIR_POLL) {
+        // No token: counted per source address (a TV polls about once a second).
+        let budget = if head.target == PATH_TV_PAIR_START {
+            Budget::TvPairStart
+        } else {
+            Budget::TvPairPoll
+        };
+        if let Err(secs) = watch.allow(&ip.to_string(), budget, Instant::now()) {
+            return Some(Reply::too_many(secs));
+        }
+        let body = read_body(stream, leftover, length, deadline).await?;
+        let reply = if head.target == PATH_TV_PAIR_START {
+            super::tv_http::pair_start(hub, &body)
+        } else {
+            super::tv_http::pair_poll(hub, &body)
+        };
+        drop(slot);
+        return Some(reply);
+    }
+
+    // Everything else: a device's token. An address already over the unauthenticated
     // limit is refused before the token is looked at, so a guesser at the limit
     // cannot tell a right token from a wrong one.
     if limiter.over_limit(ip, Instant::now()) {
@@ -722,7 +769,12 @@ async fn handle(
         }
     };
     let kind = hub.registry().kind_of(&id);
-    if head.target == PATH_VOICE_SUMMARY {
+    if head.target == PATH_TV_UNPAIR {
+        // The Apple TV paths are for Apple TVs only.
+        if kind.map(|k| k.rules().transport) != Some(KindTransport::TvHttp) {
+            return Some(Reply::error(403, "not_a_tv"));
+        }
+    } else if head.target == PATH_VOICE_SUMMARY {
         // The voice summary is for a phone or an iPad only.
         if !kind.is_some_and(|k| k.is_phone_or_ipad()) {
             return Some(Reply::error(403, "not_a_phone"));
@@ -741,6 +793,7 @@ async fn handle(
     let budget = match head.target.as_str() {
         PATH_ACT => Budget::Act,
         PATH_VOICE_SUMMARY => Budget::Voice,
+        PATH_TV_UNPAIR => Budget::Tv,
         _ => Budget::Read,
     };
     if let Err(secs) = watch.allow(&id, budget, Instant::now()) {
@@ -762,6 +815,7 @@ async fn handle(
         PATH_ATTACH => attach(hub, shared, watch, &id, &body).await,
         PATH_ACT => act(hub, shared, watch, &id, body).await,
         PATH_VOICE_SUMMARY => voice_summary(hub, shared, watch, &id, &body).await,
+        PATH_TV_UNPAIR => super::tv_http::unpair(hub, &id),
         _ => snapshot(hub, shared, watch, &id).await,
     })
 }
@@ -847,7 +901,7 @@ fn pair(hub: &DeviceHub, body: &[u8], secure: bool) -> Reply {
 }
 
 /// This Mac's name for the watch to show.
-fn primary_name() -> String {
+pub(super) fn primary_name() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };

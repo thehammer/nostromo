@@ -388,6 +388,9 @@ pub fn server_msg_tag(msg: &ServerMsg) -> MsgTag<'_> {
         | ServerMsg::PushAdminTestResult { .. }
         | ServerMsg::DevicePairing { .. }
         | ServerMsg::DevicePairOutcome { .. }
+        | ServerMsg::DeviceTvRequestsResp { .. }
+        | ServerMsg::DeviceTvApproveResp { .. }
+        | ServerMsg::DeviceTvRequestsChanged { .. }
         | ServerMsg::Devices { .. }
         | ServerMsg::DeviceRevoked { .. }
         | ServerMsg::DeviceAdminError { .. }
