@@ -148,8 +148,9 @@ pub struct VisualPolicy {
     pub share_pictures: bool,
     /// The resolved PHI list (`resolve_phi_repos`), as `PaneWritePolicy.phi_repos`.
     pub phi_repos: Vec<String>,
-    /// The primary's last Welcome listed `agent_visuals_v1` and the uplink is
-    /// up. Nothing sets it in D1, so every call is refused `primary_not_ready`.
+    /// The primary's latest Welcome listed `agent_visuals_v1` and the uplink is
+    /// up (raised and lowered by the uplink session). Down, every call is
+    /// refused `primary_not_ready`.
     pub primary_shows_visuals: Arc<AtomicBool>,
     pub store: Arc<crate::visuals::store::VisualStore>,
 }
@@ -163,9 +164,18 @@ impl Default for VisualPolicy {
             share_pictures: false,
             phi_repos: Vec::new(),
             primary_shows_visuals: Arc::new(AtomicBool::new(false)),
-            store: Arc::new(crate::visuals::store::VisualStore::in_temp_dir()),
+            store: shared_default_store(),
         }
     }
+}
+
+/// The store every `VisualPolicy::default()` shares: one private temporary
+/// folder per process, made on first use (the policy refuses everything, so
+/// nothing is ever put in it; a folder per call would be left behind).
+fn shared_default_store() -> Arc<crate::visuals::store::VisualStore> {
+    static STORE: std::sync::OnceLock<Arc<crate::visuals::store::VisualStore>> =
+        std::sync::OnceLock::new();
+    Arc::clone(STORE.get_or_init(|| Arc::new(crate::visuals::store::VisualStore::in_temp_dir())))
 }
 
 /// Backend for an MCP server hosted **inside `nostromd`**.

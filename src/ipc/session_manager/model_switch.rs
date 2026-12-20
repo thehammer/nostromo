@@ -1045,6 +1045,7 @@ pub(super) fn emit_note(shared: &Shared, kind: NoteKind, text: String) {
         note_kind: kind,
         text: text.clone(),
         ts,
+        visual: None,
     };
     let (delta, after_prompt) = {
         let mut transcript = shared.transcript.lock().unwrap();

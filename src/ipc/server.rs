@@ -181,6 +181,9 @@ pub struct Server {
     /// The name and PHI list the primary answers its own sessions' decisions
     /// under (see [`Server::set_primary_decisions_scope`]).
     primary_decisions_scope: std::sync::OnceLock<(String, Vec<String>)>,
+    /// What a satellite's uplink needs to answer a Show (agent visuals; see
+    /// [`Server::set_uplink_visuals`]).
+    uplink_visuals: std::sync::OnceLock<super::uplink::UplinkVisuals>,
 }
 
 impl Server {
@@ -319,6 +322,7 @@ impl Server {
             sensitive,
             uplink_config_path: std::sync::OnceLock::new(),
             primary_decisions_scope: std::sync::OnceLock::new(),
+            uplink_visuals: std::sync::OnceLock::new(),
         })
     }
 
@@ -651,6 +655,15 @@ impl Server {
         let _ = self.uplink_config_path.set(path);
     }
 
+    /// The picture store, the `[uplink] share_pictures` switch and the flag
+    /// the uplink raises while its primary lists `agent_visuals_v1` (the same
+    /// flag `nostromo.show_picture` reads). Set before [`Self::bind_uplink`];
+    /// unset, the satellite answers every Show `pictures_off` and never raises
+    /// the flag.
+    pub fn set_uplink_visuals(&self, visuals: super::uplink::UplinkVisuals) {
+        let _ = self.uplink_visuals.set(visuals);
+    }
+
     /// [`Self::bind_uplink`] with the uplink's deadlines set (tests use short ones).
     pub fn bind_uplink_with_timings(
         &self,
@@ -691,6 +704,7 @@ impl Server {
             relay,
             timings,
             config_path: self.uplink_config_path.get().cloned(),
+            visuals: self.uplink_visuals.get().cloned(),
         });
     }
 }
@@ -1522,6 +1536,9 @@ where
         features.push(FEATURE_UPLINK.to_string());
         features.push(super::act::FEATURE_ACT.to_string());
         features.push(super::protocol::FEATURE_DEVICE_ACT_IMAGES.to_string());
+        // Only a primary relays a picture: it understands `note_kind: "visual"`,
+        // routes `visual_show` and re-checks every `visual_data`.
+        features.push(super::protocol::FEATURE_AGENT_VISUALS.to_string());
         // A primary that answers a decision of its own sessions says so, and
         // names itself, to a network peer: the `host` the phone signs for.
         if let Some(name) = h.act_router().local_host() {
@@ -2217,6 +2234,9 @@ where
             };
             let msg = for_satellite(msg, trust, origin.ws_device());
             let msg = without_operator_presence(msg, trust);
+            let Some(msg) = for_device_kind(msg, trust, Viewer::of(&origin, &hub)) else {
+                continue;
+            };
             let Ok(bytes) = serde_json::to_vec(&msg) else {
                 continue;
             };
@@ -2422,6 +2442,9 @@ where
                 };
                 let msg = for_satellite(msg, trust, origin.ws_device());
                 let msg = without_operator_presence(msg, trust);
+                let Some(msg) = for_device_kind(msg, trust, Viewer::of(&origin, &hub)) else {
+                    continue;
+                };
                 let bytes = match serde_json::to_vec(&msg) {
                     Ok(b) => b,
                     Err(e) => { warn!("serialise targeted msg: {e}"); continue; }
@@ -2803,6 +2826,26 @@ where
                                 continue;
                             }
                         }
+                        // A paired device's Show of an offered picture (agent visuals):
+                        // answered here (only an active iPhone or iPad is routed, any
+                        // other paired device gets `not_allowed`), never by the generic
+                        // routed read. Every other peer meets `network_policy` or the
+                        // refusal in `handle_client_msg`.
+                        if trust == PeerTrust::Paired && matches!(msg, ClientMsg::VisualShow { .. }) {
+                            crate::ipc::visual_relay::handle(
+                                &msg,
+                                &crate::ipc::visual_relay::Asker {
+                                    trust,
+                                    device_id: origin.ws_device(),
+                                    conn_key: &conn_key,
+                                },
+                                hub.get().map(|h| &**h),
+                                &|tag| primary_read_decision(&session_mgr, &sensitive, tag).is_ok(),
+                                &targeted_tx,
+                                std::time::Instant::now(),
+                            );
+                            continue;
+                        }
                         // A paired device's report of the interface version it drew
                         // (A2UI Observe), recorded under its own device id; outside Act.
                         // Guarded first so no other frame takes the session lock here.
@@ -2993,6 +3036,7 @@ fn broadcast_bytes(
     let msg = outbound(trust, msg, sensitive)?;
     let msg = for_satellite(msg, trust, viewer.device);
     let msg = without_operator_presence(msg, trust);
+    let msg = for_device_kind(msg, trust, viewer)?;
     let msg = with_you_may_answer(msg, facts, trust, viewer);
     // A frame the gate turned into something else is not the numbered one.
     let seq = seq.filter(|_| msg.topic() == topic);
@@ -3472,7 +3516,15 @@ pub(super) fn targeted_outbound(
         );
     let is_watch_pair_outcome =
         trust == PeerTrust::Paired && matches!(msg, ServerMsg::DevicePairOutcome { .. });
-    if is_card_for_device || is_watch_pair_outcome {
+    // A picture, or the reason there is none, for the one paired device that
+    // asked (the router put it here after its own checks). The device's kind
+    // is judged where the frame is written (`for_device_kind`).
+    let is_visual_for_device = trust == PeerTrust::Paired
+        && matches!(
+            msg,
+            ServerMsg::VisualData { .. } | ServerMsg::VisualUnavailable { .. }
+        );
+    if is_card_for_device || is_watch_pair_outcome || is_visual_for_device {
         Some(msg)
     } else {
         outbound(trust, msg, sensitive)
@@ -5711,6 +5763,17 @@ fn handle_client_msg(
         // a paired phone's is taken by the act hook first. Whatever reaches
         // here (a local process, the operator app, a routed peer) is refused:
         // nothing is written.
+        // A paired device's Show is answered in the connection loop before it
+        // gets here; whatever reaches here (a local process, the operator app, a
+        // routed peer; a TCP peer was refused above) is refused: nothing is
+        // routed and no picture is sent. A visual frame is written to a paired
+        // device alone, so the refusal is an error.
+        ClientMsg::VisualShow { .. } => {
+            warn!(?trust, "a visual_show from a peer that is not a paired device was refused");
+            let _ = targeted_tx.send(ServerMsg::Error {
+                message: VISUAL_SHOW_ONLY_FROM_DEVICE.to_string(),
+            });
+        }
         ClientMsg::DeviceActSend { .. }
         | ClientMsg::DeviceActStop { .. }
         | ClientMsg::DeviceActAnswer { .. }
@@ -6755,6 +6818,9 @@ fn activity_query_reply(
 /// The answer to a `DeviceAct*` verb from any peer but the primary's act path.
 pub const DEVICE_ACT_ONLY_FROM_PRIMARY: &str = "device actions arrive only from the primary";
 
+/// The answer to a `visual_show` from any peer but a paired device's own connection.
+pub const VISUAL_SHOW_ONLY_FROM_DEVICE: &str = "visual_show is only for a paired iPhone or iPad";
+
 /// Is `msg` one of the local device-admin verbs?
 fn is_device_admin_verb(msg: &ClientMsg) -> bool {
     matches!(
@@ -6794,6 +6860,20 @@ fn for_satellite(msg: ServerMsg, trust: PeerTrust, device_id: Option<&str>) -> S
         }
         other => other,
     }
+}
+
+/// A paired device that is not an iPhone or an iPad (a watch, an unknown kind,
+/// no record at all) is never written a visual (agent visuals; see
+/// `visual_relay::for_device_kind`). Every other trust is unchanged.
+fn for_device_kind(msg: ServerMsg, trust: PeerTrust, viewer: Viewer<'_>) -> Option<ServerMsg> {
+    if trust != PeerTrust::Paired {
+        return Some(msg);
+    }
+    let kind = viewer
+        .hub
+        .zip(viewer.device)
+        .and_then(|(hub, device)| hub.registry().kind_of(device));
+    crate::ipc::visual_relay::for_device_kind(msg, kind)
 }
 
 /// Who a connection's frames are written to: the paired device behind it (if
@@ -6944,6 +7024,13 @@ fn without_notes_unless_model(
         // the turn, not a model note: every client keeps it.
         TurnBlock::Note {
             note_kind: NoteKind::StoppedFromDevice,
+            ..
+        } => false,
+        // The offer of a picture rides the conversation, whatever topics the
+        // client named and whatever its trust: it is how a phone learns there
+        // is something to Show.
+        TurnBlock::Note {
+            note_kind: NoteKind::Visual,
             ..
         } => false,
         TurnBlock::Note { note_kind, .. } => {
@@ -9315,6 +9402,7 @@ mod tests {
             note_kind: crate::model::notes::NoteKind::ModelChanged,
             text: "Model changed to Opus (from Sonnet) by you.".into(),
             ts: chrono::Utc::now(),
+            visual: None,
         }
     }
 
@@ -9386,11 +9474,97 @@ mod tests {
         }
     }
 
+    fn visual_note_block() -> crate::ipc::stream_json::TurnBlock {
+        crate::ipc::stream_json::TurnBlock::Note {
+            note_kind: crate::model::notes::NoteKind::Visual,
+            text: "Picture shown to devices: Sheet".into(),
+            ts: chrono::Utc::now(),
+            visual: None,
+        }
+    }
+
+    #[test]
+    fn the_visual_note_reaches_every_client_whatever_topics_it_named() {
+        use crate::ipc::stream_json::{Turn, TurnDelta};
+        let turns = ServerMsg::SessionTurns {
+            tag: "cody-1".into(),
+            turns: vec![Turn {
+                blocks: vec![note_block(), visual_note_block()],
+                ..turn_with_note()
+            }],
+            host: None,
+        };
+        let started = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::TurnStarted {
+                turn: Turn {
+                    blocks: vec![note_block(), visual_note_block()],
+                    ..turn_with_note()
+                },
+            },
+            host: None,
+        };
+        let appended = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::BlockAppended {
+                turn_id: "t0".into(),
+                block: visual_note_block(),
+            },
+            host: None,
+        };
+        let noted = ServerMsg::SessionTurnDelta {
+            tag: "cody-1".into(),
+            delta: TurnDelta::Note {
+                turn_id: Some("t0".into()),
+                block: visual_note_block(),
+            },
+            host: None,
+        };
+        let has = |blocks: &[crate::ipc::stream_json::TurnBlock],
+                   kind: crate::model::notes::NoteKind| {
+            blocks.iter().any(|b| {
+                matches!(b, crate::ipc::stream_json::TurnBlock::Note { note_kind, .. } if *note_kind == kind)
+            })
+        };
+        use crate::model::notes::NoteKind;
+        let topic_sets: [&[Topic]; 4] =
+            [&[], &[Topic::Activity], &[Topic::Model], &[Topic::Devices]];
+        for trust in [PeerTrust::OperatorApp, PeerTrust::Paired, PeerTrust::Tcp] {
+            for topics in topic_sets {
+                match without_notes_unless_model(turns.clone(), topics, trust) {
+                    Some(ServerMsg::SessionTurns { turns, .. }) => {
+                        assert!(
+                            has(&turns[0].blocks, NoteKind::Visual),
+                            "{trust:?} {topics:?}"
+                        );
+                        // The model note is still the Model topic's alone.
+                        assert_eq!(
+                            has(&turns[0].blocks, NoteKind::ModelChanged),
+                            wants_model(topics),
+                            "{trust:?} {topics:?}"
+                        );
+                    }
+                    other => panic!("{other:?}"),
+                }
+                match without_notes_unless_model(started.clone(), topics, trust) {
+                    Some(ServerMsg::SessionTurnDelta {
+                        delta: TurnDelta::TurnStarted { turn },
+                        ..
+                    }) => assert!(has(&turn.blocks, NoteKind::Visual)),
+                    other => panic!("{other:?}"),
+                }
+                assert!(without_notes_unless_model(appended.clone(), topics, trust).is_some());
+                assert!(without_notes_unless_model(noted.clone(), topics, trust).is_some());
+            }
+        }
+    }
+
     fn moved_here_block() -> crate::ipc::stream_json::TurnBlock {
         crate::ipc::stream_json::TurnBlock::Note {
             note_kind: crate::model::notes::NoteKind::MovedHere,
             text: "This conversation ran in /work/gone, which no longer exists.".into(),
             ts: chrono::Utc::now(),
+            visual: None,
         }
     }
 

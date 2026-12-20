@@ -816,6 +816,10 @@ pub fn redact_for_uplink_metadata(
         // A work host's decision text has its own carrier and gate
         // (`device_decision_card`); the metadata path never holds it.
         | ServerMsg::DeviceDecisionCard { .. }
+        // Agent visuals: a work host never shows a picture; nothing visual
+        // is carried on the metadata path.
+        | ServerMsg::VisualData { .. }
+        | ServerMsg::VisualUnavailable { .. }
         | ServerMsg::DeviceApprovalsState { .. }
         | ServerMsg::DeviceDecisionsState { .. }
         | ServerMsg::FocusDevicePresence { .. }

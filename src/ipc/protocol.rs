@@ -1432,6 +1432,13 @@ pub const FEATURE_FOCUS_ACTIVITY: &str = "focus_activity_v1";
 /// content (untouched by PR #695).
 pub const FEATURE_DEVICE_READ_SAFE: &str = "device_read_safe_v1";
 
+/// Advertised in `Welcome.features` by a primary (a daemon with a device hub)
+/// that understands `note_kind: "visual"`, routes `visual_show` and re-checks
+/// every `visual_data` it relays. A phone shows Show only while the primary it
+/// is connected to listed it; a satellite's `show_picture` tool works only
+/// while its primary's latest Welcome listed it (`docs/agent-visuals.md`).
+pub const FEATURE_AGENT_VISUALS: &str = "agent_visuals_v1";
+
 /// Advertised in `Welcome.features` by a primary whose TLS identity is loaded
 /// (`ipc::tls`), on every transport. A hint for UI only: a plaintext `Welcome`
 /// can be forged, so no client takes a pin from it, and it carries none.
@@ -3817,6 +3824,19 @@ pub enum ClientMsg {
     EnvPolicyReloadConfirm {
         preview_id: String,
     },
+
+    /// A paired iPhone or iPad asks to see an offered picture (agent visuals).
+    /// `host`: the satellite that hosts the session (absent: a session on the
+    /// paired Mac itself, answered `not_on_this_mac`). `show_id` is minted per
+    /// tap and single use. Answered, on this connection only, by exactly one
+    /// `VisualData` or `VisualUnavailable` (or nothing after 15 s).
+    VisualShow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        tag: String,
+        visual_id: String,
+        show_id: String,
+    },
 }
 
 // ── background tasks ──────────────────────────────────────────────────────────
@@ -6106,6 +6126,32 @@ pub enum ServerMsg {
             skip_serializing_if = "crate::env_access::watcher::is_one"
         )]
         count: u32,
+    },
+    /// Agent visuals: the picture a Show asked for. To the one requesting
+    /// connection only: never broadcast, subscribed to, retained, replayed,
+    /// pushed or audited (`ServerClass::ActCard`). `data` is standard base64
+    /// of 1..=1 MiB; `media_type`, `width` and `height` were checked against
+    /// the bytes by the primary.
+    VisualData {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        tag: String,
+        visual_id: String,
+        show_id: String,
+        media_type: crate::ipc::act::images::ImageMediaType,
+        width: u32,
+        height: u32,
+        data: String,
+    },
+    /// Agent visuals: a Show that could not be answered with a picture.
+    /// Targeted like `VisualData`. `host` is absent when the request named none.
+    VisualUnavailable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        tag: String,
+        visual_id: String,
+        show_id: String,
+        reason: crate::ipc::visual_wire::VisualUnavailableReason,
     },
 }
 
